@@ -1,0 +1,1538 @@
+* Design notes
+** Overview
+*** Messaging
+At the application level, subverse will resemble Signal or Whatsapp
+or any other messenger. The main screen will be a list of contacts,
+and clicking on one will go to your conversations with that contact.
+
+One major difference from Signal etc is that among the contacts will
+be programs you can communicate with. Many of those will be local
+programs - your own agents that act automatically on your behalf. They
+do things like filter incoming messages, notify you about important
+messages, forward information to other people, add items to your
+calendar, make payments, etc.
+
+**** First communication
+This can be with an in-real-life contact, or someone introduced online
+via a service like google.
+
+When you are introduced, several pieces of info need to be collected:
+
++ What you want to call this contact
++ Use a fresh identity?
+
+  If you use a fresh identity, the app will automatically track it -
+  that identity will only be used with this contact.
+
+  If you message a contact with whom you've used multiple identities,
+  you'll need to choose which one you're going to use this time (or a
+  fresh one).
+
+  The main window will let you swipe left/right to switch
+  identities. There is a search bar at the top which searches all
+  messages, for all identities.
+
+  Examples
+
+  
+**** Forget/remember
+By default all new conversations will use fresh identities. But there
+are some contacts (like google) that you don't want to recognize you
+from earlier (and be able to tie together all your interests).
+
+So there is a "forget me" function (perhaps a button) that will start
+a new conversation with the existing contact.
+
+If it turns out later that you need the contact to remember you, there
+will be a "Remember" function that will send a proof to the contact
+that you control both the new identity and whichever identity had the
+old conversation you want them to remember.
+
+This will result in a rather large number of public keys being
+created. It is a bit more complex to manage but it should be possible
+to hide the complexity from the user.
+
+When Alice introduces you to Bob, which key do you give him? Alice can
+just give him the one you gave her. Or she can ask you for a new
+one. Probably the most secure is for Alice to be the middleman for a
+Diffie-Hellman between you and Bob where you negotiate keys for the
+conversation and then exchange pubkeys. Sure, Alice could MITM you and
+for example, pretend to be Bob. But that's always the case. You have
+to trust the introducer.
+
+Let's say Bob is internet-famous. How do you know Alice is introducing
+you to the "real" Bob? It's up to Bob to prove to you he controls the
+"famous" identity. A simple method would be for you to send Bob a
+secret random large number (eg 1352471928206147350861) at his "famous"
+identity, and in your introduction session Bob echoes back the random
+number to you. Then you're satisfied it's him but you can't prove it
+to anyone else. (To understand why you can't prove it to anyone else:
+Since both you and Bob knew the secret number, the echo reply could
+have come from either you or him. The only person who is sure it
+didn't come from you, is you. So it doesn't work as proof for anyone
+but you).
+
+Of course, Bob could just skip all this complexity by just using his
+famous key in your introduction. Generally speaking, the "remember"
+procedure will only be needed when you change your mind later about
+remaining anonymous.
+**** Managing identity
+Do we really want to create separate i2p destinations (and
+client/server tunnels) for every identity? That gets expensive. How
+long do we keep those?
+
+I believe we can keep the keys for destinations as long as we want,
+but we can shut down tunnels for those that are unused (and perhaps
+spin them up occasionally just to see if there's any new messages).
+
+How many tunnels we can have active at once is something I'll have to
+look into. But I suspect that for most users, this limit will not be a
+problem.
+**** Shopping example
+
+Google
+#+begin_example
+Me: shoes
+
+Google: Let me introduce you to contacts who know about "shoes"
+
+Google: Joe's shoes [long description] [meet button] 
+...
+#+end_example
+
+You click the =meet= button. A popup appears that shows that this
+identity calls himself "Joe's shoes" and your current contact "Google"
+also calls him that. You click "Ok" to accept that name (but you can
+edit it if you want).
+** Key management
+The seed is the secret from which all others are derived.
+
+In order to maximize metadata privacy, it will be necessary to use
+different public keys as often as possible (so that other people can't
+compare keys and connect your activities together into a cohesive
+history).
+
+So the question then is how to create and manage these keys.
+
+The idea is for a seed to map 1:1 with a brain (physical person) and
+then that person will have many identities. Each of those identities
+also needs to be able to recover from key compromise so each one must
+have a "higher level" key that is kept offline (and those keys must
+also be different for each identity, for the same reason).
+
+The problem is how to only store a small amount of secret material,
+while also having the ability to roll keys independently for each of
+many identities, without having a common root pubkey for any two
+identities.
+
+This will work exactly the same way as if there was only one identity,
+except many top-level pubkeys will be generated instead of one.
+
++ Seed (safe deposit box)
+  + Secret1 (drawer)
+    + Keypair1
+    + Keypair2
+  + RootKey1
+  + RootKey2
+
++ generate =seed= from device entropy
++ Derive =Secret1= from =seed=
++ Derive a series of =RootKey= from seed
++ Derive series of =Keypair= from =Secret1=
++ Construct scripts such that "any message signed by a key, signed by a key, with Rootkey at root, not revoked is valid"
++ Generate i2p destinations from device entropy, assign to keypairs
++ Prompt user to write down =seed=
++ Destroy seed on device
++ Prompt user to write down =Secret1=
++ Destroy =Secret1= on device
++ Publish hash => destination mappings to DHT (using anonymous submission, so they can't be linked)
+
+** Script
+:PROPERTIES:
+:CREATED:  [2018-04-05 Thu 17:52]
+:END:
+
+*** Overview
+Instead of pk as identity, a script is identity. The script is what
+someone else needs to run to authenticate a message from you. The
+script hash is considered the identity. The DHT lookup for network
+address is keyed off script hash and also contains the actual script.
+
+Similar to bitcoin script, start with the unlock portion and has the
+lock appended.
+
+Lock: [PK_M] op_transitive op_verify
+
+Verify: [MSG_HASH] [SIG] [PK_W]
+
+Seems burdensome to have to execute this on every message. Maybe some
+caching: if K3 is signed transitively by K1, and no new revocations
+came in then op_transitive is a pure function and memoizable.
+
+*** Delegation
+Here's a typical script that allows for delegations. The following checks are done:
++ Is the child script (cs) present?
++ If not, verify the message via the included root pubkey
++ If so, prover gives child script (cs), signature
++ Take hash of child script, this is the message
++ Take root pk, this is the pk
++ Verify sig, message, pk
++ If the verification is ok, do the following
++ place the sig and message (or whatever the child script requires) on the stack
++ execute the child script
+#+begin_src kcats
+  message sig child-script child-script-sig-by-parent
+  0xabcd ;; pk css cs 
+  [sink ;; css cs pk
+  [[hash] [dip shield] decorated ;; css csh cs pk
+    [swap] dipdown ;; css csh pk cs
+    verify]  ;; b cs
+  [discard ;; the (empty) child script -> pk sig msg
+   sink ;; sig msg pk
+   verify]
+  branch]
+  [[]] recover
+#+end_src
+
+Root signing case
+#+begin_src kcats
+  ;;message sig child-script child-script-sig-by-parent
+  "hi" bytes #b64 "SfqfvISYD8j2DG9v5BnWnaQY+rV7diV+H/pHPKmEQBGjzIcBqJW/7P9ekyZduImwzr6nygedtT9uMXZ/qzD1Bw==" [] []
+  ;;0xabcd ;; pk css cs
+  "foo" bytes key [secret] unassign
+  [sink ;; css cs pk
+  [[hash] [dip shield] decorated ;; css csh cs pk
+    [swap] dipdown ;; css csh pk cs
+    verify]  ;; b cs
+  [
+   sink ;; sig msg pk
+   verify]
+  [clone] dipdown branch]
+  [[]] recover
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+[] [[unwound [verify]]
+    [asked [bytes]]
+    [type error]
+    [reason "type mismatch"]
+    [actual []]
+    [handled true]]
+[[public #b64 "NNJledu0Vmk+VAZyz5IvUt3g1lMuNb8GvgE6fFMvIOA="] [type elliptic-curve-key]]
+[] [] #b64 "SfqfvISYD8j2DG9v5BnWnaQY+rV7diV+H/pHPKmEQBGjzIcBqJW/7P9ekyZduImwzr6nygedtT9uMXZ/qzD1Bw=="
+#b64 "aGk="
+#+end_src
+
+delegated signing case
+#+begin_src kcats :results code
+  ;;message sig child-script child-script-sig-by-parent
+  ;;"hi" bytes #b64 "SfqfvISYD8j2DG9v5BnWnaQY+rV7diV+H/pHPKmEQBGjzIcBqJW/7P9ekyZduImwzr6nygedtT9uMXZ/qzD1Bw==" [] []
+  "hi" bytes
+  [] ;; empty sig because the delegated script doesn't need it
+  [true] ;; the child script
+  #b64 "hKxJZBKZDS2gFnVM7OJX9bYlWzYrA/T5YFPMr78CZkS9peC1IhX0QMr3SSnix/cMOteLgp9AE50QWJE+SZ2MAQ==" ;; root key sig
+
+
+  "foo" bytes key [secret] unassign ;; the public key (hardcoded in real world use)
+  [sink ;; css cs pk
+  [[bytes hash] [shield dip] decorated ;; css csh cs pk
+   float ;; cs css csh pk
+   [verify] dip
+   [[]]  ;; the program to run if the child script isn't authorized
+   branch] ;; runs the child script if the sig on its hash is verified  
+  [discard discard ;; the sig and (empty) child script -> pk sig msg
+   sink ;; sig msg pk
+   verify]
+  [clone] dipdown branch]
+  [[]] recover ;; fail closed
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+true [] #b64 "aGk="
+#+end_src
+
+Now make a program that wraps a given pubkey in a delegating
+script. This script says "any script signed by this pubkey is
+authorized". (Ignores revocations for now).
+#+begin_src kcats :results code
+  "foo" bytes key [secret] unassign ;; the public key (hardcoded in real world use)
+  [[sink ;; css cs pk
+    [[bytes hash] [shield dip] decorated ;; css csh cs pk
+     float ;; cs css csh pk
+     [verify] dip
+     [[]]  ;; the program to run if the child script isn't authorized
+     branch] ;; runs the child script if the sig on its hash is verified  
+    [drop drop ;; the sig and (empty) child script -> pk sig msg
+     sink ;; sig msg pk
+     verify]
+    [clone] dipdown branch]
+   [[]] recover]
+  swap prepend
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+[[[public #b64 "NNJledu0Vmk+VAZyz5IvUt3g1lMuNb8GvgE6fFMvIOA="] [type elliptic-curve-key]]
+ [sink [[bytes hash]
+        [shield dip]
+        decorated float [verify] dip [[]] branch]
+  [drop drop sink verify] [clone] dipdown branch]
+ [[]] recover]
+#+end_src
+
+Here's a demonstration of delegating.
+
+#+begin_src kcats
+  ;; all script making functions expect a keypair or pk
+  [[make-simple-script [[secret] unassign [first] sort wrap [sink verify] join emit bytes]]
+   [delegated-script [[secret] unassign [first] sort
+                      [[sink ;; cssig cs pk
+                        [[hash] [shield dip] decorated ;; css csh cs pk
+                         float ;; cs css csh pk
+                         string read first ;; bytes => program
+                         [verify] dip ;; dump
+                         [[]]  ;; the program to run if the child script isn't authorized
+                         branch] ;; runs the child script if the sig on its hash is verified  
+                        [drop drop ;; the sig and (empty) child script -> pk sig msg
+                         sink ;; sig msg pk
+                         verify]
+                        [clone] dipdown branch]
+                       [[]] recover]
+                      swap prepend emit bytes]]
+   ;; scrhash script args 
+   [authenticate [[[[emit bytes hash] dip =]
+                   [swap string read first dump functional [inject] lingo first]
+                   [drop drop []] if]
+                  [[]] recover]]]
+  ["bar" bytes key ;; child key
+   "we attack at dawn" bytes ;; message
+   [sign] shield ;; sign it
+   float
+   make-simple-script [hash] shield ;; csh cs
+
+   "foo" bytes key swap [sign] shielddown ;; sig pk
+
+   swap ;; pk sig 
+   delegated-script ;; ps cssig cs msig m
+   dump
+   ;; ps cssig cs msig m
+   [hash] shield ;; psh ps cssig ...
+   ;dump
+   ;authenticate ;; i think the problem is this expects args to be wrapped
+  ] 
+  let
+
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+  [#b64 "W1tbcHVibGljICNiNjQgIk5OSmxlZHUwVm1rK1ZBWnl6NUl2VXQzZzFsTXVOYjhHdmdFNmZGTXZJT0E9Il0gW3R5cGUgZWxsaXB0aWMtY3VydmUta2V5XV0gW3NpbmsgW1toYXNoXSBbc2hpZWxkIGRpcF0gZGVjb3JhdGVkIGZsb2F0IHN0cmluZyByZWFkIGZpcnN0IFt2ZXJpZnldIGRpcCBbW11dIGJyYW5jaF0gW2Ryb3AgZHJvcCBzaW5rIHZlcmlmeV0gW2Nsb25lXSBkaXBkb3duIGJyYW5jaF0gW1tdXSByZWNvdmVyXQ==" #b64 "ordodvDX8kNhFllnC++7Y5eELx9pF3hsuIH2+lkgmrqF2HuqJ/nEN0ru2mChKk1naYrBW2VA2gfmCCPvkdn9BQ==" #b64 "W1tbcHVibGljICNiNjQgInpLUmJRR3JZaHBsOE5OaHZOQnNoSVZPaHpJRStPdG1abytGUmJvTG9GNEU9Il0gW3R5cGUgZWxsaXB0aWMtY3VydmUta2V5XV0gc2luayB2ZXJpZnld" #b64 "wX8EhVgU6RLipJ77haemv9ISE3UDosCv/OUGYCKWPEiyRxCEMyAnzZGZ9hRI+MUmloTXbk/gx9h0KGWUxkGjDA==" #b64 "d2UgYXR0YWNrIGF0IGRhd24="]
+  #b64 "nOVx+lfLynibC5E4n1PcEnpYFGuLBtjQMcH5Ni0Mfy4=" #b64 "W1tbcHVibGljICNiNjQgIk5OSmxlZHUwVm1rK1ZBWnl6NUl2VXQzZzFsTXVOYjhHdmdFNmZGTXZJT0E9Il0gW3R5cGUgZWxsaXB0aWMtY3VydmUta2V5XV0gW3NpbmsgW1toYXNoXSBbc2hpZWxkIGRpcF0gZGVjb3JhdGVkIGZsb2F0IHN0cmluZyByZWFkIGZpcnN0IFt2ZXJpZnldIGRpcCBbW11dIGJyYW5jaF0gW2Ryb3AgZHJvcCBzaW5rIHZlcmlmeV0gW2Nsb25lXSBkaXBkb3duIGJyYW5jaF0gW1tdXSByZWNvdmVyXQ=="
+  #b64 "ordodvDX8kNhFllnC++7Y5eELx9pF3hsuIH2+lkgmrqF2HuqJ/nEN0ru2mChKk1naYrBW2VA2gfmCCPvkdn9BQ=="
+  #b64 "W1tbcHVibGljICNiNjQgInpLUmJRR3JZaHBsOE5OaHZOQnNoSVZPaHpJRStPdG1abytGUmJvTG9GNEU9Il0gW3R5cGUgZWxsaXB0aWMtY3VydmUta2V5XV0gc2luayB2ZXJpZnld"
+  #b64 "wX8EhVgU6RLipJ77haemv9ISE3UDosCv/OUGYCKWPEiyRxCEMyAnzZGZ9hRI+MUmloTXbk/gx9h0KGWUxkGjDA=="
+  #b64 "d2UgYXR0YWNrIGF0IGRhd24="
+#+end_src
+
+ord = cssig
+W1tbc = cs
+W1tbd = ps
+wX8 = msig
+d2U = m
+
+What is the form of authenticate? It's going to take:
++ the hash of who it purports to be from
++ The encoded script that should hash to the above (lock)
++ The encoded list of arguments to that script (key)
+
+Ok so what is the form of proof for both scripts?
+
+The inner (child) script: encoded bytes of a list, [key message sig]
+
+The outer parent script: encoded bytes of a list [childscript, cssig, csargs]
+
+Should the authenticate script be responsible for decoding the inputs?
+Or should the caller do that? On the one hand, it's nice to deal with
+actual data instead of a byte blob, but we have to re-encode anyway it
+to get the hash (at least for the script itself, not the inputs generally).
+
+Should the authenticate function be responsible for checking against a
+known hash? Or should it just return [from, message] or nothing? The
+reason to go with the former, is that I expect filtering to be applied
+even before authentication - if the sender isn't in our address book,
+for example, we can drop it without even caring if it's authentic.
+
+Is authenticate something we can call recursively? If possible we
+should. Let's try it
+
+#+begin_src kcats
+  ;; take a hash, script (list) and args (list) => message or nothing
+  [[hashed [emit bytes hash]]
+   [authenticate [[[[hashed] dip =]
+                   [drop functional [inject] lingo first] ;; use functional before [inject] to turn off debug mode
+                   [drop drop []] if]
+                  [[]] recover]]
+   [scrub-key [[secret] unassign [first] sort]]
+   [make-simple-script [scrub-key wrap [sink verify] join]]
+   [delegated-script [scrub-key
+                      [sink ;; cssig cs pk args
+                       [hashed] [shield dip] decorated ;; css csh cs pk args
+                       float ;; cs css csh pk args
+                       [verify] dive ;; csh cs args
+                       [authenticate] bail] swap prepend]]]
+  ["working-key" bytes key ;; child key
+   "we attack at dawn" bytes ;; message
+   [sign] shield ;; sign the message with the working key
+   swap
+   ;; 76 put ;; altering the message after signing, should fail to auth
+   pair swap
+   make-simple-script [hashed] shield ;; csh cs
+   ;;["mallory" put] dip ;; alter the child script after signing, should not auth anymore 
+   "master-key" bytes key swap [sign] shielddown ;; sig pk
+
+   swap ;; pk sig 
+   delegated-script ;; ps cssig cs [msig m]
+   [triplet reverse] dip
+   ;; add the parent script hash on top
+   [hashed] shield
+   authenticate [string] bail]
+  let
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+"we attack at dawn"
+#+end_src
+
+A delegated script should take: =[cs sig [args]]= and verify the sig. If it verifies, it should call =authenticate= with =[csh, cs, args]= 
+*** Other possible scripts
+:PROPERTIES:
+:CREATED:  [2018-04-05 Thu 18:53]
+:END:
+
+**** No delegation
+:PROPERTIES:
+:CREATED:  [2018-04-05 Thu 18:54]
+:END:
+
+[PK_M] op_verify
+
+**** Multisig
+:PROPERTIES:
+:CREATED:  [2018-04-05 Thu 18:57]
+:END:
+
+[Pk_1 pk_2 pk_3] 2 op_threshold_verify
+
+msgHash [sig1 sig3]
+
+the hell does this mean anyway.
+
+**** Issues
+***** Overwriting built in words
+If we allow :define, then an unlock script could include
+#+begin_src
+[:verify-ed25519 [:pop :pop :pop true]] :define
+#+end_src
+and that would make any signature verify.
+
+For a general purpose language, allowing overwrite is fine, but there
+has to be a way to seal that off.
+
+An easy way is to have a :safe-define which doesn't allow overwriting and then
+#+begin_src
+[:define [:safe-define]] :define
+#+end_src
+Which should seal off overwriting
+
+It's not even clear that we need :define at all for validating
+identity scripts. If it was used at all it would just be for
+readability and/or convenience. However doesn't seem like it is worth
+the security risk. Should probably just dissoc :define out of the
+words list after bootstrap, to make the words list read-only.
+**** TODO Opcodes
+:PROPERTIES:
+:CREATED:  [2018-04-05 Thu 21:02]
+:END:
+
+***** TODO verify
+:PROPERTIES:
+:CREATED:  [2018-04-05 Thu 21:02]
+:END:
+
+Verify signature
+
+Message, pk, sig -> bool
+
+**** TODO Delegation scripts
+:PROPERTIES:
+:CREATED:  [2018-04-10 Tue 12:38]
+:END:
+
+A script can not only limit authentic messages as being signed by
+certain keys, but also limit it to other scripts.
+
+
+***** TODO Eval
+:PROPERTIES:
+:CREATED:  [2018-04-10 Tue 12:48]
+:END:
+
+Stack based langs would need some kind of eval function, eg:
+
+[ 1 2 + ] dup eval swap eval + .
+
+Results in 6.
+**** key types (prot against loss, cost theft by stranger, by trusted, cheap implement)
++ master unenc in vault, safe deposit box (8/8/2/2)
++ master encrypted w memorized pw (4/9/8/2)
++ Memorized low-entropy pw (6/7/7/7)
++ 3-of-5 trusted friend multisig (8/7/1/8)
++ hardware token no backup (3/5/2/3)
++ software token no backup (2/3/2/8)
+
+Protection against theft is more important than loss for most people -
+you can always start over with a new identity (it's cheap for your
+friends to verify a new digital identity in person). But theft can be
+catastrophic.
+
+The more your identity is purely digital, the more loss protection you
+need (it may be catastrophic to have to rebuild reputation after a
+loss)
+***** Regarding the "memorized low entropy pw" (brainwallet)
+There are several schemes for doing this. The basic requirement is
+that the low-entropy pw is stretched using a very expensive KDF. You
+could use something like scrypt, *if* you have fast hardware to derive
+the key yourself just as cheaply as an attacker could. The problem is
+most people don't, they only have a commodity laptop or smartphone.
+
+So the idea is to outsource the computation to someone else, and pay
+for the compute resources. You do it once when generating the key, and
+possible more times if the key or its subordinate key is lost.
+
+****** Vitalik's EC method
+[[https://blog.ethereum.org/2014/10/23/information-theoretic-account-secure-brainwallets/][This one]] sounds the easiest and simplest, although I have no idea
+about the security:
+
+#+BEGIN_QUOTE
+Now, there is one clever way we can go even further: outsourceable
+ultra-expensive KDFs. The idea is to come up with a function which is
+extremely expensive to compute (eg. 2^40 computational steps), but
+which can be computed in some way without giving the entity computing
+the function access to the output. The cleanest, but most
+cryptographically complicated, way of doing this is to have a function
+which can somehow be "blinded" so unblind(F(blind(x))) = F(x) and
+blinding and unblinding requires a one-time randomly generated
+secret. You then calculate blind(password), and ship the work off to a
+third party, ideally with an ASIC, and then unblind the response when
+you receive it.
+
+One example of this is using elliptic curve cryptography: generate a
+weak curve where the values are only 80 bits long instead of 256, and
+make the hard problem a discrete logarithm computation. That is, we
+calculate a value x by taking the hash of a value, find the associated
+y on the curve, then we "blind" the (x,y) point by adding another
+randomly generated point, N (whose associated private key we know to
+be n), and then ship the result off to a server to crack. Once the
+server comes up with the private key corresponding to N + (x,y), we
+subtract n, and we get the private key corresponding to (x,y) - our
+intended result. The server does not learn any information about what
+this value, or even (x,y), is - theoretically it could be anything
+with the right blinding factor N. Also, note that the user can
+instantly verify the work - simply convert the private key you get
+back into a point, and make sure that the point is actually (x,y).
+#+END_QUOTE
+
+***** Examples
+****** 1
++ Single master in physical vault
++ hardware token at home
++ Software token on phone
+****** 2
++ Single master in physical vault
++ Multisig 2/3 friends
+***** Questions to ask
++ Do you intend to build a reputation online and keep your real world identity secret?
+  Yes: vault
++ Do you have convenient access to physical security? (fireproof safe or safe deposit box)?
+  Yes: favor physical keys
++ Do you know 3 people you trust not to lose their identity, or collude to steal your identity?
+  No: forget social keys
++ Are you confident you can memorize a single word with periodic reminders?
+  No: forget brain keys
++ Can you spend $50/yr on security?
+
+****** College kid
+No, no, yes, yes, no. 2/2 friend/word
+
+****** Upper mid-class professional
+No, yes, yes, no, yes. 2/2 vaults
+
+****** DNM dealer
+yes, yes, no, yes, yes. 2/3 vault/word
+
+** Distributed hash tables
+:PROPERTIES:
+:CREATED:  [2017-12-22 Fri 16:48]
+:END:
+
+Use dhts to map several things:
+
+**** A hash to content
+This doesn't require authentication - the recipient can hash the data
+himself to make sure it's legit. This is the basic DHT use case. I am
+not sure what content is small enough that peers don't mind storing it
+but big enough that the client wouldn't already have it. I am guessing
+somewhere in the kilobytes range.
+
+**** A content hash to peer ids
+The typical bittorrent use case - I am looking for a large video file
+and I want to know which peers have it.
+**** A public identity to its various properties
++ The script whose hash is the key for the DHT
++ Network location(s)
++ self-identifying info (what this identity calls himself etc)
+**** A hash to a revocation document
+
+*** Discussion
++ h1: "[script content...]" (as bytes) - this doesn't need to be
+  signed, as this is an identity starting point (Bob has already been
+  told out of band this is his script hash). These types of entries
+  are not updateable by definition as any change to the content
+  changes the key.
++ Could also include other fields that *are* signed. eg
+  #+begin_example kcats
+  ["abcd" [[value "[foo bar...]"]
+           [properties [network-address 1234567890]]
+           [signature "defg"]]]
+  #+end_example
++ What about privacy? we don't want people scraping the DHT and
+  compiling worldwide addressbooks. The entries could be encrypted,
+  similar to i2p encrypted lease sets. The idea is, instead of handing
+  out your script hash, you encrypt the script with a password, then
+  hand out the hash of the encrypted script and the password. The
+  recipient looks up the hash in the DHT, gets the ciphertext, and
+  decrypts the script.
++ What about updateable properties vs fixed? Obviously content that
+  hashes to the key in the dht is already as "authentic" as it can get
+  (the tamper point is before that - when giving that hash to someone
+  to use). Use the same dht? Could maybe just use ipfs or similar for
+  plain content.
++ Should peer values be identities, or just destinations? Maybe we
+  don't care *who* it is as long as they have the content.
+*** Can we get away with only storing peers in the DHT?
+To avoid having the DHT caring about the content (for example,
+requiring Alice to sign her own network location updates, and the DHT
+to verify it before overwriting an entry), perhaps the DHT can only
+point to peers and some other layer can be tasked with validating and
+otherwise working with that content.
+
+How could we implement revocations in this manner? The DHT would only
+point a user toward someone who might have the revocation. There's
+probably several ways of implementing that:
+
++ The hash of the given script would be the stream ID of several messages:
+  + the script itself
+  + revocations of inner keys
+  + other public messages relevant to that key?
+*** Implementation
+The DHT will hold only peer data.
+
+The keys will be hashes, and the values will be network locations.
+
+The design for actual data exchange will work as described in
+[[Authentication overview]]
+
+Let's start with basic functions. We have =xor= already. What else is
+needed in Kademlia?
+
+#+begin_src kcats
+  [[kbucket [bits [[zero?] catcher] assemble count]]]
+  ["foo" hash
+   "quux" hash
+   xor kbucket]
+   let
+
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+2
+#+end_src
+
+** Streams
+*** Overview
+A stream defines a content *source* accessible with a particular
+symmetric key. For example, family photos that you wish to share with
+a limited set of family members. You can add more photos to the stream
+at any time, it stays open indefinitely. (Whether they'll support
+explicit "close" is undecided, I'm not sure if that's actually
+necessary).
+
+A stream is particular to several things:
++ An encryption key that allows only authorized people to view the content
++ a set of contents that you wish to send to those people
+
+Users interact with the stream concept mostly when sharing
+content, not viewing it. For example, on your mobile phone you'd
+select some photos, "Share", "Subverse Stream", "My family
+photos". In other words, content that is semantically related (say,
+photos from the same event) might be split up into different streams
+because of different access controls (you might not want to withhold
+some of the photos from some members of the group). Streams have
+nothing to do with how the data is viewed or presented, only how it's
+transmitted and decrypted. Information on how the data should be
+presented may be contained in the stream data (For example, which
+event the photo is from, for grouping purposes when it's displayed)
+
+There needs to be some mechanism by which intended recipients of a
+stream are made aware of its existence, and further that recipients
+have some idea of what the stream contains. How users "accept" a
+stream will probably be configurable - could be either automatic based
+on some kind of priority and/or filter, or manually accepted.
+*** Security
+**** Authentication
+There needs to be some mechanism that prevents relays from altering
+the stream. The contents should all be authenticated so that clients
+know whether they got content from the originator. The originator
+could still fork the content, and it's important that we detect this
+and reject the rest of the stream, since it's very rare that an honest
+originator would cause a fork. Peers that give stream contents that
+decrypt properly and auth properly should be given higher priority.
+***** Merkle tree auth
+Create a merkle tree for all the items (since the stream puts them in
+order). Whenever the sender has time, sign the merkle root and include
+it. That will authenticate all the previous items, including items
+that hadn't been signed (presumably because they were being created
+rapidly). It also fixes the order so that it can't be altered.
+
+It's also possible to "checkpoint" so that a sender or receiver
+doesn't have to re-process the whole list to calculate a new root. The
+sender would need to calculate the tree state (including where the
+next node of the merkletree goes, and its co-roots), and sign
+that. Then he can pick up from there later, without needing to re-read
+the whole stream.
+**** Perfect forward secrecy
+It would be nice if there was a way to achieve this, as most modern
+message protocols are supporting it.
+
+I believe this can only be done interactively though, whereas this
+stream design is non-interactive. It would be unfortuate, especially
+in a design where encrypted data is backed up onto other users' disks,
+if keys were compromised much later, that the other users would then
+be able to decrypt the content.
+**** Deniability
+It would also be nice if this was possible, but again it depends on
+interactive key exchange.
+
+Perhaps the best way forward is to have a protocol like OTR/Signal on
+top of a swarm protocol. It would be less bandwidth and storage
+efficient, but better security properties (If Alice Bob and Charlie
+are messaging in a group, Charlie might be storing the same message
+encrypted with Alice's and Bob's keys). This would basically be
+treating the other swarm members as MITM (who are required to be unable
+to attack these protocols anyway).
+*** Implementation
+This would be something similar to bittorrent but instead of having a
+fixed set of bytes to transmit, it's open-ended (more content can be
+added at any time). So how could this protocol work? 
+
+Similar to bittorrent's mainline dht, map a hash to some peers
+(destinations). (what is the hash of, if the stream keeps getting more
+appended to it? Maybe just generate some random bytes as an id)
+
+Connect to those peers, resolve which pieces can be exchanged for the
+given hash, and exchange them. There's the issues of authenticating
+and assembling the pieces.
+
+I think we can use a merkle tree. Each time a new chunk is appended,
+the root gets recalculated.
+
+How does a client know he's got the latest root? I think the old roots
+are going to be co-roots in the latest one (or you can easily generate
+it at least). So you can prove to a client that you appended. See
+https://transparency.dev/verifiable-data-structures/
+
+When Alice makes new content (a new stream, or new additions to an old
+one), how does Bob know this happened? Does bob have to keep polling
+to check? Does alice connect to bob's destination (and if so she might
+as well just deliver the content too)? Kind of a chicken/egg problem
+here of if content is distributed, how do you find out about it in the
+first place - you have to know what you're looking for, somehow. What
+does "subscribe" look like here?
+
+Maybe a destination (or pk of some sort) makes a DHT entry of all his
+streams roots. Each encrypted with a key that also decrypts the
+content. A user downloads the list, sees which ones he can decrypt and
+then proceeds to fetch all those streams' contents (which he can
+decrypt).
+** Privacy
+*** Metadata privacy
+Is i2p or tor strictly necessary here?
+
+There might be a better protocol for subverse's stream model. There
+might be a way to combine the requirements for data duplication and
+data mixing.
+
+A feature like bitcoin's dandelion can hide the original source of a
+stream, and the nodes in the "stem" could also cache data (but they
+would have to pretend not to have it for some short period of time).
+
+
+** Persistence
+Locally a database that we can treat as a stream would be nice (so
+that we can backup our encrypted database to other users).
+*** Graph db of attributes design
+**** Overview
+The idea here is to ignore identity in the database and make that the
+responsibility of the client. The database only links attributes, and
+has nothing to say about whether a given entity is the "same" entity
+as another. It only says "something has both the color brown and the
+height 1.5m". What attributes are sufficient to establish identity is
+not part of the database. It's just a graph connecting attribute/value
+pairs.
+**** Attribute naming problem
+There are some problems to be considered. For example, let's say a
+contact's address is =1 Main St.= And let's say we also want data about
+the house located at that address. Both the house and person have an
+address, but they don't really mean quite the same thing - the
+person's address can change but the house's really can't. The house is
+always at that address, the person can be located elsewhere but tends
+to return to that spot often. Keeping in mind there's no entities in
+the db, only linked attributes, how do we represent these
+relationships? In general we will do joins on person/house via an
+address field, regardless of whether those fields have the same name
+on both objects.
+
+I suppose one way is to just ignore the semantic difference between a
+person's =address= and a house's =address=.
+
+However it does seem like a good idea to choose attribute names
+carefully, at the very least to have conventions about which attribute
+names are used to represent which pieces of data. For example, is the
+address of a house its =address= or =location=? This is starting to go off
+into the area of schema consensus. We could have schema declarations
+but that would only allow you to know whether a program and data are
+compatible, it would do very little to actually assure any sort of
+compatibility.
+
+It might be nice to have at least a set of attributes and what they
+should be used for. For example:
+
++ created-at :: The timestamp at which the given entity started to
+  exist (for people, their birthdate. For manmade objects, their date
+  of manufacture or construction,
++ street-address :: The number and street where a building or land is
+  located.
+**** Attribute atomicity problem
+Should street addresses be one attribute or several?
+**** Join problem
+It's clear to me how to find a book's author's birthdate - the =author=
+attribute of the book will equal the =name= attribute of the person,
+then go to the =created-at= attribute from there.
+
+What about when the primary key is more than one attribute (for
+example, when the street address consists of
+number/street/city/state/country/zip)? It is possible to just include
+multiple attributes in the join query. But it gets complicated when we
+don't know whether a given person lives in a country with states or
+provinces, so we don't even know whether their address will have one
+attribute or the other. Queries will have to be carefully designed to
+take these quirks into account.
+
+If house number is a separate attribute, it might be possible to query
+for other things with that number that have nothing to do with street
+addresses. I don't know that's necessarily bad, it's pretty easy to
+narrow it further with just one other attribute.
+
+The semantics are still weird, though. If we make street addresses 6
+attributes (number/street/city/state/zip/country), does Alice actually
+have an attribute =number = 123= herself?  It would have to be
+=home-street-number= or something. She might have a business address or
+even more than one home address. Without some kind of key (to an
+entity), this gets difficult. If we just link two sets of address
+attributes to Alice, how do we know which are which (we might mix up
+which house number goes with which street). Not being able to refer to
+entities directly in this schema may prove too difficult to
+overcome. We intend for the address of her house and the address of
+her mother's house to be the same "thing" but we're deliberately not
+saying whether anything is the "same thing" - they just share
+attributes.
+
+How do we say "Alice's home's state"? Is this different from 1984's
+author's birthdate? Let's map it out a bit
+
+
+| AttrA  |  ValA | AttrB         | ValB            |
+|--------+-------+---------------+-----------------|
+| name   | Alice | born          | 1970            |
+| name   | Alice | height        | 160             |
+| name   | Alice | home          | [-80.01, 31.12] |
+| number |   123 | street        | Main St         |
+| number |   123 | city          | Springfield     |
+| number |   123 | state         | NT              |
+| number |   123 | country       | USA             |
+| number |   123 | location      | [-80.01, 31.12] |
+
+Here, we do need some kind of link between the "house" entity and
+"Alice" - in this case from the =home= to =location=. However it's not
+clear this kind of trick will always work, but in theory any value
+will work, even if you don't know the location. As long as you are
+sure that's alice's address, you can insert any unique location and be
+able to query her address this way.
+
+While it's certainly possible to include id attributes to facilitate
+linking, the question is whether we want to use that in an
+attribute-only database.
+
+Can we really get all the data we want just from attributes without
+referring to entities? If we want "the books titles written by
+orwell", what is 'orwell'? It could be a string (his name), but maybe
+that's not enough for uniqueness. Maybe it's
+
+#+begin_src json
+  {:name "George Orwell", dob: "1/1/1905"} 
+#+end_src
+
+So then when we want to refer to a book's author, we could theoretically do:
+
+#+begin_src kcats
+  [["name" "1984" "author-name" "George Orwell"]
+   ["name" "1984" "author-created-at" "1/1/1905"]]
+#+end_src
+
+We could perhaps even namespace the keys
+#+begin_src kcats
+  [["name" "1984" "author.name" "George Orwell"]
+   ["name" "1984" "author.created-at" "1/1/1905"]]
+#+end_src
+
+Ultimately we need to reach all the attributes of Orwell just given
+the string "1984" and knowing which attributes lead there, even if
+there's more than one potential match for "Orwell". How do we
+differentiate "the orwell who wrote 1984" from other Orwells?
+
+When we have explicit entities, we can point to one. If we don't, are
+we doomed to adding every attribute from every downstream link, eg
+"author.address.zipcode"?
+
+It seems like the attribute linking model works well when every link
+between distinct items is just a single link. But when multiple links
+are required it gets ugly fast. However maybe it's still tractable:
+
+#+begin_src kcats
+  [["name" "1984" "author.name" "George Orwell"]
+   ["name" "1984" "author.created-at" "1/1/1905"]
+   ["name" "George Orwell" "zip" "11111"]
+   ["created-at" "1/1/1905" "zip" "11111"]
+   ["name" "George Orwell" "created-at" "1/1/1905"]
+  ]
+#+end_src
+
+But this could potentially fail too - if we wanted to find out "author
+of 1984's zip code" in theory we could write a query that would only
+match a zip that was pointed to by both attributes. However, there
+could still be another thing in the db (say a cat) whose name is
+"George Orwell" and located in zip 11111, and other thing created
+1/1/1905 that is also located in zip 11111 (say, a human named "Bob
+Parker"). Now, with that last row, we could rule out both of those
+imposters because they would not have that matching row. But we'd need
+to ensure we included that relation in our query.
+
+It gets increasingly difficult though, as the primary key gets to be
+more and more attributes. What if the personhood pk was name/birthday/cityofbirth?
+
+#+begin_src kcats
+  [["name" "1984" "author.name" "George Orwell"]
+   ["name" "1984" "author.created-at" "1/1/1905"]
+   ["name" "1984" "author.created-city" "New York"]
+
+   ["name" "George Orwell" "zip" "11111"]
+   ["created-at" "1/1/1905" "zip" "11111"]
+   ["created-city" "New York" "zip" "11111"]
+   ["name" "George Orwell" "created-at" "1/1/1905"]
+   ["name" "George Orwell" "created-city" "New York"]
+   ["created-at" "1/1/1905", "created-city" "New York"]
+  ]
+#+end_src
+
+If we just left it there as the first 7 rows, there could still be
+other distinct entities who all live in zip 11111 that aren't who
+we're really looking for. We may need the 8th and 9th rows too, so
+this seems to create an exponential explosion of required links when
+primary keys are multiple attributes.
+
+However admittedly we would not have to decide up front how many
+attributes are needed to uniquely identify a person. We could just use
+as many as are available.
+
+One solution is to just use uuids or similar, either as an id
+attribute or as an entity column. I'm somewhat partial to id attribute
+right now, because only objects whose pk isn't one of its attributes
+would need it. For example, the coordinates of a city. We could just
+as easily use it as the entity column, but the queries would look a
+bit nicer with it as an id attribute.
+Either this
+
+| entity        | attr  | val         |
+|---------------+-------+-------------|
+| uuid1         | name  | Bob         |
+| uuid1         | email | bob@bob.com |
+| 30.12, -66.23 | name  | Foo City    |
+
+vs
+
+| a1          | v1            | a2    | v2          |
+|-------------+---------------+-------+-------------|
+| id          | uuid1         | name  | Bob         |
+| id          | uuid1         | email | bob@bob.com |
+| coordinates | 30.12, -66.23 | name  | Foo City    |
+
+The latter does repeat the =id= field name a lot, but it also is more
+specific about naming the coordinates attribute. The latter might make
+querying slower though. Typical querying of entites with multiple PK
+attributes would go something like: pk-attrs -> uuids -> other
+attrs. To make lookups fast, should probably have indices for all the
+cols. Will have to look into how cozo handles large
+values. https://docs.cozodb.org/en/latest/stored.html#storing-large-values
+
+**** Metadata
+Can we have attributes of attributes?
+
+| AttrA     | ValA       | AttrB       | ValB                                                                                                                         |
+|-----------+------------+-------------+------------------------------------------------------------------------------------------------------------------------------|
+| attribute | name       | description | "The way humans identify the given entity, not necessarily unique"                                                           |
+| attribute | name       | encoding    | string                                                                                                                       |
+| attribute | created-at | description | "The time that an entity was created, born, or built"                                                                        |
+| attribute | created-at | encoding    | timestamp                                                                                                                    |
+| attribute | scripthash | description | "The hash of the identity verification script used to identify a given person, organization or automaton. Should be unique." |
+| attribute | scripthash | encoding    | bytes                                                                                                                        |
+
+Can we specify relationships like how a book and author are related?
+(author <-> name) - This might be difficult, esp the name. When we
+have unique identifiers (eg =scripthash=), we should use them, but we won't always know
+which one it will be.
+| AttrA     | ValA     | AttrB     | ValB    |
+|-----------+----------+-----------+---------|
+| attribute | name     | attribute | author  |
+| attribute | name     | attribute | CEO     |
+| attribute | name     | attribute | mother  |
+| attribute | location | attribute | home    |
+**** 
+** Networking
+
+*** PK -> network address (IP) lookup
+Distributed hash table, where each entry is the network location info
+for the given PK. (could include lots of info like DNS, and can also
+include addresses for multiple devices if the user is re-using the
+same key on more than one device)
+**** Design
+***** Setup
+Alice wants to send a message to Bob. She has Bob's master public key
+(given to her either by Bob directly or via some sort of introduction).
+***** Constraints
+In order for a message to reach Bob, and remain private, we have the
+following constraints:
+
++ The message must be encrypted to a (ephemeral) key that only Bob
+  has.
++ Bob does not have his master private key at hand, he's using a
+  working keypair signed (transitively) by his master key.
++ Alice must have Bob's network address for the message to reach Bob
+  in particular (assume it cannot be broadcast to everyone on the
+  internet).
+
+So Alice needs to query the DHT network for Bob's master public
+key PK_B. In response she should get:
+***** Response
++ Current network address for PK_B
+
+*** Relaying
+It would be nice if sending a message to a large group didn't require
+the sender to connect directly to all the peers. I'm not sure if
+bittorrent protocol (or something like it) would work here.
+
+*** Pull vs push
+When publishing content it's probably better that the subscribers ask
+for it rather than you trying to reach them. The bittorrent-like
+protocol should work.
+*** To build on i2p or a new network?
+I won't pretend I have any kind of expertise on mix networks, but I
+don't want to dismiss the possibility that we can do better than
+i2p/tor.
+
+I am skeptical of Tor because it's not trustless, even though it
+"works" as long as the Tor project organizers are honest. 
+
+I have heard that there are attacks on the totally distributed i2p
+that don't exist on Tor, but I don't know what they are.
+
+**** The ideal private network
+***** A listener on your internet connection gets nothing
+They cannot derive any information at all - not what you're
+saying/hearing, not who you're saying/hearing it to/from, not whether
+you're saying/hearing anything at all.
+
+The only way I can think of to do that is if the traffic entering and
+exiting your node was indistinguishable from random. That's tall order.
+
+To explore this, let's think of a tiny network of 3 participants
+(alice/bob/charlie) and Mallory who can see all the traffic between
+them. How could they route messages to each other such that Mallory
+cannot determine anything from either the contents, addressing data,
+timing, or anything else? And such that the participants cannot tell
+which underlying IP address belongs to the other two?
+
+First of all we have to assume that our participants are not always
+talking. So if we only send messages when people are actually talking,
+Mallory will know when people are not talking (if no packets are being
+broadcast, no one can possibly be sending or receiving messages). So
+that violates the requirements.
+
+What if packets were sent at random from each node to some fraction of
+the others (in our case, 100% because it's tiny).
+
+For example, Alice is sending 1 packet per second, all the
+time. Whether each packet goes to Bob or Charlie, is random. If Bob is
+chosen, and Alice has content that she wants Bob to get, it's bundled
+up and sent. Otherwise, dummy data is encrypted and sent.
+
+Mallory cannot tell who Alice is talking to, or if she's talking at
+all. If Alice isn't talking, she still sends 1 packet per second.
+
+This would cause some latency and throughput hits to Alice's
+connection but that seems to be unavoidable. Also, Bob would know
+Alice's IP address if it worked this way, which violates the
+requirements.
+
+In order to hide Alice's IP address from Bob, she would have to
+randomly route packets through Charlie, so that from Bob's point of
+view, half of the packets from Alice arrive from one IP address, and
+half from the other.
+
+So Alice would be sending at random:
+
++ to Bob direct
++ to Bob routed through Charlie
++ to Charlie direct
++ to Charlie routed through Bob
+
+Unfortunately this naive approach may not be good enough, it may be
+possible from timing analysis for Bob to get a good idea of which IP
+address belongs to Alice. For example, routing through Charlie should
+take longer (all else equal). It's not a certainty, but just leaking
+statistical likelihood is bad and violates the requirements.
+
+So one obvious problem with this model is that the throughput scales
+with the inverse of n (number of participants), assuming ALL other
+nodes are in everyone's anonymity set. If there were 100 nodes, you
+could only send a packet to your destination directly, 1/100 times.
+
+You could improve this by having packets routed one hop to the
+destination, then all the packets would eventually reach the
+destination and throughput is restored. However the problem there is
+what happens if 10 if those nodes are owned by Mallory?
+
+She'll see that a lot of packets are coming to her nodes from ip1, and
+destined for ip2, so ip1 is likely to be talking to ip2.
+
+Unless of course, Alice just fakes it when she's not really talking to
+Bob at all.
+
+This is starting to sound a lot like poker, where the node saves
+resources by bluffing. It keeps Mallory honest.
+
+So how would a node play this poker game on a large network, say 1000 nodds?
+
++ when idle route to random destinations (with randomized number of
+  hops). First hop doesn't have to be the set of all 1000 nodes. It
+  could be 10 nodes chosen at random, with 3 hops could plausibly
+  reach all 1000. 
+
+** UI workflows
+*** Contacts / Address Book
+**** Identify
+***** Description
+You have a public key and want to know more about who it might belong to.
+
+In the address book, an unidentified public key is shown as a hooded
+figure with the face obscured, with the intention to convey that we do
+not know who this party is.
+
+All unidentified keys are shown with the same avatar, on purpose. If
+you want to differentiate one unidentified key from another, you must
+identify one of them.
+
+Click on the obscured face area or the "Identify" link to begin.
+
+A list will be displayed of what is known about that identity from
+your web of trust. If any of your direct contacts (who you've
+authorized to identify keys) have names for this key, those are
+presented.
+
+The 2nd to last entry is the key's self-identification, if
+any. clicking this brings up a warning "Have you verified in person
+that this key really belongs to Subverse? if not, this could be an attacker
+pretending to be Foo. If Yes, type: VERIFIED to continue
+
+The last entry will be "I know who this is" where you can
+fill in a new contact card from scratch.
+
+Clicking one of those entries will bring up a new Contact form with
+any information we got already filled in.
+
+***** Examples:
+
+****** 9c1f8398f5a92eee44aee58d000a4dc1705f9c25e29683f7730215bc1274cff1
++ Alice Smith calls "Joe"
++ Bob Jones calls "Joe Bloggs"
++ Calls himself "Joe the Berserker"
+
+****** b801a6bd6f4dc2818c8fe86e417a340541008c69317f6265a20055f036587787
++ Alice Smith calls "Online Shopping"
++ Bob Jones calls "Amazon"
++ Google calls "Amazon"
++ Calls himself "Amazon"
+
+***** Possible optimizations
+If you already trust one or more contacts to identify other keys, and
+the trusted identifiers use the same name as the key presents for
+himself, automatically add the Contact with that name (assuming no
+conflicts).
+
+**** Meet (self-introduce)
+***** Description
+The presumption is that the two people exchange names face to face,
+and that when the digital identities are shared, they'll be be checked
+for accuracy.
+***** Technical challenge
+Exchange keys without establishing a direct network connection
+****** Possible method 1
+The users tap their phones together a few times, and the timings of
+the taps are recorded via accelerometer on the phones. Since they're
+tapping together, the timings should be identical on both. Use those
+timings as a lookup (or DH exchange) in a distributed table to match
+the two together.
+
+Then when a match is found, both devices can get each other's network
+address and connect directly. A random number/image is displayed
+on-screen to both users, so they can verify they've connected to each
+other, and not an attacker who's capturing the timing info via video
+or audio surveillance.
+
+Might still be vulnerable to MITM, if the attacker can get both the
+timing info and occupy the network between the two parties trying to
+connect.
+****** Possible method 2
+QR code display/scan.
+****** Literature
+[[https://www.cylab.cmu.edu/_files/pdfs/tech_reports/CMUCyLab11021.pdf][safeslinger]]
+*** Browser
+**** Identify
+***** Description
+Works similarly to Contact/Identify
+**** Passwords
+Password input fields are disabled by default when the site is not
+identified (anti-phishing).
+
+Sites that use this protocol natively shouldn't ask for passwords
+anyway (since they'll be able to identify you using the same protocol)
+**** Legacy websites
+How to identify if there is no persistent public key? Could possibly
+use ssl key even though those do change periodically. The client would
+have to re-identify the site each time it changed its key.
+** Identify all the things
+Map from human-meaningless to human-meaningful (and back)
+
+Maybe call it "universal address book". It will unify what is today
+done very piecemeal.
+
+*** Things that we want identified
+**** Pubkeys
+obviously. Who holds the corresponding privkey?
+**** A URL
+What content is at that URL? For example a link to a bug tracker or
+support ticket system. The url has the host and a ticket number in
+it. You might want an address book entry if you're the person
+reporting the issue or the person fixing it.
+**** Cryptocurrency address
+Who paid me? Who did I pay?
+**** A hash
+What content is this the hash of?
+**** A street address
+Who or what is at that address?
+***
+*** Ad hoc addressbooks we can replace
+**** Browser bookmarks
+**** Crypto wallet address labeling
+**** Actual address book or "Contacts" apps
+**** Git branches and tags
+How would this work? Would git binary implement a protocol to share
+addressbook entries, that all happened to map hash<->branch/tag ? Git
+has its own networking methods.
+**** Functions? Programs?
+*** What exactly does it provide?
+**** Is it a service that listens on a network port?
+It could be. Sharing of addressbook entries is a great feature, but it
+would have to be done carefully - only allowing remote access by
+authorized parties.
+
+Might be better to make it a push model - browser bookmarks are not
+available over the network for good reason. The default is to remain
+private, if you want to share, you explicitly share.
+
+However there is a good use case for "make public" and allowing
+network connections to fetch it.
+
+***** What kinds of requests?
+Since the human-readable names are not universal, I would expect the
+primary use case to be putting the non-readable in the request and
+getting a response with name and other info.
+
+However,
+
+*** Does it make sense to also 'introduce all the things'?
+How would you communicate to someone which other protocol you wish to
+use to communicate with them, in a decentralized way? You can't just
+say "bitcoin" or "http" because those words might mean different
+things to different people. But protocols don't have public keys, and
+it's not even possible to prove that software perfectly implements a
+protocol.
+
+A message could say something like, "'Bitcoin' is what i call the
+protocol implemented by the software at x network location, whose
+source hashes to y." The problem there is, there may be lots of
+versions of that software that implement the same protocol. And even
+then, it's possible for a bug to cause two versions to actually not be
+the same protocol, even if they were intended to be.
+
+A curated list of hashes that are known to be software that speak the
+same protocol, might be a good way to identify the protocol. Or if
+there's a spec for the protocol, that might be sufficient- leave the
+decision about what implementation to use for a different introduction?
+
+Or maybe an introduction should just pick an implementation and the
+introducee can switch to a different implementation later, if he
+chooses.
+
+The difficulty here is that it's not possible to capture the essence
+of the behavior - the same thing goes for programs or functions. How
+would you introduce someone to the quicksort function, when the intent
+is for you to pass your trust of that function (to sort things in n
+log n time) to someone else?
+** Data schema
+I've been considering storing "facts" along with who asserted them:
+
+| Who (subject) | entity (object) | attribute   | value |
+|---------------+-----------------+-------------+-------|
+| Bob           | Alice           | age         | 35    |
+| Me            | Bob             | trust-level | high  |
+|               |                 |             |       |
+
+With these two facts, we can ask the database what Alice's age is and
+be confident that the answer is "35". Note that Bob merely asserting
+or making an attestation to it, is not enough. We have to have reason
+to believe Bob's assertion.
+** Relationship lifecycle
+*** Meet
+**** Introduce
+***** Mutual in Meatspace
+Tapping phones together (ideally) or scanning qr code exchanges
+self-identify info. 
+***** Pull Online
+Browsing public posts (in a forum, blog etc) of an unidentified
+person, you can add their self-identifying info to your addressbook
+(modifying whatever you want). That will change the displayed name
+from a pubkey hash (or a robohash or just an anonymous icon) to an
+actual name.
+***** Paid Push Online
+You can accept interruptions to accept someone into your addressbook,
+for a fee. You set the minimum fee. For example, $5 paid by bitcoin
+lightning network.
+**** Exchange 
+***** Text Messages
+***** Fora
+Decentralized fora are difficult - when each person has a different
+view of who's participating, how do you display that?
+
+Let's say there are 3 people in the conversation, Alice, Bob,
+Charlie. Alice follows Bob and Charlie and vice versa (but Bob and
+Charlie are unknown to each other).
+
+Alice: I like broccoli
+Bob: I hate it, it causes cancer.
+Charlie: So do I
+Alice: What? it doesn't cause cancer!
+
+In this case, Charlie sees Alice's last message but not the message
+she's responding to. If we think of the thread as a tree structure, we
+can just lop off any nodes sent by someone unknown to us, and then we
+won't see any replies even if they're from someone we know. Or we can
+show the whole tree. Or we can show the unknown nodes as collapsed and
+let the user manually open them.
+
+I lean toward the conservative - don't show anything from unknown
+users. If Alice wants Charlie to see her convo with Bob, she can
+explicitly recommend his content. If Charlie accepts, Bob's nodes will
+appear.
+
+Is this a good model for ALL conversations? Obviously, just two people
+is a very simple case where the connection must be mutual or else no
+convo can take place.
+
+Can the entire communication history of the world be modeled this way?
+
+A tree might be insufficient, graph perhaps?
+
+Do we even want a "public" forum? If not, how do we handle people who
+are invited in the middle of a conversation? In "real life" we have to
+re-explain what was said to catch people up. The digital equivalent
+might be unlocking a particular tree node (and its children) so they
+can catch up.
+
+How this would work with encryption and deniability, though, I have no
+idea. You wouldn't want to be having a private convo and say something
+you don't want Alice to hear, and then have one of the participants
+invite Alice and give her access to what you said. When you sign a
+message it should probably be for "their" eyes only (whoever you
+believe your audience is).
+***** Money
+***** Media
+** Database and API access
+Given that APIs don't have requests, just arbitrary programs for the
+peer to execute on your behalf, what do databases look like and how do
+we prevent untrusted peers from corrupting our data?
+
+At a high level perhaps we can say that data is only assertions and
+untrusted peers can only claim things, not change our view of the
+truth.
+
+Let's start with an example that has state: a reservation app. Alice
+has a bicycle that she rents out for $5/hr. We want her to have an API
+that allows people to reserve the bike (presumably paying a deposit).
+
+How do we implement this API without reverting to typical
+pre-specified endpoints?
+
+Perhaps a model that fits subverse better would be where everything is
+a "weave" of some set of streams. Each stream consists of pieces of
+data and the 'weave' is a program that reads that data and does things
+with it. The only thing missing then is introductions - that's how an
+application would know to incorporate another stream. Streams with
+invalid data would be ignored. Locally there's a db but users don't
+have any access.
+
+I think this is a good model for subverse apps but not to help build
+subverse - for example how do we make a DHT for sharing key
+revocations? Without that we can't authenticate any content so there's
+no stream sharing, so we can't make a DHT api out of that high level
+construct. 
+
+Back to the reservation app- Alice gets introduced to Bob and
+Charlie. Bob's stream to Alice would contain:
+#+begin_src kcats
+  [[type reservation-request]
+   [resource-id #b64 "abcdabcd"]
+   [start-time 123123123]
+   [end-time 124124124]]
+#+end_src
+
+When Alice sees that she adds this to her reply stream:
+
+#+begin_src kcats
+  [[type invoice]
+   [network lightning]
+   [data #b64 "abcddefghigh..."]]
+#+end_src
+
+Bob sees this and pays the invoice via lightning. If he does it within
+the required time he gets the bike reservation and alice updates her
+local db to put bob's id for the time he requested. If he doesn't pay
+or there's anything else wrong with Bob's request Alice's app just
+ignores it.
+
+On success Alice replies:
+
+#+begin_src kcats
+  [[type reservation]
+   [resource-id #b64 "abcdabcd"]
+   [start-time 123123123]
+   [end-time 124124124]]
+#+end_src
+(or perhaps she doesn't need to show all those fields again, Bob could
+put an id on his request and Alice could just refer to it). Note also
+that one of the streams Alice's app must consume is from her local
+lightning node, it needs to stream which invoices have been paid.
+
+When Bob shows up to collect the bike, he need only identify himself
+and Alice's app can see it's his reserve time and release the bike.
+** Trust
+Previously I'd run into the problem of defining "trust". I trust Bob,
+but to do what? It's not a one dimensional.
+
+An idea I just had is that maybe script can determine what trust
+means. Perhaps part of the lock is a value that describes what action
+is being taken. But that what makes a key work in that lock but not an
+otherwise identical lock (with a different action)?
+
+And who defines the actions?
+
+Let's go through a scenario with some arbitrary action: modify a
+contact whose address in France.
+
+perhaps since we already have templating we could define a program
+template and then later figure out if the action matches that template?
+
+That would involve a destructuring 'match' in kcats which currently
+does not exist, but writing one should not be terribly difficult.
+
+So let's say it existed. What would the lock look like?
+
+#+begin_src kcats
+  ;; a program should fit this template
+  [[] ;; db query
+
+  ]
+#+end_src
+
+wait. The overall design of subverse is composition of immutable
+streams so I'm not sure a permission system applies. The db is
+immutable, essentially, no one updates anything really.
+
+But we do need to essentially give permission to message us. Are we
+really giving permission or just changing our db query? I guess you
+can think of it either way.
+
+What if we wanted a deeper permission, like parental control? I'm
+guessing the only way to do parental control is to have the kid's
+master key controlled by the parent. Then the parent delegates to the
+kid's key but it's revokable. But how would the parent say, deny the
+kid permission to receive messages from anyone new?
+
+What does the permission to talk look like? Being in the address book
+is a close proxy i guess, so we could make the address book actually a
+stream from the parent. Or even the whole public key stream that is
+the root of all the other streams for the kid. Then when the kid turns
+18 or whatever age, the parent just gives the kid the keys and that's
+it. Protecting keys from someone who lives in your house might be
+tricky though.
+
+I don't think i've got a very good handle on what the mechanism is. I
+think it's clear the pk root stream is the basis for what keys are
+revoked and what streams we download. I'm thinking of something
+Model/View/Controller like. But instead it's Source
+Streams/Weaver/Output Streams. And then what, we just make the UI a
+list of output streams? That doesn't address permissions though,
+because you can always just pick an arbitrary output stream and bypass
+eveything.
+
+Maybe there needs to be a concept of a root program too, and maybe it
+selects streams or something. I think this is probably the way to go,
+a root program that authenticates other programs. Make sure to
+implement revocation as well, probably (in the case of parental
+controls) added to the parents' stream (note: the kid disconnecting
+from the internet to avoid receiving the revocation is a possible
+problem but I am pretty sure that issue is present in all existing
+systems also).

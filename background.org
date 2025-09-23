@@ -1,0 +1,340 @@
+* Background
+** About Identity
+*** Overview
+In order to know who a message is from, we need a way to for the
+message to "prove" it comes from a particular name. Humans understand
+*names*, not cryptographic keys. However names are also personal - the
+name you give to someone might not be the name anyone else gives them
+(even themselves).
+
+So let's say Alice wants to know when a message is from someone she
+calls "Bob". She sets up a programmatic "lock", that will ingest a
+message as data, process it, and if it is from Bob, it will return
+"Bob", otherwise return =nothing= (meaning, "I don't know who it's from").
+
+*Note maybe it won't return "Bob", it could just return =true= and the
+actual name associated with the lock won't be part of the lock program
+itself, but rather somewhere outside it (whatever application is
+responsible for executing the program, would have a mapping of names
+to locks). Then the lock program can just be a predicate.
+
+How can it tell who the message is really from? The basic mechanism is
+digital signatures. In order for the "lock" program to process it
+correctly, the message will need to include (for example):
+
++ The message content
++ a digital signature 
+
+The program will already contain the public key Alice expects Bob to
+use, and it will verify the signature on that message. If it verifies,
+it returns "Bob", otherwise, =nothing=.
+
+These scripts can get more complex than "check if the signature is
+valid for pk_x". It could instead require:
+
++ a message delegating the signing from key x to key y
++ the signature by key x
++ the message content
++ the signature with key y
+
+Then the lock would do the following:
+
++ Put all known revocations on the stack and check to see if x is in
+  the list. if not, continue
++ Do the same check for y
++ Check the signature on the delegation message, if good, continue
++ Check the sig on the message content, if good, return Bob
++ otherwise return =nothing=.
+
+Then if Mallory steals Bob's key y, but Bob realizes this, he can send
+this to alice:
+
++ Message content "I lost control of my key y, don't accept it
+  anymore"
++ signature by key x
+
+When alice receives this, she adds y to her list of stolen (and
+therefore useless) keys. 
+
+Let's say after that, Mallory tries to impersonate Bob to
+Alice. Alice's lock will find key y in the revocation list, and the
+program returns =nothing=.
+
+Now let's say Bob loses control of key x. He can revoke that too, but
+that means he's out of cryptographic methods to identify himself to
+Alice. He'll have to perhaps meet Alice in person (or maybe a phone
+call) to tell her a new key so she can update her lock that grants
+access to the name "Bob".
+
+Now maybe Alice decides she doesn't want to call "Bob" "Bob" anymore,
+she wants to call him "Bob Jones". She can just update the name on the
+lock program, so that it returns "Bob Jones" instead of "Bob".
+
+Generally not *every* message Bob sends is going to require this
+cryptographic proof. The network will provide some guarantees, for
+example, that messages coming from a particular network source are
+protected with temporary crypto keys and we can trust that if the
+first message proves it's bob, the next one from the same source must
+also be bob. It's only when Bob moves to a new place on the network
+that he needs to re-prove himself. So in general the first message
+from any network source will be an id proof, and then after that just
+contents.
+
+*** A story
+You're walking down the street, and a stranger passing by calls your
+name and stops you. "Hey! It's been a long time, how are you?"
+
+You stare blankly at him for a second, since you have no idea who this
+man is. "It's me, Stan! Sorry, I forget that people don't recognize
+me. I was in an auto accident last year, and I had to have facial
+reconstruction. I've also lost about 50kg since the last time you saw
+me!"
+
+You remember Stan, of course, your good friend you haven't heard from
+in a while. But you really cannot tell if this man is him or not.
+
+He says, "Listen, I'm in kind of a jam here, I lost my wallet and ..."
+and goes on about his misfortune. Finally he says, "so would you mind
+lending me fifty pounds?"
+
+"Well, ok," you say. "Hey, do you remember that time we went to your
+cousin's beach house? That was a fun time."
+
+"Yeah it was!" the man says, "My cousin Earl's house in Dune
+Beach. That had to be what, four years ago?"
+
+"Sounds about right," you say as you hand him the 50 pounds. "You're a
+lifesaver! I've got your email, I'll be in touch to return the
+money. Let's grab dinner next week!"
+
+"Nice to see you Stan!"
+*** Epilogue
+What just happened was a case of a failed identification, and then
+using a second method, which worked.
+
+Normally we identify people in person by their physical
+characterisitics - their face, voice, etc. This is a fairly reliable
+method, because a physical body with certain characteristics is
+difficult to copy. However this method can fail - if the original
+characteristics are lost (as in an auto accident), that identification
+method doesn't work anymore.
+
+So we have other methods of being sure of a person's identity. In this
+case, we asked some personal details that an impostor would be very
+unlikely to know. We used a shared "secret".
+
+This is something we do without even thinking about it - identify
+people by their physical appearance, and if that fails, fall back to
+shared secrets. This is, in a sense, a small program, a script.
+
+We actually have these scripts in our heads for lots of other things.
+
+*** First cut About Identity
+
+Identity is the continuity of a person or thing over time. Even though
+he/she/it changes, we know it's still the same person or thing.
+
+Let's do some examples (starting with everyday identifications and
+then get more abstract).
+
+1. A family member, say a brother. You know your brother when you see
+   him, even though he might have different clothes or hair than the
+   last time. Even though he looks nothing like he did as a small
+   child, you can easily distinguish him from anyone else.
+
+2. A set of identical twins. The normal cues you use for identity tend
+   not to work. Their face, voice, etc are the same. You may have to
+   rely on shorter term phenomena like hairstyle. It gets especially
+   difficult if the twins set out to deliberately trick you.
+
+3. A company. How do you know you're talking to say, your cable
+   company (or a person authorized to represent the company?) What
+   happens after a merger? Still the same company? What if it gets new
+   management? Is the identity the brand name or the people behind the
+   company? Or something else?
+
+5. An online username. If you chat with "Gandalf", is he the same
+   real life person you chatted with last time under that name? How do
+   you know? If the account is the administrator of a forum, does it
+   matter if the real person behind the account changes over time?
+
+4. A computer file. If you write up your resume, is the updated
+   version the same file as the previous version? Is it the same just
+   like your brother is the same person even though he has a new
+   haircut? What if you rewrote your resume completely, so that it has
+   nothing in common with the old version?
+
+The point here is that there are no universal answers to these
+questions. Identity is not inherent in the person or thing, it's a
+tool for people who interact with them. And that tool can be
+legitimately used in many different ways.
+
+Identity is a set of instructions for determining "is this the same
+person/thing", resulting a yes/no answer. In computer science, this is
+called a "predicate". You automatically choose these instructions for
+everything you interact with. Of course there are some common methods,
+you don't normally just make up arbitrary requirements.
+
+For people, we generally start with appearance and other physical
+attributes. We recognize faces and voices. But let's say your old
+friend lost a lot of weight or had to have facial reconstruction, and
+you don't recognize him physically. How can you be sure it's really
+him in this new-looking physical form? You can ask questions only he
+would know the answer to.
+
+Quite often, identity involves memory. What makes a person or thing
+unique is that they know things that others don't.
+
+Imagine if your friend who suddenly looked different claimed to have
+forgotten your entire friendship - your shared history. He would be
+indistinguishable from an impostor, wouldn't he? If he took a DNA test
+to prove physical continuity, would that even matter given he had no
+memory of your friendship? Would you want to continue to be friends?
+
+So in this sense identity and unique knowledge are closely related. We
+can perhaps refer to this unique knowledge as "secrets". You might not
+think of your high school spring break trip with your friend as a
+"secret", but it is something anyone else is very unlikely to know
+about, and so you and your friend can use it to identify each other
+(either in person or online).
+
+**** Secrets
+What makes a strong secret?
+** Blog posts
+*** A name by any other name 
+What's in an internet name?
+
+What does it mean to us when we see "bbc.co.uk" or "amazon.com" in a
+browser address bar? Or when we see a social media post under the
+name "shadowDuck1234"? Why are they there?
+
+Before we answer that, let's talk about what a name is in the first
+place. We use names primarily as shorthand to express continuity. It's
+a lot easier to say "Roger Federer" than "The Swiss tennis player
+who's won a bunch of tournaments". 
+
+Names are not always universally agreed upon. While nearly everyone
+thinks of the tennis player and not some other "Roger Federer", each
+person has "Mom" in their address book, and it's millions of different
+"Mom"s.
+
+Computers don't really care about names. In order to tell people
+apart, they could just as easily assign them ID numbers, it works just
+as well. In fact, this is what computers do - you might log into an
+account with your username, but that's just because it's easier for
+*you* to remember. To the computer managing your account, you are a
+number in a database.
+
+So this brings us to an important insight: Names are for brains, not
+machines. Humans need to use names to refer to people and things,
+machines don't. Machines are taught how to deal with names because the
+machines need to communicate with humans.
+
+How do computers deal with names today? Well, it's a bit of a mixed
+bag. The name "amazon.com" in your browser is meant to be universal,
+but a website username "shadowDuck1234" is not - each website has a
+different set of users, and "shadowDuck1234" on one site might not be
+the same person as that username on another site.
+
+Let's talk about the universal names first - those come from the
+[[https://en.wikipedia.org/wiki/Domain_Name_System][Domain Name System]] or DNS. This system was conceived fairly early on
+in internet history, in the 1980's. This was long before the internet
+became popular and began to operate high-value systems. 
+
+The idea is you claim a name, and you get exclusive rights to
+it. Anytime someone sends messages to that name, you receive
+them. That was all well and good when the internet was largely an
+academic project, and there was very little to be gained from
+attacking it. Today, however, there are severe flaws in this system
+that are regularly exploited by scammers. Those exploits are called
+"Phishing".
+
+Phishing is taking advantage of naming confusion. The victim receives
+an email that looks like it's from his bank, but it's not. It includes
+a link that looks like it's for the bank website, but it's not. It is
+just a similar looking name. Some people don't notice the difference -
+the attacker deliberately set up his website to look the same as the
+bank's. Then the victim gives away his secrets to the attacker because
+he thinks he's talking to the bank. Then the attacker uses those
+secrets to steal money from the victim.
+
+The solution to phishing is not some technical detail or hurdle. The
+problem is inherent to universal names. Remember, "names are for
+brains". Brains just aren't good at telling similar names
+apart. Was it "jillfashionphoto.com" or "jillfashionfoto.com" or
+"jill-fashion-foto.com" or "jillfashionphoto.org"? Most people won't
+remember the distinction. Attackers can simply occupy common
+variations and masquerade as someone else. 
+
+The most common recommendation to avoid phishing is "use a bookmark" -
+in other words, remove the universality! Your bookmarks listing is a
+listing of page titles, which are not unique. However among the sites
+you personally visit, they might be. So you can bookmark
+"jillfashionfoto.com" as "Jill's Fashion Photography" even though the
+latter is not a universal name. And it works great! No one can phish
+you because you always reach Jill via your bookmark, and you never
+need to remember her exact Domain Name again.
+
+The conclusion I would like you to take away from this is that
+universal names are irretrievably broken, and that DNS should be
+abandoned.
+
+To reinforce this argument, I'd like to talk about why universal names
+were appealing in the first place. In the 1980's when DNS was
+invented, the internet was not an adversarial environment. Nobody had
+a smartphone in their pocket. So it's not a surprise that the
+engineers chose universal human-meaningful names. Their advantage
+is that humans can remember them, and later use them to
+communicate. Back then if you misremembered a name, you would know
+it, and no harm done. 
+
+Things have changed. Today, not only is phishing very real and
+sophisticated, we don't really need to memorize names
+anymore. Smartphones are ubiquitous. Instead of your friend telling
+you the domain name of a site they want you to visit, they just text
+it to you. You don't need to know the name, all that matters is that
+you're sure the text came from your friend. 
+
+Names are for brains, but our brains aren't using them!
+
+It's time to get rid of the names our brains aren't using.
+*** The dangers of internet promiscuity 
+We are promiscuous. We read content on the internet every day, having
+no idea where it came from, or what the true motive was for creating
+it.
+
+It doesn't always hurt us. A funny video or meme is fairly benign -
+it's safe to assume the motive for producing it was just the
+satisfaction of seeing a creation go viral. It doesn't *always* hurt
+us, but usually it does.
+
+We are waking up to reality now, that powerful interests are
+exploiting our promiscuity. Fake news assaults our social media
+feeds. We're inundated with content specially crafted to manipulate
+our emotions and influence us to serve someone else's interests,
+instead of our own.
+
+Who creates this content? We have no idea, it's been shared and
+reshared so many times, the origin is completely lost. However it's
+safe to assume that powerful interests are better able to get content
+in front of our eyeballs than anyone else. They don't put their own
+name on it, they create content designed to make us angry so that
+we'll spread it ourselves. They'll pretend to be someone in our social
+or political circle so that we'll be less skeptical. Corporate
+conglomerates, media, tech companies, political groups, governments,
+they're all playing this game. In fact, social media apps themselves
+are also specially crafted to influence us. Have you noticed that
+Facebook is a platform for people to make their life appear more
+glamorous than it really is? That is not an accident. It is a tool of
+mass influence and control, designed to set us against each other in a
+crazy game of "who can destroy their future the most, to impress their
+friends today". We've been injecting it directly into our brain, by
+the gigabyte.
+
+We are realizing now that we've been tricked, but we don't know how to
+stop. Social media is our only lifeline to many of our friends now. We
+can't just turn it off. Can we?
+
+Yes, we can. Before we get to the "how", let's go on a journey of what
+life would be like when we've freed ourselves.
+
