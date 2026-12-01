@@ -1,0 +1,7 @@
+[target.aarch64-linux-android]
+ar = "/home/v/Android/Sdk/ndk/28.0.12433566/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+linker = "/home/v/Android/Sdk/ndk/28.0.12433566/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
+
+[target.x86_64-linux-android]
+ar = "/home/v/Android/Sdk/ndk/28.0.12433566/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+linker = "/home/v/Android/Sdk/ndk/28.0.12433566/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android35-clang"

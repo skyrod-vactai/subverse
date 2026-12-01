@@ -1,0 +1,198 @@
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct HostNetworkState {
+    pub online: bool,
+    pub metered: bool,
+    pub saver: bool,
+    /// `"wifi"`, `"cellular"`, `"wired"`, `"other"`, or `None` when offline.
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct HostPowerState {
+    /// `"battery"`, `"ac"`, or `"unknown"`.
+    pub source: String,
+    pub level: Option<i64>,
+    pub charging: bool,
+    pub saver: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum NodeEvent {
+    StackChanged { depth: u32 },
+    ConversationUpdated { chat_id: String },
+    NetworkChanged { state: HostNetworkState },
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct StackPill {
+    pub index: u32,
+    pub type_name: String,
+    pub type_hue: u16,
+    pub summary: String,
+    pub is_container: bool,
+    pub is_append_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CollectionMode {
+    List,
+    Grid,
+    Table,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SubstreamEntry {
+    pub stream_id: String,
+    pub title: String,
+    pub author: String,
+    pub size_bytes: u64,
+    pub reshare_allowed: bool,
+    pub include_key: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct UiField {
+    pub key: String,
+    pub value_node: u32,
+}
+
+/// Fixed native leaf primitives + smart structural containers (`AssociationCard` & `CollectionView`).
+/// Child references are arena indices into `UiTree.nodes` so arbitrary nesting crosses FFI cleanly.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum UiKind {
+    Text {
+        value: String,
+        monospace: bool,
+    },
+    Number {
+        value: String,
+    },
+    Bool {
+        value: bool,
+    },
+    Money {
+        amount_display: String,
+        currency: String,
+        sats: Option<u64>,
+    },
+    Timestamp {
+        epoch_ms: i64,
+        display: String,
+    },
+    Image {
+        stream_id: String,
+        alt: String,
+        size_bytes: Option<u64>,
+        author: Option<String>,
+        reshare_allowed: bool,
+    },
+    Audio {
+        stream_id: String,
+        title: String,
+        duration_secs: Option<u32>,
+    },
+    Video {
+        stream_id: String,
+        title: String,
+        duration_secs: Option<u32>,
+    },
+    Location {
+        lat: Option<f64>,
+        lon: Option<f64>,
+        address: String,
+    },
+    Invoice {
+        invoice_id: String,
+        bolt11: String,
+        fiat_display: String,
+        sats: u64,
+        memo: String,
+        shipping_address: Option<String>,
+        paid: bool,
+    },
+    StreamView {
+        stream_id: String,
+        title: String,
+        total_bytes: u64,
+        substreams: Vec<SubstreamEntry>,
+    },
+    PipeView {
+        label: String,
+        direction: String,
+        hint: String,
+    },
+    Program {
+        code: String,
+    },
+    AssociationCard {
+        type_label: Option<String>,
+        title: Option<String>,
+        metric_node: Option<u32>,
+        media_node: Option<u32>,
+        description: Option<String>,
+        fields: Vec<UiField>,
+    },
+    CollectionView {
+        default_mode: CollectionMode,
+        supports_table: bool,
+        table_columns: Vec<String>,
+        items: Vec<u32>,
+    },
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct UiNode {
+    pub id: u32,
+    pub kind: UiKind,
+    /// Handle into `SubverseNode`'s raw `kcats::Item` registry so pressing `+` pushes raw domain data.
+    pub item_handle: Option<String>,
+    pub on_stack: bool,
+    pub sealed_in_tos_stream: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct UiTree {
+    pub root: u32,
+    pub nodes: Vec<UiNode>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SuggestedWord {
+    pub word: String,
+    pub label: String,
+    pub doc: Option<String>,
+    pub is_primary: bool,
+    pub is_peer_word: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TimelineMessage {
+    pub id: String,
+    pub sender_label: String,
+    pub from_me: bool,
+    pub is_system: bool,
+    pub content: UiTree,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ConversationSummary {
+    pub chat_id: String,
+    pub display_name: String,
+    pub avatar_glyph: String,
+    pub is_anonymous: bool,
+    pub provenance: String,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct HistoryEntry {
+    pub action_label: String,
+    pub kcats_source: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct EvalOutcome {
+    pub ok: bool,
+    pub error_message: Option<String>,
+    pub stack_depth: u32,
+}

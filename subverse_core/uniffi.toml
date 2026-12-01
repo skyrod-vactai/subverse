@@ -1,0 +1,3 @@
+[bindings.kotlin]
+package_name = "org.skyrod.subverse.ffi"
+cdylib_name = "subverse_core"
