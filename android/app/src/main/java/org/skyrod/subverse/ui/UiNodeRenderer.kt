@@ -58,8 +58,6 @@ import org.skyrod.subverse.ffi.UiKind
 import org.skyrod.subverse.ffi.UiNode
 import org.skyrod.subverse.ffi.UiTree
 
-private val AccentBlue = Color(0xFF2563EB)
-
 @Composable
 fun UiTreeView(
     tree: UiTree,
@@ -88,6 +86,7 @@ fun UiNodeView(
     onPayInvoice: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val accentColor = MaterialTheme.colorScheme.primary
     when (val k = node.kind) {
         is UiKind.Text -> {
             Text(
@@ -141,7 +140,7 @@ fun UiNodeView(
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(
                     1.dp,
-                    if (node.onStack || node.sealedInTosStream) AccentBlue else MaterialTheme.colorScheme.outlineVariant
+                    if (node.onStack || node.sealedInTosStream) accentColor else MaterialTheme.colorScheme.outlineVariant
                 ),
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                 modifier = modifier.fillMaxWidth()
@@ -160,13 +159,13 @@ fun UiNodeView(
                             modifier = Modifier
                                 .size(40.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(AccentBlue.copy(alpha = 0.16f)),
+                                .background(accentColor.copy(alpha = 0.16f)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 Icons.Default.Image,
                                 contentDescription = k.alt,
-                                tint = AccentBlue,
+                                tint = accentColor,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
@@ -215,7 +214,7 @@ fun UiNodeView(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Default.AudioFile, contentDescription = null, tint = AccentBlue)
+                    Icon(Icons.Default.AudioFile, contentDescription = null, tint = accentColor)
                     Text(
                         text = k.title,
                         style = MaterialTheme.typography.bodyMedium,
@@ -237,7 +236,7 @@ fun UiNodeView(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = AccentBlue)
+                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = accentColor)
                     Text(text = k.title, style = MaterialTheme.typography.bodyMedium)
                 }
             }
@@ -258,7 +257,7 @@ fun UiNodeView(
                     Icon(
                         Icons.Default.Place,
                         contentDescription = "Location",
-                        tint = AccentBlue,
+                        tint = accentColor,
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
@@ -304,8 +303,8 @@ fun UiNodeView(
         is UiKind.PipeView -> {
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.5f)),
-                color = AccentBlue.copy(alpha = 0.08f),
+                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f)),
+                color = accentColor.copy(alpha = 0.08f),
                 modifier = modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -326,7 +325,7 @@ fun UiNodeView(
         is UiKind.StreamView -> {
             Card(
                 shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.5.dp, AccentBlue.copy(alpha = 0.7f)),
+                border = BorderStroke(1.5.dp, accentColor.copy(alpha = 0.7f)),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 modifier = modifier.fillMaxWidth()
             ) {
@@ -336,11 +335,21 @@ fun UiNodeView(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = k.title,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = k.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            if (k.streamId.isNotBlank()) {
+                                Text(
+                                    text = "id: ${k.streamId.take(12)}…",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                         val mb = String.format("%.1f MB", k.totalBytes.toDouble() / 1_000_000.0)
                         Text(
                             text = "Append-only · ${k.substreams.size} items · $mb",
@@ -404,7 +413,7 @@ fun UiNodeView(
                 shape = RoundedCornerShape(16.dp),
                 border = BorderStroke(
                     1.5.dp,
-                    if (k.paid) MaterialTheme.colorScheme.outlineVariant else AccentBlue
+                    if (k.paid) MaterialTheme.colorScheme.outlineVariant else accentColor
                 ),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 modifier = modifier.fillMaxWidth()
@@ -422,12 +431,12 @@ fun UiNodeView(
                         )
                         Surface(
                             shape = CircleShape,
-                            color = if (k.paid) MaterialTheme.colorScheme.surfaceVariant else AccentBlue.copy(alpha = 0.15f)
+                            color = if (k.paid) MaterialTheme.colorScheme.surfaceVariant else accentColor.copy(alpha = 0.15f)
                         ) {
                             Text(
                                 text = if (k.paid) "Paid" else "Unpaid",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (k.paid) MaterialTheme.colorScheme.onSurfaceVariant else AccentBlue,
+                                color = if (k.paid) MaterialTheme.colorScheme.onSurfaceVariant else accentColor,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                             )
@@ -477,7 +486,7 @@ fun UiNodeView(
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(
                     1.dp,
-                    if (node.onStack) AccentBlue else MaterialTheme.colorScheme.outlineVariant
+                    if (node.onStack) accentColor else MaterialTheme.colorScheme.outlineVariant
                 ),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 modifier = modifier.fillMaxWidth()
@@ -504,7 +513,7 @@ fun UiNodeView(
                                     Icon(
                                         Icons.Default.Image,
                                         contentDescription = null,
-                                        tint = AccentBlue
+                                        tint = accentColor
                                     )
                                 }
                             }
@@ -772,6 +781,7 @@ fun PlusStackButton(
     sealedInStream: Boolean,
     onClick: () -> Unit
 ) {
+    val accentColor = MaterialTheme.colorScheme.primary
     if (sealedInStream) {
         Surface(
             shape = CircleShape,
@@ -796,18 +806,18 @@ fun PlusStackButton(
         shape = CircleShape,
         contentPadding = PaddingValues(0.dp),
         colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = if (onStack) AccentBlue else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-            contentColor = if (onStack) Color.White else MaterialTheme.colorScheme.onSurface
+            containerColor = if (onStack) accentColor.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+            contentColor = if (onStack) accentColor else MaterialTheme.colorScheme.onSurface
         ),
         border = BorderStroke(
             1.dp,
-            if (onStack) AccentBlue else MaterialTheme.colorScheme.outlineVariant
+            if (onStack) accentColor else MaterialTheme.colorScheme.outlineVariant
         ),
         modifier = Modifier.size(32.dp)
     ) {
         Icon(
             Icons.Default.Add,
-            contentDescription = "Push to stack",
+            contentDescription = "Push solo onto ToS",
             modifier = Modifier.size(18.dp)
         )
     }

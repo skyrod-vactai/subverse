@@ -1,12 +1,18 @@
 package org.skyrod.subverse
 
+import android.app.Activity
+import android.content.Context
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,6 +21,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -25,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -38,10 +46,16 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,11 +64,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -69,36 +88,85 @@ import org.skyrod.subverse.ffi.UiTree
 import org.skyrod.subverse.ui.PersonaBadgeButton
 import org.skyrod.subverse.ui.ReceptionBarsButton
 import org.skyrod.subverse.ui.StackWorkbenchDock
+import org.skyrod.subverse.ui.TypeIconBadge
 import org.skyrod.subverse.ui.UiTreeView
+import kotlin.math.roundToInt
+
+private object SubverseRuntime {
+    @Volatile
+    var host: AndroidPlatformHost? = null
+
+    @Volatile
+    var node: SubverseNode? = null
+
+    @Synchronized
+    fun ensure(appContext: Context): Pair<AndroidPlatformHost, SubverseNode> {
+        val existingHost = host
+        val existingNode = node
+        if (existingHost != null && existingNode != null) {
+            return existingHost to existingNode
+        }
+
+        val cache = Cache(appContext)
+        cache.init()
+        val cachePath = cache.getPath().canonicalPath
+        val dbPath = appContext.getDatabasePath("subverse.db").canonicalPath
+
+        val newHost = AndroidPlatformHost(appContext)
+        val newNode = SubverseNode(cachePath, dbPath, newHost)
+        newHost.attachedNode = newNode
+        newHost.startMonitoring()
+
+        host = newHost
+        node = newNode
+        return newHost to newNode
+    }
+}
 
 class MainActivity : ComponentActivity() {
-    private lateinit var platformHost: AndroidPlatformHost
-    private lateinit var subverseNode: SubverseNode
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val cache = Cache(applicationContext)
-        cache.init()
-        val cachePath = cache.getPath().canonicalPath
-        val dbPath = applicationContext.getDatabasePath("subverse.db").canonicalPath
-
-        platformHost = AndroidPlatformHost(applicationContext)
-        subverseNode = SubverseNode(cachePath, dbPath, platformHost)
-        platformHost.attachedNode = subverseNode
-        platformHost.startMonitoring()
+        val (platformHost, subverseNode) = SubverseRuntime.ensure(applicationContext)
 
         setContent {
-            MaterialTheme {
+            SubverseTheme {
                 SubverseApp(node = subverseNode, host = platformHost)
             }
         }
     }
+}
 
-    override fun onDestroy() {
-        platformHost.stopMonitoring()
-        super.onDestroy()
+@Composable
+fun SubverseTheme(content: @Composable () -> Unit) {
+    val darkTheme = isSystemInDarkTheme()
+    val context = LocalContext.current
+    val colorScheme = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        }
+        darkTheme -> darkColorScheme()
+        else -> lightColorScheme()
     }
+
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window ?: return@SideEffect
+            @Suppress("DEPRECATION")
+            window.statusBarColor = colorScheme.surface.toArgb()
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = colorScheme.surface.toArgb()
+            val controller = WindowCompat.getInsetsController(window, view)
+            controller.isAppearanceLightStatusBars = !darkTheme
+            controller.isAppearanceLightNavigationBars = !darkTheme
+        }
+    }
+
+    MaterialTheme(
+        colorScheme = colorScheme,
+        content = content
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -121,11 +189,16 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
 
     var isKcatsMode by remember { mutableStateOf(false) }
     var composerText by remember { mutableStateOf("") }
+    var errorBanner by remember { mutableStateOf<String?>(null) }
     var showContactInfo by remember { mutableStateOf(false) }
     var showNetDialog by remember { mutableStateOf(false) }
     var showPersonaSheet by remember { mutableStateOf(false) }
     var showHistorySheet by remember { mutableStateOf(false) }
     var shippingAddress by remember { mutableStateOf("") }
+
+    var dockTopRootY by remember { mutableFloatStateOf(Float.MAX_VALUE) }
+    var draggingPill by remember { mutableStateOf<StackPill?>(null) }
+    var dragRootOffset by remember { mutableStateOf<Offset?>(null) }
 
     LaunchedEffect(Unit) {
         host.events.collect {
@@ -134,7 +207,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     }
 
     LaunchedEffect(activeChatId, selectedSlot, stackExpanded, refreshTick) {
-        withContext(Dispatchers.IO) {
+        val snapshot = withContext(Dispatchers.IO) {
             val convs = node.conversations()
             val cid = activeChatId
             val msgs = if (cid != null) node.timelineMessages(cid) else emptyList()
@@ -148,16 +221,16 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             val words = if (cid != null) node.suggestedWords(cid) else emptyList()
             val hist = node.commandHistory()
             val addr = node.shippingAddress()
-
-            conversations = convs
-            messages = msgs
-            stackPills = pills
-            selectedSlot = safeSlot
-            inspectedTree = tree
-            suggestedWords = words
-            historyEntries = hist
-            shippingAddress = addr
+            RefreshSnapshot(convs, msgs, pills, safeSlot, tree, words, hist, addr)
         }
+        conversations = snapshot.conversations
+        messages = snapshot.messages
+        stackPills = snapshot.pills
+        selectedSlot = snapshot.safeSlot
+        inspectedTree = snapshot.tree
+        suggestedWords = snapshot.words
+        historyEntries = snapshot.history
+        shippingAddress = snapshot.shippingAddress
     }
 
     if (activeChatId == null) {
@@ -166,236 +239,403 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             netState = netState,
             onOpenChat = { id ->
                 showContactInfo = false
+                errorBanner = null
                 activeChatId = id
             },
             onOpenNetDialog = { showNetDialog = true },
             onOpenPersona = { showPersonaSheet = true }
         )
     } else {
-        val currentSummary = conversations.find { it.chatId == activeChatId }
+        val cidNonNull = activeChatId!!
+        val isWorkspace = cidNonNull == "workspace"
+        val currentSummary = conversations.find { it.chatId == cidNonNull }
+
         BackHandler {
+            draggingPill = null
+            dragRootOffset = null
             activeChatId = null
         }
 
-        Scaffold(
-            modifier = Modifier
-                .fillMaxSize()
-                .imePadding(),
-            topBar = {
-                Column(modifier = Modifier.background(MaterialTheme.colorScheme.surface)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Scaffold(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .imePadding(),
+                topBar = {
+                    Column(modifier = Modifier.background(MaterialTheme.colorScheme.surface)) {
                         Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            IconButton(onClick = { activeChatId = null }) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Inbox")
-                            }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable { showContactInfo = !showContactInfo }
-                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                                modifier = Modifier.weight(1f)
                             ) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = MaterialTheme.colorScheme.secondaryContainer,
-                                    modifier = Modifier.size(32.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Text(text = currentSummary?.avatarGlyph ?: "💬")
-                                    }
+                                IconButton(onClick = { activeChatId = null }) {
+                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Inbox")
                                 }
-                                Text(
-                                    text = currentSummary?.displayName ?: activeChatId!!,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            if (activeChatId != "workspace") {
-                                IconButton(
-                                    onClick = {
-                                        val cid = activeChatId ?: return@IconButton
-                                        scope.launch(Dispatchers.IO) {
-                                            node.pushChatPipe(cid)
-                                            stackExpanded = true
-                                            selectedSlot = 0
-                                            refreshTick++
-                                        }
-                                    },
-                                    modifier = Modifier.size(34.dp)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { showContactInfo = !showContactInfo }
+                                        .padding(horizontal = 6.dp, vertical = 4.dp)
                                 ) {
-                                    Icon(
-                                        Icons.AutoMirrored.Filled.ArrowForward,
-                                        contentDescription = "Push Chat Pipe"
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(text = currentSummary?.avatarGlyph ?: "💬")
+                                        }
+                                    }
+                                    Text(
+                                        text = currentSummary?.displayName ?: cidNonNull,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
 
-                            ReceptionBarsButton(
-                                netState = netState,
-                                onClick = { showNetDialog = true }
-                            )
-
-                            PersonaBadgeButton(
-                                isAnonymous = currentSummary?.isAnonymous == true,
-                                onClick = { showPersonaSheet = true }
-                            )
-                        }
-                    }
-
-                    AnimatedVisibility(visible = showContactInfo && currentSummary != null) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Text(
-                                    text = currentSummary?.provenance ?: "",
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                                TextButton(onClick = { showContactInfo = false }) {
-                                    Text("Close")
+                                if (!isWorkspace) {
+                                    IconButton(
+                                        onClick = {
+                                            scope.launch(Dispatchers.IO) {
+                                                node.pushChatPipe(cidNonNull)
+                                                withContext(Dispatchers.Main) {
+                                                    stackExpanded = true
+                                                    selectedSlot = 0
+                                                    refreshTick++
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.AutoMirrored.Filled.ArrowForward,
+                                            contentDescription = "Push Chat Pipe"
+                                        )
+                                    }
                                 }
-                            }
-                        }
-                    }
 
-                    HorizontalDivider()
-                }
-            },
-            bottomBar = {
-                StackWorkbenchDock(
-                    pills = stackPills,
-                    selectedSlot = selectedSlot,
-                    expanded = stackExpanded,
-                    inspectedTree = inspectedTree,
-                    suggestedWords = suggestedWords,
-                    isKcatsMode = isKcatsMode,
-                    composerText = composerText,
-                    chatTitle = currentSummary?.displayName ?: "",
-                    onToggleExpand = { stackExpanded = !stackExpanded },
-                    onSelectSlot = { idx ->
-                        if (stackExpanded && selectedSlot == idx) {
-                            stackExpanded = false
-                        } else {
-                            selectedSlot = idx
-                            stackExpanded = true
-                        }
-                    },
-                    onDropSlot = { idx ->
-                        scope.launch(Dispatchers.IO) {
-                            node.dropSlot(idx.toUInt())
-                            refreshTick++
-                        }
-                    },
-                    onReorderStack = { from, to ->
-                        scope.launch(Dispatchers.IO) {
-                            node.reorderStack(from.toUInt(), to.toUInt())
-                            selectedSlot = to.coerceAtLeast(0)
-                            refreshTick++
-                        }
-                    },
-                    onPutIntoContainer = { valIdx, contIdx ->
-                        scope.launch(Dispatchers.IO) {
-                            node.putInto(valIdx.toUInt(), contIdx.toUInt())
-                            refreshTick++
-                        }
-                    },
-                    onOpenHistory = { showHistorySheet = true },
-                    onRunWord = { w ->
-                        val cid = activeChatId ?: "workspace"
-                        scope.launch(Dispatchers.IO) {
-                            val wasPhotosOnTos = stackPills.firstOrNull()?.summary?.startsWith("Photos") == true
-                            node.evalKcats(cid, w)
-                            if (w == "photos" || w == "new-stream") {
-                                stackExpanded = true
-                                selectedSlot = 0
-                            } else if (w == "🔳" && wasPhotosOnTos) {
-                                stackExpanded = true
-                                selectedSlot = 1
+                                ReceptionBarsButton(
+                                    netState = netState,
+                                    onClick = { showNetDialog = true }
+                                )
+
+                                PersonaBadgeButton(
+                                    isAnonymous = currentSummary?.isAnonymous == true,
+                                    onClick = { showPersonaSheet = true }
+                                )
                             }
-                            refreshTick++
                         }
-                    },
-                    onToggleInputMode = { isKcatsMode = !isKcatsMode },
-                    onComposerChange = { composerText = it },
-                    onSubmitInput = {
-                        val text = composerText.trim()
-                        val cid = activeChatId ?: return@StackWorkbenchDock
-                        if (text.isNotEmpty()) {
-                            composerText = ""
-                            scope.launch(Dispatchers.IO) {
-                                if (isKcatsMode) {
-                                    node.evalKcats(cid, text)
-                                } else {
-                                    node.sendChatMessage(cid, text)
+
+                        AnimatedVisibility(visible = showContactInfo && currentSummary != null) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = currentSummary?.provenance ?: "",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    TextButton(onClick = { showContactInfo = false }) {
+                                        Text("Close")
+                                    }
                                 }
-                                refreshTick++
                             }
                         }
-                    },
-                    onTapItemHandle = { handle ->
-                        scope.launch(Dispatchers.IO) {
-                            node.tapItemHandle(handle)
-                            refreshTick++
+
+                        AnimatedVisibility(visible = errorBanner != null) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = errorBanner ?: "",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = { errorBanner = null },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Close,
+                                            contentDescription = "Dismiss error",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
-                    },
-                    onPayInvoice = { invId ->
-                        val cid = activeChatId ?: "shoes"
-                        scope.launch(Dispatchers.IO) {
-                            node.payInvoice(cid, invId)
-                            refreshTick++
-                        }
+
+                        HorizontalDivider()
                     }
-                )
-            }
-        ) { innerPadding ->
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .background(MaterialTheme.colorScheme.background),
-                contentPadding = PaddingValues(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                items(messages, key = { it.id }) { msg ->
-                    TimelineMessageBubble(
-                        message = msg,
-                        onTapHandle = { h ->
+                },
+                bottomBar = {
+                    StackWorkbenchDock(
+                        pills = stackPills,
+                        selectedSlot = selectedSlot,
+                        expanded = stackExpanded,
+                        inspectedTree = inspectedTree,
+                        suggestedWords = suggestedWords,
+                        isWorkspace = isWorkspace,
+                        isKcatsMode = isKcatsMode,
+                        composerText = composerText,
+                        chatTitle = currentSummary?.displayName ?: "",
+                        onDockTopYChanged = { y -> dockTopRootY = y },
+                        onPillDragUpdate = { pill, rootPos ->
+                            draggingPill = pill
+                            dragRootOffset = rootPos
+                        },
+                        onPillDropAtRoot = { slotIdx, rootPos ->
+                            if (!isWorkspace && rootPos.y < dockTopRootY) {
+                                scope.launch(Dispatchers.IO) {
+                                    val outcome = node.sendStackSlotToChat(slotIdx.toUInt(), cidNonNull)
+                                    withContext(Dispatchers.Main) {
+                                        errorBanner = if (outcome.ok) null else outcome.errorMessage
+                                        refreshTick++
+                                    }
+                                }
+                            }
+                        },
+                        onSendSlotToChat = { slotIdx ->
+                            if (!isWorkspace) {
+                                scope.launch(Dispatchers.IO) {
+                                    val outcome = node.sendStackSlotToChat(slotIdx.toUInt(), cidNonNull)
+                                    withContext(Dispatchers.Main) {
+                                        errorBanner = if (outcome.ok) null else outcome.errorMessage
+                                        refreshTick++
+                                    }
+                                }
+                            }
+                        },
+                        onToggleExpand = { stackExpanded = !stackExpanded },
+                        onSelectSlot = { idx ->
+                            if (stackExpanded && selectedSlot == idx) {
+                                stackExpanded = false
+                            } else {
+                                selectedSlot = idx
+                                stackExpanded = true
+                            }
+                        },
+                        onDropSlot = { idx ->
                             scope.launch(Dispatchers.IO) {
-                                node.tapItemHandle(h)
-                                refreshTick++
+                                node.dropSlot(idx.toUInt())
+                                withContext(Dispatchers.Main) { refreshTick++ }
+                            }
+                        },
+                        onReorderStack = { from, to ->
+                            scope.launch(Dispatchers.IO) {
+                                node.reorderStack(from.toUInt(), to.toUInt())
+                                withContext(Dispatchers.Main) {
+                                    selectedSlot = to.coerceAtLeast(0)
+                                    refreshTick++
+                                }
+                            }
+                        },
+                        onPutIntoContainer = { valIdx, contIdx ->
+                            scope.launch(Dispatchers.IO) {
+                                node.putInto(valIdx.toUInt(), contIdx.toUInt())
+                                withContext(Dispatchers.Main) { refreshTick++ }
+                            }
+                        },
+                        onOpenHistory = { showHistorySheet = true },
+                        onRunWord = { w ->
+                            scope.launch(Dispatchers.IO) {
+                                val outcome = node.evalKcats(cidNonNull, w)
+                                withContext(Dispatchers.Main) {
+                                    errorBanner = if (outcome.ok) null else outcome.errorMessage
+                                    if (w == "photos" || w == "new-stream") {
+                                        stackExpanded = true
+                                        selectedSlot = 0
+                                    }
+                                    refreshTick++
+                                }
+                            }
+                        },
+                        onToggleInputMode = {
+                            if (!isWorkspace) {
+                                isKcatsMode = !isKcatsMode
+                            }
+                        },
+                        onComposerChange = { composerText = it },
+                        onSubmitInput = {
+                            val text = composerText.trim()
+                            if (text.isNotEmpty()) {
+                                composerText = ""
+                                scope.launch(Dispatchers.IO) {
+                                    if (isWorkspace || isKcatsMode) {
+                                        val outcome = node.evalKcats(cidNonNull, text)
+                                        withContext(Dispatchers.Main) {
+                                            errorBanner = if (outcome.ok) null else outcome.errorMessage
+                                            refreshTick++
+                                        }
+                                    } else {
+                                        node.sendChatMessage(cidNonNull, text)
+                                        withContext(Dispatchers.Main) {
+                                            errorBanner = null
+                                            refreshTick++
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        onTapItemHandle = { handle ->
+                            scope.launch(Dispatchers.IO) {
+                                node.tapItemHandle(handle)
+                                withContext(Dispatchers.Main) { refreshTick++ }
                             }
                         },
                         onPayInvoice = { invId ->
-                            val cid = activeChatId ?: "shoes"
                             scope.launch(Dispatchers.IO) {
-                                node.payInvoice(cid, invId)
-                                refreshTick++
+                                node.payInvoice(cidNonNull, invId)
+                                withContext(Dispatchers.Main) { refreshTick++ }
                             }
                         }
                     )
+                }
+            ) { innerPadding ->
+                val hoveringChat = !isWorkspace &&
+                    draggingPill != null &&
+                    dragRootOffset != null &&
+                    dragRootOffset!!.y < dockTopRootY
+
+                val dropBorderColor = when {
+                    !hoveringChat -> null
+                    draggingPill?.canSendToChat == true -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.error
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .background(MaterialTheme.colorScheme.background)
+                        .then(
+                            if (dropBorderColor != null) {
+                                Modifier.border(
+                                    width = 2.5.dp,
+                                    color = dropBorderColor,
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                            } else {
+                                Modifier
+                            }
+                        )
+                ) {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(messages, key = { it.id }) { msg ->
+                            TimelineMessageBubble(
+                                message = msg,
+                                onTapHandle = { h ->
+                                    scope.launch(Dispatchers.IO) {
+                                        node.tapItemHandle(h)
+                                        withContext(Dispatchers.Main) { refreshTick++ }
+                                    }
+                                },
+                                onPayInvoice = { invId ->
+                                    scope.launch(Dispatchers.IO) {
+                                        node.payInvoice(cidNonNull, invId)
+                                        withContext(Dispatchers.Main) { refreshTick++ }
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    if (hoveringChat && draggingPill != null) {
+                        val canSend = draggingPill!!.canSendToChat
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (canSend) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.errorContainer
+                            },
+                            contentColor = if (canSend) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            },
+                            shadowElevation = 4.dp,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(14.dp)
+                        ) {
+                            Text(
+                                text = if (canSend) {
+                                    "Release to send ${draggingPill!!.summary} to ${currentSummary?.displayName ?: cidNonNull}"
+                                } else {
+                                    "Local pipe (${draggingPill!!.summary}) cannot be sent in conversation"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Floating Ghost Pill while dragging from Stack Strip
+            val ghostPill = draggingPill
+            val ghostPos = dragRootOffset
+            if (ghostPill != null && ghostPos != null) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(2.dp, MaterialTheme.colorScheme.primary),
+                    shadowElevation = 10.dp,
+                    modifier = Modifier.offset {
+                        IntOffset(
+                            x = (ghostPos.x - 90f).roundToInt().coerceAtLeast(8),
+                            y = (ghostPos.y - 64f).roundToInt().coerceAtLeast(8)
+                        )
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        TypeIconBadge(typeName = ghostPill.typeName, hue = ghostPill.typeHue)
+                        Text(
+                            text = ghostPill.summary,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
         }
@@ -450,7 +690,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             onClick = {
                                 scope.launch(Dispatchers.IO) {
                                     node.setPersonaAnonymous(cid, true)
-                                    refreshTick++
+                                    withContext(Dispatchers.Main) { refreshTick++ }
                                 }
                             },
                             label = { Text("Anonymous Cloak") }
@@ -460,7 +700,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             onClick = {
                                 scope.launch(Dispatchers.IO) {
                                     node.setPersonaAnonymous(cid, false)
-                                    refreshTick++
+                                    withContext(Dispatchers.Main) { refreshTick++ }
                                 }
                             },
                             label = { Text("Alex Mercer (Public)") }
@@ -477,7 +717,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     onClick = {
                         scope.launch(Dispatchers.IO) {
                             node.setShippingAddress(editedAddr)
-                            refreshTick++
+                            withContext(Dispatchers.Main) { refreshTick++ }
                         }
                         showPersonaSheet = false
                     },
@@ -525,6 +765,17 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     }
 }
 
+private data class RefreshSnapshot(
+    val conversations: List<ConversationSummary>,
+    val messages: List<TimelineMessage>,
+    val pills: List<StackPill>,
+    val safeSlot: Int,
+    val tree: UiTree?,
+    val words: List<SuggestedWord>,
+    val history: List<HistoryEntry>,
+    val shippingAddress: String
+)
+
 @Composable
 private fun InboxScreen(
     conversations: List<ConversationSummary>,
@@ -540,7 +791,7 @@ private fun InboxScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("Subverse", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
@@ -560,6 +811,7 @@ private fun InboxScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .background(MaterialTheme.colorScheme.background)
         ) {
             items(conversations, key = { it.chatId }) { c ->
                 Row(
@@ -638,9 +890,10 @@ private fun TimelineMessageBubble(
     ) {
         Surface(
             shape = RoundedCornerShape(16.dp),
-            color = if (message.fromMe) Color(0xFF2563EB) else MaterialTheme.colorScheme.surface,
-            contentColor = if (message.fromMe) Color.White else MaterialTheme.colorScheme.onSurface,
+            color = if (message.fromMe) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+            contentColor = if (message.fromMe) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
             tonalElevation = if (message.fromMe) 0.dp else 1.dp,
+            border = if (message.fromMe) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
             modifier = Modifier.widthIn(max = 360.dp)
         ) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -648,7 +901,7 @@ private fun TimelineMessageBubble(
                     Text(
                         text = message.senderLabel,
                         style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFF2563EB),
+                        color = MaterialTheme.colorScheme.primary,
                         fontWeight = FontWeight.SemiBold
                     )
                 }

@@ -6,7 +6,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,16 +17,18 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DataArray
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -47,6 +51,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,8 +64,21 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.skyrod.subverse.ffi.HostNetworkState
@@ -68,17 +86,16 @@ import org.skyrod.subverse.ffi.StackPill
 import org.skyrod.subverse.ffi.SuggestedWord
 import org.skyrod.subverse.ffi.UiTree
 
-private val PrimaryBlue = Color(0xFF2563EB)
-
 @Composable
 fun ReceptionBarsButton(
     netState: HostNetworkState,
     onClick: () -> Unit
 ) {
+    val dark = isSystemInDarkTheme()
     val (barColor, activeBars) = when {
-        !netState.online -> Color(0xFFDC2626) to 0
-        netState.metered -> Color(0xFFD97706) to 2
-        else -> Color(0xFF16A34A) to 4
+        !netState.online -> (if (dark) Color(0xFFF87171) else Color(0xFFDC2626)) to 0
+        netState.metered -> (if (dark) Color(0xFFFBBF24) else Color(0xFFD97706)) to 2
+        else -> (if (dark) Color(0xFF4ADE80) else Color(0xFF16A34A)) to 4
     }
     val inactiveColor = MaterialTheme.colorScheme.outlineVariant
 
@@ -123,17 +140,18 @@ fun PersonaBadgeButton(
     isAnonymous: Boolean,
     onClick: () -> Unit
 ) {
+    val accent = MaterialTheme.colorScheme.primary
     Surface(
         onClick = onClick,
         shape = CircleShape,
         color = if (isAnonymous) {
             MaterialTheme.colorScheme.surfaceVariant
         } else {
-            PrimaryBlue.copy(alpha = 0.12f)
+            accent.copy(alpha = 0.14f)
         },
         border = BorderStroke(
             1.dp,
-            if (isAnonymous) MaterialTheme.colorScheme.outlineVariant else PrimaryBlue.copy(alpha = 0.45f)
+            if (isAnonymous) MaterialTheme.colorScheme.outlineVariant else accent.copy(alpha = 0.45f)
         )
     ) {
         Row(
@@ -164,12 +182,12 @@ fun PersonaBadgeButton(
                     modifier = Modifier
                         .size(24.dp)
                         .clip(CircleShape)
-                        .background(PrimaryBlue),
+                        .background(accent),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = "AM",
-                        color = Color.White,
+                        color = MaterialTheme.colorScheme.onPrimary,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold
                     )
@@ -209,7 +227,9 @@ fun CloakedSilhouetteIcon(tint: Color, modifier: Modifier = Modifier) {
 
 @Composable
 fun TypeIconBadge(typeName: String, hue: UShort) {
-    val color = Color.hsl(hue.toFloat() % 360f, 0.72f, 0.46f)
+    val dark = isSystemInDarkTheme()
+    val lightness = if (dark) 0.68f else 0.44f
+    val color = Color.hsl(hue.toFloat() % 360f, 0.75f, lightness)
     val icon = when (typeName.lowercase()) {
         "pipe" -> Icons.AutoMirrored.Filled.ArrowForward
         "stream" -> Icons.Default.Waves
@@ -225,8 +245,8 @@ fun TypeIconBadge(typeName: String, hue: UShort) {
         modifier = Modifier
             .size(22.dp)
             .clip(RoundedCornerShape(6.dp))
-            .background(color.copy(alpha = 0.16f))
-            .border(1.dp, color.copy(alpha = 0.4f), RoundedCornerShape(6.dp)),
+            .background(color.copy(alpha = 0.18f))
+            .border(1.dp, color.copy(alpha = 0.45f), RoundedCornerShape(6.dp)),
         contentAlignment = Alignment.Center
     ) {
         Icon(
@@ -245,9 +265,14 @@ fun StackWorkbenchDock(
     expanded: Boolean,
     inspectedTree: UiTree?,
     suggestedWords: List<SuggestedWord>,
+    isWorkspace: Boolean,
     isKcatsMode: Boolean,
     composerText: String,
     chatTitle: String,
+    onDockTopYChanged: (Float) -> Unit,
+    onPillDragUpdate: (StackPill?, Offset?) -> Unit,
+    onPillDropAtRoot: (Int, Offset) -> Unit,
+    onSendSlotToChat: (Int) -> Unit,
     onToggleExpand: () -> Unit,
     onSelectSlot: (Int) -> Unit,
     onDropSlot: (Int) -> Unit,
@@ -261,26 +286,56 @@ fun StackWorkbenchDock(
     onTapItemHandle: (String) -> Unit,
     onPayInvoice: (String) -> Unit
 ) {
+    val accent = MaterialTheme.colorScheme.primary
+    val onAccent = MaterialTheme.colorScheme.onPrimary
+    val effectiveKcats = isWorkspace || isKcatsMode
+
     var editMode by remember { mutableStateOf(false) }
     var movingIdx by remember(pills.size, editMode) { mutableStateOf<Int?>(null) }
 
-    val showStackPanel = pills.isNotEmpty() || isKcatsMode
+    var textFieldValue by remember {
+        mutableStateOf(TextFieldValue(text = composerText, selection = TextRange(composerText.length)))
+    }
+    LaunchedEffect(composerText) {
+        if (textFieldValue.text != composerText) {
+            textFieldValue = TextFieldValue(
+                text = composerText,
+                selection = TextRange(composerText.length)
+            )
+        }
+    }
+
+    val showStackPanel = pills.isNotEmpty() || effectiveKcats
+    val isExpandedOpen = showStackPanel && expanded && inspectedTree != null
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+    val expandedHeight = (screenHeightDp * 0.67f).dp
 
     Surface(
         tonalElevation = 2.dp,
         shadowElevation = 6.dp,
-        color = MaterialTheme.colorScheme.surface
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.onGloballyPositioned { coords ->
+            onDockTopYChanged(coords.positionInRoot().y)
+        }
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = if (isExpandedOpen) {
+                Modifier
+                    .fillMaxWidth()
+                    .height(expandedHeight)
+            } else {
+                Modifier.fillMaxWidth()
+            }
+        ) {
             HorizontalDivider()
 
-            AnimatedVisibility(visible = showStackPanel) {
+            if (showStackPanel) {
                 Column(
-                    modifier = Modifier
+                    modifier = (if (isExpandedOpen) Modifier.weight(1f) else Modifier)
                         .fillMaxWidth()
                         .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
                 ) {
-                    // Clean Stack Header (no "ToS left", clean History clock icon)
+                    // Stack Header
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -314,6 +369,13 @@ fun StackWorkbenchDock(
                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                                 )
                             }
+                            if (!isWorkspace && pills.any { it.canSendToChat } && !editMode) {
+                                Text(
+                                    text = "Hold & drag ↑ to chat",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
 
                         Row(
@@ -326,8 +388,11 @@ fun StackWorkbenchDock(
                                     movingIdx = null
                                 },
                                 shape = RoundedCornerShape(8.dp),
-                                color = if (editMode) PrimaryBlue else MaterialTheme.colorScheme.surface,
-                                border = BorderStroke(1.dp, if (editMode) PrimaryBlue else MaterialTheme.colorScheme.outlineVariant)
+                                color = if (editMode) accent else MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (editMode) accent else MaterialTheme.colorScheme.outlineVariant
+                                )
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -338,12 +403,12 @@ fun StackWorkbenchDock(
                                         Icons.Default.Edit,
                                         contentDescription = "Edit Stack",
                                         modifier = Modifier.size(13.dp),
-                                        tint = if (editMode) Color.White else MaterialTheme.colorScheme.onSurface
+                                        tint = if (editMode) onAccent else MaterialTheme.colorScheme.onSurface
                                     )
                                     Text(
                                         text = "Edit",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (editMode) Color.White else MaterialTheme.colorScheme.onSurface
+                                        color = if (editMode) onAccent else MaterialTheme.colorScheme.onSurface
                                     )
                                 }
                             }
@@ -375,17 +440,17 @@ fun StackWorkbenchDock(
                     if (editMode) {
                         Text(
                             text = if (movingIdx == null) {
-                                "Edit mode: tap an item to move, then tap a blue gap to reorder, a container to 📮, or 🗑️"
+                                "Edit mode: tap an item to move, then tap a gap to reorder, a container to 📮, or 🗑️"
                             } else {
-                                "Moving #${movingIdx!! + 1}: tap a gap to insert, tap a container to 📮 put, or tap 🗑️"
+                                "Moving #${movingIdx!! + 1}: tap a gap to insert, a container to 📮 put, ↑ Send, or 🗑️"
                             },
                             style = MaterialTheme.typography.labelSmall,
-                            color = PrimaryBlue,
+                            color = accent,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
                         )
                     }
 
-                    // Horizontally Scrollable Thin Stack Strip (ToS at index 0 on Left + Expanded Edit Gaps)
+                    // Horizontally Scrollable Thin Stack Strip (ToS at index 0 on Left)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -403,6 +468,7 @@ fun StackWorkbenchDock(
                             if (editMode) {
                                 GapTargetSlot(
                                     active = movingIdx != null && movingIdx != 0,
+                                    accent = accent,
                                     onClick = {
                                         movingIdx?.let { src ->
                                             onReorderStack(src, 0)
@@ -415,7 +481,10 @@ fun StackWorkbenchDock(
                             pills.forEachIndexed { idx, pill ->
                                 val isSelected = expanded && idx == selectedSlot
                                 val isMovingThis = movingIdx == idx
-                                val canAcceptPut = editMode && movingIdx != null && movingIdx != idx && pill.isContainer
+                                val canAcceptPut =
+                                    editMode && movingIdx != null && movingIdx != idx && pill.isContainer
+                                var pillRootOrigin by remember { mutableStateOf(Offset.Zero) }
+                                var dragTouchRoot by remember { mutableStateOf(Offset.Zero) }
 
                                 Surface(
                                     onClick = {
@@ -437,17 +506,43 @@ fun StackWorkbenchDock(
                                     },
                                     shape = RoundedCornerShape(12.dp),
                                     color = when {
-                                        isMovingThis -> PrimaryBlue.copy(alpha = 0.18f)
+                                        isMovingThis -> accent.copy(alpha = 0.18f)
                                         else -> MaterialTheme.colorScheme.surface
                                     },
                                     border = BorderStroke(
                                         width = if (isSelected || canAcceptPut || isMovingThis) 2.dp else 1.dp,
                                         color = when {
-                                            canAcceptPut -> PrimaryBlue
-                                            isSelected -> PrimaryBlue
+                                            canAcceptPut -> accent
+                                            isSelected -> accent
                                             else -> MaterialTheme.colorScheme.outlineVariant
                                         }
-                                    )
+                                    ),
+                                    modifier = Modifier
+                                        .onGloballyPositioned { coords ->
+                                            pillRootOrigin = coords.positionInRoot()
+                                        }
+                                        .pointerInput(idx, pill, isWorkspace) {
+                                            if (!isWorkspace) {
+                                                detectDragGesturesAfterLongPress(
+                                                    onDragStart = { startOffset ->
+                                                        dragTouchRoot = pillRootOrigin + startOffset
+                                                        onPillDragUpdate(pill, dragTouchRoot)
+                                                    },
+                                                    onDrag = { change, dragAmount ->
+                                                        change.consume()
+                                                        dragTouchRoot += dragAmount
+                                                        onPillDragUpdate(pill, dragTouchRoot)
+                                                    },
+                                                    onDragEnd = {
+                                                        onPillDropAtRoot(idx, dragTouchRoot)
+                                                        onPillDragUpdate(null, null)
+                                                    },
+                                                    onDragCancel = {
+                                                        onPillDragUpdate(null, null)
+                                                    }
+                                                )
+                                            }
+                                        }
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
@@ -468,6 +563,7 @@ fun StackWorkbenchDock(
                                 if (editMode) {
                                     GapTargetSlot(
                                         active = movingIdx != null && movingIdx != idx && movingIdx != idx + 1,
+                                        accent = accent,
                                         onClick = {
                                             movingIdx?.let { src ->
                                                 val dest = if (idx + 1 > src) idx else idx + 1
@@ -482,12 +578,44 @@ fun StackWorkbenchDock(
                             }
 
                             if (editMode && movingIdx != null) {
+                                val srcIdx = movingIdx!!
+                                val srcPill = pills.getOrNull(srcIdx)
+                                if (!isWorkspace && srcPill?.canSendToChat == true) {
+                                    Surface(
+                                        onClick = {
+                                            onSendSlotToChat(srcIdx)
+                                            movingIdx = null
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, accent),
+                                        color = accent.copy(alpha = 0.14f),
+                                        modifier = Modifier.padding(start = 6.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.ArrowUpward,
+                                                contentDescription = "Send to chat",
+                                                tint = accent,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text(
+                                                text = "Send",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = accent,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+                                }
+
                                 Surface(
                                     onClick = {
-                                        movingIdx?.let { src ->
-                                            onDropSlot(src)
-                                            movingIdx = null
-                                        }
+                                        onDropSlot(srcIdx)
+                                        movingIdx = null
                                     },
                                     shape = RoundedCornerShape(10.dp),
                                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
@@ -503,18 +631,19 @@ fun StackWorkbenchDock(
                         }
                     }
 
-                    // Expandable Master-Detail Stack Object Canvas
-                    AnimatedVisibility(visible = expanded && inspectedTree != null) {
+                    // Expandable Master-Detail Stack Object Canvas (occupies remaining 2/3 dock height)
+                    if (isExpandedOpen) {
                         Column(
                             modifier = Modifier
+                                .weight(1f)
                                 .fillMaxWidth()
                                 .background(MaterialTheme.colorScheme.surface)
                         ) {
                             HorizontalDivider()
                             Box(
                                 modifier = Modifier
+                                    .weight(1f)
                                     .fillMaxWidth()
-                                    .heightIn(max = 280.dp)
                                     .verticalScroll(rememberScrollState())
                                     .padding(12.dp)
                             ) {
@@ -548,7 +677,10 @@ fun StackWorkbenchDock(
                             Button(
                                 onClick = { onRunWord(w.word) },
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = accent,
+                                    contentColor = onAccent
+                                ),
                                 modifier = Modifier.height(32.dp)
                             ) {
                                 Text(
@@ -575,7 +707,7 @@ fun StackWorkbenchDock(
                 HorizontalDivider()
             }
 
-            // Dual-Mode Input Composer (Chat vs kcats)
+            // Input Composer (REPL-only in Personal Workspace; Chat / kcats toggle in conversations)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -583,45 +715,101 @@ fun StackWorkbenchDock(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Surface(
-                    onClick = onToggleInputMode,
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                ) {
-                    Text(
-                        text = if (isKcatsMode) ">_ kcats" else "💬 Chat",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)
-                    )
+                if (isWorkspace) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Text(
+                            text = ">_ REPL",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)
+                        )
+                    }
+                } else {
+                    Surface(
+                        onClick = onToggleInputMode,
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Text(
+                            text = if (effectiveKcats) ">_ kcats" else "💬 Chat",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)
+                        )
+                    }
                 }
 
                 OutlinedTextField(
-                    value = composerText,
-                    onValueChange = onComposerChange,
-                    singleLine = true,
+                    value = textFieldValue,
+                    onValueChange = { next ->
+                        textFieldValue = next
+                        if (next.text != composerText) {
+                            onComposerChange(next.text)
+                        }
+                    },
+                    singleLine = false,
+                    maxLines = 4,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { onSubmitInput() }),
                     placeholder = {
                         Text(
-                            text = if (isKcatsMode) "Evaluate kcats…" else "Message $chatTitle…",
+                            text = if (effectiveKcats) "Evaluate kcats…" else "Message $chatTitle…",
                             style = MaterialTheme.typography.bodySmall
                         )
                     },
                     textStyle = MaterialTheme.typography.bodyMedium.copy(
-                        fontFamily = if (isKcatsMode) FontFamily.Monospace else FontFamily.Default
+                        fontFamily = if (effectiveKcats) FontFamily.Monospace else FontFamily.Default
                     ),
                     shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .onPreviewKeyEvent { keyEvent ->
+                            if (keyEvent.type == KeyEventType.KeyDown &&
+                                (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)
+                            ) {
+                                if (keyEvent.isShiftPressed) {
+                                    val sel = textFieldValue.selection
+                                    val start = sel.min.coerceIn(0, textFieldValue.text.length)
+                                    val end = sel.max.coerceIn(0, textFieldValue.text.length)
+                                    val updatedText = buildString {
+                                        append(textFieldValue.text.substring(0, start))
+                                        append('\n')
+                                        append(textFieldValue.text.substring(end))
+                                    }
+                                    val updatedVal = TextFieldValue(
+                                        text = updatedText,
+                                        selection = TextRange(start + 1)
+                                    )
+                                    textFieldValue = updatedVal
+                                    onComposerChange(updatedText)
+                                    true
+                                } else {
+                                    onSubmitInput()
+                                    true
+                                }
+                            } else {
+                                false
+                            }
+                        }
                 )
 
                 Button(
                     onClick = onSubmitInput,
                     shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = accent,
+                        contentColor = onAccent
+                    ),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
                 ) {
                     Text(
-                        text = if (isKcatsMode) "Run" else "Send",
+                        text = if (effectiveKcats) "Run" else "Send",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -632,14 +820,14 @@ fun StackWorkbenchDock(
 }
 
 @Composable
-private fun GapTargetSlot(active: Boolean, onClick: () -> Unit) {
+private fun GapTargetSlot(active: Boolean, accent: Color, onClick: () -> Unit) {
     // Widened >50% reorder gap slot in Edit Mode!
     Box(
         modifier = Modifier
             .width(22.dp)
             .height(34.dp)
             .clip(RoundedCornerShape(6.dp))
-            .background(if (active) PrimaryBlue.copy(alpha = 0.14f) else Color.Transparent)
+            .background(if (active) accent.copy(alpha = 0.16f) else Color.Transparent)
             .clickable(enabled = active, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
@@ -649,7 +837,7 @@ private fun GapTargetSlot(active: Boolean, onClick: () -> Unit) {
                     .width(3.dp)
                     .height(22.dp)
                     .clip(CircleShape)
-                    .background(PrimaryBlue)
+                    .background(accent)
             )
         }
     }

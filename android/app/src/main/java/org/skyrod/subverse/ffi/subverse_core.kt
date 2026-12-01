@@ -828,8 +828,6 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
 
 
 
-
-
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -880,13 +878,9 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_conversations(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_subverse_core_fn_method_subversenode_create_stream_from_tos(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_drop_slot(`ptr`: Pointer,`index`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_eval_kcats(`ptr`: Pointer,`chatId`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_subverse_core_fn_method_subversenode_execute_shoe_checkout(`ptr`: Pointer,`chatId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_inspect_slot(`ptr`: Pointer,`index`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -904,6 +898,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_send_chat_message(`ptr`: Pointer,`chatId`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_subverse_core_fn_method_subversenode_send_stack_slot_to_chat(`ptr`: Pointer,`slotIdx`: Int,`chatId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_set_persona_anonymous(`ptr`: Pointer,`chatId`: RustBuffer.ByValue,`anonymous`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_set_shipping_address(`ptr`: Pointer,`address`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1048,13 +1044,9 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_conversations(
     ): Short
-    fun uniffi_subverse_core_checksum_method_subversenode_create_stream_from_tos(
-    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_drop_slot(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_eval_kcats(
-    ): Short
-    fun uniffi_subverse_core_checksum_method_subversenode_execute_shoe_checkout(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_inspect_slot(
     ): Short
@@ -1071,6 +1063,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_reorder_stack(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_send_chat_message(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_send_stack_slot_to_chat(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_set_persona_anonymous(
     ): Short
@@ -1132,16 +1126,10 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_conversations() != 63681.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_subverse_core_checksum_method_subversenode_create_stream_from_tos() != 38543.toShort()) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_drop_slot() != 21612.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_eval_kcats() != 32584.toShort()) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if (lib.uniffi_subverse_core_checksum_method_subversenode_execute_shoe_checkout() != 40308.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_inspect_slot() != 59337.toShort()) {
@@ -1159,13 +1147,16 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_push_chat_pipe() != 32118.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_subverse_core_checksum_method_subversenode_put_into() != 5739.toShort()) {
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_put_into() != 11076.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_reorder_stack() != 44646.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_send_chat_message() != 35801.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_send_stack_slot_to_chat() != 48307.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_set_persona_anonymous() != 23310.toShort()) {
@@ -1183,7 +1174,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_suggested_words() != 2079.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_subverse_core_checksum_method_subversenode_tap_item_handle() != 4804.toShort()) {
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_tap_item_handle() != 2165.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_timeline_messages() != 16414.toShort()) {
@@ -2087,13 +2078,9 @@ public interface SubverseNodeInterface {
     
     fun `conversations`(): List<ConversationSummary>
     
-    fun `createStreamFromTos`(): EvalOutcome
-    
     fun `dropSlot`(`index`: kotlin.UInt)
     
     fun `evalKcats`(`chatId`: kotlin.String, `code`: kotlin.String): EvalOutcome
-    
-    fun `executeShoeCheckout`(`chatId`: kotlin.String): EvalOutcome
     
     /**
      * Projects stack slot `index` into a semantic `UiTree` for the expandable Stack Detail Canvas.
@@ -2108,11 +2095,20 @@ public interface SubverseNodeInterface {
     
     fun `pushChatPipe`(`chatId`: kotlin.String)
     
+    /**
+     * Places `value_idx` at `ToS` (`0`) and `container_idx` at `NoS` (`1`), then executes real `kcats` `📮`!
+     */
     fun `putInto`(`valueIdx`: kotlin.UInt, `containerIdx`: kotlin.UInt)
     
     fun `reorderStack`(`fromIdx`: kotlin.UInt, `toIdx`: kotlin.UInt)
     
     fun `sendChatMessage`(`chatId`: kotlin.String, `text`: kotlin.String)
+    
+    /**
+     * Sends stack slot `slot_idx` into `chat_id` (used when dragging a stack pill into the conversation).
+     * Rejects `workspace` and non-stream pipes; serializes `StreamIn`/`StreamOut` as 32-byte IDs.
+     */
+    fun `sendStackSlotToChat`(`slotIdx`: kotlin.UInt, `chatId`: kotlin.String): EvalOutcome
     
     fun `setPersonaAnonymous`(`chatId`: kotlin.String, `anonymous`: kotlin.Boolean)
     
@@ -2127,6 +2123,10 @@ public interface SubverseNodeInterface {
     
     fun `suggestedWords`(`chatId`: kotlin.String): List<SuggestedWord>
     
+    /**
+     * Pure `kcats` manual selection: tapping `+` on an item pushes that single `Item` solo onto `ToS`.
+     * Building lists, streams, or sending to pipes is done explicitly on the stack via `🔳`, `🔀`, and `📮`.
+     */
     fun `tapItemHandle`(`handle`: kotlin.String)
     
     fun `timelineMessages`(`chatId`: kotlin.String): List<TimelineMessage>
@@ -2246,18 +2246,6 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
-    override fun `createStreamFromTos`(): EvalOutcome {
-            return FfiConverterTypeEvalOutcome.lift(
-    callWithPointer {
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_create_stream_from_tos(
-        it, _status)
-}
-    }
-    )
-    }
-    
-
     override fun `dropSlot`(`index`: kotlin.UInt)
         = 
     callWithPointer {
@@ -2275,18 +2263,6 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_eval_kcats(
         it, FfiConverterString.lower(`chatId`),FfiConverterString.lower(`code`),_status)
-}
-    }
-    )
-    }
-    
-
-    override fun `executeShoeCheckout`(`chatId`: kotlin.String): EvalOutcome {
-            return FfiConverterTypeEvalOutcome.lift(
-    callWithPointer {
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_execute_shoe_checkout(
-        it, FfiConverterString.lower(`chatId`),_status)
 }
     }
     )
@@ -2353,7 +2329,10 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     
     
 
-    override fun `putInto`(`valueIdx`: kotlin.UInt, `containerIdx`: kotlin.UInt)
+    
+    /**
+     * Places `value_idx` at `ToS` (`0`) and `container_idx` at `NoS` (`1`), then executes real `kcats` `📮`!
+     */override fun `putInto`(`valueIdx`: kotlin.UInt, `containerIdx`: kotlin.UInt)
         = 
     callWithPointer {
     uniffiRustCall() { _status ->
@@ -2384,6 +2363,22 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
 }
     }
     
+    
+
+    
+    /**
+     * Sends stack slot `slot_idx` into `chat_id` (used when dragging a stack pill into the conversation).
+     * Rejects `workspace` and non-stream pipes; serializes `StreamIn`/`StreamOut` as 32-byte IDs.
+     */override fun `sendStackSlotToChat`(`slotIdx`: kotlin.UInt, `chatId`: kotlin.String): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_send_stack_slot_to_chat(
+        it, FfiConverterUInt.lower(`slotIdx`),FfiConverterString.lower(`chatId`),_status)
+}
+    }
+    )
+    }
     
 
     override fun `setPersonaAnonymous`(`chatId`: kotlin.String, `anonymous`: kotlin.Boolean)
@@ -2447,7 +2442,11 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
-    override fun `tapItemHandle`(`handle`: kotlin.String)
+    
+    /**
+     * Pure `kcats` manual selection: tapping `+` on an item pushes that single `Item` solo onto `ToS`.
+     * Building lists, streams, or sending to pipes is done explicitly on the stack via `🔳`, `🔀`, and `📮`.
+     */override fun `tapItemHandle`(`handle`: kotlin.String)
         = 
     callWithPointer {
     uniffiRustCall() { _status ->
@@ -2716,7 +2715,8 @@ data class StackPill (
     var `typeHue`: kotlin.UShort, 
     var `summary`: kotlin.String, 
     var `isContainer`: kotlin.Boolean, 
-    var `isAppendOnly`: kotlin.Boolean
+    var `isAppendOnly`: kotlin.Boolean, 
+    var `canSendToChat`: kotlin.Boolean
 ) {
     
     companion object
@@ -2734,6 +2734,7 @@ public object FfiConverterTypeStackPill: FfiConverterRustBuffer<StackPill> {
             FfiConverterString.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -2743,7 +2744,8 @@ public object FfiConverterTypeStackPill: FfiConverterRustBuffer<StackPill> {
             FfiConverterUShort.allocationSize(value.`typeHue`) +
             FfiConverterString.allocationSize(value.`summary`) +
             FfiConverterBoolean.allocationSize(value.`isContainer`) +
-            FfiConverterBoolean.allocationSize(value.`isAppendOnly`)
+            FfiConverterBoolean.allocationSize(value.`isAppendOnly`) +
+            FfiConverterBoolean.allocationSize(value.`canSendToChat`)
     )
 
     override fun write(value: StackPill, buf: ByteBuffer) {
@@ -2753,6 +2755,7 @@ public object FfiConverterTypeStackPill: FfiConverterRustBuffer<StackPill> {
             FfiConverterString.write(value.`summary`, buf)
             FfiConverterBoolean.write(value.`isContainer`, buf)
             FfiConverterBoolean.write(value.`isAppendOnly`, buf)
+            FfiConverterBoolean.write(value.`canSendToChat`, buf)
     }
 }
 

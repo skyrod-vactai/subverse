@@ -26,20 +26,20 @@
 ** Stack Strip, Detail Canvas & Tactile Edit Mode
 + *Master-Detail Stack Panel*:
   + *Horizontally Scrollable Thin Strip*: Ordered with *Top-of-Stack (=ToS=) on the left* (matching =kcats= =📸= snapshot order). Each pill displays a compact SVG icon color-coded deterministically by =hash(type)= alongside a short summary.
-  + *Expandable Object Detail Canvas*: Tapping any pill in the strip expands a graphical canvas directly below the strip to inspect or interact with that item in place (e.g., keeping a =Collection= of 45 photos open in slot #2 while watching a =List= in slot #1/=ToS= accumulate selections). Tapping =🗑️= drops temporary local views like =Comparison= when finished.
-+ *One Universal Container Algebra (=List=, =Stream=, =Pipe= + =📮=)*:
+  + *Expandable Object Detail Canvas (2/3 Viewport)*: Tapping any pill in the strip expands the stack workbench to *2/3 of the screen height* to inspect or interact with that item in place. Tapping =+= on any item inside a catalog or collection pushes that item *solo onto =ToS=* (no hidden shopping carts; lists are built the =kcats= way with =🔳= and =📮=, surfacing =[spec]=-matched words like =checkout= once a list is on =ToS=).
++ *One Universal Container Algebra (=List=, =Stream=, =Pipe= + =📮=) & Drag-to-Conversation*:
   + Canonical =kcats= =📮= (=put=, =( container item -- container' )=) expects the *value on =ToS=* (slot 0) and the *container beneath it on =NoS=* (slot 1):
-    + Putting into a *=List=* (=🔳=): appends to an in-memory mutable list (items can still be removed while curating).
-    + Putting into a *=Stream=*: *one-way, irreversible* append-and-seal into an append-only Subverse stream (UI buttons lock to a disabled =✓= once sealed).
-    + Putting into a *=Pipe=*: tapping the header Pipe icon pushes the current conversation's outbound =Pipe= onto the stack; swapping (=🔀=) or dragging an item onto that =Pipe= transmits it into the conversation after outbound provenance checks.
+    + Putting into a *=List=* (=🔳=): appends to an in-memory mutable list.
+    + Putting into a *=Stream=* (=StreamIn=): =new-stream= pops a title string or metadata association off =ToS=, seals it as item #1 of a real =kcats= =StreamIn= pipe, and populates =StreamIn.metadata= for UI display. Subsequent =📮= puts perform *one-way, irreversible* append-and-seals into SQLite =GraphStore=.
+    + Putting into a *=Pipe=* (=Handoff=) or *Dragging from Stack into Conversation*: holding and dragging any stack pill upward into an open conversation (or =📮= putting into a chat's outbound =Pipe=) transmits that value into the conversation. Streams serialize strictly as their *32-byte stream ID* (recipients fetch metadata item #1 and stream items by ID); local non-stream pipes (e.g. =platform= watch-pipes or channel pipes) are rejected.
 + *Tactile Stack Edit Mode (=✎ Edit=)*:
-  + Toggling Edit Mode enables drag-and-drop on stack pills and widens inter-pill drop gaps by >50%:
-    + *Drop into a gap between pills* -> reorders the stack (=🔀= / stack motion).
-    + *Drop onto a container pill (=List=, =Stream=, =Pipe=)* -> executes =📮= (=put=).
-    + *Drop onto =🗑️=* -> drops the item.
-+ *=[\spec]=-Driven Word Bar & Dual-Mode Composer*:
-  + Suggested words are ranked dynamically by matching the live stack's top types against active dictionary and sandboxed peer module =[spec]= declarations (=functional [...] confine=).
-  + The bottom input box toggles in-place between =💬 Chat= (plain text message to current conversation) and =>_ kcats= (direct REPL evaluation, including deliberate =pay=).
+  + Toggling Edit Mode widens inter-pill drop gaps by >50%:
+    + *Tap/drop into a gap between pills* -> reorders the stack (=🔀= / stack motion).
+    + *Tap/drop onto a container pill (=List=, =Stream=, =Pipe=)* -> executes =📮= (=put=).
+    + *Tap =↑ Send= or =🗑️=* -> sends sendable items to the active chat or drops the item.
++ *=[\spec]=-Driven Word Bar & Input Composer*:
+  + Suggested words are ranked dynamically by matching the live stack's top types against active dictionary =[spec]= declarations.
+  + *Personal Workspace* is strictly *REPL-only* (=>_ REPL=); conversations toggle in-place between =💬 Chat= and =>_ kcats=. Pressing =Enter= sends/evaluates; =Shift+Enter= inserts a newline. The UI follows the OS Light/Dark Material 3 theme dynamically.
 
 ** Streams, Sub-Streams, Attribution & Bandwidth Policy
 + *Granular Media Sub-Streams*: Binary attachments (photos, audio, documents) are emitted at creation time as standalone 1-blob encrypted sub-streams (~64 bytes of =(stream_id, key)= metadata per item in SQLite, =O(1)= lookup, backed up via the root seed). Re-sharing a single photo in an album points to its blob sub-stream without copying multi-megabyte payloads or leaking surrounding chat messages.
