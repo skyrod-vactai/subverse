@@ -31,6 +31,7 @@ pub struct StackPill {
     pub summary: String,
     pub is_container: bool,
     pub is_append_only: bool,
+    pub can_send_to_chat: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]

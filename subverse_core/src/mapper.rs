@@ -3,6 +3,7 @@ use kcats::derivation::*;
 use kcats::serialize::Emit;
 use kcats::types::container::associative::KeyItem;
 use kcats::types::container::environment::{check_type, Environment};
+use kcats::types::container::pipe::db as kcats_db;
 use kcats::types::{Item, Word};
 use std::collections::{BTreeMap, HashMap};
 
@@ -24,6 +25,22 @@ pub fn key_to_string(k: &KeyItem) -> String {
         KeyItem::Char(c) => c.to_string(),
         other => Item::derive(other.clone()).emit(),
     }
+}
+
+/// Returns `true` for local/ephemeral non-stream pipes that cannot be serialized into a conversation.
+pub fn is_non_stream_pipe(item: &Item) -> bool {
+    matches!(
+        item,
+        Item::Standard
+            | Item::Handoff(_)
+            | Item::Socket(_)
+            | Item::ServerSocket(_)
+            | Item::StaticFile(_)
+            | Item::Time
+            | Item::Timer(_)
+            | Item::Watch(_)
+            | Item::Error(_)
+    )
 }
 
 /// Extracts ordered `(key, value)` pairs from either an `Item::Assoc` or an association-shaped
@@ -108,8 +125,132 @@ pub fn item_as_bool(i: &Item) -> bool {
     }
 }
 
+/// Resolves a canonical 43-char Base64 `stream_id` from either a 32-byte `Item::Bytes` or a string.
+pub fn resolve_stream_id_field(id_item: &Item) -> Option<String> {
+    match id_item {
+        Item::Bytes(b) if b.len() == 32 => Some(kcats_db::encode_stream_id_32(b.as_slice())),
+        Item::String(s) if !s.is_empty() => Some((**s).clone()),
+        Item::Word(w) => Some(w.data.to_string()),
+        _ => None,
+    }
+}
+
+fn extract_meta_title(meta: &Item) -> Option<String> {
+    if let Some(s) = item_as_str(meta) {
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    let entries = extract_assoc_entries(meta)?;
+    entries
+        .get("title")
+        .or_else(|| entries.get("name"))
+        .and_then(item_as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_metadata_header(item: &Item) -> bool {
+    let Some(entries) = extract_assoc_entries(item) else {
+        return false;
+    };
+    let Some(t) = entries.get("type").and_then(item_as_str) else {
+        return entries.contains_key("title") && !entries.contains_key("stream_id");
+    };
+    t.eq_ignore_ascii_case("streammeta") || t.eq_ignore_ascii_case("metadata")
+}
+
+/// Fetches a stream's metadata (item #1) and sealed content items from `GraphStore` (or pipe handle).
+pub fn inspect_stream_contents(
+    stream_id: &str,
+    cached_meta: Option<Item>,
+    explicit_items: Option<Vec<Item>>,
+) -> (String, u64, Vec<SubstreamEntry>) {
+    let items = explicit_items
+        .unwrap_or_else(|| kcats_db::read_local_stream_items(stream_id).unwrap_or_default());
+
+    let short_fallback = format!("Stream {}", truncate_str(stream_id, 10));
+
+    let (title, start_idx) = if let Some(first) = items.first() {
+        if is_metadata_header(first) {
+            let t = extract_meta_title(first).unwrap_or_else(|| short_fallback.clone());
+            (t, 1usize)
+        } else {
+            let t = cached_meta
+                .as_ref()
+                .filter(|m| is_metadata_header(m))
+                .and_then(extract_meta_title)
+                .unwrap_or_else(|| short_fallback.clone());
+            (t, 0usize)
+        }
+    } else {
+        let t = cached_meta
+            .as_ref()
+            .and_then(extract_meta_title)
+            .unwrap_or(short_fallback);
+        (t, 0usize)
+    };
+
+    let mut total_bytes = 0u64;
+    let mut subs = Vec::new();
+
+    for it in items.iter().skip(start_idx) {
+        if let Some(se) = extract_assoc_entries(it) {
+            let sid = se
+                .get("stream_id")
+                .or_else(|| se.get("id"))
+                .and_then(resolve_stream_id_field)
+                .unwrap_or_default();
+            let item_title = se
+                .get("title")
+                .or_else(|| se.get("name").filter(|v| item_as_str(v).as_deref() != Some("")))
+                .and_then(item_as_str)
+                .unwrap_or_else(|| it.emit());
+            let author = se
+                .get("author")
+                .and_then(item_as_str)
+                .unwrap_or_else(|| "You".to_string());
+            let sz = se
+                .get("size_bytes")
+                .and_then(item_as_i64)
+                .map(|n| n.max(0) as u64)
+                .unwrap_or_else(|| it.emit().len() as u64);
+            total_bytes += sz;
+            let reshare = se.get("reshare?").map(item_as_bool).unwrap_or(true);
+            let inc_key = se.get("include_key?").map(item_as_bool).unwrap_or(reshare);
+            subs.push(SubstreamEntry {
+                stream_id: sid,
+                title: item_title,
+                author,
+                size_bytes: sz,
+                reshare_allowed: reshare,
+                include_key: inc_key,
+            });
+        } else {
+            let emitted = it.emit();
+            let sz = emitted.len() as u64;
+            total_bytes += sz;
+            subs.push(SubstreamEntry {
+                stream_id: String::new(),
+                title: emitted,
+                author: "You".to_string(),
+                size_bytes: sz,
+                reshare_allowed: true,
+                include_key: true,
+            });
+        }
+    }
+
+    (title, total_bytes, subs)
+}
+
 /// Classifies the semantic type badge & short summary for the thin horizontal Stack Strip.
-pub fn summarize_stack_item(index: u32, item: &Item) -> StackPill {
+pub fn summarize_stack_item(
+    index: u32,
+    item: &Item,
+    handoff_labels: &HashMap<usize, String>,
+) -> StackPill {
+    let can_send_to_chat = !is_non_stream_pipe(item);
+
     let (type_name, summary, is_container, is_append_only) = match item {
         Item::Nothing => ("List".to_string(), "0 items".to_string(), true, false),
         Item::Program(p) => {
@@ -117,45 +258,81 @@ pub fn summarize_stack_item(index: u32, item: &Item) -> StackPill {
             let short = truncate_str(&s, 26);
             ("Program".to_string(), short, false, false)
         }
-        Item::StreamIn(s) => (
-            "Stream".to_string(),
-            truncate_str(&s.stream_id, 16),
-            true,
-            true,
-        ),
-        Item::StreamOut(s) => (
-            "Stream".to_string(),
-            truncate_str(&s.stream_id, 16),
+        Item::StreamIn(s) => {
+            let label = s
+                .metadata()
+                .and_then(|m| extract_meta_title(&m))
+                .unwrap_or_else(|| truncate_str(&s.stream_id, 14));
+            ("Stream".to_string(), truncate_str(&label, 22), true, true)
+        }
+        Item::StreamOut(s) => {
+            let label = s
+                .metadata()
+                .and_then(|m| extract_meta_title(&m))
+                .unwrap_or_else(|| truncate_str(&s.stream_id, 14));
+            ("Stream".to_string(), truncate_str(&label, 22), false, true)
+        }
+        Item::Handoff(h) => {
+            let target = handoff_labels
+                .get(&h.id)
+                .cloned()
+                .unwrap_or_else(|| "channel".to_string());
+            ("Pipe".to_string(), truncate_str(&target, 20), true, true)
+        }
+        Item::Watch(w) => (
+            "Pipe".to_string(),
+            format!("platform/{}", w.topic),
             false,
             true,
         ),
-        Item::Handoff(_) => ("Pipe".to_string(), "channel".to_string(), true, true),
-        Item::Watch(w) => ("Pipe".to_string(), w.topic.to_string(), false, true),
         Item::Time => ("Pipe".to_string(), "timestamps".to_string(), false, true),
         Item::Timer(_) => ("Pipe".to_string(), "timer".to_string(), false, true),
         Item::Int(n) => ("Number".to_string(), n.to_string(), false, false),
         Item::Float(f) => ("Number".to_string(), format!("{f}"), false, false),
-        Item::String(s) => ("Text".to_string(), format!("\"{}\"", truncate_str(s, 18)), false, false),
-        Item::Word(w) if w.data.as_str() == "✅" => ("Bool".to_string(), "true".to_string(), false, false),
+        Item::String(s) => (
+            "Text".to_string(),
+            format!("\"{}\"", truncate_str(s, 18)),
+            false,
+            false,
+        ),
+        Item::Word(w) if w.data.as_str() == "✅" => {
+            ("Bool".to_string(), "true".to_string(), false, false)
+        }
         other => {
             if let Some(entries) = extract_assoc_entries(other) {
                 let raw_t = entries
                     .get("type")
                     .and_then(item_as_str)
                     .unwrap_or_else(|| "Assoc".to_string());
-                let title = entries
-                    .get("title")
-                    .or_else(|| entries.get("name"))
-                    .and_then(item_as_str)
-                    .unwrap_or_else(|| format!("{} fields", entries.len()));
-                let is_stream = raw_t.eq_ignore_ascii_case("stream");
-                let is_pipe = raw_t.eq_ignore_ascii_case("pipe");
-                (
-                    capitalize_first(&raw_t),
-                    truncate_str(&title, 22),
-                    is_stream || is_pipe,
-                    is_stream || is_pipe,
-                )
+                if raw_t.eq_ignore_ascii_case("stream") {
+                    let sid = entries
+                        .get("id")
+                        .and_then(resolve_stream_id_field)
+                        .unwrap_or_default();
+                    let (resolved_title, _, _) = inspect_stream_contents(&sid, None, None);
+                    (
+                        "Stream".to_string(),
+                        truncate_str(&resolved_title, 22),
+                        false,
+                        true,
+                    )
+                } else {
+                    let title = entries
+                        .get("title")
+                        .or_else(|| {
+                            entries
+                                .get("name")
+                                .filter(|v| item_as_str(v).as_deref() != Some(""))
+                        })
+                        .and_then(item_as_str)
+                        .unwrap_or_else(|| format!("{} fields", entries.len()));
+                    (
+                        capitalize_first(&raw_t),
+                        truncate_str(&title, 22),
+                        false,
+                        false,
+                    )
+                }
             } else if let Item::List(l) = other {
                 (
                     "List".to_string(),
@@ -164,7 +341,12 @@ pub fn summarize_stack_item(index: u32, item: &Item) -> StackPill {
                     false,
                 )
             } else {
-                ("Item".to_string(), truncate_str(&other.emit(), 20), false, false)
+                (
+                    "Item".to_string(),
+                    truncate_str(&other.emit(), 20),
+                    false,
+                    false,
+                )
             }
         }
     };
@@ -176,6 +358,7 @@ pub fn summarize_stack_item(index: u32, item: &Item) -> StackPill {
         summary,
         is_container,
         is_append_only,
+        can_send_to_chat,
     }
 }
 
@@ -184,6 +367,7 @@ pub struct ArenaBuilder<'a> {
     pub handle_registry: &'a mut HashMap<String, Item>,
     pub next_handle_seq: &'a mut u64,
     pub stack_items: &'a [Item],
+    pub handoff_labels: &'a HashMap<usize, String>,
 }
 
 impl<'a> ArenaBuilder<'a> {
@@ -218,16 +402,40 @@ impl<'a> ArenaBuilder<'a> {
         id
     }
 
-    fn is_item_on_stack(&self, target: &Item) -> bool {
-        if self.stack_items.iter().any(|x| x == target) {
+    fn items_match_domain_identity(a: &Item, b: &Item) -> bool {
+        if a == b {
             return true;
         }
-        // Check if ToS is a mutable List containing target
-        if let Some(Item::List(tos_list)) = self.stack_items.first() {
-            if extract_assoc_entries(&self.stack_items[0]).is_none()
-                && tos_list.iter().any(|x| x == target)
-            {
+        let (Some(ea), Some(eb)) = (extract_assoc_entries(a), extract_assoc_entries(b)) else {
+            return false;
+        };
+        if let (Some(sa), Some(sb)) = (
+            ea.get("stream_id").and_then(resolve_stream_id_field),
+            eb.get("stream_id").and_then(resolve_stream_id_field),
+        ) {
+            if !sa.is_empty() && sa == sb {
                 return true;
+            }
+        }
+        if let (Some(ia), Some(ib)) = (ea.get("id").and_then(item_as_str), eb.get("id").and_then(item_as_str)) {
+            if !ia.is_empty() && ia == ib {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_item_on_stack(&self, target: &Item) -> bool {
+        for st_item in self.stack_items {
+            if Self::items_match_domain_identity(st_item, target) {
+                return true;
+            }
+            if let Item::List(l) = st_item {
+                if extract_assoc_entries(st_item).is_none()
+                    && l.iter().any(|x| Self::items_match_domain_identity(x, target))
+                {
+                    return true;
+                }
             }
         }
         false
@@ -237,38 +445,14 @@ impl<'a> ArenaBuilder<'a> {
         let Some(tos) = self.stack_items.first() else {
             return false;
         };
-        let Some(tos_entries) = extract_assoc_entries(tos) else {
-            return false;
+        let sealed_items = match tos {
+            Item::StreamIn(s) => s.read_items(),
+            Item::StreamOut(s) => s.read_items(),
+            _ => return false,
         };
-        let is_stream = tos_entries
-            .get("type")
-            .and_then(item_as_str)
-            .map(|t| t.eq_ignore_ascii_case("stream"))
-            .unwrap_or(false);
-        if !is_stream {
-            return false;
-        }
-        let Some(target_entries) = extract_assoc_entries(target) else {
-            return false;
-        };
-        let target_sid = target_entries
-            .get("stream_id")
-            .or_else(|| target_entries.get("substream"))
-            .or_else(|| target_entries.get("id"))
-            .and_then(item_as_str);
-        let Some(tsid) = target_sid else {
-            return false;
-        };
-        if let Some(Item::List(subs)) = tos_entries.get("substreams") {
-            for s in subs.iter() {
-                if let Some(se) = extract_assoc_entries(s) {
-                    if se.get("stream_id").and_then(item_as_str).as_deref() == Some(tsid.as_str()) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        sealed_items
+            .iter()
+            .any(|existing| Self::items_match_domain_identity(existing, target))
     }
 
     pub fn build_node(&mut self, item: &Item, register_handle: bool) -> u32 {
@@ -310,40 +494,58 @@ impl<'a> ArenaBuilder<'a> {
                 let code = Item::Program(p.clone()).emit();
                 self.alloc(UiKind::Program { code }, raw_opt)
             }
-            Item::StreamIn(s) => self.alloc(
-                UiKind::StreamView {
-                    stream_id: s.stream_id.clone(),
-                    title: s.stream_id.clone(),
-                    total_bytes: 0,
-                    substreams: Vec::new(),
-                },
-                raw_opt,
-            ),
-            Item::StreamOut(s) => self.alloc(
-                UiKind::StreamView {
-                    stream_id: s.stream_id.clone(),
-                    title: s.stream_id.clone(),
-                    total_bytes: 0,
-                    substreams: Vec::new(),
-                },
-                raw_opt,
-            ),
+            Item::StreamIn(s) => {
+                let (title, total_bytes, substreams) =
+                    inspect_stream_contents(&s.stream_id, s.metadata(), Some(s.read_items()));
+                self.alloc(
+                    UiKind::StreamView {
+                        stream_id: s.stream_id.clone(),
+                        title,
+                        total_bytes,
+                        substreams,
+                    },
+                    raw_opt,
+                )
+            }
+            Item::StreamOut(s) => {
+                let (title, total_bytes, substreams) =
+                    inspect_stream_contents(&s.stream_id, s.metadata(), Some(s.read_items()));
+                self.alloc(
+                    UiKind::StreamView {
+                        stream_id: s.stream_id.clone(),
+                        title,
+                        total_bytes,
+                        substreams,
+                    },
+                    raw_opt,
+                )
+            }
             Item::Watch(w) => self.alloc(
                 UiKind::PipeView {
                     label: format!("platform/{}", w.topic),
                     direction: "in".to_string(),
-                    hint: "Take (📤) yields OS snapshot; subsequent takes await changes.".to_string(),
+                    hint: "Take (📤) yields OS snapshot; subsequent takes await changes."
+                        .to_string(),
                 },
                 raw_opt,
             ),
-            Item::Handoff(_) => self.alloc(
-                UiKind::PipeView {
-                    label: "Channel Pipe".to_string(),
-                    direction: "tunnel".to_string(),
-                    hint: "Put (📮) value on ToS into this Pipe beneath it.".to_string(),
-                },
-                raw_opt,
-            ),
+            Item::Handoff(h) => {
+                let target = self
+                    .handoff_labels
+                    .get(&h.id)
+                    .cloned()
+                    .unwrap_or_else(|| "Channel Pipe".to_string());
+                self.alloc(
+                    UiKind::PipeView {
+                        label: target.clone(),
+                        direction: "out".to_string(),
+                        hint: format!(
+                            "Put (📮) a value on ToS into this Pipe beneath it to send to {target}."
+                        ),
+                    },
+                    raw_opt,
+                )
+            }
             other => {
                 if let Some(entries) = extract_assoc_entries(other) {
                     return self.build_assoc_node(other, &entries, register_handle);
@@ -375,7 +577,6 @@ impl<'a> ArenaBuilder<'a> {
             .unwrap_or_default()
             .to_lowercase();
 
-        // 1. Fixed Native Leaf Primitives
         match type_tag.as_str() {
             "money" => {
                 let currency = entries
@@ -425,7 +626,7 @@ impl<'a> ArenaBuilder<'a> {
                     .get("stream_id")
                     .or_else(|| entries.get("substream"))
                     .or_else(|| entries.get("id"))
-                    .and_then(item_as_str)
+                    .and_then(resolve_stream_id_field)
                     .unwrap_or_default();
                 let alt = entries
                     .get("title")
@@ -455,7 +656,7 @@ impl<'a> ArenaBuilder<'a> {
             "audio" | "voice" => {
                 let sid = entries
                     .get("stream_id")
-                    .and_then(item_as_str)
+                    .and_then(resolve_stream_id_field)
                     .unwrap_or_default();
                 let title = entries
                     .get("title")
@@ -477,7 +678,7 @@ impl<'a> ArenaBuilder<'a> {
             "video" => {
                 let sid = entries
                     .get("stream_id")
-                    .and_then(item_as_str)
+                    .and_then(resolve_stream_id_field)
                     .unwrap_or_default();
                 let title = entries
                     .get("title")
@@ -543,64 +744,19 @@ impl<'a> ArenaBuilder<'a> {
                 );
             }
             "stream" => {
+                // Serialized stream reference (`[[type Stream] [id <32-byte Bytes>]]`):
+                // Fetch metadata (item #1) and items dynamically from local `GraphStore`!
                 let sid = entries
                     .get("id")
-                    .and_then(item_as_str)
-                    .unwrap_or_else(|| "stream".to_string());
-                let title = entries
-                    .get("title")
-                    .and_then(item_as_str)
-                    .unwrap_or_else(|| sid.clone());
-                let mut subs = Vec::new();
-                let mut total_bytes = 0u64;
-                if let Some(Item::List(sub_list)) = entries.get("substreams") {
-                    for s in sub_list.iter() {
-                        if let Some(se) = extract_assoc_entries(s) {
-                            let sz = se
-                                .get("size_bytes")
-                                .and_then(item_as_i64)
-                                .unwrap_or(3_200_000) as u64;
-                            total_bytes += sz;
-                            let reshare = se.get("reshare?").map(item_as_bool).unwrap_or(true);
-                            let inc_key = se
-                                .get("include_key?")
-                                .map(item_as_bool)
-                                .unwrap_or(reshare);
-                            subs.push(SubstreamEntry {
-                                stream_id: se
-                                    .get("stream_id")
-                                    .and_then(item_as_str)
-                                    .unwrap_or_default(),
-                                title: se.get("title").and_then(item_as_str).unwrap_or_default(),
-                                author: se.get("author").and_then(item_as_str).unwrap_or_default(),
-                                size_bytes: sz,
-                                reshare_allowed: reshare,
-                                include_key: inc_key,
-                            });
-                        }
-                    }
-                }
+                    .and_then(resolve_stream_id_field)
+                    .unwrap_or_default();
+                let (title, total_bytes, substreams) = inspect_stream_contents(&sid, None, None);
                 return self.alloc(
                     UiKind::StreamView {
                         stream_id: sid,
                         title,
                         total_bytes,
-                        substreams: subs,
-                    },
-                    Some(raw_item),
-                );
-            }
-            "pipe" => {
-                let target = entries
-                    .get("target")
-                    .or_else(|| entries.get("topic"))
-                    .and_then(item_as_str)
-                    .unwrap_or_else(|| "pipe".to_string());
-                return self.alloc(
-                    UiKind::PipeView {
-                        label: target.clone(),
-                        direction: "out".to_string(),
-                        hint: format!("Put (📮) a value on ToS into this Pipe beneath it to send to {target}."),
+                        substreams,
                     },
                     Some(raw_item),
                 );
@@ -608,14 +764,14 @@ impl<'a> ArenaBuilder<'a> {
             _ => {}
         }
 
-        // 2. Smart Structural AssociationCard:
-        // Hoist Media, Title, Money/Timestamp metric, and Description based on primitive value types!
+        // Smart Structural AssociationCard:
         let type_label = entries
             .get("type")
             .and_then(item_as_str)
             .map(|s| capitalize_first(&s));
         let title = entries
             .get("name")
+            .filter(|v| item_as_str(v).as_deref() != Some(""))
             .or_else(|| entries.get("title"))
             .and_then(item_as_str);
         let description = entries
@@ -628,10 +784,12 @@ impl<'a> ArenaBuilder<'a> {
         let mut fields: Vec<UiField> = Vec::new();
 
         for (k, v) in entries.iter() {
-            if matches!(k.as_str(), "type" | "id" | "name" | "title" | "description" | "note") {
+            if matches!(
+                k.as_str(),
+                "type" | "id" | "name" | "title" | "description" | "note"
+            ) {
                 continue;
             }
-            // Auto-promote scalar `price` integer into Money primitive for clean presentation
             if k == "price" && metric_node.is_none() {
                 if let Some(n) = item_as_i64(v) {
                     metric_node = Some(self.alloc(
@@ -744,13 +902,22 @@ impl<'a> ArenaBuilder<'a> {
     }
 }
 
-/// Real `[spec]`-driven word suggestion matcher over `Environment.dictionary.lingo`!
+/// Real `[spec]`-driven word suggestion matcher over `Environment.dictionary`!
 pub fn suggest_words_from_specs(env: &Environment, chat_id: &str) -> Vec<SuggestedWord> {
     let stack_vec: Vec<Item> = env.stack.to_list().iter().cloned().collect();
     let mut out: Vec<SuggestedWord> = Vec::new();
 
-    // Curated candidate words whose real `Dictionary` `[spec]`s are verified against `stack_vec`!
-    let candidate_words = ["▶️", "📮", "🔀", "🗑️", "👥", "pair"];
+    let candidate_words = [
+        "▶️",
+        "📮",
+        "checkout",
+        "new-stream",
+        "🔀",
+        "🗑️",
+        "👥",
+        "pair",
+        "photos",
+    ];
 
     for w_str in candidate_words {
         let Ok(w) = Word::try_derive(w_str) else {
@@ -773,35 +940,70 @@ pub fn suggest_words_from_specs(env: &Environment, chat_id: &str) -> Vec<Suggest
             continue;
         }
 
-        // Refine `▶️` & `📮` so generic `item` specs only surface when meaningfully applicable!
         if w_str == "▶️" && !matches!(stack_vec.first(), Some(Item::Program(_))) {
             continue;
         }
+
         if w_str == "📮" {
-            // `📮` spec is `[item receptacle]`: verify NoS (`stack_vec[1]`) is an intentional container
-            // (List, Nothing `🔳`, Stream, or Pipe), not a plain String/Bytes!
             let nos = &stack_vec[1];
             let valid_container = matches!(
                 nos,
                 Item::Nothing | Item::List(_) | Item::StreamIn(_) | Item::Handoff(_)
-            ) || extract_assoc_entries(nos)
-                .and_then(|e| e.get("type").and_then(item_as_str))
-                .map(|t| t.eq_ignore_ascii_case("stream") || t.eq_ignore_ascii_case("pipe"))
-                .unwrap_or(false);
+            ) && extract_assoc_entries(nos).is_none();
             if !valid_container {
                 continue;
             }
-            // Don't suggest putting a Pipe into a Stream
-            let tos_is_pipe = extract_assoc_entries(&stack_vec[0])
-                .and_then(|e| e.get("type").and_then(item_as_str))
-                .map(|t| t.eq_ignore_ascii_case("pipe"))
-                .unwrap_or(false);
-            if tos_is_pipe {
+            // Non-stream pipes cannot be put into streams or chat pipes
+            if matches!(nos, Item::StreamIn(_) | Item::Handoff(_))
+                && is_non_stream_pipe(&stack_vec[0])
+            {
                 continue;
             }
         }
 
-        let is_primary = matches!(w_str, "▶️" | "📮");
+        if w_str == "checkout" {
+            if chat_id != "shoes" {
+                continue;
+            }
+            // Must be an actual non-empty List of items on ToS (not an association or Program)
+            let is_plain_list = match stack_vec.first() {
+                Some(Item::List(l)) => !l.is_empty() && extract_assoc_entries(&stack_vec[0]).is_none(),
+                _ => false,
+            };
+            if !is_plain_list {
+                continue;
+            }
+        }
+
+        if w_str == "new-stream" {
+            // Surface `new-stream` when ToS is a stream title String or a metadata Association
+            let looks_like_meta = match stack_vec.first() {
+                Some(Item::String(s)) => !s.trim().is_empty(),
+                Some(other) => extract_assoc_entries(other)
+                    .map(|e| {
+                        let t = e
+                            .get("type")
+                            .and_then(item_as_str)
+                            .unwrap_or_default()
+                            .to_lowercase();
+                        (t.is_empty() || t == "streammeta" || t == "metadata")
+                            && e.contains_key("title")
+                    })
+                    .unwrap_or(false),
+                None => false,
+            };
+            if !looks_like_meta {
+                continue;
+            }
+        }
+
+        if w_str == "photos" && chat_id != "workspace" {
+            continue;
+        }
+
+        let is_primary = matches!(w_str, "▶️" | "📮" | "checkout" | "new-stream")
+            || (w_str == "photos" && stack_vec.is_empty());
+
         out.push(SuggestedWord {
             word: w_str.to_string(),
             label: match w_str {
@@ -812,34 +1014,16 @@ pub fn suggest_words_from_specs(env: &Environment, chat_id: &str) -> Vec<Suggest
             },
             doc: entry.doc.clone(),
             is_primary,
-            is_peer_word: false,
+            is_peer_word: w_str == "checkout",
         });
     }
 
-    // Subverse workspace & peer module words checked against current stack state
-    if let Some(Item::List(l)) = stack_vec.first() {
-        if extract_assoc_entries(&stack_vec[0]).is_none() && !l.is_empty() {
-            out.insert(
-                0,
-                SuggestedWord {
-                    word: "new-stream".to_string(),
-                    label: "new-stream".to_string(),
-                    doc: Some("Seal ToS list into a new append-only Subverse stream".to_string()),
-                    is_primary: true,
-                    is_peer_word: false,
-                },
-            );
-        }
-    }
-
-    if chat_id == "workspace" {
-        out.push(SuggestedWord {
-            word: "photos".to_string(),
-            label: "photos".to_string(),
-            doc: Some("Load local photo sub-streams onto stack".to_string()),
-            is_primary: stack_vec.is_empty(),
-            is_peer_word: false,
-        });
+    // Surface `🔳` (empty list literal) in workspace or when stack has items without an empty/mutable list container yet
+    let has_list_container = stack_vec.iter().take(2).any(|it| {
+        matches!(it, Item::Nothing)
+            || (matches!(it, Item::List(_)) && extract_assoc_entries(it).is_none())
+    });
+    if chat_id == "workspace" || (!stack_vec.is_empty() && !has_list_container) {
         out.push(SuggestedWord {
             word: "🔳".to_string(),
             label: "🔳".to_string(),
@@ -847,25 +1031,6 @@ pub fn suggest_words_from_specs(env: &Environment, chat_id: &str) -> Vec<Suggest
             is_primary: false,
             is_peer_word: false,
         });
-    } else if chat_id == "shoes" {
-        let has_products = stack_vec.iter().any(|it| {
-            extract_assoc_entries(it)
-                .and_then(|e| e.get("type").and_then(item_as_str))
-                .map(|t| t.eq_ignore_ascii_case("product"))
-                .unwrap_or(false)
-        });
-        if has_products {
-            out.insert(
-                0,
-                SuggestedWord {
-                    word: "checkout".to_string(),
-                    label: "checkout".to_string(),
-                    doc: Some("Request Lightning invoice for selected shoes".to_string()),
-                    is_primary: true,
-                    is_peer_word: true,
-                },
-            );
-        }
     }
 
     out
