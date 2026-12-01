@@ -1,26 +1,24 @@
 #+PROPERTY: header-args:kcats :results code :exports both
 * Building and Running Subverse on Android
-** 1. Build =libkcats.so= (with =database= / =graph_store= support)
-From =/home/v/workspace/kcats=, compile the shared library with the =database= feature enabled using =cargo-ndk= (or Cargo with explicit Android target triples):
+
+** 1. Build =libsubverse_core.so= & Generate Kotlin UniFFI Bindings
+Run the one-command sync script from anywhere in the =subverse= repository:
 #+begin_src sh
-  cargo ndk -t arm64-v8a -t x86_64 build --release --lib --features database
+  ./scripts/sync_android.sh
 #+end_src
 
-Or with explicit target triples:
+This script:
+1. Builds =subverse_core= on the host and runs =uniffi-bindgen= to emit Kotlin bindings (=org.skyrod.subverse.ffi=) into =android/app/src/main/java/=.
+2. Cross-compiles =libsubverse_core.so= (linking =kcats= + =graph_store= + =libp2p= as an =rlib=) for =aarch64-linux-android= (=arm64-v8a=) and =x86_64-linux-android= (=x86_64=) using Android NDK =28.0.12433566=.
+3. Copies the compiled =.so= binaries into =android/app/src/main/jniLibs/= and syncs the =kcats= stdlib blob cache (=~/.local/share/kcats/cache/*=) into =android/app/src/main/assets/cache/=.
+
+** 2. Build the Android APK
+From =/home/v/workspace/subverse/android= (configured via =gradle.properties= to use Android Studio's JBR at =/home/v/android-studio/jbr=):
 #+begin_src sh
-  cargo build --release --lib --features database --target aarch64-linux-android  # phone
-  cargo build --release --lib --features database --target x86_64-linux-android   # emulator
+  ./gradlew assembleDebug
 #+end_src
-** 2. Copy native libraries to Android =jniLibs=
-#+begin_src sh
-  cp target/aarch64-linux-android/release/libkcats.so ~/workspace/subverse/android/app/src/main/jniLibs/arm64-v8a/
-  cp target/x86_64-linux-android/release/libkcats.so ~/workspace/subverse/android/app/src/main/jniLibs/x86_64/
-#+end_src
-** 3. Sync the =kcats= stdlib blob cache into Android assets
-Copy the cached module files so the Android app can unpack and load them at startup:
-#+begin_src sh
-  cp -a ~/.local/share/kcats/cache/* ~/workspace/subverse/android/app/src/main/assets/cache/
-#+end_src
+
 ** Architecture Notes
-+ =MainActivity.kt= unpacks the bundled =kcats= stdlib blob cache via =Cache.kt=, resolves =applicationContext.getDatabasePath("subverse.db")=, and initializes the native Rust =Environment= and =PlatformConfig= via JNI =kcatsNew(cachePath, dbPath)=.
-+ Expressions entered in the Jetpack Compose UI (=MainScreen=) evaluate asynchronously against the Rust Tokio runtime via =kcatsEval(envPtr, code)=, with persistent command history managed by =HistoryStorage.kt=.
++ *Clean Crate Separation*: =kcats= stays purely the programming language and OS pipe runtime (exposing =platform= watch-pipes for =network= and =power=), while =subverse_core= owns UniFFI, =SubverseNode=, =PlatformHost=, and the semantic =UiTree= / =UiNode= mapper.
++ *Bidirectional Host Bridge*: =AndroidPlatformHost.kt= implements =PlatformHost= (=ConnectivityManager= Wi-Fi/cellular/metered watch callbacks, =BatteryManager=, Android Keystore =AES/GCM= secret storage, =WifiManager.MulticastLock=, and =lightning:= URI intents).
++ *Jetpack Compose Workbench*: =MainActivity.kt=, =WorkbenchComponents.kt=, and =UiNodeRenderer.kt= render the unified Conversation Timeline, auto-hiding =ToS=-left Stack Strip with =hash(type)= icon badges and tactile Edit Mode reorder gaps / container =📮= drops, Master-Detail Stack Canvas, =List | Grid | Compare= collection views, and =SlideToPayTrack= invoice slider.

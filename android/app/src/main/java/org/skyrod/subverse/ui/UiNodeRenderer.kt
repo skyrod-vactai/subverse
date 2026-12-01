@@ -1,0 +1,859 @@
+package org.skyrod.subverse.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Place
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import org.skyrod.subverse.ffi.CollectionMode
+import org.skyrod.subverse.ffi.UiKind
+import org.skyrod.subverse.ffi.UiNode
+import org.skyrod.subverse.ffi.UiTree
+
+private val AccentBlue = Color(0xFF2563EB)
+
+@Composable
+fun UiTreeView(
+    tree: UiTree,
+    onTapHandle: (String) -> Unit,
+    onPayInvoice: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val rootIdx = tree.root.toInt()
+    if (rootIdx in tree.nodes.indices) {
+        UiNodeView(
+            tree = tree,
+            node = tree.nodes[rootIdx],
+            onTapHandle = onTapHandle,
+            onPayInvoice = onPayInvoice,
+            modifier = modifier
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun UiNodeView(
+    tree: UiTree,
+    node: UiNode,
+    onTapHandle: (String) -> Unit,
+    onPayInvoice: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    when (val k = node.kind) {
+        is UiKind.Text -> {
+            Text(
+                text = k.value,
+                style = MaterialTheme.typography.bodyMedium,
+                fontFamily = if (k.monospace) FontFamily.Monospace else FontFamily.Default,
+                modifier = modifier
+            )
+        }
+
+        is UiKind.Number -> {
+            Text(
+                text = k.value,
+                style = MaterialTheme.typography.bodyMedium,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                modifier = modifier
+            )
+        }
+
+        is UiKind.Bool -> {
+            Text(
+                text = if (k.value) "true" else "false",
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                modifier = modifier
+            )
+        }
+
+        is UiKind.Money -> {
+            Text(
+                text = k.amountDisplay,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = modifier
+            )
+        }
+
+        is UiKind.Timestamp -> {
+            Text(
+                text = k.display,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = modifier
+            )
+        }
+
+        is UiKind.Image -> {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (node.onStack || node.sealedInTosStream) AccentBlue else MaterialTheme.colorScheme.outlineVariant
+                ),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(AccentBlue.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Default.Image,
+                                contentDescription = k.alt,
+                                tint = AccentBlue,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = k.alt,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val sub = buildString {
+                                if (!k.author.isNullOrBlank()) append(k.author)
+                                if (!k.reshareAllowed) append(" · Eyes-only")
+                            }
+                            if (sub.isNotEmpty()) {
+                                Text(
+                                    text = sub,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                    node.itemHandle?.let { handle ->
+                        PlusStackButton(
+                            onStack = node.onStack,
+                            sealedInStream = node.sealedInTosStream,
+                            onClick = { onTapHandle(handle) }
+                        )
+                    }
+                }
+            }
+        }
+
+        is UiKind.Audio -> {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.AudioFile, contentDescription = null, tint = AccentBlue)
+                    Text(
+                        text = k.title,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text("1.0×", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+
+        is UiKind.Video -> {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = AccentBlue)
+                    Text(text = k.title, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
+
+        is UiKind.Location -> {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        Icons.Default.Place,
+                        contentDescription = "Location",
+                        tint = AccentBlue,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = k.address,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        is UiKind.Program -> {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = k.code,
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    )
+                    node.itemHandle?.let { handle ->
+                        PlusStackButton(
+                            onStack = node.onStack,
+                            sealedInStream = false,
+                            onClick = { onTapHandle(handle) }
+                        )
+                    }
+                }
+            }
+        }
+
+        is UiKind.PipeView -> {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.5f)),
+                color = AccentBlue.copy(alpha = 0.08f),
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Pipe → ${k.label}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = k.hint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        is UiKind.StreamView -> {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.5.dp, AccentBlue.copy(alpha = 0.7f)),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = k.title,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        val mb = String.format("%.1f MB", k.totalBytes.toDouble() / 1_000_000.0)
+                        Text(
+                            text = "Append-only · ${k.substreams.size} items · $mb",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    k.substreams.forEach { sub ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = sub.title,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "By ${sub.author}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (!sub.includeKey) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Lock,
+                                            contentDescription = "Key withheld",
+                                            modifier = Modifier.size(14.dp),
+                                            tint = MaterialTheme.colorScheme.tertiary
+                                        )
+                                        Text(
+                                            text = "Key withheld",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.tertiary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        is UiKind.Invoice -> {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(
+                    1.5.dp,
+                    if (k.paid) MaterialTheme.colorScheme.outlineVariant else AccentBlue
+                ),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Lightning Invoice",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Surface(
+                            shape = CircleShape,
+                            color = if (k.paid) MaterialTheme.colorScheme.surfaceVariant else AccentBlue.copy(alpha = 0.15f)
+                        ) {
+                            Text(
+                                text = if (k.paid) "Paid" else "Unpaid",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (k.paid) MaterialTheme.colorScheme.onSurfaceVariant else AccentBlue,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    if (k.memo.isNotBlank()) {
+                        Text(
+                            text = k.memo,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Total", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "${k.fiatDisplay} (${k.sats} sats)",
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+
+                    k.shippingAddress?.let { addr ->
+                        Text(
+                            text = "Ship to: $addr",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    if (!k.paid) {
+                        SlideToPayTrack(
+                            label = "Slide to pay ${k.fiatDisplay} →",
+                            onConfirmed = { onPayInvoice(k.invoiceId) }
+                        )
+                    }
+                }
+            }
+        }
+
+        is UiKind.AssociationCard -> {
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (node.onStack) AccentBlue else MaterialTheme.colorScheme.outlineVariant
+                ),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (k.mediaNode != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Default.Image,
+                                        contentDescription = null,
+                                        tint = AccentBlue
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = k.title ?: k.typeLabel ?: "Record",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (!k.description.isNullOrBlank()) {
+                                    Text(
+                                        text = k.description!!,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            k.metricNode?.toInt()?.takeIf { it in tree.nodes.indices }?.let { mIdx ->
+                                UiNodeView(
+                                    tree = tree,
+                                    node = tree.nodes[mIdx],
+                                    onTapHandle = onTapHandle,
+                                    onPayInvoice = onPayInvoice
+                                )
+                            }
+                            node.itemHandle?.let { handle ->
+                                PlusStackButton(
+                                    onStack = node.onStack,
+                                    sealedInStream = node.sealedInTosStream,
+                                    onClick = { onTapHandle(handle) }
+                                )
+                            }
+                        }
+                    }
+
+                    if (k.fields.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            k.fields.forEach { f ->
+                                val vIdx = f.valueNode.toInt()
+                                if (vIdx in tree.nodes.indices) {
+                                    val vText = scalarTextPreview(tree.nodes[vIdx])
+                                    if (vText != null) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                        ) {
+                                            Text(
+                                                text = "${f.key}: $vText",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        is UiKind.CollectionView -> {
+            var mode by remember(k.defaultMode) { mutableStateOf(k.defaultMode) }
+
+            Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (k.items.size >= 2) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${k.items.size} items",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(
+                                selected = mode == CollectionMode.LIST,
+                                onClick = { mode = CollectionMode.LIST },
+                                label = { Text("List", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            FilterChip(
+                                selected = mode == CollectionMode.GRID,
+                                onClick = { mode = CollectionMode.GRID },
+                                label = { Text("Grid", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            if (k.supportsTable) {
+                                FilterChip(
+                                    selected = mode == CollectionMode.TABLE,
+                                    onClick = { mode = CollectionMode.TABLE },
+                                    label = { Text("Compare", style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                when (mode) {
+                    CollectionMode.TABLE -> {
+                        ComparisonTableView(tree = tree, collection = k)
+                    }
+                    CollectionMode.GRID -> {
+                        val rows = k.items.chunked(2)
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            rows.forEach { pair ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    pair.forEach { childId ->
+                                        val cIdx = childId.toInt()
+                                        if (cIdx in tree.nodes.indices) {
+                                            Box(modifier = Modifier.weight(1f)) {
+                                                UiNodeView(
+                                                    tree = tree,
+                                                    node = tree.nodes[cIdx],
+                                                    onTapHandle = onTapHandle,
+                                                    onPayInvoice = onPayInvoice
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (pair.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    CollectionMode.LIST -> {
+                        if (k.items.isEmpty()) {
+                            Text(
+                                text = "Empty list 🔳",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                k.items.forEach { childId ->
+                                    val cIdx = childId.toInt()
+                                    if (cIdx in tree.nodes.indices) {
+                                        UiNodeView(
+                                            tree = tree,
+                                            node = tree.nodes[cIdx],
+                                            onTapHandle = onTapHandle,
+                                            onPayInvoice = onPayInvoice
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ComparisonTableView(tree: UiTree, collection: UiKind.CollectionView) {
+    val cards = collection.items.mapNotNull { id ->
+        tree.nodes.getOrNull(id.toInt())?.kind as? UiKind.AssociationCard
+    }
+    if (cards.isEmpty()) return
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+    ) {
+        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "Field",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.width(80.dp)
+                )
+                cards.forEach { c ->
+                    Text(
+                        text = c.title ?: "Item",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.width(120.dp),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            HorizontalDivider()
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "price",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.width(80.dp)
+                )
+                cards.forEach { c ->
+                    val priceStr = c.metricNode?.toInt()
+                        ?.let { tree.nodes.getOrNull(it)?.kind as? UiKind.Money }
+                        ?.amountDisplay ?: "—"
+                    Text(
+                        text = priceStr,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.width(120.dp)
+                    )
+                }
+            }
+            collection.tableColumns.filter { it != "name" && it != "price" }.forEach { col ->
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = col,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.width(80.dp)
+                    )
+                    cards.forEach { c ->
+                        val cell = c.fields.find { it.key == col }
+                            ?.let { tree.nodes.getOrNull(it.valueNode.toInt()) }
+                            ?.let { scalarTextPreview(it) } ?: "—"
+                        Text(
+                            text = cell,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.width(120.dp),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun scalarTextPreview(node: UiNode): String? {
+    return when (val k = node.kind) {
+        is UiKind.Text -> k.value
+        is UiKind.Number -> k.value
+        is UiKind.Bool -> if (k.value) "yes" else "no"
+        is UiKind.Money -> k.amountDisplay
+        else -> null
+    }
+}
+
+@Composable
+fun PlusStackButton(
+    onStack: Boolean,
+    sealedInStream: Boolean,
+    onClick: () -> Unit
+) {
+    if (sealedInStream) {
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.size(32.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    Icons.Default.Check,
+                    contentDescription = "Sealed in stream",
+                    modifier = Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        return
+    }
+
+    OutlinedButton(
+        onClick = onClick,
+        shape = CircleShape,
+        contentPadding = PaddingValues(0.dp),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = if (onStack) AccentBlue else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+            contentColor = if (onStack) Color.White else MaterialTheme.colorScheme.onSurface
+        ),
+        border = BorderStroke(
+            1.dp,
+            if (onStack) AccentBlue else MaterialTheme.colorScheme.outlineVariant
+        ),
+        modifier = Modifier.size(32.dp)
+    ) {
+        Icon(
+            Icons.Default.Add,
+            contentDescription = "Push to stack",
+            modifier = Modifier.size(18.dp)
+        )
+    }
+}
+
+@Composable
+fun SlideToPayTrack(
+    label: String,
+    onConfirmed: () -> Unit
+) {
+    var progress by remember { mutableFloatStateOf(0f) }
+    var triggered by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
+            .padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Slider(
+            value = progress,
+            onValueChange = { next ->
+                if (!triggered) {
+                    progress = next
+                    if (next >= 0.94f) {
+                        triggered = true
+                        progress = 1f
+                        onConfirmed()
+                    }
+                }
+            },
+            onValueChangeFinished = {
+                if (!triggered && progress < 0.94f) {
+                    progress = 0f
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
