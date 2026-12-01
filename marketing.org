@@ -66,7 +66,7 @@ your secret key is all you need to restore all your data.
 Beyond that, Subverse is highly programmable. Instead of making a
 website and having to worry about making pretty documents, you just
 make chatbots. You choose from a library of chat functionality - you
-don't need to reinvent shopping carts or Frequenty Asked
+don't need to reinvent shopping carts or Frequently Asked
 Questions. Subverse is AI ready, if you have an LLM trained on your
 content, you just plug it in. Due to the introduction-based nature of
 Subverse, you may have many chatbots in your organization just to make
@@ -120,7 +120,7 @@ can write on a piece of paper and put somewhere safe. If you lose your
 phone, all you have to do to recover is type the master key into your
 new phone. Your backup will be automatically restored.
 
-Subverse keeps your data that need it to remember, and disposes of
+Subverse keeps the data you need it to remember, and disposes of
 toxic waste (your data that is worth much more to your adversaries
 than it is to you).
 *** Infinitely customizable
@@ -218,14 +218,12 @@ There are a lot of adversaries on the internet.
   discover in your personal data (governments, abusive exes, stalkers,
   kidnappers)
 *** Can anyone monitoring my communications tell if I'm using subverse?
-No.
-
-They can tell you're connected to i2p (the anonymizing network
-subverse communicates over). They cannot tell if you are using it to
-communicate at all, and they cannot tell if you use subverse or even
-have it installed.
-
-There are ways to hide even that you are connected to i2p.
+Subverse encrypts all peer-to-peer traffic and uses =libp2p= relay
+routing rather than central Subverse servers or DNS lookups, so
+observers cannot read your messages or see a central platform you are
+connecting to. Adding stronger mixnet / cover-traffic transport
+obfuscation so observers cannot distinguish Subverse traffic from
+background noise is a longer-term goal.
 *** Doesn't using a privacy tool flag me as 'hiding something'?
 Potentially it can attract unwanted attention. It really depends on
 how common the tool is, its effectiveness, and the level of
@@ -234,7 +232,7 @@ connections, so it generally doesn't arouse suspicion. But SSL is
 absolutely a privacy tool.
 *** What happens if I lose my master key?
 Your backup data would be permanently inaccessible, and you would have
-to re-establish contact with your friends and colleagues, similiar to
+to re-establish contact with your friends and colleagues, similar to
 how you would today if you changed phone numbers.
 
 Definitely avoid losing your master key, if possible, but it's not the

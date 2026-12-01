@@ -11,9 +11,9 @@
  never how the web was supposed to work.
 
  Sure, you can run a website on your own server. That is, if you have
- server hardware, know how to install a webserver, how format your
+ server hardware, know how to install a webserver, how to format your
  content in html and css (or whatever equally arcane framework built
- on top of those things, how to authenticate your content, how to
+ on top of those things), how to authenticate your content, how to
  resist DOS attacks, etc. The web as originally conceived, solves none
  of these things. A bunch of stuff built on top of the web doesn't
  solve it either. It is just more of the same: complexity that almost
@@ -41,7 +41,7 @@ name. But it's your name for them, not theirs.
 ** Account and password fatigue
 *** The problem
 The web has no built-in authentication - every website makes you
-create an account and each one has its own way of identifiying
+create an account and each one has its own way of identifying
 you. It's maddening! It goes something like this: "Type in my email,
 type in my password, oh I guess I forgot my password, reset the
 password, go to my email, click the link, type a new password, oh i
@@ -57,7 +57,7 @@ you talk to them later. There is no login page, you just get straight down to
 business. Data like your home address, phone number etc are exchanged
 automatically with trusted parties. When you buy something online,
 even from a merchant you've never used before, you just choose the
-item and and buy it. That's it. No typing in credit card numbers or
+item and buy it. That's it. No typing in credit card numbers or
 expiration dates or addresses.
 ** Broken links
 *** The problem
@@ -65,7 +65,7 @@ You've been searching for an answer to an obscure question, and you've
 found where the answer is, you just have to click this link! Uh oh,
 the website that had your answer is gone and now it is a porn site.
 *** The solution
-Content on Subverse is authenticated and distrubuted, so that whoever
+Content on Subverse is authenticated and distributed, so that whoever
 came up with the content you need doesn't have to stay around
 forever. Anyone else can host a copy of it and you can find it easily
 and still be sure it's authentic. That doesn't guarantee that all
@@ -117,7 +117,7 @@ do is send you the data of their catalog. Subverse presents it.
 
 What makes this powerful is that when companies can't silo their data,
 you are empowered: imagine being able to say "buy me this widget from
-any retailed i previously trusted, whichever is cheapest, and
+any retailer I previously trusted, whichever is cheapest, and
 automatically share my shipping info and pay for it". Then subverse
 can gather the data and execute the plan without having to be
 specially programmed to understand each retailer's website separately

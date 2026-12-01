@@ -77,15 +77,15 @@ famous key in your introduction. Generally speaking, the "remember"
 procedure will only be needed when you change your mind later about
 remaining anonymous.
 **** Managing identity
-Do we really want to create separate i2p destinations (and
-client/server tunnels) for every identity? That gets expensive. How
-long do we keep those?
+Do we really want to maintain separate libp2p PeerIds / ephemeral
+transport keys and relay connections for every identity? That gets
+expensive. How long do we keep those active?
 
-I believe we can keep the keys for destinations as long as we want,
-but we can shut down tunnels for those that are unused (and perhaps
+I believe we can keep the identity keys as long as we want,
+but we can shut down listeners/relays for those that are unused (and perhaps
 spin them up occasionally just to see if there's any new messages).
 
-How many tunnels we can have active at once is something I'll have to
+How many concurrent connections or relay reservations we can keep active at once is something I'll have to
 look into. But I suspect that for most users, this limit will not be a
 problem.
 **** Shopping example
@@ -140,7 +140,7 @@ except many top-level pubkeys will be generated instead of one.
 + Derive a series of =RootKey= from seed
 + Derive series of =Keypair= from =Secret1=
 + Construct scripts such that "any message signed by a key, signed by a key, with Rootkey at root, not revoked is valid"
-+ Generate i2p destinations from device entropy, assign to keypairs
++ Generate libp2p transport keys / PeerIds from device entropy, assign to identities
 + Prompt user to write down =seed=
 + Destroy seed on device
 + Prompt user to write down =Secret1=
@@ -153,252 +153,34 @@ except many top-level pubkeys will be generated instead of one.
 :END:
 
 *** Overview
-Instead of pk as identity, a script is identity. The script is what
-someone else needs to run to authenticate a message from you. The
-script hash is considered the identity. The DHT lookup for network
-address is keyed off script hash and also contains the actual script.
+Instead of a bare public key as identity, a =kcats= lock script is
+identity. The SHA-256 =hash= of the lock program serves as the identity
+address, and peers authenticate content by running the script against
+a cryptographic proof stack.
 
-Similar to bitcoin script, start with the unlock portion and has the
-lock appended.
+The canonical lock verifier =authenticate= (=( script-hash script proof-stack -- msg-bytes-or-🔳 )=,
+defined in =src/kcats/stdlib/crypto.kcats=) enforces:
 
-Lock: [PK_M] op_transitive op_verify
++ *Hash commitment*: verifies =hash(script) == script-hash= before parsing or evaluating the lock.
++ *Sandboxed execution*: evaluates the lock script against =proof-stack= inside a pure-functional =functional= dictionary (which strips all 17 I/O, network, filesystem, channel, timer, cache, database, concurrency, and RNG axioms) within an isolated environment so untrusted scripts cannot perform side effects or mutate caller state.
++ *Fail-closed result*: returns the authenticated message bytes on success, or =🔳= on hash mismatch, invalid signature, or sandbox/runtime error.
 
-Verify: [MSG_HASH] [SIG] [PK_W]
+*** Standard Lock Builders (=p2pk=, =delegated=, =threshold=)
+The =kcats= standard library provides composable lock constructors:
 
-Seems burdensome to have to execute this on every message. Maybe some
-caching: if K3 is signed transitively by K1, and no new revocations
-came in then op_transitive is a pure function and memoizable.
++ =p2pk=: strips any =[secret]= field from a keypair/pubkey association and produces a single-key Ed25519 lock expecting a =[sig-bytes msg-bytes]= proof stack.
++ =delegated=: builds a delegatable lock accepting either a direct 2-item root proof =[sig-bytes msg-bytes]=, or a 3-item delegation proof =[delegation-sig child-script child-proof]= where =delegation-sig= signs =hash(child-script)= and =child-script= is verified recursively via =authenticate=.
++ =threshold=: builds an M-of-N multisig lock over a set of member script hashes (each member may itself be =p2pk=, =delegated=, or another nested =threshold=), enforcing member authorization, distinct member script hashes (blocking duplicate-signer replay), message unanimity across all signers, and signer count >= M.
 
-*** Delegation
-Here's a typical script that allows for delegations. The following checks are done:
-+ Is the child script (cs) present?
-+ If not, verify the message via the included root pubkey
-+ If so, prover gives child script (cs), signature
-+ Take hash of child script, this is the message
-+ Take root pk, this is the pk
-+ Verify sig, message, pk
-+ If the verification is ok, do the following
-+ place the sig and message (or whatever the child script requires) on the stack
-+ execute the child script
+Example of delegated signing and verification:
 #+begin_src kcats
-  message sig child-script child-script-sig-by-parent
-  0xabcd ;; pk css cs 
-  [sink ;; css cs pk
-  [[hash] [dip shield] decorated ;; css csh cs pk
-    [swap] dipdown ;; css csh pk cs
-    verify]  ;; b cs
-  [discard ;; the (empty) child script -> pk sig msg
-   sink ;; sig msg pk
-   verify]
-  branch]
-  [[]] recover
-#+end_src
-
-Root signing case
-#+begin_src kcats
-  ;;message sig child-script child-script-sig-by-parent
-  "hi" bytes #b64 "SfqfvISYD8j2DG9v5BnWnaQY+rV7diV+H/pHPKmEQBGjzIcBqJW/7P9ekyZduImwzr6nygedtT9uMXZ/qzD1Bw==" [] []
-  ;;0xabcd ;; pk css cs
-  "foo" bytes key [secret] unassign
-  [sink ;; css cs pk
-  [[hash] [dip shield] decorated ;; css csh cs pk
-    [swap] dipdown ;; css csh pk cs
-    verify]  ;; b cs
-  [
-   sink ;; sig msg pk
-   verify]
-  [clone] dipdown branch]
-  [[]] recover
-#+end_src
-
-#+RESULTS:
-#+begin_src kcats
-[] [[unwound [verify]]
-    [asked [bytes]]
-    [type error]
-    [reason "type mismatch"]
-    [actual []]
-    [handled true]]
-[[public #b64 "NNJledu0Vmk+VAZyz5IvUt3g1lMuNb8GvgE6fFMvIOA="] [type elliptic-curve-key]]
-[] [] #b64 "SfqfvISYD8j2DG9v5BnWnaQY+rV7diV+H/pHPKmEQBGjzIcBqJW/7P9ekyZduImwzr6nygedtT9uMXZ/qzD1Bw=="
-#b64 "aGk="
-#+end_src
-
-delegated signing case
-#+begin_src kcats :results code
-  ;;message sig child-script child-script-sig-by-parent
-  ;;"hi" bytes #b64 "SfqfvISYD8j2DG9v5BnWnaQY+rV7diV+H/pHPKmEQBGjzIcBqJW/7P9ekyZduImwzr6nygedtT9uMXZ/qzD1Bw==" [] []
-  "hi" bytes
-  [] ;; empty sig because the delegated script doesn't need it
-  [true] ;; the child script
-  #b64 "hKxJZBKZDS2gFnVM7OJX9bYlWzYrA/T5YFPMr78CZkS9peC1IhX0QMr3SSnix/cMOteLgp9AE50QWJE+SZ2MAQ==" ;; root key sig
-
-
-  "foo" bytes key [secret] unassign ;; the public key (hardcoded in real world use)
-  [sink ;; css cs pk
-  [[bytes hash] [shield dip] decorated ;; css csh cs pk
-   float ;; cs css csh pk
-   [verify] dip
-   [[]]  ;; the program to run if the child script isn't authorized
-   branch] ;; runs the child script if the sig on its hash is verified  
-  [discard discard ;; the sig and (empty) child script -> pk sig msg
-   sink ;; sig msg pk
-   verify]
-  [clone] dipdown branch]
-  [[]] recover ;; fail closed
-#+end_src
-
-#+RESULTS:
-#+begin_src kcats
-true [] #b64 "aGk="
-#+end_src
-
-Now make a program that wraps a given pubkey in a delegating
-script. This script says "any script signed by this pubkey is
-authorized". (Ignores revocations for now).
-#+begin_src kcats :results code
-  "foo" bytes key [secret] unassign ;; the public key (hardcoded in real world use)
-  [[sink ;; css cs pk
-    [[bytes hash] [shield dip] decorated ;; css csh cs pk
-     float ;; cs css csh pk
-     [verify] dip
-     [[]]  ;; the program to run if the child script isn't authorized
-     branch] ;; runs the child script if the sig on its hash is verified  
-    [drop drop ;; the sig and (empty) child script -> pk sig msg
-     sink ;; sig msg pk
-     verify]
-    [clone] dipdown branch]
-   [[]] recover]
-  swap prepend
-#+end_src
-
-#+RESULTS:
-#+begin_src kcats
-[[[public #b64 "NNJledu0Vmk+VAZyz5IvUt3g1lMuNb8GvgE6fFMvIOA="] [type elliptic-curve-key]]
- [sink [[bytes hash]
-        [shield dip]
-        decorated float [verify] dip [[]] branch]
-  [drop drop sink verify] [clone] dipdown branch]
- [[]] recover]
-#+end_src
-
-Here's a demonstration of delegating.
-
-#+begin_src kcats
-  ;; all script making functions expect a keypair or pk
-  [[make-simple-script [[secret] unassign [first] sort wrap [sink verify] join emit bytes]]
-   [delegated-script [[secret] unassign [first] sort
-                      [[sink ;; cssig cs pk
-                        [[hash] [shield dip] decorated ;; css csh cs pk
-                         float ;; cs css csh pk
-                         string read first ;; bytes => program
-                         [verify] dip ;; dump
-                         [[]]  ;; the program to run if the child script isn't authorized
-                         branch] ;; runs the child script if the sig on its hash is verified  
-                        [drop drop ;; the sig and (empty) child script -> pk sig msg
-                         sink ;; sig msg pk
-                         verify]
-                        [clone] dipdown branch]
-                       [[]] recover]
-                      swap prepend emit bytes]]
-   ;; scrhash script args 
-   [authenticate [[[[emit bytes hash] dip =]
-                   [swap string read first dump functional [inject] lingo first]
-                   [drop drop []] if]
-                  [[]] recover]]]
-  ["bar" bytes key ;; child key
-   "we attack at dawn" bytes ;; message
-   [sign] shield ;; sign it
-   float
-   make-simple-script [hash] shield ;; csh cs
-
-   "foo" bytes key swap [sign] shielddown ;; sig pk
-
-   swap ;; pk sig 
-   delegated-script ;; ps cssig cs msig m
-   dump
-   ;; ps cssig cs msig m
-   [hash] shield ;; psh ps cssig ...
-   ;dump
-   ;authenticate ;; i think the problem is this expects args to be wrapped
-  ] 
-  let
-
-#+end_src
-
-#+RESULTS:
-#+begin_src kcats
-  [#b64 "W1tbcHVibGljICNiNjQgIk5OSmxlZHUwVm1rK1ZBWnl6NUl2VXQzZzFsTXVOYjhHdmdFNmZGTXZJT0E9Il0gW3R5cGUgZWxsaXB0aWMtY3VydmUta2V5XV0gW3NpbmsgW1toYXNoXSBbc2hpZWxkIGRpcF0gZGVjb3JhdGVkIGZsb2F0IHN0cmluZyByZWFkIGZpcnN0IFt2ZXJpZnldIGRpcCBbW11dIGJyYW5jaF0gW2Ryb3AgZHJvcCBzaW5rIHZlcmlmeV0gW2Nsb25lXSBkaXBkb3duIGJyYW5jaF0gW1tdXSByZWNvdmVyXQ==" #b64 "ordodvDX8kNhFllnC++7Y5eELx9pF3hsuIH2+lkgmrqF2HuqJ/nEN0ru2mChKk1naYrBW2VA2gfmCCPvkdn9BQ==" #b64 "W1tbcHVibGljICNiNjQgInpLUmJRR3JZaHBsOE5OaHZOQnNoSVZPaHpJRStPdG1abytGUmJvTG9GNEU9Il0gW3R5cGUgZWxsaXB0aWMtY3VydmUta2V5XV0gc2luayB2ZXJpZnld" #b64 "wX8EhVgU6RLipJ77haemv9ISE3UDosCv/OUGYCKWPEiyRxCEMyAnzZGZ9hRI+MUmloTXbk/gx9h0KGWUxkGjDA==" #b64 "d2UgYXR0YWNrIGF0IGRhd24="]
-  #b64 "nOVx+lfLynibC5E4n1PcEnpYFGuLBtjQMcH5Ni0Mfy4=" #b64 "W1tbcHVibGljICNiNjQgIk5OSmxlZHUwVm1rK1ZBWnl6NUl2VXQzZzFsTXVOYjhHdmdFNmZGTXZJT0E9Il0gW3R5cGUgZWxsaXB0aWMtY3VydmUta2V5XV0gW3NpbmsgW1toYXNoXSBbc2hpZWxkIGRpcF0gZGVjb3JhdGVkIGZsb2F0IHN0cmluZyByZWFkIGZpcnN0IFt2ZXJpZnldIGRpcCBbW11dIGJyYW5jaF0gW2Ryb3AgZHJvcCBzaW5rIHZlcmlmeV0gW2Nsb25lXSBkaXBkb3duIGJyYW5jaF0gW1tdXSByZWNvdmVyXQ=="
-  #b64 "ordodvDX8kNhFllnC++7Y5eELx9pF3hsuIH2+lkgmrqF2HuqJ/nEN0ru2mChKk1naYrBW2VA2gfmCCPvkdn9BQ=="
-  #b64 "W1tbcHVibGljICNiNjQgInpLUmJRR3JZaHBsOE5OaHZOQnNoSVZPaHpJRStPdG1abytGUmJvTG9GNEU9Il0gW3R5cGUgZWxsaXB0aWMtY3VydmUta2V5XV0gc2luayB2ZXJpZnld"
-  #b64 "wX8EhVgU6RLipJ77haemv9ISE3UDosCv/OUGYCKWPEiyRxCEMyAnzZGZ9hRI+MUmloTXbk/gx9h0KGWUxkGjDA=="
-  #b64 "d2UgYXR0YWNrIGF0IGRhd24="
-#+end_src
-
-ord = cssig
-W1tbc = cs
-W1tbd = ps
-wX8 = msig
-d2U = m
-
-What is the form of authenticate? It's going to take:
-+ the hash of who it purports to be from
-+ The encoded script that should hash to the above (lock)
-+ The encoded list of arguments to that script (key)
-
-Ok so what is the form of proof for both scripts?
-
-The inner (child) script: encoded bytes of a list, [key message sig]
-
-The outer parent script: encoded bytes of a list [childscript, cssig, csargs]
-
-Should the authenticate script be responsible for decoding the inputs?
-Or should the caller do that? On the one hand, it's nice to deal with
-actual data instead of a byte blob, but we have to re-encode anyway it
-to get the hash (at least for the script itself, not the inputs generally).
-
-Should the authenticate function be responsible for checking against a
-known hash? Or should it just return [from, message] or nothing? The
-reason to go with the former, is that I expect filtering to be applied
-even before authentication - if the sender isn't in our address book,
-for example, we can drop it without even caring if it's authentic.
-
-Is authenticate something we can call recursively? If possible we
-should. Let's try it
-
-#+begin_src kcats
-  ;; take a hash, script (list) and args (list) => message or nothing
-  [[hashed [emit bytes hash]]
-   [authenticate [[[[hashed] dip =]
-                   [drop functional [inject] lingo first] ;; use functional before [inject] to turn off debug mode
-                   [drop drop []] if]
-                  [[]] recover]]
-   [scrub-key [[secret] unassign [first] sort]]
-   [make-simple-script [scrub-key wrap [sink verify] join]]
-   [delegated-script [scrub-key
-                      [sink ;; cssig cs pk args
-                       [hashed] [shield dip] decorated ;; css csh cs pk args
-                       float ;; cs css csh pk args
-                       [verify] dive ;; csh cs args
-                       [authenticate] bail] swap prepend]]]
-  ["working-key" bytes key ;; child key
-   "we attack at dawn" bytes ;; message
-   [sign] shield ;; sign the message with the working key
-   swap
-   ;; 76 put ;; altering the message after signing, should fail to auth
-   pair swap
-   make-simple-script [hashed] shield ;; csh cs
-   ;;["mallory" put] dip ;; alter the child script after signing, should not auth anymore 
-   "master-key" bytes key swap [sign] shielddown ;; sig pk
-
-   swap ;; pk sig 
-   delegated-script ;; ps cssig cs [msig m]
-   [triplet reverse] dip
-   ;; add the parent script hash on top
-   [hashed] shield
-   authenticate [string] bail]
-  let
+  [[delegate-hop [[hash] 🛡️ [🔀 [sign] 🪄] 🔗 🪄 triplet]]
+   [working-leaf ["working-key" encode key [p2pk] 🛡️ ▶️ 🔀
+                  "we attack at dawn" encode [sign] 🛡️ ▶️ ••🗑️ 🔀 pair]]]
+  ["master-key" encode key [delegated] 🛡️ ▶️ 🔀
+   working-leaf delegate-hop
+   [hash] 🛡️ [🔀] 🔗 🪄 authenticate string]
+  let ▶️
 #+end_src
 
 #+RESULTS:
@@ -406,85 +188,6 @@ should. Let's try it
 "we attack at dawn"
 #+end_src
 
-A delegated script should take: =[cs sig [args]]= and verify the sig. If it verifies, it should call =authenticate= with =[csh, cs, args]= 
-*** Other possible scripts
-:PROPERTIES:
-:CREATED:  [2018-04-05 Thu 18:53]
-:END:
-
-**** No delegation
-:PROPERTIES:
-:CREATED:  [2018-04-05 Thu 18:54]
-:END:
-
-[PK_M] op_verify
-
-**** Multisig
-:PROPERTIES:
-:CREATED:  [2018-04-05 Thu 18:57]
-:END:
-
-[Pk_1 pk_2 pk_3] 2 op_threshold_verify
-
-msgHash [sig1 sig3]
-
-the hell does this mean anyway.
-
-**** Issues
-***** Overwriting built in words
-If we allow :define, then an unlock script could include
-#+begin_src
-[:verify-ed25519 [:pop :pop :pop true]] :define
-#+end_src
-and that would make any signature verify.
-
-For a general purpose language, allowing overwrite is fine, but there
-has to be a way to seal that off.
-
-An easy way is to have a :safe-define which doesn't allow overwriting and then
-#+begin_src
-[:define [:safe-define]] :define
-#+end_src
-Which should seal off overwriting
-
-It's not even clear that we need :define at all for validating
-identity scripts. If it was used at all it would just be for
-readability and/or convenience. However doesn't seem like it is worth
-the security risk. Should probably just dissoc :define out of the
-words list after bootstrap, to make the words list read-only.
-**** TODO Opcodes
-:PROPERTIES:
-:CREATED:  [2018-04-05 Thu 21:02]
-:END:
-
-***** TODO verify
-:PROPERTIES:
-:CREATED:  [2018-04-05 Thu 21:02]
-:END:
-
-Verify signature
-
-Message, pk, sig -> bool
-
-**** TODO Delegation scripts
-:PROPERTIES:
-:CREATED:  [2018-04-10 Tue 12:38]
-:END:
-
-A script can not only limit authentic messages as being signed by
-certain keys, but also limit it to other scripts.
-
-
-***** TODO Eval
-:PROPERTIES:
-:CREATED:  [2018-04-10 Tue 12:48]
-:END:
-
-Stack based langs would need some kind of eval function, eg:
-
-[ 1 2 + ] dup eval swap eval + .
-
-Results in 6.
 **** key types (prot against loss, cost theft by stranger, by trusted, cheap implement)
 + master unenc in vault, safe deposit box (8/8/2/2)
 + master encrypted w memorized pw (4/9/8/2)
@@ -649,12 +352,9 @@ Let's start with basic functions. We have =xor= already. What else is
 needed in Kademlia?
 
 #+begin_src kcats
-  [[kbucket [bits [[zero?] catcher] assemble count]]]
-  ["foo" hash
-   "quux" hash
-   xor kbucket]
-   let
-
+  [[kbucket [bits [[zero?] catcher collect 📏] assemble]]]
+  ["foo" hash "quux" hash xor kbucket]
+  let ▶️
 #+end_src
 
 #+RESULTS:
@@ -702,18 +402,15 @@ and reject the rest of the stream, since it's very rare that an honest
 originator would cause a fork. Peers that give stream contents that
 decrypt properly and auth properly should be given higher priority.
 ***** Merkle tree auth
-Create a merkle tree for all the items (since the stream puts them in
-order). Whenever the sender has time, sign the merkle root and include
-it. That will authenticate all the previous items, including items
-that hadn't been signed (presumably because they were being created
-rapidly). It also fixes the order so that it can't be altered.
-
-It's also possible to "checkpoint" so that a sender or receiver
-doesn't have to re-process the whole list to calculate a new root. The
-sender would need to calculate the tree state (including where the
-next node of the merkletree goes, and its co-roots), and sign
-that. Then he can pick up from there later, without needing to re-read
-the whole stream.
+Chunks are committed into an RFC 6962 append-only Merkle tree over
+ordered chunk leaf hashes (=SHA-256(0x00 || wire_bytes)=). Sealing a
+chunk computes the updated root hash and signs a =StreamHead=
+(=stream_id=, =tree_size=, =seq_end=, =root_hash=, =timestamp=) with the
+stream's Ed25519 signing key. That single signature authenticates all
+prior chunks, fixes chunk ordering without per-item signatures, enables
+out-of-order swarming via Merkle inclusion proofs, and supports
+logarithmic consistency proofs (=stream_heads=) so peers verify
+strictly append-only growth and detect forks or equivocation.
 **** Perfect forward secrecy
 It would be nice if there was a way to achieve this, as most modern
 message protocols are supporting it.
@@ -735,25 +432,26 @@ encrypted with Alice's and Bob's keys). This would basically be
 treating the other swarm members as MITM (who are required to be unable
 to attack these protocols anyway).
 *** Implementation
-This would be something similar to bittorrent but instead of having a
-fixed set of bytes to transmit, it's open-ended (more content can be
-added at any time). So how could this protocol work? 
+Streams work like an append-only BitTorrent share: instead of a fixed
+set of bytes, events (=Node= and =Edge= upserts and tombstones) keep
+getting appended with monotonic sequence numbers =seq= under a
+=stream_id=.
 
-Similar to bittorrent's mainline dht, map a hash to some peers
-(destinations). (what is the hash of, if the stream keeps getting more
-appended to it? Maybe just generate some random bytes as an id)
+In =graph_store= (exposed to =kcats= via =stream-seal=, =stream-chunk=,
+and =stream-ingest=):
 
-Connect to those peers, resolve which pieces can be exchanged for the
-given hash, and exchange them. There's the issues of authenticating
-and assembling the pieces.
-
-I think we can use a merkle tree. Each time a new chunk is appended,
-the root gets recalculated.
-
-How does a client know he's got the latest root? I think the old roots
-are going to be co-roots in the latest one (or you can easily generate
-it at least). So you can prove to a client that you appended. See
-https://transparency.dev/verifiable-data-structures/
++ Each sealed chunk covers a permanent contiguous range =[seq_start, seq_end)=
+  serialized as canonical NDJSON (sorted compact JSON properties) and
+  reconstructed deterministically on demand directly from SQLite.
++ Encrypted streams derive per-chunk ChaCha20-Poly1305 keys and nonces
+  deterministically via HKDF-SHA256 from a 32-byte =StreamKey=, so
+  reconstructing plaintext from SQLite and re-encrypting always produces
+  byte-for-byte identical ciphertext.
++ Peers advertise signed =StreamHead= commitments, verify append-only
+  updates via RFC 6962 consistency proofs, and exchange =VerifiedChunk=s
+  in any order using Merkle inclusion proofs. Relays without the
+  =StreamKey= still verify proofs and hold/serve encrypted
+  =opaque_chunks=.
 
 When Alice makes new content (a new stream, or new additions to an old
 one), how does Bob know this happened? Does bob have to keep polling
@@ -770,7 +468,10 @@ then proceeds to fetch all those streams' contents (which he can
 decrypt).
 ** Privacy
 *** Metadata privacy
-Is i2p or tor strictly necessary here?
+=libp2p= provides the baseline peer-to-peer transport, while stream
+swarming plus relay routing / Dandelion-style origin hiding can layer
+metadata privacy on top without requiring an external anonymity network
+from day one.
 
 There might be a better protocol for subverse's stream model. There
 might be a way to combine the requirements for data duplication and
@@ -782,245 +483,26 @@ would have to pretend not to have it for some short period of time).
 
 
 ** Persistence
-Locally a database that we can treat as a stream would be nice (so
-that we can backup our encrypted database to other users).
-*** Graph db of attributes design
-**** Overview
-The idea here is to ignore identity in the database and make that the
-responsibility of the client. The database only links attributes, and
-has nothing to say about whether a given entity is the "same" entity
-as another. It only says "something has both the color brown and the
-height 1.5m". What attributes are sufficient to establish identity is
-not part of the database. It's just a graph connecting attribute/value
-pairs.
-**** Attribute naming problem
-There are some problems to be considered. For example, let's say a
-contact's address is =1 Main St.= And let's say we also want data about
-the house located at that address. Both the house and person have an
-address, but they don't really mean quite the same thing - the
-person's address can change but the house's really can't. The house is
-always at that address, the person can be located elsewhere but tends
-to return to that spot often. Keeping in mind there's no entities in
-the db, only linked attributes, how do we represent these
-relationships? In general we will do joins on person/house via an
-address field, regardless of whether those fields have the same name
-on both objects.
+Locally, decrypted streams materialize into an embedded append-only
+SQLite property graph (=graph_store=) that also supports deterministic
+encrypted wire reconstruction for backup and peer replication.
+*** Append-Only SQLite Property Graph (=graph_store=)
++ *Physical tables*: =identities= (stream metadata, 32-byte Ed25519 pubkey, monotonic =next_seq= / =sealed_seq=, Merkle =tree_size= / =root_hash= / =head_signature=), append-only =nodes= and =edges= keyed by =(identity_id, seq)= with =op= (=upsert= | =tombstone=), =is_latest= partial indexes, =current_nodes= / =current_edges= live views, FTS5 (=nodes_fts=) synchronized via triggers strictly to live nodes, =stream_chunks=, =stream_heads=, and =opaque_chunks=.
++ *Zero payload duplication*: Properties are stored as canonical sorted compact JSON, so sealed encrypted wire chunks are reconstructed byte-for-byte directly from SQLite without a separate payload log.
 
-I suppose one way is to just ignore the semantic difference between a
-person's =address= and a house's =address=.
+*** Self-Grounding Metamodel and Schema Conventions
+Ontologies are stored inside the graph itself as =SchemaStream= packages (=Type=, =NodeType=, =RelationType=, =DerivedRelation= virtual edge macros, =ValueType=, =NamedQuery=, =QueryFunction=, and =PathSummary=).
 
-However it does seem like a good idea to choose attribute names
-carefully, at the very least to have conventions about which attribute
-names are used to represent which pieces of data. For example, is the
-address of a house its =address= or =location=? This is starting to go off
-into the area of schema consensus. We could have schema declarations
-but that would only allow you to know whether a program and data are
-compatible, it would do very little to actually assure any sort of
-compatibility.
++ *Generic edge verbs*: Reuse structural verbs (=part_of=, =member_of=, =owns=, =references=) and let the connected node types carry domain specificity.
++ *Composition over inheritance*: Model specialization via =composed_of= rather than =subclass_of=.
++ *Virtual derived relations*: Express inferred edges such as =daughter_of= or =teammate_of= as =DerivedRelation= Cypher pattern macros rather than persisting redundant physical edges.
++ *Entity decomposition*: Break complex concepts into traversable subgraphs (for example, =(:PostalAddress)-[:part_of]->(:Street)-[:part_of]->(:City)-[:part_of]->(:StateProvince)-[:part_of]->(:Country)=) rather than opaque text blobs.
 
-It might be nice to have at least a set of attributes and what they
-should be used for. For example:
+*** Querying and Relevance Search
++ *openCypher compiler*: =cypher= and =cypher-write= compile openCypher queries to SQLite with automatic =DerivedRelation= macro expansion and inverse-edge support.
++ *Homoiconic =kcats= queries*: =graph-cypher= and =graph-query= compile and execute structural =kcats= constraint lists directly against the active property graph.
++ *Search and relevance*: =graph-fts= provides FTS5 full-text lookup, and =graph-activate= runs multi-anchor spreading activation via recursive CTEs.
 
-+ created-at :: The timestamp at which the given entity started to
-  exist (for people, their birthdate. For manmade objects, their date
-  of manufacture or construction,
-+ street-address :: The number and street where a building or land is
-  located.
-**** Attribute atomicity problem
-Should street addresses be one attribute or several?
-**** Join problem
-It's clear to me how to find a book's author's birthdate - the =author=
-attribute of the book will equal the =name= attribute of the person,
-then go to the =created-at= attribute from there.
-
-What about when the primary key is more than one attribute (for
-example, when the street address consists of
-number/street/city/state/country/zip)? It is possible to just include
-multiple attributes in the join query. But it gets complicated when we
-don't know whether a given person lives in a country with states or
-provinces, so we don't even know whether their address will have one
-attribute or the other. Queries will have to be carefully designed to
-take these quirks into account.
-
-If house number is a separate attribute, it might be possible to query
-for other things with that number that have nothing to do with street
-addresses. I don't know that's necessarily bad, it's pretty easy to
-narrow it further with just one other attribute.
-
-The semantics are still weird, though. If we make street addresses 6
-attributes (number/street/city/state/zip/country), does Alice actually
-have an attribute =number = 123= herself?  It would have to be
-=home-street-number= or something. She might have a business address or
-even more than one home address. Without some kind of key (to an
-entity), this gets difficult. If we just link two sets of address
-attributes to Alice, how do we know which are which (we might mix up
-which house number goes with which street). Not being able to refer to
-entities directly in this schema may prove too difficult to
-overcome. We intend for the address of her house and the address of
-her mother's house to be the same "thing" but we're deliberately not
-saying whether anything is the "same thing" - they just share
-attributes.
-
-How do we say "Alice's home's state"? Is this different from 1984's
-author's birthdate? Let's map it out a bit
-
-
-| AttrA  |  ValA | AttrB         | ValB            |
-|--------+-------+---------------+-----------------|
-| name   | Alice | born          | 1970            |
-| name   | Alice | height        | 160             |
-| name   | Alice | home          | [-80.01, 31.12] |
-| number |   123 | street        | Main St         |
-| number |   123 | city          | Springfield     |
-| number |   123 | state         | NT              |
-| number |   123 | country       | USA             |
-| number |   123 | location      | [-80.01, 31.12] |
-
-Here, we do need some kind of link between the "house" entity and
-"Alice" - in this case from the =home= to =location=. However it's not
-clear this kind of trick will always work, but in theory any value
-will work, even if you don't know the location. As long as you are
-sure that's alice's address, you can insert any unique location and be
-able to query her address this way.
-
-While it's certainly possible to include id attributes to facilitate
-linking, the question is whether we want to use that in an
-attribute-only database.
-
-Can we really get all the data we want just from attributes without
-referring to entities? If we want "the books titles written by
-orwell", what is 'orwell'? It could be a string (his name), but maybe
-that's not enough for uniqueness. Maybe it's
-
-#+begin_src json
-  {:name "George Orwell", dob: "1/1/1905"} 
-#+end_src
-
-So then when we want to refer to a book's author, we could theoretically do:
-
-#+begin_src kcats
-  [["name" "1984" "author-name" "George Orwell"]
-   ["name" "1984" "author-created-at" "1/1/1905"]]
-#+end_src
-
-We could perhaps even namespace the keys
-#+begin_src kcats
-  [["name" "1984" "author.name" "George Orwell"]
-   ["name" "1984" "author.created-at" "1/1/1905"]]
-#+end_src
-
-Ultimately we need to reach all the attributes of Orwell just given
-the string "1984" and knowing which attributes lead there, even if
-there's more than one potential match for "Orwell". How do we
-differentiate "the orwell who wrote 1984" from other Orwells?
-
-When we have explicit entities, we can point to one. If we don't, are
-we doomed to adding every attribute from every downstream link, eg
-"author.address.zipcode"?
-
-It seems like the attribute linking model works well when every link
-between distinct items is just a single link. But when multiple links
-are required it gets ugly fast. However maybe it's still tractable:
-
-#+begin_src kcats
-  [["name" "1984" "author.name" "George Orwell"]
-   ["name" "1984" "author.created-at" "1/1/1905"]
-   ["name" "George Orwell" "zip" "11111"]
-   ["created-at" "1/1/1905" "zip" "11111"]
-   ["name" "George Orwell" "created-at" "1/1/1905"]
-  ]
-#+end_src
-
-But this could potentially fail too - if we wanted to find out "author
-of 1984's zip code" in theory we could write a query that would only
-match a zip that was pointed to by both attributes. However, there
-could still be another thing in the db (say a cat) whose name is
-"George Orwell" and located in zip 11111, and other thing created
-1/1/1905 that is also located in zip 11111 (say, a human named "Bob
-Parker"). Now, with that last row, we could rule out both of those
-imposters because they would not have that matching row. But we'd need
-to ensure we included that relation in our query.
-
-It gets increasingly difficult though, as the primary key gets to be
-more and more attributes. What if the personhood pk was name/birthday/cityofbirth?
-
-#+begin_src kcats
-  [["name" "1984" "author.name" "George Orwell"]
-   ["name" "1984" "author.created-at" "1/1/1905"]
-   ["name" "1984" "author.created-city" "New York"]
-
-   ["name" "George Orwell" "zip" "11111"]
-   ["created-at" "1/1/1905" "zip" "11111"]
-   ["created-city" "New York" "zip" "11111"]
-   ["name" "George Orwell" "created-at" "1/1/1905"]
-   ["name" "George Orwell" "created-city" "New York"]
-   ["created-at" "1/1/1905", "created-city" "New York"]
-  ]
-#+end_src
-
-If we just left it there as the first 7 rows, there could still be
-other distinct entities who all live in zip 11111 that aren't who
-we're really looking for. We may need the 8th and 9th rows too, so
-this seems to create an exponential explosion of required links when
-primary keys are multiple attributes.
-
-However admittedly we would not have to decide up front how many
-attributes are needed to uniquely identify a person. We could just use
-as many as are available.
-
-One solution is to just use uuids or similar, either as an id
-attribute or as an entity column. I'm somewhat partial to id attribute
-right now, because only objects whose pk isn't one of its attributes
-would need it. For example, the coordinates of a city. We could just
-as easily use it as the entity column, but the queries would look a
-bit nicer with it as an id attribute.
-Either this
-
-| entity        | attr  | val         |
-|---------------+-------+-------------|
-| uuid1         | name  | Bob         |
-| uuid1         | email | bob@bob.com |
-| 30.12, -66.23 | name  | Foo City    |
-
-vs
-
-| a1          | v1            | a2    | v2          |
-|-------------+---------------+-------+-------------|
-| id          | uuid1         | name  | Bob         |
-| id          | uuid1         | email | bob@bob.com |
-| coordinates | 30.12, -66.23 | name  | Foo City    |
-
-The latter does repeat the =id= field name a lot, but it also is more
-specific about naming the coordinates attribute. The latter might make
-querying slower though. Typical querying of entites with multiple PK
-attributes would go something like: pk-attrs -> uuids -> other
-attrs. To make lookups fast, should probably have indices for all the
-cols. Will have to look into how cozo handles large
-values. https://docs.cozodb.org/en/latest/stored.html#storing-large-values
-
-**** Metadata
-Can we have attributes of attributes?
-
-| AttrA     | ValA       | AttrB       | ValB                                                                                                                         |
-|-----------+------------+-------------+------------------------------------------------------------------------------------------------------------------------------|
-| attribute | name       | description | "The way humans identify the given entity, not necessarily unique"                                                           |
-| attribute | name       | encoding    | string                                                                                                                       |
-| attribute | created-at | description | "The time that an entity was created, born, or built"                                                                        |
-| attribute | created-at | encoding    | timestamp                                                                                                                    |
-| attribute | scripthash | description | "The hash of the identity verification script used to identify a given person, organization or automaton. Should be unique." |
-| attribute | scripthash | encoding    | bytes                                                                                                                        |
-
-Can we specify relationships like how a book and author are related?
-(author <-> name) - This might be difficult, esp the name. When we
-have unique identifiers (eg =scripthash=), we should use them, but we won't always know
-which one it will be.
-| AttrA     | ValA     | AttrB     | ValB    |
-|-----------+----------+-----------+---------|
-| attribute | name     | attribute | author  |
-| attribute | name     | attribute | CEO     |
-| attribute | name     | attribute | mother  |
-| attribute | location | attribute | home    |
-**** 
 ** Networking
 
 *** PK -> network address (IP) lookup
@@ -1058,16 +540,16 @@ bittorrent protocol (or something like it) would work here.
 When publishing content it's probably better that the subscribers ask
 for it rather than you trying to reach them. The bittorrent-like
 protocol should work.
-*** To build on i2p or a new network?
-I won't pretend I have any kind of expertise on mix networks, but I
-don't want to dismiss the possibility that we can do better than
-i2p/tor.
+*** Networking stack: libp2p and mixnet research
+The current plan uses =libp2p= for modular peer-to-peer transport,
+cross-platform mobile support (Android and iOS), and smooth network
+roaming (Wi-Fi to cellular), layering relay hops and stream swarming
+on top rather than relying on =i2p= or =Tor= out of the box.
 
-I am skeptical of Tor because it's not trustless, even though it
-"works" as long as the Tor project organizers are honest. 
-
-I have heard that there are attacks on the totally distributed i2p
-that don't exist on Tor, but I don't know what they are.
+Longer-term, I don't want to dismiss the possibility of custom mixnet
+routing. I am skeptical of Tor because it's not trustless, even though
+it "works" as long as the Tor project organizers are honest, and I2P
+struggles with mobile roaming and iOS support.
 
 **** The ideal private network
 ***** A listener on your internet connection gets nothing
@@ -1322,19 +804,14 @@ of the behavior - the same thing goes for programs or functions. How
 would you introduce someone to the quicksort function, when the intent
 is for you to pass your trust of that function (to sort things in n
 log n time) to someone else?
-** Data schema
-I've been considering storing "facts" along with who asserted them:
-
-| Who (subject) | entity (object) | attribute   | value |
-|---------------+-----------------+-------------+-------|
-| Bob           | Alice           | age         | 35    |
-| Me            | Bob             | trust-level | high  |
-|               |                 |             |       |
-
-With these two facts, we can ask the database what Alice's age is and
-be confident that the answer is "35". Note that Bob merely asserting
-or making an attestation to it, is not enough. We have to have reason
-to believe Bob's assertion.
+** Attribution and trust in the graph
+In =graph_store=, every row in =nodes= and =edges= carries =(identity_id, seq)=,
+tying every fact cryptographically back to its originating stream in
+=identities= (verified via Ed25519 =StreamHead= signatures and RFC 6962
+Merkle proofs). Meanwhile, trust relationships stored in your own streams
+record whom you trust and at what level, so queries can filter or weight
+assertions by their source stream—since a peer asserting a fact does not
+by itself make that assertion trustworthy.
 ** Relationship lifecycle
 *** Meet
 **** Introduce
@@ -1482,20 +959,9 @@ And who defines the actions?
 Let's go through a scenario with some arbitrary action: modify a
 contact whose address in France.
 
-perhaps since we already have templating we could define a program
-template and then later figure out if the action matches that template?
-
-That would involve a destructuring 'match' in kcats which currently
-does not exist, but writing one should not be terribly difficult.
-
-So let's say it existed. What would the lock look like?
-
-#+begin_src kcats
-  ;; a program should fit this template
-  [[] ;; db query
-
-  ]
-#+end_src
+perhaps since =kcats= now supports structural templates (=🎒=),
+destructuring (=⛏️=, =#️⃣⛏️=, =🏷️⛏️=), and pattern matching (=🧤=),
+we could define a program template and match whether an action fits it.
 
 wait. The overall design of subverse is composition of immutable
 streams so I'm not sure a permission system applies. The db is

@@ -1,0 +1,20 @@
+* What role does AI (LLM) play in Subverse?
+** Semantic bridge and translator
+An LLM can interpret unstructured human requests and heterogeneous external data, translating between natural language and structured =kcats= programs or openCypher queries. It is not perfect, yet it removes the requirement that every person or external data source adhere to identical rigid wire formats by hand before cooperating.
+
+** Programs and streams hold truth; the LLM translates
+Instead of relying on an LLM as the stateful storage and reasoning core, deterministic =kcats= programs ("recipes" and reactive stream weavers) combined with the embedded append-only SQLite property graph (=graph_store=) hold the assistant's state, facts, and execution logic:
+
++ The LLM translates between natural language (or external dialects) and executable =kcats= programs or openCypher queries, guided by self-grounding =SchemaStream= definitions, spreading-activation anchors (=graph-activate=), FTS5 search (=graph-fts=), and typed =QueryFunction= tool schemas.
++ Once generated or approved, =kcats= programs can be inspected, composed, shared across streams, and executed deterministically with zero LLM inference overhead and strict capability sandboxing (=functional= / =confine=).
+
+** Household / multi-user trust example (Alice, Bob, Charlie, Denise)
+Consider a shared household assistant ("Emitt") serving a family (Alice, Bob, Charlie, Denise), where each person maintains their own authenticated Subverse streams for personal data (names, birth dates, schedules, relationships, tasks).
+
+When the assistant node is initialized with its local =graph_store=, root trust and service edges establish whose assertions and instructions it honors:
+
++ =(:Agent {name: "Emitt"})-[:serves]->(:Person {name: "Alice"})= and =(:Agent {name: "Emitt"})-[:serves]->(:Person {name: "Bob"})= (authorized to assign tasks and treated as primary principals)
++ =(:Agent {name: "Emitt"})-[:trusts]->(:Person {name: "Charlie"})= and =[:trusts]->(:Person {name: "Denise"})=
++ Family streams contribute typed nodes and edges such as =(:Person {name: "Alice", birth_date: "1970-04-01", eye_color: "green"})=, =(:Person {name: "Alice"})-[:spouse_of {start_date: "2000-01-01"}]->(:Person {name: "Bob"})=, and =(:Task {name: "birthdays", description: "wish people Happy Birthday when it's their birthday"})=.
+
+Because every node and edge in =graph_store= carries =(identity_id, seq)= provenance back to its originating stream in =identities=, the assistant and its =kcats= recipes know deterministically which claims and task definitions came from Alice or Bob versus untrusted or lower-trust streams.

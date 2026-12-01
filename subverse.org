@@ -1,5 +1,4 @@
 #+PROPERTY: header-args:kcats :noweb yes :results code :exports both
-#+TODO: TODO(t) INPROGRESS(i@/!) | DONE(d!) CANCELED(c@)
 * Subverse
 ** Introducing Sovereign Communication
 The bad news is that the Information Wars have already started, and
@@ -90,8 +89,7 @@ properly introduced by someone you trust. Spam does not and cannot
 exist. Any low quality content you do receive immediately reduces the
 influence of whoever introduced you to its source, making it less and
 less likely over time that you'll receive any low quality
-content. 
-boot i
+content.
 By using an introduction-based protocol, you always know who you're
 dealing with and how much you can trust them.
 
@@ -187,6 +185,15 @@ Every part of the app is streamed, even those where the only person
 with the key is you - your address book, app configuration, message
 history, file attachments, etc. If you lose your phone, you can
 restore everything from the network onto a new phone.
+*** Local knowledge graph
+On your device, decrypted streams materialize into an embedded
+append-only SQLite property graph (=nodes= and =edges= with full-text
+search and spreading-activation relevance search). Schemas, virtual
+derived relations, and reusable queries live inside the graph itself as
+streams, and data can be queried via openCypher or homoiconic =kcats=
+structural queries (=graph-query=). Verifiable encrypted wire chunks are
+reconstructed deterministically directly from SQLite without storing a
+duplicate log.
 *** Reliability
 Since all data in the system is duplicated in the network, message
 senders can go offline without delaying delivery. Receivers can go
@@ -207,9 +214,10 @@ facebook) instead of serving it themselves, and that third party can
 easily censor the content. Subverse fixes that by making it trivial
 to serve your own content.
 
-It goes even further by using [[https::/geti2p.net][i2p]] for networking. Anyone who is upset
-about your content generally doesn't know who or where you are, so
-it's very difficult for them to threaten you.
+It goes even further by using peer-to-peer networking ([[https://libp2p.io][libp2p]]) with
+relay routing so peers communicate via cryptographic identities rather
+than fixed server addresses or DNS names, making it much harder to
+locate, block, or intimidate publishers.
 
 Subverse is completely decentralized, so there is no company for
 governments to sue, or server to disconnect. 
@@ -342,8 +350,11 @@ law, that could be a liability.
 
 
 ** Prior art, components, and inspiration
++ [[https://libp2p.io][libp2p (modular peer-to-peer networking)]]
++ [[https://www.sqlite.org][SQLite (embedded database engine)]]
++ [[https://opencypher.org][openCypher (property graph query language)]]
 + [[https://geti2p.net][i2p (anonymizing network)]]
-+ [[https::/torproject.org][Tor (anonymizing network)]]
++ [[https://torproject.org][Tor (anonymizing network)]]
 + [[https://en.wikipedia.org/wiki/Joy_(programming_language)][Joy (programming language)]]
 + [[https://www.bittorrent.org/introduction.html][Bittorrent (file sharing protocol)]]
 + [[https://retroshare.cc][Retroshare (decentralized content sharing)]]

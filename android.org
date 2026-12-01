@@ -1,0 +1,26 @@
+#+PROPERTY: header-args:kcats :results code :exports both
+* Building and Running Subverse on Android
+** 1. Build =libkcats.so= (with =database= / =graph_store= support)
+From =/home/v/workspace/kcats=, compile the shared library with the =database= feature enabled using =cargo-ndk= (or Cargo with explicit Android target triples):
+#+begin_src sh
+  cargo ndk -t arm64-v8a -t x86_64 build --release --lib --features database
+#+end_src
+
+Or with explicit target triples:
+#+begin_src sh
+  cargo build --release --lib --features database --target aarch64-linux-android  # phone
+  cargo build --release --lib --features database --target x86_64-linux-android   # emulator
+#+end_src
+** 2. Copy native libraries to Android =jniLibs=
+#+begin_src sh
+  cp target/aarch64-linux-android/release/libkcats.so ~/workspace/subverse/android/app/src/main/jniLibs/arm64-v8a/
+  cp target/x86_64-linux-android/release/libkcats.so ~/workspace/subverse/android/app/src/main/jniLibs/x86_64/
+#+end_src
+** 3. Sync the =kcats= stdlib blob cache into Android assets
+Copy the cached module files so the Android app can unpack and load them at startup:
+#+begin_src sh
+  cp -a ~/.local/share/kcats/cache/* ~/workspace/subverse/android/app/src/main/assets/cache/
+#+end_src
+** Architecture Notes
++ =MainActivity.kt= unpacks the bundled =kcats= stdlib blob cache via =Cache.kt=, resolves =applicationContext.getDatabasePath("subverse.db")=, and initializes the native Rust =Environment= and =PlatformConfig= via JNI =kcatsNew(cachePath, dbPath)=.
++ Expressions entered in the Jetpack Compose UI (=MainScreen=) evaluate asynchronously against the Rust Tokio runtime via =kcatsEval(envPtr, code)=, with persistent command history managed by =HistoryStorage.kt=.

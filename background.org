@@ -1,7 +1,7 @@
 * Background
 ** About Identity
 *** Overview
-In order to know who a message is from, we need a way to for the
+In order to know who a message is from, we need a way for the
 message to "prove" it comes from a particular name. Humans understand
 *names*, not cryptographic keys. However names are also personal - the
 name you give to someone might not be the name anyone else gives them
@@ -113,7 +113,7 @@ What just happened was a case of a failed identification, and then
 using a second method, which worked.
 
 Normally we identify people in person by their physical
-characterisitics - their face, voice, etc. This is a fairly reliable
+characteristics - their face, voice, etc. This is a fairly reliable
 method, because a physical body with certain characteristics is
 difficult to copy. However this method can fail - if the original
 characteristics are lost (as in an auto accident), that identification
@@ -153,12 +153,12 @@ then get more abstract).
    management? Is the identity the brand name or the people behind the
    company? Or something else?
 
-5. An online username. If you chat with "Gandalf", is he the same
+4. An online username. If you chat with "Gandalf", is he the same
    real life person you chatted with last time under that name? How do
    you know? If the account is the administrator of a forum, does it
    matter if the real person behind the account changes over time?
 
-4. A computer file. If you write up your resume, is the updated
+5. A computer file. If you write up your resume, is the updated
    version the same file as the previous version? Is it the same just
    like your brother is the same person even though he has a new
    haircut? What if you rewrote your resume completely, so that it has

@@ -1,0 +1,62 @@
+* Subverse UX & Front-End Architecture
+:PROPERTIES:
+:CREATED:  [2026-12-01 Tue]
+:END:
+
+** Core Design Principles
+1. *Unified Stream + Private Global Workbench (No Two-Tab Ping-Pong)*:
+   + The scrolling *Conversation Timeline* shows *only* shared communication with the counterparty (messages, received catalogs, shared streams, invoices). Purely local scratchpad evaluations (=compare=, local database queries) never appear in the timeline.
+   + Beneath the timeline sits the *Global Stack* — a private local scratchpad that carries across conversations (=Personal Workspace=, =Local Assistant=, group chats, merchants), auto-hides when empty in =Chat= mode, and persists across restarts.
+2. *Every UI Action Is Real =kcats= ("The Formula Bar Principle")*:
+   + Non-coders interact entirely by tapping `+` on items, dragging pills, and clicking context-aware suggested words, without ever reading code.
+   + Under the hood, every tap executes real =kcats= words on the session stack and appends to the command history, so power users can inspect, tweak, or save any workflow as an automated bot/recipe.
+3. *Fixed Leaf Primitives + Smart =Association= / =List= Composition (Zero Remote Styling)*:
+   + Peers never transmit HTML, CSS, layout trees, or custom widgets—only domain data.
+   + Presentation lives in =subverse_core= (never in =kcats= itself!) using a fixed set of native leaf primitives (=Text=, =Number=, =Bool=, =Money=, =Timestamp=, =Image=, =Audio=, =Video=, =Location=, =Invoice=, =Stream=, =Pipe=, =Program=) composed inside smart structural containers:
+     + *=Association= Card Layout*: Inspects field value types (plus =name=/=title= and =description=) to hoist media into a thumbnail/hero slot, =name=/=title= + =Money= into the header, prose into a subtitle, and remaining fields into clean metadata rows—while keeping a handle to the raw =kcats= item so =+= always pushes raw domain data onto the stack.
+     + *=List= Viewer (=List | Grid | Table=)*: Homogeneous lists of associations let the user switch between *List* (catalog cards), *Grid* (photo/media gallery), and *Table* (side-by-side comparison across shared keys, giving =compare= without a bespoke widget).
+   + Future app upgrades to leaf primitives (e.g., 1.5x voice-note playback on =Audio= or improved =Location= maps) automatically upgrade every conversation and stream.
+
+** Header, Identity & Silent Security
++ *Silent Security*: Cryptographic verification (Ed25519 signatures, lock scripts, RFC 6962 Merkle proofs, DH encryption) is assumed and invisible during normal operation. No "Merkle verified" or "Verified script" badges; warnings appear *only* when verification fails or the node is offline.
++ *Quiet Reception Bars*: A compact green/yellow/red dot + signal bars in the header indicates connectivity and metered-network status; peer count and relay details appear only if tapped.
++ *Expandable Contact Header*: Tapping the contact's name slides down provenance (e.g., "Introduced by Alice Smith"), local name editing, and "Forget me" (start a fresh unlinked anonymous session).
++ *Instant-Read Persona Badge*: Top-right avatar immediately distinguishes an *Anonymous* session (dark cloaked figure) from a *Public / Known* profile (user avatar/initials) without requiring a tap.
+
+** Stack Strip, Detail Canvas & Tactile Edit Mode
++ *Master-Detail Stack Panel*:
+  + *Horizontally Scrollable Thin Strip*: Ordered with *Top-of-Stack (=ToS=) on the left* (matching =kcats= =📸= snapshot order). Each pill displays a compact SVG icon color-coded deterministically by =hash(type)= alongside a short summary.
+  + *Expandable Object Detail Canvas*: Tapping any pill in the strip expands a graphical canvas directly below the strip to inspect or interact with that item in place (e.g., keeping a =Collection= of 45 photos open in slot #2 while watching a =List= in slot #1/=ToS= accumulate selections). Tapping =🗑️= drops temporary local views like =Comparison= when finished.
++ *One Universal Container Algebra (=List=, =Stream=, =Pipe= + =📮=)*:
+  + Canonical =kcats= =📮= (=put=, =( container item -- container' )=) expects the *value on =ToS=* (slot 0) and the *container beneath it on =NoS=* (slot 1):
+    + Putting into a *=List=* (=🔳=): appends to an in-memory mutable list (items can still be removed while curating).
+    + Putting into a *=Stream=*: *one-way, irreversible* append-and-seal into an append-only Subverse stream (UI buttons lock to a disabled =✓= once sealed).
+    + Putting into a *=Pipe=*: tapping the header Pipe icon pushes the current conversation's outbound =Pipe= onto the stack; swapping (=🔀=) or dragging an item onto that =Pipe= transmits it into the conversation after outbound provenance checks.
++ *Tactile Stack Edit Mode (=✎ Edit=)*:
+  + Toggling Edit Mode enables drag-and-drop on stack pills and widens inter-pill drop gaps by >50%:
+    + *Drop into a gap between pills* -> reorders the stack (=🔀= / stack motion).
+    + *Drop onto a container pill (=List=, =Stream=, =Pipe=)* -> executes =📮= (=put=).
+    + *Drop onto =🗑️=* -> drops the item.
++ *=[\spec]=-Driven Word Bar & Dual-Mode Composer*:
+  + Suggested words are ranked dynamically by matching the live stack's top types against active dictionary and sandboxed peer module =[spec]= declarations (=functional [...] confine=).
+  + The bottom input box toggles in-place between =💬 Chat= (plain text message to current conversation) and =>_ kcats= (direct REPL evaluation, including deliberate =pay=).
+
+** Streams, Sub-Streams, Attribution & Bandwidth Policy
++ *Granular Media Sub-Streams*: Binary attachments (photos, audio, documents) are emitted at creation time as standalone 1-blob encrypted sub-streams (~64 bytes of =(stream_id, key)= metadata per item in SQLite, =O(1)= lookup, backed up via the root seed). Re-sharing a single photo in an album points to its blob sub-stream without copying multi-megabyte payloads or leaking surrounding chat messages.
++ *Honest Attribution*: Never strip a creator's signature and re-sign as our own. Original cryptographic attribution travels with sub-streams; unattributed forwards are labeled honestly as unverified.
++ *=reshare?= Key Discipline*: Key grants carry a =reshare?: bool= hint ("feel free to share" vs. "for your eyes only"). When weaving an eyes-only sub-stream into a shared album, the client *withholds its decryption key by default* (viewers who already received the key directly from the author still see it seamlessly; overriding requires passing an explicit trust-violation warning).
++ *Collaborative Sub-Streams*: Because a =Stream= can reference sub-streams, linking a friend's open event sub-stream lets them continue appending photos directly without the album creator acting as a bottleneck.
++ *Receiver =trust / MB= Sync Budget*: Incoming streams evaluate =(trust(sender) * network_factor) / size_mb= (incorporating OS metered/Wi-Fi state via =PlatformHost=). High-trust small/Wi-Fi streams auto-sync silently; large or low-trust streams on metered data wait for explicit user confirmation.
++ *LLM Assistant as a Contact*: Natural-language query generation is modeled as a conversation with a local/hub LLM contact that replies with a =[ ... ]= =Program= card—push with =+= onto the stack, then tap =▶️= (or =save-word= to pin to starter words).
+
+** Crate Separation & UniFFI Boundary (=kcats= <-> =subverse_core= <-> Mobile UI)
++ *=kcats= Crate (Language & OS Pipes Only)*:
+  + =kcats= stays completely free of UniFFI, Android JNI, and Subverse UI concepts.
+  + Exposes a single =platform= word (=[spec [[] [association]]]=, stripped in =functional= sandboxes) returning an association of *watch-pipes* (=tokio::sync::watch= semantics: 1st =📤= returns the current snapshot immediately; subsequent =📤=s await OS state changes so =attend= works with zero polling):
+    + =network=: =[[online? bool] [metered? bool] [saver? bool] [kind wifi|cellular|wired|other|🔳]]=
+    + =power=: =[[source battery|ac|unknown] [level int-or-🔳] [charging? bool] [saver? bool]]=
++ *=subverse_core= Crate (Application Logic, =UiNode= Mapper & UniFFI =cdylib=)*:
+  + Links =kcats= as an =rlib= and compiles =libsubverse_core.so=.
+  + *Mobile -> Rust (=PlatformHost= callback trait + =SubverseNode=)*:
+    + =PlatformHost= receives live OS =NetworkState= / =BatteryState= updates (feeding =kcats='s =platform= watch channels), provides =secure_get= / =secure_set= (Keystore/Keychain), =set_multicast_lock(bool)=, =launch_payment_uri(uri)=, and =on_event(NodeEvent)=.
+    + =SubverseNode= exposes =stack_strip() -> Vec<StackPill>=, =inspect_slot(index) -> Option<UiNode>=, =timeline_messages(chat_id) -> Vec<TimelineItem>=, =suggested_words(chat_id) -> Vec<SuggestedWord>= (live =[spec]= matching), =eval_kcats(code)=, =drop_slot(idx)=, =reorder_stack(from, to)=, and =put_into(value_idx, container_idx)=.

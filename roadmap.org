@@ -1,3 +1,4 @@
+#+TODO: TODO(t) INPROGRESS(i@/!) | DONE(d!) CANCELED(c@)
 * Roadmap
 ** DONE Get socially connected
 *** CANCELED Get a bitcoin vps
@@ -19,84 +20,34 @@ Also got telepathyk.com - namecheap
 Let's see if we can get a domain for "subverse" - obviously
 "subverse.com" is too expensive but some alternate spelling or tld might
 work. 
-** INPROGRESS [#A] Scripting language kcats
+** DONE [#A] Scripting language kcats
 *** DONE Core language functionality
-*** INPROGRESS Testing and bugfixing
-- State "INPROGRESS" from "TODO"       [2023-04-27 Thu 09:58]
-** INPROGRESS Scripting language identity features
+*** DONE Emoji combinators, runtime [spec] enforcement, functional sandbox, and idiom linter
+*** DONE Property graph, openCypher, and verifiable stream axioms
+** DONE Scripting language identity features
 *** DONE Signing and verification
 - State "DONE"       from "INPROGRESS" [2023-04-26 Wed 08:54]
 - State "INPROGRESS" from "TODO"       [2022-05-15 Sun 09:04]
-*** INPROGRESS Example scripts
-- State "INPROGRESS" from "TODO"       [2023-10-02 Mon 18:11]
+*** DONE Composable lock scripts and verified example corpus
+- Implemented =authenticate= (evaluated inside the capability-stripped =functional= sandbox), =p2pk=, recursive =delegated= locks, and M-of-N =threshold= multisig locks in =crypto.kcats=, backed by lint-clean golden examples (=029=–=032=).
+** DONE Local graph database and Cypher engine
+*** DONE Append-only SQLite property graph (graph_store)
+- Append-only =identities=, =nodes=, and =edges= tables keyed by =(identity_id, seq)= with =upsert= / =tombstone= ops, =current_nodes= / =current_edges= live views, FTS5 full-text search (=nodes_fts=), and sub-millisecond spreading activation.
+*** DONE Self-grounding SchemaStream metamodel and openCypher compiler
+- =Type=, =NodeType=, =RelationType=, =DerivedRelation= pattern macros, =NamedQuery=, =QueryFunction=, =PathSummary=, openCypher read/write execution (=cypher=, =cypher-write=), and homoiconic =kcats= structural queries (=graph-cypher=, =graph-query=).
 ** INPROGRESS Durability
-*** TODO Stream data format design
-**** Discussion
-While looking into how to compress streams (perhaps using lz4 or
-similar), I started to think more about what a stream should consist
-of.  I think it should be a homogenous list.
+*** DONE Verifiable append-only stream chunks, Merkle proofs, and AEAD encryption
+Streams transport facts rather than dictating presentation; recipients materialize and organize the facts locally in SQLite.
 
-Here's the rationale: at least when it comes to compression, the
-homogenous list lets us compress in a content-aware way - if it's a
-list of jpegs, applying compression is pointless. But if it's a list
-of text messages, we can probably reduce the size by 50% or more.
-
-We can make a homogenous list of substream ids, in order to group
-content.
-
-Note that the purpose of streams is NOT to organize the data. It's
-just to transport it to the correct place. The organization is done at
-the other end, and the metadata needed to organize it is contained in
-the stream. So basically the stream data is a bag of facts, and it's
-handed off to someone and it's their job to dump it out and sort out
-what is related to what. Perhaps the stream is a bunch of
-messages. Each message object needs a "in-reply-to" field to determine
-where it goes in a conversation. Of course, in practice items will be
-in chronological order but recipients shouldn't rely on it.
-
-Here's a mockup of Alice's side of a conversation:
-The top level stream object meta:
-#+begin_src kcats
-  [[type stream]
-   [id #b64 "aaaa"]
-   [item-type substream]
-   [name "book club"]
-   [keyhash #b64 "bbbb"]]
-#+end_src
-
-And the actual byte stream
-#+begin_src kcats 
-  [[id #b64 "xxxx"]
-   [name "messages"]
-   [item-type message]
-   [decrypt-with #b64 "yyyy"]]
-  [[id #b64 "zzzz"]
-   [name "images"]
-   [item-type image]
-   [decrypt-with #b64 "wwww"]]
-#+end_src
-
-Now the =messages= substream (skipping over the meta here)
-#+begin_src kcats
-  [[in-reply-to []]
-   [body [p "Hi everyone, it's Alice! Welcome!"]]
-   [signed #b64 "siga"]]
-  [[in-reply-to #b64 "bxyz"]
-   [body [p "I'm glad you asked, Bob. Here's the first book"]]
-   [signed #b64 "sigb"]]
-  [[in-reply-to #b64 "xxyz"]
-   [body [p "All About Eels" [img #b64 "ixyz"]]]
-   [signed #b64 "sigc"]]
-#+end_src
-**** TODO Questions
-***** Are signatures required on each item in the stream?
-One way to handle this is to use merkle trees. Imagine I am creating a
-stream of messages, and I can either create them slowly or quickly. I
-can handle both cases:
-
-
-*** 
-** TODO p2p protocol
+Implemented in =graph_store= and exposed to =kcats= (=stream-seal=, =stream-chunk=, =stream-ingest=):
++ Stream events (=Node= and =Edge= upserts and tombstones) are stored append-only in SQLite ordered by =(identity_id, seq)= with canonical sorted compact JSON properties.
++ Sealed chunks are reconstructed byte-for-byte on demand directly from SQLite as deterministic NDJSON (=stream_chunks= stores only chunk bounds and leaf hashes, with zero payload duplication).
++ Chunks are deterministically encrypted with ChaCha20-Poly1305 using per-chunk keys and nonces derived via HKDF-SHA256 from the 32-byte =StreamKey=.
++ Wire chunks are committed into an RFC 6962 append-only Merkle tree. Signing a =StreamHead= (=stream_id=, =tree_size=, =seq_end=, =root_hash=, =timestamp=) with Ed25519 authenticates all prior chunks and fixes ordering without per-item signatures; inclusion proofs allow out-of-order chunk swarming and consistency proofs (=stream_heads=) detect forks and equivocation.
++ Untrusted durability/backup peers without the =StreamKey= verify Merkle proofs and store/serve encrypted =opaque_chunks= without reading plaintext.
+*** TODO Binary and large-blob attachment streams
+Content-addressed / chunked transport for media files (images, audio, documents) referenced by graph nodes.
+** TODO p2p protocol (libp2p)
 *** TODO Messages for exchanging identities, signed and encrypted content
 *** TODO Distributed Hash Table for network locations, stream seeding peers etc
 **** Introductions overview
@@ -133,7 +84,7 @@ contains several types of information:
 + The stream presumably contains message objects, which then she
   authenticates and stores in her local db.
 
- Bob does the same to recieve Alice's messages.
+ Bob does the same to receive Alice's messages.
 **** Authentication overview
 When we execute a script, we'll need to know whether that script is
 revoked before we can use it to authenticate. The script should have a
@@ -144,7 +95,7 @@ procedure needs to be done for each level of delegation.
 We do the following:
 
 + If we don't already have peers with the stream who can update us,
-  search the DHT for h(s) - the hash of the script. THat should return
+  search the DHT for h(s) - the hash of the script. That should return
   peers we can contact to get the stream.
 + If the stream contains a revocation this script is not usable for
   authentication and whatever message relies on it as part of its
@@ -152,42 +103,40 @@ We do the following:
 ***** Encryption
 A privacy improvement on this might be that instead of putting h(s) in
 the DHT, we put Enc(h(s)). The password to decrypt is only distributed
-when being introduced to somoene who will use s. This prevents the DHT
+when being introduced to someone who will use s. This prevents the DHT
 node from knowing who you're asking about. The data stream is also
-encrypted with the same key. However using i2p client tunnels to do
-this will also help even when the node knows the target and has the
-password - they will know someone is asking about their friend, but
-they won't know who is asking.
+encrypted with the same key. However routing queries through libp2p
+relay hops will also help even when the node knows the target and has
+the password - they will know someone is asking about their friend,
+but they won't know who is asking.
 
 **** What are destinations?
-Are they pubkeys or IP addresses? I think they're really pubkeys -
-they have nothing to do with physical locations.
+Are they pubkeys or IP addresses? They're cryptographic peer identities
+(=libp2p= =PeerId=s / ephemeral transport keys), decoupled from physical
+locations or IP addresses.
 
-Clearly each ID (script hash) is going to be using more than one
-destination over time (due to rolling keys), and so we do need to
-publish what the 'latest' one is, because there's no other way for
-anyone to know.
+Clearly each ID (script hash) may use more than one transport key or
+=PeerId= over time (due to rolling keys or multiple devices), and so we
+need to publish what the 'latest' one is, because there's no other way
+for anyone to know.
 
 ** TODO content sharing p2p protocol
-based on bittorrent? similar to zeronet.io.
-** TODO i2p(d) integration
-*** Create destinations based on identity
+Swarming =StreamHead=s, RFC 6962 consistency/inclusion proofs, and =VerifiedChunk=s / =opaque_chunks= over =libp2p= (similar to BitTorrent).
+** CANCELED i2p(d) integration
+Going with =libp2p= for cross-platform mobile support (Android and iOS) and smooth Wi-Fi/cellular transitions; revisit =i2pd= or custom mixnet routing later only if needed.
 ** TODO Bot creation functionality
 ** INPROGRESS mobile UI
 - State "INPROGRESS" from "TODO"       [2025-02-24 Mon 21:35]
+- Android Jetpack Compose + JNI =libkcats.so= + =subverse.db= REPL shell is working; next is wiring conversation and contact views to =graph_store=.
 ** TODO Simple authenticated messenger
 Create a kcats api server that accepts nothing but authenticated
 messages, and prints them to the console along with who sent them.
-
-#+begin_src kcats
-
-#+end_src
 ** TODO Example Apps
 *** Aggregation
 RSS is dead but a similar replacement could be done quite simply in
 subverse. If you want a feed composed of several sources, it's a very
 simple mechanism to combine them and display them in some ordering
-(probably chronological.
+(probably chronological).
 *** Activity-specific apps
 Often these are just glorified messengers with a bit of
 activity-specific logic. For example, sports apps have builtin
@@ -261,7 +210,7 @@ Takeaways:
 *** Use cases
 **** Commerce & Transactions
 + Order products with customization options and specifications
-+ Subscribe to services ututwith variable terms and billing schedules
++ Subscribe to services with variable terms and billing schedules
 + Process returns with reason codes and shipping arrangements
 + Track order status across multiple fulfillment stages
 + Coordinate with customer service for issue resolution
@@ -274,7 +223,7 @@ Takeaways:
 + Schedule future payments with notification preferences
 
 **** Scheduling & Coordination
-+ Book appointments with service providers based on availabilityb
++ Book appointments with service providers based on availability
 + Schedule meetings with multiple participants across time zones
 + Arrange transportation with pickup/dropoff specifications
 + Reserve facilities with resource requirements and constraints
@@ -314,8 +263,3 @@ Takeaways:
 + Submit tax information with supporting calculations
 + Request official records with identity verification
 + Register for benefits with eligibility determination
-
-
-#+begin_src kcats
-
-#+end_src
