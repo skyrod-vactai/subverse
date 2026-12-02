@@ -23,12 +23,45 @@ pub struct PeerMeshStatus {
     pub connected_peers: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum WeaveCategory {
+    Workspace,
+    Dm,
+    Group,
+    Merchant,
+    Agent,
+    Custom,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NotificationPayload {
+    pub weave_id: String,
+    pub weave_title: String,
+    pub avatar_glyph: String,
+    pub category: WeaveCategory,
+    pub sender_name: Option<String>,
+    pub title: String,
+    pub body: String,
+    pub urgent: bool,
+    pub timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NotifyTestReport {
+    pub valid: bool,
+    pub canonical_predicate: String,
+    pub matched_count: u32,
+    pub total_tested: u32,
+    pub error_message: Option<String>,
+}
+
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum NodeEvent {
     StackChanged { depth: u32 },
     WeaveUpdated { weave_id: String },
     NetworkChanged { state: HostNetworkState },
     PeersChanged { count: u32 },
+    Notify { notification: NotificationPayload },
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -202,6 +235,11 @@ pub struct WeaveSummary {
     pub source_count: u32,
     pub output_count: u32,
     pub is_running: bool,
+    pub category: WeaveCategory,
+    pub notify_predicate: String,
+    pub notify_inherited: bool,
+    pub is_muted: bool,
+    pub last_notify_error: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
