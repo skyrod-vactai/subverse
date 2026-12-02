@@ -67,8 +67,23 @@ const SUBVERSE_MODULE_TEMPLATE: &str = r#"[[local-peer [[spec [🔳 [association
   [peers [[spec [🔳 [list]]]
           [doc "Lists currently connected libp2p PeerIds."]
           [definition [local-peer peer-peers]]]]
+  [my-dh [[spec [🔳 [association]]]
+          [doc "Returns this node's persistent X25519 Diffie-Hellman keypair."]
+          [definition [__DH_ASSOC__ association]]]]
+  [my-dh-pub [[spec [🔳 [association]]]
+              [doc "Returns this node's public X25519 Diffie-Hellman key (secret stripped) for sharing."]
+              [definition [my-dh [secret] unassign]]]]
+  [peer-cards [[spec [🔳 [list]]]
+               [doc "Fetches published PeerCard & DH public keys for connected peers from Kademlia DHT."]
+               [definition [peers [["subverse-peer-card-v1:" 🔀 🔗 encode hashbytes local-peer 🔀 dht-get string read first association] [🗑️ 🔳] 🩹 ▶️] 🚜 ▶️ [📏 positive?] 🧲 ▶️]]]]
+  [join-room [[spec [[[string room-id]] [association]]]
+              [doc "Creates or joins a live P2P mesh group room (e.g. \"party\" join-room) and pushes its outbound Pipe onto ToS."]
+              [definition [[[_subverse_op "join-room"]] 🔀 [room_id] 🔀 assign]]]]
+  [send-to [[spec [[item [string target]] [association]]]
+            [doc "Sends payload on ToS into target conversation or group room on NoS (e.g. \"party\" \"Hi!\" send-to)."]
+            [definition [[[_subverse_op "send-to"]] 🔀 [payload] 🔀 assign 🔀 [target] 🔀 assign]]]]
   [chat-pipe [[spec [[[string chat-id]] [association]]]
-              [doc "Pushes the outbound Handoff pipe for chat-id onto ToS (e.g. \"party\" chat-pipe)."]
+              [doc "Pushes the outbound Handoff pipe for chat-id or peer display name onto ToS (e.g. \"party\" chat-pipe or \"Emulator\" chat-pipe)."]
               [definition [[[_subverse_op "chat-pipe"]] 🔀 [chat_id] 🔀 assign]]]]
   [bg [[spec [[item item] [association]]]
        [doc "Launches a Program (or parks an existing Task pipe) as a named background job in the workspace (e.g. \"pinger\" [ ... ] bg)."]
@@ -200,8 +215,14 @@ fn parse_kcats_literal(code: &str) -> Item {
     code.to_string().fit()
 }
 
-fn install_subverse_module(mut env: Environment, peer_assoc: &Item) -> Environment {
-    let module_src = SUBVERSE_MODULE_TEMPLATE.replace("__PEER_ASSOC__", &peer_assoc.emit());
+fn install_subverse_module(
+    mut env: Environment,
+    peer_assoc: &Item,
+    dh_assoc: &Item,
+) -> Environment {
+    let module_src = SUBVERSE_MODULE_TEMPLATE
+        .replace("__PEER_ASSOC__", &peer_assoc.emit())
+        .replace("__DH_ASSOC__", &dh_assoc.emit());
     let mut builder = env.clone();
     let escaped = module_src.replace('\\', "\\\\").replace('"', "\\\"");
     let prog = format!(
@@ -804,12 +825,8 @@ fn seed_demo_chats() -> (
     (order, map, handoff_labels)
 }
 
-fn bootstrap_internal_identity(
-    host: &Arc<dyn PlatformHost>,
-    peer_assoc: &Item,
-    clean_dev_name: &str,
-) -> PublicIdentity {
-    let seed_bytes: Vec<u8> = match host.secure_get("root_seed_v1".to_string()) {
+fn load_or_generate_seed(host: &Arc<dyn PlatformHost>, key_name: &str, fallback_tag: &str) -> Vec<u8> {
+    match host.secure_get(key_name.to_string()) {
         Some(existing) if existing.len() == 32 => existing,
         _ => {
             let mut rng_env = Environment::default();
@@ -818,16 +835,32 @@ fn bootstrap_internal_identity(
                 let out = block_on_tokio(axiom::eval(rng_env));
                 match out.stack.front() {
                     Some(Item::Bytes(b)) if b.len() == 32 => b.to_vec(),
-                    _ => Sha256::digest(format!("subverse-fallback-{clean_dev_name}").as_bytes())
-                        .to_vec(),
+                    _ => Sha256::digest(fallback_tag.as_bytes()).to_vec(),
                 }
             } else {
-                Sha256::digest(format!("subverse-fallback-{clean_dev_name}").as_bytes()).to_vec()
+                Sha256::digest(fallback_tag.as_bytes()).to_vec()
             };
-            let _ = host.secure_set("root_seed_v1".to_string(), generated.clone());
+            let _ = host.secure_set(key_name.to_string(), generated.clone());
             generated
         }
-    };
+    }
+}
+
+fn bootstrap_internal_identity(
+    host: &Arc<dyn PlatformHost>,
+    peer_assoc: &Item,
+    clean_dev_name: &str,
+) -> (PublicIdentity, Item, Option<Vec<u8>>) {
+    let seed_bytes = load_or_generate_seed(
+        host,
+        "root_seed_v1",
+        &format!("subverse-fallback-{clean_dev_name}"),
+    );
+    let dh_seed_bytes = load_or_generate_seed(
+        host,
+        "dh_seed_v1",
+        &format!("subverse-dh-fallback-{clean_dev_name}"),
+    );
 
     let mut key_env = Environment::default();
     key_env.stack.push_front(seed_bytes.clone().fit());
@@ -837,6 +870,22 @@ fn bootstrap_internal_identity(
     } else {
         None
     };
+
+    let mut dh_env = Environment::default();
+    dh_env.stack.push_front(dh_seed_bytes.fit());
+    let dh_assoc = if serialize::parse_input(&mut dh_env, "dh-key".to_string()).is_ok() {
+        let mut out = block_on_tokio(axiom::eval(dh_env));
+        out.stack
+            .pop_front()
+            .unwrap_or_else(|| assoc::Association::default().fit())
+    } else {
+        assoc::Association::default().fit()
+    };
+
+    let dh_pub_opt: Option<Vec<u8>> = extract_assoc_entries(&dh_assoc).and_then(|e| match e.get("public") {
+        Some(Item::Bytes(b)) => Some(b.to_vec()),
+        _ => None,
+    });
 
     let display_name = "Alex Mercer".to_string();
     let handle = "@alex.mercer".to_string();
@@ -862,17 +911,33 @@ fn bootstrap_internal_identity(
                 ])
                 .fit();
                 let _ = block_on_tokio(root_stream.put(ident_item).into_future());
+                if let Some(ref dh_pub) = dh_pub_opt {
+                    let dh_pub_item: Item = assoc::Association::derive_iter([
+                        (fit!("type"), fit!("dh-key")),
+                        (fit!("public"), dh_pub.clone().fit()),
+                        (fit!("label"), fit!("dh-x25519")),
+                    ])
+                    .fit();
+                    let _ = block_on_tokio(
+                        kcats_p2p::root_assign(Item::StreamIn(root_stream.clone()), dh_pub_item)
+                            .into_future(),
+                    );
+                }
             }
         }
     }
 
-    PublicIdentity {
-        address: root_address,
-        display_name,
-        handle,
-        initials,
-        bio,
-    }
+    (
+        PublicIdentity {
+            address: root_address,
+            display_name,
+            handle,
+            initials,
+            bio,
+        },
+        dh_assoc,
+        dh_pub_opt,
+    )
 }
 
 impl SubverseNode {
@@ -930,8 +995,9 @@ impl SubverseNode {
             device_name.trim().to_string()
         };
 
-        // Internal keygen & public root identity bootstrap (no user-facing onboarding required yet)
-        let public_identity = bootstrap_internal_identity(&host, &peer_assoc, &clean_dev_name);
+        // Internal keygen & public root identity + X25519 DH key bootstrap
+        let (public_identity, dh_assoc, dh_pub_opt) =
+            bootstrap_internal_identity(&host, &peer_assoc, &clean_dev_name);
 
         let outbox_meta = assoc::Association::derive_iter([
             (fit!("type"), fit!("StreamMeta")),
@@ -950,6 +1016,9 @@ impl SubverseNode {
                 (fit!("stream_id"), out_sid.fit()),
                 (fit!("pubkey"), out_pk.fit()),
             ];
+            if let Some(dh_pub) = dh_pub_opt {
+                card_pairs.push((fit!("dh_pubkey"), dh_pub.fit()));
+            }
             if let Some(k) = out_key_opt {
                 card_pairs.push((fit!("key"), k.fit()));
             }
@@ -970,7 +1039,7 @@ impl SubverseNode {
         };
 
         // 4. Install Subverse kcats words
-        let env = install_subverse_module(Environment::default(), &peer_assoc);
+        let env = install_subverse_module(Environment::default(), &peer_assoc, &dh_assoc);
         let (chat_order, chats, handoff_labels, shipping_address) = if seed_demos {
             seed_demo_images_if_empty(
                 &db_path_buf,
@@ -1483,14 +1552,17 @@ impl SubverseNode {
                         kcats_source: trimmed.to_string(),
                     });
 
-                    // Process workspace job/pipe sentinels (`chat-pipe`, `bg`, `jobs`, `stop`) cleanly
-                    if let Err(job_err) = process_workspace_sentinels(&self.db_path, &mut guard) {
-                        let depth = guard.env.stack.len() as u32;
-                        return EvalOutcome {
-                            ok: false,
-                            error_message: Some(job_err),
-                            stack_depth: depth,
-                        };
+                    // Process workspace job/pipe/room sentinels cleanly
+                    match process_workspace_sentinels(&self.db_path, &mut guard) {
+                        Ok(sentinel_chats) => updated_chats.extend(sentinel_chats),
+                        Err(job_err) => {
+                            let depth = guard.env.stack.len() as u32;
+                            return EvalOutcome {
+                                ok: false,
+                                error_message: Some(job_err),
+                                stack_depth: depth,
+                            };
+                        }
                     }
 
                     // Drain any items sent into conversation Handoff pipes via `📮`!
@@ -1882,8 +1954,8 @@ fn append_outbound_item_to_chat(
     let mut remote_room_tag: Option<String> = None;
     if let Some(room) = guard.chats.get_mut(chat_id) {
         room.preview_update(&preview_str);
-        if chat_id == "party" {
-            remote_room_tag = Some("party".to_string());
+        if chat_id == "party" || chat_id.starts_with("room:") {
+            remote_room_tag = Some(chat_id.to_string());
         } else if let Some(ref rpid) = room.remote_peer_id {
             remote_room_tag = Some(format!("dm:{rpid}"));
         }
@@ -2124,8 +2196,8 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                             continue;
                         };
 
-                        let target_chat_id = if room_tag == "party" {
-                            "party".to_string()
+                        let target_chat_id = if room_tag == "party" || room_tag.starts_with("room:") {
+                            room_tag.clone()
                         } else if room_tag == format!("dm:{my_pid_watcher}") {
                             room_id.clone()
                         } else {
@@ -2143,6 +2215,11 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
 
                         {
                             let mut g = node_live.inner.lock().unwrap();
+                            if (target_chat_id == "party" || target_chat_id.starts_with("room:"))
+                                && !g.chats.contains_key(&target_chat_id)
+                            {
+                                let _ = ensure_group_room(&mut g, &target_chat_id);
+                            }
                             g.next_msg_seq += 1;
                             let mid = format!("p2p_{}", g.next_msg_seq);
                             let preview = match &payload {
@@ -2172,6 +2249,89 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
     });
 }
 
+fn ensure_group_room(guard: &mut SessionInner, raw_room: &str) -> (String, Handoff<Item>, bool) {
+    let trimmed = raw_room.trim();
+    let (chat_id, display_name, glyph) =
+        if trimmed.eq_ignore_ascii_case("party") || trimmed.eq_ignore_ascii_case("saturday party") {
+            (
+                "party".to_string(),
+                "Saturday Party".to_string(),
+                "🎉".to_string(),
+            )
+        } else {
+            let slug = trimmed.strip_prefix("room:").unwrap_or(trimmed);
+            (
+                format!("room:{slug}"),
+                format!("#{slug}"),
+                "👥".to_string(),
+            )
+        };
+
+    if let Some(existing) = guard.chats.get(&chat_id) {
+        if let Some(ref p) = existing.outbound_pipe {
+            return (chat_id, p.clone(), false);
+        }
+    }
+
+    let (pipe, rx) = Handoff::unbounded_sink();
+    guard.handoff_labels.insert(pipe.id, display_name.clone());
+    guard.chats.insert(
+        chat_id.clone(),
+        ChatRoom {
+            summary: ConversationSummary {
+                chat_id: chat_id.clone(),
+                display_name,
+                avatar_glyph: glyph,
+                is_anonymous: false,
+                provenance: "Live Mesh Group Room · Syncs across connected Subverse peers"
+                    .to_string(),
+                preview: "Mesh group room ready".to_string(),
+            },
+            messages: Vec::new(),
+            outbound_pipe: Some(pipe.clone()),
+            outbound_rx: Some(rx),
+            remote_peer_id: None,
+        },
+    );
+    if !guard.chat_order.contains(&chat_id) {
+        let pos = if guard.chat_order.first().map(String::as_str) == Some("workspace") {
+            1
+        } else {
+            0
+        };
+        guard.chat_order.insert(pos, chat_id.clone());
+    }
+    (chat_id, pipe, true)
+}
+
+fn lookup_chat_pipe_flexible(chats: &HashMap<String, ChatRoom>, query: &str) -> Option<Handoff<Item>> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    if let Some(p) = chats.get(q).and_then(|c| c.outbound_pipe.clone()) {
+        return Some(p);
+    }
+    let q_low = q.to_lowercase();
+    for room in chats.values() {
+        if room.summary.display_name.to_lowercase() == q_low {
+            if let Some(ref p) = room.outbound_pipe {
+                return Some(p.clone());
+            }
+        }
+    }
+    for (cid, room) in chats.iter() {
+        if room.summary.display_name.to_lowercase().contains(&q_low)
+            || cid.to_lowercase().contains(&q_low)
+        {
+            if let Some(ref p) = room.outbound_pipe {
+                return Some(p.clone());
+            }
+        }
+    }
+    None
+}
+
 fn resolve_embedded_chat_pipes(chats: &HashMap<String, ChatRoom>, item: Item) -> Result<Item, String> {
     if let Some(entries) = extract_assoc_entries(&item) {
         if entries.get("_subverse_op").and_then(item_as_str).as_deref() == Some("chat-pipe") {
@@ -2179,7 +2339,7 @@ fn resolve_embedded_chat_pipes(chats: &HashMap<String, ChatRoom>, item: Item) ->
                 .get("chat_id")
                 .and_then(item_as_str)
                 .unwrap_or_default();
-            let Some(pipe) = chats.get(&cid).and_then(|c| c.outbound_pipe.clone()) else {
+            let Some(pipe) = lookup_chat_pipe_flexible(chats, &cid) else {
                 return Err(format!("Unknown or REPL-only chat room: \"{cid}\""));
             };
             return Ok(Item::Handoff(Box::new(pipe)));
@@ -2205,20 +2365,29 @@ fn resolve_embedded_chat_pipes(chats: &HashMap<String, ChatRoom>, item: Item) ->
     }
 }
 
-fn process_workspace_sentinels(db_path: &Path, guard: &mut SessionInner) -> Result<(), String> {
+fn process_workspace_sentinels(
+    db_path: &Path,
+    guard: &mut SessionInner,
+) -> Result<Vec<String>, String> {
     // Process stack items in chronological execution order (bottom-of-stack -> ToS)
     // so compound one-liners like `... "bot" bg jobs` run `bg` before `jobs`!
     let current = stack_to_vec(&guard.env);
     let has_sentinel = current.iter().any(|it| {
         extract_assoc_entries(it)
             .and_then(|e| e.get("_subverse_op").and_then(item_as_str))
-            .map(|op| matches!(op.as_str(), "chat-pipe" | "bg" | "jobs" | "stop"))
+            .map(|op| {
+                matches!(
+                    op.as_str(),
+                    "chat-pipe" | "join-room" | "send-to" | "bg" | "jobs" | "stop"
+                )
+            })
             .unwrap_or(false)
     });
     if !has_sentinel {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
+    let mut touched_chats: Vec<String> = Vec::new();
     let mut new_stack_oldest_first: Vec<Item> = Vec::with_capacity(current.len());
     for item in current.into_iter().rev() {
         let op_opt = extract_assoc_entries(&item).and_then(|entries| {
@@ -2237,14 +2406,44 @@ fn process_workspace_sentinels(db_path: &Path, guard: &mut SessionInner) -> Resu
                     .get("chat_id")
                     .and_then(item_as_str)
                     .unwrap_or_default();
-                let Some(pipe) = guard
-                    .chats
-                    .get(&cid)
-                    .and_then(|c| c.outbound_pipe.clone())
-                else {
+                let Some(pipe) = lookup_chat_pipe_flexible(&guard.chats, &cid) else {
                     return Err(format!("Unknown or REPL-only chat room: \"{cid}\""));
                 };
                 new_stack_oldest_first.push(Item::Handoff(Box::new(pipe)));
+            }
+            "join-room" => {
+                let rid = entries
+                    .get("room_id")
+                    .and_then(item_as_str)
+                    .unwrap_or_default();
+                if rid.trim().is_empty() {
+                    return Err("join-room expects a non-empty room name string.".to_string());
+                }
+                let (chat_id, pipe, created) = ensure_group_room(guard, &rid);
+                if created && !touched_chats.contains(&chat_id) {
+                    touched_chats.push(chat_id);
+                }
+                new_stack_oldest_first.push(Item::Handoff(Box::new(pipe)));
+            }
+            "send-to" => {
+                let target = entries
+                    .get("target")
+                    .and_then(item_as_str)
+                    .unwrap_or_default();
+                let payload = entries.get("payload").cloned().unwrap_or(Item::Nothing);
+                let pipe = if let Some(p) = lookup_chat_pipe_flexible(&guard.chats, &target) {
+                    p
+                } else {
+                    let (chat_id, p, created) = ensure_group_room(guard, &target);
+                    if created && !touched_chats.contains(&chat_id) {
+                        touched_chats.push(chat_id);
+                    }
+                    p
+                };
+                let wire_item = serialize_for_conversation(payload)?;
+                if let Some(ref tx) = pipe.sender {
+                    let _ = tx.send(wire_item);
+                }
             }
             "bg" => {
                 let a1 = entries.get("arg1").cloned().unwrap_or(Item::Nothing);
@@ -2333,7 +2532,7 @@ fn process_workspace_sentinels(db_path: &Path, guard: &mut SessionInner) -> Resu
 
     new_stack_oldest_first.reverse();
     set_stack_from_vec(&mut guard.env, new_stack_oldest_first);
-    Ok(())
+    Ok(touched_chats)
 }
 
 fn process_checkout_sentinel(
@@ -2861,5 +3060,167 @@ END:VCARD\r\n";
             shared_host,
         );
         assert_eq!(node1.public_identity().address, node2.public_identity().address);
+    }
+
+    #[test]
+    fn three_way_dh_key_exchange_and_group_chat_across_laptop_phone_emulator() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_3hub_{unique_ns}.db"));
+        let db_laptop = std::env::temp_dir().join(format!("subverse_3lap_{unique_ns}.db"));
+        let db_phone = std::env::temp_dir().join(format!("subverse_3phn_{unique_ns}.db"));
+        let db_emu = std::env::temp_dir().join(format!("subverse_3emu_{unique_ns}.db"));
+
+        let laptop = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_laptop.to_string_lossy().to_string(),
+            "Fedora Laptop".to_string(),
+            Arc::new(MockHost),
+        );
+        let phone = SubverseNode::new(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_phone.to_string_lossy().to_string(),
+            "Pixel Phone".to_string(),
+            Arc::new(MockHost),
+        );
+        let emu = SubverseNode::new(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_emu.to_string_lossy().to_string(),
+            "Android Emulator".to_string(),
+            Arc::new(MockHost),
+        );
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+
+        assert!(laptop.connect_relay(hub_addr.clone()).ok);
+        assert!(phone.connect_relay(hub_addr.clone()).ok);
+        assert!(emu.connect_relay(hub_addr).ok);
+
+        for _ in 0..30 {
+            let lap_convs = laptop.conversations();
+            let has_phone = lap_convs.iter().any(|c| c.display_name == "Pixel Phone");
+            let has_emu = lap_convs.iter().any(|c| c.display_name == "Android Emulator");
+            if has_phone && has_emu {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(
+            laptop
+                .conversations()
+                .iter()
+                .any(|c| c.display_name == "Pixel Phone"),
+            "Laptop should discover Pixel Phone"
+        );
+
+        // 1. Real X25519 DH key exchange in pure kcats between Laptop and Pixel Phone via `peer-cards`!
+        let seal_res = laptop.eval_kcats(
+            "workspace".to_string(),
+            r#"
+            peer-cards [[device_name] 🔍 "Pixel Phone" =] 🧲 ▶️ first [dh_pubkey] 🔍
+            my-dh 🔀 dh-shared "subverse-dm-v1" "key" hkdf
+            🔳 🔳 "Top secret from Laptop" aead-seal
+            "Pixel Phone" 🔀 send-to
+            "#
+            .to_string(),
+        );
+        assert!(seal_res.ok, "DH seal failed: {:?}", seal_res.error_message);
+
+        // Wait for Pixel Phone to receive the sealed ciphertext in its Fedora Laptop DM, then decrypt in kcats!
+        let mut phone_dm_id = String::new();
+        for _ in 0..25 {
+            if let Some(c) = phone
+                .conversations()
+                .iter()
+                .find(|c| c.display_name == "Fedora Laptop")
+            {
+                if !phone.timeline_messages(c.chat_id.clone()).is_empty() {
+                    phone_dm_id = c.chat_id.clone();
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(!phone_dm_id.is_empty(), "Phone should receive DM from Laptop");
+
+        // Push the received ciphertext onto Phone's stack and open with Phone's `my-dh` + Laptop's `dh_pubkey`!
+        let msg_tree = &phone.timeline_messages(phone_dm_id)[0].content;
+        let handle = msg_tree.nodes[msg_tree.root as usize]
+            .item_handle
+            .clone()
+            .expect("ciphertext item handle");
+        phone.tap_item_handle(handle);
+        let open_res = phone.eval_kcats(
+            "workspace".to_string(),
+            r#"
+            peer-cards [[device_name] 🔍 "Fedora Laptop" =] 🧲 ▶️ first [dh_pubkey] 🔍
+            my-dh 🔀 dh-shared "subverse-dm-v1" "key" hkdf
+            🔀 [🔳 🔳] 🪄 aead-open string
+            "#
+            .to_string(),
+        );
+        assert!(open_res.ok, "DH open failed: {:?}", open_res.error_message);
+        let inspected = phone.inspect_slot(0).expect("decrypted string on ToS");
+        assert!(
+            matches!(
+                &inspected.nodes[inspected.root as usize].kind,
+                UiKind::Text { value, .. } if value == "Top secret from Laptop"
+            ),
+            "expected decrypted 'Top secret from Laptop'"
+        );
+
+        // 2. 3-way Group Chat across Laptop + Phone + Emulator (`"party" "Hello all 3!" send-to`)!
+        let grp_res = laptop.eval_kcats(
+            "workspace".to_string(),
+            r#""party" "Hello Phone and Emulator!" send-to"#.to_string(),
+        );
+        assert!(grp_res.ok, "group send-to failed: {:?}", grp_res.error_message);
+
+        let mut both_got_group = false;
+        for _ in 0..25 {
+            let ph_got = phone.timeline_messages("party".to_string()).iter().any(|m| {
+                matches!(&m.content.nodes[m.content.root as usize].kind, UiKind::Text { value, .. } if value == "Hello Phone and Emulator!")
+            });
+            let em_got = emu.timeline_messages("party".to_string()).iter().any(|m| {
+                matches!(&m.content.nodes[m.content.root as usize].kind, UiKind::Text { value, .. } if value == "Hello Phone and Emulator!")
+            });
+            if ph_got && em_got {
+                both_got_group = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(
+            both_got_group,
+            "Both Phone and Emulator should receive Laptop's 3-way group message in 'party'!"
+        );
+
+        let _ = block_on_tokio(kcats_p2p::peer_stop(hub_peer).into_future());
     }
 }
