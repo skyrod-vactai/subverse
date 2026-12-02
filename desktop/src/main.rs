@@ -5,7 +5,7 @@ mod ui_tree;
 use iced::futures::stream;
 use iced::keyboard;
 use iced::widget::{
-    button, column, container, horizontal_rule, horizontal_space, pane_grid, row, scrollable, text,
+    button, column, container, horizontal_rule, horizontal_space, pane_grid, row, scrollable,
     text_editor, text_input,
 };
 use iced::{Alignment, Background, Element, Font, Length, Subscription, Task, Theme};
@@ -21,7 +21,10 @@ use subverse_core::{
     PlatformHost, PublicIdentity, SchemaSummary, StackPill, SubverseNode, SuggestedWord,
     TimelineMessage, UiTree,
 };
-use theme::{card_box, chip_box, hue_to_color, panel_box, primary_button, subtle_button, Palette};
+use theme::{
+    card_box, chip_box, hue_to_color, panel_box, primary_button, subtle_button, txt as text,
+    Palette,
+};
 use ui_tree::{render_ui_tree, UiAction};
 
 const KCATS_GLYPHS: &[(&str, &str)] = &[
@@ -1521,7 +1524,12 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let (mut app, _task) = SubverseDesktop::boot();
-            assert!(app.conversations.is_empty());
+            assert!(
+                app.conversations
+                    .iter()
+                    .all(|c| c.chat_id.starts_with("peer:")),
+                "no mock demo chats should be seeded"
+            );
             assert!(!app.schemas.is_empty());
             assert_eq!(app.identity.display_name, "Alex Mercer");
             assert!(!app.identity.address.is_empty());

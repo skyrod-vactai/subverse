@@ -1,5 +1,5 @@
-use crate::theme::{card_box, chip_box, primary_button, subtle_button, Palette};
-use iced::widget::{button, column, container, horizontal_space, image, row, scrollable, text};
+use crate::theme::{card_box, chip_box, primary_button, subtle_button, txt as text, Palette};
+use iced::widget::{button, column, container, horizontal_space, image, row, scrollable};
 use iced::{Alignment, ContentFit, Element, Font, Length};
 use std::collections::HashMap;
 use subverse_core::{CollectionMode, UiKind, UiNode, UiTree};

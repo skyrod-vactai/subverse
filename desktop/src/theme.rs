@@ -1,5 +1,10 @@
-use iced::widget::{button, container};
+use iced::widget::{button, container, text};
 use iced::{Background, Border, Color, Theme};
+
+/// Creates an `iced::widget::Text` with HarfBuzz + system color-emoji fallback (`Shaping::Advanced`).
+pub fn txt<'a>(content: impl text::IntoFragment<'a>) -> text::Text<'a> {
+    text(content).shaping(text::Shaping::Advanced)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
