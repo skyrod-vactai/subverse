@@ -23,7 +23,7 @@ use subverse_core::{
 };
 use theme::{
     card_box, chip_box, configure_emoji_fonts, hue_to_color, panel_box, primary_button,
-    subtle_button, txt as text, Palette,
+    subtle_button, txt as text, with_tooltip, Palette, EMOJI_FONT,
 };
 use ui_tree::{render_ui_tree, UiAction};
 
@@ -42,6 +42,24 @@ const KCATS_GLYPHS: &[(&str, &str)] = &[
     ("✅", "True"),
     ("☯️", "Not"),
 ];
+
+fn suggested_word_tooltip(sw: &SuggestedWord) -> String {
+    if let Some(doc) = sw
+        .doc
+        .as_deref()
+        .and_then(|d| d.lines().map(str::trim).find(|l| !l.is_empty()))
+    {
+        return format!("{} — {}", sw.word, doc);
+    }
+    match sw.word.as_str() {
+        "▶️" => "▶️ — Apply / run quotation on ToS".to_string(),
+        "📮" => "📮 — Put ToS item into container #1".to_string(),
+        "🔀" => "🔀 — Swap top two stack items".to_string(),
+        "🗑️" => "🗑️ — Drop ToS item".to_string(),
+        "👥" => "👥 — Duplicate ToS item".to_string(),
+        other => format!("Run '{other}'"),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IdePane {
@@ -674,10 +692,18 @@ impl SubverseDesktop {
             ))
             .on_press(Message::ToggleDrawer(TopDrawer::Identity));
 
-        let theme_btn = button(text(if dark { "☀" } else { "☾" }).size(13))
-            .padding([5, 9])
-            .style(subtle_button(dark, false, 8.0))
-            .on_press(Message::ToggleTheme);
+        let theme_btn = with_tooltip(
+            button(text(if dark { "☀" } else { "☾" }).size(14))
+                .padding([5, 9])
+                .style(subtle_button(dark, false, 8.0))
+                .on_press(Message::ToggleTheme),
+            if dark {
+                "Switch to light theme"
+            } else {
+                "Switch to dark theme"
+            },
+            dark,
+        );
 
         let context_subtitle = match &self.active_weave_id {
             Some(wid) => self
@@ -952,7 +978,7 @@ impl SubverseDesktop {
                             button(
                                 column![
                                     row![
-                                        text(w.avatar_glyph.as_str()).size(15),
+                                        text(w.avatar_glyph.as_str()).size(16).font(EMOJI_FONT),
                                         text(w.title.as_str()).size(13),
                                     ]
                                     .spacing(6)
@@ -1148,19 +1174,37 @@ impl SubverseDesktop {
 
         let mut header_actions = row![].spacing(6).align_y(Alignment::Center);
         if self.stack.len() >= 2 {
-            header_actions = header_actions.push(
-                button(text("🔀 Swap #0/#1").size(11).font(Font::MONOSPACE))
-                    .padding([4, 8])
-                    .style(subtle_button(dark, false, 6.0))
-                    .on_press(Message::SwapTopTwo),
-            );
-        }
-        header_actions = header_actions.push(
-            button(text("🗑️ Drop Slot").size(11))
-                .padding([4, 8])
+            header_actions = header_actions.push(with_tooltip(
+                button(
+                    row![
+                        text("🔀").size(14).font(EMOJI_FONT),
+                        text("Swap #0/#1").size(11).font(Font::MONOSPACE),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([4, 9])
                 .style(subtle_button(dark, false, 6.0))
-                .on_press(Message::DropStackSlot(self.selected_slot)),
-        );
+                .on_press(Message::SwapTopTwo),
+                "Swap ToS (#0) and #1",
+                dark,
+            ));
+        }
+        header_actions = header_actions.push(with_tooltip(
+            button(
+                row![
+                    text("🗑️").size(14).font(EMOJI_FONT),
+                    text("Drop Slot").size(11),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 9])
+            .style(subtle_button(dark, false, 6.0))
+            .on_press(Message::DropStackSlot(self.selected_slot)),
+            "Drop selected stack slot",
+            dark,
+        ));
 
         let header = row![
             text(slot_title)
@@ -1195,9 +1239,17 @@ impl SubverseDesktop {
         let p = Palette::for_theme(dark);
 
         let summary_opt = self.weaves.iter().find(|w| w.weave_id == wid);
-        let title = summary_opt
-            .map(|w| format!("{} {}", w.avatar_glyph, w.title))
-            .unwrap_or_else(|| wid.to_string());
+        let title_el: Element<'_, Message> = if let Some(w) = summary_opt {
+            row![
+                text(w.avatar_glyph.as_str()).size(17).font(EMOJI_FONT),
+                text(w.title.as_str()).size(15).color(p.text_primary),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            text(wid.to_string()).size(15).color(p.text_primary).into()
+        };
         let has_local_input = summary_opt.map(|w| w.has_local_input).unwrap_or(false);
         let io_badge = summary_opt
             .map(|w| format!("{} in · {} out", w.source_count, w.output_count))
@@ -1237,12 +1289,8 @@ impl SubverseDesktop {
             );
         }
 
-        let weave_header = row![
-            text(title).size(15).color(p.text_primary),
-            horizontal_space(),
-            header_actions,
-        ]
-        .align_y(Alignment::Center);
+        let weave_header = row![title_el, horizontal_space(), header_actions]
+            .align_y(Alignment::Center);
 
         let items_body: Element<'_, Message> = if self.weave_items.is_empty() {
             container(
@@ -1274,16 +1322,21 @@ impl SubverseDesktop {
 
         if has_local_input {
             let input_dock = row![
-                container(
-                    row![
-                        text("Aa Text").size(11).color(p.accent),
-                        text("· 🎤 🖼️ 📍").size(10).color(p.text_muted),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
-                )
-                .padding([5, 8])
-                .style(chip_box(dark, 6.0)),
+                with_tooltip(
+                    container(
+                        row![
+                            text("Aa Text").size(11).color(p.accent),
+                            text("·").size(10).color(p.text_muted),
+                            text("🎤 🖼️ 📍").size(13).font(EMOJI_FONT),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([5, 8])
+                    .style(chip_box(dark, 6.0)),
+                    "Text input active · Voice, image, and location helpers",
+                    dark,
+                ),
                 text_input("Send input to weave (Enter to send)…", &self.input_draft)
                     .size(13)
                     .on_input(Message::InputDraftChanged)
@@ -1383,53 +1436,70 @@ impl SubverseDesktop {
                 if self.stack_edit_mode {
                     let mut edit_ops = row![].spacing(4).align_y(Alignment::Center);
                     if pill.index > 0 {
-                        edit_ops = edit_ops.push(
-                            button(text("←").size(10))
-                                .padding([1, 5])
+                        edit_ops = edit_ops.push(with_tooltip(
+                            button(text("←").size(12))
+                                .padding([2, 6])
                                 .style(subtle_button(dark, false, 4.0))
                                 .on_press(Message::MoveStackSlot {
                                     from: pill.index,
                                     to: pill.index - 1,
                                 }),
-                        );
+                            "Move slot toward ToS",
+                            dark,
+                        ));
                     }
                     if (pill.index as usize) + 1 < self.stack.len() {
-                        edit_ops = edit_ops.push(
-                            button(text("→").size(10))
-                                .padding([1, 5])
+                        edit_ops = edit_ops.push(with_tooltip(
+                            button(text("→").size(12))
+                                .padding([2, 6])
                                 .style(subtle_button(dark, false, 4.0))
                                 .on_press(Message::MoveStackSlot {
                                     from: pill.index,
                                     to: pill.index + 1,
                                 }),
-                        );
+                            "Move slot deeper in stack",
+                            dark,
+                        ));
                     }
                     if pill.is_container && pill.index > 0 {
-                        edit_ops = edit_ops.push(
-                            button(text("📮 Put #0").size(10))
-                                .padding([1, 6])
-                                .style(subtle_button(dark, true, 4.0))
-                                .on_press(Message::PutTosInto(pill.index)),
-                        );
+                        edit_ops = edit_ops.push(with_tooltip(
+                            button(
+                                row![
+                                    text("📮").size(14).font(EMOJI_FONT),
+                                    text("Put #0").size(11),
+                                ]
+                                .spacing(4)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([3, 7])
+                            .style(subtle_button(dark, true, 4.0))
+                            .on_press(Message::PutTosInto(pill.index)),
+                            "Put ToS (#0) into this container",
+                            dark,
+                        ));
                     }
                     let active_accepts_input = self
                         .active_weave_summary()
                         .map(|w| w.has_local_input)
                         .unwrap_or(false);
                     if active_accepts_input && pill.can_send_to_weave {
-                        edit_ops = edit_ops.push(
-                            button(text("↑ Weave").size(10))
-                                .padding([1, 6])
+                        edit_ops = edit_ops.push(with_tooltip(
+                            button(text("↑ Weave").size(11))
+                                .padding([3, 7])
                                 .style(subtle_button(dark, false, 4.0))
                                 .on_press(Message::SendSlotToWeave(pill.index)),
-                        );
+                            "Send this stack slot to the active weave",
+                            dark,
+                        ));
                     }
-                    edit_ops = edit_ops.push(
-                        button(text("🗑️").size(10))
-                            .padding([1, 5])
+                    edit_ops = edit_ops.push(with_tooltip(
+                        button(text("🗑️").size(14).font(EMOJI_FONT))
+                            .padding([3, 7])
                             .style(subtle_button(dark, false, 4.0))
                             .on_press(Message::DropStackSlot(pill.index)),
-                    );
+                        "Drop this stack slot",
+                        dark,
+                    ));
                     pill_inner = pill_inner.push(edit_ops);
                 }
 
@@ -1457,26 +1527,53 @@ impl SubverseDesktop {
         .align_y(Alignment::Center);
 
         for sw in &self.suggested_words {
-            words_row = words_row.push(
-                button(text(sw.label.as_str()).size(12).font(Font::MONOSPACE))
-                    .padding([3, 8])
-                    .style(subtle_button(dark, sw.is_primary, 6.0))
-                    .on_press(Message::RunWord(sw.word.clone())),
-            );
+            let is_pure_emoji = !sw.label.chars().any(|c| c.is_ascii_alphanumeric());
+            let (btn_body, pad): (Element<'_, Message>, [u16; 2]) = if is_pure_emoji {
+                (
+                    text(sw.label.as_str()).size(17).font(EMOJI_FONT).into(),
+                    [4, 9],
+                )
+            } else if let Some((icon, rest)) =
+                sw.label.split_once(' ').filter(|(ic, _)| !ic.is_ascii())
+            {
+                (
+                    row![
+                        text(icon).size(16).font(EMOJI_FONT),
+                        text(rest).size(13).font(Font::MONOSPACE),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center)
+                    .into(),
+                    [5, 10],
+                )
+            } else {
+                (
+                    text(sw.label.as_str())
+                        .size(13)
+                        .font(Font::MONOSPACE)
+                        .into(),
+                    [5, 10],
+                )
+            };
+
+            let btn = button(btn_body)
+                .padding(pad)
+                .style(subtle_button(dark, sw.is_primary, 7.0))
+                .on_press(Message::RunWord(sw.word.clone()));
+            words_row = words_row.push(with_tooltip(btn, suggested_word_tooltip(sw), dark));
         }
         let words_scroll = scrollable(words_row).direction(scrollable::Direction::Horizontal(
             scrollable::Scrollbar::default(),
         ));
 
         // 3. Quick kcats Glyph Bar + Editor Controls
-        let mut glyph_bar = row![].spacing(4).align_y(Alignment::Center);
-        for (glyph, _tip) in KCATS_GLYPHS {
-            glyph_bar = glyph_bar.push(
-                button(text(*glyph).size(13))
-                    .padding([2, 6])
-                    .style(subtle_button(dark, false, 5.0))
-                    .on_press(Message::InsertGlyph((*glyph).to_string())),
-            );
+        let mut glyph_bar = row![].spacing(6).align_y(Alignment::Center);
+        for (glyph, tip) in KCATS_GLYPHS {
+            let btn = button(text(*glyph).size(18).font(EMOJI_FONT))
+                .padding([5, 9])
+                .style(subtle_button(dark, false, 7.0))
+                .on_press(Message::InsertGlyph((*glyph).to_string()));
+            glyph_bar = glyph_bar.push(with_tooltip(btn, format!("{glyph}  {tip}"), dark));
         }
         glyph_bar = glyph_bar.push(horizontal_space());
         glyph_bar = glyph_bar.push(
@@ -1631,46 +1728,79 @@ mod tests {
         glyphs_to_test.extend(["🗑️", "👥", "🎤", "🖼️", "📍"]);
 
         let mut swash_cache = cosmic_text::SwashCache::new();
-        for family in [
-            cosmic_text::Family::SansSerif,
-            cosmic_text::Family::Monospace,
-        ] {
-            for glyph in &glyphs_to_test {
-                let mut buffer =
-                    cosmic_text::Buffer::new(raw, cosmic_text::Metrics::new(14.0, 18.0));
-                buffer.set_size(raw, Some(200.0), Some(40.0));
-                buffer.set_text(
-                    raw,
-                    glyph,
-                    cosmic_text::Attrs::new().family(family),
-                    cosmic_text::Shaping::Advanced,
-                );
-                buffer.shape_until_scroll(raw, false);
+        for glyph in &glyphs_to_test {
+            let mut buffer =
+                cosmic_text::Buffer::new(raw, cosmic_text::Metrics::new(18.0, 22.0));
+            buffer.set_size(raw, Some(200.0), Some(40.0));
+            buffer.set_text(
+                raw,
+                glyph,
+                cosmic_text::Attrs::new().family(cosmic_text::Family::Name("Noto Color Emoji")),
+                cosmic_text::Shaping::Advanced,
+            );
+            buffer.shape_until_scroll(raw, false);
 
-                let cache_keys: Vec<_> = buffer
-                    .layout_runs()
-                    .flat_map(|run| {
-                        run.glyphs
-                            .iter()
-                            .map(|g| g.physical((0.0, 0.0), 1.0).cache_key)
+            let cache_keys: Vec<_> = buffer
+                .layout_runs()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .map(|g| g.physical((0.0, 0.0), 1.0).cache_key)
+                })
+                .collect();
+
+            let rendered_color = cache_keys.into_iter().any(|key| {
+                swash_cache
+                    .get_image_uncached(raw, key)
+                    .is_some_and(|img| {
+                        img.content == cosmic_text::SwashContent::Color
+                            && img.placement.width > 0
+                            && img.placement.height > 0
+                            && img.data.iter().any(|&b| b > 0)
                     })
-                    .collect();
+            });
 
-                let rendered = cache_keys.into_iter().any(|key| {
-                    swash_cache
-                        .get_image_uncached(raw, key)
-                        .is_some_and(|img| {
-                            img.placement.width > 0
-                                && img.placement.height > 0
-                                && img.data.iter().any(|&b| b > 0)
-                        })
-                });
+            assert!(
+                rendered_color,
+                "glyph {glyph:?} failed to rasterize in full RGBA color under EMOJI_FONT"
+            );
+        }
 
-                assert!(
-                    rendered,
-                    "glyph {glyph:?} failed to rasterize non-empty pixels under family {family:?}"
-                );
-            }
+        for glyph in &glyphs_to_test {
+            let mut buffer =
+                cosmic_text::Buffer::new(raw, cosmic_text::Metrics::new(14.0, 18.0));
+            buffer.set_size(raw, Some(200.0), Some(40.0));
+            buffer.set_text(
+                raw,
+                glyph,
+                cosmic_text::Attrs::new().family(cosmic_text::Family::Monospace),
+                cosmic_text::Shaping::Advanced,
+            );
+            buffer.shape_until_scroll(raw, false);
+
+            let cache_keys: Vec<_> = buffer
+                .layout_runs()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .map(|g| g.physical((0.0, 0.0), 1.0).cache_key)
+                })
+                .collect();
+
+            let rendered = cache_keys.into_iter().any(|key| {
+                swash_cache
+                    .get_image_uncached(raw, key)
+                    .is_some_and(|img| {
+                        img.placement.width > 0
+                            && img.placement.height > 0
+                            && img.data.iter().any(|&b| b > 0)
+                    })
+            });
+
+            assert!(
+                rendered,
+                "glyph {glyph:?} failed to rasterize non-empty pixels under family Monospace"
+            );
         }
     }
 }

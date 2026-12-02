@@ -1,4 +1,6 @@
-use crate::theme::{card_box, chip_box, primary_button, subtle_button, txt as text, Palette};
+use crate::theme::{
+    card_box, chip_box, primary_button, subtle_button, txt as text, Palette, EMOJI_FONT,
+};
 use iced::widget::{button, column, container, horizontal_space, image, row, scrollable};
 use iced::{Alignment, ContentFit, Element, Font, Length};
 use std::collections::HashMap;
@@ -49,11 +51,18 @@ fn render_ui_node<'a>(
             .color(p.accent)
             .into(),
 
-        UiKind::Bool { value } => text(if *value { "✅ true" } else { "🔳 false" })
-            .size(13)
-            .font(Font::MONOSPACE)
-            .color(if *value { p.ok } else { p.text_muted })
-            .into(),
+        UiKind::Bool { value } => row![
+            text(if *value { "✅" } else { "🔳" })
+                .size(14)
+                .font(EMOJI_FONT),
+            text(if *value { "true" } else { "false" })
+                .size(13)
+                .font(Font::MONOSPACE)
+                .color(if *value { p.ok } else { p.text_muted }),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center)
+        .into(),
 
         UiKind::Money { amount_display, .. } => text(amount_display.as_str())
             .size(15)
@@ -67,7 +76,7 @@ fn render_ui_node<'a>(
 
         UiKind::Location { address, .. } => container(
             row![
-                text("📍").size(14),
+                text("📍").size(16).font(EMOJI_FONT),
                 text(address.as_str()).size(13).color(p.text_primary)
             ]
             .spacing(8)
@@ -88,7 +97,7 @@ fn render_ui_node<'a>(
                 .unwrap_or_default();
             container(
                 row![
-                    text("🎵").size(15),
+                    text("🎵").size(16).font(EMOJI_FONT),
                     text(format!("{title}{dur}")).size(13).color(p.text_primary),
                 ]
                 .spacing(8)
@@ -110,7 +119,7 @@ fn render_ui_node<'a>(
                 .unwrap_or_default();
             container(
                 row![
-                    text("🎬").size(15),
+                    text("🎬").size(16).font(EMOJI_FONT),
                     text(format!("{title}{dur}")).size(13).color(p.text_primary),
                 ]
                 .spacing(8)
@@ -161,7 +170,11 @@ fn render_ui_node<'a>(
                 info_col = info_col.push(text(meta_parts.join(" · ")).size(12).color(p.text_muted));
             }
 
-            let mut footer = row![text("🖼️").size(16), info_col, horizontal_space()]
+            let mut footer = row![
+                text("🖼️").size(17).font(EMOJI_FONT),
+                info_col,
+                horizontal_space()
+            ]
                 .spacing(8)
                 .align_y(Alignment::Center);
 

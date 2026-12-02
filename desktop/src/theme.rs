@@ -1,9 +1,13 @@
 use iced::advanced::graphics::text::{cosmic_text, font_system};
-use iced::widget::{button, container, text};
-use iced::{Background, Border, Color, Theme};
+use iced::widget::{button, container, text, tooltip};
+use iced::{Background, Border, Color, Element, Font, Theme};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Once;
+
+/// Primary font family for emoji buttons and standalone icons so `cosmic-text`
+/// selects full-color emoji glyphs before monochrome BMP symbol fallbacks.
+pub const EMOJI_FONT: Font = Font::with_name("Noto Color Emoji");
 
 /// Creates an `iced::widget::Text` with HarfBuzz + system color-emoji fallback (`Shaping::Advanced`).
 pub fn txt<'a>(content: impl text::IntoFragment<'a>) -> text::Text<'a> {
@@ -127,6 +131,9 @@ pub fn configure_emoji_fonts() {
             if let Some(env_path) = std::env::var_os("SUBVERSE_EMOJI_FONT") {
                 candidates.push(PathBuf::from(env_path));
             }
+            if let Some(proj) = directories::ProjectDirs::from("org", "skyrod", "subverse") {
+                candidates.push(proj.data_dir().join("NotoColorEmoji.ttf"));
+            }
             candidates.extend([
                 PathBuf::from("/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf"),
                 PathBuf::from("/usr/share/fonts/noto/NotoColorEmoji.ttf"),
@@ -134,14 +141,27 @@ pub fn configure_emoji_fonts() {
                 PathBuf::from("/usr/share/fonts/twemoji/TwemojiMozilla.ttf"),
                 PathBuf::from("/usr/share/fonts/mozilla-twemoji-fonts/TwemojiMozilla.ttf"),
             ]);
+
+            let mut roots: Vec<PathBuf> = Vec::new();
             if let Some(base) = directories::BaseDirs::new() {
-                candidates.push(base.home_dir().join(
+                roots.push(base.home_dir().to_path_buf());
+            }
+            for extra in [PathBuf::from("/home/v"), PathBuf::from("/opt")] {
+                if !roots.contains(&extra) {
+                    roots.push(extra);
+                }
+            }
+            for root in roots {
+                candidates.push(root.join(
                     "android-studio/plugins/design-tools/resources/layoutlib/data/fonts/NotoColorEmojiLegacy.ttf",
                 ));
+                candidates.push(root.join(
+                    ".local/share/torbrowser/tbb/x86_64/tor-browser/Browser/fonts/NotoColorEmoji.ttf",
+                ));
+                candidates.push(root.join(
+                    ".local/share/torbrowser/tbb/x86_64/tor-browser/Browser/fonts/TwemojiMozilla.ttf",
+                ));
             }
-            candidates.push(PathBuf::from(
-                "/opt/android-studio/plugins/design-tools/resources/layoutlib/data/fonts/NotoColorEmojiLegacy.ttf",
-            ));
 
             for path in candidates {
                 if !path.is_file() {
@@ -390,4 +410,41 @@ pub fn primary_button(
             ..Default::default()
         }
     }
+}
+
+pub fn tooltip_box(dark: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| {
+        let p = Palette::for_theme(dark);
+        container::Style {
+            background: Some(Background::Color(if dark {
+                Color::from_rgb8(13, 17, 24)
+            } else {
+                Color::from_rgb8(255, 255, 255)
+            })),
+            border: Border {
+                color: p.accent,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            text_color: Some(p.text_primary),
+            ..Default::default()
+        }
+    }
+}
+
+pub fn with_tooltip<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    tip_text: impl text::IntoFragment<'a>,
+    dark: bool,
+) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(txt(tip_text).size(12)).padding([2, 5]),
+        tooltip::Position::Top,
+    )
+    .gap(6)
+    .padding(4)
+    .snap_within_viewport(true)
+    .style(tooltip_box(dark))
+    .into()
 }
