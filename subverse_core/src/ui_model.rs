@@ -26,7 +26,7 @@ pub struct PeerMeshStatus {
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum NodeEvent {
     StackChanged { depth: u32 },
-    ConversationUpdated { chat_id: String },
+    WeaveUpdated { weave_id: String },
     NetworkChanged { state: HostNetworkState },
     PeersChanged { count: u32 },
 }
@@ -39,7 +39,7 @@ pub struct StackPill {
     pub summary: String,
     pub is_container: bool,
     pub is_append_only: bool,
-    pub can_send_to_chat: bool,
+    pub can_send_to_weave: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -135,6 +135,14 @@ pub enum UiKind {
     Program {
         code: String,
     },
+    Message {
+        author_id: String,
+        author_name: String,
+        is_own: bool,
+        sent_at_ms: Option<i64>,
+        sent_at_display: String,
+        content_node: u32,
+    },
     AssociationCard {
         type_label: Option<String>,
         title: Option<String>,
@@ -177,22 +185,23 @@ pub struct SuggestedWord {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
-pub struct TimelineMessage {
+pub struct WeaveItem {
     pub id: String,
-    pub sender_label: String,
-    pub from_me: bool,
-    pub is_system: bool,
     pub content: UiTree,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
-pub struct ConversationSummary {
-    pub chat_id: String,
-    pub display_name: String,
+pub struct WeaveSummary {
+    pub weave_id: String,
+    pub title: String,
     pub avatar_glyph: String,
+    pub has_local_input: bool,
     pub is_anonymous: bool,
     pub provenance: String,
     pub preview: String,
+    pub source_count: u32,
+    pub output_count: u32,
+    pub is_running: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

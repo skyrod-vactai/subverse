@@ -7,6 +7,43 @@ use kcats::types::container::pipe::db as kcats_db;
 use kcats::types::{Item, Word};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+/// Formats a UTC `epoch_ms` timestamp as `"HH:MM"` when on today's UTC date or `"YYYY-MM-DD HH:MM"` otherwise.
+pub fn format_epoch_ms(ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86400);
+    let day_secs = secs.rem_euclid(86400);
+    let hour = day_secs / 3600;
+    let min = (day_secs % 3600) / 60;
+    let today_days = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_secs() as i64).div_euclid(86400))
+        .unwrap_or(days);
+    if days == today_days {
+        format!("{hour:02}:{min:02}")
+    } else {
+        let (y, m, d) = civil_from_days(days);
+        format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+    }
+}
 
 fn read_stream_items_at_db(db_path: &Path, stream_id: &str) -> Vec<Item> {
     if let Ok(shared) = kcats_db::open_shared_store(db_path) {
@@ -299,7 +336,7 @@ pub fn summarize_stack_item(
     item: &Item,
     handoff_labels: &HashMap<usize, String>,
 ) -> StackPill {
-    let can_send_to_chat = !is_non_stream_pipe(item);
+    let can_send_to_weave = !is_non_stream_pipe(item);
 
     let (type_name, summary, is_container, is_append_only) = match item {
         Item::Nothing => ("List".to_string(), "0 items".to_string(), true, false),
@@ -382,6 +419,33 @@ pub fn summarize_stack_item(
                         false,
                         true,
                     )
+                } else if raw_t.eq_ignore_ascii_case("message")
+                    || raw_t.eq_ignore_ascii_case("chatmessage")
+                {
+                    let author = entries
+                        .get("author_name")
+                        .or_else(|| entries.get("author"))
+                        .or_else(|| entries.get("sender"))
+                        .or_else(|| entries.get("author_id"))
+                        .and_then(item_as_str)
+                        .unwrap_or_default();
+                    let preview = entries
+                        .get("content")
+                        .or_else(|| entries.get("payload"))
+                        .or_else(|| entries.get("text"))
+                        .map(|v| item_as_str(v).unwrap_or_else(|| v.emit()))
+                        .unwrap_or_default();
+                    let label = if author.is_empty() {
+                        preview
+                    } else {
+                        format!("{author}: {preview}")
+                    };
+                    (
+                        "Message".to_string(),
+                        truncate_str(&label, 22),
+                        false,
+                        false,
+                    )
                 } else {
                     let title = entries
                         .get("title")
@@ -424,7 +488,7 @@ pub fn summarize_stack_item(
         summary,
         is_container,
         is_append_only,
-        can_send_to_chat,
+        can_send_to_weave,
     }
 }
 
@@ -435,6 +499,7 @@ pub struct ArenaBuilder<'a> {
     pub next_handle_seq: &'a mut u64,
     pub stack_items: &'a [Item],
     pub handoff_labels: &'a HashMap<usize, String>,
+    pub local_identities: &'a [String],
 }
 
 impl<'a> ArenaBuilder<'a> {
@@ -865,6 +930,61 @@ impl<'a> ArenaBuilder<'a> {
                     Some(raw_item),
                 );
             }
+            "message" | "chatmessage" => {
+                let author_id = entries
+                    .get("author_id")
+                    .or_else(|| entries.get("author"))
+                    .or_else(|| entries.get("sender"))
+                    .and_then(item_as_str)
+                    .unwrap_or_default();
+                let author_name = entries
+                    .get("author_name")
+                    .or_else(|| entries.get("author"))
+                    .or_else(|| entries.get("sender"))
+                    .and_then(item_as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| truncate_str(&author_id, 12));
+                let is_own = !author_id.is_empty()
+                    && self
+                        .local_identities
+                        .iter()
+                        .any(|id| !id.is_empty() && id == &author_id);
+                let sent_at_ms = entries
+                    .get("sent_at")
+                    .or_else(|| entries.get("timestamp"))
+                    .and_then(|v| {
+                        item_as_i64(v).or_else(|| {
+                            extract_assoc_entries(v)
+                                .and_then(|te| te.get("epoch_ms").and_then(item_as_i64))
+                        })
+                    });
+                let sent_at_display = sent_at_ms.map(format_epoch_ms).unwrap_or_default();
+                let content_node = match entries
+                    .get("content")
+                    .or_else(|| entries.get("payload"))
+                    .or_else(|| entries.get("text"))
+                {
+                    Some(c_item) => self.build_node(c_item, true),
+                    None => self.alloc(
+                        UiKind::Text {
+                            value: String::new(),
+                            monospace: false,
+                        },
+                        None,
+                    ),
+                };
+                return self.alloc(
+                    UiKind::Message {
+                        author_id,
+                        author_name,
+                        is_own,
+                        sent_at_ms,
+                        sent_at_display,
+                        content_node,
+                    },
+                    raw_opt,
+                );
+            }
             _ => {}
         }
 
@@ -1018,7 +1138,7 @@ impl<'a> ArenaBuilder<'a> {
 }
 
 /// Real `[spec]`-driven word suggestion matcher over `Environment.dictionary`!
-pub fn suggest_words_from_specs(env: &Environment, chat_id: &str) -> Vec<SuggestedWord> {
+pub fn suggest_words_from_specs(env: &Environment, weave_id: &str) -> Vec<SuggestedWord> {
     let stack_vec: Vec<Item> = env.stack.to_list().iter().cloned().collect();
     let mut out: Vec<SuggestedWord> = Vec::new();
 
@@ -1029,6 +1149,7 @@ pub fn suggest_words_from_specs(env: &Environment, chat_id: &str) -> Vec<Suggest
         "📮",
         "checkout",
         "new-stream",
+        "new-weave",
         "🔀",
         "🗑️",
         "👥",
@@ -1085,7 +1206,7 @@ pub fn suggest_words_from_specs(env: &Environment, chat_id: &str) -> Vec<Suggest
             if !valid_container {
                 continue;
             }
-            // Non-stream pipes cannot be put into streams or chat pipes
+            // Non-stream pipes cannot be put into streams or weave pipes
             if matches!(nos, Item::StreamIn(_) | Item::Handoff(_))
                 && is_non_stream_pipe(&stack_vec[0])
             {
@@ -1094,7 +1215,7 @@ pub fn suggest_words_from_specs(env: &Environment, chat_id: &str) -> Vec<Suggest
         }
 
         if w_str == "checkout" {
-            if chat_id != "shoes" {
+            if weave_id != "shoes" {
                 continue;
             }
             // Must be an actual non-empty List of items on ToS (not an association or Program)
@@ -1129,14 +1250,26 @@ pub fn suggest_words_from_specs(env: &Environment, chat_id: &str) -> Vec<Suggest
             }
         }
 
+        if w_str == "new-weave" {
+            let looks_like_weave_spec = stack_vec
+                .first()
+                .and_then(extract_assoc_entries)
+                .map(|e| e.contains_key("title") && e.contains_key("program"))
+                .unwrap_or(false);
+            if !looks_like_weave_spec {
+                continue;
+            }
+        }
+
         if matches!(w_str, "photos" | "contacts" | "schemas" | "peers" | "jobs")
-            && chat_id != "workspace"
+            && weave_id != "workspace"
         {
             continue;
         }
 
-        let is_primary = matches!(w_str, "▶️" | "halt" | "📮" | "checkout" | "new-stream")
-            || (w_str == "photos" && stack_vec.is_empty());
+        let is_primary =
+            matches!(w_str, "▶️" | "halt" | "📮" | "checkout" | "new-stream" | "new-weave")
+                || (w_str == "photos" && stack_vec.is_empty());
 
         out.push(SuggestedWord {
             word: w_str.to_string(),
@@ -1157,7 +1290,7 @@ pub fn suggest_words_from_specs(env: &Environment, chat_id: &str) -> Vec<Suggest
         matches!(it, Item::Nothing)
             || (matches!(it, Item::List(_)) && extract_assoc_entries(it).is_none())
     });
-    if chat_id == "workspace" || (!stack_vec.is_empty() && !has_list_container) {
+    if weave_id == "workspace" || (!stack_vec.is_empty() && !has_list_container) {
         out.push(SuggestedWord {
             word: "🔳".to_string(),
             label: "🔳".to_string(),
