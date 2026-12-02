@@ -1,5 +1,6 @@
 pub mod mapper;
 pub mod ui_model;
+pub mod vcard;
 
 pub use ui_model::*;
 
@@ -12,15 +13,21 @@ use kcats::serialize::{self, Emit};
 use kcats::types::container::associative as assoc;
 use kcats::types::container::environment::Environment;
 use kcats::types::container::pipe::channel::Handoff;
+use kcats::types::container::pipe::db as kcats_db;
+use kcats::types::container::pipe::p2p as kcats_p2p;
 use kcats::types::container::pipe::platform::{
     NetworkSnapshot, PlatformStateHub, PowerSnapshot,
 };
+use kcats::types::container::List;
 use kcats::types::Item;
 use mapper::{extract_assoc_entries, is_non_stream_pipe, item_as_str, ArenaBuilder};
 use once_cell::sync::Lazy;
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::future::IntoFuture;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 use tokio::runtime::Runtime;
 
 uniffi::setup_scaffolding!();
@@ -28,17 +35,35 @@ uniffi::setup_scaffolding!();
 static TOKIO_RT: Lazy<Runtime> =
     Lazy::new(|| Runtime::new().expect("Failed to initialize Tokio runtime"));
 
-const SUBVERSE_MODULE_KCATS: &str = r#"[[new-stream [[spec [[[sized meta]] [pipe]]]
+const SUBVERSE_MODULE_TEMPLATE: &str = r#"[[local-peer [[spec [🔳 [association]]]
+              [doc "Returns this SubverseNode's active libp2p peer handle."]
+              [definition [__PEER_ASSOC__ association]]]]
+  [new-stream [[spec [[[sized meta]] [pipe]]]
                [doc "Creates an append-only stream using ToS (title string or metadata association) as item #1."]
                [definition [[string?] 🛡️
                             [🗑️ [[type StreamMeta]] 🔀 [title] 🔀 assign]
                             [[[type] 🔍 ☯️] 🛡️ [🗑️ [type] [StreamMeta] first assign] when ▶️]
                             ⚖️ ▶️
-                            [[share 🔳]] 🔀 [metadata] 🔀 assign
-                            default-peer 🔀 stream-open]]]]
+                            [[share ✅]] 🔀 [metadata] 🔀 assign
+                            local-peer 🔀 stream-open]]]]
   [photos [[spec [🔳 [list]]]
-           [doc "Queries Photo items from local GraphStore."]
-           [definition [[[p? Photo 🔳]] [p?] graph-query [[p] 🔍] 🚜 ▶️]]]]
+           [doc "Queries Image / Photo records from local GraphStore."]
+           [definition [[[i? Image]] [i?] graph-query [[i] 🔍] 🚜 ▶️]]]]
+  [images [[spec [🔳 [list]]]
+           [doc "Queries Image records from local GraphStore."]
+           [definition [photos]]]]
+  [contacts [[spec [🔳 [list]]]
+             [doc "Queries Person contacts from local GraphStore."]
+             [definition [[[p? Person]] [p?] graph-query [[p] 🔍] 🚜 ▶️]]]]
+  [schemas [[spec [🔳 [list]]]
+            [doc "Lists loaded NodeType schemas in local GraphStore."]
+            [definition [[[t? NodeType]] [[name t?.name] [description t?.description] [stream t?.stream_id]] graph-query]]]]
+  [schema [[spec [[[string type-name]] [list]]]
+           [doc "Inspects a NodeType schema definition by name (e.g. \"Image\" schema or \"Person\" schema)."]
+           [definition [[[t? NodeType 1️⃣]] 🎒 [t?] graph-query [[t] 🔍] 🚜 ▶️]]]]
+  [peers [[spec [🔳 [list]]]
+          [doc "Lists currently connected libp2p PeerIds."]
+          [definition [local-peer peer-peers]]]]
   [checkout [[spec [[[list items]] [association]]]
              [doc "Submits the ToS list of selected store items as an order and requests an invoice."]
              [definition [[[_subverse_op "checkout"]] 🔀 [items] 🔀 assign]]]]]"#;
@@ -69,10 +94,18 @@ struct ChatRoom {
     messages: Vec<StoredMessage>,
     outbound_pipe: Option<Handoff<Item>>,
     outbound_rx: Option<flume::Receiver<Item>>,
+    remote_peer_id: Option<String>,
 }
 
 struct SessionInner {
     env: Environment,
+    peer_assoc: Item,
+    peer_id: String,
+    device_name: String,
+    outbox_pipe: Option<Item>,
+    local_index_pipe: Option<Item>,
+    watched_remote_peers: HashSet<String>,
+    last_peer_count: usize,
     chats: HashMap<String, ChatRoom>,
     chat_order: Vec<String>,
     handoff_labels: HashMap<usize, String>,
@@ -85,6 +118,7 @@ struct SessionInner {
 
 #[derive(uniffi::Object)]
 pub struct SubverseNode {
+    db_path: PathBuf,
     host: Arc<dyn PlatformHost>,
     state_hub: Arc<PlatformStateHub>,
     inner: Mutex<SessionInner>,
@@ -119,6 +153,13 @@ fn to_power_snapshot(s: &HostPowerState) -> PowerSnapshot {
     }
 }
 
+fn eval_with_scoped_db(db_path: &Path, env: Environment) -> Environment {
+    static DB_EVAL_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+    let _g = DB_EVAL_LOCK.lock().unwrap();
+    std::env::set_var("KCATS_DB", db_path);
+    TOKIO_RT.block_on(axiom::eval(env))
+}
+
 fn parse_kcats_literal(code: &str) -> Item {
     let mut tmp = Environment::default();
     if serialize::parse_input(&mut tmp, code.to_string()).is_ok() {
@@ -130,9 +171,10 @@ fn parse_kcats_literal(code: &str) -> Item {
     code.to_string().fit()
 }
 
-fn install_subverse_module(mut env: Environment) -> Environment {
+fn install_subverse_module(mut env: Environment, peer_assoc: &Item) -> Environment {
+    let module_src = SUBVERSE_MODULE_TEMPLATE.replace("__PEER_ASSOC__", &peer_assoc.emit());
     let mut builder = env.clone();
-    let escaped = SUBVERSE_MODULE_KCATS.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = module_src.replace('\\', "\\\\").replace('"', "\\\"");
     let prog = format!(
         "dictionary \"{escaped}\" encode inscribe 🔀 🎁 [1️⃣ 🔗] 🎒 [modules] 🔀 update"
     );
@@ -150,10 +192,212 @@ fn install_subverse_module(mut env: Environment) -> Environment {
     env
 }
 
-fn seed_demo_photo_streams_if_empty(base_env: &Environment) {
+fn peer_card_dht_key(peer_id: &str) -> Vec<u8> {
+    let mut h = Sha256::new();
+    h.update(b"subverse-peer-card-v1:");
+    h.update(peer_id.as_bytes());
+    h.finalize().to_vec()
+}
+
+/// Generates a tiny valid uncompressed PNG (`w x h` RGB gradient) with zero external image crates.
+fn make_gradient_png(w: u32, h: u32, r0: u8, g0: u8, b0: u8) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in bytes {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    fn adler32(bytes: &[u8]) -> u32 {
+        let mut a: u32 = 1;
+        let mut b: u32 = 0;
+        for &x in bytes {
+            a = (a + x as u32) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        (b << 16) | a
+    }
+
+    fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let mut crc_in = Vec::with_capacity(4 + data.len());
+        crc_in.extend_from_slice(tag);
+        crc_in.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
+    }
+
+    let mut raw_scanlines = Vec::with_capacity(((w * 3 + 1) * h) as usize);
+    for y in 0..h {
+        raw_scanlines.push(0u8); // filter = None
+        for x in 0..w {
+            let r = r0.saturating_add(((x * 60) / w.max(1)) as u8);
+            let g = g0.saturating_add(((y * 60) / h.max(1)) as u8);
+            let b = b0.saturating_add((((x + y) * 35) / (w + h).max(1)) as u8);
+            raw_scanlines.push(r);
+            raw_scanlines.push(g);
+            raw_scanlines.push(b);
+        }
+    }
+
+    // Zlib stream with uncompressed Deflate blocks (max 65535 bytes per block)
+    let mut zlib = vec![0x78, 0x01];
+    let chunks: Vec<&[u8]> = raw_scanlines.chunks(65_535).collect();
+    for (i, ch) in chunks.iter().enumerate() {
+        let is_last = i + 1 == chunks.len();
+        zlib.push(if is_last { 0x01 } else { 0x00 });
+        let len = ch.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(ch);
+    }
+    zlib.extend_from_slice(&adler32(&raw_scanlines).to_be_bytes());
+
+    let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    push_chunk(&mut out, b"IHDR", &ihdr);
+    push_chunk(&mut out, b"IDAT", &zlib);
+    push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// Creates a granular encrypted stream on `peer_assoc`, puts `items` into it, and returns
+/// `(stream_pipe, stream_id_str, pubkey_bytes_32, key_bytes_32_opt)`.
+fn create_populated_stream(
+    peer_assoc: &Item,
+    share_dht: bool,
+    items: &[Item],
+) -> Result<(Item, String, Vec<u8>, Option<Vec<u8>>), String> {
+    let opts = assoc::Association::derive_iter([
+        (fit!("share"), share_dht.fit()),
+        (fit!("provide"), share_dht.fit()),
+    ])
+    .fit();
+
+    let pipe_item = TOKIO_RT
+        .block_on(kcats_p2p::stream_open(peer_assoc.clone(), opts).into_future())
+        .map_err(|e| format!("stream_open failed: {e:?}"))?;
+
+    let Item::StreamIn(ref stream_in) = pipe_item else {
+        return Err("expected StreamIn pipe".to_string());
+    };
+
+    for it in items {
+        TOKIO_RT
+            .block_on(stream_in.put(it.clone()).into_future())
+            .map_err(|e| format!("stream put failed: {e:?}"))?;
+    }
+
+    let info = kcats_p2p::stream_info(pipe_item.clone())
+        .map_err(|e| format!("stream_info failed: {e:?}"))?;
+    let info_entries = extract_assoc_entries(&info).ok_or("invalid stream_info")?;
+    let sid = info_entries
+        .get("id")
+        .and_then(item_as_str)
+        .ok_or("missing stream id")?;
+    let pubkey = match info_entries.get("pubkey") {
+        Some(Item::Bytes(b)) => b.to_vec(),
+        _ => Vec::new(),
+    };
+    let key = match info_entries.get("key") {
+        Some(Item::Bytes(b)) => Some(b.to_vec()),
+        _ => None,
+    };
+
+    Ok((pipe_item, sid, pubkey, key))
+}
+
+fn build_image_and_blob_stream(
+    peer_assoc: &Item,
+    local_index_pipe: Option<&Item>,
+    filename: &str,
+    caption: &str,
+    author: &str,
+    evening_tag: Option<&str>,
+    mime_type: &str,
+    width: u32,
+    height: u32,
+    reshare: bool,
+    image_bytes: Vec<u8>,
+) -> Result<Item, String> {
+    let sha_hex = hex::encode(Sha256::digest(&image_bytes));
+    let short_sha = &sha_hex[..12];
+    let byte_len = image_bytes.len() as i64;
+
+    let blob_record = assoc::Association::derive_iter([
+        (fit!("type"), fit!("Blob")),
+        (fit!("id"), format!("blob_{short_sha}").fit()),
+        (fit!("sha256"), sha_hex.clone().fit()),
+        (fit!("mime_type"), mime_type.to_string().fit()),
+        (fit!("byte_size"), Item::Int(byte_len)),
+        (fit!("data"), image_bytes.fit()),
+    ])
+    .fit();
+
+    let (_blob_pipe, blob_sid, blob_pk, blob_key_opt) =
+        create_populated_stream(peer_assoc, true, &[blob_record])?;
+
+    let fmt_str = mime_type
+        .split('/')
+        .nth(1)
+        .unwrap_or("jpeg")
+        .to_lowercase();
+
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("type"), "Image".to_string().fit()),
+        (fit!("id"), format!("image_{short_sha}").fit()),
+        (fit!("name"), filename.to_string().fit()),
+        (fit!("filename"), filename.to_string().fit()),
+        (fit!("caption"), caption.to_string().fit()),
+        (fit!("format"), fmt_str.fit()),
+        (fit!("width"), Item::Int(width as i64)),
+        (fit!("height"), Item::Int(height as i64)),
+        (fit!("byte_size"), Item::Int(byte_len)),
+        (fit!("sha256"), sha_hex.fit()),
+        (fit!("author"), author.to_string().fit()),
+        (fit!("blob_stream_id"), blob_sid.fit()),
+        (fit!("blob_pubkey"), blob_pk.fit()),
+        (fit!("reshare?"), reshare.fit()),
+    ];
+    if let Some(ev) = evening_tag {
+        pairs.push((fit!("evening"), ev.to_string().fit()));
+    }
+    if reshare {
+        if let Some(k) = blob_key_opt {
+            pairs.push((fit!("blob_key"), k.fit()));
+        }
+    }
+
+    let img_item: Item = assoc::Association::derive_iter(pairs).fit();
+
+    if let Some(Item::StreamIn(idx_pipe)) = local_index_pipe {
+        let _ = TOKIO_RT.block_on(idx_pipe.put(img_item.clone()).into_future());
+    }
+
+    Ok(img_item)
+}
+
+fn seed_demo_images_if_empty(
+    db_path: &Path,
+    base_env: &Environment,
+    peer_assoc: &Item,
+    local_index_pipe: Option<&Item>,
+) {
     let mut check_env = base_env.clone();
     if serialize::parse_input(&mut check_env, "photos 📏".to_string()).is_ok() {
-        let checked = TOKIO_RT.block_on(axiom::eval(check_env));
+        let checked = eval_with_scoped_db(db_path, check_env);
         if let Some(Item::Int(n)) = checked.stack.front() {
             if *n > 0 {
                 return;
@@ -161,51 +405,189 @@ fn seed_demo_photo_streams_if_empty(base_env: &Environment) {
         }
     }
 
-    let seed_prog = r#"
-[[[type Photo] [id "ph_1"] [title "Backyard String Lights"] [author "Alice"] [evening "Sat Night"] [size_bytes 3200000] [reshare? ✅]]
- [[type Photo] [id "ph_2"] [title "Wood-Fired Pizza"] [author "Bob"] [evening "Sat Night"] [size_bytes 4100000] [reshare? ✅]]
- [[type Photo] [id "ph_3"] [title "Patio Toast"] [author "You"] [evening "Sat Night"] [size_bytes 3800000] [reshare? ✅]]
- [[type Photo] [id "ph_4"] [title "Karaoke Duet"] [author "Alice"] [evening "Sat Night"] [size_bytes 2900000] [reshare? 🔳]]
- [[type Photo] [id "ph_5"] [title "Sunday Morning Espresso"] [author "Bob"] [evening "Sun Morning"] [size_bytes 3500000] [reshare? ✅]]]
-[default-peer [[share 🔳]] stream-open 👥 stream-info [id] 🔍 •🔀 [stream_id] 🔀 assign 📮 🗑️] 🪜 ▶️
-"#;
-    let mut seed_env = base_env.clone();
-    if serialize::parse_input(&mut seed_env, seed_prog.to_string()).is_ok() {
-        let _ = TOKIO_RT.block_on(axiom::eval(seed_env));
+    let specs = [
+        ("string_lights.png", "Backyard String Lights", "Alice", Some("Sat Night"), true, (40, 85, 170)),
+        ("wood_pizza.png", "Wood-Fired Pizza", "Bob", Some("Sat Night"), true, (175, 75, 40)),
+        ("patio_toast.png", "Patio Toast", "You", Some("Sat Night"), true, (150, 115, 35)),
+        ("karaoke_duet.png", "Karaoke Duet", "Alice", Some("Sat Night"), false, (125, 50, 150)),
+        ("morning_espresso.png", "Sunday Morning Espresso", "Bob", Some("Sun Morning"), true, (45, 130, 95)),
+    ];
+
+    for (fname, caption, author, evening, reshare, (r, g, b)) in specs {
+        let png = make_gradient_png(48, 48, r, g, b);
+        let _ = build_image_and_blob_stream(
+            peer_assoc,
+            local_index_pipe,
+            fname,
+            caption,
+            author,
+            evening,
+            "image/png",
+            48,
+            48,
+            reshare,
+            png,
+        );
     }
 }
 
 /// Serializes a stack `Item` for transmission into a conversation:
 /// - Rejects local/ephemeral non-stream pipes (`Watch`, `Handoff`, sockets, timers, errors).
-/// - Serializes `StreamIn` / `StreamOut` as `[[type Stream] [id <32-byte Item::Bytes>]]` so recipients
-///   fetch metadata (item #1) and items via the 32-byte stream ID.
-/// - Passes ordinary `kcats` values (`String`, `List`, `Assoc`, `Program`, numbers, etc.) directly.
+/// - Serializes `StreamIn` / `StreamOut` as `[[type Stream] [id <32-byte Bytes>] [pubkey <32-byte Bytes>] [key <optional 32-byte Bytes>]]`
+///   so remote peers can verify heads and `stream-sync` metadata (item #1) + items into their `subverse.db`.
 fn serialize_for_conversation(item: Item) -> Result<Item, String> {
     if is_non_stream_pipe(&item) {
-        return Err("Non-stream pipes are local handles and cannot be sent into a conversation.".to_string());
+        return Err(
+            "Non-stream pipes are local handles and cannot be sent into a conversation."
+                .to_string(),
+        );
     }
     match item {
-        Item::StreamIn(s) => {
-            let id_bytes = s
-                .id_bytes_32()
-                .ok_or_else(|| format!("Stream '{}' does not have a 32-byte ID", s.stream_id))?;
-            Ok(assoc::Association::derive_iter([
-                (fit!("type"), fit!("Stream")),
-                (fit!("id"), id_bytes.to_vec().fit()),
-            ])
-            .fit())
-        }
-        Item::StreamOut(s) => {
-            let id_bytes = s
-                .id_bytes_32()
-                .ok_or_else(|| format!("Stream '{}' does not have a 32-byte ID", s.stream_id))?;
-            Ok(assoc::Association::derive_iter([
-                (fit!("type"), fit!("Stream")),
-                (fit!("id"), id_bytes.to_vec().fit()),
-            ])
-            .fit())
-        }
+        Item::StreamIn(ref s) => serialize_stream_capability(&item, &s.stream_id, s.id_bytes_32()),
+        Item::StreamOut(ref s) => serialize_stream_capability(&item, &s.stream_id, s.id_bytes_32()),
         other => Ok(other),
+    }
+}
+
+fn serialize_stream_capability(
+    pipe_item: &Item,
+    stream_id: &str,
+    id_bytes_opt: Option<[u8; 32]>,
+) -> Result<Item, String> {
+    let id_bytes =
+        id_bytes_opt.ok_or_else(|| format!("Stream '{stream_id}' does not have a 32-byte ID"))?;
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("type"), fit!("Stream")),
+        (fit!("id"), id_bytes.to_vec().fit()),
+    ];
+    if let Ok(info) = kcats_p2p::stream_info(pipe_item.clone()) {
+        if let Some(entries) = extract_assoc_entries(&info) {
+            if let Some(pk) = entries.get("pubkey") {
+                pairs.push((fit!("pubkey"), pk.clone()));
+            }
+            if let Some(k) = entries.get("key") {
+                pairs.push((fit!("key"), k.clone()));
+            }
+        }
+    }
+    Ok(assoc::Association::derive_iter(pairs).fit())
+}
+
+/// Syncs any remote stream capabilities referenced inside `item` into this node's `GraphStore`!
+async fn sync_referenced_streams_recursively(
+    peer_assoc: &Item,
+    db_path: &Path,
+    item: &Item,
+    depth: u8,
+) {
+    if depth > 3 {
+        return;
+    }
+    if let Item::List(l) = item {
+        if extract_assoc_entries(item).is_none() {
+            for elem in l.iter() {
+                Box::pin(sync_referenced_streams_recursively(
+                    peer_assoc,
+                    db_path,
+                    elem,
+                    depth + 1,
+                ))
+                .await;
+            }
+            return;
+        }
+    }
+
+    let Some(entries) = extract_assoc_entries(item) else {
+        return;
+    };
+
+    let t = entries
+        .get("type")
+        .and_then(item_as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+
+    // 1. Outer `[type Stream]` capability
+    if t == "stream" {
+        if let (Some(sid), Some(pk)) = (
+            entries.get("id").and_then(mapper::resolve_stream_id_field),
+            entries.get("pubkey").cloned(),
+        ) {
+            let mut spec_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+                (fit!("id"), sid.clone().fit()),
+                (fit!("pubkey"), pk),
+                (fit!("timeout-ms"), Item::Int(2500)),
+            ];
+            if let Some(k) = entries.get("key") {
+                spec_pairs.push((fit!("key"), k.clone()));
+            }
+            let spec = assoc::Association::derive_iter(spec_pairs).fit();
+            let _ = kcats_p2p::stream_sync(peer_assoc.clone(), spec)
+                .into_future()
+                .await;
+
+            // Recursively sync any blob_stream_id / contact_stream_id inside the newly synced stream items!
+            let inner_items = if let Ok(shared) = kcats_db::open_shared_store(db_path) {
+                shared
+                    .lock()
+                    .map(|g| kcats_db::read_stream_items_from_store(&g, &sid))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            for inner in &inner_items {
+                Box::pin(sync_referenced_streams_recursively(
+                    peer_assoc,
+                    db_path,
+                    inner,
+                    depth + 1,
+                ))
+                .await;
+            }
+        }
+    }
+
+    // 2. `Image` binary `blob_stream_id`
+    if let (Some(blob_sid), Some(blob_pk)) = (
+        entries
+            .get("blob_stream_id")
+            .and_then(mapper::resolve_stream_id_field),
+        entries.get("blob_pubkey").cloned(),
+    ) {
+        let mut spec_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("id"), blob_sid.fit()),
+            (fit!("pubkey"), blob_pk),
+            (fit!("timeout-ms"), Item::Int(2500)),
+        ];
+        if let Some(k) = entries.get("blob_key") {
+            spec_pairs.push((fit!("key"), k.clone()));
+        }
+        let spec = assoc::Association::derive_iter(spec_pairs).fit();
+        let _ = kcats_p2p::stream_sync(peer_assoc.clone(), spec)
+            .into_future()
+            .await;
+    }
+
+    // 3. `Person` decomposed `contact_stream_id`
+    if let (Some(c_sid), Some(c_pk)) = (
+        entries
+            .get("contact_stream_id")
+            .and_then(mapper::resolve_stream_id_field),
+        entries.get("contact_pubkey").cloned(),
+    ) {
+        let mut spec_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("id"), c_sid.fit()),
+            (fit!("pubkey"), c_pk),
+            (fit!("timeout-ms"), Item::Int(2500)),
+        ];
+        if let Some(k) = entries.get("contact_key") {
+            spec_pairs.push((fit!("key"), k.clone()));
+        }
+        let spec = assoc::Association::derive_iter(spec_pairs).fit();
+        let _ = kcats_p2p::stream_sync(peer_assoc.clone(), spec)
+            .into_future()
+            .await;
     }
 }
 
@@ -231,20 +613,21 @@ fn seed_demo_chats() -> (
                 display_name: "Personal Workspace".to_string(),
                 avatar_glyph: "🗂️".to_string(),
                 is_anonymous: false,
-                provenance: "Private kcats REPL over local subverse.db".to_string(),
-                preview: "REPL scratchpad · Query streams, curate lists & weave albums".to_string(),
+                provenance: "Private kcats REPL over local subverse.db (schemas loaded)".to_string(),
+                preview: "Try: schemas, \"Image\" schema, photos, contacts, peers".to_string(),
             },
             messages: vec![StoredMessage {
                 id: "w_0".to_string(),
                 sender_label: "System".to_string(),
                 from_me: false,
                 is_system: true,
-                item: "REPL scratchpad over subverse.db. Try `photos`, `🔳`, `\"Roof Party\" new-stream`, or `platform [network] 🔍 📤 •🗑️`."
+                item: "REPL over subverse.db (schemas loaded). Try `schemas`, `\"Image\" schema`, `photos`, `contacts`, `peers`, or share photos/contacts from Android!"
                     .to_string()
                     .fit(),
             }],
             outbound_pipe: None,
             outbound_rx: None,
+            remote_peer_id: None,
         },
     );
 
@@ -258,7 +641,7 @@ fn seed_demo_chats() -> (
                 display_name: "Saturday Party".to_string(),
                 avatar_glyph: "🎉".to_string(),
                 is_anonymous: false,
-                provenance: "Group · You, Alice Smith, Bob Jones, Charlie Kim".to_string(),
+                provenance: "Live Mesh Room · Syncs across connected Subverse peers".to_string(),
                 preview: "Charlie: Anyone putting together an album stream?".to_string(),
             },
             messages: vec![
@@ -283,11 +666,12 @@ fn seed_demo_chats() -> (
             ],
             outbound_pipe: Some(party_pipe),
             outbound_rx: Some(party_rx),
+            remote_peer_id: None,
         },
     );
 
     let llm_prog = parse_kcats_literal(
-        "[[[p? Photo [[evening \"Sat Night\"]]]] [p?] graph-query [[p] 🔍] 🚜 ▶️]",
+        "[[[i? Image [[evening \"Sat Night\"]]]] [i?] graph-query [[i] 🔍] 🚜 ▶️]",
     );
     let (llm_pipe, llm_rx) = Handoff::unbounded_sink();
     handoff_labels.insert(llm_pipe.id, "Local Assistant".to_string());
@@ -322,6 +706,7 @@ fn seed_demo_chats() -> (
             ],
             outbound_pipe: Some(llm_pipe),
             outbound_rx: Some(llm_rx),
+            remote_peer_id: None,
         },
     );
 
@@ -385,6 +770,7 @@ fn seed_demo_chats() -> (
             ],
             outbound_pipe: Some(shoes_pipe),
             outbound_rx: Some(shoes_rx),
+            remote_peer_id: None,
         },
     );
 
@@ -394,23 +780,117 @@ fn seed_demo_chats() -> (
 #[uniffi::export]
 impl SubverseNode {
     #[uniffi::constructor]
-    pub fn new(cache_path: String, db_path: String, host: Arc<dyn PlatformHost>) -> Arc<Self> {
+    pub fn new(
+        cache_path: String,
+        schemas_path: String,
+        db_path: String,
+        device_name: String,
+        host: Arc<dyn PlatformHost>,
+    ) -> Arc<Self> {
+        let db_path_buf = PathBuf::from(&db_path);
+        if let Some(parent) = db_path_buf.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
         let init_net = to_net_snapshot(&host.network_state());
         let init_pow = to_power_snapshot(&host.power_state());
         let state_hub = Arc::new(PlatformStateHub::new(init_net, init_pow));
 
         let cache = Cache::new(PathBuf::from(cache_path)).expect("valid kcats stdlib cache path");
-        let _ = PlatformConfig::init_with_hub(PathBuf::from(db_path), cache, state_hub.clone());
+        let _ = PlatformConfig::init_with_hub(db_path_buf.clone(), cache, state_hub.clone());
+        host.set_multicast_lock(true);
 
-        let env = install_subverse_module(Environment::default());
-        seed_demo_photo_streams_if_empty(&env);
+        // 1. Load core `graph_node` JSON schemas idempotently into `subverse.db` at startup!
+        let schema_dir = PathBuf::from(&schemas_path);
+        if schema_dir.exists() {
+            if let Ok(shared_store) = kcats_db::open_shared_store(&db_path_buf) {
+                if let Ok(mut store_guard) = shared_store.lock() {
+                    let _ = store_guard.load_schemas(&[schema_dir]);
+                }
+            }
+        }
+
+        // 2. Start this node's libp2p peer actor bound explicitly to `db_path`
+        let peer_cfg = assoc::Association::derive_iter([
+            (fit!("db"), db_path.clone().fit()),
+            (fit!("mdns"), true.fit()),
+        ])
+        .fit();
+        let peer_assoc = TOKIO_RT
+            .block_on(kcats_p2p::peer_start(peer_cfg).into_future())
+            .expect("failed to start libp2p peer");
+        let peer_id = extract_assoc_entries(&peer_assoc)
+            .and_then(|e| e.get("peer-id").and_then(item_as_str))
+            .unwrap_or_default();
+
+        // 3. Create local media/contact index stream (`share = 🔳`) + live P2P Outbox Chat stream (`share = ✅`)
+        let local_index_pipe = create_populated_stream(&peer_assoc, false, &[])
+            .ok()
+            .map(|t| t.0);
+
+        let clean_dev_name = if device_name.trim().is_empty() {
+            "Subverse Device".to_string()
+        } else {
+            device_name.trim().to_string()
+        };
+        let outbox_meta = assoc::Association::derive_iter([
+            (fit!("type"), fit!("StreamMeta")),
+            (fit!("title"), format!("{clean_dev_name} Outbox").fit()),
+        ])
+        .fit();
+        let outbox_pipe = if let Ok((pipe, out_sid, out_pk, out_key_opt)) =
+            create_populated_stream(&peer_assoc, true, &[outbox_meta])
+        {
+            // Publish signed PeerCard capability into DHT/peer KV so peers auto-discover our chat stream!
+            let mut card_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+                (fit!("type"), fit!("PeerCard")),
+                (fit!("peer_id"), peer_id.clone().fit()),
+                (fit!("device_name"), clean_dev_name.clone().fit()),
+                (fit!("stream_id"), out_sid.fit()),
+                (fit!("pubkey"), out_pk.fit()),
+            ];
+            if let Some(k) = out_key_opt {
+                card_pairs.push((fit!("key"), k.fit()));
+            }
+            let card_item: Item = assoc::Association::derive_iter(card_pairs).fit();
+            let card_edn = card_item.emit();
+            let dht_key = peer_card_dht_key(&peer_id);
+            let _ = TOKIO_RT.block_on(
+                kcats_p2p::dht_put(
+                    peer_assoc.clone(),
+                    dht_key.fit(),
+                    card_edn.into_bytes().fit(),
+                )
+                .into_future(),
+            );
+            Some(pipe)
+        } else {
+            None
+        };
+
+        // 4. Install Subverse kcats words (`new-stream`, `photos`, `contacts`, `schemas`, `schema`, `peers`, `checkout`)
+        let env = install_subverse_module(Environment::default(), &peer_assoc);
+        seed_demo_images_if_empty(
+            &db_path_buf,
+            &env,
+            &peer_assoc,
+            local_index_pipe.as_ref(),
+        );
         let (chat_order, chats, handoff_labels) = seed_demo_chats();
 
-        Arc::new(Self {
+        let node = Arc::new(Self {
+            db_path: db_path_buf,
             host,
             state_hub,
             inner: Mutex::new(SessionInner {
                 env,
+                peer_assoc,
+                peer_id,
+                device_name: clean_dev_name,
+                outbox_pipe,
+                local_index_pipe,
+                watched_remote_peers: HashSet::new(),
+                last_peer_count: 0,
                 chats,
                 chat_order,
                 handoff_labels,
@@ -420,7 +900,10 @@ impl SubverseNode {
                 next_handle_seq: 1,
                 next_msg_seq: 100,
             }),
-        })
+        });
+
+        spawn_background_mesh_worker(Arc::downgrade(&node));
+        node
     }
 
     pub fn notify_network_changed(&self, state: HostNetworkState) {
@@ -430,6 +913,247 @@ impl SubverseNode {
 
     pub fn notify_power_changed(&self, state: HostPowerState) {
         self.state_hub.update_power(to_power_snapshot(&state));
+    }
+
+    pub fn peer_mesh_status(&self) -> PeerMeshStatus {
+        let (peer_assoc, peer_id) = {
+            let guard = self.inner.lock().unwrap();
+            (guard.peer_assoc.clone(), guard.peer_id.clone())
+        };
+        let listen_addrs = extract_assoc_entries(&peer_assoc)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => {
+                    Some(l.iter().filter_map(item_as_str).collect::<Vec<String>>())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let connected_peers = match TOKIO_RT
+            .block_on(kcats_p2p::peer_peers(peer_assoc).into_future())
+        {
+            Ok(Item::List(l)) => l.iter().filter_map(item_as_str).collect(),
+            _ => Vec::new(),
+        };
+        PeerMeshStatus {
+            peer_id,
+            listen_addrs,
+            connected_peers,
+        }
+    }
+
+    pub fn connect_relay(&self, multiaddr: String) -> EvalOutcome {
+        let clean = multiaddr.trim().to_string();
+        let (peer_assoc, depth) = {
+            let guard = self.inner.lock().unwrap();
+            (guard.peer_assoc.clone(), guard.env.stack.len() as u32)
+        };
+        match TOKIO_RT
+            .block_on(kcats_p2p::peer_relay(peer_assoc, clean.clone().fit()).into_future())
+        {
+            Ok(_) => {
+                self.inner.lock().unwrap().history.push(HistoryEntry {
+                    action_label: format!("Connected to Relay Hub {clean}"),
+                    kcats_source: format!("local-peer \"{clean}\" peer-relay"),
+                });
+                EvalOutcome {
+                    ok: true,
+                    error_message: None,
+                    stack_depth: depth,
+                }
+            }
+            Err(e) => EvalOutcome {
+                ok: false,
+                error_message: Some(format!("{e:?}")),
+                stack_depth: depth,
+            },
+        }
+    }
+
+    pub fn connect_peer(&self, multiaddr: String) -> EvalOutcome {
+        let clean = multiaddr.trim().to_string();
+        let (peer_assoc, depth) = {
+            let guard = self.inner.lock().unwrap();
+            (guard.peer_assoc.clone(), guard.env.stack.len() as u32)
+        };
+        match TOKIO_RT
+            .block_on(kcats_p2p::peer_connect(peer_assoc, clean.clone().fit()).into_future())
+        {
+            Ok(_) => {
+                self.inner.lock().unwrap().history.push(HistoryEntry {
+                    action_label: format!("Dialed peer {clean}"),
+                    kcats_source: format!("local-peer \"{clean}\" peer-connect"),
+                });
+                EvalOutcome {
+                    ok: true,
+                    error_message: None,
+                    stack_depth: depth,
+                }
+            }
+            Err(e) => EvalOutcome {
+                ok: false,
+                error_message: Some(format!("{e:?}")),
+                stack_depth: depth,
+            },
+        }
+    }
+
+    /// Android Share Target (image MIME types): writes binary bytes into an encrypted `Blob` stream,
+    /// creates a schema-conforming `Image` node in `subverse.db`, and pushes it solo onto `ToS`!
+    pub fn ingest_shared_image(
+        &self,
+        filename: String,
+        mime_type: String,
+        width: u32,
+        height: u32,
+        image_bytes: Vec<u8>,
+    ) -> EvalOutcome {
+        let (peer_assoc, local_idx, dev_name) = {
+            let guard = self.inner.lock().unwrap();
+            (
+                guard.peer_assoc.clone(),
+                guard.local_index_pipe.clone(),
+                guard.device_name.clone(),
+            )
+        };
+        let caption = filename
+            .rsplit_once('.')
+            .map(|(stem, _)| stem.to_string())
+            .unwrap_or_else(|| filename.clone());
+
+        match build_image_and_blob_stream(
+            &peer_assoc,
+            local_idx.as_ref(),
+            &filename,
+            &caption,
+            &dev_name,
+            None,
+            &mime_type,
+            width,
+            height,
+            true,
+            image_bytes,
+        ) {
+            Ok(img_item) => {
+                let depth = {
+                    let mut guard = self.inner.lock().unwrap();
+                    guard.env.stack.push_front(img_item);
+                    guard.history.push(HistoryEntry {
+                        action_label: format!("Shared image '{filename}' -> Stack"),
+                        kcats_source: format!(";; Shared Image ({filename})"),
+                    });
+                    guard.env.stack.len() as u32
+                };
+                self.host.on_event(NodeEvent::StackChanged { depth });
+                EvalOutcome {
+                    ok: true,
+                    error_message: None,
+                    stack_depth: depth,
+                }
+            }
+            Err(msg) => {
+                let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                }
+            }
+        }
+    }
+
+    /// Android Share Target (`text/x-vcard`): converts `.vcf` into native `graph_node` `Person`,
+    /// `PhoneNumber`, `EmailAddress`, `PostalAddress` nodes & edges in `subverse.db`, and pushes `Person` onto `ToS`!
+    pub fn ingest_shared_vcard(&self, vcf_text: String) -> EvalOutcome {
+        let parsed = vcard::parse_vcard_to_graph(&vcf_text);
+        if parsed.primary_persons.is_empty() {
+            let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("No valid vCard contacts found.".to_string()),
+                stack_depth: depth,
+            };
+        }
+
+        let peer_assoc = self.inner.lock().unwrap().peer_assoc.clone();
+
+        // Seal all decomposed nodes & edges (`Person`, `PhoneNumber`, `EmailAddress`, `PostalAddress`, edges)
+        // into a verifiable contact sub-stream so both local `graph-query` and remote `stream-sync` get the full graph!
+        let (contact_sid, contact_pk, contact_key_opt) =
+            match create_populated_stream(&peer_assoc, true, &parsed.all_graph_events) {
+                Ok((_, sid, pk, k)) => (sid, pk, k),
+                Err(msg) => {
+                    let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(msg),
+                        stack_depth: depth,
+                    };
+                }
+            };
+
+        let mut enriched_persons = Vec::new();
+        for p in parsed.primary_persons {
+            if let Some(entries) = extract_assoc_entries(&p) {
+                let mut pairs: Vec<(assoc::KeyItem, Item)> = entries
+                    .into_iter()
+                    .filter_map(|(k, v)| assoc::KeyItem::try_derive(k.as_str()).ok().map(|ki| (ki, v)))
+                    .collect();
+                pairs.push((fit!("contact_stream_id"), contact_sid.clone().fit()));
+                pairs.push((fit!("contact_pubkey"), contact_pk.clone().fit()));
+                if let Some(ref k) = contact_key_opt {
+                    pairs.push((fit!("contact_key"), k.clone().fit()));
+                }
+                enriched_persons.push(assoc::Association::derive_iter(pairs).fit());
+            } else {
+                enriched_persons.push(p);
+            }
+        }
+
+        let depth = {
+            let mut guard = self.inner.lock().unwrap();
+            let count = enriched_persons.len();
+            if count == 1 {
+                guard.env.stack.push_front(enriched_persons.remove(0));
+            } else {
+                guard
+                    .env
+                    .stack
+                    .push_front(List::derive_iter(enriched_persons).fit());
+            }
+            guard.history.push(HistoryEntry {
+                action_label: format!("Imported {count} vCard contact(s) -> GraphStore & Stack"),
+                kcats_source: "contacts".to_string(),
+            });
+            guard.env.stack.len() as u32
+        };
+        self.host.on_event(NodeEvent::StackChanged { depth });
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    /// Android Share Target (`text/plain`): pushes shared text/URL onto `ToS`.
+    pub fn ingest_shared_text(&self, text: String) -> EvalOutcome {
+        let clean = text.trim().to_string();
+        let depth = {
+            let mut guard = self.inner.lock().unwrap();
+            if !clean.is_empty() {
+                guard.env.stack.push_front(clean.fit());
+                guard.history.push(HistoryEntry {
+                    action_label: "Shared text -> Stack".to_string(),
+                    kcats_source: ";; Shared text".to_string(),
+                });
+            }
+            guard.env.stack.len() as u32
+        };
+        self.host.on_event(NodeEvent::StackChanged { depth });
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
     }
 
     pub fn conversations(&self) -> Vec<ConversationSummary> {
@@ -466,6 +1190,7 @@ impl SubverseNode {
             .map(|c| c.messages.clone())
             .unwrap_or_default();
 
+        let db_path = &self.db_path;
         msgs.into_iter()
             .map(|m| {
                 let SessionInner {
@@ -475,6 +1200,7 @@ impl SubverseNode {
                     ..
                 } = *guard;
                 let mut builder = ArenaBuilder {
+                    db_path,
                     nodes: Vec::new(),
                     handle_registry: handles,
                     next_handle_seq,
@@ -500,7 +1226,7 @@ impl SubverseNode {
             .iter()
             .enumerate()
             .map(|(idx, item)| {
-                mapper::summarize_stack_item(idx as u32, item, &guard.handoff_labels)
+                mapper::summarize_stack_item(&self.db_path, idx as u32, item, &guard.handoff_labels)
             })
             .collect()
     }
@@ -517,6 +1243,7 @@ impl SubverseNode {
             ..
         } = *guard;
         let mut builder = ArenaBuilder {
+            db_path: &self.db_path,
             nodes: Vec::new(),
             handle_registry: handles,
             next_handle_seq,
@@ -547,6 +1274,8 @@ impl SubverseNode {
         }
 
         let mut updated_chats: Vec<String> = Vec::new();
+        let mut p2p_publishes: Vec<(Item, String, String, Item)> = Vec::new();
+
         let outcome = {
             let mut guard = self.inner.lock().unwrap();
             let mut env_val = std::mem::take(&mut guard.env);
@@ -554,7 +1283,7 @@ impl SubverseNode {
 
             match serialize::parse_input(&mut env_val, program_with_handler) {
                 Ok(_) => {
-                    env_val = TOKIO_RT.block_on(axiom::eval(env_val));
+                    env_val = eval_with_scoped_db(&self.db_path, env_val);
                     guard.env = env_val;
                     guard.history.push(HistoryEntry {
                         action_label: "Eval".to_string(),
@@ -562,9 +1291,10 @@ impl SubverseNode {
                     });
 
                     // Drain any items sent into conversation Handoff pipes via `📮`!
-                    updated_chats.extend(drain_chat_receivers(&mut guard));
+                    let (touched, out_pubs) = drain_chat_receivers(&self.db_path, &mut guard);
+                    updated_chats.extend(touched);
+                    p2p_publishes.extend(out_pubs);
 
-                    // Handle sentinel `[[_subverse_op "checkout"] [items <list>]]` produced by `checkout`
                     if let Some(checkout_err_or_chat) =
                         process_checkout_sentinel(&mut guard, &chat_id)
                     {
@@ -604,6 +1334,10 @@ impl SubverseNode {
             }
         };
 
+        for (out_pipe, room_tag, sender_name, wire_item) in p2p_publishes {
+            publish_to_outbox_stream(&out_pipe, &room_tag, &sender_name, &wire_item);
+        }
+
         self.host.on_event(NodeEvent::StackChanged {
             depth: outcome.stack_depth,
         });
@@ -622,15 +1356,20 @@ impl SubverseNode {
         if clean.is_empty() {
             return;
         }
-        let mut guard = self.inner.lock().unwrap();
-        append_outbound_item_to_chat(&mut guard, &chat_id, clean.to_string().fit());
-        drop(guard);
+        let wire_item: Item = clean.to_string().fit();
+        let pub_info = {
+            let mut guard = self.inner.lock().unwrap();
+            append_outbound_item_to_chat(&self.db_path, &mut guard, &chat_id, wire_item)
+        };
+        if let Some((out_pipe, room_tag, sender_name, item)) = pub_info {
+            publish_to_outbox_stream(&out_pipe, &room_tag, &sender_name, &item);
+        }
         self.host
             .on_event(NodeEvent::ConversationUpdated { chat_id });
     }
 
     /// Sends stack slot `slot_idx` into `chat_id` (used when dragging a stack pill into the conversation).
-    /// Rejects `workspace` and non-stream pipes; serializes `StreamIn`/`StreamOut` as 32-byte IDs.
+    /// Rejects `workspace` and non-stream pipes; serializes `StreamIn`/`StreamOut` capabilities for P2P sync!
     pub fn send_stack_slot_to_chat(&self, slot_idx: u32, chat_id: String) -> EvalOutcome {
         if chat_id == "workspace" {
             let depth = self.inner.lock().unwrap().env.stack.len() as u32;
@@ -641,18 +1380,28 @@ impl SubverseNode {
             };
         }
 
+        let mut pub_info = None;
         let (depth, ok, error_message) = {
             let mut guard = self.inner.lock().unwrap();
             let idx = slot_idx as usize;
             let mut vec = stack_to_vec(&guard.env);
             if idx >= vec.len() {
-                (vec.len() as u32, false, Some("Invalid stack slot.".to_string()))
+                (
+                    vec.len() as u32,
+                    false,
+                    Some("Invalid stack slot.".to_string()),
+                )
             } else {
                 match serialize_for_conversation(vec[idx].clone()) {
                     Ok(wire_item) => {
                         vec.remove(idx);
                         set_stack_from_vec(&mut guard.env, vec);
-                        append_outbound_item_to_chat(&mut guard, &chat_id, wire_item);
+                        pub_info = append_outbound_item_to_chat(
+                            &self.db_path,
+                            &mut guard,
+                            &chat_id,
+                            wire_item,
+                        );
                         guard.history.push(HistoryEntry {
                             action_label: format!("Dragged stack item #{slot_idx} to {chat_id}"),
                             kcats_source: format!("\"{chat_id}\" chat-pipe 🔀 📮 •🗑️"),
@@ -663,6 +1412,10 @@ impl SubverseNode {
                 }
             }
         };
+
+        if let Some((out_pipe, room_tag, sender_name, item)) = pub_info {
+            publish_to_outbox_stream(&out_pipe, &room_tag, &sender_name, &item);
+        }
 
         if ok {
             self.host.on_event(NodeEvent::StackChanged { depth });
@@ -700,7 +1453,6 @@ impl SubverseNode {
     }
 
     /// Pure `kcats` manual selection: tapping `+` on an item pushes that single `Item` solo onto `ToS`.
-    /// Building lists, streams, or sending to pipes is done explicitly on the stack via `🔳`, `🔀`, and `📮`.
     pub fn tap_item_handle(&self, handle: String) {
         let depth = {
             let mut guard = self.inner.lock().unwrap();
@@ -762,7 +1514,6 @@ impl SubverseNode {
         self.host.on_event(NodeEvent::StackChanged { depth });
     }
 
-    /// Places `value_idx` at `ToS` (`0`) and `container_idx` at `NoS` (`1`), then executes real `kcats` `📮`!
     pub fn put_into(&self, value_idx: u32, container_idx: u32) {
         let ready = {
             let mut guard = self.inner.lock().unwrap();
@@ -779,7 +1530,6 @@ impl SubverseNode {
                 {
                     false
                 } else {
-                    // Remove higher index first so lower index stays valid
                     if v_i > c_i {
                         vec.remove(v_i);
                         vec.remove(c_i);
@@ -862,7 +1612,26 @@ impl SubverseNode {
     }
 }
 
-fn append_outbound_item_to_chat(guard: &mut SessionInner, chat_id: &str, item: Item) {
+fn publish_to_outbox_stream(out_pipe: &Item, room_tag: &str, sender_name: &str, payload: &Item) {
+    let Item::StreamIn(ref stream_in) = out_pipe else {
+        return;
+    };
+    let envelope: Item = assoc::Association::derive_iter([
+        (fit!("type"), fit!("ChatEnvelope")),
+        (fit!("room"), room_tag.to_string().fit()),
+        (fit!("sender"), sender_name.to_string().fit()),
+        (fit!("payload"), payload.clone()),
+    ])
+    .fit();
+    let _ = TOKIO_RT.block_on(stream_in.put(envelope).into_future());
+}
+
+fn append_outbound_item_to_chat(
+    db_path: &Path,
+    guard: &mut SessionInner,
+    chat_id: &str,
+    item: Item,
+) -> Option<(Item, String, String, Item)> {
     guard.next_msg_seq += 1;
     let msg_id = format!("m_{}", guard.next_msg_seq);
     guard.next_msg_seq += 1;
@@ -882,7 +1651,7 @@ fn append_outbound_item_to_chat(guard: &mut SessionInner, chat_id: &str, item: I
                         .get("id")
                         .and_then(mapper::resolve_stream_id_field)
                         .unwrap_or_default();
-                    let (title, _, _) = mapper::inspect_stream_contents(&sid, None, None);
+                    let (title, _, _) = mapper::inspect_stream_contents(db_path, &sid, None, None);
                     format!("Shared stream: {title}")
                 } else {
                     other.emit()
@@ -893,19 +1662,26 @@ fn append_outbound_item_to_chat(guard: &mut SessionInner, chat_id: &str, item: I
         }
     };
 
+    let mut remote_room_tag: Option<String> = None;
     if let Some(room) = guard.chats.get_mut(chat_id) {
         room.preview_update(&preview_str);
+        if chat_id == "party" {
+            remote_room_tag = Some("party".to_string());
+        } else if let Some(ref rpid) = room.remote_peer_id {
+            remote_room_tag = Some(format!("dm:{rpid}"));
+        }
+
         room.messages.push(StoredMessage {
             id: msg_id,
             sender_label: "You".to_string(),
             from_me: true,
             is_system: false,
-            item,
+            item: item.clone(),
         });
 
         if chat_id == "llm" {
             let q = parse_kcats_literal(
-                "[[[p? Photo [[evening \"Sat Night\"]]]] [p?] graph-query [[p] 🔍] 🚜 ▶️]",
+                "[[[i? Image [[evening \"Sat Night\"]]]] [i?] graph-query [[i] 🔍] 🚜 ▶️]",
             );
             room.messages.push(StoredMessage {
                 id: reply_id,
@@ -916,9 +1692,17 @@ fn append_outbound_item_to_chat(guard: &mut SessionInner, chat_id: &str, item: I
             });
         }
     }
+
+    match (guard.outbox_pipe.clone(), remote_room_tag) {
+        (Some(out_pipe), Some(tag)) => Some((out_pipe, tag, guard.device_name.clone(), item)),
+        _ => None,
+    }
 }
 
-fn drain_chat_receivers(guard: &mut SessionInner) -> Vec<String> {
+fn drain_chat_receivers(
+    db_path: &Path,
+    guard: &mut SessionInner,
+) -> (Vec<String>, Vec<(Item, String, String, Item)>) {
     let mut pending: Vec<(String, Item)> = Vec::new();
     for (cid, room) in guard.chats.iter() {
         if let Some(ref rx) = room.outbound_rx {
@@ -930,13 +1714,233 @@ fn drain_chat_receivers(guard: &mut SessionInner) -> Vec<String> {
         }
     }
     let mut touched = Vec::new();
+    let mut out_pubs = Vec::new();
     for (cid, wire_item) in pending {
-        append_outbound_item_to_chat(guard, &cid, wire_item);
+        if let Some(p) = append_outbound_item_to_chat(db_path, guard, &cid, wire_item) {
+            out_pubs.push(p);
+        }
         if !touched.contains(&cid) {
             touched.push(cid);
         }
     }
-    touched
+    (touched, out_pubs)
+}
+
+/// Background Tokio mesh task:
+/// - Auto-connects to standard host relay candidates (`10.0.2.2:41017` on Android Emulator, `127.0.0.1:41017` via USB `adb reverse`).
+/// - Discovers connected peers' `PeerCard` capabilities via `dht-get`.
+/// - Spawns `stream-watch` tasks on remote peers' Outbox streams, recursively running `stream-sync`
+///   for any shared streams, binary `Image` blobs, and decomposed `Person` contact graphs!
+fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
+    TOKIO_RT.spawn(async move {
+        let mut tick_idx: u64 = 0;
+        loop {
+            let Some(node) = weak_node.upgrade() else {
+                return;
+            };
+
+            let (peer_assoc, my_peer_id) = {
+                let g = node.inner.lock().unwrap();
+                (g.peer_assoc.clone(), g.peer_id.clone())
+            };
+
+            // Periodically attempt standard host relay hub ports on Android (non-blocking if offline)
+            #[cfg(target_os = "android")]
+            if tick_idx % 5 == 0 {
+                for cand in ["/ip4/127.0.0.1/tcp/41017", "/ip4/10.0.2.2/tcp/41017"] {
+                    let _ = kcats_p2p::peer_relay(peer_assoc.clone(), cand.to_string().fit())
+                        .into_future()
+                        .await;
+                }
+            }
+            let _ = tick_idx;
+            tick_idx = tick_idx.wrapping_add(1);
+
+            let connected: Vec<String> =
+                match kcats_p2p::peer_peers(peer_assoc.clone()).into_future().await {
+                    Ok(Item::List(l)) => l.iter().filter_map(item_as_str).collect(),
+                    _ => Vec::new(),
+                };
+
+            let mut to_discover: Vec<String> = Vec::new();
+            let mut count_changed: Option<u32> = None;
+            {
+                let mut g = node.inner.lock().unwrap();
+                if connected.len() != g.last_peer_count {
+                    g.last_peer_count = connected.len();
+                    count_changed = Some(connected.len() as u32);
+                }
+                for pid in &connected {
+                    if pid != &my_peer_id && !g.watched_remote_peers.contains(pid) {
+                        to_discover.push(pid.clone());
+                    }
+                }
+            }
+
+            if let Some(c) = count_changed {
+                node.host.on_event(NodeEvent::PeersChanged { count: c });
+            }
+
+            for remote_pid in to_discover {
+                let key = peer_card_dht_key(&remote_pid);
+                let Ok(Item::Bytes(card_bytes)) = kcats_p2p::dht_get(peer_assoc.clone(), key.fit())
+                    .into_future()
+                    .await
+                else {
+                    continue;
+                };
+                let Ok(card_str) = String::from_utf8(card_bytes.to_vec()) else {
+                    continue;
+                };
+                let Ok(mut parsed) = serialize::parse(card_str) else {
+                    continue;
+                };
+                let Some(card_item) = parsed.pop_front() else {
+                    continue;
+                };
+                let Some(entries) = extract_assoc_entries(&card_item) else {
+                    continue;
+                };
+                let Some(remote_sid) = entries.get("stream_id").and_then(item_as_str) else {
+                    continue;
+                };
+                let Some(remote_pk) = entries.get("pubkey").cloned() else {
+                    continue;
+                };
+                let remote_key_opt = entries.get("key").cloned();
+                let remote_name = entries
+                    .get("device_name")
+                    .and_then(item_as_str)
+                    .unwrap_or_else(|| format!("Peer {}", &remote_pid[..8.min(remote_pid.len())]));
+
+                let room_id = format!("peer:{}", &remote_pid[..12.min(remote_pid.len())]);
+                {
+                    let mut g = node.inner.lock().unwrap();
+                    if !g.watched_remote_peers.insert(remote_pid.clone()) {
+                        continue;
+                    }
+                    if !g.chats.contains_key(&room_id) {
+                        let (dm_pipe, dm_rx) = Handoff::unbounded_sink();
+                        g.handoff_labels.insert(dm_pipe.id, remote_name.clone());
+                        g.chats.insert(
+                            room_id.clone(),
+                            ChatRoom {
+                                summary: ConversationSummary {
+                                    chat_id: room_id.clone(),
+                                    display_name: remote_name.clone(),
+                                    avatar_glyph: "📱".to_string(),
+                                    is_anonymous: false,
+                                    provenance: format!("Live P2P Peer · {remote_pid}"),
+                                    preview: "Connected via Subverse P2P".to_string(),
+                                },
+                                messages: Vec::new(),
+                                outbound_pipe: Some(dm_pipe),
+                                outbound_rx: Some(dm_rx),
+                                remote_peer_id: Some(remote_pid.clone()),
+                            },
+                        );
+                        // Insert right after Personal Workspace for instant visibility!
+                        let pos = if g.chat_order.first().map(String::as_str) == Some("workspace") {
+                            1
+                        } else {
+                            0
+                        };
+                        g.chat_order.insert(pos, room_id.clone());
+                    }
+                }
+                node.host
+                    .on_event(NodeEvent::ConversationUpdated { chat_id: room_id.clone() });
+
+                // Spawn live `stream-watch` task on this remote peer's Outbox stream!
+                let weak_for_watcher = Weak::clone(&weak_node);
+                let peer_assoc_watcher = peer_assoc.clone();
+                let my_pid_watcher = my_peer_id.clone();
+                TOKIO_RT.spawn(async move {
+                    let mut spec_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+                        (fit!("id"), remote_sid.fit()),
+                        (fit!("pubkey"), remote_pk),
+                    ];
+                    if let Some(k) = remote_key_opt {
+                        spec_pairs.push((fit!("key"), k));
+                    }
+                    let spec = assoc::Association::derive_iter(spec_pairs).fit();
+                    let Ok(Item::StreamOut(stream_out)) =
+                        kcats_p2p::stream_watch(peer_assoc_watcher.clone(), spec)
+                            .into_future()
+                            .await
+                    else {
+                        return;
+                    };
+
+                    while let Ok(ev_item) = stream_out.receiver.recv_async().await {
+                        let Some(node_live) = weak_for_watcher.upgrade() else {
+                            return;
+                        };
+                        let Some(env_entries) = extract_assoc_entries(&ev_item) else {
+                            continue;
+                        };
+                        if env_entries.get("type").and_then(item_as_str).as_deref()
+                            != Some("ChatEnvelope")
+                        {
+                            continue;
+                        }
+                        let Some(room_tag) = env_entries.get("room").and_then(item_as_str) else {
+                            continue;
+                        };
+                        let sender = env_entries
+                            .get("sender")
+                            .and_then(item_as_str)
+                            .unwrap_or_else(|| remote_name.clone());
+                        let Some(payload) = env_entries.get("payload").cloned() else {
+                            continue;
+                        };
+
+                        let target_chat_id = if room_tag == "party" {
+                            "party".to_string()
+                        } else if room_tag == format!("dm:{my_pid_watcher}") {
+                            room_id.clone()
+                        } else {
+                            continue;
+                        };
+
+                        // Sync any referenced streams, binary image blobs, and decomposed contact graphs into our `subverse.db`!
+                        sync_referenced_streams_recursively(
+                            &peer_assoc_watcher,
+                            &node_live.db_path,
+                            &payload,
+                            0,
+                        )
+                        .await;
+
+                        {
+                            let mut g = node_live.inner.lock().unwrap();
+                            g.next_msg_seq += 1;
+                            let mid = format!("p2p_{}", g.next_msg_seq);
+                            let preview = match &payload {
+                                Item::String(s) => format!("{sender}: {s}"),
+                                _ => format!("{sender} shared an item"),
+                            };
+                            if let Some(room) = g.chats.get_mut(&target_chat_id) {
+                                room.preview_update(&preview);
+                                room.messages.push(StoredMessage {
+                                    id: mid,
+                                    sender_label: sender,
+                                    from_me: false,
+                                    is_system: false,
+                                    item: payload,
+                                });
+                            }
+                        }
+                        node_live.host.on_event(NodeEvent::ConversationUpdated {
+                            chat_id: target_chat_id,
+                        });
+                    }
+                });
+            }
+
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+    });
 }
 
 fn process_checkout_sentinel(
@@ -949,12 +1953,10 @@ fn process_checkout_sentinel(
         return None;
     }
 
-    // Pop the sentinel off ToS
     guard.env.stack.pop_front();
     let items_val = entries.get("items")?.clone();
 
     let Item::List(list) = items_val else {
-        // Restore item if somehow not a list
         guard.env.stack.push_front(items_val);
         return Some(Err(
             "checkout expects a list of products on ToS (use 🔳 and 📮 to build a list)."
@@ -965,7 +1967,7 @@ fn process_checkout_sentinel(
     if extract_assoc_entries(&Item::List(list.clone())).is_some() {
         guard.env.stack.push_front(Item::List(list));
         return Some(Err(
-            "checkout expects a list of products on ToS, not a single association (push 🔳, swap 🔀, and 📮 put items into the list first)."
+            "checkout expects a list of products on ToS, not a single association."
                 .to_string(),
         ));
     }
@@ -1073,8 +2075,8 @@ mod tests {
         fn power_state(&self) -> HostPowerState {
             HostPowerState {
                 source: "battery".to_string(),
-                level: Some(77),
-                charging: false,
+                level: Some(84),
+                charging: true,
                 saver: false,
             }
         }
@@ -1092,128 +2094,162 @@ mod tests {
     }
 
     #[test]
-    fn subverse_real_streams_solo_cart_and_drag_serialization() {
+    fn two_nodes_sync_schemas_shared_photo_blob_and_vcard_over_relay() {
         let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
             .unwrap()
             .data_dir()
             .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
         let unique_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let db_path = std::env::temp_dir().join(format!("subverse_core_test_{unique_ns}.db"));
-        std::env::set_var("KCATS_DB", &db_path);
 
-        let node = SubverseNode::new(
+        let hub_db = std::env::temp_dir().join(format!("subverse_hub_{unique_ns}.db"));
+        let db_a = std::env::temp_dir().join(format!("subverse_phone_{unique_ns}.db"));
+        let db_b = std::env::temp_dir().join(format!("subverse_emu_{unique_ns}.db"));
+
+        // 1. Create Phone Node A & Emulator Node B first (which initializes PlatformConfig stdlib cache!)
+        let node_a = SubverseNode::new(
             cache_dir.to_string_lossy().to_string(),
-            db_path.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_a.to_string_lossy().to_string(),
+            "Pixel Phone".to_string(),
+            Arc::new(MockHost),
+        );
+        let node_b = SubverseNode::new(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_b.to_string_lossy().to_string(),
+            "Android Emulator".to_string(),
             Arc::new(MockHost),
         );
 
-        // 1. Platform watch-pipe works; non-stream pipe is marked `can_send_to_chat == false`
-        let res = node.eval_kcats("workspace".to_string(), "platform [power] 🔍".to_string());
-        assert!(res.ok);
-        let strip = node.stack_strip();
-        assert_eq!(strip[0].type_name, "Pipe");
-        assert!(!strip[0].can_send_to_chat);
-        let rejected = node.send_stack_slot_to_chat(0, "party".to_string());
-        assert!(!rejected.ok);
-        assert_eq!(node.stack_strip().len(), 1);
-
-        let res_take = node.eval_kcats("workspace".to_string(), "📤 •🗑️ [level] 🔍".to_string());
-        assert!(res_take.ok);
-        assert_eq!(node.stack_strip()[0].summary, "77");
-        node.drop_slot(0);
-
-        // 2. Real `photos` GraphStore query + real `new-stream` taking title off the stack
-        let ph_res = node.eval_kcats("workspace".to_string(), "photos".to_string());
-        assert!(ph_res.ok, "photos failed: {:?}", ph_res.error_message);
-        let tree = node.inspect_slot(0).expect("photos UiTree");
-        let photo_handles: Vec<String> = tree
-            .nodes
-            .iter()
-            .filter_map(|n| match &n.kind {
-                UiKind::Image { .. } => n.item_handle.clone(),
+        // 2. Spin up a Relay + DHT Hub on ephemeral localhost port
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = TOKIO_RT
+            .block_on(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
                 _ => None,
             })
-            .collect();
-        assert_eq!(photo_handles.len(), 5);
-        node.drop_slot(0);
+            .expect("hub listen addr");
+        // Strip `/p2p/...` to prove plain IP:PORT `peer-relay` works without copying PeerId!
+        let plain_hub_addr = hub_addr.split("/p2p/").next().unwrap().to_string();
 
-        // Create a stream named "Lakeside Campfire" (NOT hardcoded "Saturday Party"!)
-        node.eval_kcats(
-            "workspace".to_string(),
-            "\"Lakeside Campfire\" new-stream".to_string(),
-        );
-        let stream_pill = &node.stack_strip()[0];
-        assert_eq!(stream_pill.type_name, "Stream");
-        assert_eq!(stream_pill.summary, "Lakeside Campfire");
-        assert!(stream_pill.can_send_to_chat);
+        // Verify core `graph_node` schemas loaded into `subverse.db` and are inspectable from REPL!
+        let sch_res = node_a.eval_kcats("workspace".to_string(), "\"Image\" schema".to_string());
+        assert!(sch_res.ok, "schema query failed: {:?}", sch_res.error_message);
+        assert_eq!(node_a.stack_strip()[0].type_name, "List");
+        assert_eq!(node_a.stack_strip()[0].summary, "1 item");
+        node_a.drop_slot(0);
 
-        // Push a photo solo onto ToS and `📮` put it into the StreamIn pipe beneath it
-        node.tap_item_handle(photo_handles[0].clone());
-        assert_eq!(node.stack_strip().len(), 2);
-        let put_res = node.eval_kcats("workspace".to_string(), "📮".to_string());
-        assert!(put_res.ok);
-        assert_eq!(node.stack_strip().len(), 1);
+        // Connect both nodes to the Relay Hub
+        assert!(node_a.connect_relay(plain_hub_addr.clone()).ok);
+        assert!(node_b.connect_relay(plain_hub_addr).ok);
 
-        // Drag/send the StreamIn from stack into "party": serializes as 32-byte ID and resolves metadata + items!
-        let drag_res = node.send_stack_slot_to_chat(0, "party".to_string());
-        assert!(drag_res.ok);
-        assert_eq!(node.stack_strip().len(), 0);
-
-        let party_msgs = node.timeline_messages("party".to_string());
-        assert_eq!(party_msgs.len(), 3);
-        let last_tree = &party_msgs[2].content;
-        match &last_tree.nodes[last_tree.root as usize].kind {
-            UiKind::StreamView {
-                title, substreams, ..
-            } => {
-                assert_eq!(title, "Lakeside Campfire");
-                assert_eq!(substreams.len(), 1);
+        // Wait briefly for relay circuit discovery + PeerCard exchange
+        for _ in 0..25 {
+            if node_b
+                .conversations()
+                .iter()
+                .any(|c| c.display_name == "Pixel Phone")
+            {
+                break;
             }
-            other => panic!("Expected StreamView, got {other:?}"),
+            std::thread::sleep(Duration::from_millis(200));
         }
+        assert!(
+            node_b
+                .conversations()
+                .iter()
+                .any(|c| c.display_name == "Pixel Phone"),
+            "Node B should auto-discover Pixel Phone via Relay Hub!"
+        );
 
-        // 3. Shoe shopping the pure `kcats` way: solo items -> `🔳` + `📮` -> `checkout`
-        let shoes_msgs = node.timeline_messages("shoes".to_string());
-        let catalog_tree = &shoes_msgs[1].content;
-        let prod_handles: Vec<String> = catalog_tree
-            .nodes
-            .iter()
-            .filter_map(|n| match &n.kind {
-                UiKind::AssociationCard { .. } => n.item_handle.clone(),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(prod_handles.len(), 3);
+        // 3. Share a real binary photo + a real vCard onto Phone Node A's Stack!
+        let test_png = make_gradient_png(32, 32, 200, 90, 40);
+        let expected_len = test_png.len();
+        let img_out = node_a.ingest_shared_image(
+            "beach_party.png".to_string(),
+            "image/png".to_string(),
+            32,
+            32,
+            test_png,
+        );
+        assert!(img_out.ok);
 
-        // Tap 2 shoes: they land solo on the stack (not in a hidden cart!)
-        node.tap_item_handle(prod_handles[0].clone());
-        node.tap_item_handle(prod_handles[1].clone());
-        assert_eq!(node.stack_strip().len(), 2);
-        // `checkout` is NOT suggested yet because ToS is a solo Product, not a List!
-        assert!(!node
-            .suggested_words("shoes".to_string())
-            .iter()
-            .any(|w| w.word == "checkout"));
+        let sample_vcf = "\
+BEGIN:VCARD\r\n\
+VERSION:3.0\r\n\
+FN:Maria Silva\r\n\
+N:Silva;Maria;;;\r\n\
+TEL;TYPE=CELL:+55 41 99988-7766\r\n\
+EMAIL:maria.silva@example.org\r\n\
+ORG:Curitiba Design Studio\r\n\
+ADR;TYPE=HOME:;;Rua XV de Novembro 100;Curitiba;PR;80020-310;Brazil\r\n\
+END:VCARD\r\n";
+        let vcf_out = node_a.ingest_shared_vcard(sample_vcf.to_string());
+        assert!(vcf_out.ok);
+        assert_eq!(node_a.stack_strip().len(), 2);
 
-        // Build a list using `🔳` and `📮` (`put_into` or REPL `🔳 🔀 📮 🔀 📮`)
-        let list_res = node.eval_kcats("shoes".to_string(), "🔳 🔀 📮 🔀 📮".to_string());
-        assert!(list_res.ok);
-        assert_eq!(node.stack_strip().len(), 1);
-        assert_eq!(node.stack_strip()[0].type_name, "List");
+        // Seal both the shared Contact and shared Photo into a new stream on Phone Node A:
+        // Stack currently has `[Image Person]` (`Person` at 0, `Image` at 1)
+        let weave_res = node_a.eval_kcats(
+            "workspace".to_string(),
+            "\"Phone Share Stream\" new-stream 🔀 📮 🔀 📮".to_string(),
+        );
+        assert!(weave_res.ok, "weave failed: {:?}", weave_res.error_message);
+        assert_eq!(node_a.stack_strip().len(), 1);
+        assert_eq!(node_a.stack_strip()[0].summary, "Phone Share Stream");
 
-        // Now `checkout` IS suggested via `[spec [[[list items]] ...]]`!
-        assert!(node
-            .suggested_words("shoes".to_string())
-            .iter()
-            .any(|w| w.word == "checkout"));
+        // Drag that stream from Phone Node A's stack into "party"!
+        let send_res = node_a.send_stack_slot_to_chat(0, "party".to_string());
+        assert!(send_res.ok);
 
-        let co_res = node.eval_kcats("shoes".to_string(), "checkout".to_string());
-        assert!(co_res.ok, "checkout failed: {:?}", co_res.error_message);
-        assert_eq!(node.stack_strip().len(), 0);
-        let shoes_after = node.timeline_messages("shoes".to_string());
-        assert_eq!(shoes_after.len(), 4); // s_1, s_2, Order, Invoice
+        // 4. Wait for Emulator Node B to receive the stream in "party" and auto `stream-sync`
+        // BOTH the outer stream, the binary `Blob` stream, AND the decomposed `Person` contact graph!
+        let mut synced_ok = false;
+        for _ in 0..30 {
+            let b_party = node_b.timeline_messages("party".to_string());
+            if b_party.len() >= 3 {
+                let last_tree = &b_party.last().unwrap().content;
+                if let UiKind::StreamView {
+                    title, substreams, ..
+                } = &last_tree.nodes[last_tree.root as usize].kind
+                {
+                    if title == "Phone Share Stream"
+                        && substreams.len() == 2
+                        && substreams
+                            .iter()
+                            .any(|s| s.preview_bytes.as_ref().map(Vec::len) == Some(expected_len))
+                    {
+                        synced_ok = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(
+            synced_ok,
+            "Node B should receive 'Phone Share Stream' with decrypted binary PNG preview bytes!"
+        );
+
+        // 5. Verify on Emulator Node B's REPL that BOTH the synced `Image` AND the decomposed
+        // `Person -> reachable_by -> PhoneNumber` graph are live in `node_b.db`!
+        let q_contact = node_b.eval_kcats(
+            "workspace".to_string(),
+            "[[p? Person \"Maria Silva\"] [p? reachable_by ph?] [ph? PhoneNumber]] [[phone ph?.e164]] graph-query first [phone] 🔍".to_string(),
+        );
+        assert!(q_contact.ok, "contact graph-query on B failed: {:?}", q_contact.error_message);
+        assert_eq!(node_b.stack_strip()[0].summary, "\"+5541999887766\"");
+
+        let _ = TOKIO_RT.block_on(kcats_p2p::peer_stop(hub_peer).into_future());
     }
 }

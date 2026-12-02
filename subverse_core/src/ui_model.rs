@@ -16,11 +16,19 @@ pub struct HostPowerState {
     pub saver: bool,
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PeerMeshStatus {
+    pub peer_id: String,
+    pub listen_addrs: Vec<String>,
+    pub connected_peers: Vec<String>,
+}
+
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum NodeEvent {
     StackChanged { depth: u32 },
     ConversationUpdated { chat_id: String },
     NetworkChanged { state: HostNetworkState },
+    PeersChanged { count: u32 },
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -49,6 +57,7 @@ pub struct SubstreamEntry {
     pub size_bytes: u64,
     pub reshare_allowed: bool,
     pub include_key: bool,
+    pub preview_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -86,6 +95,7 @@ pub enum UiKind {
         size_bytes: Option<u64>,
         author: Option<String>,
         reshare_allowed: bool,
+        preview_bytes: Option<Vec<u8>>,
     },
     Audio {
         stream_id: String,

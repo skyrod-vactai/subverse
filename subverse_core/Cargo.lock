@@ -3736,10 +3736,12 @@ dependencies = [
  "cache",
  "directories",
  "flume",
+ "hex",
  "kcats",
  "once_cell",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "uniffi",
 ]

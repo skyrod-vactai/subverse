@@ -6,6 +6,16 @@ use kcats::types::container::environment::{check_type, Environment};
 use kcats::types::container::pipe::db as kcats_db;
 use kcats::types::{Item, Word};
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+fn read_stream_items_at_db(db_path: &Path, stream_id: &str) -> Vec<Item> {
+    if let Ok(shared) = kcats_db::open_shared_store(db_path) {
+        if let Ok(guard) = shared.lock() {
+            return kcats_db::read_stream_items_from_store(&guard, stream_id);
+        }
+    }
+    kcats_db::read_local_stream_items(stream_id).unwrap_or_default()
+}
 
 pub fn hash_type_hue(type_name: &str) -> u16 {
     let mut h: u32 = 2166136261;
@@ -135,6 +145,37 @@ pub fn resolve_stream_id_field(id_item: &Item) -> Option<String> {
     }
 }
 
+/// Reads the binary `data` payload from a granular `Blob` stream in `db_path`, if available.
+pub fn resolve_blob_bytes(db_path: &Path, entries: &BTreeMap<String, Item>) -> Option<Vec<u8>> {
+    if let Some(Item::Bytes(inline)) = entries.get("data") {
+        if !inline.is_empty() {
+            return Some(inline.to_vec());
+        }
+    }
+    let blob_sid = entries
+        .get("blob_stream_id")
+        .or_else(|| entries.get("stream_id"))
+        .and_then(resolve_stream_id_field)?;
+    if blob_sid.is_empty() {
+        return None;
+    }
+    let items = read_stream_items_at_db(db_path, &blob_sid);
+    for it in items {
+        if let Item::Bytes(b) = it {
+            if !b.is_empty() {
+                return Some(b.to_vec());
+            }
+        } else if let Some(be) = extract_assoc_entries(&it) {
+            if let Some(Item::Bytes(b)) = be.get("data") {
+                if !b.is_empty() {
+                    return Some(b.to_vec());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn extract_meta_title(meta: &Item) -> Option<String> {
     if let Some(s) = item_as_str(meta) {
         if !s.is_empty() {
@@ -159,14 +200,14 @@ fn is_metadata_header(item: &Item) -> bool {
     t.eq_ignore_ascii_case("streammeta") || t.eq_ignore_ascii_case("metadata")
 }
 
-/// Fetches a stream's metadata (item #1) and sealed content items from `GraphStore` (or pipe handle).
+/// Fetches a stream's metadata (item #1) and sealed content items from `db_path` (or pipe handle).
 pub fn inspect_stream_contents(
+    db_path: &Path,
     stream_id: &str,
     cached_meta: Option<Item>,
     explicit_items: Option<Vec<Item>>,
 ) -> (String, u64, Vec<SubstreamEntry>) {
-    let items = explicit_items
-        .unwrap_or_else(|| kcats_db::read_local_stream_items(stream_id).unwrap_or_default());
+    let items = explicit_items.unwrap_or_else(|| read_stream_items_at_db(db_path, stream_id));
 
     let short_fallback = format!("Stream {}", truncate_str(stream_id, 10));
 
@@ -196,13 +237,16 @@ pub fn inspect_stream_contents(
     for it in items.iter().skip(start_idx) {
         if let Some(se) = extract_assoc_entries(it) {
             let sid = se
-                .get("stream_id")
+                .get("blob_stream_id")
+                .or_else(|| se.get("stream_id"))
                 .or_else(|| se.get("id"))
                 .and_then(resolve_stream_id_field)
                 .unwrap_or_default();
             let item_title = se
-                .get("title")
+                .get("caption")
+                .or_else(|| se.get("title"))
                 .or_else(|| se.get("name").filter(|v| item_as_str(v).as_deref() != Some("")))
+                .or_else(|| se.get("filename"))
                 .and_then(item_as_str)
                 .unwrap_or_else(|| it.emit());
             let author = se
@@ -210,13 +254,15 @@ pub fn inspect_stream_contents(
                 .and_then(item_as_str)
                 .unwrap_or_else(|| "You".to_string());
             let sz = se
-                .get("size_bytes")
+                .get("byte_size")
+                .or_else(|| se.get("size_bytes"))
                 .and_then(item_as_i64)
                 .map(|n| n.max(0) as u64)
                 .unwrap_or_else(|| it.emit().len() as u64);
             total_bytes += sz;
             let reshare = se.get("reshare?").map(item_as_bool).unwrap_or(true);
             let inc_key = se.get("include_key?").map(item_as_bool).unwrap_or(reshare);
+            let preview_bytes = resolve_blob_bytes(db_path, &se);
             subs.push(SubstreamEntry {
                 stream_id: sid,
                 title: item_title,
@@ -224,6 +270,7 @@ pub fn inspect_stream_contents(
                 size_bytes: sz,
                 reshare_allowed: reshare,
                 include_key: inc_key,
+                preview_bytes,
             });
         } else {
             let emitted = it.emit();
@@ -236,6 +283,7 @@ pub fn inspect_stream_contents(
                 size_bytes: sz,
                 reshare_allowed: true,
                 include_key: true,
+                preview_bytes: None,
             });
         }
     }
@@ -245,6 +293,7 @@ pub fn inspect_stream_contents(
 
 /// Classifies the semantic type badge & short summary for the thin horizontal Stack Strip.
 pub fn summarize_stack_item(
+    db_path: &Path,
     index: u32,
     item: &Item,
     handoff_labels: &HashMap<usize, String>,
@@ -309,7 +358,8 @@ pub fn summarize_stack_item(
                         .get("id")
                         .and_then(resolve_stream_id_field)
                         .unwrap_or_default();
-                    let (resolved_title, _, _) = inspect_stream_contents(&sid, None, None);
+                    let (resolved_title, _, _) =
+                        inspect_stream_contents(db_path, &sid, None, None);
                     (
                         "Stream".to_string(),
                         truncate_str(&resolved_title, 22),
@@ -363,6 +413,7 @@ pub fn summarize_stack_item(
 }
 
 pub struct ArenaBuilder<'a> {
+    pub db_path: &'a Path,
     pub nodes: Vec<UiNode>,
     pub handle_registry: &'a mut HashMap<String, Item>,
     pub next_handle_seq: &'a mut u64,
@@ -495,8 +546,12 @@ impl<'a> ArenaBuilder<'a> {
                 self.alloc(UiKind::Program { code }, raw_opt)
             }
             Item::StreamIn(s) => {
-                let (title, total_bytes, substreams) =
-                    inspect_stream_contents(&s.stream_id, s.metadata(), Some(s.read_items()));
+                let (title, total_bytes, substreams) = inspect_stream_contents(
+                    self.db_path,
+                    &s.stream_id,
+                    s.metadata(),
+                    Some(s.read_items()),
+                );
                 self.alloc(
                     UiKind::StreamView {
                         stream_id: s.stream_id.clone(),
@@ -508,8 +563,12 @@ impl<'a> ArenaBuilder<'a> {
                 )
             }
             Item::StreamOut(s) => {
-                let (title, total_bytes, substreams) =
-                    inspect_stream_contents(&s.stream_id, s.metadata(), Some(s.read_items()));
+                let (title, total_bytes, substreams) = inspect_stream_contents(
+                    self.db_path,
+                    &s.stream_id,
+                    s.metadata(),
+                    Some(s.read_items()),
+                );
                 self.alloc(
                     UiKind::StreamView {
                         stream_id: s.stream_id.clone(),
@@ -623,18 +682,22 @@ impl<'a> ArenaBuilder<'a> {
             }
             "image" | "photo" => {
                 let sid = entries
-                    .get("stream_id")
+                    .get("blob_stream_id")
+                    .or_else(|| entries.get("stream_id"))
                     .or_else(|| entries.get("substream"))
                     .or_else(|| entries.get("id"))
                     .and_then(resolve_stream_id_field)
                     .unwrap_or_default();
                 let alt = entries
-                    .get("title")
+                    .get("caption")
+                    .or_else(|| entries.get("title"))
+                    .or_else(|| entries.get("filename"))
                     .or_else(|| entries.get("alt"))
                     .and_then(item_as_str)
                     .unwrap_or_else(|| sid.clone());
                 let size_bytes = entries
-                    .get("size_bytes")
+                    .get("byte_size")
+                    .or_else(|| entries.get("size_bytes"))
                     .and_then(item_as_i64)
                     .map(|n| n as u64);
                 let author = entries.get("author").and_then(item_as_str);
@@ -642,6 +705,7 @@ impl<'a> ArenaBuilder<'a> {
                     .get("reshare?")
                     .map(item_as_bool)
                     .unwrap_or(true);
+                let preview_bytes = resolve_blob_bytes(self.db_path, entries);
                 return self.alloc(
                     UiKind::Image {
                         stream_id: sid,
@@ -649,6 +713,7 @@ impl<'a> ArenaBuilder<'a> {
                         size_bytes,
                         author,
                         reshare_allowed,
+                        preview_bytes,
                     },
                     Some(raw_item),
                 );
@@ -750,7 +815,8 @@ impl<'a> ArenaBuilder<'a> {
                     .get("id")
                     .and_then(resolve_stream_id_field)
                     .unwrap_or_default();
-                let (title, total_bytes, substreams) = inspect_stream_contents(&sid, None, None);
+                let (title, total_bytes, substreams) =
+                    inspect_stream_contents(self.db_path, &sid, None, None);
                 return self.alloc(
                     UiKind::StreamView {
                         stream_id: sid,
@@ -786,7 +852,18 @@ impl<'a> ArenaBuilder<'a> {
         for (k, v) in entries.iter() {
             if matches!(
                 k.as_str(),
-                "type" | "id" | "name" | "title" | "description" | "note"
+                "type"
+                    | "id"
+                    | "name"
+                    | "title"
+                    | "description"
+                    | "note"
+                    | "blob_stream_id"
+                    | "blob_key"
+                    | "blob_pubkey"
+                    | "contact_stream_id"
+                    | "contact_key"
+                    | "contact_pubkey"
             ) {
                 continue;
             }
@@ -917,6 +994,9 @@ pub fn suggest_words_from_specs(env: &Environment, chat_id: &str) -> Vec<Suggest
         "👥",
         "pair",
         "photos",
+        "contacts",
+        "schemas",
+        "peers",
     ];
 
     for w_str in candidate_words {
@@ -997,7 +1077,7 @@ pub fn suggest_words_from_specs(env: &Environment, chat_id: &str) -> Vec<Suggest
             }
         }
 
-        if w_str == "photos" && chat_id != "workspace" {
+        if matches!(w_str, "photos" | "contacts" | "schemas" | "peers") && chat_id != "workspace" {
             continue;
         }
 

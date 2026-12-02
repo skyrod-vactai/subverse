@@ -48,11 +48,18 @@ cp "${CORE_DIR}/target/aarch64-linux-android/release/libsubverse_core.so" \
 cp "${CORE_DIR}/target/x86_64-linux-android/release/libsubverse_core.so" \
    "${ANDROID_APP_DIR}/src/main/jniLibs/x86_64/libsubverse_core.so"
 
-echo "==> [4/4] Syncing kcats stdlib blob cache into Android assets..."
+echo "==> [4/5] Syncing kcats stdlib blob cache into Android assets..."
 CACHE_SRC="${HOME}/.local/share/kcats/cache"
 ASSETS_CACHE_DIR="${ANDROID_APP_DIR}/src/main/assets/cache"
 rm -rf "${ASSETS_CACHE_DIR}"
 mkdir -p "${ASSETS_CACHE_DIR}"
 cp -a "${CACHE_SRC}/." "${ASSETS_CACHE_DIR}/"
 
-echo "==> Done! Kotlin bindings and native libs synced to ${ANDROID_APP_DIR}."
+echo "==> [5/5] Syncing core graph_node JSON schemas into Android assets..."
+SCHEMAS_SRC="${SCHEMAS_SRC:-/home/jweiss/workspace/graph_node/schemas}"
+ASSETS_SCHEMAS_DIR="${ANDROID_APP_DIR}/src/main/assets/schemas"
+rm -rf "${ASSETS_SCHEMAS_DIR}"
+mkdir -p "${ASSETS_SCHEMAS_DIR}"
+cp -f "${SCHEMAS_SRC}"/*.json "${ASSETS_SCHEMAS_DIR}/"
+
+echo "==> Done! Kotlin bindings, native libs, stdlib cache, and schemas synced to ${ANDROID_APP_DIR}."
