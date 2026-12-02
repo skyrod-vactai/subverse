@@ -49,6 +49,7 @@ pub fn is_non_stream_pipe(item: &Item) -> bool {
             | Item::Time
             | Item::Timer(_)
             | Item::Watch(_)
+            | Item::Task(_)
             | Item::Error(_)
     )
 }
@@ -334,6 +335,21 @@ pub fn summarize_stack_item(
             false,
             true,
         ),
+        Item::Task(t) => {
+            let icon = match t.status_str() {
+                "running" => "⚙️",
+                "finished" => "✅",
+                "errored" => "⚠️",
+                "halted" => "⏹️",
+                _ => "•",
+            };
+            (
+                "Task".to_string(),
+                format!("{icon} #{} {}", t.id, truncate_str(&t.label, 14)),
+                false,
+                true,
+            )
+        }
         Item::Time => ("Pipe".to_string(), "timestamps".to_string(), false, true),
         Item::Timer(_) => ("Pipe".to_string(), "timer".to_string(), false, true),
         Item::Int(n) => ("Number".to_string(), n.to_string(), false, false),
@@ -432,7 +448,10 @@ impl<'a> ArenaBuilder<'a> {
 
     fn alloc(&mut self, kind: UiKind, raw_item: Option<&Item>) -> u32 {
         let id = self.nodes.len() as u32;
-        let (handle, on_stack, sealed_in_tos) = if let Some(it) = raw_item {
+        // Never clone local/ephemeral pipes (especially `Item::Task`) into `handle_registry`,
+        // so dropping a Task pill off the stack drops its sole `Arc` and halts it immediately!
+        let safe_raw = raw_item.filter(|it| !is_non_stream_pipe(it));
+        let (handle, on_stack, sealed_in_tos) = if let Some(it) = safe_raw {
             let h = format!("h_{}", *self.next_handle_seq);
             *self.next_handle_seq += 1;
             self.handle_registry.insert(h.clone(), it.clone());
@@ -586,8 +605,27 @@ impl<'a> ArenaBuilder<'a> {
                     hint: "Take (📤) yields OS snapshot; subsequent takes await changes."
                         .to_string(),
                 },
-                raw_opt,
+                None,
             ),
+            Item::Task(t) => {
+                let st = t.status_str();
+                let err_suffix = t
+                    .last_error
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|e| format!(" · Error: {}", e.emit())))
+                    .unwrap_or_default();
+                self.alloc(
+                    UiKind::PipeView {
+                        label: format!("Task #{} ({st}) · {}", t.id, t.label),
+                        direction: "in".to_string(),
+                        hint: format!(
+                            "Take (📤) awaits finished Environment; dropping (🗑️) or `halt` aborts immediately.{err_suffix}"
+                        ),
+                    },
+                    None,
+                )
+            }
             Item::Handoff(h) => {
                 let target = self
                     .handoff_labels
@@ -602,7 +640,7 @@ impl<'a> ArenaBuilder<'a> {
                             "Put (📮) a value on ToS into this Pipe beneath it to send to {target}."
                         ),
                     },
-                    raw_opt,
+                    None,
                 )
             }
             other => {
@@ -986,6 +1024,8 @@ pub fn suggest_words_from_specs(env: &Environment, chat_id: &str) -> Vec<Suggest
 
     let candidate_words = [
         "▶️",
+        "launch",
+        "halt",
         "📮",
         "checkout",
         "new-stream",
@@ -997,6 +1037,7 @@ pub fn suggest_words_from_specs(env: &Environment, chat_id: &str) -> Vec<Suggest
         "contacts",
         "schemas",
         "peers",
+        "jobs",
     ];
 
     for w_str in candidate_words {
@@ -1020,7 +1061,18 @@ pub fn suggest_words_from_specs(env: &Environment, chat_id: &str) -> Vec<Suggest
             continue;
         }
 
-        if w_str == "▶️" && !matches!(stack_vec.first(), Some(Item::Program(_))) {
+        if matches!(w_str, "▶️" | "launch") {
+            let is_quotation = match stack_vec.first() {
+                Some(Item::Program(_)) => true,
+                Some(Item::List(l)) => !l.is_empty() && extract_assoc_entries(&stack_vec[0]).is_none(),
+                _ => false,
+            };
+            if !is_quotation {
+                continue;
+            }
+        }
+
+        if w_str == "halt" && !matches!(stack_vec.first(), Some(Item::Task(_))) {
             continue;
         }
 
@@ -1077,11 +1129,13 @@ pub fn suggest_words_from_specs(env: &Environment, chat_id: &str) -> Vec<Suggest
             }
         }
 
-        if matches!(w_str, "photos" | "contacts" | "schemas" | "peers") && chat_id != "workspace" {
+        if matches!(w_str, "photos" | "contacts" | "schemas" | "peers" | "jobs")
+            && chat_id != "workspace"
+        {
             continue;
         }
 
-        let is_primary = matches!(w_str, "▶️" | "📮" | "checkout" | "new-stream")
+        let is_primary = matches!(w_str, "▶️" | "halt" | "📮" | "checkout" | "new-stream")
             || (w_str == "photos" && stack_vec.is_empty());
 
         out.push(SuggestedWord {

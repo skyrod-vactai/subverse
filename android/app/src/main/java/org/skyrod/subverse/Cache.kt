@@ -12,7 +12,7 @@ class Cache(private val context: Context) {
         schemasDir.mkdirs()
 
         // Version-stamped stdlib cache sync so updates to kcats stdlib/dictionary propagate cleanly
-        val initializedFlag = File(dataDir, ".initialized_v3")
+        val initializedFlag = File(dataDir, ".initialized_v4")
         if (!initializedFlag.exists()) {
             copyAssetsFolder("cache", dataDir)
             initializedFlag.createNewFile()

@@ -23,7 +23,7 @@ use kcats::types::Item;
 use mapper::{extract_assoc_entries, is_non_stream_pipe, item_as_str, ArenaBuilder};
 use once_cell::sync::Lazy;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::IntoFuture;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -64,6 +64,18 @@ const SUBVERSE_MODULE_TEMPLATE: &str = r#"[[local-peer [[spec [🔳 [association
   [peers [[spec [🔳 [list]]]
           [doc "Lists currently connected libp2p PeerIds."]
           [definition [local-peer peer-peers]]]]
+  [chat-pipe [[spec [[[string chat-id]] [association]]]
+              [doc "Pushes the outbound Handoff pipe for chat-id onto ToS (e.g. \"party\" chat-pipe)."]
+              [definition [[[_subverse_op "chat-pipe"]] 🔀 [chat_id] 🔀 assign]]]]
+  [bg [[spec [[item item] [association]]]
+       [doc "Launches a Program (or parks an existing Task pipe) as a named background job in the workspace (e.g. \"pinger\" [ ... ] bg)."]
+       [definition [[[_subverse_op "bg"]] 🔀 [arg1] 🔀 assign 🔀 [arg2] 🔀 assign]]]]
+  [jobs [[spec [🔳 [association]]]
+         [doc "Lists named background jobs running in this workspace and their live status."]
+         [definition [[[_subverse_op "jobs"]] association]]]]
+  [stop [[spec [[[string name]] [association]]]
+         [doc "Halts and drops a named background job in this workspace (e.g. \"pinger\" stop)."]
+         [definition [[[_subverse_op "stop"]] 🔀 [name] 🔀 assign]]]]
   [checkout [[spec [[[list items]] [association]]]
              [doc "Submits the ToS list of selected store items as an order and requests an invoice."]
              [definition [[[_subverse_op "checkout"]] 🔀 [items] 🔀 assign]]]]]"#;
@@ -109,6 +121,7 @@ struct SessionInner {
     chats: HashMap<String, ChatRoom>,
     chat_order: Vec<String>,
     handoff_labels: HashMap<usize, String>,
+    jobs: BTreeMap<String, Item>,
     shipping_address: String,
     history: Vec<HistoryEntry>,
     handles: HashMap<String, Item>,
@@ -894,6 +907,7 @@ impl SubverseNode {
                 chats,
                 chat_order,
                 handoff_labels,
+                jobs: BTreeMap::new(),
                 shipping_address: "742 Evergreen Terrace, Springfield, OR 97477".to_string(),
                 history: Vec::new(),
                 handles: HashMap::new(),
@@ -1289,6 +1303,16 @@ impl SubverseNode {
                         action_label: "Eval".to_string(),
                         kcats_source: trimmed.to_string(),
                     });
+
+                    // Process workspace job/pipe sentinels (`chat-pipe`, `bg`, `jobs`, `stop`) cleanly
+                    if let Err(job_err) = process_workspace_sentinels(&self.db_path, &mut guard) {
+                        let depth = guard.env.stack.len() as u32;
+                        return EvalOutcome {
+                            ok: false,
+                            error_message: Some(job_err),
+                            stack_depth: depth,
+                        };
+                    }
 
                     // Drain any items sent into conversation Handoff pipes via `📮`!
                     let (touched, out_pubs) = drain_chat_receivers(&self.db_path, &mut guard);
@@ -1764,8 +1788,9 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
 
             let mut to_discover: Vec<String> = Vec::new();
             let mut count_changed: Option<u32> = None;
-            {
+            let (async_touched_chats, async_p2p_pubs) = {
                 let mut g = node.inner.lock().unwrap();
+                let drained = drain_chat_receivers(&node.db_path, &mut g);
                 if connected.len() != g.last_peer_count {
                     g.last_peer_count = connected.len();
                     count_changed = Some(connected.len() as u32);
@@ -1775,6 +1800,14 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                         to_discover.push(pid.clone());
                     }
                 }
+                drained
+            };
+            for (out_pipe, room_tag, sender_name, wire_item) in async_p2p_pubs {
+                publish_to_outbox_stream(&out_pipe, &room_tag, &sender_name, &wire_item);
+            }
+            for cid in async_touched_chats {
+                node.host
+                    .on_event(NodeEvent::ConversationUpdated { chat_id: cid });
             }
 
             if let Some(c) = count_changed {
@@ -1941,6 +1974,170 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
             tokio::time::sleep(Duration::from_millis(600)).await;
         }
     });
+}
+
+fn resolve_embedded_chat_pipes(chats: &HashMap<String, ChatRoom>, item: Item) -> Result<Item, String> {
+    if let Some(entries) = extract_assoc_entries(&item) {
+        if entries.get("_subverse_op").and_then(item_as_str).as_deref() == Some("chat-pipe") {
+            let cid = entries
+                .get("chat_id")
+                .and_then(item_as_str)
+                .unwrap_or_default();
+            let Some(pipe) = chats.get(&cid).and_then(|c| c.outbound_pipe.clone()) else {
+                return Err(format!("Unknown or REPL-only chat room: \"{cid}\""));
+            };
+            return Ok(Item::Handoff(Box::new(pipe)));
+        }
+    }
+    match item {
+        Item::List(l) => {
+            let mut out = Vec::with_capacity(l.len());
+            for elem in l.iter() {
+                out.push(resolve_embedded_chat_pipes(chats, elem.clone())?);
+            }
+            Ok(List::derive_iter(out).fit())
+        }
+        Item::Program(p) => {
+            let l = List::derive((*p).clone());
+            let mut out = Vec::with_capacity(l.len());
+            for elem in l.iter() {
+                out.push(resolve_embedded_chat_pipes(chats, elem.clone())?);
+            }
+            Ok(List::derive_iter(out).fit())
+        }
+        other => Ok(other),
+    }
+}
+
+fn process_workspace_sentinels(db_path: &Path, guard: &mut SessionInner) -> Result<(), String> {
+    // Process stack items in chronological execution order (bottom-of-stack -> ToS)
+    // so compound one-liners like `... "bot" bg jobs` run `bg` before `jobs`!
+    let current = stack_to_vec(&guard.env);
+    let has_sentinel = current.iter().any(|it| {
+        extract_assoc_entries(it)
+            .and_then(|e| e.get("_subverse_op").and_then(item_as_str))
+            .map(|op| matches!(op.as_str(), "chat-pipe" | "bg" | "jobs" | "stop"))
+            .unwrap_or(false)
+    });
+    if !has_sentinel {
+        return Ok(());
+    }
+
+    let mut new_stack_oldest_first: Vec<Item> = Vec::with_capacity(current.len());
+    for item in current.into_iter().rev() {
+        let op_opt = extract_assoc_entries(&item).and_then(|entries| {
+            let op = entries.get("_subverse_op").and_then(item_as_str)?;
+            Some((op, entries))
+        });
+
+        let Some((op, entries)) = op_opt else {
+            new_stack_oldest_first.push(item);
+            continue;
+        };
+
+        match op.as_str() {
+            "chat-pipe" => {
+                let cid = entries
+                    .get("chat_id")
+                    .and_then(item_as_str)
+                    .unwrap_or_default();
+                let Some(pipe) = guard
+                    .chats
+                    .get(&cid)
+                    .and_then(|c| c.outbound_pipe.clone())
+                else {
+                    return Err(format!("Unknown or REPL-only chat room: \"{cid}\""));
+                };
+                new_stack_oldest_first.push(Item::Handoff(Box::new(pipe)));
+            }
+            "bg" => {
+                let a1 = entries.get("arg1").cloned().unwrap_or(Item::Nothing);
+                let a2 = entries.get("arg2").cloned().unwrap_or(Item::Nothing);
+                let (name, raw_target) = match (&a1, &a2) {
+                    (Item::String(s), other) => ((**s).clone(), other.clone()),
+                    (other, Item::String(s)) => ((**s).clone(), other.clone()),
+                    _ => {
+                        return Err(
+                            "bg expects a job name String and a Program or Task pipe (e.g. \"pinger\" [ ... ] bg)."
+                                .to_string(),
+                        );
+                    }
+                };
+                let target = resolve_embedded_chat_pipes(&guard.chats, raw_target)?;
+                let task_item = match target {
+                    Item::Task(t) => Item::Task(t),
+                    Item::Program(_) | Item::List(_) => {
+                        let mut launch_env = Environment {
+                            stack: Default::default(),
+                            program: Default::default(),
+                            dictionary: guard.env.dictionary.clone(),
+                        };
+                        launch_env.stack.push_front(target);
+                        let _ = serialize::parse_input(&mut launch_env, "launch".to_string());
+                        launch_env = eval_with_scoped_db(db_path, launch_env);
+                        match launch_env.stack.pop_front() {
+                            Some(Item::Task(t)) => Item::Task(t),
+                            other => {
+                                return Err(format!(
+                                    "Failed launching background job \"{name}\": {:?}",
+                                    other
+                                ));
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "bg expects a Program quotation `[ ... ]` or a running Task pipe."
+                                .to_string(),
+                        );
+                    }
+                };
+                if let Some(Item::Task(old)) = guard.jobs.insert(name, task_item) {
+                    old.halt();
+                }
+            }
+            "jobs" => {
+                let mut rows: Vec<Item> = Vec::new();
+                for (name, j_item) in guard.jobs.iter() {
+                    if let Item::Task(t) = j_item {
+                        let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+                            (fit!("type"), fit!("Job")),
+                            (fit!("name"), name.clone().fit()),
+                            (fit!("task_id"), (t.id as i64).fit()),
+                            (fit!("status"), t.status_str().to_string().fit()),
+                            (fit!("label"), t.label.clone().fit()),
+                        ];
+                        if let Ok(g) = t.last_error.lock() {
+                            if let Some(err) = g.as_ref() {
+                                pairs.push((fit!("error"), err.emit().fit()));
+                            }
+                        }
+                        rows.push(assoc::Association::derive_iter(pairs).fit());
+                    }
+                }
+                new_stack_oldest_first.push(List::derive_iter(rows).fit());
+            }
+            "stop" => {
+                let name = entries
+                    .get("name")
+                    .and_then(item_as_str)
+                    .unwrap_or_default();
+                let stopped = if let Some(Item::Task(t)) = guard.jobs.remove(&name) {
+                    t.halt();
+                    std::mem::drop(t);
+                    true
+                } else {
+                    false
+                };
+                new_stack_oldest_first.push(stopped.fit());
+            }
+            _ => new_stack_oldest_first.push(item),
+        }
+    }
+
+    new_stack_oldest_first.reverse();
+    set_stack_from_vec(&mut guard.env, new_stack_oldest_first);
+    Ok(())
 }
 
 fn process_checkout_sentinel(
@@ -2251,5 +2448,114 @@ END:VCARD\r\n";
         assert_eq!(node_b.stack_strip()[0].summary, "\"+5541999887766\"");
 
         let _ = TOKIO_RT.block_on(kcats_p2p::peer_stop(hub_peer).into_future());
+    }
+
+    #[test]
+    fn task_pipe_ui_drop_slot_cancellation_and_workspace_jobs() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("subverse_tasks_{unique_ns}.db"));
+
+        let node = SubverseNode::new(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_path.to_string_lossy().to_string(),
+            "Task Test Node".to_string(),
+            Arc::new(MockHost),
+        );
+
+        // 1. Pushing a Program onto ToS surfaces both `▶️` and `launch` in suggested_words!
+        let _ = node.eval_kcats(
+            "workspace".to_string(),
+            "[5000 sleep \"done\"]".to_string(),
+        );
+        let words = node.suggested_words("workspace".to_string());
+        assert!(words.iter().any(|w| w.word == "▶️"));
+        assert!(words.iter().any(|w| w.word == "launch"));
+
+        // 2. Launching a producer onto the stack + inspecting slot + calling drop_slot(0)
+        //    proves UI inspection does NOT leak an Arc and drop_slot halts the task!
+        node.drop_slot(0);
+        let setup = node.eval_kcats(
+            "workspace".to_string(),
+            r#"
+            handoff 👥 receiver 🔀 sender
+            [🗑️ 15 sleep 1️⃣ "tick" 📮 🗑️] 🎒
+            [0 200 1 range 1️⃣ 🪜 ▶️] 🎒
+            launch
+            "#
+            .to_string(),
+        );
+        assert!(setup.ok, "setup failed: {:?}", setup.error_message);
+        assert_eq!(node.stack_strip()[0].type_name, "Task");
+        assert!(node.stack_strip()[0].summary.contains("⚙️"));
+        assert!(node
+            .suggested_words("workspace".to_string())
+            .iter()
+            .any(|w| w.word == "halt"));
+
+        // Inspect slot 0 (must NOT clone TaskPipe into handle_registry!)
+        let tree = node.inspect_slot(0).expect("inspect task slot");
+        if let UiKind::PipeView { label, .. } = &tree.nodes[tree.root as usize].kind {
+            assert!(label.contains("(running)"));
+        } else {
+            panic!("expected PipeView for Task slot");
+        }
+
+        // Drop slot 0 via UI action -> RAII Drop must abort the producer and drop sender!
+        node.drop_slot(0);
+        let after_drop = node.eval_kcats(
+            "workspace".to_string(),
+            "30 sleep pipe-info [senders] 🔍".to_string(),
+        );
+        assert!(after_drop.ok);
+        assert_eq!(
+            node.stack_strip()[0].summary,
+            "0",
+            "expected senders == 0 after UI drop_slot(0) dropped TaskPipe!"
+        );
+        node.drop_slot(0);
+
+        // 3. Workspace named background job (`bg`, `jobs`, `stop`) publishing live to `"party"`!
+        let initial_party_len = node.timeline_messages("party".to_string()).len();
+        let bg_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#"
+            "party" chat-pipe
+            [🗑️ 20 sleep 1️⃣ "🔔 Hello from background actor!" 📮 🗑️] 🎒
+            [0 3 1 range 1️⃣ 🪜 ▶️ 2000 sleep] 🎒
+            "party-bot" bg
+            jobs
+            "#
+            .to_string(),
+        );
+        assert!(bg_res.ok, "bg failed: {:?}", bg_res.error_message);
+        assert_eq!(node.stack_strip()[0].summary, "1 item");
+        node.drop_slot(0);
+
+        // Wait for background worker to drain chat receivers into "party" timeline!
+        let mut delivered = false;
+        for _ in 0..25 {
+            if node.timeline_messages("party".to_string()).len() > initial_party_len {
+                delivered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(
+            delivered,
+            "expected background job 'party-bot' to publish live messages into 'party'!"
+        );
+
+        let stop_res = node.eval_kcats("workspace".to_string(), "\"party-bot\" stop".to_string());
+        assert!(stop_res.ok);
+        assert_eq!(node.stack_strip()[0].summary, "true");
     }
 }
