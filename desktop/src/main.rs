@@ -17,9 +17,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use subverse_core::{
-    CollectionMode, ConversationSummary, HistoryEntry, HostNetworkState, NodeEvent, PeerMeshStatus,
-    PlatformHost, PublicIdentity, SchemaSummary, StackPill, SubverseNode, SuggestedWord,
-    TimelineMessage, UiTree,
+    CollectionMode, HistoryEntry, HostNetworkState, NodeEvent, PeerMeshStatus, PlatformHost,
+    PublicIdentity, SchemaSummary, StackPill, SubverseNode, SuggestedWord, UiTree, WeaveItem,
+    WeaveSummary,
 };
 use theme::{
     card_box, chip_box, hue_to_color, panel_box, primary_button, subtle_button, txt as text,
@@ -52,7 +52,7 @@ enum IdePane {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarTab {
-    Chats,
+    Weaves,
     Schemas,
     History,
 }
@@ -71,18 +71,19 @@ enum Message {
     SelectSidebarTab(SidebarTab),
     SchemaFilterChanged(String),
     FocusWorkbench,
-    SelectConversation(String),
-    ToggleChatAnonymous(bool),
-    ChatDraftChanged(String),
-    SendChatMessage,
-    PushChatPipe,
+    SelectWeave(String),
+    ToggleWeaveAnonymous(bool),
+    InputDraftChanged(String),
+    SendToWeave,
+    PushWeavePipe,
+    InspectWeaveProgram,
     SelectStackSlot(u32),
     ToggleStackEdit,
     DropStackSlot(u32),
     MoveStackSlot { from: u32, to: u32 },
     SwapTopTwo,
     PutTosInto(u32),
-    SendSlotToChat(u32),
+    SendSlotToWeave(u32),
     RunWord(String),
     EditorAction(text_editor::Action),
     InsertGlyph(String),
@@ -115,9 +116,9 @@ struct SubverseDesktop {
     net_state: HostNetworkState,
     mesh: PeerMeshStatus,
     schemas: Vec<SchemaSummary>,
-    conversations: Vec<ConversationSummary>,
-    active_chat_id: Option<String>,
-    timeline: Vec<TimelineMessage>,
+    weaves: Vec<WeaveSummary>,
+    active_weave_id: Option<String>,
+    weave_items: Vec<WeaveItem>,
     stack: Vec<StackPill>,
     selected_slot: u32,
     inspected_tree: Option<UiTree>,
@@ -127,7 +128,7 @@ struct SubverseDesktop {
     // Interactive UI state
     stack_edit_mode: bool,
     editor: text_editor::Content,
-    chat_draft: String,
+    input_draft: String,
     relay_input: String,
     peer_input: String,
     last_error: Option<String>,
@@ -158,7 +159,7 @@ impl SubverseDesktop {
         let identity = node.public_identity();
         let mesh = node.peer_mesh_status();
         let schemas = node.loaded_schemas();
-        let conversations = node.conversations();
+        let weaves = node.weaves();
         let stack = node.stack_strip();
         let inspected_tree = if !stack.is_empty() {
             node.inspect_slot(0)
@@ -196,9 +197,9 @@ impl SubverseDesktop {
             net_state,
             mesh,
             schemas,
-            conversations,
-            active_chat_id: None,
-            timeline: Vec::new(),
+            weaves,
+            active_weave_id: None,
+            weave_items: Vec::new(),
             stack,
             selected_slot: 0,
             inspected_tree,
@@ -206,7 +207,7 @@ impl SubverseDesktop {
             history,
             stack_edit_mode: false,
             editor: text_editor::Content::new(),
-            chat_draft: String::new(),
+            input_draft: String::new(),
             relay_input: "/ip4/127.0.0.1/tcp/41017".to_string(),
             peer_input: String::new(),
             last_error: None,
@@ -218,9 +219,15 @@ impl SubverseDesktop {
     }
 
     fn active_context_id(&self) -> String {
-        self.active_chat_id
+        self.active_weave_id
             .clone()
             .unwrap_or_else(|| "workspace".to_string())
+    }
+
+    fn active_weave_summary(&self) -> Option<&WeaveSummary> {
+        self.active_weave_id
+            .as_ref()
+            .and_then(|wid| self.weaves.iter().find(|w| &w.weave_id == wid))
     }
 
     fn refresh_stack_and_suggestions(&mut self) {
@@ -238,10 +245,10 @@ impl SubverseDesktop {
         self.history = self.node.command_history();
     }
 
-    fn refresh_conversations(&mut self) {
-        self.conversations = self.node.conversations();
-        if let Some(ref cid) = self.active_chat_id {
-            self.timeline = self.node.timeline_messages(cid.clone());
+    fn refresh_weaves(&mut self) {
+        self.weaves = self.node.weaves();
+        if let Some(ref wid) = self.active_weave_id {
+            self.weave_items = self.node.weave_items(wid.clone());
         }
     }
 
@@ -258,18 +265,18 @@ impl SubverseDesktop {
             self.last_error = outcome.error_message;
         }
         self.refresh_stack_and_suggestions();
-        self.refresh_conversations();
+        self.refresh_weaves();
     }
 
     fn title(&self) -> String {
-        match &self.active_chat_id {
-            Some(cid) => {
+        match &self.active_weave_id {
+            Some(wid) => {
                 let name = self
-                    .conversations
+                    .weaves
                     .iter()
-                    .find(|c| &c.chat_id == cid)
-                    .map(|c| c.display_name.as_str())
-                    .unwrap_or(cid.as_str());
+                    .find(|w| &w.weave_id == wid)
+                    .map(|w| w.title.as_str())
+                    .unwrap_or(wid.as_str());
                 format!("Subverse Workbench — {name}")
             }
             None => "Subverse Workbench — Local IDE".to_string(),
@@ -303,15 +310,15 @@ impl SubverseDesktop {
                 NodeEvent::StackChanged { .. } => {
                     self.refresh_stack_and_suggestions();
                 }
-                NodeEvent::ConversationUpdated { .. } => {
-                    self.refresh_conversations();
+                NodeEvent::WeaveUpdated { .. } => {
+                    self.refresh_weaves();
                 }
                 NodeEvent::NetworkChanged { state } => {
                     self.net_state = state;
                 }
                 NodeEvent::PeersChanged { .. } => {
                     self.mesh = self.node.peer_mesh_status();
-                    self.refresh_conversations();
+                    self.refresh_weaves();
                 }
             },
 
@@ -339,44 +346,52 @@ impl SubverseDesktop {
             }
 
             Message::FocusWorkbench => {
-                self.active_chat_id = None;
-                self.timeline.clear();
+                self.active_weave_id = None;
+                self.weave_items.clear();
                 self.suggested_words = self.node.suggested_words("workspace".to_string());
             }
 
-            Message::SelectConversation(cid) => {
-                self.active_chat_id = Some(cid.clone());
-                self.timeline = self.node.timeline_messages(cid.clone());
-                self.suggested_words = self.node.suggested_words(cid);
+            Message::SelectWeave(wid) => {
+                self.active_weave_id = Some(wid.clone());
+                self.weave_items = self.node.weave_items(wid.clone());
+                self.suggested_words = self.node.suggested_words(wid);
             }
 
-            Message::ToggleChatAnonymous(anon) => {
-                if let Some(ref cid) = self.active_chat_id {
-                    self.node.set_persona_anonymous(cid.clone(), anon);
-                    self.refresh_conversations();
+            Message::ToggleWeaveAnonymous(anon) => {
+                if let Some(ref wid) = self.active_weave_id {
+                    self.node.set_persona_anonymous(wid.clone(), anon);
+                    self.refresh_weaves();
                 }
             }
 
-            Message::ChatDraftChanged(text) => {
-                self.chat_draft = text;
+            Message::InputDraftChanged(text) => {
+                self.input_draft = text;
             }
 
-            Message::SendChatMessage => {
-                if let Some(ref cid) = self.active_chat_id {
-                    let msg = self.chat_draft.trim().to_string();
+            Message::SendToWeave => {
+                if let Some(ref wid) = self.active_weave_id {
+                    let msg = self.input_draft.trim().to_string();
                     if !msg.is_empty() {
-                        self.node.send_chat_message(cid.clone(), msg);
-                        self.chat_draft.clear();
-                        self.refresh_conversations();
+                        self.node.send_to_weave(wid.clone(), msg);
+                        self.input_draft.clear();
+                        self.refresh_weaves();
                     }
                 }
             }
 
-            Message::PushChatPipe => {
-                if let Some(ref cid) = self.active_chat_id {
-                    self.node.push_chat_pipe(cid.clone());
+            Message::PushWeavePipe => {
+                if let Some(ref wid) = self.active_weave_id {
+                    self.node.push_weave_pipe(wid.clone());
                     self.selected_slot = 0;
                     self.refresh_stack_and_suggestions();
+                }
+            }
+
+            Message::InspectWeaveProgram => {
+                if let Some(ref wid) = self.active_weave_id {
+                    if let Some(src) = self.node.inspect_weave_program(wid.clone()) {
+                        self.editor = text_editor::Content::with_text(&src);
+                    }
                 }
             }
 
@@ -412,19 +427,19 @@ impl SubverseDesktop {
                 self.node.put_into(0, container_idx);
                 self.selected_slot = 0;
                 self.refresh_stack_and_suggestions();
-                self.refresh_conversations();
+                self.refresh_weaves();
             }
 
-            Message::SendSlotToChat(slot_idx) => {
-                if let Some(ref cid) = self.active_chat_id.clone() {
-                    let out = self.node.send_stack_slot_to_chat(slot_idx, cid.clone());
+            Message::SendSlotToWeave(slot_idx) => {
+                if let Some(ref wid) = self.active_weave_id.clone() {
+                    let out = self.node.send_stack_slot_to_weave(slot_idx, wid.clone());
                     if !out.ok {
                         self.last_error = out.error_message;
                     } else {
                         self.last_error = None;
                     }
                     self.refresh_stack_and_suggestions();
-                    self.refresh_conversations();
+                    self.refresh_weaves();
                 }
             }
 
@@ -504,7 +519,7 @@ impl SubverseDesktop {
 
             Message::RefreshMesh => {
                 self.mesh = self.node.peer_mesh_status();
-                self.refresh_conversations();
+                self.refresh_weaves();
             }
 
             Message::UiTreeAction(act) => match act {
@@ -517,9 +532,9 @@ impl SubverseDesktop {
                     self.editor = text_editor::Content::with_text(&code);
                 }
                 UiAction::PayInvoice(inv_id) => {
-                    if let Some(ref cid) = self.active_chat_id.clone() {
-                        self.node.pay_invoice(cid.clone(), inv_id);
-                        self.refresh_conversations();
+                    if let Some(ref wid) = self.active_weave_id.clone() {
+                        self.node.pay_invoice(wid.clone(), inv_id);
+                        self.refresh_weaves();
                     }
                 }
                 UiAction::SetCollectionMode { node_id, mode } => {
@@ -629,11 +644,9 @@ impl SubverseDesktop {
         .style(subtle_button(dark, false, 8.0))
         .on_press(Message::RunWord("schemas".to_string()));
 
-        let active_chat_anon = self
-            .active_chat_id
-            .as_ref()
-            .and_then(|cid| self.conversations.iter().find(|c| &c.chat_id == cid))
-            .map(|c| c.is_anonymous)
+        let active_weave_anon = self
+            .active_weave_summary()
+            .map(|w| w.is_anonymous)
             .unwrap_or(false);
 
         let short_addr = if self.identity.address.len() > 10 {
@@ -642,7 +655,7 @@ impl SubverseDesktop {
             self.identity.address.clone()
         };
 
-        let ident_label = if active_chat_anon {
+        let ident_label = if active_weave_anon {
             "🕶️ Anon Persona".to_string()
         } else {
             format!(
@@ -665,13 +678,13 @@ impl SubverseDesktop {
             .style(subtle_button(dark, false, 8.0))
             .on_press(Message::ToggleTheme);
 
-        let context_subtitle = match &self.active_chat_id {
-            Some(cid) => self
-                .conversations
+        let context_subtitle = match &self.active_weave_id {
+            Some(wid) => self
+                .weaves
                 .iter()
-                .find(|c| &c.chat_id == cid)
-                .map(|c| format!("{}  ·  {}", c.display_name, c.provenance))
-                .unwrap_or_else(|| cid.clone()),
+                .find(|w| &w.weave_id == wid)
+                .map(|w| format!("{}  ·  {}", w.title, w.provenance))
+                .unwrap_or_else(|| wid.clone()),
             None => format!("Local REPL & Stack IDE  ·  {}", self.db_path.display()),
         };
 
@@ -785,25 +798,25 @@ impl SubverseDesktop {
                 .spacing(8)
                 .align_y(Alignment::Center);
 
-                if let Some(ref cid) = self.active_chat_id {
+                if let Some(ref wid) = self.active_weave_id {
                     let is_anon = self
-                        .conversations
+                        .weaves
                         .iter()
-                        .find(|c| &c.chat_id == cid)
-                        .map(|c| c.is_anonymous)
+                        .find(|w| &w.weave_id == wid)
+                        .map(|w| w.is_anonymous)
                         .unwrap_or(false);
                     row_actions = row_actions.push(
                         button(
                             text(if is_anon {
-                                "Switch Conversation to Public Persona"
+                                "Switch Weave to Public Persona"
                             } else {
-                                "Switch Conversation to Anonymous Persona"
+                                "Switch Weave to Anonymous Persona"
                             })
                             .size(12),
                         )
                         .padding([5, 10])
                         .style(subtle_button(dark, is_anon, 6.0))
-                        .on_press(Message::ToggleChatAnonymous(!is_anon)),
+                        .on_press(Message::ToggleWeaveAnonymous(!is_anon)),
                     );
                 }
 
@@ -846,7 +859,7 @@ impl SubverseDesktop {
         let dark = self.dark_mode;
         let p = Palette::for_theme(dark);
 
-        let wb_active = self.active_chat_id.is_none();
+        let wb_active = self.active_weave_id.is_none();
         let workbench_btn = button(
             row![
                 text(">_").font(Font::MONOSPACE).size(13).color(p.accent),
@@ -867,7 +880,7 @@ impl SubverseDesktop {
 
         let tabs = row![
             button(
-                text(format!("Chats ({})", self.conversations.len()))
+                text(format!("Weaves ({})", self.weaves.len()))
                     .size(12)
                     .width(Length::Fill)
             )
@@ -875,10 +888,10 @@ impl SubverseDesktop {
             .width(Length::FillPortion(1))
             .style(subtle_button(
                 dark,
-                self.sidebar_tab == SidebarTab::Chats,
+                self.sidebar_tab == SidebarTab::Weaves,
                 6.0
             ))
-            .on_press(Message::SelectSidebarTab(SidebarTab::Chats)),
+            .on_press(Message::SelectSidebarTab(SidebarTab::Weaves)),
             button(
                 text(format!("Schemas ({})", self.schemas.len()))
                     .size(12)
@@ -909,13 +922,13 @@ impl SubverseDesktop {
         .spacing(4);
 
         let body: Element<'_, Message> = match self.sidebar_tab {
-            SidebarTab::Chats => {
-                if self.conversations.is_empty() {
+            SidebarTab::Weaves => {
+                if self.weaves.is_empty() {
                     container(
                         column![
-                            text("No conversations yet").size(14).color(p.text_primary),
+                            text("No weaves yet").size(14).color(p.text_primary),
                             text(
-                                "Conversations start empty with zero mockups. Connect a Subverse peer over LAN (mDNS) or a Relay Hub to start live P2P streams."
+                                "Weaves start empty with zero mockups. Connect a Subverse peer over LAN (mDNS) or a Relay Hub, or run `new-weave` in the Workbench."
                             )
                             .size(12)
                             .color(p.text_muted),
@@ -932,25 +945,25 @@ impl SubverseDesktop {
                     .into()
                 } else {
                     let mut list = column![].spacing(6);
-                    for c in &self.conversations {
-                        let selected = self.active_chat_id.as_ref() == Some(&c.chat_id);
+                    for w in &self.weaves {
+                        let selected = self.active_weave_id.as_ref() == Some(&w.weave_id);
                         list = list.push(
                             button(
                                 column![
                                     row![
-                                        text(c.avatar_glyph.as_str()).size(15),
-                                        text(c.display_name.as_str()).size(13),
+                                        text(w.avatar_glyph.as_str()).size(15),
+                                        text(w.title.as_str()).size(13),
                                     ]
                                     .spacing(6)
                                     .align_y(Alignment::Center),
-                                    text(c.preview.as_str()).size(11).color(p.text_muted),
+                                    text(w.preview.as_str()).size(11).color(p.text_muted),
                                 ]
                                 .spacing(2),
                             )
                             .padding([8, 10])
                             .width(Length::Fill)
                             .style(subtle_button(dark, selected, 8.0))
-                            .on_press(Message::SelectConversation(c.chat_id.clone())),
+                            .on_press(Message::SelectWeave(w.weave_id.clone())),
                         );
                     }
                     scrollable(list).height(Length::Fill).into()
@@ -1065,8 +1078,8 @@ impl SubverseDesktop {
     }
 
     fn view_inspector(&self) -> Element<'_, Message> {
-        if let Some(ref cid) = self.active_chat_id {
-            return self.view_conversation_and_inspector(cid);
+        if let Some(ref wid) = self.active_weave_id {
+            return self.view_weave_and_inspector(wid);
         }
         self.view_stack_inspector_canvas()
     }
@@ -1176,91 +1189,123 @@ impl SubverseDesktop {
         .into()
     }
 
-    fn view_conversation_and_inspector(&self, cid: &str) -> Element<'_, Message> {
+    fn view_weave_and_inspector(&self, wid: &str) -> Element<'_, Message> {
         let dark = self.dark_mode;
         let p = Palette::for_theme(dark);
 
-        let title = self
-            .conversations
-            .iter()
-            .find(|c| c.chat_id == cid)
-            .map(|c| format!("{} {}", c.avatar_glyph, c.display_name))
-            .unwrap_or_else(|| cid.to_string());
+        let summary_opt = self.weaves.iter().find(|w| w.weave_id == wid);
+        let title = summary_opt
+            .map(|w| format!("{} {}", w.avatar_glyph, w.title))
+            .unwrap_or_else(|| wid.to_string());
+        let has_local_input = summary_opt.map(|w| w.has_local_input).unwrap_or(false);
+        let io_badge = summary_opt
+            .map(|w| format!("{} in · {} out", w.source_count, w.output_count))
+            .unwrap_or_default();
+        let has_program = self
+            .node
+            .inspect_weave_program(wid.to_string())
+            .is_some();
 
-        let chat_header = row![
+        let mut header_actions = row![].spacing(6).align_y(Alignment::Center);
+        if !io_badge.is_empty() {
+            header_actions = header_actions.push(
+                container(
+                    text(io_badge)
+                        .size(10)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_muted),
+                )
+                .padding([2, 6])
+                .style(chip_box(dark, 6.0)),
+            );
+        }
+        if has_program {
+            header_actions = header_actions.push(
+                button(text("↳ Inspect Program").size(11).font(Font::MONOSPACE))
+                    .padding([4, 9])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(Message::InspectWeaveProgram),
+            );
+        }
+        if has_local_input {
+            header_actions = header_actions.push(
+                button(text("+ Push weave-pipe").size(11).font(Font::MONOSPACE))
+                    .padding([4, 9])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(Message::PushWeavePipe),
+            );
+        }
+
+        let weave_header = row![
             text(title).size(15).color(p.text_primary),
             horizontal_space(),
-            button(text("+ Push chat-pipe to Stack").size(11).font(Font::MONOSPACE))
-                .padding([4, 9])
-                .style(subtle_button(dark, false, 6.0))
-                .on_press(Message::PushChatPipe),
+            header_actions,
         ]
         .align_y(Alignment::Center);
 
-        let timeline_body: Element<'_, Message> = if self.timeline.is_empty() {
+        let items_body: Element<'_, Message> = if self.weave_items.is_empty() {
             container(
-                text("No messages yet. Type below or send an item from the Stack Strip.")
-                    .size(12)
-                    .color(p.text_muted),
+                text(if has_local_input {
+                    "No items yet. Send input below or from the Stack Strip."
+                } else {
+                    "No derived items emitted by this weave yet."
+                })
+                .size(12)
+                .color(p.text_muted),
             )
             .padding(12)
             .height(Length::Fill)
             .into()
         } else {
-            let mut msgs = column![].spacing(8);
-            for m in &self.timeline {
-                let sender = if m.from_me {
-                    "You"
-                } else {
-                    m.sender_label.as_str()
-                };
-                let body = render_ui_tree(&m.content, &self.collection_modes, dark)
-                    .map(Message::UiTreeAction);
-                msgs = msgs.push(
-                    container(
-                        column![
-                            text(sender)
-                                .size(11)
-                                .font(Font::MONOSPACE)
-                                .color(if m.from_me { p.accent } else { p.text_muted }),
-                            body,
-                        ]
-                        .spacing(4),
-                    )
-                    .padding(10)
-                    .width(Length::Fill)
-                    .style(card_box(dark, m.from_me, 10.0)),
+            let mut items_col = column![].spacing(8);
+            for item in &self.weave_items {
+                items_col = items_col.push(
+                    render_ui_tree(&item.content, &self.collection_modes, dark)
+                        .map(Message::UiTreeAction),
                 );
             }
-            scrollable(msgs).height(Length::Fill).into()
+            scrollable(items_col).height(Length::Fill).into()
         };
 
-        let composer = row![
-            text_input("Send message to peer (Enter to send)…", &self.chat_draft)
-                .size(13)
-                .on_input(Message::ChatDraftChanged)
-                .on_submit(Message::SendChatMessage)
-                .width(Length::Fill),
-            button(text("Send").size(13))
-                .padding([6, 14])
-                .style(primary_button(dark, 7.0))
-                .on_press(Message::SendChatMessage),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        let mut weave_inner = column![weave_header, horizontal_rule(1), items_body]
+            .spacing(8)
+            .height(Length::Fill);
 
-        let chat_col = container(
-            column![chat_header, horizontal_rule(1), timeline_body, composer]
-                .spacing(8)
-                .height(Length::Fill),
-        )
-        .padding(12)
-        .width(Length::FillPortion(1))
-        .height(Length::Fill);
+        if has_local_input {
+            let input_dock = row![
+                container(
+                    row![
+                        text("Aa Text").size(11).color(p.accent),
+                        text("· 🎤 🖼️ 📍").size(10).color(p.text_muted),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 8])
+                .style(chip_box(dark, 6.0)),
+                text_input("Send input to weave (Enter to send)…", &self.input_draft)
+                    .size(13)
+                    .on_input(Message::InputDraftChanged)
+                    .on_submit(Message::SendToWeave)
+                    .width(Length::Fill),
+                button(text("Send").size(13))
+                    .padding([6, 14])
+                    .style(primary_button(dark, 7.0))
+                    .on_press(Message::SendToWeave),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            weave_inner = weave_inner.push(input_dock);
+        }
+
+        let weave_col = container(weave_inner)
+            .padding(12)
+            .width(Length::FillPortion(1))
+            .height(Length::Fill);
 
         if self.inspected_tree.is_some() {
             row![
-                chat_col,
+                weave_col,
                 container(self.view_stack_inspector_canvas())
                     .width(Length::FillPortion(1))
                     .height(Length::Fill),
@@ -1269,7 +1314,7 @@ impl SubverseDesktop {
             .height(Length::Fill)
             .into()
         } else {
-            chat_col.into()
+            weave_col.into()
         }
     }
 
@@ -1366,12 +1411,16 @@ impl SubverseDesktop {
                                 .on_press(Message::PutTosInto(pill.index)),
                         );
                     }
-                    if self.active_chat_id.is_some() && pill.can_send_to_chat {
+                    let active_accepts_input = self
+                        .active_weave_summary()
+                        .map(|w| w.has_local_input)
+                        .unwrap_or(false);
+                    if active_accepts_input && pill.can_send_to_weave {
                         edit_ops = edit_ops.push(
-                            button(text("↑ Chat").size(10))
+                            button(text("↑ Weave").size(10))
                                 .padding([1, 6])
                                 .style(subtle_button(dark, false, 4.0))
-                                .on_press(Message::SendSlotToChat(pill.index)),
+                                .on_press(Message::SendSlotToWeave(pill.index)),
                         );
                     }
                     edit_ops = edit_ops.push(
@@ -1513,7 +1562,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn desktop_boots_inside_tokio_runtime_with_empty_chats_and_core_schemas() {
+    fn desktop_boots_inside_tokio_runtime_with_empty_weaves_and_core_schemas() {
         let ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1525,10 +1574,10 @@ mod tests {
         rt.block_on(async {
             let (mut app, _task) = SubverseDesktop::boot();
             assert!(
-                app.conversations
+                app.weaves
                     .iter()
-                    .all(|c| c.chat_id.starts_with("peer:")),
-                "no mock demo chats should be seeded"
+                    .all(|w| w.weave_id.starts_with("peer:")),
+                "no mock demo weaves should be seeded"
             );
             assert!(!app.schemas.is_empty());
             assert_eq!(app.identity.display_name, "Alex Mercer");

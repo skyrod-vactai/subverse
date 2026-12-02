@@ -217,6 +217,55 @@ fn render_ui_node<'a>(
             .into()
         }
 
+        UiKind::Message {
+            author_name,
+            is_own,
+            sent_at_display,
+            content_node,
+            ..
+        } => {
+            let inner = tree
+                .nodes
+                .get(*content_node as usize)
+                .map(|n| render_ui_node(tree, n, mode_overrides, dark))
+                .unwrap_or_else(|| text("").into());
+
+            let mut col = column![].spacing(4);
+            if !*is_own && !author_name.is_empty() {
+                col = col.push(
+                    text(author_name.as_str())
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.accent),
+                );
+            }
+            col = col.push(inner);
+            if !sent_at_display.is_empty() {
+                col = col.push(
+                    row![
+                        horizontal_space(),
+                        text(sent_at_display.as_str()).size(10).color(p.text_muted),
+                    ]
+                    .width(Length::Fill),
+                );
+            }
+
+            let bubble = container(col)
+                .padding([9, 12])
+                .width(Length::FillPortion(4))
+                .style(card_box(dark, *is_own, 12.0));
+
+            if *is_own {
+                row![horizontal_space().width(Length::FillPortion(1)), bubble]
+                    .width(Length::Fill)
+                    .into()
+            } else {
+                row![bubble, horizontal_space().width(Length::FillPortion(1))]
+                    .width(Length::Fill)
+                    .into()
+            }
+        }
+
         UiKind::PipeView {
             label,
             direction,
