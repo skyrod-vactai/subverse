@@ -173,40 +173,136 @@ pub fn item_as_bool(i: &Item) -> bool {
     }
 }
 
-/// Resolves a canonical 43-char Base64 `stream_id` from either a 32-byte `Item::Bytes` or a string.
+/// Decodes an arbitrary binary payload from `Item::Bytes` or a JSON-deserialized `Item::List` of byte ints (`0..=255`).
+pub fn resolve_bytes_field(item: &Item) -> Option<Vec<u8>> {
+    match item {
+        Item::Bytes(b) if !b.is_empty() => Some(b.to_vec()),
+        Item::List(l) if !l.is_empty() => {
+            let mut out = Vec::with_capacity(l.len());
+            for elem in l.iter() {
+                if let Item::Int(n) = elem {
+                    if (0..=255).contains(n) {
+                        out.push(*n as u8);
+                        continue;
+                    }
+                }
+                return None;
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Decodes a 32-byte digest/key from `Item::Bytes(32)`, a 32-int `Item::List`, base64url/hex string, or `[public ...]` assoc.
+pub fn resolve_bytes_32_field(item: &Item) -> Option<[u8; 32]> {
+    match item {
+        Item::Bytes(b) if b.len() == 32 => {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(b.as_slice());
+            Some(arr)
+        }
+        Item::List(l) if l.len() == 32 => resolve_bytes_field(item)?.try_into().ok(),
+        Item::String(s) => {
+            let trimmed = s.trim();
+            kcats_db::decode_stream_id_32(trimmed).or_else(|| {
+                hex::decode(trimmed)
+                    .ok()
+                    .and_then(|v| v.try_into().ok())
+            })
+        }
+        other => {
+            let entries = extract_assoc_entries(other)?;
+            let pub_item = entries.get("public")?;
+            resolve_bytes_32_field(pub_item)
+        }
+    }
+}
+
+/// Resolves a canonical 43-char Base64 `stream_id` from a 32-byte `Item::Bytes`, 32-int `Item::List`, or string.
 pub fn resolve_stream_id_field(id_item: &Item) -> Option<String> {
     match id_item {
-        Item::Bytes(b) if b.len() == 32 => Some(kcats_db::encode_stream_id_32(b.as_slice())),
+        Item::Bytes(_) | Item::List(_) => {
+            resolve_bytes_32_field(id_item).map(|b| kcats_db::encode_stream_id_32(&b))
+        }
         Item::String(s) if !s.is_empty() => Some((**s).clone()),
         Item::Word(w) => Some(w.data.to_string()),
         _ => None,
     }
 }
 
-/// Reads the binary `data` payload from a granular `Blob` stream in `db_path`, if available.
-pub fn resolve_blob_bytes(db_path: &Path, entries: &BTreeMap<String, Item>) -> Option<Vec<u8>> {
-    if let Some(Item::Bytes(inline)) = entries.get("data") {
-        if !inline.is_empty() {
-            return Some(inline.to_vec());
+fn extract_blob_data_from_properties(props_json: &str) -> Option<Vec<u8>> {
+    let val: serde_json::Value = serde_json::from_str(props_json).ok()?;
+    if let Some(edn_str) = val.get("_kcats").and_then(|v| v.as_str()) {
+        if let Ok(parsed) = kcats::serialize::parse(edn_str.to_string()) {
+            for item in parsed {
+                if let Some(entries) = extract_assoc_entries(&item) {
+                    if let Some(bytes) = entries.get("data").and_then(resolve_bytes_field) {
+                        return Some(bytes);
+                    }
+                }
+            }
         }
     }
-    let blob_sid = entries
+    let item = kcats_db::json_to_item(&val).ok()?;
+    let entries = extract_assoc_entries(&item)?;
+    entries.get("data").and_then(resolve_bytes_field)
+}
+
+/// Reads the binary `data` payload from a granular `Blob` stream in `db_path`, if available,
+/// falling back to content-addressed `Blob` lookup by `sha256` / `blob_<hash>` in `nodes`.
+pub fn resolve_blob_bytes(db_path: &Path, entries: &BTreeMap<String, Item>) -> Option<Vec<u8>> {
+    if let Some(bytes) = entries.get("data").and_then(resolve_bytes_field) {
+        return Some(bytes);
+    }
+    if let Some(blob_sid) = entries
         .get("blob_stream_id")
         .or_else(|| entries.get("stream_id"))
-        .and_then(resolve_stream_id_field)?;
-    if blob_sid.is_empty() {
-        return None;
-    }
-    let items = read_stream_items_at_db(db_path, &blob_sid);
-    for it in items {
-        if let Item::Bytes(b) = it {
-            if !b.is_empty() {
-                return Some(b.to_vec());
+        .and_then(resolve_stream_id_field)
+        .filter(|s| !s.is_empty())
+    {
+        let items = read_stream_items_at_db(db_path, &blob_sid);
+        for it in items {
+            if let Some(bytes) = resolve_bytes_field(&it) {
+                return Some(bytes);
+            } else if let Some(be) = extract_assoc_entries(&it) {
+                if let Some(bytes) = be.get("data").and_then(resolve_bytes_field) {
+                    return Some(bytes);
+                }
             }
-        } else if let Some(be) = extract_assoc_entries(&it) {
-            if let Some(Item::Bytes(b)) = be.get("data") {
-                if !b.is_empty() {
-                    return Some(b.to_vec());
+        }
+    }
+
+    let mut blob_candidates: Vec<String> = Vec::new();
+    if let Some(sha) = entries.get("sha256").and_then(item_as_str) {
+        let trimmed = sha.trim();
+        if trimmed.len() >= 12 {
+            blob_candidates.push(format!("blob_{}", &trimmed[..12]));
+        }
+    }
+    if let Some(id_str) = entries.get("id").and_then(item_as_str) {
+        if let Some(suffix) = id_str.trim().strip_prefix("image_") {
+            if !suffix.is_empty() {
+                let candidate = format!("blob_{suffix}");
+                if !blob_candidates.contains(&candidate) {
+                    blob_candidates.push(candidate);
+                }
+            }
+        }
+    }
+    if !blob_candidates.is_empty() {
+        if let Ok(shared) = kcats_db::open_shared_store(db_path) {
+            if let Ok(guard) = shared.lock() {
+                for blob_id in blob_candidates {
+                    if let Ok(props_json) = guard.connection().query_row(
+                        "SELECT properties FROM nodes WHERE type = 'Blob' AND id = ?1 ORDER BY row_id DESC LIMIT 1",
+                        [blob_id.as_str()],
+                        |row| row.get::<_, String>(0),
+                    ) {
+                        if let Some(bytes) = extract_blob_data_from_properties(&props_json) {
+                            return Some(bytes);
+                        }
+                    }
                 }
             }
         }
@@ -1056,6 +1152,39 @@ impl<'a> ArenaBuilder<'a> {
                         value_node: child_id,
                     });
                 }
+            }
+        }
+
+        if media_node.is_none() && entries.contains_key("blob_stream_id") {
+            if let Some(bytes) = resolve_blob_bytes(self.db_path, entries) {
+                let img_sid = entries
+                    .get("blob_stream_id")
+                    .and_then(resolve_stream_id_field)
+                    .unwrap_or_default();
+                let alt = title
+                    .clone()
+                    .or_else(|| entries.get("caption").and_then(item_as_str))
+                    .or_else(|| entries.get("filename").and_then(item_as_str))
+                    .unwrap_or_else(|| img_sid.clone());
+                let size_bytes = entries
+                    .get("byte_size")
+                    .or_else(|| entries.get("size_bytes"))
+                    .and_then(item_as_i64)
+                    .map(|n| n as u64);
+                let author = entries.get("author").and_then(item_as_str);
+                let reshare_allowed = entries.get("reshare?").map(item_as_bool).unwrap_or(true);
+                let img_id = self.alloc(
+                    UiKind::Image {
+                        stream_id: img_sid,
+                        alt,
+                        size_bytes,
+                        author,
+                        reshare_allowed,
+                        preview_bytes: Some(bytes),
+                    },
+                    None,
+                );
+                media_node = Some(img_id);
             }
         }
 

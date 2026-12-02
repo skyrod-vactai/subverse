@@ -535,6 +535,67 @@ fn seed_demo_images_if_empty(
     }
 }
 
+fn is_crypto_bytes_key(k: &str) -> bool {
+    matches!(
+        k,
+        "blob_pubkey" | "blob_key" | "contact_pubkey" | "contact_key" | "pubkey" | "key"
+    )
+}
+
+fn key_item_from_str(k: &str) -> assoc::KeyItem {
+    assoc::KeyItem::try_derive(k).unwrap_or_else(|_| assoc::KeyItem::String(k.to_string()))
+}
+
+fn normalize_wire_item(item: Item) -> Item {
+    match item {
+        Item::Assoc(a) => {
+            let pairs: Vec<(assoc::KeyItem, Item)> = a
+                .iter()
+                .map(|(k, v)| {
+                    let key_str = mapper::key_to_string(k);
+                    let nv = if is_crypto_bytes_key(&key_str) {
+                        mapper::resolve_bytes_32_field(v)
+                            .map(|b| b.to_vec().fit())
+                            .unwrap_or_else(|| normalize_wire_item(v.clone()))
+                    } else {
+                        normalize_wire_item(v.clone())
+                    };
+                    (k.clone(), nv)
+                })
+                .collect();
+            assoc::Association::derive_iter(pairs).fit()
+        }
+        Item::List(l) => {
+            if l.is_empty() {
+                return Item::List(l);
+            }
+            let as_list = Item::List(l.clone());
+            if let Some(entries) = extract_assoc_entries(&as_list) {
+                if entries.keys().any(|k| is_crypto_bytes_key(k.as_str())) {
+                    let pairs: Vec<(assoc::KeyItem, Item)> = entries
+                        .into_iter()
+                        .map(|(k, v)| {
+                            let ki = key_item_from_str(&k);
+                            let nv = if is_crypto_bytes_key(&k) {
+                                mapper::resolve_bytes_32_field(&v)
+                                    .map(|b| b.to_vec().fit())
+                                    .unwrap_or_else(|| normalize_wire_item(v))
+                            } else {
+                                normalize_wire_item(v)
+                            };
+                            (ki, nv)
+                        })
+                        .collect();
+                    return assoc::Association::derive_iter(pairs).fit();
+                }
+            }
+            let elems: Vec<Item> = l.iter().cloned().map(normalize_wire_item).collect();
+            List::derive_iter(elems).fit()
+        }
+        other => other,
+    }
+}
+
 /// Serializes a stack `Item` for transmission into a conversation:
 /// - Rejects local/ephemeral non-stream pipes (`Watch`, `Handoff`, sockets, timers, errors).
 /// - Serializes `StreamIn` / `StreamOut` as `[[type Stream] [id <32-byte Bytes>] [pubkey <32-byte Bytes>] [key <optional 32-byte Bytes>]]`
@@ -549,7 +610,7 @@ fn serialize_for_conversation(item: Item) -> Result<Item, String> {
     match item {
         Item::StreamIn(ref s) => serialize_stream_capability(&item, &s.stream_id, s.id_bytes_32()),
         Item::StreamOut(ref s) => serialize_stream_capability(&item, &s.stream_id, s.id_bytes_32()),
-        other => Ok(other),
+        other => Ok(normalize_wire_item(other)),
     }
 }
 
@@ -577,6 +638,26 @@ fn serialize_stream_capability(
     Ok(assoc::Association::derive_iter(pairs).fit())
 }
 
+async fn sync_single_stream_capability(
+    peer_assoc: &Item,
+    sid: String,
+    pk_bytes: [u8; 32],
+    key_bytes_opt: Option<[u8; 32]>,
+) {
+    let mut spec_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("id"), sid.fit()),
+        (fit!("pubkey"), pk_bytes.to_vec().fit()),
+        (fit!("timeout-ms"), Item::Int(5000)),
+    ];
+    if let Some(k) = key_bytes_opt {
+        spec_pairs.push((fit!("key"), k.to_vec().fit()));
+    }
+    let spec = assoc::Association::derive_iter(spec_pairs).fit();
+    let _ = kcats_p2p::stream_sync(peer_assoc.clone(), spec)
+        .into_future()
+        .await;
+}
+
 /// Syncs any remote stream capabilities referenced inside `item` into this node's `GraphStore`!
 async fn sync_referenced_streams_recursively(
     peer_assoc: &Item,
@@ -584,7 +665,7 @@ async fn sync_referenced_streams_recursively(
     item: &Item,
     depth: u8,
 ) {
-    if depth > 3 {
+    if depth > 5 {
         return;
     }
     if let Item::List(l) = item {
@@ -616,20 +697,10 @@ async fn sync_referenced_streams_recursively(
     if t == "stream" {
         if let (Some(sid), Some(pk)) = (
             entries.get("id").and_then(mapper::resolve_stream_id_field),
-            entries.get("pubkey").cloned(),
+            entries.get("pubkey").and_then(mapper::resolve_bytes_32_field),
         ) {
-            let mut spec_pairs: Vec<(assoc::KeyItem, Item)> = vec![
-                (fit!("id"), sid.clone().fit()),
-                (fit!("pubkey"), pk),
-                (fit!("timeout-ms"), Item::Int(2500)),
-            ];
-            if let Some(k) = entries.get("key") {
-                spec_pairs.push((fit!("key"), k.clone()));
-            }
-            let spec = assoc::Association::derive_iter(spec_pairs).fit();
-            let _ = kcats_p2p::stream_sync(peer_assoc.clone(), spec)
-                .into_future()
-                .await;
+            let key_opt = entries.get("key").and_then(mapper::resolve_bytes_32_field);
+            sync_single_stream_capability(peer_assoc, sid.clone(), pk, key_opt).await;
 
             // Recursively sync any blob_stream_id / contact_stream_id inside the newly synced stream items!
             let inner_items = if let Ok(shared) = kcats_db::open_shared_store(db_path) {
@@ -653,24 +724,20 @@ async fn sync_referenced_streams_recursively(
     }
 
     // 2. `Image` binary `blob_stream_id`
-    if let (Some(blob_sid), Some(blob_pk)) = (
-        entries
-            .get("blob_stream_id")
-            .and_then(mapper::resolve_stream_id_field),
-        entries.get("blob_pubkey").cloned(),
-    ) {
-        let mut spec_pairs: Vec<(assoc::KeyItem, Item)> = vec![
-            (fit!("id"), blob_sid.fit()),
-            (fit!("pubkey"), blob_pk),
-            (fit!("timeout-ms"), Item::Int(2500)),
-        ];
-        if let Some(k) = entries.get("blob_key") {
-            spec_pairs.push((fit!("key"), k.clone()));
+    if mapper::resolve_blob_bytes(db_path, &entries).is_none() {
+        if let (Some(blob_sid), Some(blob_pk)) = (
+            entries
+                .get("blob_stream_id")
+                .and_then(mapper::resolve_stream_id_field),
+            entries
+                .get("blob_pubkey")
+                .and_then(mapper::resolve_bytes_32_field),
+        ) {
+            let blob_key = entries
+                .get("blob_key")
+                .and_then(mapper::resolve_bytes_32_field);
+            sync_single_stream_capability(peer_assoc, blob_sid, blob_pk, blob_key).await;
         }
-        let spec = assoc::Association::derive_iter(spec_pairs).fit();
-        let _ = kcats_p2p::stream_sync(peer_assoc.clone(), spec)
-            .into_future()
-            .await;
     }
 
     // 3. `Person` decomposed `contact_stream_id`
@@ -678,20 +745,81 @@ async fn sync_referenced_streams_recursively(
         entries
             .get("contact_stream_id")
             .and_then(mapper::resolve_stream_id_field),
-        entries.get("contact_pubkey").cloned(),
+        entries
+            .get("contact_pubkey")
+            .and_then(mapper::resolve_bytes_32_field),
     ) {
-        let mut spec_pairs: Vec<(assoc::KeyItem, Item)> = vec![
-            (fit!("id"), c_sid.fit()),
-            (fit!("pubkey"), c_pk),
-            (fit!("timeout-ms"), Item::Int(2500)),
-        ];
-        if let Some(k) = entries.get("contact_key") {
-            spec_pairs.push((fit!("key"), k.clone()));
-        }
-        let spec = assoc::Association::derive_iter(spec_pairs).fit();
-        let _ = kcats_p2p::stream_sync(peer_assoc.clone(), spec)
-            .into_future()
+        let c_key = entries
+            .get("contact_key")
+            .and_then(mapper::resolve_bytes_32_field);
+        sync_single_stream_capability(peer_assoc, c_sid, c_pk, c_key).await;
+    }
+
+    // 4. Nested association / list values (e.g. `[photo [[type Image] [blob_stream_id ...]]]`)
+    for (k, v) in &entries {
+        if !is_crypto_bytes_key(k) && matches!(v, Item::Assoc(_) | Item::List(_)) {
+            Box::pin(sync_referenced_streams_recursively(
+                peer_assoc,
+                db_path,
+                v,
+                depth + 1,
+            ))
             .await;
+        }
+    }
+}
+
+fn collect_unresolved_blob_streams(
+    db_path: &Path,
+    item: &Item,
+    out: &mut Vec<String>,
+    depth: u8,
+) {
+    if depth > 5 {
+        return;
+    }
+    if let Item::List(l) = item {
+        if extract_assoc_entries(item).is_none() {
+            for elem in l.iter() {
+                collect_unresolved_blob_streams(db_path, elem, out, depth + 1);
+            }
+            return;
+        }
+    }
+    let Some(entries) = extract_assoc_entries(item) else {
+        return;
+    };
+    let t = entries
+        .get("type")
+        .and_then(item_as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    if t == "stream" {
+        if let Some(sid) = entries.get("id").and_then(mapper::resolve_stream_id_field) {
+            if let Ok(shared) = kcats_db::open_shared_store(db_path) {
+                if let Ok(guard) = shared.lock() {
+                    let inner_items = kcats_db::read_stream_items_from_store(&guard, &sid);
+                    drop(guard);
+                    for inner in &inner_items {
+                        collect_unresolved_blob_streams(db_path, inner, out, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(blob_sid) = entries
+        .get("blob_stream_id")
+        .and_then(mapper::resolve_stream_id_field)
+        .filter(|s| !s.is_empty())
+    {
+        if mapper::resolve_blob_bytes(db_path, &entries).is_none() && !out.contains(&blob_sid) {
+            out.push(blob_sid);
+        }
+    }
+    for (k, v) in &entries {
+        if !is_crypto_bytes_key(k) && matches!(v, Item::Assoc(_) | Item::List(_)) {
+            collect_unresolved_blob_streams(db_path, v, out, depth + 1);
+        }
     }
 }
 
@@ -2224,6 +2352,20 @@ fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
                         .unwrap_or_default();
                     let (title, _, _) = mapper::inspect_stream_contents(db_path, &sid, None, None);
                     format!("Shared stream: {title}")
+                } else if raw_t.eq_ignore_ascii_case("image") || raw_t.eq_ignore_ascii_case("photo")
+                {
+                    let label = entries
+                        .get("caption")
+                        .or_else(|| entries.get("title"))
+                        .or_else(|| entries.get("filename"))
+                        .or_else(|| {
+                            entries
+                                .get("name")
+                                .filter(|v| item_as_str(v).as_deref() != Some(""))
+                        })
+                        .and_then(item_as_str)
+                        .unwrap_or_else(|| "Image".to_string());
+                    format!("🖼️ {label}")
                 } else if raw_t.eq_ignore_ascii_case("message")
                     || raw_t.eq_ignore_ascii_case("chatmessage")
                 {
@@ -2671,6 +2813,14 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                         )
                         .await;
 
+                        let mut unresolved_blobs = Vec::new();
+                        collect_unresolved_blob_streams(
+                            &node_live.db_path,
+                            &payload,
+                            &mut unresolved_blobs,
+                            0,
+                        );
+
                         {
                             let mut g = node_live.inner.lock().unwrap();
                             if (target_weave_id == "party" || target_weave_id.starts_with("room:"))
@@ -2691,8 +2841,52 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                             }
                         }
                         node_live.host.on_event(NodeEvent::WeaveUpdated {
-                            weave_id: target_weave_id,
+                            weave_id: target_weave_id.clone(),
                         });
+
+                        for blob_sid in unresolved_blobs {
+                            let weak_late = Weak::clone(&weak_for_watcher);
+                            let db_late = node_live.db_path.clone();
+                            let wid_late = target_weave_id.clone();
+                            TOKIO_RT.spawn(async move {
+                                let mut rx = kcats_db::subscribe_local_stream(&db_late, &blob_sid);
+                                let deadline =
+                                    tokio::time::Instant::now() + Duration::from_secs(60);
+                                loop {
+                                    let has_items = kcats_db::open_shared_store(&db_late)
+                                        .ok()
+                                        .and_then(|s| {
+                                            s.lock().ok().map(|g| {
+                                                !kcats_db::read_stream_items_from_store(
+                                                    &g, &blob_sid,
+                                                )
+                                                .is_empty()
+                                            })
+                                        })
+                                        .unwrap_or(false);
+                                    if has_items {
+                                        if let Some(node_ref) = weak_late.upgrade() {
+                                            let depth =
+                                                node_ref.inner.lock().unwrap().env.stack.len()
+                                                    as u32;
+                                            node_ref.host.on_event(NodeEvent::WeaveUpdated {
+                                                weave_id: wid_late,
+                                            });
+                                            node_ref
+                                                .host
+                                                .on_event(NodeEvent::StackChanged { depth });
+                                        }
+                                        break;
+                                    }
+                                    let now = tokio::time::Instant::now();
+                                    if now >= deadline {
+                                        break;
+                                    }
+                                    let wait = (deadline - now).min(Duration::from_secs(2));
+                                    let _ = tokio::time::timeout(wait, rx.changed()).await;
+                                }
+                            });
+                        }
                     }
                 });
             }
@@ -4324,5 +4518,275 @@ END:VCARD\r\n";
             &s_root.kind,
             UiKind::Text { value, .. } if value == "Hello!"
         ));
+    }
+
+    #[test]
+    fn query_photos_then_send_to_dm_weave_syncs_blob_bytes_across_peers() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_img_hub_{unique_ns}.db"));
+        let db_a = std::env::temp_dir().join(format!("subverse_img_a_{unique_ns}.db"));
+        let db_b = std::env::temp_dir().join(format!("subverse_img_b_{unique_ns}.db"));
+
+        let node_a = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_a.to_string_lossy().to_string(),
+            "Photo Sender".to_string(),
+            Arc::new(MockHost),
+        );
+        let node_b = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_b.to_string_lossy().to_string(),
+            "Photo Viewer".to_string(),
+            Arc::new(MockHost),
+        );
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+
+        assert!(node_a.connect_relay(hub_addr.clone()).ok);
+        assert!(node_b.connect_relay(hub_addr).ok);
+
+        for _ in 0..35 {
+            let a_sees_b = node_a.weaves().iter().any(|w| w.title == "Photo Viewer");
+            let b_sees_a = node_b.weaves().iter().any(|w| w.title == "Photo Sender");
+            if a_sees_b && b_sees_a {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let dm_b_on_a = node_a
+            .weaves()
+            .into_iter()
+            .find(|w| w.title == "Photo Viewer")
+            .expect("Node A should discover Photo Viewer")
+            .weave_id;
+        let dm_a_on_b = node_b
+            .weaves()
+            .into_iter()
+            .find(|w| w.title == "Photo Sender")
+            .expect("Node B should discover Photo Sender")
+            .weave_id;
+
+        let png_bytes = make_gradient_png(48, 48, 30, 140, 210);
+        let ing = node_a.ingest_shared_image(
+            "photo.png".to_string(),
+            "image/png".to_string(),
+            48,
+            48,
+            png_bytes.clone(),
+        );
+        assert!(ing.ok, "ingest_shared_image failed: {:?}", ing.error_message);
+
+        // Query via `photos` (`graph-query`), which converts JSON byte arrays into `Item::List` of ints!
+        let q_res = node_a.eval_kcats("workspace".to_string(), "🗑️ photos first".to_string());
+        assert!(q_res.ok, "photos query failed: {:?}", q_res.error_message);
+        assert_eq!(node_a.stack_strip()[0].type_name, "Image");
+
+        let send_res = node_a.send_stack_slot_to_weave(0, dm_b_on_a);
+        assert!(send_res.ok, "send_stack_slot_to_weave failed: {:?}", send_res.error_message);
+
+        let mut synced_bytes: Option<Vec<u8>> = None;
+        for _ in 0..40 {
+            let items = node_b.weave_items(dm_a_on_b.clone());
+            if let Some(last) = items.last() {
+                let t = &last.content;
+                if let UiKind::Message { content_node, .. } = &t.nodes[t.root as usize].kind {
+                    if let UiKind::Image { preview_bytes: Some(ref b), .. } =
+                        &t.nodes[*content_node as usize].kind
+                    {
+                        synced_bytes = Some(b.clone());
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(
+            synced_bytes.as_deref(),
+            Some(png_bytes.as_slice()),
+            "Node B should sync Blob stream and render decrypted PNG bytes even when sent from graph-query!"
+        );
+
+        let b_summary = node_b
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id == dm_a_on_b)
+            .expect("DM weave summary on B");
+        assert!(
+            b_summary.preview.contains("🖼️"),
+            "Expected friendly image preview in weave summary, got: {:?}",
+            b_summary.preview
+        );
+
+        let _ = block_on_tokio(kcats_p2p::peer_stop(hub_peer).into_future());
+        for p in [&hub_db, &db_a, &db_b] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn nested_product_photo_syncs_blob_and_fallback_resolves_by_sha256() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_prod_hub_{unique_ns}.db"));
+        let db_a = std::env::temp_dir().join(format!("subverse_prod_a_{unique_ns}.db"));
+        let db_b = std::env::temp_dir().join(format!("subverse_prod_b_{unique_ns}.db"));
+
+        let node_a = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_a.to_string_lossy().to_string(),
+            "Shop Peer".to_string(),
+            Arc::new(MockHost),
+        );
+        let node_b = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_b.to_string_lossy().to_string(),
+            "Buyer Peer".to_string(),
+            Arc::new(MockHost),
+        );
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+
+        assert!(node_a.connect_relay(hub_addr.clone()).ok);
+        assert!(node_b.connect_relay(hub_addr).ok);
+
+        for _ in 0..35 {
+            let a_sees_b = node_a.weaves().iter().any(|w| w.title == "Buyer Peer");
+            let b_sees_a = node_b.weaves().iter().any(|w| w.title == "Shop Peer");
+            if a_sees_b && b_sees_a {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let dm_b_on_a = node_a
+            .weaves()
+            .into_iter()
+            .find(|w| w.title == "Buyer Peer")
+            .expect("Node A should discover Buyer Peer")
+            .weave_id;
+        let dm_a_on_b = node_b
+            .weaves()
+            .into_iter()
+            .find(|w| w.title == "Shop Peer")
+            .expect("Node B should discover Shop Peer")
+            .weave_id;
+
+        let png_bytes = make_gradient_png(36, 36, 210, 80, 45);
+        assert!(node_a
+            .ingest_shared_image(
+                "mug.png".to_string(),
+                "image/png".to_string(),
+                36,
+                36,
+                png_bytes.clone(),
+            )
+            .ok);
+
+        // Verify content-addressed sha256 Blob fallback when blob_stream_id has no chunks
+        let sha_hex = hex::encode(Sha256::digest(&png_bytes));
+        let mut fallback_entries = BTreeMap::new();
+        fallback_entries.insert(
+            "blob_stream_id".to_string(),
+            "missing_blob_stream_id".to_string().fit(),
+        );
+        fallback_entries.insert("sha256".to_string(), sha_hex.fit());
+        assert_eq!(
+            mapper::resolve_blob_bytes(&db_a, &fallback_entries).as_deref(),
+            Some(png_bytes.as_slice()),
+            "resolve_blob_bytes should fall back to content-addressed Blob node by sha256"
+        );
+
+        let wrap_res = node_a.eval_kcats(
+            "workspace".to_string(),
+            r#"🗑️ photos first [[type Product] [id "prod_mug"] [name "Ceramic Mug"] [price 24]] association 🔀 [photo] 🔀 assign"#
+                .to_string(),
+        );
+        assert!(wrap_res.ok, "wrap product failed: {:?}", wrap_res.error_message);
+        assert!(node_a.send_stack_slot_to_weave(0, dm_b_on_a).ok);
+
+        let mut card_media_bytes: Option<Vec<u8>> = None;
+        for _ in 0..40 {
+            let items = node_b.weave_items(dm_a_on_b.clone());
+            if let Some(last) = items.last() {
+                let t = &last.content;
+                if let UiKind::Message { content_node, .. } = &t.nodes[t.root as usize].kind {
+                    if let UiKind::AssociationCard {
+                        media_node: Some(m_idx),
+                        ..
+                    } = &t.nodes[*content_node as usize].kind
+                    {
+                        if let UiKind::Image {
+                            preview_bytes: Some(ref b),
+                            ..
+                        } = &t.nodes[*m_idx as usize].kind
+                        {
+                            card_media_bytes = Some(b.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(
+            card_media_bytes.as_deref(),
+            Some(png_bytes.as_slice()),
+            "Nested [photo] inside Product AssociationCard should sync Blob stream and populate media_node preview_bytes!"
+        );
+
+        let _ = block_on_tokio(kcats_p2p::peer_stop(hub_peer).into_future());
+        for p in [&hub_db, &db_a, &db_b] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }

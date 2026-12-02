@@ -5,16 +5,16 @@ mod ui_tree;
 use iced::futures::stream;
 use iced::keyboard;
 use iced::widget::{
-    button, column, container, horizontal_rule, horizontal_space, pane_grid, row, scrollable,
-    text_editor, text_input,
+    button, column, container, horizontal_rule, horizontal_space, image as iced_image, opaque,
+    pane_grid, row, scrollable, stack, text_editor, text_input,
 };
-use iced::{Alignment, Background, Element, Font, Length, Subscription, Task, Theme};
+use iced::{Alignment, Background, Color, Element, Font, Length, Subscription, Task, Theme};
 use platform::{
     default_device_name, resolve_desktop_data_dir, resolve_kcats_cache_dir, resolve_schemas_dir,
     DesktopPlatformHost,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use subverse_core::{
     CollectionMode, HistoryEntry, HostNetworkState, NodeEvent, PeerMeshStatus, PlatformHost,
@@ -115,8 +115,22 @@ enum Message {
     ConnectPeer,
     RefreshMesh,
     UiTreeAction(UiAction),
+    CloseLightbox,
+    PickImageFile { send_to_weave: Option<String> },
+    ImageFilePicked {
+        path: Option<PathBuf>,
+        error: Option<String>,
+        send_to_weave: Option<String>,
+    },
+    ImageFileDropped(PathBuf),
     PaneResized(pane_grid::ResizeEvent),
     PaneDragged(pane_grid::DragEvent),
+}
+
+struct LightboxState {
+    title: String,
+    handle: iced_image::Handle,
+    dimensions: (u32, u32),
 }
 
 struct SubverseDesktop {
@@ -152,6 +166,7 @@ struct SubverseDesktop {
     last_error: Option<String>,
     status_note: Option<String>,
     collection_modes: HashMap<u32, CollectionMode>,
+    lightbox: Option<LightboxState>,
 }
 
 impl SubverseDesktop {
@@ -232,9 +247,136 @@ impl SubverseDesktop {
             last_error: None,
             status_note: None,
             collection_modes: HashMap::new(),
+            lightbox: None,
         };
 
         (app, Task::none())
+    }
+
+    fn ingest_image_from_path(&mut self, path: &Path, send_to_weave: Option<String>) {
+        let raw_bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.last_error = Some(format!("Failed reading {}: {e}", path.display()));
+                return;
+            }
+        };
+        let reader = match ::image::io::Reader::new(std::io::Cursor::new(&raw_bytes))
+            .with_guessed_format()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.last_error = Some(format!("Failed detecting image format: {e}"));
+                return;
+            }
+        };
+        let Some(fmt) = reader.format() else {
+            self.last_error = Some(format!("Unrecognized image format: {}", path.display()));
+            return;
+        };
+        let dyn_img = match reader.decode() {
+            Ok(img) => img,
+            Err(e) => {
+                self.last_error = Some(format!("Failed decoding {}: {e}", path.display()));
+                return;
+            }
+        };
+
+        let (w, h) = (dyn_img.width(), dyn_img.height());
+        let orig_filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("image.png")
+            .to_string();
+
+        let (final_name, mime, final_w, final_h, final_bytes) =
+            if w.max(h) > 1600 && raw_bytes.len() > 1_500_000 {
+                let resized =
+                    dyn_img.resize(1600, 1600, ::image::imageops::FilterType::Lanczos3);
+                let mut buf = Vec::new();
+                let mut cursor = std::io::Cursor::new(&mut buf);
+                if let Err(e) = resized.write_to(&mut cursor, ::image::ImageOutputFormat::Jpeg(85))
+                {
+                    self.last_error = Some(format!("Failed encoding resized JPEG: {e}"));
+                    return;
+                }
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("image");
+                (
+                    format!("{stem}.jpg"),
+                    "image/jpeg".to_string(),
+                    resized.width(),
+                    resized.height(),
+                    buf,
+                )
+            } else {
+                match fmt {
+                    ::image::ImageFormat::Png => {
+                        (orig_filename, "image/png".to_string(), w, h, raw_bytes)
+                    }
+                    ::image::ImageFormat::Jpeg => {
+                        (orig_filename, "image/jpeg".to_string(), w, h, raw_bytes)
+                    }
+                    ::image::ImageFormat::WebP => {
+                        (orig_filename, "image/webp".to_string(), w, h, raw_bytes)
+                    }
+                    ::image::ImageFormat::Gif => {
+                        (orig_filename, "image/gif".to_string(), w, h, raw_bytes)
+                    }
+                    ::image::ImageFormat::Bmp => {
+                        (orig_filename, "image/bmp".to_string(), w, h, raw_bytes)
+                    }
+                    _ => {
+                        let mut buf = Vec::new();
+                        let mut cursor = std::io::Cursor::new(&mut buf);
+                        if let Err(e) = dyn_img.write_to(&mut cursor, ::image::ImageOutputFormat::Png)
+                        {
+                            self.last_error = Some(format!("Failed encoding PNG: {e}"));
+                            return;
+                        }
+                        let stem = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("image");
+                        (format!("{stem}.png"), "image/png".to_string(), w, h, buf)
+                    }
+                }
+            };
+
+        let outcome = self.node.ingest_shared_image(
+            final_name.clone(),
+            mime,
+            final_w,
+            final_h,
+            final_bytes,
+        );
+        if !outcome.ok {
+            self.last_error = outcome.error_message;
+            self.refresh_stack_and_suggestions();
+            return;
+        }
+
+        if let Some(wid) = send_to_weave {
+            let send_out = self.node.send_stack_slot_to_weave(0, wid.clone());
+            if !send_out.ok {
+                self.last_error = send_out.error_message;
+            } else {
+                self.last_error = None;
+                self.status_note = Some(format!("Sent image '{final_name}' to {wid}"));
+            }
+        } else {
+            self.last_error = None;
+            self.status_note = Some(format!("Imported image '{final_name}' onto Stack"));
+        }
+
+        self.selected_slot = 0;
+        self.refresh_stack_and_suggestions();
+        self.refresh_weaves();
     }
 
     fn active_context_id(&self) -> String {
@@ -310,9 +452,26 @@ impl SubverseDesktop {
         }
     }
 
+    fn map_window_event(
+        event: iced::Event,
+        _status: iced::event::Status,
+        _window: iced::window::Id,
+    ) -> Option<Message> {
+        match event {
+            iced::Event::Window(iced::window::Event::FileDropped(path)) => {
+                Some(Message::ImageFileDropped(path))
+            }
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            }) => Some(Message::CloseLightbox),
+            _ => None,
+        }
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         let rx = self.event_rx.clone();
-        Subscription::run_with_id(
+        let node_sub = Subscription::run_with_id(
             "subverse-node-events",
             stream::unfold(rx, |rx| async move {
                 rx.recv_async()
@@ -320,7 +479,9 @@ impl SubverseDesktop {
                     .ok()
                     .map(|ev| (Message::NodeEvent(ev), rx))
             }),
-        )
+        );
+        let win_sub = iced::event::listen_with(Self::map_window_event);
+        Subscription::batch([node_sub, win_sub])
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -559,7 +720,88 @@ impl SubverseDesktop {
                 UiAction::SetCollectionMode { node_id, mode } => {
                     self.collection_modes.insert(node_id, mode);
                 }
+                UiAction::OpenImage { title, bytes } => {
+                    if let Some((handle, dimensions)) = ui_tree::cached_image_for_bytes(&bytes) {
+                        self.lightbox = Some(LightboxState {
+                            title,
+                            handle,
+                            dimensions,
+                        });
+                    }
+                }
             },
+
+            Message::CloseLightbox => {
+                self.lightbox = None;
+            }
+
+            Message::PickImageFile { send_to_weave } => {
+                return Task::perform(
+                    async move {
+                        let out = tokio::task::spawn_blocking(|| {
+                            std::process::Command::new("zenity")
+                                .args([
+                                    "--file-selection",
+                                    "--title=Select Image for Subverse",
+                                    "--file-filter=Images | *.png *.jpg *.jpeg *.webp *.gif *.bmp",
+                                ])
+                                .output()
+                        })
+                        .await;
+                        match out {
+                            Ok(Ok(o)) if o.status.success() => {
+                                let raw = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                                if raw.is_empty() {
+                                    (None, None)
+                                } else {
+                                    (Some(PathBuf::from(raw)), None)
+                                }
+                            }
+                            Ok(Ok(o)) if o.status.code() == Some(1) => (None, None),
+                            Ok(Ok(o)) => (
+                                None,
+                                Some(format!(
+                                    "Image picker failed (exit {:?}): {}",
+                                    o.status.code(),
+                                    String::from_utf8_lossy(&o.stderr).trim()
+                                )),
+                            ),
+                            Ok(Err(e)) => (
+                                None,
+                                Some(format!(
+                                    "Could not launch 'zenity' file picker ({e}) — drop an image file onto the window instead."
+                                )),
+                            ),
+                            Err(e) => (None, Some(format!("Image picker task failed: {e}"))),
+                        }
+                    },
+                    move |(path, error)| Message::ImageFilePicked {
+                        path,
+                        error,
+                        send_to_weave: send_to_weave.clone(),
+                    },
+                );
+            }
+
+            Message::ImageFilePicked {
+                path,
+                error,
+                send_to_weave,
+            } => {
+                if let Some(err) = error {
+                    self.last_error = Some(err);
+                } else if let Some(p) = path {
+                    self.ingest_image_from_path(&p, send_to_weave);
+                }
+            }
+
+            Message::ImageFileDropped(path) => {
+                let target_weave = self
+                    .active_weave_summary()
+                    .filter(|w| w.has_local_input)
+                    .map(|w| w.weave_id.clone());
+                self.ingest_image_from_path(&path, target_weave);
+            }
 
             Message::PaneResized(pane_grid::ResizeEvent { split, ratio }) => {
                 self.panes.resize(split, ratio);
@@ -605,7 +847,7 @@ impl SubverseDesktop {
                 .height(Length::Fill),
         );
 
-        container(root_col)
+        let base_root: Element<'_, Message> = container(root_col)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_theme| container::Style {
@@ -613,7 +855,64 @@ impl SubverseDesktop {
                 text_color: Some(p.text_primary),
                 ..Default::default()
             })
-            .into()
+            .into();
+
+        if let Some(ref lb) = self.lightbox {
+            let (w, h) = lb.dimensions;
+            let modal_header = row![
+                text("🖼️").size(16).font(EMOJI_FONT),
+                text(lb.title.as_str()).size(15).color(p.text_primary),
+                horizontal_space(),
+                text(format!("{w}×{h} · Scroll to zoom, drag to pan"))
+                    .size(12)
+                    .font(Font::MONOSPACE)
+                    .color(p.text_muted),
+                button(text("✕ Close (Esc)").size(12))
+                    .padding([5, 11])
+                    .style(subtle_button(dark, false, 7.0))
+                    .on_press(Message::CloseLightbox),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+
+            let modal_card = container(
+                column![
+                    modal_header,
+                    horizontal_rule(1),
+                    container(
+                        iced_image::viewer(lb.handle.clone())
+                            .width(Length::Fill)
+                            .height(Length::Fill),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(chip_box(dark, 8.0)),
+                ]
+                .spacing(10)
+                .width(Length::Fill)
+                .height(Length::Fill),
+            )
+            .padding(14)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(card_box(dark, true, 12.0));
+
+            let backdrop = container(modal_card)
+                .padding(28)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_theme| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.78))),
+                    ..Default::default()
+                });
+
+            stack![base_root, opaque(backdrop)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            base_root
+        }
     }
 
     fn view_top_bar(&self) -> Element<'_, Message> {
@@ -1130,6 +1429,10 @@ impl SubverseDesktop {
                             .padding([6, 12])
                             .style(subtle_button(dark, false, 7.0))
                             .on_press(Message::RunWord("schemas".to_string())),
+                        button(text("photos").size(12).font(Font::MONOSPACE))
+                            .padding([6, 12])
+                            .style(subtle_button(dark, false, 7.0))
+                            .on_press(Message::RunWord("photos".to_string())),
                         button(text("identity").size(12).font(Font::MONOSPACE))
                             .padding([6, 12])
                             .style(subtle_button(dark, false, 7.0))
@@ -1142,6 +1445,19 @@ impl SubverseDesktop {
                             .padding([6, 12])
                             .style(subtle_button(dark, false, 7.0))
                             .on_press(Message::RunWord("platform".to_string())),
+                        button(
+                            row![
+                                text("🖼️").size(14).font(EMOJI_FONT),
+                                text("Import Image").size(12),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 12])
+                        .style(subtle_button(dark, false, 7.0))
+                        .on_press(Message::PickImageFile {
+                            send_to_weave: None
+                        }),
                     ]
                     .spacing(8),
                 ]
@@ -1327,14 +1643,24 @@ impl SubverseDesktop {
                         row![
                             text("Aa Text").size(11).color(p.accent),
                             text("·").size(10).color(p.text_muted),
-                            text("🎤 🖼️ 📍").size(13).font(EMOJI_FONT),
+                            text("🎤 📍").size(13).font(EMOJI_FONT),
                         ]
                         .spacing(4)
                         .align_y(Alignment::Center),
                     )
                     .padding([5, 8])
                     .style(chip_box(dark, 6.0)),
-                    "Text input active · Voice, image, and location helpers",
+                    "Text input active · Voice and location helpers",
+                    dark,
+                ),
+                with_tooltip(
+                    button(text("🖼️").size(15).font(EMOJI_FONT))
+                        .padding([4, 8])
+                        .style(subtle_button(dark, false, 6.0))
+                        .on_press(Message::PickImageFile {
+                            send_to_weave: Some(wid.to_string()),
+                        }),
+                    "Attach & send image file (or drop an image onto window)",
                     dark,
                 ),
                 text_input("Send input to weave (Enter to send)…", &self.input_draft)
@@ -1658,10 +1984,14 @@ fn main() -> iced::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn desktop_boots_inside_tokio_runtime_with_empty_weaves_and_core_schemas() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1688,6 +2018,66 @@ mod tests {
 
             // Also exercise full view tree construction without panic
             let _element = app.view();
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn ingested_and_dropped_images_render_cached_handles_and_open_lightbox() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_img_test_{ns}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let png_path = tmp_dir.join("drop_test.png");
+        let img = ::image::RgbaImage::from_fn(24, 24, |x, y| {
+            ::image::Rgba([(x * 10) as u8, (y * 10) as u8, 180, 255])
+        });
+        img.save(&png_path).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let _ = app.update(Message::ImageFileDropped(png_path.clone()));
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.stack.len(), 1);
+
+            let tree = app
+                .inspected_tree
+                .as_ref()
+                .expect("dropped image should inspect on ToS");
+            let root = &tree.nodes[tree.root as usize];
+            let bytes = match &root.kind {
+                subverse_core::UiKind::Image {
+                    preview_bytes: Some(ref b),
+                    ..
+                } => b.clone(),
+                other => panic!("expected UiKind::Image with preview_bytes, got {other:?}"),
+            };
+            assert!(!bytes.is_empty());
+
+            let (h1, dims1) = ui_tree::cached_image_for_bytes(&bytes).expect("cached image 1");
+            let (h2, dims2) = ui_tree::cached_image_for_bytes(&bytes).expect("cached image 2");
+            assert_eq!(dims1, (24, 24));
+            assert_eq!(dims2, (24, 24));
+            assert_eq!(h1.id(), h2.id(), "cached image handles must reuse GPU id");
+
+            let _ = app.update(Message::UiTreeAction(UiAction::OpenImage {
+                title: "drop_test".to_string(),
+                bytes,
+            }));
+            assert!(app.lightbox.is_some());
+            {
+                let _modal_view = app.view();
+            }
+
+            let _ = app.update(Message::CloseLightbox);
+            assert!(app.lightbox.is_none());
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

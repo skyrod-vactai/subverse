@@ -1,10 +1,57 @@
 use crate::theme::{
-    card_box, chip_box, primary_button, subtle_button, txt as text, Palette, EMOJI_FONT,
+    card_box, chip_box, primary_button, subtle_button, txt as text, with_tooltip, Palette,
+    EMOJI_FONT,
 };
 use iced::widget::{button, column, container, horizontal_space, image, row, scrollable};
 use iced::{Alignment, ContentFit, Element, Font, Length};
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::{Mutex, OnceLock};
 use subverse_core::{CollectionMode, UiKind, UiNode, UiTree};
+
+#[derive(Clone)]
+struct CachedImage {
+    handle: image::Handle,
+    dimensions: (u32, u32),
+}
+
+static IMAGE_CACHE: OnceLock<Mutex<HashMap<u64, Option<CachedImage>>>> = OnceLock::new();
+
+/// Decodes dimensions once and caches an `iced::widget::image::Handle` keyed by `(len, bytes)`
+/// so `view()` frames reuse the same GPU texture ID without reallocating or re-decoding.
+pub fn cached_image_for_bytes(bytes: &[u8]) -> Option<(image::Handle, (u32, u32))> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.len().hash(&mut hasher);
+    bytes.hash(&mut hasher);
+    let key = hasher.finish();
+
+    let cache = IMAGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.get(&key) {
+            return entry.as_ref().map(|c| (c.handle.clone(), c.dimensions));
+        }
+    }
+
+    let decoded = ::image::io::Reader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok())
+        .map(|dimensions| CachedImage {
+            handle: image::Handle::from_bytes(bytes.to_vec()),
+            dimensions,
+        });
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(key, decoded.clone());
+    }
+    decoded.map(|c| (c.handle, c.dimensions))
+}
 
 #[derive(Debug, Clone)]
 pub enum UiAction {
@@ -12,6 +59,7 @@ pub enum UiAction {
     LoadSnippet(String),
     PayInvoice(String),
     SetCollectionMode { node_id: u32, mode: CollectionMode },
+    OpenImage { title: String, bytes: Vec<u8> },
 }
 
 pub fn render_ui_tree<'a>(
@@ -21,7 +69,7 @@ pub fn render_ui_tree<'a>(
 ) -> Element<'a, UiAction> {
     let root_idx = tree.root as usize;
     if let Some(root_node) = tree.nodes.get(root_idx) {
-        render_ui_node(tree, root_node, mode_overrides, dark)
+        render_ui_node(tree, root_node, mode_overrides, dark, false)
     } else {
         text("Empty value").size(13).into()
     }
@@ -32,6 +80,7 @@ fn render_ui_node<'a>(
     node: &'a UiNode,
     mode_overrides: &'a HashMap<u32, CollectionMode>,
     dark: bool,
+    in_grid: bool,
 ) -> Element<'a, UiAction> {
     let p = Palette::for_theme(dark);
     let highlighted = node.on_stack || node.sealed_in_tos_stream;
@@ -140,18 +189,6 @@ fn render_ui_node<'a>(
             ..
         } => {
             let mut body = column![].spacing(8);
-            if let Some(bytes) = preview_bytes {
-                if !bytes.is_empty() {
-                    let handle = image::Handle::from_bytes(bytes.clone());
-                    body = body.push(
-                        image(handle)
-                            .width(Length::Fill)
-                            .height(Length::Fixed(140.0))
-                            .content_fit(ContentFit::Cover),
-                    );
-                }
-            }
-
             let mut meta_parts: Vec<String> = Vec::new();
             if let Some(a) = author {
                 if !a.is_empty() {
@@ -161,6 +198,64 @@ fn render_ui_node<'a>(
             if let Some(sz) = size_bytes {
                 meta_parts.push(format_bytes(*sz));
             }
+
+            if let Some((bytes, (handle, (w, h)))) = preview_bytes
+                .as_deref()
+                .and_then(|b| cached_image_for_bytes(b).map(|c| (b, c)))
+            {
+                if w > 0 && h > 0 {
+                    meta_parts.push(format!("{w}×{h}"));
+                }
+                let display_h = if in_grid {
+                    170.0
+                } else if w < 64 && h < 64 {
+                    140.0
+                } else {
+                    (340.0 * (h as f32 / w.max(1) as f32)).clamp(140.0, 280.0)
+                };
+                let img_frame = container(
+                    image(handle)
+                        .width(Length::Fill)
+                        .height(Length::Fixed(display_h))
+                        .content_fit(ContentFit::Contain),
+                )
+                .padding(4)
+                .width(Length::Fill)
+                .style(chip_box(dark, 8.0));
+
+                body = body.push(with_tooltip(
+                    button(img_frame)
+                        .padding(0)
+                        .width(Length::Fill)
+                        .style(subtle_button(dark, false, 8.0))
+                        .on_press(UiAction::OpenImage {
+                            title: alt.clone(),
+                            bytes: bytes.to_vec(),
+                        }),
+                    "Click to view full size (pan & zoom)",
+                    dark,
+                ));
+            } else {
+                let (icon, status_msg) = if !reshare_allowed {
+                    ("🔒", "Encrypted image (key withheld)")
+                } else {
+                    ("⏳", "Syncing image stream…")
+                };
+                body = body.push(
+                    container(
+                        row![
+                            text(icon).size(16).font(EMOJI_FONT),
+                            text(status_msg).size(12).color(p.text_muted),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([12, 14])
+                    .width(Length::Fill)
+                    .style(chip_box(dark, 8.0)),
+                );
+            }
+
             if !reshare_allowed {
                 meta_parts.push("🔒 Eyes-only".to_string());
             }
@@ -175,8 +270,8 @@ fn render_ui_node<'a>(
                 info_col,
                 horizontal_space()
             ]
-                .spacing(8)
-                .align_y(Alignment::Center);
+            .spacing(8)
+            .align_y(Alignment::Center);
 
             if let Some(ref h) = node.item_handle {
                 footer = footer.push(plus_stack_button(
@@ -240,7 +335,7 @@ fn render_ui_node<'a>(
             let inner = tree
                 .nodes
                 .get(*content_node as usize)
-                .map(|n| render_ui_node(tree, n, mode_overrides, dark))
+                .map(|n| render_ui_node(tree, n, mode_overrides, dark, false))
                 .unwrap_or_else(|| text("").into());
 
             let mut col = column![].spacing(4);
@@ -335,13 +430,8 @@ fn render_ui_node<'a>(
             for sub in substreams {
                 let mut item_row = row![].spacing(8).align_y(Alignment::Center);
                 if let Some(ref bytes) = sub.preview_bytes {
-                    if !bytes.is_empty() {
-                        item_row = item_row.push(
-                            image(image::Handle::from_bytes(bytes.clone()))
-                                .width(Length::Fixed(38.0))
-                                .height(Length::Fixed(38.0))
-                                .content_fit(ContentFit::Cover),
-                        );
+                    if let Some(thumb) = clickable_thumbnail(bytes, sub.title.clone(), 52.0, dark) {
+                        item_row = item_row.push(thumb);
                     }
                 }
                 let mut meta = format!("By {}", sub.author);
@@ -440,16 +530,13 @@ fn render_ui_node<'a>(
             if let Some(m_idx) = metric_or_media_node(*media_node, tree) {
                 if let UiKind::Image {
                     preview_bytes: Some(ref bytes),
+                    ref alt,
                     ..
                 } = m_idx.kind
                 {
-                    if !bytes.is_empty() {
-                        top_left = top_left.push(
-                            image(image::Handle::from_bytes(bytes.clone()))
-                                .width(Length::Fixed(44.0))
-                                .height(Length::Fixed(44.0))
-                                .content_fit(ContentFit::Cover),
-                        );
+                    let modal_title = title.clone().unwrap_or_else(|| alt.clone());
+                    if let Some(thumb) = clickable_thumbnail(bytes, modal_title, 52.0, dark) {
+                        top_left = top_left.push(thumb);
                     }
                 }
             }
@@ -479,7 +566,7 @@ fn render_ui_node<'a>(
 
             let mut top_right = row![].spacing(8).align_y(Alignment::Center);
             if let Some(metric) = metric_or_media_node(*metric_node, tree) {
-                top_right = top_right.push(render_ui_node(tree, metric, mode_overrides, dark));
+                top_right = top_right.push(render_ui_node(tree, metric, mode_overrides, dark, false));
             }
             if let Some(ref h) = node.item_handle {
                 top_right = top_right.push(plus_stack_button(
@@ -509,7 +596,7 @@ fn render_ui_node<'a>(
                                         .size(11)
                                         .font(Font::MONOSPACE)
                                         .color(p.text_muted),
-                                    render_ui_node(tree, val_node, mode_overrides, dark),
+                                    render_ui_node(tree, val_node, mode_overrides, dark, false),
                                 ]
                                 .spacing(3),
                             );
@@ -638,8 +725,14 @@ fn render_ui_node<'a>(
                         for child_id in pair {
                             if let Some(child_node) = tree.nodes.get(*child_id as usize) {
                                 r = r.push(
-                                    container(render_ui_node(tree, child_node, mode_overrides, dark))
-                                        .width(Length::FillPortion(1)),
+                                    container(render_ui_node(
+                                        tree,
+                                        child_node,
+                                        mode_overrides,
+                                        dark,
+                                        true,
+                                    ))
+                                    .width(Length::FillPortion(1)),
                                 );
                             }
                         }
@@ -667,6 +760,7 @@ fn render_ui_node<'a>(
                                     child_node,
                                     mode_overrides,
                                     dark,
+                                    false,
                                 ));
                             }
                         }
@@ -790,6 +884,31 @@ fn render_comparison_table<'a>(
     .width(Length::Fill)
     .style(card_box(dark, false, 10.0))
     .into()
+}
+
+fn clickable_thumbnail<'a>(
+    bytes: &[u8],
+    title: String,
+    size_px: f32,
+    dark: bool,
+) -> Option<Element<'a, UiAction>> {
+    let (handle, _dims) = cached_image_for_bytes(bytes)?;
+    Some(with_tooltip(
+        button(
+            image(handle)
+                .width(Length::Fixed(size_px))
+                .height(Length::Fixed(size_px))
+                .content_fit(ContentFit::Cover),
+        )
+        .padding(0)
+        .style(subtle_button(dark, false, 6.0))
+        .on_press(UiAction::OpenImage {
+            title,
+            bytes: bytes.to_vec(),
+        }),
+        "Click to view full size (pan & zoom)",
+        dark,
+    ))
 }
 
 fn plus_stack_button<'a>(
