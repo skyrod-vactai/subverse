@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -316,6 +317,69 @@ fun UiNodeView(
                             sealedInStream = false,
                             onClick = { onTapHandle(handle) }
                         )
+                    }
+                }
+            }
+        }
+
+        is UiKind.Message -> {
+            Row(
+                modifier = modifier.fillMaxWidth(),
+                horizontalArrangement = if (k.isOwn) Arrangement.End else Arrangement.Start
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (k.isOwn) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surface
+                    },
+                    contentColor = if (k.isOwn) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                    tonalElevation = if (k.isOwn) 0.dp else 1.dp,
+                    border = if (k.isOwn) {
+                        null
+                    } else {
+                        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    },
+                    modifier = Modifier.widthIn(max = 340.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (!k.isOwn && k.authorName.isNotBlank()) {
+                            Text(
+                                text = k.authorName,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        val contentIdx = k.contentNode.toInt()
+                        if (contentIdx in tree.nodes.indices) {
+                            UiNodeView(
+                                tree = tree,
+                                node = tree.nodes[contentIdx],
+                                onTapHandle = onTapHandle,
+                                onPayInvoice = onPayInvoice
+                            )
+                        }
+                        if (k.sentAtDisplay.isNotBlank()) {
+                            Text(
+                                text = k.sentAtDisplay,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (k.isOwn) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f)
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.align(Alignment.End)
+                            )
+                        }
                     }
                 }
             }

@@ -282,13 +282,14 @@ fun StackWorkbenchDock(
     inspectedTree: UiTree?,
     suggestedWords: List<SuggestedWord>,
     isWorkspace: Boolean,
+    hasLocalInput: Boolean = true,
     isKcatsMode: Boolean,
     composerText: String,
-    chatTitle: String,
+    weaveTitle: String,
     onDockTopYChanged: (Float) -> Unit,
     onPillDragUpdate: (StackPill?, Offset?) -> Unit,
     onPillDropAtRoot: (Int, Offset) -> Unit,
-    onSendSlotToChat: (Int) -> Unit,
+    onSendSlotToWeave: (Int) -> Unit,
     onToggleExpand: () -> Unit,
     onSelectSlot: (Int) -> Unit,
     onDropSlot: (Int) -> Unit,
@@ -304,7 +305,8 @@ fun StackWorkbenchDock(
 ) {
     val accent = MaterialTheme.colorScheme.primary
     val onAccent = MaterialTheme.colorScheme.onPrimary
-    val effectiveKcats = isWorkspace || isKcatsMode
+    val canUseInputDock = !isWorkspace && hasLocalInput
+    val effectiveKcats = !canUseInputDock || isKcatsMode
 
     var editMode by remember { mutableStateOf(false) }
     var movingIdx by remember(pills.size, editMode) { mutableStateOf<Int?>(null) }
@@ -385,9 +387,9 @@ fun StackWorkbenchDock(
                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                                 )
                             }
-                            if (!isWorkspace && pills.any { it.canSendToChat } && !editMode) {
+                            if (canUseInputDock && pills.any { it.canSendToWeave } && !editMode) {
                                 Text(
-                                    text = "Hold & drag ↑ to chat",
+                                    text = "Hold & drag ↑ to send",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -596,10 +598,10 @@ fun StackWorkbenchDock(
                             if (editMode && movingIdx != null) {
                                 val srcIdx = movingIdx!!
                                 val srcPill = pills.getOrNull(srcIdx)
-                                if (!isWorkspace && srcPill?.canSendToChat == true) {
+                                if (canUseInputDock && srcPill?.canSendToWeave == true) {
                                     Surface(
                                         onClick = {
-                                            onSendSlotToChat(srcIdx)
+                                            onSendSlotToWeave(srcIdx)
                                             movingIdx = null
                                         },
                                         shape = RoundedCornerShape(10.dp),
@@ -614,7 +616,7 @@ fun StackWorkbenchDock(
                                         ) {
                                             Icon(
                                                 Icons.Default.ArrowUpward,
-                                                contentDescription = "Send to chat",
+                                                contentDescription = "Send to weave",
                                                 tint = accent,
                                                 modifier = Modifier.size(14.dp)
                                             )
@@ -723,7 +725,7 @@ fun StackWorkbenchDock(
                 HorizontalDivider()
             }
 
-            // Input Composer (REPL-only in Personal Workspace; Chat / kcats toggle in conversations)
+            // Input Composer (REPL-only in Personal Workspace or read-only weaves; Input / kcats toggle when local-input is active)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -731,14 +733,14 @@ fun StackWorkbenchDock(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (isWorkspace) {
+                if (!canUseInputDock) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                     ) {
                         Text(
-                            text = ">_ REPL",
+                            text = if (isWorkspace) ">_ REPL" else ">_ kcats",
                             style = MaterialTheme.typography.labelMedium,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.SemiBold,
@@ -753,7 +755,7 @@ fun StackWorkbenchDock(
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                     ) {
                         Text(
-                            text = if (effectiveKcats) ">_ kcats" else "💬 Chat",
+                            text = if (effectiveKcats) ">_ kcats" else "💬 Input",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)
@@ -775,7 +777,7 @@ fun StackWorkbenchDock(
                     keyboardActions = KeyboardActions(onSend = { onSubmitInput() }),
                     placeholder = {
                         Text(
-                            text = if (effectiveKcats) "Evaluate kcats…" else "Message $chatTitle…",
+                            text = if (effectiveKcats) "Evaluate kcats…" else "Send to $weaveTitle…",
                             style = MaterialTheme.typography.bodySmall
                         )
                     },

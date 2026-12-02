@@ -90,14 +90,14 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.skyrod.subverse.ffi.ConversationSummary
+import org.skyrod.subverse.ffi.WeaveSummary
 import org.skyrod.subverse.ffi.HistoryEntry
 import org.skyrod.subverse.ffi.HostNetworkState
 import org.skyrod.subverse.ffi.PeerMeshStatus
 import org.skyrod.subverse.ffi.StackPill
 import org.skyrod.subverse.ffi.SubverseNode
 import org.skyrod.subverse.ffi.SuggestedWord
-import org.skyrod.subverse.ffi.TimelineMessage
+import org.skyrod.subverse.ffi.WeaveItem
 import org.skyrod.subverse.ffi.UiTree
 import org.skyrod.subverse.ui.PersonaBadgeButton
 import org.skyrod.subverse.ui.ReceptionBarsButton
@@ -369,11 +369,11 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     val scope = rememberCoroutineScope()
     val netState by host.liveNetwork.collectAsState()
 
-    var activeChatId by remember { mutableStateOf<String?>("workspace") }
+    var activeWeaveId by remember { mutableStateOf<String?>("workspace") }
     var refreshTick by remember { mutableIntStateOf(0) }
 
-    var conversations by remember { mutableStateOf<List<ConversationSummary>>(emptyList()) }
-    var messages by remember { mutableStateOf<List<TimelineMessage>>(emptyList()) }
+    var weaves by remember { mutableStateOf<List<WeaveSummary>>(emptyList()) }
+    var weaveItems by remember { mutableStateOf<List<WeaveItem>>(emptyList()) }
     var stackPills by remember { mutableStateOf<List<StackPill>>(emptyList()) }
     var selectedSlot by remember { mutableIntStateOf(0) }
     var stackExpanded by remember { mutableStateOf(false) }
@@ -405,8 +405,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
 
     LaunchedEffect(Unit) {
         SubverseRuntime.shareEvents.collect { arrival ->
-            if (activeChatId == null) {
-                activeChatId = "workspace"
+            if (activeWeaveId == null) {
+                activeWeaveId = "workspace"
             }
             if (arrival.ingestedCount > 0) {
                 stackExpanded = true
@@ -417,11 +417,11 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         }
     }
 
-    LaunchedEffect(activeChatId, selectedSlot, stackExpanded, refreshTick) {
+    LaunchedEffect(activeWeaveId, selectedSlot, stackExpanded, refreshTick) {
         val snapshot = withContext(Dispatchers.IO) {
-            val convs = node.conversations()
-            val cid = activeChatId
-            val msgs = if (cid != null) node.timelineMessages(cid) else emptyList()
+            val weaveList = node.weaves()
+            val wid = activeWeaveId
+            val items = if (wid != null) node.weaveItems(wid) else emptyList()
             val pills = node.stackStrip()
             val safeSlot = selectedSlot.coerceIn(0, (pills.size - 1).coerceAtLeast(0))
             val tree = if (stackExpanded && pills.isNotEmpty()) {
@@ -429,14 +429,14 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             } else {
                 null
             }
-            val words = if (cid != null) node.suggestedWords(cid) else emptyList()
+            val words = if (wid != null) node.suggestedWords(wid) else emptyList()
             val hist = node.commandHistory()
             val addr = node.shippingAddress()
             val mesh = node.peerMeshStatus()
-            RefreshSnapshot(convs, msgs, pills, safeSlot, tree, words, hist, addr, mesh)
+            RefreshSnapshot(weaveList, items, pills, safeSlot, tree, words, hist, addr, mesh)
         }
-        conversations = snapshot.conversations
-        messages = snapshot.messages
+        weaves = snapshot.weaves
+        weaveItems = snapshot.items
         stackPills = snapshot.pills
         selectedSlot = snapshot.safeSlot
         inspectedTree = snapshot.tree
@@ -446,28 +446,29 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         peerMesh = snapshot.peerMesh
     }
 
-    if (activeChatId == null) {
-        InboxScreen(
-            conversations = conversations,
+    if (activeWeaveId == null) {
+        WeavesScreen(
+            weaves = weaves,
             netState = netState,
             peerCount = peerMesh.connectedPeers.size,
-            onOpenChat = { id ->
+            onOpenWeave = { id ->
                 showContactInfo = false
                 errorBanner = null
-                activeChatId = id
+                activeWeaveId = id
             },
             onOpenNetDialog = { showNetDialog = true },
             onOpenPersona = { showPersonaSheet = true }
         )
     } else {
-        val cidNonNull = activeChatId!!
+        val cidNonNull = activeWeaveId!!
         val isWorkspace = cidNonNull == "workspace"
-        val currentSummary = conversations.find { it.chatId == cidNonNull }
+        val currentSummary = weaves.find { it.weaveId == cidNonNull }
+        val hasLocalInput = currentSummary?.hasLocalInput == true
 
         BackHandler {
             draggingPill = null
             dragRootOffset = null
-            activeChatId = null
+            activeWeaveId = null
         }
 
         Box(modifier = Modifier.fillMaxSize()) {
@@ -488,8 +489,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier.weight(1f)
                             ) {
-                                IconButton(onClick = { activeChatId = null }) {
-                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Inbox")
+                                IconButton(onClick = { activeWeaveId = null }) {
+                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Weaves")
                                 }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -509,7 +510,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         }
                                     }
                                     Text(
-                                        text = currentSummary?.displayName ?: cidNonNull,
+                                        text = currentSummary?.title ?: cidNonNull,
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
@@ -522,11 +523,11 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                if (!isWorkspace) {
+                                if (!isWorkspace && hasLocalInput) {
                                     IconButton(
                                         onClick = {
                                             scope.launch(Dispatchers.IO) {
-                                                node.pushChatPipe(cidNonNull)
+                                                node.pushWeavePipe(cidNonNull)
                                                 withContext(Dispatchers.Main) {
                                                     stackExpanded = true
                                                     selectedSlot = 0
@@ -538,7 +539,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                     ) {
                                         Icon(
                                             Icons.AutoMirrored.Filled.ArrowForward,
-                                            contentDescription = "Push Chat Pipe"
+                                            contentDescription = "Push Weave Pipe"
                                         )
                                     }
                                 }
@@ -620,18 +621,19 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         inspectedTree = inspectedTree,
                         suggestedWords = suggestedWords,
                         isWorkspace = isWorkspace,
+                        hasLocalInput = hasLocalInput,
                         isKcatsMode = isKcatsMode,
                         composerText = composerText,
-                        chatTitle = currentSummary?.displayName ?: "",
+                        weaveTitle = currentSummary?.title ?: "",
                         onDockTopYChanged = { y -> dockTopRootY = y },
                         onPillDragUpdate = { pill, rootPos ->
                             draggingPill = pill
                             dragRootOffset = rootPos
                         },
                         onPillDropAtRoot = { slotIdx, rootPos ->
-                            if (!isWorkspace && rootPos.y < dockTopRootY) {
+                            if (!isWorkspace && hasLocalInput && rootPos.y < dockTopRootY) {
                                 scope.launch(Dispatchers.IO) {
-                                    val outcome = node.sendStackSlotToChat(slotIdx.toUInt(), cidNonNull)
+                                    val outcome = node.sendStackSlotToWeave(slotIdx.toUInt(), cidNonNull)
                                     withContext(Dispatchers.Main) {
                                         errorBanner = if (outcome.ok) null else outcome.errorMessage
                                         refreshTick++
@@ -639,10 +641,10 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                 }
                             }
                         },
-                        onSendSlotToChat = { slotIdx ->
-                            if (!isWorkspace) {
+                        onSendSlotToWeave = { slotIdx ->
+                            if (!isWorkspace && hasLocalInput) {
                                 scope.launch(Dispatchers.IO) {
-                                    val outcome = node.sendStackSlotToChat(slotIdx.toUInt(), cidNonNull)
+                                    val outcome = node.sendStackSlotToWeave(slotIdx.toUInt(), cidNonNull)
                                     withContext(Dispatchers.Main) {
                                         errorBanner = if (outcome.ok) null else outcome.errorMessage
                                         refreshTick++
@@ -695,7 +697,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             }
                         },
                         onToggleInputMode = {
-                            if (!isWorkspace) {
+                            if (!isWorkspace && hasLocalInput) {
                                 isKcatsMode = !isKcatsMode
                             }
                         },
@@ -705,14 +707,14 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             if (text.isNotEmpty()) {
                                 composerText = ""
                                 scope.launch(Dispatchers.IO) {
-                                    if (isWorkspace || isKcatsMode) {
+                                    if (isWorkspace || !hasLocalInput || isKcatsMode) {
                                         val outcome = node.evalKcats(cidNonNull, text)
                                         withContext(Dispatchers.Main) {
                                             errorBanner = if (outcome.ok) null else outcome.errorMessage
                                             refreshTick++
                                         }
                                     } else {
-                                        node.sendChatMessage(cidNonNull, text)
+                                        node.sendToWeave(cidNonNull, text)
                                         withContext(Dispatchers.Main) {
                                             errorBanner = null
                                             refreshTick++
@@ -736,14 +738,15 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     )
                 }
             ) { innerPadding ->
-                val hoveringChat = !isWorkspace &&
+                val hoveringWeave = !isWorkspace &&
+                    hasLocalInput &&
                     draggingPill != null &&
                     dragRootOffset != null &&
                     dragRootOffset!!.y < dockTopRootY
 
                 val dropBorderColor = when {
-                    !hoveringChat -> null
-                    draggingPill?.canSendToChat == true -> MaterialTheme.colorScheme.primary
+                    !hoveringWeave -> null
+                    draggingPill?.canSendToWeave == true -> MaterialTheme.colorScheme.primary
                     else -> MaterialTheme.colorScheme.error
                 }
 
@@ -769,9 +772,9 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         contentPadding = PaddingValues(12.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        items(messages, key = { it.id }) { msg ->
-                            TimelineMessageBubble(
-                                message = msg,
+                        items(weaveItems, key = { it.id }) { item ->
+                            UiTreeView(
+                                tree = item.content,
                                 onTapHandle = { h ->
                                     scope.launch(Dispatchers.IO) {
                                         node.tapItemHandle(h)
@@ -783,13 +786,14 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         node.payInvoice(cidNonNull, invId)
                                         withContext(Dispatchers.Main) { refreshTick++ }
                                     }
-                                }
+                                },
+                                modifier = Modifier.fillMaxWidth()
                             )
                         }
                     }
 
-                    if (hoveringChat && draggingPill != null) {
-                        val canSend = draggingPill!!.canSendToChat
+                    if (hoveringWeave && draggingPill != null) {
+                        val canSend = draggingPill!!.canSendToWeave
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = if (canSend) {
@@ -809,9 +813,9 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         ) {
                             Text(
                                 text = if (canSend) {
-                                    "Release to send ${draggingPill!!.summary} to ${currentSummary?.displayName ?: cidNonNull}"
+                                    "Release to send ${draggingPill!!.summary} to ${currentSummary?.title ?: cidNonNull}"
                                 } else {
-                                    "Local pipe (${draggingPill!!.summary}) cannot be sent in conversation"
+                                    "Local pipe (${draggingPill!!.summary}) cannot be sent to weave"
                                 },
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
@@ -979,8 +983,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     }
 
     if (showPersonaSheet) {
-        val cid = activeChatId
-        val currentAnon = conversations.find { it.chatId == cid }?.isAnonymous == true
+        val cid = activeWeaveId
+        val currentAnon = weaves.find { it.weaveId == cid }?.isAnonymous == true
         var editedAddr by remember(shippingAddress) { mutableStateOf(shippingAddress) }
 
         ModalBottomSheet(onDismissRequest = { showPersonaSheet = false }) {
@@ -1074,8 +1078,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
 }
 
 private data class RefreshSnapshot(
-    val conversations: List<ConversationSummary>,
-    val messages: List<TimelineMessage>,
+    val weaves: List<WeaveSummary>,
+    val items: List<WeaveItem>,
     val pills: List<StackPill>,
     val safeSlot: Int,
     val tree: UiTree?,
@@ -1086,11 +1090,11 @@ private data class RefreshSnapshot(
 )
 
 @Composable
-private fun InboxScreen(
-    conversations: List<ConversationSummary>,
+private fun WeavesScreen(
+    weaves: List<WeaveSummary>,
     netState: HostNetworkState,
     peerCount: Int,
-    onOpenChat: (String) -> Unit,
+    onOpenWeave: (String) -> Unit,
     onOpenNetDialog: () -> Unit,
     onOpenPersona: () -> Unit
 ) {
@@ -1104,7 +1108,7 @@ private fun InboxScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Subverse", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    Text("Weaves", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1123,11 +1127,11 @@ private fun InboxScreen(
                 .padding(padding)
                 .background(MaterialTheme.colorScheme.background)
         ) {
-            items(conversations, key = { it.chatId }) { c ->
+            items(weaves, key = { it.weaveId }) { w ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onOpenChat(c.chatId) }
+                        .clickable { onOpenWeave(w.weaveId) }
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -1138,7 +1142,7 @@ private fun InboxScreen(
                         modifier = Modifier.size(44.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Text(c.avatarGlyph, style = MaterialTheme.typography.titleMedium)
+                            Text(w.avatarGlyph, style = MaterialTheme.typography.titleMedium)
                         }
                     }
                     Column(modifier = Modifier.weight(1f)) {
@@ -1146,8 +1150,8 @@ private fun InboxScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text(c.displayName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                            if (c.isAnonymous) {
+                            Text(w.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            if (w.isAnonymous) {
                                 Text(
                                     text = "Anon",
                                     style = MaterialTheme.typography.labelSmall,
@@ -1156,7 +1160,7 @@ private fun InboxScreen(
                             }
                         }
                         Text(
-                            text = c.preview,
+                            text = w.preview,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -1165,61 +1169,6 @@ private fun InboxScreen(
                     }
                 }
                 HorizontalDivider()
-            }
-        }
-    }
-}
-
-@Composable
-private fun TimelineMessageBubble(
-    message: TimelineMessage,
-    onTapHandle: (String) -> Unit,
-    onPayInvoice: (String) -> Unit
-) {
-    if (message.isSystem) {
-        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-            ) {
-                Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                    UiTreeView(
-                        tree = message.content,
-                        onTapHandle = onTapHandle,
-                        onPayInvoice = onPayInvoice
-                    )
-                }
-            }
-        }
-        return
-    }
-
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (message.fromMe) Arrangement.End else Arrangement.Start
-    ) {
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = if (message.fromMe) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-            contentColor = if (message.fromMe) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-            tonalElevation = if (message.fromMe) 0.dp else 1.dp,
-            border = if (message.fromMe) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-            modifier = Modifier.widthIn(max = 360.dp)
-        ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (!message.fromMe && message.senderLabel.isNotBlank()) {
-                    Text(
-                        text = message.senderLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                UiTreeView(
-                    tree = message.content,
-                    onTapHandle = onTapHandle,
-                    onPayInvoice = onPayInvoice
-                )
             }
         }
     }
