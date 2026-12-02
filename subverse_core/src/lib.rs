@@ -55,6 +55,9 @@ const SUBVERSE_MODULE_TEMPLATE: &str = r#"[[local-peer [[spec [🔳 [association
   [contacts [[spec [🔳 [list]]]
              [doc "Queries Person contacts from local GraphStore."]
              [definition [[[p? Person]] [p?] graph-query [[p] 🔍] 🚜 ▶️]]]]
+  [identity [[spec [🔳 [list]]]
+             [doc "Queries SubverseIdentity records from local GraphStore."]
+             [definition [[[i? SubverseIdentity]] [i?] graph-query [[i] 🔍] 🚜 ▶️]]]]
   [schemas [[spec [🔳 [list]]]
             [doc "Lists loaded NodeType schemas in local GraphStore."]
             [definition [[[t? NodeType]] [[name t?.name] [description t?.description] [stream t?.stream_id]] graph-query]]]]
@@ -114,6 +117,7 @@ struct SessionInner {
     peer_assoc: Item,
     peer_id: String,
     device_name: String,
+    public_identity: PublicIdentity,
     outbox_pipe: Option<Item>,
     local_index_pipe: Option<Item>,
     watched_remote_peers: HashSet<String>,
@@ -166,17 +170,29 @@ fn to_power_snapshot(s: &HostPowerState) -> PowerSnapshot {
     }
 }
 
+fn block_on_tokio<F>(fut: F) -> F::Output
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| s.spawn(|| TOKIO_RT.block_on(fut)).join().unwrap())
+    } else {
+        TOKIO_RT.block_on(fut)
+    }
+}
+
 fn eval_with_scoped_db(db_path: &Path, env: Environment) -> Environment {
     static DB_EVAL_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
     let _g = DB_EVAL_LOCK.lock().unwrap();
     std::env::set_var("KCATS_DB", db_path);
-    TOKIO_RT.block_on(axiom::eval(env))
+    block_on_tokio(axiom::eval(env))
 }
 
 fn parse_kcats_literal(code: &str) -> Item {
     let mut tmp = Environment::default();
     if serialize::parse_input(&mut tmp, code.to_string()).is_ok() {
-        let out = TOKIO_RT.block_on(axiom::eval(tmp));
+        let out = block_on_tokio(axiom::eval(tmp));
         if let Some(top) = out.stack.front() {
             return top.clone();
         }
@@ -192,7 +208,7 @@ fn install_subverse_module(mut env: Environment, peer_assoc: &Item) -> Environme
         "dictionary \"{escaped}\" encode inscribe 🔀 🎁 [1️⃣ 🔗] 🎒 [modules] 🔀 update"
     );
     if serialize::parse_input(&mut builder, prog).is_ok() {
-        let mut out = TOKIO_RT.block_on(axiom::eval(builder));
+        let mut out = block_on_tokio(axiom::eval(builder));
         if let Some(top) = out.stack.pop_front() {
             if let Ok(mut dict) =
                 kcats::types::container::dictionary::Dictionary::try_derive(top)
@@ -299,8 +315,7 @@ fn create_populated_stream(
     ])
     .fit();
 
-    let pipe_item = TOKIO_RT
-        .block_on(kcats_p2p::stream_open(peer_assoc.clone(), opts).into_future())
+    let pipe_item = block_on_tokio(kcats_p2p::stream_open(peer_assoc.clone(), opts).into_future())
         .map_err(|e| format!("stream_open failed: {e:?}"))?;
 
     let Item::StreamIn(ref stream_in) = pipe_item else {
@@ -308,8 +323,7 @@ fn create_populated_stream(
     };
 
     for it in items {
-        TOKIO_RT
-            .block_on(stream_in.put(it.clone()).into_future())
+        block_on_tokio(stream_in.put(it.clone()).into_future())
             .map_err(|e| format!("stream put failed: {e:?}"))?;
     }
 
@@ -396,7 +410,7 @@ fn build_image_and_blob_stream(
     let img_item: Item = assoc::Association::derive_iter(pairs).fit();
 
     if let Some(Item::StreamIn(idx_pipe)) = local_index_pipe {
-        let _ = TOKIO_RT.block_on(idx_pipe.put(img_item.clone()).into_future());
+        let _ = block_on_tokio(idx_pipe.put(img_item.clone()).into_future());
     }
 
     Ok(img_item)
@@ -790,15 +804,85 @@ fn seed_demo_chats() -> (
     (order, map, handoff_labels)
 }
 
-#[uniffi::export]
+fn bootstrap_internal_identity(
+    host: &Arc<dyn PlatformHost>,
+    peer_assoc: &Item,
+    clean_dev_name: &str,
+) -> PublicIdentity {
+    let seed_bytes: Vec<u8> = match host.secure_get("root_seed_v1".to_string()) {
+        Some(existing) if existing.len() == 32 => existing,
+        _ => {
+            let mut rng_env = Environment::default();
+            let generated = if serialize::parse_input(&mut rng_env, "32 random".to_string()).is_ok()
+            {
+                let out = block_on_tokio(axiom::eval(rng_env));
+                match out.stack.front() {
+                    Some(Item::Bytes(b)) if b.len() == 32 => b.to_vec(),
+                    _ => Sha256::digest(format!("subverse-fallback-{clean_dev_name}").as_bytes())
+                        .to_vec(),
+                }
+            } else {
+                Sha256::digest(format!("subverse-fallback-{clean_dev_name}").as_bytes()).to_vec()
+            };
+            let _ = host.secure_set("root_seed_v1".to_string(), generated.clone());
+            generated
+        }
+    };
+
+    let mut key_env = Environment::default();
+    key_env.stack.push_front(seed_bytes.clone().fit());
+    let keypair_opt = if serialize::parse_input(&mut key_env, "key".to_string()).is_ok() {
+        let mut out = block_on_tokio(axiom::eval(key_env));
+        out.stack.pop_front()
+    } else {
+        None
+    };
+
+    let display_name = "Alex Mercer".to_string();
+    let handle = "@alex.mercer".to_string();
+    let initials = "AM".to_string();
+    let bio = format!("Subverse Workbench · {clean_dev_name}");
+
+    let mut root_address = hex::encode(&Sha256::digest(&seed_bytes)[..16]);
+
+    if let Some(kp) = keypair_opt {
+        if let Ok(Item::StreamIn(root_stream)) =
+            block_on_tokio(kcats_p2p::root_create(peer_assoc.clone(), kp).into_future())
+        {
+            root_address = root_stream.stream_id.clone();
+            if root_stream.read_items().is_empty() {
+                let ident_item: Item = assoc::Association::derive_iter([
+                    (fit!("type"), fit!("SubverseIdentity")),
+                    (fit!("id"), format!("subverse_{root_address}").fit()),
+                    (fit!("name"), display_name.clone().fit()),
+                    (fit!("display_name"), display_name.clone().fit()),
+                    (fit!("address"), root_address.clone().fit()),
+                    (fit!("status"), fit!("active")),
+                    (fit!("public_profile_stream"), root_address.clone().fit()),
+                ])
+                .fit();
+                let _ = block_on_tokio(root_stream.put(ident_item).into_future());
+            }
+        }
+    }
+
+    PublicIdentity {
+        address: root_address,
+        display_name,
+        handle,
+        initials,
+        bio,
+    }
+}
+
 impl SubverseNode {
-    #[uniffi::constructor]
-    pub fn new(
+    fn init_internal(
         cache_path: String,
         schemas_path: String,
         db_path: String,
         device_name: String,
         host: Arc<dyn PlatformHost>,
+        seed_demos: bool,
     ) -> Arc<Self> {
         let db_path_buf = PathBuf::from(&db_path);
         if let Some(parent) = db_path_buf.parent() {
@@ -829,8 +913,7 @@ impl SubverseNode {
             (fit!("mdns"), true.fit()),
         ])
         .fit();
-        let peer_assoc = TOKIO_RT
-            .block_on(kcats_p2p::peer_start(peer_cfg).into_future())
+        let peer_assoc = block_on_tokio(kcats_p2p::peer_start(peer_cfg).into_future())
             .expect("failed to start libp2p peer");
         let peer_id = extract_assoc_entries(&peer_assoc)
             .and_then(|e| e.get("peer-id").and_then(item_as_str))
@@ -846,6 +929,10 @@ impl SubverseNode {
         } else {
             device_name.trim().to_string()
         };
+
+        // Internal keygen & public root identity bootstrap (no user-facing onboarding required yet)
+        let public_identity = bootstrap_internal_identity(&host, &peer_assoc, &clean_dev_name);
+
         let outbox_meta = assoc::Association::derive_iter([
             (fit!("type"), fit!("StreamMeta")),
             (fit!("title"), format!("{clean_dev_name} Outbox").fit()),
@@ -859,6 +946,7 @@ impl SubverseNode {
                 (fit!("type"), fit!("PeerCard")),
                 (fit!("peer_id"), peer_id.clone().fit()),
                 (fit!("device_name"), clean_dev_name.clone().fit()),
+                (fit!("root_address"), public_identity.address.clone().fit()),
                 (fit!("stream_id"), out_sid.fit()),
                 (fit!("pubkey"), out_pk.fit()),
             ];
@@ -868,7 +956,7 @@ impl SubverseNode {
             let card_item: Item = assoc::Association::derive_iter(card_pairs).fit();
             let card_edn = card_item.emit();
             let dht_key = peer_card_dht_key(&peer_id);
-            let _ = TOKIO_RT.block_on(
+            let _ = block_on_tokio(
                 kcats_p2p::dht_put(
                     peer_assoc.clone(),
                     dht_key.fit(),
@@ -881,15 +969,25 @@ impl SubverseNode {
             None
         };
 
-        // 4. Install Subverse kcats words (`new-stream`, `photos`, `contacts`, `schemas`, `schema`, `peers`, `checkout`)
+        // 4. Install Subverse kcats words
         let env = install_subverse_module(Environment::default(), &peer_assoc);
-        seed_demo_images_if_empty(
-            &db_path_buf,
-            &env,
-            &peer_assoc,
-            local_index_pipe.as_ref(),
-        );
-        let (chat_order, chats, handoff_labels) = seed_demo_chats();
+        let (chat_order, chats, handoff_labels, shipping_address) = if seed_demos {
+            seed_demo_images_if_empty(
+                &db_path_buf,
+                &env,
+                &peer_assoc,
+                local_index_pipe.as_ref(),
+            );
+            let (o, c, h) = seed_demo_chats();
+            (
+                o,
+                c,
+                h,
+                "742 Evergreen Terrace, Springfield, OR 97477".to_string(),
+            )
+        } else {
+            (Vec::new(), HashMap::new(), HashMap::new(), String::new())
+        };
 
         let node = Arc::new(Self {
             db_path: db_path_buf,
@@ -900,6 +998,7 @@ impl SubverseNode {
                 peer_assoc,
                 peer_id,
                 device_name: clean_dev_name,
+                public_identity,
                 outbox_pipe,
                 local_index_pipe,
                 watched_remote_peers: HashSet::new(),
@@ -908,7 +1007,7 @@ impl SubverseNode {
                 chat_order,
                 handoff_labels,
                 jobs: BTreeMap::new(),
-                shipping_address: "742 Evergreen Terrace, Springfield, OR 97477".to_string(),
+                shipping_address,
                 history: Vec::new(),
                 handles: HashMap::new(),
                 next_handle_seq: 1,
@@ -918,6 +1017,89 @@ impl SubverseNode {
 
         spawn_background_mesh_worker(Arc::downgrade(&node));
         node
+    }
+}
+
+impl Drop for SubverseNode {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            for (_name, j_item) in std::mem::take(&mut guard.jobs) {
+                if let Item::Task(t) = j_item {
+                    t.halt();
+                }
+            }
+            let peer_assoc = guard.peer_assoc.clone();
+            TOKIO_RT.spawn(async move {
+                let _ = kcats_p2p::peer_stop(peer_assoc).into_future().await;
+            });
+        }
+    }
+}
+
+#[uniffi::export]
+impl SubverseNode {
+    #[uniffi::constructor]
+    pub fn new(
+        cache_path: String,
+        schemas_path: String,
+        db_path: String,
+        device_name: String,
+        host: Arc<dyn PlatformHost>,
+    ) -> Arc<Self> {
+        Self::init_internal(cache_path, schemas_path, db_path, device_name, host, true)
+    }
+
+    #[uniffi::constructor]
+    pub fn new_clean(
+        cache_path: String,
+        schemas_path: String,
+        db_path: String,
+        device_name: String,
+        host: Arc<dyn PlatformHost>,
+    ) -> Arc<Self> {
+        Self::init_internal(cache_path, schemas_path, db_path, device_name, host, false)
+    }
+
+    pub fn public_identity(&self) -> PublicIdentity {
+        self.inner.lock().unwrap().public_identity.clone()
+    }
+
+    pub fn loaded_schemas(&self) -> Vec<SchemaSummary> {
+        let mut query_env = self.inner.lock().unwrap().env.clone();
+        query_env.stack = Default::default();
+        if serialize::parse_input(&mut query_env, "schemas".to_string()).is_err() {
+            return Vec::new();
+        }
+        let evaluated = eval_with_scoped_db(&self.db_path, query_env);
+        let mut out = Vec::new();
+        if let Some(Item::List(rows)) = evaluated.stack.front() {
+            for row in rows.iter() {
+                if let Some(entries) = extract_assoc_entries(row) {
+                    let name = entries
+                        .get("name")
+                        .and_then(item_as_str)
+                        .unwrap_or_default();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let description = entries
+                        .get("description")
+                        .and_then(item_as_str)
+                        .unwrap_or_default();
+                    let stream_id = entries
+                        .get("stream")
+                        .and_then(item_as_str)
+                        .unwrap_or_default();
+                    out.push(SchemaSummary {
+                        name,
+                        description,
+                        stream_id,
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
     }
 
     pub fn notify_network_changed(&self, state: HostNetworkState) {
@@ -942,8 +1124,7 @@ impl SubverseNode {
                 _ => None,
             })
             .unwrap_or_default();
-        let connected_peers = match TOKIO_RT
-            .block_on(kcats_p2p::peer_peers(peer_assoc).into_future())
+        let connected_peers = match block_on_tokio(kcats_p2p::peer_peers(peer_assoc).into_future())
         {
             Ok(Item::List(l)) => l.iter().filter_map(item_as_str).collect(),
             _ => Vec::new(),
@@ -961,8 +1142,7 @@ impl SubverseNode {
             let guard = self.inner.lock().unwrap();
             (guard.peer_assoc.clone(), guard.env.stack.len() as u32)
         };
-        match TOKIO_RT
-            .block_on(kcats_p2p::peer_relay(peer_assoc, clean.clone().fit()).into_future())
+        match block_on_tokio(kcats_p2p::peer_relay(peer_assoc, clean.clone().fit()).into_future())
         {
             Ok(_) => {
                 self.inner.lock().unwrap().history.push(HistoryEntry {
@@ -989,8 +1169,7 @@ impl SubverseNode {
             let guard = self.inner.lock().unwrap();
             (guard.peer_assoc.clone(), guard.env.stack.len() as u32)
         };
-        match TOKIO_RT
-            .block_on(kcats_p2p::peer_connect(peer_assoc, clean.clone().fit()).into_future())
+        match block_on_tokio(kcats_p2p::peer_connect(peer_assoc, clean.clone().fit()).into_future())
         {
             Ok(_) => {
                 self.inner.lock().unwrap().history.push(HistoryEntry {
@@ -1636,7 +1815,12 @@ impl SubverseNode {
     }
 }
 
-fn publish_to_outbox_stream(out_pipe: &Item, room_tag: &str, sender_name: &str, payload: &Item) {
+async fn publish_to_outbox_stream_async(
+    out_pipe: &Item,
+    room_tag: &str,
+    sender_name: &str,
+    payload: &Item,
+) {
     let Item::StreamIn(ref stream_in) = out_pipe else {
         return;
     };
@@ -1647,7 +1831,16 @@ fn publish_to_outbox_stream(out_pipe: &Item, room_tag: &str, sender_name: &str, 
         (fit!("payload"), payload.clone()),
     ])
     .fit();
-    let _ = TOKIO_RT.block_on(stream_in.put(envelope).into_future());
+    let _ = stream_in.put(envelope).into_future().await;
+}
+
+fn publish_to_outbox_stream(out_pipe: &Item, room_tag: &str, sender_name: &str, payload: &Item) {
+    block_on_tokio(publish_to_outbox_stream_async(
+        out_pipe,
+        room_tag,
+        sender_name,
+        payload,
+    ));
 }
 
 fn append_outbound_item_to_chat(
@@ -1803,7 +1996,8 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                 drained
             };
             for (out_pipe, room_tag, sender_name, wire_item) in async_p2p_pubs {
-                publish_to_outbox_stream(&out_pipe, &room_tag, &sender_name, &wire_item);
+                publish_to_outbox_stream_async(&out_pipe, &room_tag, &sender_name, &wire_item)
+                    .await;
             }
             for cid in async_touched_chats {
                 node.host
@@ -1816,9 +2010,11 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
 
             for remote_pid in to_discover {
                 let key = peer_card_dht_key(&remote_pid);
-                let Ok(Item::Bytes(card_bytes)) = kcats_p2p::dht_get(peer_assoc.clone(), key.fit())
-                    .into_future()
-                    .await
+                let Ok(Ok(Item::Bytes(card_bytes))) = tokio::time::timeout(
+                    Duration::from_millis(600),
+                    kcats_p2p::dht_get(peer_assoc.clone(), key.fit()).into_future(),
+                )
+                .await
                 else {
                     continue;
                 };
@@ -2557,5 +2753,113 @@ END:VCARD\r\n";
         let stop_res = node.eval_kcats("workspace".to_string(), "\"party-bot\" stop".to_string());
         assert!(stop_res.ok);
         assert_eq!(node.stack_strip()[0].summary, "true");
+    }
+
+    #[test]
+    fn clean_desktop_node_has_empty_chats_loaded_schemas_and_persistent_identity() {
+        struct MemKeystoreHost {
+            store: Mutex<HashMap<String, Vec<u8>>>,
+        }
+        impl PlatformHost for MemKeystoreHost {
+            fn network_state(&self) -> HostNetworkState {
+                HostNetworkState {
+                    online: true,
+                    metered: false,
+                    saver: false,
+                    kind: Some("wired".to_string()),
+                }
+            }
+            fn power_state(&self) -> HostPowerState {
+                HostPowerState {
+                    source: "ac".to_string(),
+                    level: None,
+                    charging: true,
+                    saver: false,
+                }
+            }
+            fn secure_get(&self, key: String) -> Option<Vec<u8>> {
+                self.store.lock().unwrap().get(&key).cloned()
+            }
+            fn secure_set(&self, key: String, value: Vec<u8>) -> bool {
+                self.store.lock().unwrap().insert(key, value);
+                true
+            }
+            fn set_multicast_lock(&self, _enabled: bool) {}
+            fn launch_payment_uri(&self, _uri: String) -> bool {
+                true
+            }
+            fn on_event(&self, _event: NodeEvent) {}
+        }
+
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_clean_1 = std::env::temp_dir().join(format!("subverse_clean_1_{unique_ns}.db"));
+        let db_clean_2 = std::env::temp_dir().join(format!("subverse_clean_2_{unique_ns}.db"));
+
+        let shared_host = Arc::new(MemKeystoreHost {
+            store: Mutex::new(HashMap::new()),
+        });
+
+        let node1 = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_clean_1.to_string_lossy().to_string(),
+            "Fedora Workstation".to_string(),
+            shared_host.clone(),
+        );
+
+        // 1. Conversations start completely empty (no demo chats)
+        assert!(
+            node1.conversations().is_empty(),
+            "clean node conversations should start empty"
+        );
+
+        // 2. No demo photos seeded
+        let photos_res = node1.eval_kcats("workspace".to_string(), "photos 📏".to_string());
+        assert!(photos_res.ok);
+        assert_eq!(node1.stack_strip()[0].summary, "0");
+        node1.drop_slot(0);
+
+        // 3. Core graph_node JSON schemas are loaded and inspectable
+        let schemas = node1.loaded_schemas();
+        assert!(
+            schemas.iter().any(|s| s.name == "SubverseIdentity"),
+            "expected SubverseIdentity schema loaded"
+        );
+        assert!(
+            schemas.iter().any(|s| s.name == "Person"),
+            "expected Person schema loaded"
+        );
+
+        // 4. Internal keygen created a root identity stream & SubverseIdentity graph node
+        let ident1 = node1.public_identity();
+        assert!(!ident1.address.is_empty());
+        assert_eq!(ident1.display_name, "Alex Mercer");
+
+        let id_query = node1.eval_kcats("workspace".to_string(), "identity 📏".to_string());
+        assert!(id_query.ok);
+        assert_eq!(
+            node1.stack_strip()[0].summary,
+            "1",
+            "expected 1 SubverseIdentity node in GraphStore"
+        );
+        node1.drop_slot(0);
+
+        // 5. Re-initializing with the same persisted keystore seed yields the exact same Subverse address
+        let node2 = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_clean_2.to_string_lossy().to_string(),
+            "Fedora Workstation".to_string(),
+            shared_host,
+        );
+        assert_eq!(node1.public_identity().address, node2.public_identity().address);
     }
 }

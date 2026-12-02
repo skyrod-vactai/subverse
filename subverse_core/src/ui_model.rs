@@ -207,3 +207,19 @@ pub struct EvalOutcome {
     pub error_message: Option<String>,
     pub stack_depth: u32,
 }
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PublicIdentity {
+    pub address: String,
+    pub display_name: String,
+    pub handle: String,
+    pub initials: String,
+    pub bio: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SchemaSummary {
+    pub name: String,
+    pub description: String,
+    pub stream_id: String,
+}
