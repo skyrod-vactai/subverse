@@ -3736,6 +3736,7 @@ dependencies = [
  "cache",
  "directories",
  "flume",
+ "graph_store",
  "hex",
  "kcats",
  "once_cell",

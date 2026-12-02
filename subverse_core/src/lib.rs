@@ -5,6 +5,10 @@ pub mod vcard;
 pub use ui_model::*;
 
 use cache::cache::Cache;
+use graph_store::{
+    decode_digest_32, derive_stream_capability, dh_keypair_from_seed, dh_shared_secret, encode_b64,
+    hkdf_derive_32, signing_keypair_from_seed,
+};
 use kcats::axiom;
 use kcats::config::PlatformConfig;
 use kcats::derivation::*;
@@ -27,8 +31,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::IntoFuture;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Runtime;
+use tokio::task::AbortHandle;
 
 uniffi::setup_scaffolding!();
 
@@ -64,6 +69,12 @@ const SUBVERSE_MODULE_TEMPLATE: &str = r#"[[local-peer [[spec [🔳 [association
   [identity [[spec [🔳 [list]]]
              [doc "Queries SubverseIdentity records from local GraphStore."]
              [definition [[[i? SubverseIdentity]] [i?] graph-query [[i] 🔍] 🚜 ▶️]]]]
+  [vault [[spec [🔳 [association]]]
+          [doc "Inspects this node's top-level Public Identity and Private Vault stream hierarchy."]
+          [definition [[[_subverse_op "vault"]] association]]]]
+  [weaves-db [[spec [🔳 [list]]]
+              [doc "Queries persisted Weave records from local GraphStore."]
+              [definition [[[w? Weave]] [w?] graph-query [[w] 🔍] 🚜 ▶️]]]]
   [schemas [[spec [🔳 [list]]]
             [doc "Lists loaded NodeType schemas in local GraphStore."]
             [definition [[[t? NodeType]] [[name t?.name] [description t?.description] [stream t?.stream_id]] graph-query]]]]
@@ -116,6 +127,8 @@ pub trait PlatformHost: Send + Sync {
     fn on_event(&self, event: NodeEvent);
 }
 
+const DEFAULT_ROLES: [&str; 4] = ["weaves", "contacts", "media", "settings"];
+
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -132,6 +145,302 @@ fn make_message_item(author_id: &str, author_name: &str, sent_at_ms: i64, conten
         (fit!("content"), content),
     ])
     .fit()
+}
+
+fn extract_bytes_32(item: &Item) -> Option<[u8; 32]> {
+    match item {
+        Item::Bytes(b) => b.as_slice().try_into().ok(),
+        Item::String(s) => decode_digest_32(s.as_str()).ok(),
+        Item::List(l) if l.len() == 32 => {
+            let mut out = [0u8; 32];
+            for (idx, elem) in l.iter().enumerate() {
+                if let Item::Int(v) = elem {
+                    if (0..=255).contains(v) {
+                        out[idx] = *v as u8;
+                        continue;
+                    }
+                }
+                return None;
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StreamReadCap {
+    stream_id: String,
+    pubkey: [u8; 32],
+    key: Option<[u8; 32]>,
+    secret: Option<[u8; 32]>,
+}
+
+impl StreamReadCap {
+    fn from_item(item: &Item) -> Option<Self> {
+        let entries = extract_assoc_entries(item)?;
+        let sid = entries
+            .get("stream_id")
+            .or_else(|| entries.get("id"))
+            .and_then(mapper::resolve_stream_id_field)
+            .filter(|s| !s.is_empty())?;
+        let secret = entries.get("secret").and_then(extract_bytes_32);
+        let key = entries
+            .get("key")
+            .and_then(extract_bytes_32)
+            .or_else(|| secret.map(|sec| derive_stream_capability(&sec).1));
+        let pubkey = entries.get("pubkey").and_then(extract_bytes_32)?;
+        Some(Self {
+            stream_id: sid,
+            pubkey,
+            key,
+            secret,
+        })
+    }
+
+    fn to_item(&self) -> Item {
+        let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("id"), self.stream_id.clone().fit()),
+            (fit!("pubkey"), self.pubkey.to_vec().fit()),
+        ];
+        if let Some(ref k) = self.key {
+            pairs.push((fit!("key"), k.to_vec().fit()));
+        }
+        if let Some(ref s) = self.secret {
+            pairs.push((fit!("secret"), s.to_vec().fit()));
+        }
+        assoc::Association::derive_iter(pairs).fit()
+    }
+
+    fn to_watch_spec(&self, from_seq: u64, share: bool) -> Item {
+        let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("id"), self.stream_id.clone().fit()),
+            (fit!("pubkey"), self.pubkey.to_vec().fit()),
+            (fit!("from-seq"), Item::Int(from_seq as i64)),
+            (fit!("share"), share.fit()),
+        ];
+        if let Some(ref k) = self.key {
+            pairs.push((fit!("key"), k.to_vec().fit()));
+        }
+        if let Some(ref s) = self.secret {
+            pairs.push((fit!("secret"), s.to_vec().fit()));
+        }
+        assoc::Association::derive_iter(pairs).fit()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StreamWriteCap {
+    stream_id: String,
+    pubkey: [u8; 32],
+    key: [u8; 32],
+    secret: [u8; 32],
+    signing_secret: [u8; 32],
+}
+
+impl StreamWriteCap {
+    fn from_item(item: &Item) -> Option<Self> {
+        let entries = extract_assoc_entries(item)?;
+        let secret = entries.get("secret").and_then(extract_bytes_32)?;
+        let (derived_id, derived_key) = derive_stream_capability(&secret);
+        let stream_id = entries
+            .get("stream_id")
+            .or_else(|| entries.get("id"))
+            .and_then(mapper::resolve_stream_id_field)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(derived_id);
+        let key = entries
+            .get("key")
+            .and_then(extract_bytes_32)
+            .unwrap_or(derived_key);
+        let signing_secret = entries
+            .get("signing_secret")
+            .and_then(extract_bytes_32)
+            .or_else(|| {
+                entries
+                    .get("signing-key")
+                    .and_then(|v| extract_assoc_entries(v))
+                    .and_then(|e| e.get("secret").and_then(extract_bytes_32))
+            })?;
+        let (_, derived_pk) = signing_keypair_from_seed(&signing_secret);
+        let pubkey = entries
+            .get("pubkey")
+            .and_then(extract_bytes_32)
+            .unwrap_or(derived_pk);
+        Some(Self {
+            stream_id,
+            pubkey,
+            key,
+            secret,
+            signing_secret,
+        })
+    }
+
+    fn to_read_cap(&self) -> StreamReadCap {
+        StreamReadCap {
+            stream_id: self.stream_id.clone(),
+            pubkey: self.pubkey,
+            key: Some(self.key),
+            secret: Some(self.secret),
+        }
+    }
+
+    fn to_write_item(&self) -> Item {
+        assoc::Association::derive_iter([
+            (fit!("id"), self.stream_id.clone().fit()),
+            (fit!("pubkey"), self.pubkey.to_vec().fit()),
+            (fit!("key"), self.key.to_vec().fit()),
+            (fit!("secret"), self.secret.to_vec().fit()),
+            (fit!("signing_secret"), self.signing_secret.to_vec().fit()),
+        ])
+        .fit()
+    }
+
+    fn to_open_opts(&self) -> Item {
+        let sk_assoc =
+            assoc::Association::derive_iter([(fit!("secret"), self.signing_secret.to_vec().fit())])
+                .fit();
+        assoc::Association::derive_iter([
+            (fit!("id"), self.stream_id.clone().fit()),
+            (fit!("secret"), self.secret.to_vec().fit()),
+            (fit!("signing-key"), sk_assoc),
+            (fit!("encrypted"), true.fit()),
+            (fit!("share"), true.fit()),
+            (fit!("provide"), true.fit()),
+        ])
+        .fit()
+    }
+}
+
+fn derive_write_cap_from_parts(secret: [u8; 32], signing_secret: [u8; 32]) -> StreamWriteCap {
+    let (stream_id, key) = derive_stream_capability(&secret);
+    let (_, pubkey) = signing_keypair_from_seed(&signing_secret);
+    StreamWriteCap {
+        stream_id,
+        pubkey,
+        key,
+        secret,
+        signing_secret,
+    }
+}
+
+fn derive_directed_stream_secret(
+    dh_shared: &[u8; 32],
+    sender_root: &str,
+    recipient_root: &str,
+) -> [u8; 32] {
+    let mut info = Vec::with_capacity(sender_root.len() + recipient_root.len() + 16);
+    info.extend_from_slice(b"pair-v1:");
+    info.extend_from_slice(&(sender_root.len() as u32).to_be_bytes());
+    info.extend_from_slice(sender_root.as_bytes());
+    info.extend_from_slice(&(recipient_root.len() as u32).to_be_bytes());
+    info.extend_from_slice(recipient_root.as_bytes());
+    hkdf_derive_32(dh_shared, b"subverse-rendezvous-secret-v1", &info)
+}
+
+#[derive(Clone)]
+struct NodeKeys {
+    root_seed: [u8; 32],
+    was_fresh_seed: bool,
+    root_sk: [u8; 32],
+    root_pk: [u8; 32],
+    root_id_bytes: [u8; 32],
+    root_address: String,
+    dh_secret: [u8; 32],
+    dh_public: [u8; 32],
+    dh_assoc: Item,
+    author_sk: [u8; 32],
+    author_pk: [u8; 32],
+    vault_cap: StreamWriteCap,
+}
+
+impl NodeKeys {
+    fn from_seed(root_seed: [u8; 32], was_fresh_seed: bool) -> Self {
+        let root_sk_seed = hkdf_derive_32(&root_seed, b"subverse-root-ed25519-v1", b"keypair");
+        let (root_sk, root_pk) = signing_keypair_from_seed(&root_sk_seed);
+
+        let dh_seed = hkdf_derive_32(&root_seed, b"subverse-dh-seed-v1", b"x25519");
+        let (dh_secret, dh_public) = dh_keypair_from_seed(&dh_seed);
+        let dh_assoc = assoc::Association::derive_iter([
+            (fit!("type"), fit!("dh-key")),
+            (fit!("secret"), dh_secret.to_vec().fit()),
+            (fit!("public"), dh_public.to_vec().fit()),
+        ])
+        .fit();
+
+        let author_seed = hkdf_derive_32(&root_seed, b"subverse-author-ed25519-v1", b"signing-key");
+        let (author_sk, author_pk) = signing_keypair_from_seed(&author_seed);
+
+        let vault_secret = hkdf_derive_32(&root_seed, b"subverse-vault-v1", b"stream-secret");
+        let vault_sk_seed = hkdf_derive_32(&root_seed, b"subverse-vault-v1", b"signing-key");
+        let (vault_sk, _) = signing_keypair_from_seed(&vault_sk_seed);
+        let vault_cap = derive_write_cap_from_parts(vault_secret, vault_sk);
+
+        Self {
+            root_seed,
+            was_fresh_seed,
+            root_sk,
+            root_pk,
+            root_id_bytes: [0u8; 32],
+            root_address: String::new(),
+            dh_secret,
+            dh_public,
+            dh_assoc,
+            author_sk,
+            author_pk,
+            vault_cap,
+        }
+    }
+
+    fn derive_role_cap(&self, role: &str) -> StreamWriteCap {
+        let secret = hkdf_derive_32(&self.root_seed, b"subverse-vault-role-v1", role.as_bytes());
+        derive_write_cap_from_parts(secret, self.author_sk)
+    }
+
+    fn derive_group_room_cap(&self, weave_id: &str) -> StreamWriteCap {
+        let secret = hkdf_derive_32(
+            &self.root_seed,
+            b"subverse-group-stream-v1",
+            weave_id.as_bytes(),
+        );
+        derive_write_cap_from_parts(secret, self.author_sk)
+    }
+
+    fn derive_peer_pair_caps(
+        &self,
+        peer_root: &str,
+        peer_dh_pub: &[u8; 32],
+        peer_author_pk: &[u8; 32],
+    ) -> (StreamWriteCap, StreamReadCap) {
+        let shared = dh_shared_secret(&self.dh_secret, peer_dh_pub);
+        let out_sec = derive_directed_stream_secret(&shared, &self.root_address, peer_root);
+        let my_out_cap = derive_write_cap_from_parts(out_sec, self.author_sk);
+
+        let in_sec = derive_directed_stream_secret(&shared, peer_root, &self.root_address);
+        let (in_sid, in_key) = derive_stream_capability(&in_sec);
+        let peer_in_cap = StreamReadCap {
+            stream_id: in_sid,
+            pubkey: *peer_author_pk,
+            key: Some(in_key),
+            secret: Some(in_sec),
+        };
+        (my_out_cap, peer_in_cap)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PeerContactInfo {
+    root_address: String,
+    device_name: String,
+    dh_pubkey: [u8; 32],
+    author_pubkey: [u8; 32],
+    last_seen_ms: i64,
+}
+
+#[derive(Clone, Debug)]
+struct RoomAdvertisement {
+    room_id: String,
+    cap: StreamReadCap,
 }
 
 fn slugify_weave_id(title: &str) -> String {
@@ -159,18 +468,55 @@ fn slugify_weave_id(title: &str) -> String {
 #[derive(Clone)]
 struct WeaveRecord {
     id: String,
+    sent_at: i64,
     item: Item,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WeaveKind {
+    LocalDemo,
+    Peer,
+    Group,
+    Custom,
+}
+
+impl WeaveKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalDemo => "demo",
+            Self::Peer => "peer",
+            Self::Group => "group",
+            Self::Custom => "custom",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "peer" => Self::Peer,
+            "group" => Self::Group,
+            "custom" => Self::Custom,
+            _ => Self::LocalDemo,
+        }
+    }
 }
 
 struct WeaveInstance {
     summary: WeaveSummary,
+    kind: WeaveKind,
+    room_id: Option<String>,
+    peer_root: Option<String>,
+    peer_dh_pub: Option<[u8; 32]>,
+    peer_author_pk: Option<[u8; 32]>,
+    input_caps: Vec<StreamReadCap>,
+    output_caps: Vec<StreamWriteCap>,
+    watched_inputs: HashMap<String, AbortHandle>,
+    seen_msg_ids: HashSet<String>,
+    program_item: Option<Item>,
     program_source: Option<String>,
     items: Vec<WeaveRecord>,
     local_input_pipe: Option<Handoff<Item>>,
     local_input_rx: Option<flume::Receiver<Item>>,
     task_handle: Option<Item>,
-    remote_peer_id: Option<String>,
-    routes_via_outbox: bool,
 }
 
 struct SessionInner {
@@ -179,16 +525,20 @@ struct SessionInner {
     peer_id: String,
     device_name: String,
     public_identity: PublicIdentity,
-    outbox_pipe: Option<Item>,
-    outbox_spec: Option<(String, Vec<u8>, Option<Vec<u8>>)>,
-    local_index_pipe: Option<Item>,
-    watched_remote_peers: HashSet<String>,
+    role_caps: HashMap<String, StreamWriteCap>,
+    recorded_vault_roles: HashSet<String>,
+    watched_system_streams: HashMap<String, AbortHandle>,
+    media_index_pipe: Option<Item>,
+    contacts: HashMap<String, PeerContactInfo>,
+    known_peer_cards: HashMap<String, Vec<RoomAdvertisement>>,
+    peer_card_probe_times: HashMap<String, Instant>,
     last_peer_count: usize,
     weaves: HashMap<String, WeaveInstance>,
     weave_order: Vec<String>,
     handoff_labels: HashMap<usize, String>,
     jobs: BTreeMap<String, Item>,
     shipping_address: String,
+    saved_relays: Vec<String>,
     history: Vec<HistoryEntry>,
     handles: HashMap<String, Item>,
     next_handle_seq: u64,
@@ -209,6 +559,7 @@ pub struct SubverseNode {
     db_path: PathBuf,
     host: Arc<dyn PlatformHost>,
     state_hub: Arc<PlatformStateHub>,
+    keys: NodeKeys,
     inner: Mutex<SessionInner>,
 }
 
@@ -577,6 +928,30 @@ fn serialize_stream_capability(
     Ok(assoc::Association::derive_iter(pairs).fit())
 }
 
+/// Syncs a single stream capability with short bounded retry/backoff when initial DHT/relay lookup has not converged yet.
+async fn sync_stream_spec_with_retry(
+    peer_assoc: &Item,
+    db_path: &Path,
+    sid: &str,
+    spec: Item,
+    skip_if_nonempty: bool,
+) {
+    if skip_if_nonempty && read_stream_with_frontier(db_path, sid).1 > 0 {
+        return;
+    }
+    for attempt in 0..3 {
+        let res = kcats_p2p::stream_sync(peer_assoc.clone(), spec.clone())
+            .into_future()
+            .await;
+        if res.is_ok() && read_stream_with_frontier(db_path, sid).1 > 0 {
+            return;
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_millis(150 * (attempt as u64 + 1))).await;
+        }
+    }
+}
+
 /// Syncs any remote stream capabilities referenced inside `item` into this node's `GraphStore`!
 async fn sync_referenced_streams_recursively(
     peer_assoc: &Item,
@@ -615,7 +990,10 @@ async fn sync_referenced_streams_recursively(
     // 1. Outer `[type Stream]` capability
     if t == "stream" {
         if let (Some(sid), Some(pk)) = (
-            entries.get("id").and_then(mapper::resolve_stream_id_field),
+            entries
+                .get("stream_id")
+                .or_else(|| entries.get("id"))
+                .and_then(mapper::resolve_stream_id_field),
             entries.get("pubkey").cloned(),
         ) {
             let mut spec_pairs: Vec<(assoc::KeyItem, Item)> = vec![
@@ -627,9 +1005,7 @@ async fn sync_referenced_streams_recursively(
                 spec_pairs.push((fit!("key"), k.clone()));
             }
             let spec = assoc::Association::derive_iter(spec_pairs).fit();
-            let _ = kcats_p2p::stream_sync(peer_assoc.clone(), spec)
-                .into_future()
-                .await;
+            sync_stream_spec_with_retry(peer_assoc, db_path, &sid, spec, false).await;
 
             // Recursively sync any blob_stream_id / contact_stream_id inside the newly synced stream items!
             let inner_items = if let Ok(shared) = kcats_db::open_shared_store(db_path) {
@@ -660,7 +1036,7 @@ async fn sync_referenced_streams_recursively(
         entries.get("blob_pubkey").cloned(),
     ) {
         let mut spec_pairs: Vec<(assoc::KeyItem, Item)> = vec![
-            (fit!("id"), blob_sid.fit()),
+            (fit!("id"), blob_sid.clone().fit()),
             (fit!("pubkey"), blob_pk),
             (fit!("timeout-ms"), Item::Int(2500)),
         ];
@@ -668,9 +1044,7 @@ async fn sync_referenced_streams_recursively(
             spec_pairs.push((fit!("key"), k.clone()));
         }
         let spec = assoc::Association::derive_iter(spec_pairs).fit();
-        let _ = kcats_p2p::stream_sync(peer_assoc.clone(), spec)
-            .into_future()
-            .await;
+        sync_stream_spec_with_retry(peer_assoc, db_path, &blob_sid, spec, true).await;
     }
 
     // 3. `Person` decomposed `contact_stream_id`
@@ -681,7 +1055,7 @@ async fn sync_referenced_streams_recursively(
         entries.get("contact_pubkey").cloned(),
     ) {
         let mut spec_pairs: Vec<(assoc::KeyItem, Item)> = vec![
-            (fit!("id"), c_sid.fit()),
+            (fit!("id"), c_sid.clone().fit()),
             (fit!("pubkey"), c_pk),
             (fit!("timeout-ms"), Item::Int(2500)),
         ];
@@ -689,64 +1063,513 @@ async fn sync_referenced_streams_recursively(
             spec_pairs.push((fit!("key"), k.clone()));
         }
         let spec = assoc::Association::derive_iter(spec_pairs).fit();
-        let _ = kcats_p2p::stream_sync(peer_assoc.clone(), spec)
-            .into_future()
-            .await;
+        sync_stream_spec_with_retry(peer_assoc, db_path, &c_sid, spec, false).await;
     }
 }
 
-fn seed_demo_weaves(
-    root_address: &str,
-) -> (
-    Vec<String>,
-    HashMap<String, WeaveInstance>,
-    HashMap<usize, String>,
-) {
-    let order = vec![
-        "workspace".to_string(),
-        "party".to_string(),
-        "llm".to_string(),
-        "shoes".to_string(),
+fn default_chat_weaver_program() -> Item {
+    serialize::parse(
+        "[[✅] [🗑️ 👥 [inputs] 🔍 [📤] 🚜 ▶️ [display] 🔍 🔀 [📮] 🪜 ▶️ 🗑️] ⏳ ▶️]".to_string(),
+    )
+    .ok()
+    .and_then(|mut l| l.pop_front())
+    .unwrap_or_default()
+}
+
+fn contains_ephemeral_item(item: &Item) -> bool {
+    if is_non_stream_pipe(item) {
+        return true;
+    }
+    match item {
+        Item::List(l) => l.iter().any(contains_ephemeral_item),
+        Item::Program(p) => List::derive((**p).clone()).iter().any(contains_ephemeral_item),
+        Item::Assoc(a) => a.iter().any(|(_, v)| contains_ephemeral_item(v)),
+        _ => false,
+    }
+}
+
+fn register_read_cap_in_store(db_path: &Path, cap: &StreamReadCap) -> u64 {
+    let Ok(shared) = kcats_db::open_shared_store(db_path) else {
+        return 0;
+    };
+    let mut promoted = 0usize;
+    let frontier = {
+        let Ok(mut store) = shared.lock() else {
+            return 0;
+        };
+        if store
+            .ensure_stream_with_auth(&cap.stream_id, &cap.pubkey, "stream", true, "ed25519", None)
+            .is_err()
+        {
+            return 0;
+        }
+        if cap.key.is_some() || cap.secret.is_some() {
+            let _ = store.put_keyring(&cap.stream_id, None, cap.key.as_ref(), cap.secret.as_ref());
+            if let Some(ref k) = cap.key {
+                promoted = store.unlock_stream(&cap.stream_id, k).unwrap_or(0);
+            }
+        }
+        store.contiguous_readable_seq(&cap.stream_id).unwrap_or(0)
+    };
+    if promoted > 0 {
+        kcats_db::notify_local_stream(db_path, &cap.stream_id);
+    }
+    frontier
+}
+
+fn register_write_cap_in_store(db_path: &Path, cap: &StreamWriteCap) -> u64 {
+    let Ok(shared) = kcats_db::open_shared_store(db_path) else {
+        return 0;
+    };
+    let (frontier, promoted) = {
+        let Ok(mut store) = shared.lock() else {
+            return 0;
+        };
+        if store
+            .ensure_stream_with_auth(&cap.stream_id, &cap.pubkey, "stream", true, "ed25519", None)
+            .is_err()
+        {
+            return 0;
+        }
+        let _ = store.put_keyring(
+            &cap.stream_id,
+            Some(&cap.signing_secret),
+            Some(&cap.key),
+            Some(&cap.secret),
+        );
+        let promoted = store.unlock_stream(&cap.stream_id, &cap.key).unwrap_or(0);
+        let frontier = store.contiguous_readable_seq(&cap.stream_id).unwrap_or(0);
+        (frontier, promoted)
+    };
+    if promoted > 0 {
+        kcats_db::notify_local_stream(db_path, &cap.stream_id);
+    }
+    frontier
+}
+
+fn read_stream_with_frontier(db_path: &Path, stream_id: &str) -> (Vec<Item>, u64) {
+    let Ok(shared) = kcats_db::open_shared_store(db_path) else {
+        return (Vec::new(), 0);
+    };
+    let Ok(store) = shared.lock() else {
+        return (Vec::new(), 0);
+    };
+    let frontier = store.contiguous_readable_seq(stream_id).unwrap_or(0);
+    if frontier == 0 {
+        return (Vec::new(), 0);
+    }
+    let items = kcats_db::read_stream_items_from_store(&store, stream_id);
+    (items, frontier)
+}
+
+fn stream_tree_size_in_store(db_path: &Path, stream_id: &str) -> u64 {
+    let Ok(shared) = kcats_db::open_shared_store(db_path) else {
+        return 0;
+    };
+    let Ok(store) = shared.lock() else {
+        return 0;
+    };
+    store.stream_info(stream_id).map(|i| i.tree_size).unwrap_or(0)
+}
+
+async fn put_items_to_write_stream_async(
+    peer_assoc: &Item,
+    cap: &StreamWriteCap,
+    items: &[Item],
+) -> Result<(), String> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let pipe_item = kcats_p2p::stream_open(peer_assoc.clone(), cap.to_open_opts())
+        .into_future()
+        .await
+        .map_err(|e| format!("stream_open '{}' failed: {e:?}", cap.stream_id))?;
+    let Item::StreamIn(stream_in) = pipe_item else {
+        return Err("expected StreamIn pipe".to_string());
+    };
+    for it in items {
+        stream_in
+            .put(it.clone())
+            .into_future()
+            .await
+            .map_err(|e| format!("stream put '{}' failed: {e:?}", cap.stream_id))?;
+    }
+    Ok(())
+}
+
+async fn flush_pending_writes_async(peer_assoc: &Item, writes: Vec<(StreamWriteCap, Vec<Item>)>) {
+    for (cap, items) in writes {
+        if let Err(e) = put_items_to_write_stream_async(peer_assoc, &cap, &items).await {
+            eprintln!("SUBVERSE STREAM WRITE ERR: {e}");
+        }
+    }
+}
+
+fn flush_pending_writes_sync(peer_assoc: &Item, writes: Vec<(StreamWriteCap, Vec<Item>)>) {
+    if writes.is_empty() {
+        return;
+    }
+    block_on_tokio(flush_pending_writes_async(peer_assoc, writes));
+}
+
+fn build_vault_stream_item(role: &str, cap: &StreamWriteCap) -> Item {
+    assoc::Association::derive_iter([
+        (fit!("type"), fit!("VaultStream")),
+        (fit!("id"), format!("vault_role_{role}").fit()),
+        (fit!("name"), role.to_string().fit()),
+        (fit!("role"), role.to_string().fit()),
+        (fit!("stream_id"), cap.stream_id.clone().fit()),
+        (fit!("pubkey"), cap.pubkey.to_vec().fit()),
+        (fit!("key"), cap.key.to_vec().fit()),
+        (fit!("secret"), cap.secret.to_vec().fit()),
+        (fit!("signing_secret"), cap.signing_secret.to_vec().fit()),
+    ])
+    .fit()
+}
+
+fn build_settings_item(shipping_address: &str, saved_relays: &[String]) -> Item {
+    let relay_list: List = saved_relays.iter().map(|r| r.clone().fit()).collect();
+    assoc::Association::derive_iter([
+        (fit!("type"), fit!("NodeSettings")),
+        (fit!("id"), fit!("settings_main")),
+        (fit!("name"), fit!("Settings")),
+        (fit!("shipping_address"), shipping_address.to_string().fit()),
+        (fit!("relays"), relay_list.fit()),
+    ])
+    .fit()
+}
+
+fn build_peer_contact_item(c: &PeerContactInfo) -> Item {
+    assoc::Association::derive_iter([
+        (fit!("type"), fit!("PeerContact")),
+        (fit!("id"), format!("peer_contact_{}", c.root_address).fit()),
+        (fit!("name"), c.device_name.clone().fit()),
+        (fit!("root_address"), c.root_address.clone().fit()),
+        (fit!("device_name"), c.device_name.clone().fit()),
+        (fit!("dh_pubkey"), c.dh_pubkey.to_vec().fit()),
+        (fit!("author_pubkey"), c.author_pubkey.to_vec().fit()),
+        (fit!("last_seen_ms"), Item::Int(c.last_seen_ms)),
+    ])
+    .fit()
+}
+
+fn build_weave_spec_item(
+    summary: &WeaveSummary,
+    kind: WeaveKind,
+    room_id: Option<&str>,
+    peer_root: Option<&str>,
+    peer_dh_pub: Option<&[u8; 32]>,
+    peer_author_pk: Option<&[u8; 32]>,
+    input_caps: &[StreamReadCap],
+    output_caps: &[StreamWriteCap],
+    program_item: Option<&Item>,
+) -> Item {
+    let inputs_list: List = input_caps.iter().map(StreamReadCap::to_item).collect();
+    let outputs_list: List = output_caps.iter().map(StreamWriteCap::to_write_item).collect();
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("type"), fit!("Weave")),
+        (fit!("id"), summary.weave_id.clone().fit()),
+        (fit!("name"), summary.title.clone().fit()),
+        (fit!("title"), summary.title.clone().fit()),
+        (fit!("icon"), summary.avatar_glyph.clone().fit()),
+        (fit!("status"), fit!("active")),
+        (fit!("weave_kind"), kind.as_str().to_string().fit()),
+        (fit!("local-input?"), summary.has_local_input.fit()),
+        (fit!("anonymous?"), summary.is_anonymous.fit()),
+        (fit!("provenance"), summary.provenance.clone().fit()),
+        (fit!("inputs"), inputs_list.fit()),
+        (fit!("outputs"), outputs_list.fit()),
+        (
+            fit!("program"),
+            program_item
+                .cloned()
+                .unwrap_or_else(default_chat_weaver_program),
+        ),
     ];
-    let mut map = HashMap::new();
-    let mut handoff_labels = HashMap::new();
+    if let Some(rid) = room_id {
+        pairs.push((fit!("room_id"), rid.to_string().fit()));
+    }
+    if let Some(pr) = peer_root {
+        pairs.push((fit!("peer_root"), pr.to_string().fit()));
+    }
+    if let Some(dh) = peer_dh_pub {
+        pairs.push((fit!("peer_dh_pub"), dh.to_vec().fit()));
+    }
+    if let Some(pk) = peer_author_pk {
+        pairs.push((fit!("peer_author_pk"), pk.to_vec().fit()));
+    }
+    assoc::Association::derive_iter(pairs).fit()
+}
+
+fn build_weave_spec_from_instance(w: &WeaveInstance) -> Item {
+    build_weave_spec_item(
+        &w.summary,
+        w.kind,
+        w.room_id.as_deref(),
+        w.peer_root.as_deref(),
+        w.peer_dh_pub.as_ref(),
+        w.peer_author_pk.as_ref(),
+        &w.input_caps,
+        &w.output_caps,
+        w.program_item.as_ref(),
+    )
+}
+
+fn queue_role_write(
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    role: &str,
+    item: Item,
+    writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+) {
+    let cap = guard
+        .role_caps
+        .entry(role.to_string())
+        .or_insert_with(|| keys.derive_role_cap(role))
+        .clone();
+    if guard.recorded_vault_roles.insert(role.to_string()) {
+        writes.push((
+            keys.vault_cap.clone(),
+            vec![build_vault_stream_item(role, &cap)],
+        ));
+    }
+    writes.push((cap, vec![item]));
+}
+
+fn queue_weave_persist(
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    weave_id: &str,
+    writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+) {
+    let Some(w) = guard.weaves.get(weave_id) else {
+        return;
+    };
+    if w.kind == WeaveKind::LocalDemo {
+        return;
+    }
+    if w.kind == WeaveKind::Custom && w.program_item.as_ref().is_some_and(contains_ephemeral_item) {
+        return;
+    }
+    let spec_item = build_weave_spec_from_instance(w);
+    queue_role_write(keys, guard, "weaves", spec_item, writes);
+}
+
+fn parse_room_slug(raw_room: &str) -> (String, String, String) {
+    let trimmed = raw_room.trim();
+    if trimmed.eq_ignore_ascii_case("party") || trimmed.eq_ignore_ascii_case("saturday party") {
+        (
+            "party".to_string(),
+            "Saturday Party".to_string(),
+            "🎉".to_string(),
+        )
+    } else {
+        let slug = trimmed.strip_prefix("room:").unwrap_or(trimmed);
+        (
+            format!("room:{slug}"),
+            format!("#{slug}"),
+            "👥".to_string(),
+        )
+    }
+}
+
+fn build_peer_card_item(keys: &NodeKeys, guard: &SessionInner) -> Item {
+    let mut room_entries: Vec<Item> = Vec::new();
+    for wid in &guard.weave_order {
+        let Some(w) = guard.weaves.get(wid) else {
+            continue;
+        };
+        if w.kind != WeaveKind::Group {
+            continue;
+        }
+        let Some(out_cap) = w.output_caps.first() else {
+            continue;
+        };
+        let room_id = w.room_id.clone().unwrap_or_else(|| wid.clone());
+        room_entries.push(
+            assoc::Association::derive_iter([
+                (fit!("room_id"), room_id.fit()),
+                (fit!("id"), out_cap.stream_id.clone().fit()),
+                (fit!("stream_id"), out_cap.stream_id.clone().fit()),
+                (fit!("pubkey"), out_cap.pubkey.to_vec().fit()),
+                (fit!("key"), out_cap.key.to_vec().fit()),
+            ])
+            .fit(),
+        );
+    }
+
+    assoc::Association::derive_iter([
+        (fit!("type"), fit!("PeerCard")),
+        (fit!("peer_id"), guard.peer_id.clone().fit()),
+        (fit!("device_name"), guard.device_name.clone().fit()),
+        (fit!("root_address"), keys.root_address.clone().fit()),
+        (fit!("dh_pubkey"), keys.dh_public.to_vec().fit()),
+        (fit!("author_pubkey"), keys.author_pk.to_vec().fit()),
+        (fit!("rooms"), List::derive_iter(room_entries).fit()),
+    ])
+    .fit()
+}
+
+async fn publish_peer_card_async(peer_assoc: &Item, dht_key: Vec<u8>, card_item: Item) {
+    let card_edn = card_item.emit();
+    let _ = kcats_p2p::dht_put(
+        peer_assoc.clone(),
+        dht_key.fit(),
+        card_edn.into_bytes().fit(),
+    )
+    .into_future()
+    .await;
+}
+
+fn parse_message_from_stream_item(
+    ev_item: &Item,
+    stream_id: &str,
+    fallback_seq: usize,
+) -> Option<(String, i64, Item)> {
+    let entries = extract_assoc_entries(ev_item)?;
+    let t = entries
+        .get("type")
+        .and_then(item_as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    if t != "message" && t != "chatmessage" {
+        return None;
+    }
+    let msg_id = entries
+        .get("id")
+        .and_then(item_as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{stream_id}:{fallback_seq}"));
+    let sent_at = entries
+        .get("sent_at")
+        .and_then(mapper::item_as_i64)
+        .unwrap_or_else(now_epoch_ms);
+    Some((msg_id, sent_at, ev_item.clone()))
+}
+
+fn insert_weave_record_ordered(db_path: &Path, w: &mut WeaveInstance, rec_id: String, sent_at: i64, msg_item: Item) -> bool {
+    if !w.seen_msg_ids.insert(rec_id.clone()) {
+        return false;
+    }
+    let preview = preview_summary_for_item(db_path, &msg_item);
+    let rec = WeaveRecord {
+        id: rec_id,
+        sent_at,
+        item: msg_item,
+    };
+    if w.items.last().is_none_or(|last| sent_at >= last.sent_at) {
+        w.items.push(rec);
+    } else {
+        let pos = w.items.partition_point(|existing| existing.sent_at <= sent_at);
+        w.items.insert(pos, rec);
+    }
+    if let Some(last) = w.items.last() {
+        let last_preview = preview_summary_for_item(db_path, &last.item);
+        w.preview_update(&last_preview);
+    } else {
+        w.preview_update(&preview);
+    }
+    true
+}
+
+/// Synchronously registers every input cap in `GraphStore` and hydrates all contiguous sealed messages `[0..frontier)`.
+/// Returns `(cap, frontier)` pairs for any input stream not yet watched.
+fn hydrate_weave_inputs_sync(db_path: &Path, w: &mut WeaveInstance) -> Vec<(StreamReadCap, u64)> {
+    if w.kind == WeaveKind::Custom || w.kind == WeaveKind::LocalDemo {
+        return Vec::new();
+    }
+    let caps = w.input_caps.clone();
+    let mut to_watch = Vec::new();
+    for cap in caps {
+        let _ = register_read_cap_in_store(db_path, &cap);
+        let (items, frontier) = read_stream_with_frontier(db_path, &cap.stream_id);
+        for (idx, item) in items.iter().enumerate() {
+            if let Some((msg_id, sent_at, msg_item)) =
+                parse_message_from_stream_item(item, &cap.stream_id, idx)
+            {
+                if w.seen_msg_ids.insert(msg_id.clone()) {
+                    w.items.push(WeaveRecord {
+                        id: msg_id,
+                        sent_at,
+                        item: msg_item,
+                    });
+                }
+            }
+        }
+        if !w.watched_inputs.contains_key(&cap.stream_id) {
+            to_watch.push((cap, frontier));
+        }
+    }
+    for out_cap in &w.output_caps {
+        let _ = register_write_cap_in_store(db_path, out_cap);
+    }
+    w.items.sort_by_key(|r| r.sent_at);
+    w.summary.source_count = w.input_caps.len().max(1) as u32;
+    w.summary.output_count = w.output_caps.len() as u32;
+    if let Some(last) = w.items.last() {
+        let last_preview = preview_summary_for_item(db_path, &last.item);
+        w.preview_update(&last_preview);
+    }
+    to_watch
+}
+
+fn seed_demo_weaves(
+    db_path: &Path,
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+) -> Vec<(String, StreamReadCap, u64)> {
+    let mut to_watch = Vec::new();
     let base_ts = now_epoch_ms();
 
-    map.insert(
-        "workspace".to_string(),
-        WeaveInstance {
-            summary: WeaveSummary {
-                weave_id: "workspace".to_string(),
-                title: "Personal Workspace".to_string(),
-                avatar_glyph: "🗂️".to_string(),
-                has_local_input: false,
-                is_anonymous: false,
-                provenance: "Private kcats REPL over local subverse.db (schemas loaded)".to_string(),
-                preview: "Try: schemas, \"Image\" schema, photos, contacts, peers".to_string(),
-                source_count: 1,
-                output_count: 0,
-                is_running: false,
+    if !guard.weaves.contains_key("workspace") {
+        guard.weaves.insert(
+            "workspace".to_string(),
+            WeaveInstance {
+                summary: WeaveSummary {
+                    weave_id: "workspace".to_string(),
+                    title: "Personal Workspace".to_string(),
+                    avatar_glyph: "🗂️".to_string(),
+                    has_local_input: false,
+                    is_anonymous: false,
+                    provenance: "Private kcats REPL over local subverse.db (schemas loaded)".to_string(),
+                    preview: "Try: schemas, vault, photos, contacts, peers".to_string(),
+                    source_count: 1,
+                    output_count: 0,
+                    is_running: false,
+                },
+                kind: WeaveKind::LocalDemo,
+                room_id: None,
+                peer_root: None,
+                peer_dh_pub: None,
+                peer_author_pk: None,
+                input_caps: Vec::new(),
+                output_caps: Vec::new(),
+                watched_inputs: HashMap::new(),
+                seen_msg_ids: HashSet::new(),
+                program_item: None,
+                program_source: None,
+                items: vec![WeaveRecord {
+                    id: "w_0".to_string(),
+                    sent_at: base_ts - 200_000,
+                    item: "REPL over subverse.db (schemas loaded). Try `schemas`, `vault`, `photos`, `contacts`, `peers`, or share photos/contacts from Android!"
+                        .to_string()
+                        .fit(),
+                }],
+                local_input_pipe: None,
+                local_input_rx: None,
+                task_handle: None,
             },
-            program_source: None,
-            items: vec![WeaveRecord {
-                id: "w_0".to_string(),
-                item: "REPL over subverse.db (schemas loaded). Try `schemas`, `\"Image\" schema`, `photos`, `contacts`, `peers`, or share photos/contacts from Android!"
-                    .to_string()
-                    .fit(),
-            }],
-            local_input_pipe: None,
-            local_input_rx: None,
-            task_handle: None,
-            remote_peer_id: None,
-            routes_via_outbox: false,
-        },
-    );
+        );
+        guard.weave_order.insert(0, "workspace".to_string());
+    }
 
-    let (party_pipe, party_rx) = Handoff::unbounded_sink();
-    handoff_labels.insert(party_pipe.id, "Saturday Party".to_string());
-    map.insert(
-        "party".to_string(),
-        WeaveInstance {
+    if !guard.weaves.contains_key("party") {
+        let my_party_cap = keys.derive_group_room_cap("party");
+        let _ = register_write_cap_in_store(db_path, &my_party_cap);
+        let (party_pipe, party_rx) = Handoff::unbounded_sink();
+        guard.handoff_labels.insert(party_pipe.id, "Saturday Party".to_string());
+        let mut party = WeaveInstance {
             summary: WeaveSummary {
                 weave_id: "party".to_string(),
                 title: "Saturday Party".to_string(),
@@ -759,13 +1582,24 @@ fn seed_demo_weaves(
                 output_count: 1,
                 is_running: true,
             },
+            kind: WeaveKind::Group,
+            room_id: Some("party".to_string()),
+            peer_root: None,
+            peer_dh_pub: None,
+            peer_author_pk: None,
+            input_caps: vec![my_party_cap.to_read_cap()],
+            output_caps: vec![my_party_cap],
+            watched_inputs: HashMap::new(),
+            seen_msg_ids: ["p_1".to_string(), "p_2".to_string()].into_iter().collect(),
+            program_item: Some(default_chat_weaver_program()),
             program_source: Some(
-                ";; Built-in group chat weave\n;; inputs: [my_stream ...peers]\n;; outputs: [my_stream]\n;; local-input: enabled"
+                ";; Persistent mesh group weave\n;; inputs: [my_room_stream ...peers]\n;; outputs: [my_room_stream]\n;; local-input: enabled"
                     .to_string(),
             ),
             items: vec![
                 WeaveRecord {
                     id: "p_1".to_string(),
+                    sent_at: base_ts - 120_000,
                     item: make_message_item(
                         "demo_alice",
                         "Alice",
@@ -777,6 +1611,7 @@ fn seed_demo_weaves(
                 },
                 WeaveRecord {
                     id: "p_2".to_string(),
+                    sent_at: base_ts - 60_000,
                     item: make_message_item(
                         "demo_charlie",
                         "Charlie",
@@ -790,298 +1625,801 @@ fn seed_demo_weaves(
             local_input_pipe: Some(party_pipe),
             local_input_rx: Some(party_rx),
             task_handle: None,
-            remote_peer_id: None,
-            routes_via_outbox: true,
-        },
-    );
+        };
+        for (cap, frontier) in hydrate_weave_inputs_sync(db_path, &mut party) {
+            to_watch.push(("party".to_string(), cap, frontier));
+        }
+        guard.weaves.insert("party".to_string(), party);
+        if !guard.weave_order.contains(&"party".to_string()) {
+            let pos = if guard.weave_order.first().map(String::as_str) == Some("workspace") {
+                1
+            } else {
+                0
+            };
+            guard.weave_order.insert(pos, "party".to_string());
+        }
+        queue_weave_persist(keys, guard, "party", pending_writes);
+    }
 
-    let llm_prog = parse_kcats_literal(
-        "[[[i? Image [[evening \"Sat Night\"]]]] [i?] graph-query [[i] 🔍] 🚜 ▶️]",
-    );
-    let (llm_pipe, llm_rx) = Handoff::unbounded_sink();
-    handoff_labels.insert(llm_pipe.id, "Local Assistant".to_string());
-    map.insert(
-        "llm".to_string(),
-        WeaveInstance {
-            summary: WeaveSummary {
-                weave_id: "llm".to_string(),
-                title: "Local Assistant".to_string(),
-                avatar_glyph: "🤖".to_string(),
-                has_local_input: true,
-                is_anonymous: false,
-                provenance: "Local Hub Agent · Translates English to kcats".to_string(),
-                preview: "Ask me to write a query or filter quotation".to_string(),
-                source_count: 1,
-                output_count: 1,
-                is_running: true,
+    if !guard.weaves.contains_key("llm") {
+        let llm_prog = parse_kcats_literal(
+            "[[[i? Image [[evening \"Sat Night\"]]]] [i?] graph-query [[i] 🔍] 🚜 ▶️]",
+        );
+        let (llm_pipe, llm_rx) = Handoff::unbounded_sink();
+        guard.handoff_labels.insert(llm_pipe.id, "Local Assistant".to_string());
+        guard.weaves.insert(
+            "llm".to_string(),
+            WeaveInstance {
+                summary: WeaveSummary {
+                    weave_id: "llm".to_string(),
+                    title: "Local Assistant".to_string(),
+                    avatar_glyph: "🤖".to_string(),
+                    has_local_input: true,
+                    is_anonymous: false,
+                    provenance: "Local Hub Agent · Translates English to kcats".to_string(),
+                    preview: "Ask me to write a query or filter quotation".to_string(),
+                    source_count: 1,
+                    output_count: 1,
+                    is_running: true,
+                },
+                kind: WeaveKind::LocalDemo,
+                room_id: None,
+                peer_root: None,
+                peer_dh_pub: None,
+                peer_author_pk: None,
+                input_caps: Vec::new(),
+                output_caps: Vec::new(),
+                watched_inputs: HashMap::new(),
+                seen_msg_ids: HashSet::new(),
+                program_item: None,
+                program_source: Some(
+                    ";; Local Assistant weave\n;; local-input -> query quotation suggestions -> display"
+                        .to_string(),
+                ),
+                items: vec![
+                    WeaveRecord {
+                        id: "l_1".to_string(),
+                        sent_at: base_ts - 90_000,
+                        item: make_message_item(
+                            "agent_llm",
+                            "Assistant",
+                            base_ts - 90_000,
+                            "Ask for a query, tap + to push the quotation onto your stack, then tap ▶️."
+                                .to_string()
+                                .fit(),
+                        ),
+                    },
+                    WeaveRecord {
+                        id: "l_2".to_string(),
+                        sent_at: base_ts - 85_000,
+                        item: make_message_item("agent_llm", "Assistant", base_ts - 85_000, llm_prog),
+                    },
+                ],
+                local_input_pipe: Some(llm_pipe),
+                local_input_rx: Some(llm_rx),
+                task_handle: None,
             },
-            program_source: Some(
-                ";; Local Assistant weave\n;; local-input -> query quotation suggestions -> display"
-                    .to_string(),
-            ),
-            items: vec![
-                WeaveRecord {
-                    id: "l_1".to_string(),
-                    item: make_message_item(
-                        "agent_llm",
-                        "Assistant",
-                        base_ts - 90_000,
-                        "Ask for a query, tap + to push the quotation onto your stack, then tap ▶️."
-                            .to_string()
-                            .fit(),
-                    ),
-                },
-                WeaveRecord {
-                    id: "l_2".to_string(),
-                    item: make_message_item("agent_llm", "Assistant", base_ts - 85_000, llm_prog),
-                },
-            ],
-            local_input_pipe: Some(llm_pipe),
-            local_input_rx: Some(llm_rx),
-            task_handle: None,
-            remote_peer_id: None,
-            routes_via_outbox: false,
-        },
-    );
+        );
+        guard.weave_order.push("llm".to_string());
+    }
 
-    let shoe_catalog = parse_kcats_literal(
-        r#"[[[type Product]
-             [id "shoe_oxford_10"]
-             [name "Cap-Toe Oxford"]
-             [price 180]
-             [description "Hand-welted espresso calfskin dress oxford."]
-             [size 10]
-             [sole "Goodyear Leather"]
-             [photo [[type Image] [stream_id "img_oxford"] [title "Cap-Toe Oxford"]]]]
-            [[type Product]
-             [id "shoe_wingtip_10"]
-             [name "Wingtip Derby Brogue"]
-             [price 195]
-             [description "Walnut full-grain brogue with storm welt."]
-             [size 10]
-             [sole "Dainite Studded"]
-             [photo [[type Image] [stream_id "img_wingtip"] [title "Wingtip Brogue"]]]]
-            [[type Product]
-             [id "shoe_monk_10"]
-             [name "Single Monk Strap"]
-             [price 225]
-             [description "Sleek black box calf with brass buckle."]
-             [size 10]
-             [sole "Oak Bark Leather"]
-             [photo [[type Image] [stream_id "img_monk"] [title "Single Monk Strap"]]]]]"#,
-    );
+    if !guard.weaves.contains_key("shoes") {
+        let shoe_catalog = parse_kcats_literal(
+            r#"[[[type Product]
+                 [id "shoe_oxford_10"]
+                 [name "Cap-Toe Oxford"]
+                 [price 180]
+                 [description "Hand-welted espresso calfskin dress oxford."]
+                 [size 10]
+                 [sole "Goodyear Leather"]
+                 [photo [[type Image] [stream_id "img_oxford"] [title "Cap-Toe Oxford"]]]]
+                [[type Product]
+                 [id "shoe_wingtip_10"]
+                 [name "Wingtip Derby Brogue"]
+                 [price 195]
+                 [description "Walnut full-grain brogue with storm welt."]
+                 [size 10]
+                 [sole "Dainite Studded"]
+                 [photo [[type Image] [stream_id "img_wingtip"] [title "Wingtip Brogue"]]]]
+                [[type Product]
+                 [id "shoe_monk_10"]
+                 [name "Single Monk Strap"]
+                 [price 225]
+                 [description "Sleek black box calf with brass buckle."]
+                 [size 10]
+                 [sole "Oak Bark Leather"]
+                 [photo [[type Image] [stream_id "img_monk"] [title "Single Monk Strap"]]]]]"#,
+        );
 
-    let (shoes_pipe, shoes_rx) = Handoff::unbounded_sink();
-    handoff_labels.insert(shoes_pipe.id, "Joe's Shoes".to_string());
-    map.insert(
-        "shoes".to_string(),
-        WeaveInstance {
-            summary: WeaveSummary {
-                weave_id: "shoes".to_string(),
-                title: "Joe's Shoes".to_string(),
-                avatar_glyph: "👞".to_string(),
-                has_local_input: true,
-                is_anonymous: true,
-                provenance: "Introduced by Alice Smith".to_string(),
-                preview: "Men's dress shoes catalog · Size 10".to_string(),
-                source_count: 2,
-                output_count: 1,
-                is_running: true,
+        let (shoes_pipe, shoes_rx) = Handoff::unbounded_sink();
+        guard.handoff_labels.insert(shoes_pipe.id, "Joe's Shoes".to_string());
+        guard.weaves.insert(
+            "shoes".to_string(),
+            WeaveInstance {
+                summary: WeaveSummary {
+                    weave_id: "shoes".to_string(),
+                    title: "Joe's Shoes".to_string(),
+                    avatar_glyph: "👞".to_string(),
+                    has_local_input: true,
+                    is_anonymous: true,
+                    provenance: "Introduced by Alice Smith".to_string(),
+                    preview: "Men's dress shoes catalog · Size 10".to_string(),
+                    source_count: 2,
+                    output_count: 1,
+                    is_running: true,
+                },
+                kind: WeaveKind::LocalDemo,
+                room_id: None,
+                peer_root: None,
+                peer_dh_pub: None,
+                peer_author_pk: None,
+                input_caps: Vec::new(),
+                output_caps: Vec::new(),
+                watched_inputs: HashMap::new(),
+                seen_msg_ids: HashSet::new(),
+                program_item: None,
+                program_source: Some(
+                    ";; Merchant catalog weave\n;; inputs: [my_stream merchant_catalog]\n;; local-input: enabled"
+                        .to_string(),
+                ),
+                items: vec![
+                    WeaveRecord {
+                        id: "s_1".to_string(),
+                        sent_at: base_ts - 50_000,
+                        item: make_message_item(
+                            &keys.root_address,
+                            "You",
+                            base_ts - 50_000,
+                            "Hi, I'm looking for men's dress shoes size 10"
+                                .to_string()
+                                .fit(),
+                        ),
+                    },
+                    WeaveRecord {
+                        id: "s_2".to_string(),
+                        sent_at: base_ts - 40_000,
+                        item: make_message_item(
+                            "merchant_shoes",
+                            "Joe's Shoes",
+                            base_ts - 40_000,
+                            shoe_catalog,
+                        ),
+                    },
+                ],
+                local_input_pipe: Some(shoes_pipe),
+                local_input_rx: Some(shoes_rx),
+                task_handle: None,
             },
-            program_source: Some(
-                ";; Merchant catalog weave\n;; inputs: [my_stream merchant_catalog]\n;; local-input: enabled"
-                    .to_string(),
-            ),
-            items: vec![
-                WeaveRecord {
-                    id: "s_1".to_string(),
-                    item: make_message_item(
-                        root_address,
-                        "You",
-                        base_ts - 50_000,
-                        "Hi, I'm looking for men's dress shoes size 10"
-                            .to_string()
-                            .fit(),
-                    ),
-                },
-                WeaveRecord {
-                    id: "s_2".to_string(),
-                    item: make_message_item(
-                        "merchant_shoes",
-                        "Joe's Shoes",
-                        base_ts - 40_000,
-                        shoe_catalog,
-                    ),
-                },
-            ],
-            local_input_pipe: Some(shoes_pipe),
-            local_input_rx: Some(shoes_rx),
-            task_handle: None,
-            remote_peer_id: None,
-            routes_via_outbox: false,
-        },
-    );
+        );
+        guard.weave_order.push("shoes".to_string());
+    }
 
-    (order, map, handoff_labels)
+    to_watch
 }
 
-fn load_or_generate_seed(host: &Arc<dyn PlatformHost>, key_name: &str, fallback_tag: &str) -> Vec<u8> {
-    match host.secure_get(key_name.to_string()) {
-        Some(existing) if existing.len() == 32 => existing,
-        _ => {
-            let mut rng_env = Environment::default();
-            let generated = if serialize::parse_input(&mut rng_env, "32 random".to_string()).is_ok()
-            {
-                let out = block_on_tokio(axiom::eval(rng_env));
-                match out.stack.front() {
-                    Some(Item::Bytes(b)) if b.len() == 32 => b.to_vec(),
-                    _ => Sha256::digest(fallback_tag.as_bytes()).to_vec(),
-                }
-            } else {
-                Sha256::digest(fallback_tag.as_bytes()).to_vec()
-            };
-            let _ = host.secure_set(key_name.to_string(), generated.clone());
-            generated
+fn load_or_generate_root_seed(host: &Arc<dyn PlatformHost>, fallback_tag: &str) -> ([u8; 32], bool) {
+    if let Some(existing) = host.secure_get("root_seed_v1".to_string()) {
+        if let Ok(arr) = existing.try_into() {
+            return (arr, false);
         }
     }
+    let mut rng_env = Environment::default();
+    let generated_vec =
+        if serialize::parse_input(&mut rng_env, "32 random".to_string()).is_ok() {
+            let out = block_on_tokio(axiom::eval(rng_env));
+            match out.stack.front() {
+                Some(Item::Bytes(b)) if b.len() == 32 => b.to_vec(),
+                _ => Sha256::digest(fallback_tag.as_bytes()).to_vec(),
+            }
+        } else {
+            Sha256::digest(fallback_tag.as_bytes()).to_vec()
+        };
+    let arr: [u8; 32] = generated_vec
+        .try_into()
+        .unwrap_or_else(|_| Sha256::digest(fallback_tag.as_bytes()).into());
+    let _ = host.secure_set("root_seed_v1".to_string(), arr.to_vec());
+    (arr, true)
 }
 
 fn bootstrap_internal_identity(
     host: &Arc<dyn PlatformHost>,
     peer_assoc: &Item,
+    db_path: &Path,
     clean_dev_name: &str,
-) -> (PublicIdentity, Item, Option<Vec<u8>>) {
-    let seed_bytes = load_or_generate_seed(
-        host,
-        "root_seed_v1",
-        &format!("subverse-fallback-{clean_dev_name}"),
-    );
-    let dh_seed_bytes = load_or_generate_seed(
-        host,
-        "dh_seed_v1",
-        &format!("subverse-dh-fallback-{clean_dev_name}"),
-    );
+) -> (NodeKeys, PublicIdentity, u64) {
+    let (seed_arr, was_fresh_seed) =
+        load_or_generate_root_seed(host, &format!("subverse-fallback-{clean_dev_name}"));
+    let mut keys = NodeKeys::from_seed(seed_arr, was_fresh_seed);
 
-    let mut key_env = Environment::default();
-    key_env.stack.push_front(seed_bytes.clone().fit());
-    let keypair_opt = if serialize::parse_input(&mut key_env, "key".to_string()).is_ok() {
-        let mut out = block_on_tokio(axiom::eval(key_env));
-        out.stack.pop_front()
-    } else {
-        None
-    };
-
-    let mut dh_env = Environment::default();
-    dh_env.stack.push_front(dh_seed_bytes.fit());
-    let dh_assoc = if serialize::parse_input(&mut dh_env, "dh-key".to_string()).is_ok() {
-        let mut out = block_on_tokio(axiom::eval(dh_env));
-        out.stack
-            .pop_front()
-            .unwrap_or_else(|| assoc::Association::default().fit())
-    } else {
-        assoc::Association::default().fit()
-    };
-
-    let dh_pub_opt: Option<Vec<u8>> = extract_assoc_entries(&dh_assoc).and_then(|e| match e.get("public") {
-        Some(Item::Bytes(b)) => Some(b.to_vec()),
-        _ => None,
-    });
-
-    let display_name = "Alex Mercer".to_string();
-    let handle = "@alex.mercer".to_string();
-    let initials = "AM".to_string();
+    let mut display_name = "Alex Mercer".to_string();
+    let mut handle = "@alex.mercer".to_string();
+    let mut initials = "AM".to_string();
     let bio = format!("Subverse Workbench · {clean_dev_name}");
 
-    let mut root_address = hex::encode(&Sha256::digest(&seed_bytes)[..16]);
+    let root_kp: Item = assoc::Association::derive_iter([
+        (fit!("type"), fit!("elliptic-curve-key")),
+        (fit!("public"), keys.root_pk.to_vec().fit()),
+        (fit!("secret"), keys.root_sk.to_vec().fit()),
+    ])
+    .fit();
 
-    if let Some(kp) = keypair_opt {
-        if let Ok(Item::StreamIn(root_stream)) =
-            block_on_tokio(kcats_p2p::root_create(peer_assoc.clone(), kp).into_future())
-        {
-            root_address = root_stream.stream_id.clone();
-            if root_stream.read_items().is_empty() {
-                let ident_item: Item = assoc::Association::derive_iter([
-                    (fit!("type"), fit!("SubverseIdentity")),
-                    (fit!("id"), format!("subverse_{root_address}").fit()),
-                    (fit!("name"), display_name.clone().fit()),
-                    (fit!("display_name"), display_name.clone().fit()),
-                    (fit!("address"), root_address.clone().fit()),
-                    (fit!("status"), fit!("active")),
-                    (fit!("public_profile_stream"), root_address.clone().fit()),
-                ])
-                .fit();
-                let _ = block_on_tokio(root_stream.put(ident_item).into_future());
-                if let Some(ref dh_pub) = dh_pub_opt {
-                    let dh_pub_item: Item = assoc::Association::derive_iter([
-                        (fit!("type"), fit!("dh-key")),
-                        (fit!("public"), dh_pub.clone().fit()),
-                        (fit!("label"), fit!("dh-x25519")),
-                    ])
-                    .fit();
-                    let _ = block_on_tokio(
-                        kcats_p2p::root_assign(Item::StreamIn(root_stream.clone()), dh_pub_item)
-                            .into_future(),
-                    );
-                }
-            }
-        }
-    }
+    let mut root_frontier = 0u64;
+    if let Ok(Item::StreamIn(root_stream)) =
+        block_on_tokio(kcats_p2p::root_create(peer_assoc.clone(), root_kp).into_future())
+    {
+        keys.root_address = root_stream.stream_id.clone();
+        keys.root_id_bytes = decode_digest_32(&keys.root_address).unwrap_or(keys.root_pk);
+        let (existing_items, frontier) = read_stream_with_frontier(db_path, &keys.root_address);
+        root_frontier = frontier;
+        let tree_size = stream_tree_size_in_store(db_path, &keys.root_address);
 
-    (
-        PublicIdentity {
-            address: root_address,
-            display_name,
-            handle,
-            initials,
-            bio,
-        },
-        dh_assoc,
-        dh_pub_opt,
-    )
-}
-
-fn open_or_create_outbox_stream(
-    host: &Arc<dyn PlatformHost>,
-    peer_assoc: &Item,
-    clean_dev_name: &str,
-) -> Option<(Item, String, Vec<u8>, Option<Vec<u8>>)> {
-    if let Some(saved_bytes) = host.secure_get("outbox_stream_id_v1".to_string()) {
-        if let Ok(existing_sid) = String::from_utf8(saved_bytes) {
-            let trimmed = existing_sid.trim().to_string();
-            if !trimmed.is_empty() {
-                if let Ok(pipe_item) = block_on_tokio(
-                    kcats_p2p::stream_open(peer_assoc.clone(), trimmed.clone().fit()).into_future(),
-                ) {
-                    if let Ok(info) = kcats_p2p::stream_info(pipe_item.clone()) {
-                        if let Some(entries) = extract_assoc_entries(&info) {
-                            let sid = entries
-                                .get("id")
-                                .and_then(item_as_str)
-                                .unwrap_or(trimmed);
-                            let pk = match entries.get("pubkey") {
-                                Some(Item::Bytes(b)) => b.to_vec(),
-                                _ => Vec::new(),
-                            };
-                            let key = match entries.get("key") {
-                                Some(Item::Bytes(b)) => Some(b.to_vec()),
-                                _ => None,
-                            };
-                            return Some((pipe_item, sid, pk, key));
+        if tree_size > 0 {
+            for item in &existing_items {
+                if let Some(e) = extract_assoc_entries(item) {
+                    if e.get("type").and_then(item_as_str).as_deref() == Some("SubverseIdentity") {
+                        if let Some(dn) = e
+                            .get("display_name")
+                            .or_else(|| e.get("name"))
+                            .and_then(item_as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            display_name = dn;
+                            let init: String = display_name
+                                .split_whitespace()
+                                .filter_map(|w| w.chars().next())
+                                .take(2)
+                                .collect::<String>()
+                                .to_uppercase();
+                            if !init.is_empty() {
+                                initials = init;
+                            }
+                            let slug = display_name
+                                .trim()
+                                .to_lowercase()
+                                .replace(' ', ".");
+                            handle = format!("@{slug}");
                         }
                     }
                 }
             }
+        } else if was_fresh_seed {
+            let ident_item: Item = assoc::Association::derive_iter([
+                (fit!("type"), fit!("SubverseIdentity")),
+                (fit!("id"), format!("subverse_{}", keys.root_address).fit()),
+                (fit!("name"), display_name.clone().fit()),
+                (fit!("display_name"), display_name.clone().fit()),
+                (fit!("address"), keys.root_address.clone().fit()),
+                (fit!("status"), fit!("active")),
+                (fit!("public_profile_stream"), keys.root_address.clone().fit()),
+            ])
+            .fit();
+            let _ = block_on_tokio(root_stream.put(ident_item).into_future());
+            let dh_pub_item: Item = assoc::Association::derive_iter([
+                (fit!("type"), fit!("dh-key")),
+                (fit!("public"), keys.dh_public.to_vec().fit()),
+                (fit!("label"), fit!("dh-x25519")),
+            ])
+            .fit();
+            let _ = block_on_tokio(
+                kcats_p2p::root_assign(Item::StreamIn(root_stream.clone()), dh_pub_item)
+                    .into_future(),
+            );
+            let author_del_item: Item = assoc::Association::derive_iter([
+                (fit!("type"), fit!("DelegatedKey")),
+                (fit!("pubkey"), keys.author_pk.to_vec().fit()),
+                (fit!("label"), fit!("stream-author")),
+            ])
+            .fit();
+            let _ = block_on_tokio(
+                kcats_p2p::root_assign(Item::StreamIn(root_stream), author_del_item).into_future(),
+            );
+            root_frontier = read_stream_with_frontier(db_path, &keys.root_address).1;
+        }
+    } else {
+        keys.root_address = encode_b64(&keys.root_pk);
+        keys.root_id_bytes = keys.root_pk;
+    }
+
+    let pub_ident = PublicIdentity {
+        address: keys.root_address.clone(),
+        display_name,
+        handle,
+        initials,
+        bio,
+    };
+    (keys, pub_ident, root_frontier)
+}
+
+fn launch_custom_weave_instance(
+    db_path: &Path,
+    peer_assoc: &Item,
+    base_env: &Environment,
+    handoff_labels: &mut HashMap<usize, String>,
+    weaves: &HashMap<String, WeaveInstance>,
+    spec_item: &Item,
+) -> Result<(WeaveInstance, flume::Receiver<Item>), String> {
+    let Some(spec) = extract_assoc_entries(spec_item) else {
+        return Err(
+            "new-weave expects a spec association ([[title ...] [program [ ... ]]]).".to_string(),
+        );
+    };
+    let Some(title) = spec
+        .get("title")
+        .or_else(|| spec.get("name"))
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Err("new-weave spec requires a non-empty [title \"...\"]".to_string());
+    };
+    let weave_id = spec
+        .get("weave_id")
+        .or_else(|| spec.get("id"))
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("weave_{}", slugify_weave_id(&title)));
+    let icon = spec
+        .get("icon")
+        .or_else(|| spec.get("avatar_glyph"))
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "🧶".to_string());
+    let has_local_input = spec
+        .get("local-input?")
+        .or_else(|| spec.get("local_input?"))
+        .map(mapper::item_as_bool)
+        .unwrap_or(false);
+    let is_anonymous = spec
+        .get("anonymous?")
+        .map(mapper::item_as_bool)
+        .unwrap_or(false);
+    let raw_prog = spec
+        .get("program")
+        .cloned()
+        .filter(|p| matches!(p, Item::Program(_) | Item::List(_)))
+        .ok_or_else(|| "new-weave spec requires a [program [ ... ]] quotation".to_string())?;
+    let program_source = raw_prog.emit();
+    let resolved_prog = resolve_embedded_weave_pipes(weaves, raw_prog.clone())?;
+
+    let mut resolved_inputs: Vec<Item> = Vec::new();
+    let mut input_caps: Vec<StreamReadCap> = Vec::new();
+    for inp in extract_spec_list(spec.get("inputs")) {
+        match inp {
+            Item::StreamOut(ref s_out) => {
+                if let Some(cap) = extract_read_cap_from_pipe(db_path, &inp, &s_out.stream_id) {
+                    input_caps.push(cap);
+                }
+                resolved_inputs.push(inp);
+            }
+            Item::Handoff(_) | Item::Watch(_) | Item::Time | Item::Timer(_) => {
+                resolved_inputs.push(inp);
+            }
+            Item::StreamIn(ref s_in) => {
+                if let Some(cap) = extract_read_cap_from_pipe(db_path, &inp, &s_in.stream_id) {
+                    input_caps.push(cap);
+                }
+                let watched = block_on_tokio(
+                    kcats_p2p::stream_watch(peer_assoc.clone(), s_in.stream_id.clone().fit())
+                        .into_future(),
+                )
+                .map_err(|e| format!("new-weave input stream-watch failed: {e:?}"))?;
+                resolved_inputs.push(watched);
+            }
+            other => {
+                if let Some(cap) = StreamReadCap::from_item(&other) {
+                    let _ = register_read_cap_in_store(db_path, &cap);
+                    let watch_spec = cap.to_watch_spec(0, true);
+                    input_caps.push(cap);
+                    let watched = block_on_tokio(
+                        kcats_p2p::stream_watch(peer_assoc.clone(), watch_spec).into_future(),
+                    )
+                    .map_err(|e| format!("new-weave input stream-watch failed: {e:?}"))?;
+                    resolved_inputs.push(watched);
+                } else {
+                    let norm = normalize_pairlist_spec(other);
+                    if let Some(cap) = resolve_read_cap_from_spec(db_path, &norm) {
+                        input_caps.push(cap);
+                    }
+                    let watched = block_on_tokio(
+                        kcats_p2p::stream_watch(peer_assoc.clone(), norm).into_future(),
+                    )
+                    .map_err(|e| format!("new-weave input stream-watch failed: {e:?}"))?;
+                    resolved_inputs.push(watched);
+                }
+            }
         }
     }
 
-    let outbox_meta = assoc::Association::derive_iter([
-        (fit!("type"), fit!("StreamMeta")),
-        (fit!("title"), format!("{clean_dev_name} Outbox").fit()),
-    ])
-    .fit();
-    let created = create_populated_stream(peer_assoc, true, &[outbox_meta]).ok()?;
-    let _ = host.secure_set("outbox_stream_id_v1".to_string(), created.1.as_bytes().to_vec());
-    Some(created)
+    let mut resolved_outputs: Vec<Item> = Vec::new();
+    let mut output_caps: Vec<StreamWriteCap> = Vec::new();
+    for outp in extract_spec_list(spec.get("outputs")) {
+        match outp {
+            Item::StreamIn(ref s_in) => {
+                if let Some(cap) = extract_write_cap_from_store(db_path, &s_in.stream_id) {
+                    output_caps.push(cap);
+                }
+                resolved_outputs.push(outp);
+            }
+            Item::Handoff(_) => {
+                resolved_outputs.push(outp);
+            }
+            other => {
+                let open_opts = if let Some(cap) = StreamWriteCap::from_item(&other) {
+                    let _ = register_write_cap_in_store(db_path, &cap);
+                    output_caps.push(cap.clone());
+                    cap.to_open_opts()
+                } else {
+                    normalize_pairlist_spec(other)
+                };
+                let opened = block_on_tokio(
+                    kcats_p2p::stream_open(peer_assoc.clone(), open_opts).into_future(),
+                )
+                .map_err(|e| format!("new-weave output stream-open failed: {e:?}"))?;
+                if let Item::StreamIn(ref s_in) = opened {
+                    if !output_caps.iter().any(|c| c.stream_id == s_in.stream_id) {
+                        if let Some(cap) = extract_write_cap_from_store(db_path, &s_in.stream_id) {
+                            output_caps.push(cap);
+                        }
+                    }
+                }
+                resolved_outputs.push(opened);
+            }
+        }
+    }
+
+    let (display_sink, display_rx) = Handoff::unbounded_sink();
+    handoff_labels.insert(display_sink.id, format!("{title} display"));
+
+    let (ui_sink_opt, prog_src_opt) = if has_local_input {
+        let (ui_sink, li_rx) = Handoff::unbounded_sink();
+        let (id_alloc, _) = Handoff::unbounded_sink();
+        let prog_src = Handoff {
+            receiver: Some(li_rx),
+            sender: None,
+            bidirectional: false,
+            id: id_alloc.id,
+        };
+        handoff_labels.insert(ui_sink.id, title.clone());
+        handoff_labels.insert(prog_src.id, format!("{title} local-input"));
+        (Some(ui_sink), Some(prog_src))
+    } else {
+        (None, None)
+    };
+
+    let source_count = resolved_inputs.len() as u32;
+    let output_count = resolved_outputs.len() as u32;
+
+    let mut ctx_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("inputs"), List::derive_iter(resolved_inputs).fit()),
+        (fit!("outputs"), List::derive_iter(resolved_outputs).fit()),
+        (fit!("display"), Item::Handoff(Box::new(display_sink))),
+    ];
+    if let Some(prog_src) = prog_src_opt {
+        ctx_pairs.push((fit!("local-input"), Item::Handoff(Box::new(prog_src))));
+    }
+    let ctx_assoc = assoc::Association::derive_iter(ctx_pairs).fit();
+
+    let mut launch_env = Environment {
+        stack: Default::default(),
+        program: Default::default(),
+        dictionary: base_env.dictionary.clone(),
+    };
+    launch_env.stack.push_front(ctx_assoc);
+    launch_env.stack.push_front(resolved_prog);
+    let _ = serialize::parse_input(&mut launch_env, "future".to_string());
+    launch_env = eval_with_scoped_db(db_path, launch_env);
+    let task_item = match launch_env.stack.pop_front() {
+        Some(Item::Task(t)) => Item::Task(t),
+        other => {
+            return Err(format!("Failed launching weave \"{title}\": {:?}", other));
+        }
+    };
+
+    let provenance = spec
+        .get("provenance")
+        .and_then(item_as_str)
+        .unwrap_or_else(|| {
+            format!(
+                "Custom Weave · {} source{}, {} output{}",
+                source_count,
+                if source_count == 1 { "" } else { "s" },
+                output_count,
+                if output_count == 1 { "" } else { "s" }
+            )
+        });
+
+    let instance = WeaveInstance {
+        summary: WeaveSummary {
+            weave_id,
+            title,
+            avatar_glyph: icon,
+            has_local_input,
+            is_anonymous,
+            provenance,
+            preview: if has_local_input {
+                "Interactive weave running".to_string()
+            } else {
+                "Live weave running".to_string()
+            },
+            source_count,
+            output_count,
+            is_running: true,
+        },
+        kind: WeaveKind::Custom,
+        room_id: None,
+        peer_root: None,
+        peer_dh_pub: None,
+        peer_author_pk: None,
+        input_caps,
+        output_caps,
+        watched_inputs: HashMap::new(),
+        seen_msg_ids: HashSet::new(),
+        program_item: Some(raw_prog),
+        program_source: Some(program_source),
+        items: Vec::new(),
+        local_input_pipe: ui_sink_opt,
+        local_input_rx: None,
+        task_handle: Some(task_item),
+    };
+    Ok((instance, display_rx))
+}
+
+fn extract_read_cap_from_pipe(db_path: &Path, pipe_item: &Item, stream_id: &str) -> Option<StreamReadCap> {
+    if let Ok(info) = kcats_p2p::stream_info(pipe_item.clone()) {
+        if let Some(cap) = StreamReadCap::from_item(&info) {
+            return Some(cap);
+        }
+    }
+    resolve_read_cap_from_spec(db_path, &stream_id.to_string().fit())
+}
+
+fn resolve_read_cap_from_spec(db_path: &Path, spec: &Item) -> Option<StreamReadCap> {
+    if let Some(cap) = StreamReadCap::from_item(spec) {
+        return Some(cap);
+    }
+    let sid = item_as_str(spec)?;
+    let shared = kcats_db::open_shared_store(db_path).ok()?;
+    let store = shared.lock().ok()?;
+    let info = store.stream_info(&sid).ok()?;
+    let kr = store.get_keyring(&sid).ok().flatten().unwrap_or_default();
+    Some(StreamReadCap {
+        stream_id: info.stream_id,
+        pubkey: info.pubkey,
+        key: kr.stream_key,
+        secret: kr.stream_secret,
+    })
+}
+
+fn extract_write_cap_from_store(db_path: &Path, stream_id: &str) -> Option<StreamWriteCap> {
+    let shared = kcats_db::open_shared_store(db_path).ok()?;
+    let store = shared.lock().ok()?;
+    let info = store.stream_info(stream_id).ok()?;
+    let kr = store.get_keyring(stream_id).ok().flatten()?;
+    Some(StreamWriteCap {
+        stream_id: info.stream_id,
+        pubkey: info.pubkey,
+        key: kr.stream_key?,
+        secret: kr.stream_secret?,
+        signing_secret: kr.signing_secret?,
+    })
+}
+
+/// Applies a single `[type Weave]` item into `guard.weaves`, returns `(weave_id, new_input_watchers, new_display_pump_opt)`.
+fn apply_persisted_weave_item(
+    db_path: &Path,
+    guard: &mut SessionInner,
+    spec_item: &Item,
+) -> Option<(String, Vec<(String, StreamReadCap, u64)>, Option<(String, flume::Receiver<Item>)>)> {
+    let entries = extract_assoc_entries(spec_item)?;
+    let t = entries
+        .get("type")
+        .and_then(item_as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    if t != "weave" {
+        if entries.get("op").and_then(item_as_str).as_deref() == Some("tombstone") {
+            if let Some(wid) = entries.get("id").and_then(item_as_str) {
+                if let Some(mut prev) = guard.weaves.remove(&wid) {
+                    for (_, ah) in prev.watched_inputs.drain() {
+                        ah.abort();
+                    }
+                    if let Some(Item::Task(t)) = prev.task_handle.take() {
+                        t.halt();
+                    }
+                }
+                guard.weave_order.retain(|id| id != &wid);
+            }
+        }
+        return None;
+    }
+
+    let wid = entries
+        .get("id")
+        .or_else(|| entries.get("weave_id"))
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())?;
+
+    let status = entries
+        .get("status")
+        .and_then(item_as_str)
+        .unwrap_or_else(|| "active".to_string());
+    if status.eq_ignore_ascii_case("archived") {
+        if let Some(mut prev) = guard.weaves.remove(&wid) {
+            for (_, ah) in prev.watched_inputs.drain() {
+                ah.abort();
+            }
+            if let Some(Item::Task(t)) = prev.task_handle.take() {
+                t.halt();
+            }
+        }
+        guard.weave_order.retain(|id| id != &wid);
+        return Some((wid, Vec::new(), None));
+    }
+
+    let kind_str = entries
+        .get("weave_kind")
+        .and_then(item_as_str)
+        .unwrap_or_else(|| "group".to_string());
+    let kind = WeaveKind::from_str(&kind_str);
+    let title = entries
+        .get("title")
+        .or_else(|| entries.get("name"))
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| wid.clone());
+    let icon = entries
+        .get("icon")
+        .or_else(|| entries.get("avatar_glyph"))
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| match kind {
+            WeaveKind::Peer => "📱".to_string(),
+            WeaveKind::Group if wid == "party" => "🎉".to_string(),
+            WeaveKind::Group => "👥".to_string(),
+            WeaveKind::Custom => "🧶".to_string(),
+            WeaveKind::LocalDemo => "🗂️".to_string(),
+        });
+    let has_local_input = entries
+        .get("local-input?")
+        .or_else(|| entries.get("local_input?"))
+        .map(mapper::item_as_bool)
+        .unwrap_or(kind != WeaveKind::Custom);
+    let is_anonymous = entries
+        .get("anonymous?")
+        .map(mapper::item_as_bool)
+        .unwrap_or(false);
+    let provenance = entries
+        .get("provenance")
+        .and_then(item_as_str)
+        .unwrap_or_else(|| "Subverse Stream Weave".to_string());
+    let room_id = entries.get("room_id").and_then(item_as_str);
+    let peer_root = entries.get("peer_root").and_then(item_as_str);
+    let peer_dh_pub = entries.get("peer_dh_pub").and_then(extract_bytes_32);
+    let peer_author_pk = entries.get("peer_author_pk").and_then(extract_bytes_32);
+
+    if kind == WeaveKind::Custom {
+        let incoming_prog_src = entries.get("program").map(|p| p.emit());
+        if guard.weaves.get(&wid).is_some_and(|ex| {
+            ex.kind == WeaveKind::Custom && ex.program_source == incoming_prog_src
+        }) {
+            return Some((wid, Vec::new(), None));
+        }
+        let base_env = guard.env.clone();
+        let peer_assoc = guard.peer_assoc.clone();
+        let mut labels_clone = std::mem::take(&mut guard.handoff_labels);
+        let res = launch_custom_weave_instance(
+            db_path,
+            &peer_assoc,
+            &base_env,
+            &mut labels_clone,
+            &guard.weaves,
+            spec_item,
+        );
+        guard.handoff_labels = labels_clone;
+        if let Ok((inst, display_rx)) = res {
+            if let Some(mut prev) = guard.weaves.insert(wid.clone(), inst) {
+                if let Some(Item::Task(old_t)) = prev.task_handle.take() {
+                    old_t.halt();
+                }
+            }
+            if !guard.weave_order.contains(&wid) {
+                guard.weave_order.push(wid.clone());
+            }
+            return Some((wid.clone(), Vec::new(), Some((wid, display_rx))));
+        }
+        return None;
+    }
+
+    let input_caps: Vec<StreamReadCap> = extract_spec_list(entries.get("inputs"))
+        .iter()
+        .filter_map(StreamReadCap::from_item)
+        .collect();
+    let output_caps: Vec<StreamWriteCap> = extract_spec_list(entries.get("outputs"))
+        .iter()
+        .filter_map(StreamWriteCap::from_item)
+        .collect();
+    let prog_item = entries.get("program").cloned();
+
+    if let Some(existing) = guard.weaves.get_mut(&wid) {
+        existing.summary.title = title;
+        existing.summary.avatar_glyph = icon;
+        existing.summary.has_local_input = has_local_input;
+        existing.summary.is_anonymous = is_anonymous;
+        existing.summary.provenance = provenance;
+        existing.room_id = room_id;
+        existing.peer_root = peer_root;
+        existing.peer_dh_pub = peer_dh_pub;
+        existing.peer_author_pk = peer_author_pk;
+        for cap in input_caps {
+            if !existing.input_caps.iter().any(|c| c.stream_id == cap.stream_id) {
+                existing.input_caps.push(cap);
+            }
+        }
+        for ocap in output_caps {
+            if !existing.output_caps.iter().any(|c| c.stream_id == ocap.stream_id) {
+                existing.output_caps.push(ocap);
+            }
+        }
+        let watchers: Vec<(String, StreamReadCap, u64)> =
+            hydrate_weave_inputs_sync(db_path, existing)
+                .into_iter()
+                .map(|(c, f)| (wid.clone(), c, f))
+                .collect();
+        return Some((wid, watchers, None));
+    }
+
+    let (pipe, rx) = Handoff::unbounded_sink();
+    guard.handoff_labels.insert(pipe.id, title.clone());
+    let mut inst = WeaveInstance {
+        summary: WeaveSummary {
+            weave_id: wid.clone(),
+            title,
+            avatar_glyph: icon,
+            has_local_input,
+            is_anonymous,
+            provenance,
+            preview: match kind {
+                WeaveKind::Peer => "E2EE Peer Weave ready".to_string(),
+                WeaveKind::Group => "Mesh group room ready".to_string(),
+                _ => "Stream weave ready".to_string(),
+            },
+            source_count: input_caps.len().max(1) as u32,
+            output_count: output_caps.len().max(1) as u32,
+            is_running: true,
+        },
+        kind,
+        room_id,
+        peer_root,
+        peer_dh_pub,
+        peer_author_pk,
+        input_caps,
+        output_caps,
+        watched_inputs: HashMap::new(),
+        seen_msg_ids: HashSet::new(),
+        program_source: prog_item.as_ref().map(|p| p.emit()),
+        program_item: prog_item,
+        items: Vec::new(),
+        local_input_pipe: Some(pipe),
+        local_input_rx: Some(rx),
+        task_handle: None,
+    };
+    let watchers: Vec<(String, StreamReadCap, u64)> = hydrate_weave_inputs_sync(db_path, &mut inst)
+        .into_iter()
+        .map(|(c, f)| (wid.clone(), c, f))
+        .collect();
+    guard.weaves.insert(wid.clone(), inst);
+    if !guard.weave_order.contains(&wid) {
+        if kind == WeaveKind::Peer || kind == WeaveKind::Group {
+            let pos = if guard.weave_order.first().map(String::as_str) == Some("workspace") {
+                1
+            } else {
+                0
+            };
+            guard.weave_order.insert(pos, wid.clone());
+        } else {
+            guard.weave_order.push(wid.clone());
+        }
+    }
+    Some((wid, watchers, None))
 }
 
 impl SubverseNode {
@@ -1128,103 +2466,203 @@ impl SubverseNode {
             .and_then(|e| e.get("peer-id").and_then(item_as_str))
             .unwrap_or_default();
 
-        // 3. Create local media/contact index stream (`share = 🔳`) + persistent P2P Outbox stream (`share = ✅`)
-        let local_index_pipe = create_populated_stream(&peer_assoc, false, &[])
-            .ok()
-            .map(|t| t.0);
-
         let clean_dev_name = if device_name.trim().is_empty() {
             "Subverse Device".to_string()
         } else {
             device_name.trim().to_string()
         };
 
-        // Internal keygen & public root identity + X25519 DH key bootstrap
-        let (public_identity, dh_assoc, dh_pub_opt) =
-            bootstrap_internal_identity(&host, &peer_assoc, &clean_dev_name);
+        // 3. Root 1: Deterministic Public Identity Stream (`root_address`) + derived X25519/author/vault keys
+        let (keys, public_identity, root_frontier) =
+            bootstrap_internal_identity(&host, &peer_assoc, &db_path_buf, &clean_dev_name);
 
-        let (outbox_pipe, outbox_spec) = if let Some((pipe, out_sid, out_pk, out_key_opt)) =
-            open_or_create_outbox_stream(&host, &peer_assoc, &clean_dev_name)
-        {
-            // Publish signed PeerCard capability into DHT/peer KV so peers auto-discover our outbox stream!
-            let mut card_pairs: Vec<(assoc::KeyItem, Item)> = vec![
-                (fit!("type"), fit!("PeerCard")),
-                (fit!("peer_id"), peer_id.clone().fit()),
-                (fit!("device_name"), clean_dev_name.clone().fit()),
-                (fit!("root_address"), public_identity.address.clone().fit()),
-                (fit!("stream_id"), out_sid.clone().fit()),
-                (fit!("pubkey"), out_pk.clone().fit()),
-            ];
-            if let Some(dh_pub) = dh_pub_opt {
-                card_pairs.push((fit!("dh_pubkey"), dh_pub.fit()));
+        // 4. Root 2: Private Vault Stream + 4 Role Substreams (`weaves`, `contacts`, `media`, `settings`)
+        let vault_frontier = register_write_cap_in_store(&db_path_buf, &keys.vault_cap);
+        let mut role_caps: HashMap<String, StreamWriteCap> = HashMap::new();
+        for role in DEFAULT_ROLES {
+            let cap = keys.derive_role_cap(role);
+            let _ = register_write_cap_in_store(&db_path_buf, &cap);
+            role_caps.insert(role.to_string(), cap);
+        }
+
+        let mut recorded_vault_roles = HashSet::new();
+        let (vault_items, _) = read_stream_with_frontier(&db_path_buf, &keys.vault_cap.stream_id);
+        for item in &vault_items {
+            if let Some(entries) = extract_assoc_entries(item) {
+                if entries.get("type").and_then(item_as_str).as_deref() == Some("VaultStream") {
+                    if let (Some(role), Some(cap)) = (
+                        entries.get("role").and_then(item_as_str),
+                        StreamWriteCap::from_item(item),
+                    ) {
+                        let _ = register_write_cap_in_store(&db_path_buf, &cap);
+                        role_caps.insert(role.clone(), cap);
+                        recorded_vault_roles.insert(role);
+                    }
+                }
             }
-            if let Some(ref k) = out_key_opt {
-                card_pairs.push((fit!("key"), k.clone().fit()));
+        }
+
+        // Hydrate Settings (`shipping_address`, `saved_relays`)
+        let settings_sid = role_caps["settings"].stream_id.clone();
+        let (settings_items, settings_frontier) =
+            read_stream_with_frontier(&db_path_buf, &settings_sid);
+        let mut shipping_address = String::new();
+        let mut saved_relays: Vec<String> = Vec::new();
+        for item in &settings_items {
+            if let Some(e) = extract_assoc_entries(item) {
+                if e.get("type").and_then(item_as_str).as_deref() == Some("NodeSettings") {
+                    if let Some(addr) = e.get("shipping_address").and_then(item_as_str) {
+                        if !addr.is_empty() {
+                            shipping_address = addr;
+                        }
+                    }
+                    if let Some(Item::List(rel_list)) = e.get("relays") {
+                        for r in rel_list.iter().filter_map(item_as_str) {
+                            if !r.is_empty() && !saved_relays.contains(&r) {
+                                saved_relays.push(r);
+                            }
+                        }
+                    }
+                }
             }
-            let card_item: Item = assoc::Association::derive_iter(card_pairs).fit();
-            let card_edn = card_item.emit();
-            let dht_key = peer_card_dht_key(&peer_id);
-            let _ = block_on_tokio(
-                kcats_p2p::dht_put(
-                    peer_assoc.clone(),
-                    dht_key.fit(),
-                    card_edn.into_bytes().fit(),
-                )
+        }
+        if seed_demos && shipping_address.is_empty() {
+            shipping_address = "742 Evergreen Terrace, Springfield, OR 97477".to_string();
+        }
+
+        // Hydrate Contacts
+        let contacts_sid = role_caps["contacts"].stream_id.clone();
+        let (contact_items, contacts_frontier) =
+            read_stream_with_frontier(&db_path_buf, &contacts_sid);
+        let mut contacts: HashMap<String, PeerContactInfo> = HashMap::new();
+        for item in &contact_items {
+            if let Some(e) = extract_assoc_entries(item) {
+                if e.get("type").and_then(item_as_str).as_deref() == Some("PeerContact") {
+                    if let (Some(root_addr), Some(dev), Some(dh_pk), Some(auth_pk)) = (
+                        e.get("root_address").and_then(item_as_str),
+                        e.get("device_name").and_then(item_as_str),
+                        e.get("dh_pubkey").and_then(extract_bytes_32),
+                        e.get("author_pubkey").and_then(extract_bytes_32),
+                    ) {
+                        let last_seen = e
+                            .get("last_seen_ms")
+                            .and_then(mapper::item_as_i64)
+                            .unwrap_or(0);
+                        contacts.insert(
+                            root_addr.clone(),
+                            PeerContactInfo {
+                                root_address: root_addr,
+                                device_name: dev,
+                                dh_pubkey: dh_pk,
+                                author_pubkey: auth_pk,
+                                last_seen_ms: last_seen,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // Persistent Media Index Stream (resumes without empty write!)
+        let media_index_pipe = block_on_tokio(
+            kcats_p2p::stream_open(peer_assoc.clone(), role_caps["media"].to_open_opts())
                 .into_future(),
-            );
-            (Some(pipe), Some((out_sid, out_pk, out_key_opt)))
-        } else {
-            (None, None)
+        )
+        .ok();
+
+        // Install Subverse kcats words
+        let env = install_subverse_module(Environment::default(), &peer_assoc, &keys.dh_assoc);
+
+        if seed_demos {
+            seed_demo_images_if_empty(&db_path_buf, &env, &peer_assoc, media_index_pipe.as_ref());
+        }
+
+        let weaves_sid = role_caps["weaves"].stream_id.clone();
+        let (weave_items_raw, weaves_frontier) =
+            read_stream_with_frontier(&db_path_buf, &weaves_sid);
+
+        let mut inner = SessionInner {
+            env,
+            peer_assoc: peer_assoc.clone(),
+            peer_id,
+            device_name: clean_dev_name,
+            public_identity,
+            role_caps,
+            recorded_vault_roles,
+            watched_system_streams: HashMap::new(),
+            media_index_pipe,
+            contacts,
+            known_peer_cards: HashMap::new(),
+            peer_card_probe_times: HashMap::new(),
+            last_peer_count: 0,
+            weaves: HashMap::new(),
+            weave_order: Vec::new(),
+            handoff_labels: HashMap::new(),
+            jobs: BTreeMap::new(),
+            shipping_address,
+            saved_relays,
+            history: Vec::new(),
+            handles: HashMap::new(),
+            next_handle_seq: 1,
+            next_msg_seq: 100,
+            self_ref: None,
         };
 
-        // 4. Install Subverse kcats words
-        let env = install_subverse_module(Environment::default(), &peer_assoc, &dh_assoc);
-        let (weave_order, weaves, handoff_labels, shipping_address) = if seed_demos {
-            seed_demo_images_if_empty(
-                &db_path_buf,
-                &env,
-                &peer_assoc,
-                local_index_pipe.as_ref(),
-            );
-            let (o, w, h) = seed_demo_weaves(&public_identity.address);
-            (
-                o,
-                w,
-                h,
-                "742 Evergreen Terrace, Springfield, OR 97477".to_string(),
-            )
-        } else {
-            (Vec::new(), HashMap::new(), HashMap::new(), String::new())
-        };
+        let mut pending_watchers: Vec<(String, StreamReadCap, u64)> = Vec::new();
+        let mut pending_display_pumps: Vec<(String, flume::Receiver<Item>)> = Vec::new();
+        let mut pending_writes: Vec<(StreamWriteCap, Vec<Item>)> = Vec::new();
+
+        for w_item in &weave_items_raw {
+            if let Some((_wid, watchers, pump_opt)) =
+                apply_persisted_weave_item(&db_path_buf, &mut inner, w_item)
+            {
+                pending_watchers.extend(watchers);
+                if let Some(p) = pump_opt {
+                    pending_display_pumps.push(p);
+                }
+            }
+        }
+
+        if seed_demos {
+            let demo_watchers =
+                seed_demo_weaves(&db_path_buf, &keys, &mut inner, &mut pending_writes);
+            pending_watchers.extend(demo_watchers);
+        }
+
+        let initial_card = build_peer_card_item(&keys, &inner);
+        let initial_dht_key = peer_card_dht_key(&inner.peer_id);
 
         let node = Arc::new(Self {
             db_path: db_path_buf,
             host,
             state_hub,
-            inner: Mutex::new(SessionInner {
-                env,
-                peer_assoc,
-                peer_id,
-                device_name: clean_dev_name,
-                public_identity,
-                outbox_pipe,
-                outbox_spec,
-                local_index_pipe,
-                watched_remote_peers: HashSet::new(),
-                last_peer_count: 0,
-                weaves,
-                weave_order,
-                handoff_labels,
-                jobs: BTreeMap::new(),
-                shipping_address,
-                history: Vec::new(),
-                handles: HashMap::new(),
-                next_handle_seq: 1,
-                next_msg_seq: 100,
-                self_ref: None,
-            }),
+            keys,
+            inner: Mutex::new(inner),
         });
         node.inner.lock().unwrap().self_ref = Some(Arc::downgrade(&node));
+
+        // Persist initial Vault/weaves writes from demo seed before releasing node
+        flush_pending_writes_sync(&peer_assoc, pending_writes);
+        block_on_tokio(publish_peer_card_async(
+            &peer_assoc,
+            initial_dht_key,
+            initial_card,
+        ));
+
+        for (wid, rx) in pending_display_pumps {
+            spawn_weave_display_pump(Arc::downgrade(&node), wid, rx);
+        }
+        spawn_weave_input_watchers(&node, pending_watchers);
+
+        // Watch Root Identity, Private Vault, Settings, Contacts, Weaves for recovery/sync updates
+        spawn_system_stream_watchers(
+            &node,
+            root_frontier,
+            vault_frontier,
+            settings_frontier,
+            contacts_frontier,
+            weaves_frontier,
+        );
 
         spawn_background_mesh_worker(Arc::downgrade(&node));
         node
@@ -1234,12 +2672,18 @@ impl SubverseNode {
 impl Drop for SubverseNode {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.inner.lock() {
+            for (_sid, ah) in std::mem::take(&mut guard.watched_system_streams) {
+                ah.abort();
+            }
             for (_name, j_item) in std::mem::take(&mut guard.jobs) {
                 if let Item::Task(t) = j_item {
                     t.halt();
                 }
             }
             for w in guard.weaves.values_mut() {
+                for (_sid, ah) in std::mem::take(&mut w.watched_inputs) {
+                    ah.abort();
+                }
                 if let Some(Item::Task(t)) = w.task_handle.take() {
                     t.halt();
                 }
@@ -1354,17 +2798,130 @@ impl SubverseNode {
 
     pub fn connect_relay(&self, multiaddr: String) -> EvalOutcome {
         let clean = multiaddr.trim().to_string();
-        let (peer_assoc, depth) = {
+        let (peer_assoc, depth, needs_vault_sync) = {
             let guard = self.inner.lock().unwrap();
-            (guard.peer_assoc.clone(), guard.env.stack.len() as u32)
+            let v_needed = !self.keys.was_fresh_seed
+                && stream_tree_size_in_store(&self.db_path, &self.keys.vault_cap.stream_id) == 0;
+            (
+                guard.peer_assoc.clone(),
+                guard.env.stack.len() as u32,
+                v_needed,
+            )
         };
-        match block_on_tokio(kcats_p2p::peer_relay(peer_assoc, clean.clone().fit()).into_future())
-        {
+        match block_on_tokio(
+            kcats_p2p::peer_relay(peer_assoc.clone(), clean.clone().fit()).into_future(),
+        ) {
             Ok(_) => {
-                self.inner.lock().unwrap().history.push(HistoryEntry {
-                    action_label: format!("Connected to Relay Hub {clean}"),
-                    kcats_source: format!("local-peer \"{clean}\" peer-relay"),
-                });
+                if needs_vault_sync {
+                    let vcap = &self.keys.vault_cap;
+                    let vault_spec = assoc::Association::derive_iter([
+                        (fit!("id"), vcap.stream_id.clone().fit()),
+                        (fit!("pubkey"), vcap.pubkey.to_vec().fit()),
+                        (fit!("key"), vcap.key.to_vec().fit()),
+                        (fit!("timeout-ms"), Item::Int(2000)),
+                        (fit!("min-tree-size"), Item::Int(1)),
+                        (fit!("share"), true.fit()),
+                    ])
+                    .fit();
+                    let _ = block_on_tokio(
+                        kcats_p2p::stream_sync(peer_assoc.clone(), vault_spec).into_future(),
+                    );
+                    let (vault_items, _) =
+                        read_stream_with_frontier(&self.db_path, &vcap.stream_id);
+                    if !vault_items.is_empty() {
+                        let mut guard = self.inner.lock().unwrap();
+                        for item in &vault_items {
+                            if let Some(entries) = extract_assoc_entries(item) {
+                                if entries.get("type").and_then(item_as_str).as_deref()
+                                    == Some("VaultStream")
+                                {
+                                    if let (Some(role), Some(cap)) = (
+                                        entries.get("role").and_then(item_as_str),
+                                        StreamWriteCap::from_item(item),
+                                    ) {
+                                        let _ = register_write_cap_in_store(&self.db_path, &cap);
+                                        guard.role_caps.insert(role.clone(), cap);
+                                        guard.recorded_vault_roles.insert(role);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let (settings_cap, needs_seed_sync) = {
+                    let guard = self.inner.lock().unwrap();
+                    let scap = guard
+                        .role_caps
+                        .get("settings")
+                        .cloned()
+                        .unwrap_or_else(|| self.keys.derive_role_cap("settings"));
+                    let sync_needed = !guard.saved_relays.contains(&clean)
+                        && !self.keys.was_fresh_seed
+                        && stream_tree_size_in_store(&self.db_path, &scap.stream_id) == 0;
+                    (scap, sync_needed)
+                };
+                if needs_seed_sync {
+                    let sync_spec = assoc::Association::derive_iter([
+                        (fit!("id"), settings_cap.stream_id.clone().fit()),
+                        (fit!("pubkey"), settings_cap.pubkey.to_vec().fit()),
+                        (fit!("key"), settings_cap.key.to_vec().fit()),
+                        (fit!("timeout-ms"), Item::Int(2000)),
+                        (fit!("min-tree-size"), Item::Int(1)),
+                        (fit!("share"), true.fit()),
+                    ])
+                    .fit();
+                    let _ = block_on_tokio(
+                        kcats_p2p::stream_sync(peer_assoc.clone(), sync_spec).into_future(),
+                    );
+                }
+
+                let (synced_items, _) =
+                    read_stream_with_frontier(&self.db_path, &settings_cap.stream_id);
+                let mut writes = Vec::new();
+                {
+                    let mut guard = self.inner.lock().unwrap();
+                    for item in &synced_items {
+                        if let Some(e) = extract_assoc_entries(item) {
+                            if e.get("type").and_then(item_as_str).as_deref()
+                                == Some("NodeSettings")
+                            {
+                                if let Some(addr) =
+                                    e.get("shipping_address").and_then(item_as_str)
+                                {
+                                    if !addr.is_empty() {
+                                        guard.shipping_address = addr;
+                                    }
+                                }
+                                if let Some(Item::List(rels)) = e.get("relays") {
+                                    for r in rels.iter().filter_map(item_as_str) {
+                                        if !r.is_empty() && !guard.saved_relays.contains(&r) {
+                                            guard.saved_relays.push(r);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !clean.is_empty() && !guard.saved_relays.contains(&clean) {
+                        guard.saved_relays.push(clean.clone());
+                        let settings_item =
+                            build_settings_item(&guard.shipping_address, &guard.saved_relays);
+                        queue_role_write(
+                            &self.keys,
+                            &mut guard,
+                            "settings",
+                            settings_item,
+                            &mut writes,
+                        );
+                    }
+                    guard.history.push(HistoryEntry {
+                        action_label: format!("Connected to Relay Hub {clean}"),
+                        kcats_source: format!("local-peer \"{clean}\" peer-relay"),
+                    });
+                }
+                flush_pending_writes_sync(&peer_assoc, writes);
+
                 EvalOutcome {
                     ok: true,
                     error_message: None,
@@ -1416,14 +2973,27 @@ impl SubverseNode {
         height: u32,
         image_bytes: Vec<u8>,
     ) -> EvalOutcome {
-        let (peer_assoc, local_idx, dev_name) = {
-            let guard = self.inner.lock().unwrap();
+        let (peer_assoc, media_pipe, dev_name, media_vault_write) = {
+            let mut guard = self.inner.lock().unwrap();
+            let mut vault_writes = Vec::new();
+            if !guard.recorded_vault_roles.contains("media") {
+                if let Some(mcap) = guard.role_caps.get("media").cloned() {
+                    guard.recorded_vault_roles.insert("media".to_string());
+                    vault_writes.push((
+                        self.keys.vault_cap.clone(),
+                        vec![build_vault_stream_item("media", &mcap)],
+                    ));
+                }
+            }
             (
                 guard.peer_assoc.clone(),
-                guard.local_index_pipe.clone(),
+                guard.media_index_pipe.clone(),
                 guard.device_name.clone(),
+                vault_writes,
             )
         };
+        flush_pending_writes_sync(&peer_assoc, media_vault_write);
+
         let caption = filename
             .rsplit_once('.')
             .map(|(stem, _)| stem.to_string())
@@ -1431,7 +3001,7 @@ impl SubverseNode {
 
         match build_image_and_blob_stream(
             &peer_assoc,
-            local_idx.as_ref(),
+            media_pipe.as_ref(),
             &filename,
             &caption,
             &dev_name,
@@ -1518,8 +3088,18 @@ impl SubverseNode {
             }
         }
 
+        let mut contact_writes = Vec::new();
         let depth = {
             let mut guard = self.inner.lock().unwrap();
+            for ep in &enriched_persons {
+                queue_role_write(
+                    &self.keys,
+                    &mut guard,
+                    "contacts",
+                    ep.clone(),
+                    &mut contact_writes,
+                );
+            }
             let count = enriched_persons.len();
             if count == 1 {
                 guard.env.stack.push_front(enriched_persons.remove(0));
@@ -1535,6 +3115,7 @@ impl SubverseNode {
             });
             guard.env.stack.len() as u32
         };
+        flush_pending_writes_sync(&peer_assoc, contact_writes);
         self.host.on_event(NodeEvent::StackChanged { depth });
         EvalOutcome {
             ok: true,
@@ -1583,12 +3164,16 @@ impl SubverseNode {
     }
 
     pub fn set_persona_anonymous(&self, weave_id: String, anonymous: bool) {
-        {
+        let (peer_assoc, writes) = {
             let mut guard = self.inner.lock().unwrap();
+            let mut w_writes = Vec::new();
             if let Some(w) = guard.weaves.get_mut(&weave_id) {
                 w.summary.is_anonymous = anonymous;
+                queue_weave_persist(&self.keys, &mut guard, &weave_id, &mut w_writes);
             }
-        }
+            (guard.peer_assoc.clone(), w_writes)
+        };
+        flush_pending_writes_sync(&peer_assoc, writes);
         self.host.on_event(NodeEvent::WeaveUpdated { weave_id });
     }
 
@@ -1597,8 +3182,15 @@ impl SubverseNode {
     }
 
     pub fn set_shipping_address(&self, address: String) {
-        let mut guard = self.inner.lock().unwrap();
-        guard.shipping_address = address;
+        let (peer_assoc, writes) = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.shipping_address = address;
+            let mut w = Vec::new();
+            let item = build_settings_item(&guard.shipping_address, &guard.saved_relays);
+            queue_role_write(&self.keys, &mut guard, "settings", item, &mut w);
+            (guard.peer_assoc.clone(), w)
+        };
+        flush_pending_writes_sync(&peer_assoc, writes);
     }
 
     pub fn weave_items(&self, weave_id: String) -> Vec<WeaveItem> {
@@ -1705,13 +3297,16 @@ impl SubverseNode {
         }
 
         let mut updated_weaves: Vec<String> = Vec::new();
-        let mut p2p_publishes: Vec<(Item, String, String, String, i64, Item)> = Vec::new();
+        let mut stream_writes: Vec<(StreamWriteCap, Vec<Item>)> = Vec::new();
+        let mut new_input_watchers: Vec<(String, StreamReadCap, u64)> = Vec::new();
         let mut new_display_pumps: Vec<(String, flume::Receiver<Item>)> = Vec::new();
+        let mut card_update: Option<(Item, Vec<u8>, Item)> = None;
         let self_weak: Option<Weak<SubverseNode>>;
 
         let outcome = {
             let mut guard = self.inner.lock().unwrap();
             self_weak = guard.self_ref.clone();
+            let peer_assoc = guard.peer_assoc.clone();
             let mut env_val = std::mem::take(&mut guard.env);
             let program_with_handler = format!("{trimmed} handle");
 
@@ -1724,11 +3319,20 @@ impl SubverseNode {
                         kcats_source: trimmed.to_string(),
                     });
 
-                    // Process workspace job/pipe/room/weave sentinels cleanly
-                    match process_workspace_sentinels(&self.db_path, &mut guard) {
-                        Ok((sentinel_weaves, pumps)) => {
-                            updated_weaves.extend(sentinel_weaves);
-                            new_display_pumps.extend(pumps);
+                    // Process workspace job/pipe/room/weave/vault sentinels cleanly
+                    match process_workspace_sentinels(&self.db_path, &self.keys, &mut guard) {
+                        Ok(s_res) => {
+                            updated_weaves.extend(s_res.touched_weaves);
+                            new_display_pumps.extend(s_res.display_pumps);
+                            new_input_watchers.extend(s_res.new_watchers);
+                            stream_writes.extend(s_res.writes);
+                            if s_res.card_changed {
+                                card_update = Some((
+                                    peer_assoc.clone(),
+                                    peer_card_dht_key(&guard.peer_id),
+                                    build_peer_card_item(&self.keys, &guard),
+                                ));
+                            }
                         }
                         Err(job_err) => {
                             let depth = guard.env.stack.len() as u32;
@@ -1741,13 +3345,13 @@ impl SubverseNode {
                     }
 
                     // Drain any items sent into weave local-input Handoff pipes via `📮`!
-                    let (touched, out_pubs) = drain_weave_receivers(&self.db_path, &mut guard);
+                    let (touched, msg_writes) = drain_weave_receivers(&self.db_path, &mut guard);
                     for cid in touched {
                         if !updated_weaves.contains(&cid) {
                             updated_weaves.push(cid);
                         }
                     }
-                    p2p_publishes.extend(out_pubs);
+                    stream_writes.extend(msg_writes);
 
                     if let Some(checkout_err_or_weave) =
                         process_checkout_sentinel(&mut guard, &weave_id)
@@ -1792,21 +3396,18 @@ impl SubverseNode {
             }
         };
 
-        if let Some(weak_node) = self_weak {
-            for (wid, rx) in new_display_pumps {
-                spawn_weave_display_pump(Weak::clone(&weak_node), wid, rx);
-            }
+        let peer_assoc_out = self.inner.lock().unwrap().peer_assoc.clone();
+        flush_pending_writes_sync(&peer_assoc_out, stream_writes);
+
+        if let Some((pa, dkey, citem)) = card_update {
+            block_on_tokio(publish_peer_card_async(&pa, dkey, citem));
         }
 
-        for (out_pipe, room_tag, author_id, sender_name, sent_at_ms, wire_item) in p2p_publishes {
-            publish_to_outbox_stream(
-                &out_pipe,
-                &room_tag,
-                &author_id,
-                &sender_name,
-                sent_at_ms,
-                &wire_item,
-            );
+        if let Some(weak_node) = self_weak.and_then(|w| w.upgrade()) {
+            for (wid, rx) in new_display_pumps {
+                spawn_weave_display_pump(Arc::downgrade(&weak_node), wid, rx);
+            }
+            spawn_weave_input_watchers(&weak_node, new_input_watchers);
         }
 
         self.host.on_event(NodeEvent::StackChanged {
@@ -1827,28 +3428,28 @@ impl SubverseNode {
         let wire_item: Item = clean.to_string().fit();
         enum Delivery {
             DirectToCustomWeave(flume::Sender<Item>, Item),
-            OutboxPublish((Item, String, String, String, i64, Item)),
+            StreamPublish(Item, StreamWriteCap, Item),
             LocalOnly,
             Rejected,
         }
         let delivery = {
             let mut guard = self.inner.lock().unwrap();
+            let peer_assoc = guard.peer_assoc.clone();
             let Some(w) = guard.weaves.get(&weave_id) else {
                 return;
             };
             if !w.summary.has_local_input {
                 Delivery::Rejected
-            } else if w.local_input_rx.is_none() {
-                // Custom `new-weave`: deliver directly into the running weave task's `local-input` pipe
+            } else if w.kind == WeaveKind::Custom {
                 if let Some(tx) = w.local_input_pipe.as_ref().and_then(|p| p.sender.clone()) {
                     Delivery::DirectToCustomWeave(tx, wire_item)
                 } else {
                     Delivery::Rejected
                 }
-            } else if let Some(pub_tuple) =
+            } else if let Some((out_cap, msg_item)) =
                 append_outbound_item_to_weave(&self.db_path, &mut guard, &weave_id, wire_item)
             {
-                Delivery::OutboxPublish(pub_tuple)
+                Delivery::StreamPublish(peer_assoc, out_cap, msg_item)
             } else {
                 Delivery::LocalOnly
             }
@@ -1859,22 +3460,8 @@ impl SubverseNode {
             Delivery::DirectToCustomWeave(tx, item) => {
                 let _ = tx.send(item);
             }
-            Delivery::OutboxPublish((
-                out_pipe,
-                room_tag,
-                author_id,
-                sender_name,
-                sent_at_ms,
-                item,
-            )) => {
-                publish_to_outbox_stream(
-                    &out_pipe,
-                    &room_tag,
-                    &author_id,
-                    &sender_name,
-                    sent_at_ms,
-                    &item,
-                );
+            Delivery::StreamPublish(peer_assoc, out_cap, msg_item) => {
+                flush_pending_writes_sync(&peer_assoc, vec![(out_cap, vec![msg_item])]);
             }
             Delivery::LocalOnly => {
                 self.host
@@ -1889,13 +3476,14 @@ impl SubverseNode {
         enum SlotDelivery {
             None,
             DirectToCustomWeave(flume::Sender<Item>, Item),
-            OutboxPublish((Item, String, String, String, i64, Item)),
+            StreamPublish(Item, StreamWriteCap, Item),
             LocalOnly,
         }
 
         let mut delivery = SlotDelivery::None;
         let (depth, ok, error_message) = {
             let mut guard = self.inner.lock().unwrap();
+            let peer_assoc = guard.peer_assoc.clone();
             let accepts_input = guard
                 .weaves
                 .get(&weave_id)
@@ -1924,19 +3512,19 @@ impl SubverseNode {
                             let custom_tx = guard
                                 .weaves
                                 .get(&weave_id)
-                                .filter(|w| w.local_input_rx.is_none())
+                                .filter(|w| w.kind == WeaveKind::Custom)
                                 .and_then(|w| {
                                     w.local_input_pipe.as_ref().and_then(|p| p.sender.clone())
                                 });
                             if let Some(tx) = custom_tx {
                                 delivery = SlotDelivery::DirectToCustomWeave(tx, wire_item);
-                            } else if let Some(pub_tuple) = append_outbound_item_to_weave(
+                            } else if let Some((out_cap, msg_item)) = append_outbound_item_to_weave(
                                 &self.db_path,
                                 &mut guard,
                                 &weave_id,
                                 wire_item,
                             ) {
-                                delivery = SlotDelivery::OutboxPublish(pub_tuple);
+                                delivery = SlotDelivery::StreamPublish(peer_assoc, out_cap, msg_item);
                             } else {
                                 delivery = SlotDelivery::LocalOnly;
                             }
@@ -1957,22 +3545,8 @@ impl SubverseNode {
             SlotDelivery::DirectToCustomWeave(tx, item) => {
                 let _ = tx.send(item);
             }
-            SlotDelivery::OutboxPublish((
-                out_pipe,
-                room_tag,
-                author_id,
-                sender_name,
-                sent_at_ms,
-                item,
-            )) => {
-                publish_to_outbox_stream(
-                    &out_pipe,
-                    &room_tag,
-                    &author_id,
-                    &sender_name,
-                    sent_at_ms,
-                    &item,
-                );
+            SlotDelivery::StreamPublish(peer_assoc, out_cap, msg_item) => {
+                flush_pending_writes_sync(&peer_assoc, vec![(out_cap, vec![msg_item])]);
             }
             SlotDelivery::LocalOnly => {
                 self.host.on_event(NodeEvent::WeaveUpdated { weave_id });
@@ -2155,12 +3729,14 @@ impl SubverseNode {
                     }
                 }
             }
+            let rcpt_ts = now_epoch_ms();
             weave.items.push(WeaveRecord {
                 id: rcpt_id,
+                sent_at: rcpt_ts,
                 item: make_message_item(
                     "merchant_shoes",
                     "Joe's Shoes",
-                    now_epoch_ms(),
+                    rcpt_ts,
                     format!("Payment confirmed! Order #{invoice_id} shipping to {addr}.").fit(),
                 ),
             });
@@ -2254,98 +3830,71 @@ fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
     }
 }
 
-async fn publish_to_outbox_stream_async(
-    out_pipe: &Item,
-    room_tag: &str,
-    author_id: &str,
-    sender_name: &str,
-    sent_at_ms: i64,
-    payload: &Item,
-) {
-    let Item::StreamIn(ref stream_in) = out_pipe else {
-        return;
-    };
-    let envelope: Item = assoc::Association::derive_iter([
-        (fit!("type"), fit!("ChatEnvelope")),
-        (fit!("room"), room_tag.to_string().fit()),
-        (fit!("author_id"), author_id.to_string().fit()),
-        (fit!("author_name"), sender_name.to_string().fit()),
-        (fit!("sender"), sender_name.to_string().fit()),
-        (fit!("sent_at"), Item::Int(sent_at_ms)),
-        (fit!("payload"), payload.clone()),
-    ])
-    .fit();
-    let _ = stream_in.put(envelope).into_future().await;
-}
-
-fn publish_to_outbox_stream(
-    out_pipe: &Item,
-    room_tag: &str,
-    author_id: &str,
-    sender_name: &str,
-    sent_at_ms: i64,
-    payload: &Item,
-) {
-    block_on_tokio(publish_to_outbox_stream_async(
-        out_pipe,
-        room_tag,
-        author_id,
-        sender_name,
-        sent_at_ms,
-        payload,
-    ));
-}
-
 fn append_outbound_item_to_weave(
     db_path: &Path,
     guard: &mut SessionInner,
     weave_id: &str,
     item: Item,
-) -> Option<(Item, String, String, String, i64, Item)> {
+) -> Option<(StreamWriteCap, Item)> {
     guard.next_msg_seq += 1;
-    let msg_id = format!("m_{}", guard.next_msg_seq);
+    let seq_num = guard.next_msg_seq;
     guard.next_msg_seq += 1;
-    let reply_id = format!("m_{}", guard.next_msg_seq);
+    let reply_seq = guard.next_msg_seq;
     let sent_at_ms = now_epoch_ms();
-    let author_id = guard.public_identity.address.clone();
-    let sender_name = guard.device_name.clone();
     let preview_str = preview_summary_for_item(db_path, &item);
 
-    let mut remote_room_tag: Option<String> = None;
-    let mut routes_outbox = false;
-
-    if let Some(weave) = guard.weaves.get_mut(weave_id) {
+    let (is_anon, out_cap_opt) = {
+        let Some(weave) = guard.weaves.get_mut(weave_id) else {
+            return None;
+        };
         weave.preview_update(&preview_str);
-        routes_outbox = weave.routes_via_outbox;
-        if weave_id == "party" || weave_id.starts_with("room:") {
-            remote_room_tag = Some(weave_id.to_string());
-        } else if let Some(ref rpid) = weave.remote_peer_id {
-            remote_room_tag = Some(format!("dm:{rpid}"));
-        }
+        (weave.summary.is_anonymous, weave.output_caps.first().cloned())
+    };
 
-        // For outbox-routed weaves, `my_stream`'s `stream_watch` task appends the message
-        // (zero double-feeding, unified replay-from-0 path!). Only push locally if no outbox pipe.
-        if !routes_outbox || guard.outbox_pipe.is_none() {
-            weave.items.push(WeaveRecord {
-                id: msg_id,
-                item: make_message_item(&author_id, "You", sent_at_ms, item.clone()),
-            });
+    let author_id = if is_anon {
+        "anon".to_string()
+    } else {
+        guard.public_identity.address.clone()
+    };
+    let sender_name = if is_anon {
+        "Anonymous".to_string()
+    } else {
+        guard.device_name.clone()
+    };
 
-            if weave_id == "llm" {
-                let q = parse_kcats_literal(
-                    "[[[i? Image [[evening \"Sat Night\"]]]] [i?] graph-query [[i] 🔍] 🚜 ▶️]",
-                );
-                weave.items.push(WeaveRecord {
-                    id: reply_id,
-                    item: make_message_item("agent_llm", "Assistant", now_epoch_ms(), q),
-                });
-            }
-        }
+    if let Some(out_cap) = out_cap_opt {
+        let short_sid = &out_cap.stream_id[..8.min(out_cap.stream_id.len())];
+        let msg_id = format!("msg_{short_sid}_{sent_at_ms}_{seq_num}");
+        let msg_item: Item = assoc::Association::derive_iter([
+            (fit!("type"), fit!("Message")),
+            (fit!("id"), msg_id.fit()),
+            (fit!("author_id"), author_id.fit()),
+            (fit!("author_name"), sender_name.fit()),
+            (fit!("sent_at"), Item::Int(sent_at_ms)),
+            (fit!("content"), item),
+        ])
+        .fit();
+        return Some((out_cap, msg_item));
     }
 
-    if routes_outbox {
-        if let (Some(out_pipe), Some(tag)) = (guard.outbox_pipe.clone(), remote_room_tag) {
-            return Some((out_pipe, tag, author_id, sender_name, sent_at_ms, item));
+    // Local-only demo weaves (e.g. `llm`, `shoes`) have no backing stream
+    if let Some(weave) = guard.weaves.get_mut(weave_id) {
+        weave.items.push(WeaveRecord {
+            id: format!("m_{seq_num}"),
+            sent_at: sent_at_ms,
+            item: make_message_item(&author_id, "You", sent_at_ms, item),
+        });
+
+        if weave_id == "llm" {
+            let q = parse_kcats_literal(
+                "[[[i? Image [[evening \"Sat Night\"]]]] [i?] graph-query [[i] 🔍] 🚜 ▶️]",
+            );
+            let r_ts = now_epoch_ms();
+            weave.items.push(WeaveRecord {
+                id: format!("m_{reply_seq}"),
+                sent_at: r_ts,
+                item: make_message_item("agent_llm", "Assistant", r_ts, q),
+            });
         }
     }
     None
@@ -2354,7 +3903,7 @@ fn append_outbound_item_to_weave(
 fn drain_weave_receivers(
     db_path: &Path,
     guard: &mut SessionInner,
-) -> (Vec<String>, Vec<(Item, String, String, String, i64, Item)>) {
+) -> (Vec<String>, Vec<(StreamWriteCap, Vec<Item>)>) {
     let mut pending: Vec<(String, Item)> = Vec::new();
     for (wid, weave) in guard.weaves.iter() {
         if let Some(ref rx) = weave.local_input_rx {
@@ -2366,119 +3915,365 @@ fn drain_weave_receivers(
         }
     }
     let mut touched = Vec::new();
-    let mut out_pubs = Vec::new();
+    let mut stream_writes: Vec<(StreamWriteCap, Vec<Item>)> = Vec::new();
     for (wid, wire_item) in pending {
-        if let Some(p) = append_outbound_item_to_weave(db_path, guard, &wid, wire_item) {
-            out_pubs.push(p);
+        if let Some((out_cap, msg_item)) =
+            append_outbound_item_to_weave(db_path, guard, &wid, wire_item)
+        {
+            stream_writes.push((out_cap, vec![msg_item]));
         } else if !touched.contains(&wid) {
-            // Non-outbox weave already pushed to `weave.items` directly
             touched.push(wid);
         }
     }
-    (touched, out_pubs)
+    (touched, stream_writes)
+}
+
+fn spawn_weave_input_watchers(
+    node: &Arc<SubverseNode>,
+    watchers: Vec<(String, StreamReadCap, u64)>,
+) {
+    let weak_node = Arc::downgrade(node);
+    for (wid, cap, from_seq) in watchers {
+        let should_spawn = {
+            let g = node.inner.lock().unwrap();
+            g.weaves
+                .get(&wid)
+                .is_some_and(|w| !w.watched_inputs.contains_key(&cap.stream_id))
+        };
+        if !should_spawn {
+            continue;
+        }
+        let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+        let db_path = node.db_path.clone();
+        let weak_w = Weak::clone(&weak_node);
+        let wid_task = wid.clone();
+        let cap_sid = cap.stream_id.clone();
+        let sid_task = cap.stream_id.clone();
+
+        let join = TOKIO_RT.spawn(async move {
+            let _ = register_read_cap_in_store(&db_path, &cap);
+            let spec = cap.to_watch_spec(from_seq, true);
+            let Ok(Item::StreamOut(stream_out)) =
+                kcats_p2p::stream_watch(peer_assoc.clone(), spec)
+                    .into_future()
+                    .await
+            else {
+                return;
+            };
+
+            let mut local_seq = from_seq;
+            while let Ok(ev_item) = stream_out.receiver.recv_async().await {
+                let seq_idx = local_seq as usize;
+                local_seq = local_seq.saturating_add(1);
+                let Some(node_live) = weak_w.upgrade() else {
+                    return;
+                };
+                let Some((msg_id, sent_at, msg_item)) =
+                    parse_message_from_stream_item(&ev_item, &sid_task, seq_idx)
+                else {
+                    continue;
+                };
+                if let Some(entries) = extract_assoc_entries(&msg_item) {
+                    if let Some(content) = entries.get("content") {
+                        sync_referenced_streams_recursively(
+                            &peer_assoc,
+                            &node_live.db_path,
+                            content,
+                            0,
+                        )
+                        .await;
+                    }
+                }
+                let inserted = {
+                    let mut g = node_live.inner.lock().unwrap();
+                    if let Some(w) = g.weaves.get_mut(&wid_task) {
+                        insert_weave_record_ordered(&node_live.db_path, w, msg_id, sent_at, msg_item)
+                    } else {
+                        false
+                    }
+                };
+                if inserted {
+                    node_live.host.on_event(NodeEvent::WeaveUpdated {
+                        weave_id: wid_task.clone(),
+                    });
+                }
+            }
+        });
+
+        let ah = join.abort_handle();
+        let mut g = node.inner.lock().unwrap();
+        if let Some(w) = g.weaves.get_mut(&wid) {
+            if w.watched_inputs.contains_key(&cap_sid) {
+                ah.abort();
+            } else {
+                w.watched_inputs.insert(cap_sid, ah);
+            }
+        } else {
+            ah.abort();
+        }
+    }
+}
+
+fn spawn_system_stream_watchers(
+    node: &Arc<SubverseNode>,
+    root_frontier: u64,
+    vault_frontier: u64,
+    settings_frontier: u64,
+    contacts_frontier: u64,
+    weaves_frontier: u64,
+) {
+    let weak_node = Arc::downgrade(node);
+    let (peer_assoc, role_caps) = {
+        let g = node.inner.lock().unwrap();
+        (g.peer_assoc.clone(), g.role_caps.clone())
+    };
+
+    // 1. Root Public Identity Stream watcher (supports recovery onto wiped DB without forking)
+    {
+        let root_sid = node.keys.root_address.clone();
+        let root_id_bytes = node.keys.root_id_bytes;
+        let weak_r = Weak::clone(&weak_node);
+        let pa = peer_assoc.clone();
+        let rsid_key = root_sid.clone();
+        let join = TOKIO_RT.spawn(async move {
+            let spec = assoc::Association::derive_iter([
+                (fit!("id"), root_sid.fit()),
+                (fit!("script-hash"), root_id_bytes.to_vec().fit()),
+                (fit!("root-id"), root_id_bytes.to_vec().fit()),
+                (fit!("kind"), fit!("root")),
+                (fit!("encrypted"), false.fit()),
+                (fit!("from-seq"), Item::Int(root_frontier as i64)),
+                (fit!("share"), true.fit()),
+            ])
+            .fit();
+            let Ok(Item::StreamOut(stream_out)) =
+                kcats_p2p::stream_watch(pa, spec).into_future().await
+            else {
+                return;
+            };
+            while let Ok(ev_item) = stream_out.receiver.recv_async().await {
+                let Some(node_live) = weak_r.upgrade() else {
+                    return;
+                };
+                if let Some(e) = extract_assoc_entries(&ev_item) {
+                    if e.get("type").and_then(item_as_str).as_deref() == Some("SubverseIdentity") {
+                        if let Some(dn) = e
+                            .get("display_name")
+                            .or_else(|| e.get("name"))
+                            .and_then(item_as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            let mut g = node_live.inner.lock().unwrap();
+                            g.public_identity.display_name = dn.clone();
+                            let slug = dn.trim().to_lowercase().replace(' ', ".");
+                            g.public_identity.handle = format!("@{slug}");
+                        }
+                    }
+                }
+            }
+        });
+        node.inner
+            .lock()
+            .unwrap()
+            .watched_system_streams
+            .insert(rsid_key, join.abort_handle());
+    }
+
+    // 2. Private Vault Stream watcher
+    {
+        let v_cap = node.keys.vault_cap.to_read_cap();
+        let v_sid_key = v_cap.stream_id.clone();
+        let weak_v = Weak::clone(&weak_node);
+        let pa = peer_assoc.clone();
+        let join = TOKIO_RT.spawn(async move {
+            let spec = v_cap.to_watch_spec(vault_frontier, true);
+            let Ok(Item::StreamOut(stream_out)) =
+                kcats_p2p::stream_watch(pa.clone(), spec).into_future().await
+            else {
+                return;
+            };
+            while let Ok(ev_item) = stream_out.receiver.recv_async().await {
+                let Some(node_live) = weak_v.upgrade() else {
+                    return;
+                };
+                let Some(e) = extract_assoc_entries(&ev_item) else {
+                    continue;
+                };
+                if e.get("type").and_then(item_as_str).as_deref() != Some("VaultStream") {
+                    continue;
+                }
+                let (Some(role), Some(cap)) = (
+                    e.get("role").and_then(item_as_str),
+                    StreamWriteCap::from_item(&ev_item),
+                ) else {
+                    continue;
+                };
+                let _ = register_write_cap_in_store(&node_live.db_path, &cap);
+                let prev_sid = {
+                    let mut g = node_live.inner.lock().unwrap();
+                    g.recorded_vault_roles.insert(role.clone());
+                    let old = g.role_caps.insert(role.clone(), cap.clone()).map(|c| c.stream_id);
+                    old
+                };
+                if prev_sid.as_deref() != Some(cap.stream_id.as_str()) {
+                    spawn_role_stream_watcher(&node_live, &role, cap, 0);
+                }
+            }
+        });
+        node.inner
+            .lock()
+            .unwrap()
+            .watched_system_streams
+            .insert(v_sid_key, join.abort_handle());
+    }
+
+    // 3. Default role substream watchers
+    if let Some(wcap) = role_caps.get("weaves").cloned() {
+        spawn_role_stream_watcher(node, "weaves", wcap, weaves_frontier);
+    }
+    if let Some(scap) = role_caps.get("settings").cloned() {
+        spawn_role_stream_watcher(node, "settings", scap, settings_frontier);
+    }
+    if let Some(ccap) = role_caps.get("contacts").cloned() {
+        spawn_role_stream_watcher(node, "contacts", ccap, contacts_frontier);
+    }
+    if let Some(mcap) = role_caps.get("media").cloned() {
+        let mf = read_stream_with_frontier(&node.db_path, &mcap.stream_id).1;
+        spawn_role_stream_watcher(node, "media", mcap, mf);
+    }
+}
+
+fn spawn_role_stream_watcher(
+    node: &Arc<SubverseNode>,
+    role: &str,
+    cap: StreamWriteCap,
+    from_seq: u64,
+) {
+    let already_watched = node
+        .inner
+        .lock()
+        .unwrap()
+        .watched_system_streams
+        .contains_key(&cap.stream_id);
+    if already_watched {
+        return;
+    }
+    let weak_node = Arc::downgrade(node);
+    let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+    let role_name = role.to_string();
+    let read_cap = cap.to_read_cap();
+    let sid_key = cap.stream_id.clone();
+
+    let join = TOKIO_RT.spawn(async move {
+        let spec = read_cap.to_watch_spec(from_seq, true);
+        let Ok(Item::StreamOut(stream_out)) =
+            kcats_p2p::stream_watch(peer_assoc.clone(), spec).into_future().await
+        else {
+            return;
+        };
+        while let Ok(ev_item) = stream_out.receiver.recv_async().await {
+            let Some(node_live) = weak_node.upgrade() else {
+                return;
+            };
+            match role_name.as_str() {
+                "weaves" => {
+                    let res = {
+                        let mut g = node_live.inner.lock().unwrap();
+                        apply_persisted_weave_item(&node_live.db_path, &mut g, &ev_item)
+                    };
+                    if let Some((wid, watchers, pump_opt)) = res {
+                        if let Some((pwid, rx)) = pump_opt {
+                            spawn_weave_display_pump(Arc::downgrade(&node_live), pwid, rx);
+                        }
+                        spawn_weave_input_watchers(&node_live, watchers);
+                        node_live.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+                    }
+                }
+                "settings" => {
+                    if let Some(e) = extract_assoc_entries(&ev_item) {
+                        if e.get("type").and_then(item_as_str).as_deref() == Some("NodeSettings") {
+                            let mut new_relays = Vec::new();
+                            {
+                                let mut g = node_live.inner.lock().unwrap();
+                                if let Some(addr) = e.get("shipping_address").and_then(item_as_str)
+                                {
+                                    if !addr.is_empty() {
+                                        g.shipping_address = addr;
+                                    }
+                                }
+                                if let Some(Item::List(rels)) = e.get("relays") {
+                                    for r in rels.iter().filter_map(item_as_str) {
+                                        if !r.is_empty() && !g.saved_relays.contains(&r) {
+                                            g.saved_relays.push(r.clone());
+                                            new_relays.push(r);
+                                        }
+                                    }
+                                }
+                            }
+                            for r in new_relays {
+                                let _ = kcats_p2p::peer_relay(peer_assoc.clone(), r.fit())
+                                    .into_future()
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                "contacts" => {
+                    if let Some(e) = extract_assoc_entries(&ev_item) {
+                        if e.get("type").and_then(item_as_str).as_deref() == Some("PeerContact") {
+                            if let (Some(root_addr), Some(dev), Some(dh_pk), Some(auth_pk)) = (
+                                e.get("root_address").and_then(item_as_str),
+                                e.get("device_name").and_then(item_as_str),
+                                e.get("dh_pubkey").and_then(extract_bytes_32),
+                                e.get("author_pubkey").and_then(extract_bytes_32),
+                            ) {
+                                let last_seen = e
+                                    .get("last_seen_ms")
+                                    .and_then(mapper::item_as_i64)
+                                    .unwrap_or(0);
+                                let mut g = node_live.inner.lock().unwrap();
+                                g.contacts.insert(
+                                    root_addr.clone(),
+                                    PeerContactInfo {
+                                        root_address: root_addr,
+                                        device_name: dev,
+                                        dh_pubkey: dh_pk,
+                                        author_pubkey: auth_pk,
+                                        last_seen_ms: last_seen,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let ah = join.abort_handle();
+    let mut g = node.inner.lock().unwrap();
+    if g.watched_system_streams.contains_key(&sid_key) {
+        ah.abort();
+    } else {
+        g.watched_system_streams.insert(sid_key, ah);
+    }
 }
 
 /// Background Tokio mesh task:
-/// - Subscribes to our own persistent Outbox stream (`my_stream`) from seq 0 (startup replay + live watch).
-/// - Auto-connects to standard host relay candidates (`10.0.2.2:41017` on Android Emulator, `127.0.0.1:41017` via USB `adb reverse`).
-/// - Discovers connected peers' `PeerCard` capabilities via `dht-get`.
-/// - Spawns `stream-watch` tasks on remote peers' Outbox streams, recursively running `stream-sync`
-///   for any shared streams, binary `Image` blobs, and decomposed `Person` contact graphs!
+/// - Reconnects saved relays from the Vault `settings` stream and standard Android host relay candidates.
+/// - Discovers connected peers' `PeerCard` capabilities (`root_address`, `dh_pubkey`, `author_pubkey`, `rooms`).
+/// - Establishes persistent X25519 DH rendezvous 1:1 peer weaves and multi-party group room weaves.
 fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
     TOKIO_RT.spawn(async move {
-        // 1. Self-subscribe to `my_stream` (outbox) from seq 0 so startup replay + live writes flow through one path!
+        // Attempt reconnecting saved relays on startup cleanly in background
         if let Some(node_init) = weak_node.upgrade() {
-            let (peer_assoc, my_root_addr, my_dev_name, outbox_spec_opt) = {
+            let (pa, relays) = {
                 let g = node_init.inner.lock().unwrap();
-                (
-                    g.peer_assoc.clone(),
-                    g.public_identity.address.clone(),
-                    g.device_name.clone(),
-                    g.outbox_spec.clone(),
-                )
+                (g.peer_assoc.clone(), g.saved_relays.clone())
             };
-            if let Some((my_sid, my_pk, my_key_opt)) = outbox_spec_opt {
-                let weak_self = Weak::clone(&weak_node);
-                TOKIO_RT.spawn(async move {
-                    let mut spec_pairs: Vec<(assoc::KeyItem, Item)> = vec![
-                        (fit!("id"), my_sid.fit()),
-                        (fit!("pubkey"), my_pk.fit()),
-                        (fit!("share"), false.fit()),
-                    ];
-                    if let Some(k) = my_key_opt {
-                        spec_pairs.push((fit!("key"), k.fit()));
-                    }
-                    let spec = assoc::Association::derive_iter(spec_pairs).fit();
-                    let Ok(Item::StreamOut(stream_out)) =
-                        kcats_p2p::stream_watch(peer_assoc, spec).into_future().await
-                    else {
-                        return;
-                    };
-
-                    while let Ok(ev_item) = stream_out.receiver.recv_async().await {
-                        let Some(node_live) = weak_self.upgrade() else {
-                            return;
-                        };
-                        let Some(env_entries) = extract_assoc_entries(&ev_item) else {
-                            continue;
-                        };
-                        if env_entries.get("type").and_then(item_as_str).as_deref()
-                            != Some("ChatEnvelope")
-                        {
-                            continue;
-                        }
-                        let Some(room_tag) = env_entries.get("room").and_then(item_as_str) else {
-                            continue;
-                        };
-                        let Some(payload) = env_entries.get("payload").cloned() else {
-                            continue;
-                        };
-                        let author_id = env_entries
-                            .get("author_id")
-                            .and_then(item_as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| my_root_addr.clone());
-                        let author_name = env_entries
-                            .get("author_name")
-                            .or_else(|| env_entries.get("sender"))
-                            .and_then(item_as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| my_dev_name.clone());
-                        let sent_at = env_entries
-                            .get("sent_at")
-                            .and_then(mapper::item_as_i64)
-                            .unwrap_or_else(now_epoch_ms);
-
-                        let msg_item =
-                            make_message_item(&author_id, &author_name, sent_at, payload);
-                        let preview = preview_summary_for_item(&node_live.db_path, &msg_item);
-
-                        let target_weave_id = {
-                            let mut g = node_live.inner.lock().unwrap();
-                            let wid = if room_tag == "party" || room_tag.starts_with("room:") {
-                                ensure_group_weave(&mut g, &room_tag).0
-                            } else if let Some(rpid) = room_tag.strip_prefix("dm:") {
-                                ensure_dm_weave(&mut g, rpid, None)
-                            } else {
-                                continue;
-                            };
-
-                            g.next_msg_seq += 1;
-                            let mid = format!("self_{}", g.next_msg_seq);
-                            if let Some(w) = g.weaves.get_mut(&wid) {
-                                w.preview_update(&preview);
-                                w.items.push(WeaveRecord {
-                                    id: mid,
-                                    item: msg_item,
-                                });
-                            }
-                            wid
-                        };
-                        node_live.host.on_event(NodeEvent::WeaveUpdated {
-                            weave_id: target_weave_id,
-                        });
-                    }
-                });
+            for r in relays {
+                let _ = kcats_p2p::peer_relay(pa.clone(), r.fit()).into_future().await;
             }
         }
 
@@ -2488,21 +4283,29 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                 return;
             };
 
-            let (peer_assoc, my_peer_id) = {
+            let (peer_assoc, my_peer_id, saved_relays) = {
                 let g = node.inner.lock().unwrap();
-                (g.peer_assoc.clone(), g.peer_id.clone())
+                (g.peer_assoc.clone(), g.peer_id.clone(), g.saved_relays.clone())
             };
+
+            // Re-dial saved relays every ~3s in case a relay restarted or network came up
+            if tick_idx > 0 && tick_idx % 10 == 0 {
+                for r in saved_relays {
+                    let _ = kcats_p2p::peer_relay(peer_assoc.clone(), r.fit())
+                        .into_future()
+                        .await;
+                }
+            }
 
             // Periodically attempt standard host relay hub ports on Android (non-blocking if offline)
             #[cfg(target_os = "android")]
-            if tick_idx % 5 == 0 {
+            if tick_idx % 10 == 0 {
                 for cand in ["/ip4/127.0.0.1/tcp/41017", "/ip4/10.0.2.2/tcp/41017"] {
                     let _ = kcats_p2p::peer_relay(peer_assoc.clone(), cand.to_string().fit())
                         .into_future()
                         .await;
                 }
             }
-            let _ = tick_idx;
             tick_idx = tick_idx.wrapping_add(1);
 
             let connected: Vec<String> =
@@ -2511,35 +4314,57 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                     _ => Vec::new(),
                 };
 
-            let mut to_discover: Vec<String> = Vec::new();
+            let mut to_probe: Vec<String> = Vec::new();
             let mut count_changed: Option<u32> = None;
-            let (async_touched_weaves, async_p2p_pubs) = {
+            let mut should_republish_on_connect = false;
+            let (async_touched_weaves, async_writes) = {
                 let mut g = node.inner.lock().unwrap();
                 let drained = drain_weave_receivers(&node.db_path, &mut g);
                 if connected.len() != g.last_peer_count {
+                    if connected.len() > g.last_peer_count {
+                        should_republish_on_connect = true;
+                    }
                     g.last_peer_count = connected.len();
                     count_changed = Some(connected.len() as u32);
                 }
+                let now_inst = Instant::now();
                 for pid in &connected {
-                    if pid != &my_peer_id && !g.watched_remote_peers.contains(pid) {
-                        to_discover.push(pid.clone());
+                    if pid == &my_peer_id {
+                        continue;
+                    }
+                    let ready = match g.peer_card_probe_times.get(pid) {
+                        None => true,
+                        Some(last) => {
+                            // If we already know this peer has a card, re-reading local kv_records is instant;
+                            // if it's a relay hub without a card, back off 3s between network probes!
+                            let backoff = if g.known_peer_cards.contains_key(pid) {
+                                Duration::from_millis(200)
+                            } else {
+                                Duration::from_secs(3)
+                            };
+                            now_inst.duration_since(*last) >= backoff
+                        }
+                    };
+                    if ready {
+                        g.peer_card_probe_times.insert(pid.clone(), now_inst);
+                        to_probe.push(pid.clone());
                     }
                 }
                 drained
             };
-            for (out_pipe, room_tag, author_id, sender_name, sent_at_ms, wire_item) in
-                async_p2p_pubs
-            {
-                publish_to_outbox_stream_async(
-                    &out_pipe,
-                    &room_tag,
-                    &author_id,
-                    &sender_name,
-                    sent_at_ms,
-                    &wire_item,
-                )
-                .await;
+
+            if should_republish_on_connect {
+                let (dkey, citem) = {
+                    let g = node.inner.lock().unwrap();
+                    (
+                        peer_card_dht_key(&g.peer_id),
+                        build_peer_card_item(&node.keys, &g),
+                    )
+                };
+                publish_peer_card_async(&peer_assoc, dkey, citem).await;
             }
+
+            flush_pending_writes_async(&peer_assoc, async_writes).await;
             for wid in async_touched_weaves {
                 node.host
                     .on_event(NodeEvent::WeaveUpdated { weave_id: wid });
@@ -2549,209 +4374,295 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                 node.host.on_event(NodeEvent::PeersChanged { count: c });
             }
 
-            for remote_pid in to_discover {
-                let key = peer_card_dht_key(&remote_pid);
-                let Ok(Ok(Item::Bytes(card_bytes))) = tokio::time::timeout(
-                    Duration::from_millis(600),
-                    kcats_p2p::dht_get(peer_assoc.clone(), key.fit()).into_future(),
-                )
-                .await
-                else {
-                    continue;
-                };
-                let Ok(card_str) = String::from_utf8(card_bytes.to_vec()) else {
-                    continue;
-                };
-                let Ok(mut parsed) = serialize::parse(card_str) else {
-                    continue;
-                };
-                let Some(card_item) = parsed.pop_front() else {
-                    continue;
-                };
-                let Some(entries) = extract_assoc_entries(&card_item) else {
-                    continue;
-                };
-                let Some(remote_sid) = entries.get("stream_id").and_then(item_as_str) else {
-                    continue;
-                };
-                let Some(remote_pk) = entries.get("pubkey").cloned() else {
-                    continue;
-                };
-                let remote_key_opt = entries.get("key").cloned();
-                let remote_root_addr = entries
-                    .get("root_address")
-                    .and_then(item_as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| remote_pid.clone());
-                let remote_name = entries
-                    .get("device_name")
-                    .and_then(item_as_str)
-                    .unwrap_or_else(|| format!("Peer {}", &remote_pid[..8.min(remote_pid.len())]));
-
-                let room_id = {
-                    let mut g = node.inner.lock().unwrap();
-                    if !g.watched_remote_peers.insert(remote_pid.clone()) {
-                        continue;
-                    }
-                    ensure_dm_weave(&mut g, &remote_pid, Some(&remote_name))
-                };
-                node.host
-                    .on_event(NodeEvent::WeaveUpdated {
-                        weave_id: room_id.clone(),
-                    });
-
-                // Spawn live `stream-watch` task on this remote peer's Outbox stream!
-                let weak_for_watcher = Weak::clone(&weak_node);
-                let peer_assoc_watcher = peer_assoc.clone();
-                let my_pid_watcher = my_peer_id.clone();
-                TOKIO_RT.spawn(async move {
-                    let mut spec_pairs: Vec<(assoc::KeyItem, Item)> = vec![
-                        (fit!("id"), remote_sid.fit()),
-                        (fit!("pubkey"), remote_pk),
-                    ];
-                    if let Some(k) = remote_key_opt {
-                        spec_pairs.push((fit!("key"), k));
-                    }
-                    let spec = assoc::Association::derive_iter(spec_pairs).fit();
-                    let Ok(Item::StreamOut(stream_out)) =
-                        kcats_p2p::stream_watch(peer_assoc_watcher.clone(), spec)
-                            .into_future()
-                            .await
-                    else {
-                        return;
-                    };
-
-                    while let Ok(ev_item) = stream_out.receiver.recv_async().await {
-                        let Some(node_live) = weak_for_watcher.upgrade() else {
-                            return;
-                        };
-                        let Some(env_entries) = extract_assoc_entries(&ev_item) else {
-                            continue;
-                        };
-                        if env_entries.get("type").and_then(item_as_str).as_deref()
-                            != Some("ChatEnvelope")
-                        {
-                            continue;
-                        }
-                        let Some(room_tag) = env_entries.get("room").and_then(item_as_str) else {
-                            continue;
-                        };
-                        let sender = env_entries
-                            .get("author_name")
-                            .or_else(|| env_entries.get("sender"))
-                            .and_then(item_as_str)
-                            .unwrap_or_else(|| remote_name.clone());
-                        let author_id = env_entries
-                            .get("author_id")
-                            .and_then(item_as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| remote_root_addr.clone());
-                        let sent_at = env_entries
-                            .get("sent_at")
-                            .and_then(mapper::item_as_i64)
-                            .unwrap_or_else(now_epoch_ms);
-                        let Some(payload) = env_entries.get("payload").cloned() else {
-                            continue;
-                        };
-
-                        let target_weave_id = if room_tag == "party" || room_tag.starts_with("room:") {
-                            room_tag.clone()
-                        } else if room_tag == format!("dm:{my_pid_watcher}") {
-                            room_id.clone()
-                        } else {
-                            continue;
-                        };
-
-                        // Sync any referenced streams, binary image blobs, and decomposed contact graphs into our `subverse.db`!
-                        sync_referenced_streams_recursively(
-                            &peer_assoc_watcher,
-                            &node_live.db_path,
-                            &payload,
-                            0,
+            // Probe PeerCards concurrently
+            let probe_handles: Vec<_> = to_probe
+                .into_iter()
+                .map(|remote_pid| {
+                    let pa = peer_assoc.clone();
+                    TOKIO_RT.spawn(async move {
+                        let key = peer_card_dht_key(&remote_pid);
+                        let res = tokio::time::timeout(
+                            Duration::from_millis(250),
+                            kcats_p2p::dht_get(pa, key.fit()).into_future(),
                         )
                         .await;
-
-                        {
-                            let mut g = node_live.inner.lock().unwrap();
-                            if (target_weave_id == "party" || target_weave_id.starts_with("room:"))
-                                && !g.weaves.contains_key(&target_weave_id)
-                            {
-                                let _ = ensure_group_weave(&mut g, &target_weave_id);
-                            }
-                            g.next_msg_seq += 1;
-                            let mid = format!("p2p_{}", g.next_msg_seq);
-                            let msg_item = make_message_item(&author_id, &sender, sent_at, payload);
-                            let preview = preview_summary_for_item(&node_live.db_path, &msg_item);
-                            if let Some(w) = g.weaves.get_mut(&target_weave_id) {
-                                w.preview_update(&preview);
-                                w.items.push(WeaveRecord {
-                                    id: mid,
-                                    item: msg_item,
-                                });
-                            }
-                        }
-                        node_live.host.on_event(NodeEvent::WeaveUpdated {
-                            weave_id: target_weave_id,
-                        });
-                    }
-                });
+                        (remote_pid, res)
+                    })
+                })
+                .collect();
+            let mut probed_results = Vec::with_capacity(probe_handles.len());
+            for h in probe_handles {
+                if let Ok(r) = h.await {
+                    probed_results.push(r);
+                }
             }
 
-            tokio::time::sleep(Duration::from_millis(600)).await;
+            let mut discovered_writes: Vec<(StreamWriteCap, Vec<Item>)> = Vec::new();
+            let mut discovered_watchers: Vec<(String, StreamReadCap, u64)> = Vec::new();
+            let mut updated_weaves: Vec<String> = Vec::new();
+            let mut card_needs_republish = false;
+
+            {
+                let mut g = node.inner.lock().unwrap();
+                for (remote_pid, res) in probed_results {
+                    let Ok(Ok(Item::Bytes(card_bytes))) = res else {
+                        continue;
+                    };
+                    let Ok(card_str) = String::from_utf8(card_bytes.to_vec()) else {
+                        continue;
+                    };
+                    let Ok(mut parsed) = serialize::parse(card_str) else {
+                        continue;
+                    };
+                    let Some(card_item) = parsed.pop_front() else {
+                        continue;
+                    };
+                    let Some(entries) = extract_assoc_entries(&card_item) else {
+                        continue;
+                    };
+                    let Some(remote_root_addr) = entries
+                        .get("root_address")
+                        .and_then(item_as_str)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if remote_root_addr == node.keys.root_address {
+                        continue;
+                    }
+                    let Some(dh_pk) = entries.get("dh_pubkey").and_then(extract_bytes_32) else {
+                        continue;
+                    };
+                    let Some(author_pk) = entries
+                        .get("author_pubkey")
+                        .or_else(|| entries.get("pubkey"))
+                        .and_then(extract_bytes_32)
+                    else {
+                        continue;
+                    };
+                    let remote_name = entries
+                        .get("device_name")
+                        .and_then(item_as_str)
+                        .unwrap_or_else(|| {
+                            format!("Peer {}", &remote_root_addr[..8.min(remote_root_addr.len())])
+                        });
+
+                    let mut rooms: Vec<RoomAdvertisement> = Vec::new();
+                    for r_item in extract_spec_list(entries.get("rooms")) {
+                        if let Some(re) = extract_assoc_entries(&r_item) {
+                            if let (Some(rid), Some(rcap)) = (
+                                re.get("room_id").and_then(item_as_str),
+                                StreamReadCap::from_item(&r_item),
+                            ) {
+                                rooms.push(RoomAdvertisement { room_id: rid, cap: rcap });
+                            }
+                        }
+                    }
+                    g.known_peer_cards.insert(remote_pid.clone(), rooms.clone());
+
+                    let contact_changed = match g.contacts.get(&remote_root_addr) {
+                        Some(prev) => {
+                            prev.device_name != remote_name
+                                || prev.dh_pubkey != dh_pk
+                                || prev.author_pubkey != author_pk
+                        }
+                        None => true,
+                    };
+                    let c_info = PeerContactInfo {
+                        root_address: remote_root_addr.clone(),
+                        device_name: remote_name.clone(),
+                        dh_pubkey: dh_pk,
+                        author_pubkey: author_pk,
+                        last_seen_ms: now_epoch_ms(),
+                    };
+                    g.contacts.insert(remote_root_addr.clone(), c_info.clone());
+                    if contact_changed {
+                        queue_role_write(
+                            &node.keys,
+                            &mut g,
+                            "contacts",
+                            build_peer_contact_item(&c_info),
+                            &mut discovered_writes,
+                        );
+                    }
+
+                    let (peer_wid, peer_changed, p_watchers) = ensure_peer_weave_locked(
+                        &node.db_path,
+                        &node.keys,
+                        &mut g,
+                        &remote_root_addr,
+                        &remote_name,
+                        &dh_pk,
+                        &author_pk,
+                        &mut discovered_writes,
+                    );
+                    discovered_watchers.extend(p_watchers);
+                    if peer_changed && !updated_weaves.contains(&peer_wid) {
+                        updated_weaves.push(peer_wid);
+                    }
+
+                    for radv in rooms {
+                        let (rwid, _pipe, created, cap_added, r_watchers) =
+                            ensure_group_weave_locked(
+                                &node.db_path,
+                                &node.keys,
+                                &mut g,
+                                &radv.room_id,
+                                Some(&radv.cap),
+                                &mut discovered_writes,
+                            );
+                        discovered_watchers.extend(r_watchers);
+                        if created {
+                            card_needs_republish = true;
+                        }
+                        if (created || cap_added) && !updated_weaves.contains(&rwid) {
+                            updated_weaves.push(rwid);
+                        }
+                    }
+                }
+            }
+
+            let card_snapshot = if card_needs_republish {
+                let g = node.inner.lock().unwrap();
+                Some((
+                    peer_card_dht_key(&g.peer_id),
+                    build_peer_card_item(&node.keys, &g),
+                ))
+            } else {
+                None
+            };
+
+            flush_pending_writes_async(&peer_assoc, discovered_writes).await;
+            if let Some((dkey, citem)) = card_snapshot {
+                publish_peer_card_async(&peer_assoc, dkey, citem).await;
+            }
+            spawn_weave_input_watchers(&node, discovered_watchers);
+            for wid in updated_weaves {
+                node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+            }
+
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
     });
 }
 
-fn ensure_dm_weave(
+fn ensure_peer_weave_locked(
+    db_path: &Path,
+    keys: &NodeKeys,
     guard: &mut SessionInner,
-    remote_pid: &str,
-    remote_name_opt: Option<&str>,
-) -> String {
-    let weave_id = format!("peer:{}", &remote_pid[..12.min(remote_pid.len())]);
-    let display_name = remote_name_opt
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("Peer {}", &remote_pid[..8.min(remote_pid.len())]));
+    remote_root_addr: &str,
+    remote_name: &str,
+    remote_dh_pk: &[u8; 32],
+    remote_author_pk: &[u8; 32],
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+) -> (String, bool, Vec<(String, StreamReadCap, u64)>) {
+    let weave_id = format!("peer:{}", &remote_root_addr[..16.min(remote_root_addr.len())]);
+    let display_name = remote_name.to_string();
+    let provenance = format!(
+        "E2EE P2P Peer · {}",
+        &remote_root_addr[..12.min(remote_root_addr.len())]
+    );
+    let (my_out_cap, peer_in_cap) =
+        keys.derive_peer_pair_caps(remote_root_addr, remote_dh_pk, remote_author_pk);
 
     if let Some(existing) = guard.weaves.get_mut(&weave_id) {
-        if remote_name_opt.is_some() {
+        let mut changed = false;
+        if existing.summary.title != display_name {
             existing.summary.title = display_name.clone();
-            existing.summary.provenance = format!("Live P2P Peer · {remote_pid}");
-            if let Some(ref pipe) = existing.local_input_pipe {
-                guard.handoff_labels.insert(pipe.id, display_name);
-            }
+            changed = true;
         }
-        return weave_id;
+        if existing.summary.provenance != provenance {
+            existing.summary.provenance = provenance.clone();
+            changed = true;
+        }
+        if existing.peer_dh_pub.as_ref() != Some(remote_dh_pk)
+            || existing.peer_author_pk.as_ref() != Some(remote_author_pk)
+        {
+            existing.peer_dh_pub = Some(*remote_dh_pk);
+            existing.peer_author_pk = Some(*remote_author_pk);
+            changed = true;
+        }
+        let my_read = my_out_cap.to_read_cap();
+        if !existing
+            .input_caps
+            .iter()
+            .any(|c| c.stream_id == my_read.stream_id)
+        {
+            existing.input_caps.push(my_read);
+            changed = true;
+        }
+        if !existing
+            .input_caps
+            .iter()
+            .any(|c| c.stream_id == peer_in_cap.stream_id)
+        {
+            existing.input_caps.push(peer_in_cap);
+            changed = true;
+        }
+        if existing
+            .output_caps
+            .first()
+            .is_none_or(|o| o.stream_id != my_out_cap.stream_id)
+        {
+            existing.output_caps = vec![my_out_cap];
+            changed = true;
+        }
+        if let Some(ref pipe) = existing.local_input_pipe {
+            guard.handoff_labels.insert(pipe.id, display_name);
+        }
+        let watchers: Vec<(String, StreamReadCap, u64)> =
+            hydrate_weave_inputs_sync(db_path, existing)
+                .into_iter()
+                .map(|(c, f)| (weave_id.clone(), c, f))
+                .collect();
+        if changed {
+            queue_weave_persist(keys, guard, &weave_id, pending_writes);
+        }
+        return (weave_id, changed, watchers);
     }
 
+    let _ = register_write_cap_in_store(db_path, &my_out_cap);
+    let _ = register_read_cap_in_store(db_path, &peer_in_cap);
     let (dm_pipe, dm_rx) = Handoff::unbounded_sink();
     guard.handoff_labels.insert(dm_pipe.id, display_name.clone());
-    guard.weaves.insert(
-        weave_id.clone(),
-        WeaveInstance {
-            summary: WeaveSummary {
-                weave_id: weave_id.clone(),
-                title: display_name,
-                avatar_glyph: "📱".to_string(),
-                has_local_input: true,
-                is_anonymous: false,
-                provenance: format!("Live P2P Peer · {remote_pid}"),
-                preview: "Connected via Subverse P2P".to_string(),
-                source_count: 2,
-                output_count: 1,
-                is_running: true,
-            },
-            program_source: Some(
-                ";; 1:1 Peer DM weave\n;; inputs: [my_stream peer_stream]\n;; outputs: [my_stream]\n;; local-input: enabled"
-                    .to_string(),
-            ),
-            items: Vec::new(),
-            local_input_pipe: Some(dm_pipe),
-            local_input_rx: Some(dm_rx),
-            task_handle: None,
-            remote_peer_id: Some(remote_pid.to_string()),
-            routes_via_outbox: true,
+
+    let mut inst = WeaveInstance {
+        summary: WeaveSummary {
+            weave_id: weave_id.clone(),
+            title: display_name,
+            avatar_glyph: "📱".to_string(),
+            has_local_input: true,
+            is_anonymous: false,
+            provenance,
+            preview: "Connected via Subverse P2P".to_string(),
+            source_count: 2,
+            output_count: 1,
+            is_running: true,
         },
-    );
+        kind: WeaveKind::Peer,
+        room_id: None,
+        peer_root: Some(remote_root_addr.to_string()),
+        peer_dh_pub: Some(*remote_dh_pk),
+        peer_author_pk: Some(*remote_author_pk),
+        input_caps: vec![my_out_cap.to_read_cap(), peer_in_cap],
+        output_caps: vec![my_out_cap],
+        watched_inputs: HashMap::new(),
+        seen_msg_ids: HashSet::new(),
+        program_item: Some(default_chat_weaver_program()),
+        program_source: Some(
+            ";; E2EE 1:1 Peer weave\n;; inputs: [my_out_stream peer_in_stream]\n;; outputs: [my_out_stream]\n;; local-input: enabled"
+                .to_string(),
+        ),
+        items: Vec::new(),
+        local_input_pipe: Some(dm_pipe),
+        local_input_rx: Some(dm_rx),
+        task_handle: None,
+    };
+    let watchers: Vec<(String, StreamReadCap, u64)> = hydrate_weave_inputs_sync(db_path, &mut inst)
+        .into_iter()
+        .map(|(c, f)| (weave_id.clone(), c, f))
+        .collect();
+    guard.weaves.insert(weave_id.clone(), inst);
     if !guard.weave_order.contains(&weave_id) {
         let pos = if guard.weave_order.first().map(String::as_str) == Some("workspace") {
             1
@@ -2760,63 +4671,108 @@ fn ensure_dm_weave(
         };
         guard.weave_order.insert(pos, weave_id.clone());
     }
-    weave_id
+    queue_weave_persist(keys, guard, &weave_id, pending_writes);
+    (weave_id, true, watchers)
 }
 
-fn ensure_group_weave(guard: &mut SessionInner, raw_room: &str) -> (String, Handoff<Item>, bool) {
-    let trimmed = raw_room.trim();
-    let (weave_id, title, glyph) =
-        if trimmed.eq_ignore_ascii_case("party") || trimmed.eq_ignore_ascii_case("saturday party") {
-            (
-                "party".to_string(),
-                "Saturday Party".to_string(),
-                "🎉".to_string(),
-            )
-        } else {
-            let slug = trimmed.strip_prefix("room:").unwrap_or(trimmed);
-            (
-                format!("room:{slug}"),
-                format!("#{slug}"),
-                "👥".to_string(),
-            )
-        };
+fn ensure_group_weave_locked(
+    db_path: &Path,
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    raw_room: &str,
+    peer_room_cap: Option<&StreamReadCap>,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+) -> (String, Handoff<Item>, bool, bool, Vec<(String, StreamReadCap, u64)>) {
+    let (weave_id, title, glyph) = parse_room_slug(raw_room);
 
-    if let Some(existing) = guard.weaves.get(&weave_id) {
-        if let Some(ref p) = existing.local_input_pipe {
-            return (weave_id, p.clone(), false);
+    if let Some(existing) = guard.weaves.get_mut(&weave_id) {
+        let mut cap_added = false;
+        if let Some(rcap) = peer_room_cap {
+            if !existing
+                .input_caps
+                .iter()
+                .any(|c| c.stream_id == rcap.stream_id)
+            {
+                existing.input_caps.push(rcap.clone());
+                cap_added = true;
+            }
+        }
+        let watchers: Vec<(String, StreamReadCap, u64)> =
+            hydrate_weave_inputs_sync(db_path, existing)
+                .into_iter()
+                .map(|(c, f)| (weave_id.clone(), c, f))
+                .collect();
+        let pipe = existing
+            .local_input_pipe
+            .clone()
+            .unwrap_or_else(|| Handoff::unbounded_sink().0);
+        if cap_added {
+            queue_weave_persist(keys, guard, &weave_id, pending_writes);
+        }
+        return (weave_id, pipe, false, cap_added, watchers);
+    }
+
+    let my_room_cap = keys.derive_group_room_cap(&weave_id);
+    let _ = register_write_cap_in_store(db_path, &my_room_cap);
+    let mut input_caps = vec![my_room_cap.to_read_cap()];
+
+    // Collect any already-known peers advertising this room + explicit peer cap if given
+    for rooms in guard.known_peer_cards.values() {
+        for radv in rooms {
+            if radv.room_id == weave_id
+                && !input_caps
+                    .iter()
+                    .any(|c| c.stream_id == radv.cap.stream_id)
+            {
+                input_caps.push(radv.cap.clone());
+            }
+        }
+    }
+    if let Some(rcap) = peer_room_cap {
+        if !input_caps.iter().any(|c| c.stream_id == rcap.stream_id) {
+            input_caps.push(rcap.clone());
         }
     }
 
     let (pipe, rx) = Handoff::unbounded_sink();
     guard.handoff_labels.insert(pipe.id, title.clone());
-    guard.weaves.insert(
-        weave_id.clone(),
-        WeaveInstance {
-            summary: WeaveSummary {
-                weave_id: weave_id.clone(),
-                title,
-                avatar_glyph: glyph,
-                has_local_input: true,
-                is_anonymous: false,
-                provenance: "Live Mesh Group Room · Syncs across connected Subverse peers"
-                    .to_string(),
-                preview: "Mesh group room ready".to_string(),
-                source_count: 1,
-                output_count: 1,
-                is_running: true,
-            },
-            program_source: Some(
-                ";; Built-in group chat weave\n;; inputs: [my_stream ...peers]\n;; outputs: [my_stream]\n;; local-input: enabled"
-                    .to_string(),
-            ),
-            items: Vec::new(),
-            local_input_pipe: Some(pipe.clone()),
-            local_input_rx: Some(rx),
-            task_handle: None,
-            remote_peer_id: None,
-            routes_via_outbox: true,
+    let mut inst = WeaveInstance {
+        summary: WeaveSummary {
+            weave_id: weave_id.clone(),
+            title,
+            avatar_glyph: glyph,
+            has_local_input: true,
+            is_anonymous: false,
+            provenance: "Live Mesh Group Room · Syncs across connected Subverse peers".to_string(),
+            preview: "Mesh group room ready".to_string(),
+            source_count: input_caps.len() as u32,
+            output_count: 1,
+            is_running: true,
         },
-    );
+        kind: WeaveKind::Group,
+        room_id: Some(weave_id.clone()),
+        peer_root: None,
+        peer_dh_pub: None,
+        peer_author_pk: None,
+        input_caps,
+        output_caps: vec![my_room_cap],
+        watched_inputs: HashMap::new(),
+        seen_msg_ids: HashSet::new(),
+        program_item: Some(default_chat_weaver_program()),
+        program_source: Some(
+            ";; Persistent mesh group weave\n;; inputs: [my_room_stream ...peers]\n;; outputs: [my_room_stream]\n;; local-input: enabled"
+                .to_string(),
+        ),
+        items: Vec::new(),
+        local_input_pipe: Some(pipe.clone()),
+        local_input_rx: Some(rx),
+        task_handle: None,
+    };
+    let watchers: Vec<(String, StreamReadCap, u64)> = hydrate_weave_inputs_sync(db_path, &mut inst)
+        .into_iter()
+        .map(|(c, f)| (weave_id.clone(), c, f))
+        .collect();
+    guard.weaves.insert(weave_id.clone(), inst);
     if !guard.weave_order.contains(&weave_id) {
         let pos = if guard.weave_order.first().map(String::as_str) == Some("workspace") {
             1
@@ -2825,7 +4781,8 @@ fn ensure_group_weave(guard: &mut SessionInner, raw_room: &str) -> (String, Hand
         };
         guard.weave_order.insert(pos, weave_id.clone());
     }
-    (weave_id, pipe, true)
+    queue_weave_persist(keys, guard, &weave_id, pending_writes);
+    (weave_id, pipe, true, false, watchers)
 }
 
 fn lookup_weave_pipe_flexible(
@@ -2929,7 +4886,11 @@ fn spawn_weave_display_pump(
                 let rec_id = format!("wv_{}", g.next_msg_seq);
                 if let Some(w) = g.weaves.get_mut(&weave_id) {
                     w.preview_update(&preview_str);
-                    w.items.push(WeaveRecord { id: rec_id, item });
+                    w.items.push(WeaveRecord {
+                        id: rec_id,
+                        sent_at: now_epoch_ms(),
+                        item,
+                    });
                 } else {
                     return;
                 }
@@ -2965,10 +4926,27 @@ fn normalize_pairlist_spec(item: Item) -> Item {
     }
 }
 
+struct SentinelResult {
+    touched_weaves: Vec<String>,
+    display_pumps: Vec<(String, flume::Receiver<Item>)>,
+    new_watchers: Vec<(String, StreamReadCap, u64)>,
+    writes: Vec<(StreamWriteCap, Vec<Item>)>,
+    card_changed: bool,
+}
+
 fn process_workspace_sentinels(
     db_path: &Path,
+    keys: &NodeKeys,
     guard: &mut SessionInner,
-) -> Result<(Vec<String>, Vec<(String, flume::Receiver<Item>)>), String> {
+) -> Result<SentinelResult, String> {
+    let mut res = SentinelResult {
+        touched_weaves: Vec::new(),
+        display_pumps: Vec::new(),
+        new_watchers: Vec::new(),
+        writes: Vec::new(),
+        card_changed: false,
+    };
+
     // Process stack items in chronological execution order (bottom-of-stack -> ToS)
     // so compound one-liners like `... "bot" bg jobs` run `bg` before `jobs`!
     let current = stack_to_vec(&guard.env);
@@ -2978,7 +4956,8 @@ fn process_workspace_sentinels(
             .map(|op| {
                 matches!(
                     op.as_str(),
-                    "chat-pipe"
+                    "vault"
+                        | "chat-pipe"
                         | "weave-pipe"
                         | "join-room"
                         | "send-to"
@@ -2991,11 +4970,9 @@ fn process_workspace_sentinels(
             .unwrap_or(false)
     });
     if !has_sentinel {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(res);
     }
 
-    let mut touched_weaves: Vec<String> = Vec::new();
-    let mut spawn_pumps: Vec<(String, flume::Receiver<Item>)> = Vec::new();
     let mut new_stack_oldest_first: Vec<Item> = Vec::with_capacity(current.len());
     for item in current.into_iter().rev() {
         let op_opt = extract_assoc_entries(&item).and_then(|entries| {
@@ -3009,6 +4986,28 @@ fn process_workspace_sentinels(
         };
 
         match op.as_str() {
+            "vault" => {
+                let role_id = |r: &str| {
+                    guard
+                        .role_caps
+                        .get(r)
+                        .map(|c| c.stream_id.clone())
+                        .unwrap_or_else(|| keys.derive_role_cap(r).stream_id)
+                };
+                let vault_assoc = assoc::Association::derive_iter([
+                    (fit!("type"), fit!("Vault")),
+                    (fit!("id"), fit!("subverse_vault")),
+                    (fit!("name"), "Private Vault".to_string().fit()),
+                    (fit!("public_identity"), keys.root_address.clone().fit()),
+                    (fit!("vault_stream"), keys.vault_cap.stream_id.clone().fit()),
+                    (fit!("weaves_stream"), role_id("weaves").fit()),
+                    (fit!("contacts_stream"), role_id("contacts").fit()),
+                    (fit!("media_stream"), role_id("media").fit()),
+                    (fit!("settings_stream"), role_id("settings").fit()),
+                ])
+                .fit();
+                new_stack_oldest_first.push(vault_assoc);
+            }
             "chat-pipe" => {
                 let cid = entries
                     .get("chat_id")
@@ -3037,9 +5036,20 @@ fn process_workspace_sentinels(
                 if rid.trim().is_empty() {
                     return Err("join-room expects a non-empty room name string.".to_string());
                 }
-                let (wid, pipe, created) = ensure_group_weave(guard, &rid);
-                if created && !touched_weaves.contains(&wid) {
-                    touched_weaves.push(wid);
+                let (wid, pipe, created, _cap_added, watchers) = ensure_group_weave_locked(
+                    db_path,
+                    keys,
+                    guard,
+                    &rid,
+                    None,
+                    &mut res.writes,
+                );
+                res.new_watchers.extend(watchers);
+                if created {
+                    res.card_changed = true;
+                    if !res.touched_weaves.contains(&wid) {
+                        res.touched_weaves.push(wid);
+                    }
                 }
                 new_stack_oldest_first.push(Item::Handoff(Box::new(pipe)));
             }
@@ -3052,9 +5062,20 @@ fn process_workspace_sentinels(
                 let pipe = if let Some(p) = lookup_weave_pipe_flexible(&guard.weaves, &target) {
                     p
                 } else {
-                    let (wid, p, created) = ensure_group_weave(guard, &target);
-                    if created && !touched_weaves.contains(&wid) {
-                        touched_weaves.push(wid);
+                    let (wid, p, created, _cap_added, watchers) = ensure_group_weave_locked(
+                        db_path,
+                        keys,
+                        guard,
+                        &target,
+                        None,
+                        &mut res.writes,
+                    );
+                    res.new_watchers.extend(watchers);
+                    if created {
+                        res.card_changed = true;
+                        if !res.touched_weaves.contains(&wid) {
+                            res.touched_weaves.push(wid);
+                        }
                     }
                     p
                 };
@@ -3065,188 +5086,21 @@ fn process_workspace_sentinels(
             }
             "new-weave" => {
                 let spec_val = entries.get("spec").cloned().unwrap_or(Item::Nothing);
-                let Some(spec) = extract_assoc_entries(&spec_val) else {
-                    return Err(
-                        "new-weave expects a spec association ([[title ...] [program [ ... ]]])."
-                            .to_string(),
-                    );
-                };
-                let Some(title) = spec
-                    .get("title")
-                    .and_then(item_as_str)
-                    .filter(|s| !s.trim().is_empty())
-                else {
-                    return Err("new-weave spec requires a non-empty [title \"...\"]".to_string());
-                };
-                let weave_id = spec
-                    .get("weave_id")
-                    .or_else(|| spec.get("id"))
-                    .and_then(item_as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| format!("weave_{}", slugify_weave_id(&title)));
-                let icon = spec
-                    .get("icon")
-                    .or_else(|| spec.get("avatar_glyph"))
-                    .and_then(item_as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "🧶".to_string());
-                let has_local_input = spec
-                    .get("local-input?")
-                    .or_else(|| spec.get("local_input?"))
-                    .map(mapper::item_as_bool)
-                    .unwrap_or(false);
-                let raw_prog = spec
-                    .get("program")
-                    .cloned()
-                    .filter(|p| matches!(p, Item::Program(_) | Item::List(_)))
-                    .ok_or_else(|| {
-                        "new-weave spec requires a [program [ ... ]] quotation".to_string()
-                    })?;
-                let program_source = raw_prog.emit();
-                let resolved_prog = resolve_embedded_weave_pipes(&guard.weaves, raw_prog)?;
+                let peer_assoc = guard.peer_assoc.clone();
+                let base_env = guard.env.clone();
+                let mut labels_tmp = std::mem::take(&mut guard.handoff_labels);
+                let launched = launch_custom_weave_instance(
+                    db_path,
+                    &peer_assoc,
+                    &base_env,
+                    &mut labels_tmp,
+                    &guard.weaves,
+                    &spec_val,
+                );
+                guard.handoff_labels = labels_tmp;
+                let (instance, display_rx) = launched?;
+                let weave_id = instance.summary.weave_id.clone();
 
-                // Resolve inputs -> StreamOuts / readable pipes
-                let mut resolved_inputs: Vec<Item> = Vec::new();
-                for inp in extract_spec_list(spec.get("inputs")) {
-                    match inp {
-                        Item::StreamOut(_)
-                        | Item::Handoff(_)
-                        | Item::Watch(_)
-                        | Item::Time
-                        | Item::Timer(_) => resolved_inputs.push(inp),
-                        Item::StreamIn(ref s_in) => {
-                            let watched = block_on_tokio(
-                                kcats_p2p::stream_watch(
-                                    guard.peer_assoc.clone(),
-                                    s_in.stream_id.clone().fit(),
-                                )
-                                .into_future(),
-                            )
-                            .map_err(|e| format!("new-weave input stream-watch failed: {e:?}"))?;
-                            resolved_inputs.push(watched);
-                        }
-                        other => {
-                            let norm = normalize_pairlist_spec(other);
-                            let watched = block_on_tokio(
-                                kcats_p2p::stream_watch(guard.peer_assoc.clone(), norm)
-                                    .into_future(),
-                            )
-                            .map_err(|e| format!("new-weave input stream-watch failed: {e:?}"))?;
-                            resolved_inputs.push(watched);
-                        }
-                    }
-                }
-
-                // Resolve outputs -> StreamIns / writable pipes
-                let mut resolved_outputs: Vec<Item> = Vec::new();
-                for outp in extract_spec_list(spec.get("outputs")) {
-                    match outp {
-                        Item::StreamIn(_) | Item::Handoff(_) => resolved_outputs.push(outp),
-                        other => {
-                            let norm = normalize_pairlist_spec(other);
-                            let opened = block_on_tokio(
-                                kcats_p2p::stream_open(guard.peer_assoc.clone(), norm)
-                                    .into_future(),
-                            )
-                            .map_err(|e| format!("new-weave output stream-open failed: {e:?}"))?;
-                            resolved_outputs.push(opened);
-                        }
-                    }
-                }
-
-                let (display_sink, display_rx) = Handoff::unbounded_sink();
-                guard
-                    .handoff_labels
-                    .insert(display_sink.id, format!("{title} display"));
-
-                let (ui_sink_opt, prog_src_opt) = if has_local_input {
-                    let (ui_sink, li_rx) = Handoff::unbounded_sink();
-                    let (id_alloc, _) = Handoff::unbounded_sink();
-                    let prog_src = Handoff {
-                        receiver: Some(li_rx),
-                        sender: None,
-                        bidirectional: false,
-                        id: id_alloc.id,
-                    };
-                    guard.handoff_labels.insert(ui_sink.id, title.clone());
-                    guard
-                        .handoff_labels
-                        .insert(prog_src.id, format!("{title} local-input"));
-                    (Some(ui_sink), Some(prog_src))
-                } else {
-                    (None, None)
-                };
-
-                let source_count = resolved_inputs.len() as u32;
-                let output_count = resolved_outputs.len() as u32;
-
-                let mut ctx_pairs: Vec<(assoc::KeyItem, Item)> = vec![
-                    (fit!("inputs"), List::derive_iter(resolved_inputs).fit()),
-                    (fit!("outputs"), List::derive_iter(resolved_outputs).fit()),
-                    (fit!("display"), Item::Handoff(Box::new(display_sink))),
-                ];
-                if let Some(prog_src) = prog_src_opt {
-                    ctx_pairs.push((fit!("local-input"), Item::Handoff(Box::new(prog_src))));
-                }
-                let ctx_assoc = assoc::Association::derive_iter(ctx_pairs).fit();
-
-                let mut launch_env = Environment {
-                    stack: Default::default(),
-                    program: Default::default(),
-                    dictionary: guard.env.dictionary.clone(),
-                };
-                launch_env.stack.push_front(ctx_assoc);
-                launch_env.stack.push_front(resolved_prog);
-                let _ = serialize::parse_input(&mut launch_env, "future".to_string());
-                launch_env = eval_with_scoped_db(db_path, launch_env);
-                let task_item = match launch_env.stack.pop_front() {
-                    Some(Item::Task(t)) => Item::Task(t),
-                    other => {
-                        return Err(format!(
-                            "Failed launching weave \"{title}\": {:?}",
-                            other
-                        ));
-                    }
-                };
-
-                let provenance = spec
-                    .get("provenance")
-                    .and_then(item_as_str)
-                    .unwrap_or_else(|| {
-                        format!(
-                            "Custom Weave · {} source{}, {} output{}",
-                            source_count,
-                            if source_count == 1 { "" } else { "s" },
-                            output_count,
-                            if output_count == 1 { "" } else { "s" }
-                        )
-                    });
-
-                let instance = WeaveInstance {
-                    summary: WeaveSummary {
-                        weave_id: weave_id.clone(),
-                        title,
-                        avatar_glyph: icon,
-                        has_local_input,
-                        is_anonymous: false,
-                        provenance,
-                        preview: if has_local_input {
-                            "Interactive weave running".to_string()
-                        } else {
-                            "Live weave running".to_string()
-                        },
-                        source_count,
-                        output_count,
-                        is_running: true,
-                    },
-                    program_source: Some(program_source),
-                    items: Vec::new(),
-                    local_input_pipe: ui_sink_opt,
-                    local_input_rx: None,
-                    task_handle: Some(task_item),
-                    remote_peer_id: None,
-                    routes_via_outbox: false,
-                };
                 if let Some(mut prev) = guard.weaves.insert(weave_id.clone(), instance) {
                     if let Some(Item::Task(old_t)) = prev.task_handle.take() {
                         old_t.halt();
@@ -3255,10 +5109,11 @@ fn process_workspace_sentinels(
                 if !guard.weave_order.contains(&weave_id) {
                     guard.weave_order.push(weave_id.clone());
                 }
-                if !touched_weaves.contains(&weave_id) {
-                    touched_weaves.push(weave_id.clone());
+                if !res.touched_weaves.contains(&weave_id) {
+                    res.touched_weaves.push(weave_id.clone());
                 }
-                spawn_pumps.push((weave_id.clone(), display_rx));
+                queue_weave_persist(keys, guard, &weave_id, &mut res.writes);
+                res.display_pumps.push((weave_id.clone(), display_rx));
                 new_stack_oldest_first.push(weave_id.fit());
             }
             "bg" => {
@@ -3348,7 +5203,7 @@ fn process_workspace_sentinels(
 
     new_stack_oldest_first.reverse();
     set_stack_from_vec(&mut guard.env, new_stack_oldest_first);
-    Ok((touched_weaves, spawn_pumps))
+    Ok(res)
 }
 
 fn process_checkout_sentinel(
@@ -3444,6 +5299,7 @@ fn process_checkout_sentinel(
         weave.preview_update(&format!("Invoice: ${total_usd}.00"));
         weave.items.push(WeaveRecord {
             id: ord_msg_id,
+            sent_at: ts,
             item: make_message_item(
                 &author_id,
                 "You",
@@ -3453,6 +5309,7 @@ fn process_checkout_sentinel(
         });
         weave.items.push(WeaveRecord {
             id: inv_msg_id,
+            sent_at: ts + 1,
             item: make_message_item("merchant_shoes", "Joe's Shoes", ts + 1, inv_item),
         });
     }
@@ -3626,7 +5483,7 @@ END:VCARD\r\n";
         let mut synced_ok = false;
         for _ in 0..30 {
             let b_party = node_b.weave_items("party".to_string());
-            if b_party.len() >= 3 {
+            if !b_party.is_empty() && b_party.len() >= 3 {
                 let last_tree = &b_party.last().unwrap().content;
                 if let UiKind::Message {
                     is_own: false,
@@ -3654,7 +5511,7 @@ END:VCARD\r\n";
         }
         assert!(
             synced_ok,
-            "Node B should receive 'Phone Share Stream' inside UiKind::Message with decrypted binary PNG preview bytes!"
+            "Node B should receive 'Phone Share Stream' inside UiKind::Message with decrypted binary PNG preview bytes"
         );
 
         // 5. Verify on Emulator Node B's REPL that BOTH the synced `Image` AND the decomposed
@@ -4070,7 +5927,7 @@ END:VCARD\r\n";
     }
 
     #[test]
-    fn chat_weave_self_subscribes_and_replays_from_outbox_on_restart() {
+    fn chat_weave_self_subscribes_and_replays_from_stream_on_restart() {
         struct MemKeystoreHost {
             store: Mutex<HashMap<String, Vec<u8>>>,
         }
@@ -4186,7 +6043,10 @@ END:VCARD\r\n";
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert!(replayed, "node2 should replay chat weave items from my_stream on startup");
+        assert!(
+            replayed,
+            "node2 should replay chat weave items from its persisted group stream on startup"
+        );
 
         let items2 = node2.weave_items("party".to_string());
         assert_eq!(items2.len(), 1);
@@ -4324,5 +6184,542 @@ END:VCARD\r\n";
             &s_root.kind,
             UiKind::Text { value, .. } if value == "Hello!"
         ));
+    }
+
+    struct SharedKeystoreHost {
+        store: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    }
+
+    impl PlatformHost for SharedKeystoreHost {
+        fn network_state(&self) -> HostNetworkState {
+            HostNetworkState {
+                online: true,
+                metered: false,
+                saver: false,
+                kind: Some("wifi".to_string()),
+            }
+        }
+        fn power_state(&self) -> HostPowerState {
+            HostPowerState {
+                source: "ac".to_string(),
+                level: None,
+                charging: true,
+                saver: false,
+            }
+        }
+        fn secure_get(&self, key: String) -> Option<Vec<u8>> {
+            self.store.lock().unwrap().get(&key).cloned()
+        }
+        fn secure_set(&self, key: String, value: Vec<u8>) -> bool {
+            self.store.lock().unwrap().insert(key, value);
+            true
+        }
+        fn set_multicast_lock(&self, _enabled: bool) {}
+        fn launch_payment_uri(&self, _uri: String) -> bool {
+            true
+        }
+        fn on_event(&self, _event: NodeEvent) {}
+    }
+
+    #[test]
+    fn weaves_persist_across_offline_restart_and_reconnect_with_new_peer_ids() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_pw_hub_{unique_ns}.db"));
+        let db_a = std::env::temp_dir().join(format!("subverse_pw_a_{unique_ns}.db"));
+        let db_b = std::env::temp_dir().join(format!("subverse_pw_b_{unique_ns}.db"));
+
+        let ks_a = Arc::new(Mutex::new(HashMap::new()));
+        let ks_b = Arc::new(Mutex::new(HashMap::new()));
+
+        let node_a = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_a.to_string_lossy().to_string(),
+            "Laptop A".to_string(),
+            Arc::new(SharedKeystoreHost {
+                store: Arc::clone(&ks_a),
+            }),
+        );
+        let node_b = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_b.to_string_lossy().to_string(),
+            "Phone B".to_string(),
+            Arc::new(SharedKeystoreHost {
+                store: Arc::clone(&ks_b),
+            }),
+        );
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = TOKIO_RT
+            .block_on(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr");
+        let plain_hub_addr = hub_addr.split("/p2p/").next().unwrap().to_string();
+
+        let a_root = node_a.public_identity().address;
+        let b_root = node_b.public_identity().address;
+        let peer_id_a_1 = node_a.peer_mesh_status().peer_id;
+        let peer_id_b_1 = node_b.peer_mesh_status().peer_id;
+        let a_peer_wid = format!("peer:{}", &b_root[..16.min(b_root.len())]);
+        let b_peer_wid = format!("peer:{}", &a_root[..16.min(a_root.len())]);
+
+        assert!(node_a.connect_relay(plain_hub_addr.clone()).ok);
+        assert!(node_b.connect_relay(plain_hub_addr.clone()).ok);
+
+        // Wait for X25519 DH 1:1 peer weaves on both nodes
+        let mut pairwise_ready = false;
+        for _ in 0..40 {
+            let a_has = node_a.weaves().iter().any(|w| w.weave_id == a_peer_wid);
+            let b_has = node_b.weaves().iter().any(|w| w.weave_id == b_peer_wid);
+            if a_has && b_has {
+                pairwise_ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(pairwise_ready, "expected automatic 1:1 peer weaves on both nodes");
+
+        node_a.send_to_weave(a_peer_wid.clone(), "Hello 1:1 before restart".to_string());
+        let mut msg1_on_b = false;
+        for _ in 0..40 {
+            if !node_b.weave_items(b_peer_wid.clone()).is_empty() {
+                msg1_on_b = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(msg1_on_b, "node_b should receive initial 1:1 message");
+
+        // Join shared room `"room:trio"` and exchange a room message
+        let jr_a = node_a.eval_kcats("workspace".to_string(), r#""room:trio" join-room"#.to_string());
+        let jr_b = node_b.eval_kcats("workspace".to_string(), r#""room:trio" join-room"#.to_string());
+        assert!(jr_a.ok && jr_b.ok);
+        node_a.drop_slot(0);
+        node_b.drop_slot(0);
+        let mut room_ready = false;
+        for _ in 0..40 {
+            node_b.send_to_weave("room:trio".to_string(), "Trio hello".to_string());
+            std::thread::sleep(Duration::from_millis(150));
+            if !node_a.weave_items("room:trio".to_string()).is_empty() {
+                room_ready = true;
+                break;
+            }
+        }
+        assert!(room_ready, "node_a should receive message in persisted group room:trio");
+
+        // Ingest one photo and create a custom weave "Temp Feed" on node_a
+        let png = make_gradient_png(16, 16, 10, 80, 160);
+        let img_res = node_a.ingest_shared_image(
+            "persist_sample.png".to_string(),
+            "image/png".to_string(),
+            16,
+            16,
+            png,
+        );
+        assert!(img_res.ok);
+        node_a.drop_slot(0);
+
+        let cw_res = node_a.eval_kcats(
+            "workspace".to_string(),
+            r#"
+            [[title "Temp Feed"]
+             [local-input? ✅]
+             [program [[✅] [🗑️ 👥 [local-input] 🔍 📤 •🗑️ [display] 🔍 🔀 📮 🗑️] ⏳ ▶️]]]
+            new-weave
+            "#
+            .to_string(),
+        );
+        assert!(cw_res.ok, "custom new-weave failed: {:?}", cw_res.error_message);
+        let temp_wid = match node_a.inspect_slot(0).map(|t| t.nodes[t.root as usize].kind.clone()) {
+            Some(UiKind::Text { value, .. }) => value,
+            other => panic!("expected temp weave_id on ToS, got {other:?}"),
+        };
+        node_a.drop_slot(0);
+
+        // Allow async custom weave / media / vault flushes to land in sqlite before restart
+        std::thread::sleep(Duration::from_millis(200));
+
+        // Shut down BOTH nodes cleanly so node_a2 starts completely offline from node_b
+        drop(node_a);
+        drop(node_b);
+        std::thread::sleep(Duration::from_millis(150));
+
+        let node_a2 = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_a.to_string_lossy().to_string(),
+            "Laptop A".to_string(),
+            Arc::new(SharedKeystoreHost {
+                store: Arc::clone(&ks_a),
+            }),
+        );
+
+        assert_ne!(
+            node_a2.peer_mesh_status().peer_id,
+            peer_id_a_1,
+            "libp2p PeerId must rotate across restarts"
+        );
+        assert_eq!(
+            node_a2.public_identity().address,
+            a_root,
+            "persistent root identity address must remain identical"
+        );
+
+        // Immediately offline at startup: persisted weaves, messages, photos, and vault are present!
+        let a2_weaves = node_a2.weaves();
+        assert!(
+            a2_weaves.iter().any(|w| w.weave_id == a_peer_wid),
+            "offline restart must hydrate 1:1 peer weave; got {a2_weaves:?}"
+        );
+        assert!(
+            a2_weaves.iter().any(|w| w.weave_id == "room:trio"),
+            "offline restart must hydrate room:trio weave; got {a2_weaves:?}"
+        );
+        assert!(
+            a2_weaves.iter().any(|w| w.weave_id == temp_wid),
+            "offline restart must hydrate custom Temp Feed weave; got {a2_weaves:?}"
+        );
+
+        let a2_p2p_items = node_a2.weave_items(a_peer_wid.clone());
+        assert!(
+            a2_p2p_items.iter().any(|wi| matches!(
+                &wi.content.nodes[wi.content.root as usize].kind,
+                UiKind::Message { content_node, .. }
+                    if matches!(&wi.content.nodes[*content_node as usize].kind, UiKind::Text { value, .. } if value == "Hello 1:1 before restart")
+            )),
+            "persisted 1:1 message must replay offline on startup"
+        );
+        assert!(
+            !node_a2.weave_items("room:trio".to_string()).is_empty(),
+            "persisted room:trio messages must replay offline on startup"
+        );
+
+        let pcount_res = node_a2.eval_kcats("workspace".to_string(), "photos 📏".to_string());
+        assert!(pcount_res.ok, "photos count eval failed: {:?}", pcount_res.error_message);
+        assert_eq!(node_a2.stack_strip()[0].summary, "1");
+        node_a2.drop_slot(0);
+
+        let vault_res = node_a2.eval_kcats("workspace".to_string(), "vault".to_string());
+        assert!(vault_res.ok, "vault eval failed: {:?}", vault_res.error_message);
+        let vlookup_res = node_a2.eval_kcats(
+            "workspace".to_string(),
+            "👥 [vault_stream] 🔍 🔀 [weaves_stream] 🔍".to_string(),
+        );
+        assert!(vlookup_res.ok, "vault lookup failed: {:?}", vlookup_res.error_message);
+        assert_eq!(node_a2.stack_strip().len(), 2);
+        let vs_tree = node_a2.inspect_slot(1).expect("vault_stream string at slot 1");
+        assert!(matches!(
+            &vs_tree.nodes[vs_tree.root as usize].kind,
+            UiKind::Text { value, .. } if value == &node_a2.keys.vault_cap.stream_id
+        ));
+        node_a2.drop_slot(0);
+        node_a2.drop_slot(0);
+
+        // Now start node_b2 WITHOUT calling connect_relay on either node: saved relay auto-reconnects!
+        let node_b2 = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_b.to_string_lossy().to_string(),
+            "Phone B".to_string(),
+            Arc::new(SharedKeystoreHost {
+                store: Arc::clone(&ks_b),
+            }),
+        );
+        assert_ne!(
+            node_b2.peer_mesh_status().peer_id,
+            peer_id_b_1,
+            "node_b2 libp2p PeerId must also rotate across restarts"
+        );
+
+        let mut auto_reconnected = false;
+        for _ in 0..40 {
+            if !node_a2.peer_mesh_status().connected_peers.is_empty()
+                && !node_b2.peer_mesh_status().connected_peers.is_empty()
+            {
+                auto_reconnected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(auto_reconnected, "saved relays should auto-reconnect after restart");
+
+        node_b2.send_to_weave(
+            b_peer_wid.clone(),
+            "After reconnect with new PeerId".to_string(),
+        );
+        let mut delivered_after = false;
+        for _ in 0..45 {
+            let items = node_a2.weave_items(a_peer_wid.clone());
+            if items.len() == 2
+                && items.iter().any(|wi| matches!(
+                    &wi.content.nodes[wi.content.root as usize].kind,
+                    UiKind::Message { content_node, .. }
+                        if matches!(&wi.content.nodes[*content_node as usize].kind, UiKind::Text { value, .. } if value == "After reconnect with new PeerId")
+                ))
+            {
+                delivered_after = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(
+            delivered_after,
+            "new message after restart must arrive in the SAME peer:<root> weave; got {:?}",
+            node_a2.weave_items(a_peer_wid.clone())
+        );
+        assert_eq!(
+            node_a2
+                .weaves()
+                .iter()
+                .filter(|w| w.weave_id == a_peer_wid)
+                .count(),
+            1,
+            "must not create duplicate 1:1 peer weave when PeerId rotates"
+        );
+
+        let _ = TOKIO_RT.block_on(kcats_p2p::peer_stop(hub_peer).into_future());
+    }
+
+    #[test]
+    fn seed_only_vault_recovery_restores_weaves_and_messages_onto_wiped_db() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_seed_hub_{unique_ns}.db"));
+        let db_a = std::env::temp_dir().join(format!("subverse_seed_a_{unique_ns}.db"));
+        let db_a_wiped = std::env::temp_dir().join(format!("subverse_seed_a_wiped_{unique_ns}.db"));
+        let db_b = std::env::temp_dir().join(format!("subverse_seed_b_{unique_ns}.db"));
+
+        let ks_a = Arc::new(Mutex::new(HashMap::new()));
+        let ks_b = Arc::new(Mutex::new(HashMap::new()));
+
+        let node_a = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_a.to_string_lossy().to_string(),
+            "Laptop A".to_string(),
+            Arc::new(SharedKeystoreHost {
+                store: Arc::clone(&ks_a),
+            }),
+        );
+        let node_b = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_b.to_string_lossy().to_string(),
+            "Phone B".to_string(),
+            Arc::new(SharedKeystoreHost {
+                store: Arc::clone(&ks_b),
+            }),
+        );
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = TOKIO_RT
+            .block_on(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr");
+        let plain_hub_addr = hub_addr.split("/p2p/").next().unwrap().to_string();
+
+        let a_root = node_a.public_identity().address;
+        let b_root = node_b.public_identity().address;
+        let a_peer_wid = format!("peer:{}", &b_root[..16.min(b_root.len())]);
+        let b_peer_wid = format!("peer:{}", &a_root[..16.min(a_root.len())]);
+
+        assert!(node_a.connect_relay(plain_hub_addr.clone()).ok);
+        assert!(node_b.connect_relay(plain_hub_addr.clone()).ok);
+        node_a.set_shipping_address("42 Recovery Way".to_string());
+
+        let mut pairwise_ready = false;
+        for _ in 0..40 {
+            if node_a.weaves().iter().any(|w| w.weave_id == a_peer_wid)
+                && node_b.weaves().iter().any(|w| w.weave_id == b_peer_wid)
+            {
+                pairwise_ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(pairwise_ready);
+
+        node_a.send_to_weave(a_peer_wid.clone(), "Secret 1:1 history".to_string());
+        node_b.send_to_weave(b_peer_wid.clone(), "Reply 1:1 history".to_string());
+        let jr_a = node_a.eval_kcats("workspace".to_string(), r#""party" join-room"#.to_string());
+        assert!(jr_a.ok);
+        node_a.drop_slot(0);
+        node_a.send_to_weave("party".to_string(), "Party seed recovery".to_string());
+
+        let mut msgs_ready = false;
+        for _ in 0..40 {
+            let a_p2p = node_a.weave_items(a_peer_wid.clone());
+            let b_p2p = node_b.weave_items(b_peer_wid.clone());
+            let a_party = node_a.weave_items("party".to_string());
+            if a_p2p.len() == 2 && b_p2p.len() == 2 && a_party.len() == 1 {
+                msgs_ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(msgs_ready, "expected both 1:1 messages and party message sealed before backup");
+
+        // Mirror node_a's public root and blind opaque ciphertext of vault, role streams, and weave streams onto hub_peer!
+        let root_sync_spec = assoc::Association::derive_iter([
+            (fit!("id"), node_a.keys.root_address.clone().fit()),
+            (fit!("root-id"), node_a.keys.root_id_bytes.to_vec().fit()),
+            (fit!("script-hash"), node_a.keys.root_id_bytes.to_vec().fit()),
+            (fit!("kind"), fit!("root")),
+            (fit!("encrypted"), false.fit()),
+            (fit!("share"), true.fit()),
+            (fit!("min-tree-size"), Item::Int(3)),
+            (fit!("timeout-ms"), Item::Int(2500)),
+        ])
+        .fit();
+        block_on_tokio(kcats_p2p::stream_sync(hub_peer.clone(), root_sync_spec).into_future())
+            .expect("hub should sync public root stream");
+
+        let mut blind_caps: Vec<(String, [u8; 32], u64)> = Vec::new();
+        let v_ts = stream_tree_size_in_store(&db_a, &node_a.keys.vault_cap.stream_id).max(1);
+        blind_caps.push((
+            node_a.keys.vault_cap.stream_id.clone(),
+            node_a.keys.vault_cap.pubkey,
+            v_ts,
+        ));
+        {
+            let g = node_a.inner.lock().unwrap();
+            for role in ["settings", "weaves", "contacts"] {
+                if let Some(cap) = g.role_caps.get(role) {
+                    let ts = stream_tree_size_in_store(&db_a, &cap.stream_id);
+                    if ts > 0 {
+                        blind_caps.push((cap.stream_id.clone(), cap.pubkey, ts));
+                    }
+                }
+            }
+            for wid in [&a_peer_wid, &"party".to_string()] {
+                if let Some(w) = g.weaves.get(wid) {
+                    for icap in &w.input_caps {
+                        let ts = stream_tree_size_in_store(&db_a, &icap.stream_id);
+                        if ts > 0 {
+                            blind_caps.push((icap.stream_id.clone(), icap.pubkey, ts));
+                        }
+                    }
+                }
+            }
+        }
+        for (sid, pk, min_ts) in &blind_caps {
+            let spec = assoc::Association::derive_iter([
+                (fit!("id"), sid.clone().fit()),
+                (fit!("pubkey"), pk.to_vec().fit()),
+                (fit!("encrypted"), true.fit()),
+                (fit!("share"), true.fit()),
+                (fit!("min-tree-size"), Item::Int(*min_ts as i64)),
+                (fit!("timeout-ms"), Item::Int(2500)),
+            ])
+            .fit();
+            block_on_tokio(kcats_p2p::stream_sync(hub_peer.clone(), spec).into_future())
+                .expect("hub should sync blind encrypted stream chunks");
+        }
+
+        // Verify hub_peer holds ONLY opaque encrypted chunks and ZERO readable plaintext!
+        assert_eq!(
+            read_stream_with_frontier(&hub_db, &node_a.keys.vault_cap.stream_id).1,
+            0,
+            "blind hub relay must not be able to decrypt Private Vault entries"
+        );
+        assert!(
+            stream_tree_size_in_store(&hub_db, &node_a.keys.vault_cap.stream_id) >= 1,
+            "blind hub relay must hold sealed Private Vault chunks"
+        );
+        let root_sid_expected = node_a.keys.root_address.clone();
+
+        // Drop BOTH node_a and node_b so hub_peer is the ONLY online peer!
+        drop(node_a);
+        drop(node_b);
+        std::thread::sleep(Duration::from_millis(150));
+
+        // Recover onto a brand-new empty SQLite DB using ONLY the keystore root_seed_v1!
+        let node_a_recovered = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_a_wiped.to_string_lossy().to_string(),
+            "Laptop A".to_string(),
+            Arc::new(SharedKeystoreHost {
+                store: Arc::clone(&ks_a),
+            }),
+        );
+        assert_eq!(node_a_recovered.public_identity().address, root_sid_expected);
+        assert!(node_a_recovered.connect_relay(plain_hub_addr).ok);
+
+        let mut recovered_ok = false;
+        for _ in 0..45 {
+            let weaves = node_a_recovered.weaves();
+            let has_p2p = weaves.iter().any(|w| w.weave_id == a_peer_wid);
+            let has_party = weaves.iter().any(|w| w.weave_id == "party");
+            let p2p_items = node_a_recovered.weave_items(a_peer_wid.clone());
+            let party_items = node_a_recovered.weave_items("party".to_string());
+            let root_sz = stream_tree_size_in_store(&db_a_wiped, &root_sid_expected);
+            if node_a_recovered.shipping_address() == "42 Recovery Way"
+                && has_p2p
+                && has_party
+                && p2p_items.len() == 2
+                && party_items.len() == 1
+                && root_sz == 3
+            {
+                recovered_ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(
+            recovered_ok,
+            "seed-only recovery failed: shipping={:?} weaves={:?} p2p={} party={} root_sz={}",
+            node_a_recovered.shipping_address(),
+            node_a_recovered.weaves(),
+            node_a_recovered.weave_items(a_peer_wid.clone()).len(),
+            node_a_recovered.weave_items("party".to_string()).len(),
+            stream_tree_size_in_store(&db_a_wiped, &root_sid_expected),
+        );
+
+        let id_count_res = node_a_recovered.eval_kcats("workspace".to_string(), "identity 📏".to_string());
+        assert!(id_count_res.ok, "identity query failed: {:?}", id_count_res.error_message);
+        assert_eq!(node_a_recovered.stack_strip()[0].summary, "1");
+        node_a_recovered.drop_slot(0);
+        assert_eq!(
+            stream_tree_size_in_store(&db_a_wiped, &root_sid_expected),
+            3,
+            "root stream must recover cleanly without forking"
+        );
+
+        let _ = TOKIO_RT.block_on(kcats_p2p::peer_stop(hub_peer).into_future());
     }
 }
