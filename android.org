@@ -10,7 +10,7 @@ Run the one-command sync script from anywhere in the =subverse= repository:
 This script:
 1. Builds =subverse_core= on the host and runs =uniffi-bindgen= to emit Kotlin bindings (=org.skyrod.subverse.ffi=) into =android/app/src/main/java/=.
 2. Cross-compiles =libsubverse_core.so= (linking =kcats= + =graph_store= + =libp2p= as an =rlib=) for =aarch64-linux-android= (=arm64-v8a=) and =x86_64-linux-android= (=x86_64=) using Android NDK =28.0.12433566=.
-3. Copies the compiled =.so= binaries into =android/app/src/main/jniLibs/= and syncs the =kcats= stdlib blob cache (=~/.local/share/kcats/cache/*=) into =android/app/src/main/assets/cache/=.
+3. Copies the compiled =.so= binaries into =android/app/src/main/jniLibs/=, syncs the =kcats= stdlib blob cache (=~/.local/share/kcats/cache/*=) into =android/app/src/main/assets/cache/=, and syncs the core =graph_node= JSON schemas (=/home/jweiss/workspace/graph_node/schemas/*.json=) into =android/app/src/main/assets/schemas/=.
 
 ** 2. Build the Android APK
 From =/home/v/workspace/subverse/android= (configured via =gradle.properties= to use Android Studio's JBR at =/home/v/android-studio/jbr=):
@@ -18,7 +18,16 @@ From =/home/v/workspace/subverse/android= (configured via =gradle.properties= to
   ./gradlew assembleDebug
 #+end_src
 
+** 3. Run Cross-Device Relay Hub (USB Phone + Emulator)
+To bridge an Android Emulator (=10.0.2.2:41017=), a USB-connected phone (=adb reverse tcp:41017 tcp:41017=), or Wi-Fi LAN devices via =libp2p= Relay v2 + Kademlia DHT:
+#+begin_src sh
+  ./scripts/run_relay_hub.sh
+#+end_src
+
+Both devices automatically reserve a =/p2p-circuit= slot on port =41017=, exchange =PeerCard= streams via Kademlia DHT, sync conversations, and recursively =stream-sync= shared streams, encrypted =Blob= image payloads, and native =graph_node= vCard subgraphs into each device's local =subverse.db=.
+
 ** Architecture Notes
-+ *Clean Crate Separation*: =kcats= stays purely the programming language and OS pipe runtime (exposing =platform= watch-pipes for =network= and =power=), while =subverse_core= owns UniFFI, =SubverseNode=, =PlatformHost=, and the semantic =UiTree= / =UiNode= mapper.
++ *Clean Crate Separation*: =kcats= stays purely the programming language and OS pipe runtime (exposing =platform= watch-pipes for =network= and =power=, =libp2p= Relay v2 / mDNS / Kademlia, and =graph_store=), while =subverse_core= owns UniFFI, =SubverseNode=, =PlatformHost=, vCard-to-=graph_node= ontology conversion, and the semantic =UiTree= / =UiNode= mapper.
++ *Android Share Target Connector*: Sharing photos (=image/*=), contacts (=text/x-vcard=), or text/URLs (=text/plain=) from any Android app into Subverse writes schema-conforming =Image= + encrypted =Blob= sub-streams or =Person= + =PhoneNumber= / =EmailAddress= / =PostalAddress= subgraphs into =subverse.db= and pushes the item directly onto =ToS=.
 + *Bidirectional Host Bridge*: =AndroidPlatformHost.kt= implements =PlatformHost= (=ConnectivityManager= Wi-Fi/cellular/metered watch callbacks, =BatteryManager=, Android Keystore =AES/GCM= secret storage, =WifiManager.MulticastLock=, and =lightning:= URI intents).
-+ *Jetpack Compose Workbench*: =MainActivity.kt=, =WorkbenchComponents.kt=, and =UiNodeRenderer.kt= render the unified Conversation Timeline, auto-hiding =ToS=-left Stack Strip with =hash(type)= icon badges and tactile Edit Mode reorder gaps / container =📮= drops, Master-Detail Stack Canvas, =List | Grid | Compare= collection views, and =SlideToPayTrack= invoice slider.
++ *Jetpack Compose Workbench*: =MainActivity.kt=, =WorkbenchComponents.kt=, and =UiNodeRenderer.kt= render the unified Conversation Timeline, auto-hiding =ToS=-left Stack Strip with =hash(type)= icon badges and tactile Edit Mode reorder gaps / container =📮= drops, Master-Detail Stack Canvas, decoded bitmap image previews, =List | Grid | Compare= collection views, and =SlideToPayTrack= invoice slider.

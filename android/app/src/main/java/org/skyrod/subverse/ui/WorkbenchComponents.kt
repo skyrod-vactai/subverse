@@ -89,6 +89,7 @@ import org.skyrod.subverse.ffi.UiTree
 @Composable
 fun ReceptionBarsButton(
     netState: HostNetworkState,
+    peerCount: Int = 0,
     onClick: () -> Unit
 ) {
     val dark = isSystemInDarkTheme()
@@ -128,6 +129,21 @@ fun ReceptionBarsButton(
                         topLeft = Offset(x, y),
                         size = Size(barWidth, h),
                         cornerRadius = CornerRadius(2f, 2f)
+                    )
+                }
+            }
+            if (peerCount > 0) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primaryContainer
+                ) {
+                    Text(
+                        text = "$peerCount",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                     )
                 }
             }

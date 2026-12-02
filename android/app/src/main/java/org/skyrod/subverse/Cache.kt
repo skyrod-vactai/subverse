@@ -4,26 +4,33 @@ import android.content.Context
 import java.io.File
 
 class Cache(private val context: Context) {
-    private val dataDir = File(context.getExternalFilesDir(null), "data_store")
+    private val dataDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "data_store")
+    private val schemasDir = File(context.filesDir, "schemas")
 
     fun init() {
-        val initializedFlag = File(dataDir, ".initialized")
+        dataDir.mkdirs()
+        schemasDir.mkdirs()
+
+        // Version-stamped stdlib cache sync so updates to kcats stdlib/dictionary propagate cleanly
+        val initializedFlag = File(dataDir, ".initialized_v3")
         if (!initializedFlag.exists()) {
-            copyAssetsToDataDir("cache")  // copies everything under this assets subfolder
+            copyAssetsFolder("cache", dataDir)
             initializedFlag.createNewFile()
         }
+
+        // Always keep core graph_node JSON schemas synced (fast, ~50 KB total)
+        copyAssetsFolder("schemas", schemasDir)
     }
 
-    fun getPath(): File {
-        return this.dataDir
-    }
+    fun getPath(): File = dataDir
 
-    private fun copyAssetsToDataDir(assetPath: String) {
+    fun getSchemasPath(): File = schemasDir
+
+    private fun copyAssetsFolder(assetPath: String, targetDir: File) {
+        targetDir.mkdirs()
         context.assets.list(assetPath)?.forEach { name ->
-            val destFile = File(dataDir, name)
-            // Create parent directories if they don't exist
+            val destFile = File(targetDir, name)
             destFile.parentFile?.mkdirs()
-
             context.assets.open("$assetPath/$name").use { input ->
                 destFile.outputStream().use { output ->
                     input.copyTo(output)

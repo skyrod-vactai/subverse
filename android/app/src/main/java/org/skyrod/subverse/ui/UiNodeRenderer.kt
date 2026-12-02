@@ -1,6 +1,8 @@
 package org.skyrod.subverse.ui
 
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -49,6 +51,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -136,6 +141,7 @@ fun UiNodeView(
         }
 
         is UiKind.Image -> {
+            val bmp = rememberDecodedBitmap(k.previewBytes)
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(
@@ -145,59 +151,74 @@ fun UiNodeView(
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                 modifier = modifier.fillMaxWidth()
             ) {
-                Row(
-                    modifier = Modifier.padding(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Box(
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp,
+                            contentDescription = k.alt,
+                            contentScale = ContentScale.Crop,
                             modifier = Modifier
-                                .size(40.dp)
+                                .fillMaxWidth()
+                                .height(140.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(accentColor.copy(alpha = 0.16f)),
-                            contentAlignment = Alignment.Center
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Icon(
-                                Icons.Default.Image,
-                                contentDescription = k.alt,
-                                tint = accentColor,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = k.alt,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            val sub = buildString {
-                                if (!k.author.isNullOrBlank()) append(k.author)
-                                if (!k.reshareAllowed) append(" · Eyes-only")
+                            if (bmp == null) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(accentColor.copy(alpha = 0.16f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Default.Image,
+                                        contentDescription = k.alt,
+                                        tint = accentColor,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
-                            if (sub.isNotEmpty()) {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = sub,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    text = k.alt,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                val parts = mutableListOf<String>()
+                                if (!k.author.isNullOrBlank()) parts.add(k.author)
+                                k.sizeBytes?.let { parts.add(formatBytes(it.toLong())) }
+                                if (!k.reshareAllowed) parts.add("Eyes-only")
+                                if (parts.isNotEmpty()) {
+                                    Text(
+                                        text = parts.joinToString(" · "),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
-                    }
-                    node.itemHandle?.let { handle ->
-                        PlusStackButton(
-                            onStack = node.onStack,
-                            sealedInStream = node.sealedInTosStream,
-                            onClick = { onTapHandle(handle) }
-                        )
+                        node.itemHandle?.let { handle ->
+                            PlusStackButton(
+                                onStack = node.onStack,
+                                sealedInStream = node.sealedInTosStream,
+                                onClick = { onTapHandle(handle) }
+                            )
+                        }
                     }
                 }
             }
@@ -359,6 +380,7 @@ fun UiNodeView(
                     }
 
                     k.substreams.forEach { sub ->
+                        val subBmp = rememberDecodedBitmap(sub.previewBytes)
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -369,19 +391,42 @@ fun UiNodeView(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = sub.title,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "By ${sub.author}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    if (subBmp != null) {
+                                        Image(
+                                            bitmap = subBmp,
+                                            contentDescription = sub.title,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .size(48.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = sub.title,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        val meta = buildString {
+                                            append("By ${sub.author}")
+                                            if (sub.sizeBytes > 0uL) {
+                                                append(" · ")
+                                                append(formatBytes(sub.sizeBytes.toLong()))
+                                            }
+                                        }
+                                        Text(
+                                            text = meta,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                                 if (!sub.includeKey) {
                                     Row(
@@ -503,18 +548,29 @@ fun UiNodeView(
                             modifier = Modifier.weight(1f)
                         ) {
                             if (k.mediaNode != null) {
+                                val mediaImg = tree.nodes.getOrNull(k.mediaNode.toInt())?.kind as? UiKind.Image
+                                val mediaBmp = rememberDecodedBitmap(mediaImg?.previewBytes)
                                 Box(
                                     modifier = Modifier
-                                        .size(44.dp)
+                                        .size(48.dp)
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(MaterialTheme.colorScheme.surfaceVariant),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Icon(
-                                        Icons.Default.Image,
-                                        contentDescription = null,
-                                        tint = accentColor
-                                    )
+                                    if (mediaBmp != null) {
+                                        Image(
+                                            bitmap = mediaBmp,
+                                            contentDescription = k.title,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.size(48.dp)
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.Default.Image,
+                                            contentDescription = null,
+                                            tint = accentColor
+                                        )
+                                    }
                                 }
                             }
                             Column(modifier = Modifier.weight(1f)) {
@@ -762,6 +818,25 @@ private fun ComparisonTableView(tree: UiTree, collection: UiKind.CollectionView)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun rememberDecodedBitmap(bytes: ByteArray?): ImageBitmap? {
+    if (bytes == null || bytes.isEmpty()) return null
+    val key = remember(bytes) { bytes.contentHashCode() to bytes.size }
+    return remember(key) {
+        runCatching {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+        }.getOrNull()
+    }
+}
+
+private fun formatBytes(bytes: Long): String {
+    return when {
+        bytes >= 1_000_000L -> String.format("%.1f MB", bytes.toDouble() / 1_000_000.0)
+        bytes >= 1_000L -> String.format("%.1f KB", bytes.toDouble() / 1_000.0)
+        else -> "$bytes B"
     }
 }
 

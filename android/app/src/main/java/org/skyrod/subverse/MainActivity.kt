@@ -2,11 +2,17 @@ package org.skyrod.subverse
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.core.content.IntentCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -27,8 +33,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -74,12 +82,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
+import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.skyrod.subverse.ffi.ConversationSummary
 import org.skyrod.subverse.ffi.HistoryEntry
 import org.skyrod.subverse.ffi.HostNetworkState
+import org.skyrod.subverse.ffi.PeerMeshStatus
 import org.skyrod.subverse.ffi.StackPill
 import org.skyrod.subverse.ffi.SubverseNode
 import org.skyrod.subverse.ffi.SuggestedWord
@@ -92,7 +106,16 @@ import org.skyrod.subverse.ui.TypeIconBadge
 import org.skyrod.subverse.ui.UiTreeView
 import kotlin.math.roundToInt
 
+private data class ShareArrival(
+    val ingestedCount: Int,
+    val errorMessage: String?
+)
+
 private object SubverseRuntime {
+    val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val shareChannel = Channel<ShareArrival>(Channel.BUFFERED)
+    val shareEvents = shareChannel.receiveAsFlow()
+
     @Volatile
     var host: AndroidPlatformHost? = null
 
@@ -110,16 +133,177 @@ private object SubverseRuntime {
         val cache = Cache(appContext)
         cache.init()
         val cachePath = cache.getPath().canonicalPath
-        val dbPath = appContext.getDatabasePath("subverse.db").canonicalPath
+        val schemasPath = cache.getSchemasPath().canonicalPath
+        val dbFile = appContext.getDatabasePath("subverse.db").apply {
+            parentFile?.mkdirs()
+        }
+        val dbPath = dbFile.canonicalPath
+        val deviceName = listOfNotNull(
+            Build.MANUFACTURER?.trim()?.takeIf { it.isNotEmpty() },
+            Build.MODEL?.trim()?.takeIf { it.isNotEmpty() }
+        ).distinct().joinToString(" ").ifBlank { "Android" }
 
         val newHost = AndroidPlatformHost(appContext)
-        val newNode = SubverseNode(cachePath, dbPath, newHost)
+        val newNode = SubverseNode(cachePath, schemasPath, dbPath, deviceName, newHost)
         newHost.attachedNode = newNode
         newHost.startMonitoring()
 
         host = newHost
         node = newNode
         return newHost to newNode
+    }
+
+    fun ingestShareIntent(appContext: Context, node: SubverseNode, intent: Intent?) {
+        val action = intent?.action ?: return
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+
+        ioScope.launch {
+            val uris = LinkedHashSet<Uri>()
+            if (action == Intent.ACTION_SEND) {
+                IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                    ?.let { uris.add(it) }
+            } else if (action == Intent.ACTION_SEND_MULTIPLE) {
+                IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                    ?.forEach { uris.add(it) }
+            }
+            intent.clipData?.let { clip ->
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i)?.uri?.let { uris.add(it) }
+                }
+            }
+
+            var ingested = 0
+            var firstError: String? = null
+
+            for (uri in uris) {
+                val res = runCatching {
+                    ingestSingleUri(appContext, node, uri, intent.type)
+                }
+                res.fold(
+                    onSuccess = { outcome ->
+                        if (outcome.ok) {
+                            ingested++
+                        } else if (firstError == null) {
+                            firstError = outcome.errorMessage
+                        }
+                    },
+                    onFailure = { err ->
+                        if (firstError == null) {
+                            firstError = err.message ?: "Failed reading shared item"
+                        }
+                    }
+                )
+            }
+
+            if (uris.isEmpty()) {
+                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+                if (sharedText.isNotEmpty()) {
+                    val outcome = if (sharedText.contains("BEGIN:VCARD", ignoreCase = true)) {
+                        node.ingestSharedVcard(sharedText)
+                    } else {
+                        node.ingestSharedText(sharedText)
+                    }
+                    if (outcome.ok) {
+                        ingested++
+                    } else if (firstError == null) {
+                        firstError = outcome.errorMessage
+                    }
+                }
+            }
+
+            if (ingested > 0 || firstError != null) {
+                shareChannel.trySend(ShareArrival(ingestedCount = ingested, errorMessage = firstError))
+            }
+        }
+    }
+
+    private fun ingestSingleUri(
+        appContext: Context,
+        node: SubverseNode,
+        uri: Uri,
+        fallbackMime: String?
+    ): org.skyrod.subverse.ffi.EvalOutcome {
+        val resolver = appContext.contentResolver
+        val displayName = queryDisplayName(appContext, uri)
+        val mime = (resolver.getType(uri) ?: fallbackMime ?: "").lowercase()
+        val lowerName = displayName.lowercase()
+
+        if (mime.contains("vcard") || lowerName.endsWith(".vcf")) {
+            val vcfText = resolver.openInputStream(uri)?.use {
+                it.bufferedReader(Charsets.UTF_8).readText()
+            } ?: throw IllegalArgumentException("Unable to open shared vCard URI")
+            return node.ingestSharedVcard(vcfText)
+        }
+
+        val looksLikeImage = mime.startsWith("image/") ||
+            lowerName.endsWith(".jpg") ||
+            lowerName.endsWith(".jpeg") ||
+            lowerName.endsWith(".png") ||
+            lowerName.endsWith(".webp")
+
+        if (looksLikeImage) {
+            val rawBytes = resolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: throw IllegalArgumentException("Unable to read shared image URI")
+            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                ?: throw IllegalArgumentException("Unsupported image format: $displayName")
+
+            val w = decoded.width
+            val h = decoded.height
+            val maxEdge = maxOf(w, h)
+            return if (maxEdge <= 1280 && rawBytes.size <= 512_000) {
+                val outMime = mime.takeIf { it.startsWith("image/") } ?: "image/jpeg"
+                node.ingestSharedImage(displayName, outMime, w.toUInt(), h.toUInt(), rawBytes)
+            } else {
+                val scale = if (maxEdge > 1280) 1280f / maxEdge.toFloat() else 1f
+                val targetW = (w * scale).roundToInt().coerceAtLeast(1)
+                val targetH = (h * scale).roundToInt().coerceAtLeast(1)
+                val scaled = if (targetW != w || targetH != h) {
+                    Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
+                } else {
+                    decoded
+                }
+                val out = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                val jpegBytes = out.toByteArray()
+                val baseName = displayName.substringBeforeLast('.', displayName)
+                node.ingestSharedImage(
+                    "$baseName.jpg",
+                    "image/jpeg",
+                    scaled.width.toUInt(),
+                    scaled.height.toUInt(),
+                    jpegBytes
+                )
+            }
+        }
+
+        val textContent = resolver.openInputStream(uri)?.use {
+            it.bufferedReader(Charsets.UTF_8).readText()
+        } ?: throw IllegalArgumentException("Unable to read shared content")
+        return if (textContent.contains("BEGIN:VCARD", ignoreCase = true)) {
+            node.ingestSharedVcard(textContent)
+        } else {
+            node.ingestSharedText(textContent)
+        }
+    }
+
+    private fun queryDisplayName(appContext: Context, uri: Uri): String {
+        runCatching {
+            appContext.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && cursor.moveToFirst()) {
+                    val name = cursor.getString(idx)
+                    if (!name.isNullOrBlank()) return name
+                }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            ?: "shared_item"
     }
 }
 
@@ -128,12 +312,22 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val (platformHost, subverseNode) = SubverseRuntime.ensure(applicationContext)
+        if (savedInstanceState == null) {
+            SubverseRuntime.ingestShareIntent(applicationContext, subverseNode, intent)
+        }
 
         setContent {
             SubverseTheme {
                 SubverseApp(node = subverseNode, host = platformHost)
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val (_, subverseNode) = SubverseRuntime.ensure(applicationContext)
+        SubverseRuntime.ingestShareIntent(applicationContext, subverseNode, intent)
     }
 }
 
@@ -195,6 +389,9 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var showPersonaSheet by remember { mutableStateOf(false) }
     var showHistorySheet by remember { mutableStateOf(false) }
     var shippingAddress by remember { mutableStateOf("") }
+    var peerMesh by remember {
+        mutableStateOf(PeerMeshStatus(peerId = "", listenAddrs = emptyList(), connectedPeers = emptyList()))
+    }
 
     var dockTopRootY by remember { mutableFloatStateOf(Float.MAX_VALUE) }
     var draggingPill by remember { mutableStateOf<StackPill?>(null) }
@@ -202,6 +399,20 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
 
     LaunchedEffect(Unit) {
         host.events.collect {
+            refreshTick++
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        SubverseRuntime.shareEvents.collect { arrival ->
+            if (activeChatId == null) {
+                activeChatId = "workspace"
+            }
+            if (arrival.ingestedCount > 0) {
+                stackExpanded = true
+                selectedSlot = 0
+            }
+            errorBanner = arrival.errorMessage
             refreshTick++
         }
     }
@@ -221,7 +432,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             val words = if (cid != null) node.suggestedWords(cid) else emptyList()
             val hist = node.commandHistory()
             val addr = node.shippingAddress()
-            RefreshSnapshot(convs, msgs, pills, safeSlot, tree, words, hist, addr)
+            val mesh = node.peerMeshStatus()
+            RefreshSnapshot(convs, msgs, pills, safeSlot, tree, words, hist, addr, mesh)
         }
         conversations = snapshot.conversations
         messages = snapshot.messages
@@ -231,12 +443,14 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         suggestedWords = snapshot.words
         historyEntries = snapshot.history
         shippingAddress = snapshot.shippingAddress
+        peerMesh = snapshot.peerMesh
     }
 
     if (activeChatId == null) {
         InboxScreen(
             conversations = conversations,
             netState = netState,
+            peerCount = peerMesh.connectedPeers.size,
             onOpenChat = { id ->
                 showContactInfo = false
                 errorBanner = null
@@ -331,6 +545,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
 
                                 ReceptionBarsButton(
                                     netState = netState,
+                                    peerCount = peerMesh.connectedPeers.size,
                                     onClick = { showNetDialog = true }
                                 )
 
@@ -471,7 +686,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                 val outcome = node.evalKcats(cidNonNull, w)
                                 withContext(Dispatchers.Main) {
                                     errorBanner = if (outcome.ok) null else outcome.errorMessage
-                                    if (w == "photos" || w == "new-stream") {
+                                    if (w in setOf("photos", "images", "contacts", "schemas", "peers", "new-stream")) {
                                         stackExpanded = true
                                         selectedSlot = 0
                                     }
@@ -642,30 +857,123 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     }
 
     if (showNetDialog) {
+        var peerAddrInput by remember { mutableStateOf("") }
+        var meshFeedback by remember { mutableStateOf<String?>(null) }
+
         AlertDialog(
             onDismissRequest = { showNetDialog = false },
             title = {
                 Text(
                     when {
-                        !netState.online -> "Offline"
-                        netState.metered -> "Connected (Metered)"
-                        else -> "Connected (${netState.kind ?: "online"})"
+                        !netState.online -> "Offline · P2P Mesh"
+                        netState.metered -> "Connected (Metered) · P2P Mesh"
+                        else -> "Connected (${netState.kind ?: "online"}) · P2P Mesh"
                     }
                 )
             },
             text = {
-                Text(
-                    if (!netState.online) {
-                        "No network connection. Messages and stream seals stay queued locally."
-                    } else if (netState.metered) {
-                        "Metered connection detected via PlatformHost; large sub-streams ask before syncing."
-                    } else {
-                        "Unmetered connection active; high trust/MB streams sync automatically."
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        if (!netState.online) {
+                            "No network connection. Messages and stream seals stay queued locally."
+                        } else if (netState.metered) {
+                            "Metered connection detected; mDNS + Relay circuit discovery active."
+                        } else {
+                            "Unmetered connection active; mDNS + Kademlia DHT + Relay sync active."
+                        },
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    HorizontalDivider()
+                    Text(
+                        text = "Local PeerId: ${peerMesh.peerId.ifBlank { "initializing…" }}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = "Connected Peers (${peerMesh.connectedPeers.size}): " +
+                            if (peerMesh.connectedPeers.isEmpty()) {
+                                "none yet"
+                            } else {
+                                peerMesh.connectedPeers.joinToString(", ") { it.take(16) + "…" }
+                            },
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    if (peerMesh.listenAddrs.isNotEmpty()) {
+                        Text(
+                            text = "Listen: ${peerMesh.listenAddrs.take(2).joinToString(", ")}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
-                )
+                    OutlinedTextField(
+                        value = peerAddrInput,
+                        onValueChange = { peerAddrInput = it },
+                        label = { Text("Relay or Peer Multiaddr") },
+                        placeholder = { Text("/ip4/192.168.1.10/tcp/41017") },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(
+                            enabled = peerAddrInput.isNotBlank(),
+                            onClick = {
+                                val target = peerAddrInput.trim()
+                                scope.launch(Dispatchers.IO) {
+                                    val res = node.connectRelay(target)
+                                    val updated = node.peerMeshStatus()
+                                    withContext(Dispatchers.Main) {
+                                        peerMesh = updated
+                                        meshFeedback = if (res.ok) {
+                                            "Relay circuit reserved ($target)"
+                                        } else {
+                                            res.errorMessage ?: "Relay connection failed"
+                                        }
+                                        refreshTick++
+                                    }
+                                }
+                            }
+                        ) {
+                            Text("Connect Relay")
+                        }
+                        TextButton(
+                            enabled = peerAddrInput.isNotBlank(),
+                            onClick = {
+                                val target = peerAddrInput.trim()
+                                scope.launch(Dispatchers.IO) {
+                                    val res = node.connectPeer(target)
+                                    val updated = node.peerMeshStatus()
+                                    withContext(Dispatchers.Main) {
+                                        peerMesh = updated
+                                        meshFeedback = if (res.ok) {
+                                            "Dialed peer ($target)"
+                                        } else {
+                                            res.errorMessage ?: "Peer dial failed"
+                                        }
+                                        refreshTick++
+                                    }
+                                }
+                            }
+                        ) {
+                            Text("Dial Peer")
+                        }
+                    }
+                    if (!meshFeedback.isNullOrBlank()) {
+                        Text(
+                            text = meshFeedback!!,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
             },
             confirmButton = {
-                TextButton(onClick = { showNetDialog = false }) { Text("OK") }
+                TextButton(onClick = { showNetDialog = false }) { Text("Close") }
             }
         )
     }
@@ -773,13 +1081,15 @@ private data class RefreshSnapshot(
     val tree: UiTree?,
     val words: List<SuggestedWord>,
     val history: List<HistoryEntry>,
-    val shippingAddress: String
+    val shippingAddress: String,
+    val peerMesh: PeerMeshStatus
 )
 
 @Composable
 private fun InboxScreen(
     conversations: List<ConversationSummary>,
     netState: HostNetworkState,
+    peerCount: Int,
     onOpenChat: (String) -> Unit,
     onOpenNetDialog: () -> Unit,
     onOpenPersona: () -> Unit
@@ -799,7 +1109,7 @@ private fun InboxScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        ReceptionBarsButton(netState = netState, onClick = onOpenNetDialog)
+                        ReceptionBarsButton(netState = netState, peerCount = peerCount, onClick = onOpenNetDialog)
                         PersonaBadgeButton(isAnonymous = false, onClick = onOpenPersona)
                     }
                 }

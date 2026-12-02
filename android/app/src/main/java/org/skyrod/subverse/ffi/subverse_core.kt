@@ -828,6 +828,18 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -872,15 +884,25 @@ internal interface UniffiLib : Library {
     ): Pointer
     fun uniffi_subverse_core_fn_free_subversenode(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    fun uniffi_subverse_core_fn_constructor_subversenode_new(`cachePath`: RustBuffer.ByValue,`dbPath`: RustBuffer.ByValue,`host`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_subverse_core_fn_constructor_subversenode_new(`cachePath`: RustBuffer.ByValue,`schemasPath`: RustBuffer.ByValue,`dbPath`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,`host`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
     fun uniffi_subverse_core_fn_method_subversenode_command_history(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_connect_peer(`ptr`: Pointer,`multiaddr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_connect_relay(`ptr`: Pointer,`multiaddr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_conversations(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_drop_slot(`ptr`: Pointer,`index`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_eval_kcats(`ptr`: Pointer,`chatId`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_ingest_shared_image(`ptr`: Pointer,`filename`: RustBuffer.ByValue,`mimeType`: RustBuffer.ByValue,`width`: Int,`height`: Int,`imageBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_ingest_shared_text(`ptr`: Pointer,`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_ingest_shared_vcard(`ptr`: Pointer,`vcfText`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_inspect_slot(`ptr`: Pointer,`index`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -890,6 +912,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_pay_invoice(`ptr`: Pointer,`chatId`: RustBuffer.ByValue,`invoiceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
+    fun uniffi_subverse_core_fn_method_subversenode_peer_mesh_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_push_chat_pipe(`ptr`: Pointer,`chatId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_put_into(`ptr`: Pointer,`valueIdx`: Int,`containerIdx`: Int,uniffi_out_err: UniffiRustCallStatus, 
@@ -1042,11 +1066,21 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_command_history(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_connect_peer(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_connect_relay(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_conversations(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_drop_slot(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_eval_kcats(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_ingest_shared_image(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_ingest_shared_text(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_ingest_shared_vcard(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_inspect_slot(
     ): Short
@@ -1055,6 +1089,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_notify_power_changed(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_pay_invoice(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_peer_mesh_status(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_push_chat_pipe(
     ): Short
@@ -1123,6 +1159,12 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_command_history() != 17348.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_connect_peer() != 6905.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_connect_relay() != 41038.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_conversations() != 63681.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1130,6 +1172,15 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_eval_kcats() != 32584.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_ingest_shared_image() != 27072.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_ingest_shared_text() != 31597.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_ingest_shared_vcard() != 1594.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_inspect_slot() != 59337.toShort()) {
@@ -1144,10 +1195,13 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_pay_invoice() != 24254.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_peer_mesh_status() != 28069.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_push_chat_pipe() != 32118.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_subverse_core_checksum_method_subversenode_put_into() != 11076.toShort()) {
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_put_into() != 5739.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_reorder_stack() != 44646.toShort()) {
@@ -1156,7 +1210,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_send_chat_message() != 35801.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_subverse_core_checksum_method_subversenode_send_stack_slot_to_chat() != 48307.toShort()) {
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_send_stack_slot_to_chat() != 40193.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_set_persona_anonymous() != 23310.toShort()) {
@@ -1174,13 +1228,13 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_suggested_words() != 2079.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_subverse_core_checksum_method_subversenode_tap_item_handle() != 2165.toShort()) {
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_tap_item_handle() != 3054.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_timeline_messages() != 16414.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_subverse_core_checksum_constructor_subversenode_new() != 63064.toShort()) {
+    if (lib.uniffi_subverse_core_checksum_constructor_subversenode_new() != 9152.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -2076,11 +2130,32 @@ public interface SubverseNodeInterface {
     
     fun `commandHistory`(): List<HistoryEntry>
     
+    fun `connectPeer`(`multiaddr`: kotlin.String): EvalOutcome
+    
+    fun `connectRelay`(`multiaddr`: kotlin.String): EvalOutcome
+    
     fun `conversations`(): List<ConversationSummary>
     
     fun `dropSlot`(`index`: kotlin.UInt)
     
     fun `evalKcats`(`chatId`: kotlin.String, `code`: kotlin.String): EvalOutcome
+    
+    /**
+     * Android Share Target (image MIME types): writes binary bytes into an encrypted `Blob` stream,
+     * creates a schema-conforming `Image` node in `subverse.db`, and pushes it solo onto `ToS`!
+     */
+    fun `ingestSharedImage`(`filename`: kotlin.String, `mimeType`: kotlin.String, `width`: kotlin.UInt, `height`: kotlin.UInt, `imageBytes`: kotlin.ByteArray): EvalOutcome
+    
+    /**
+     * Android Share Target (`text/plain`): pushes shared text/URL onto `ToS`.
+     */
+    fun `ingestSharedText`(`text`: kotlin.String): EvalOutcome
+    
+    /**
+     * Android Share Target (`text/x-vcard`): converts `.vcf` into native `graph_node` `Person`,
+     * `PhoneNumber`, `EmailAddress`, `PostalAddress` nodes & edges in `subverse.db`, and pushes `Person` onto `ToS`!
+     */
+    fun `ingestSharedVcard`(`vcfText`: kotlin.String): EvalOutcome
     
     /**
      * Projects stack slot `index` into a semantic `UiTree` for the expandable Stack Detail Canvas.
@@ -2093,11 +2168,10 @@ public interface SubverseNodeInterface {
     
     fun `payInvoice`(`chatId`: kotlin.String, `invoiceId`: kotlin.String): kotlin.Boolean
     
+    fun `peerMeshStatus`(): PeerMeshStatus
+    
     fun `pushChatPipe`(`chatId`: kotlin.String)
     
-    /**
-     * Places `value_idx` at `ToS` (`0`) and `container_idx` at `NoS` (`1`), then executes real `kcats` `📮`!
-     */
     fun `putInto`(`valueIdx`: kotlin.UInt, `containerIdx`: kotlin.UInt)
     
     fun `reorderStack`(`fromIdx`: kotlin.UInt, `toIdx`: kotlin.UInt)
@@ -2106,7 +2180,7 @@ public interface SubverseNodeInterface {
     
     /**
      * Sends stack slot `slot_idx` into `chat_id` (used when dragging a stack pill into the conversation).
-     * Rejects `workspace` and non-stream pipes; serializes `StreamIn`/`StreamOut` as 32-byte IDs.
+     * Rejects `workspace` and non-stream pipes; serializes `StreamIn`/`StreamOut` capabilities for P2P sync!
      */
     fun `sendStackSlotToChat`(`slotIdx`: kotlin.UInt, `chatId`: kotlin.String): EvalOutcome
     
@@ -2125,7 +2199,6 @@ public interface SubverseNodeInterface {
     
     /**
      * Pure `kcats` manual selection: tapping `+` on an item pushes that single `Item` solo onto `ToS`.
-     * Building lists, streams, or sending to pipes is done explicitly on the stack via `🔳`, `🔀`, and `📮`.
      */
     fun `tapItemHandle`(`handle`: kotlin.String)
     
@@ -2151,11 +2224,11 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
         this.pointer = null
         this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
     }
-    constructor(`cachePath`: kotlin.String, `dbPath`: kotlin.String, `host`: PlatformHost) :
+    constructor(`cachePath`: kotlin.String, `schemasPath`: kotlin.String, `dbPath`: kotlin.String, `deviceName`: kotlin.String, `host`: PlatformHost) :
         this(
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_constructor_subversenode_new(
-        FfiConverterString.lower(`cachePath`),FfiConverterString.lower(`dbPath`),FfiConverterTypePlatformHost.lower(`host`),_status)
+        FfiConverterString.lower(`cachePath`),FfiConverterString.lower(`schemasPath`),FfiConverterString.lower(`dbPath`),FfiConverterString.lower(`deviceName`),FfiConverterTypePlatformHost.lower(`host`),_status)
 }
     )
 
@@ -2234,6 +2307,30 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    override fun `connectPeer`(`multiaddr`: kotlin.String): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_connect_peer(
+        it, FfiConverterString.lower(`multiaddr`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `connectRelay`(`multiaddr`: kotlin.String): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_connect_relay(
+        it, FfiConverterString.lower(`multiaddr`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `conversations`(): List<ConversationSummary> {
             return FfiConverterSequenceTypeConversationSummary.lift(
     callWithPointer {
@@ -2263,6 +2360,53 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_eval_kcats(
         it, FfiConverterString.lower(`chatId`),FfiConverterString.lower(`code`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Android Share Target (image MIME types): writes binary bytes into an encrypted `Blob` stream,
+     * creates a schema-conforming `Image` node in `subverse.db`, and pushes it solo onto `ToS`!
+     */override fun `ingestSharedImage`(`filename`: kotlin.String, `mimeType`: kotlin.String, `width`: kotlin.UInt, `height`: kotlin.UInt, `imageBytes`: kotlin.ByteArray): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_ingest_shared_image(
+        it, FfiConverterString.lower(`filename`),FfiConverterString.lower(`mimeType`),FfiConverterUInt.lower(`width`),FfiConverterUInt.lower(`height`),FfiConverterByteArray.lower(`imageBytes`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Android Share Target (`text/plain`): pushes shared text/URL onto `ToS`.
+     */override fun `ingestSharedText`(`text`: kotlin.String): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_ingest_shared_text(
+        it, FfiConverterString.lower(`text`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Android Share Target (`text/x-vcard`): converts `.vcf` into native `graph_node` `Person`,
+     * `PhoneNumber`, `EmailAddress`, `PostalAddress` nodes & edges in `subverse.db`, and pushes `Person` onto `ToS`!
+     */override fun `ingestSharedVcard`(`vcfText`: kotlin.String): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_ingest_shared_vcard(
+        it, FfiConverterString.lower(`vcfText`),_status)
 }
     }
     )
@@ -2318,6 +2462,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    override fun `peerMeshStatus`(): PeerMeshStatus {
+            return FfiConverterTypePeerMeshStatus.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_peer_mesh_status(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
     override fun `pushChatPipe`(`chatId`: kotlin.String)
         = 
     callWithPointer {
@@ -2329,10 +2485,7 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     
     
 
-    
-    /**
-     * Places `value_idx` at `ToS` (`0`) and `container_idx` at `NoS` (`1`), then executes real `kcats` `📮`!
-     */override fun `putInto`(`valueIdx`: kotlin.UInt, `containerIdx`: kotlin.UInt)
+    override fun `putInto`(`valueIdx`: kotlin.UInt, `containerIdx`: kotlin.UInt)
         = 
     callWithPointer {
     uniffiRustCall() { _status ->
@@ -2368,7 +2521,7 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     
     /**
      * Sends stack slot `slot_idx` into `chat_id` (used when dragging a stack pill into the conversation).
-     * Rejects `workspace` and non-stream pipes; serializes `StreamIn`/`StreamOut` as 32-byte IDs.
+     * Rejects `workspace` and non-stream pipes; serializes `StreamIn`/`StreamOut` capabilities for P2P sync!
      */override fun `sendStackSlotToChat`(`slotIdx`: kotlin.UInt, `chatId`: kotlin.String): EvalOutcome {
             return FfiConverterTypeEvalOutcome.lift(
     callWithPointer {
@@ -2445,7 +2598,6 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     
     /**
      * Pure `kcats` manual selection: tapping `+` on an item pushes that single `Item` solo onto `ToS`.
-     * Building lists, streams, or sending to pipes is done explicitly on the stack via `🔳`, `🔀`, and `📮`.
      */override fun `tapItemHandle`(`handle`: kotlin.String)
         = 
     callWithPointer {
@@ -2709,6 +2861,42 @@ public object FfiConverterTypeHostPowerState: FfiConverterRustBuffer<HostPowerSt
 
 
 
+data class PeerMeshStatus (
+    var `peerId`: kotlin.String, 
+    var `listenAddrs`: List<kotlin.String>, 
+    var `connectedPeers`: List<kotlin.String>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypePeerMeshStatus: FfiConverterRustBuffer<PeerMeshStatus> {
+    override fun read(buf: ByteBuffer): PeerMeshStatus {
+        return PeerMeshStatus(
+            FfiConverterString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: PeerMeshStatus) = (
+            FfiConverterString.allocationSize(value.`peerId`) +
+            FfiConverterSequenceString.allocationSize(value.`listenAddrs`) +
+            FfiConverterSequenceString.allocationSize(value.`connectedPeers`)
+    )
+
+    override fun write(value: PeerMeshStatus, buf: ByteBuffer) {
+            FfiConverterString.write(value.`peerId`, buf)
+            FfiConverterSequenceString.write(value.`listenAddrs`, buf)
+            FfiConverterSequenceString.write(value.`connectedPeers`, buf)
+    }
+}
+
+
+
 data class StackPill (
     var `index`: kotlin.UInt, 
     var `typeName`: kotlin.String, 
@@ -2767,7 +2955,8 @@ data class SubstreamEntry (
     var `author`: kotlin.String, 
     var `sizeBytes`: kotlin.ULong, 
     var `reshareAllowed`: kotlin.Boolean, 
-    var `includeKey`: kotlin.Boolean
+    var `includeKey`: kotlin.Boolean, 
+    var `previewBytes`: kotlin.ByteArray?
 ) {
     
     companion object
@@ -2785,6 +2974,7 @@ public object FfiConverterTypeSubstreamEntry: FfiConverterRustBuffer<SubstreamEn
             FfiConverterULong.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterOptionalByteArray.read(buf),
         )
     }
 
@@ -2794,7 +2984,8 @@ public object FfiConverterTypeSubstreamEntry: FfiConverterRustBuffer<SubstreamEn
             FfiConverterString.allocationSize(value.`author`) +
             FfiConverterULong.allocationSize(value.`sizeBytes`) +
             FfiConverterBoolean.allocationSize(value.`reshareAllowed`) +
-            FfiConverterBoolean.allocationSize(value.`includeKey`)
+            FfiConverterBoolean.allocationSize(value.`includeKey`) +
+            FfiConverterOptionalByteArray.allocationSize(value.`previewBytes`)
     )
 
     override fun write(value: SubstreamEntry, buf: ByteBuffer) {
@@ -2804,6 +2995,7 @@ public object FfiConverterTypeSubstreamEntry: FfiConverterRustBuffer<SubstreamEn
             FfiConverterULong.write(value.`sizeBytes`, buf)
             FfiConverterBoolean.write(value.`reshareAllowed`, buf)
             FfiConverterBoolean.write(value.`includeKey`, buf)
+            FfiConverterOptionalByteArray.write(value.`previewBytes`, buf)
     }
 }
 
@@ -3056,6 +3248,11 @@ sealed class NodeEvent {
         companion object
     }
     
+    data class PeersChanged(
+        val `count`: kotlin.UInt) : NodeEvent() {
+        companion object
+    }
+    
 
     
     companion object
@@ -3075,6 +3272,9 @@ public object FfiConverterTypeNodeEvent : FfiConverterRustBuffer<NodeEvent>{
                 )
             3 -> NodeEvent.NetworkChanged(
                 FfiConverterTypeHostNetworkState.read(buf),
+                )
+            4 -> NodeEvent.PeersChanged(
+                FfiConverterUInt.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
@@ -3102,6 +3302,13 @@ public object FfiConverterTypeNodeEvent : FfiConverterRustBuffer<NodeEvent>{
                 + FfiConverterTypeHostNetworkState.allocationSize(value.`state`)
             )
         }
+        is NodeEvent.PeersChanged -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterUInt.allocationSize(value.`count`)
+            )
+        }
     }
 
     override fun write(value: NodeEvent, buf: ByteBuffer) {
@@ -3119,6 +3326,11 @@ public object FfiConverterTypeNodeEvent : FfiConverterRustBuffer<NodeEvent>{
             is NodeEvent.NetworkChanged -> {
                 buf.putInt(3)
                 FfiConverterTypeHostNetworkState.write(value.`state`, buf)
+                Unit
+            }
+            is NodeEvent.PeersChanged -> {
+                buf.putInt(4)
+                FfiConverterUInt.write(value.`count`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
@@ -3169,7 +3381,8 @@ sealed class UiKind {
         val `alt`: kotlin.String, 
         val `sizeBytes`: kotlin.ULong?, 
         val `author`: kotlin.String?, 
-        val `reshareAllowed`: kotlin.Boolean) : UiKind() {
+        val `reshareAllowed`: kotlin.Boolean, 
+        val `previewBytes`: kotlin.ByteArray?) : UiKind() {
         companion object
     }
     
@@ -3279,6 +3492,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterOptionalULong.read(buf),
                 FfiConverterOptionalString.read(buf),
                 FfiConverterBoolean.read(buf),
+                FfiConverterOptionalByteArray.read(buf),
                 )
             7 -> UiKind.Audio(
                 FfiConverterString.read(buf),
@@ -3385,6 +3599,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 + FfiConverterOptionalULong.allocationSize(value.`sizeBytes`)
                 + FfiConverterOptionalString.allocationSize(value.`author`)
                 + FfiConverterBoolean.allocationSize(value.`reshareAllowed`)
+                + FfiConverterOptionalByteArray.allocationSize(value.`previewBytes`)
             )
         }
         is UiKind.Audio -> {
@@ -3515,6 +3730,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterOptionalULong.write(value.`sizeBytes`, buf)
                 FfiConverterOptionalString.write(value.`author`, buf)
                 FfiConverterBoolean.write(value.`reshareAllowed`, buf)
+                FfiConverterOptionalByteArray.write(value.`previewBytes`, buf)
                 Unit
             }
             is UiKind.Audio -> {
