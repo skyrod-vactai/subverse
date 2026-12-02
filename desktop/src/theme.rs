@@ -1,9 +1,193 @@
+use iced::advanced::graphics::text::{cosmic_text, font_system};
 use iced::widget::{button, container, text};
 use iced::{Background, Border, Color, Theme};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Once;
 
 /// Creates an `iced::widget::Text` with HarfBuzz + system color-emoji fallback (`Shaping::Advanced`).
 pub fn txt<'a>(content: impl text::IntoFragment<'a>) -> text::Text<'a> {
     text(content).shaping(text::Shaping::Advanced)
+}
+
+/// Returns `true` when an OpenType font face uses `COLR` v1 (no COLR v0 base glyphs)
+/// without any `CBDT`/`sbix`/`EBDT` bitmap strike, leaving `swash 0.1.x` unable to rasterize
+/// beyond empty placeholder outlines.
+pub(crate) fn is_unrenderable_colrv1_face(data: &[u8], face_index: u32) -> bool {
+    if data.len() < 12 {
+        return false;
+    }
+
+    let dir_offset = if &data[0..4] == b"ttcf" {
+        let num_fonts = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+        let idx = face_index as usize;
+        let off_pos = 12usize.saturating_add(idx.saturating_mul(4));
+        if idx >= num_fonts || off_pos.saturating_add(4) > data.len() {
+            return false;
+        }
+        u32::from_be_bytes([
+            data[off_pos],
+            data[off_pos + 1],
+            data[off_pos + 2],
+            data[off_pos + 3],
+        ]) as usize
+    } else {
+        0usize
+    };
+
+    if dir_offset.saturating_add(12) > data.len() {
+        return false;
+    }
+
+    let num_tables = u16::from_be_bytes([data[dir_offset + 4], data[dir_offset + 5]]) as usize;
+    let records_start = dir_offset + 12;
+    let records_end = records_start.saturating_add(num_tables.saturating_mul(16));
+    if records_end > data.len() {
+        return false;
+    }
+
+    let mut colr_table: Option<(usize, usize)> = None;
+    let mut has_bitmap = false;
+
+    for i in 0..num_tables {
+        let rec = records_start + i * 16;
+        let tag = &data[rec..rec + 4];
+        let offset =
+            u32::from_be_bytes([data[rec + 8], data[rec + 9], data[rec + 10], data[rec + 11]])
+                as usize;
+        let length =
+            u32::from_be_bytes([data[rec + 12], data[rec + 13], data[rec + 14], data[rec + 15]])
+                as usize;
+
+        if tag == b"COLR" {
+            colr_table = Some((offset, length));
+        } else if matches!(tag, b"CBDT" | b"sbix" | b"EBDT") {
+            has_bitmap = true;
+        }
+    }
+
+    if let Some((colr_off, colr_len)) = colr_table {
+        if !has_bitmap && colr_len >= 4 && colr_off.saturating_add(4) <= data.len() {
+            let version = u16::from_be_bytes([data[colr_off], data[colr_off + 1]]);
+            let num_base_records = u16::from_be_bytes([data[colr_off + 2], data[colr_off + 3]]);
+            return version >= 1 && num_base_records == 0;
+        }
+    }
+
+    false
+}
+
+fn has_noto_color_emoji(db: &cosmic_text::fontdb::Database) -> bool {
+    db.faces().any(|f| {
+        f.families
+            .iter()
+            .any(|(name, _)| name == "Noto Color Emoji")
+    })
+}
+
+fn push_noto_color_emoji_alias(
+    db: &mut cosmic_text::fontdb::Database,
+    template: &cosmic_text::fontdb::FaceInfo,
+) {
+    let mut alias = template.clone();
+    alias.id = cosmic_text::fontdb::ID::dummy();
+    alias.families.push((
+        "Noto Color Emoji".to_string(),
+        cosmic_text::fontdb::Language::English_UnitedStates,
+    ));
+    if !alias.post_script_name.contains("Emoji") {
+        alias.post_script_name.push_str("-Emoji");
+    }
+    db.push_face_info(alias);
+}
+
+/// Ensures `cosmic-text` never picks an unrenderable COLRv1-only emoji font on Linux,
+/// loading a bitmap/COLRv0 color emoji font (or aliasing an installed vector emoji face)
+/// so glyph buttons and labels rasterize visibly.
+pub fn configure_emoji_fonts() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let Ok(mut fs) = font_system().write() else {
+            return;
+        };
+        let db = fs.raw().db_mut();
+
+        let all_ids: Vec<cosmic_text::fontdb::ID> = db.faces().map(|f| f.id).collect();
+        for id in all_ids {
+            let unrenderable = db
+                .with_face_data(id, is_unrenderable_colrv1_face)
+                .unwrap_or(false);
+            if unrenderable {
+                db.remove_face(id);
+            }
+        }
+
+        if !has_noto_color_emoji(db) {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(env_path) = std::env::var_os("SUBVERSE_EMOJI_FONT") {
+                candidates.push(PathBuf::from(env_path));
+            }
+            candidates.extend([
+                PathBuf::from("/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf"),
+                PathBuf::from("/usr/share/fonts/noto/NotoColorEmoji.ttf"),
+                PathBuf::from("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"),
+                PathBuf::from("/usr/share/fonts/twemoji/TwemojiMozilla.ttf"),
+                PathBuf::from("/usr/share/fonts/mozilla-twemoji-fonts/TwemojiMozilla.ttf"),
+            ]);
+            if let Some(base) = directories::BaseDirs::new() {
+                candidates.push(base.home_dir().join(
+                    "android-studio/plugins/design-tools/resources/layoutlib/data/fonts/NotoColorEmojiLegacy.ttf",
+                ));
+            }
+            candidates.push(PathBuf::from(
+                "/opt/android-studio/plugins/design-tools/resources/layoutlib/data/fonts/NotoColorEmojiLegacy.ttf",
+            ));
+
+            for path in candidates {
+                if !path.is_file() {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                if is_unrenderable_colrv1_face(&bytes, 0) {
+                    continue;
+                }
+
+                let before: HashSet<cosmic_text::fontdb::ID> =
+                    db.faces().map(|f| f.id).collect();
+                db.load_font_data(bytes);
+                let first_added = db
+                    .faces()
+                    .find(|f| !before.contains(&f.id))
+                    .cloned();
+                if let Some(face) = first_added {
+                    if !has_noto_color_emoji(db) {
+                        push_noto_color_emoji_alias(db, &face);
+                    }
+                    break;
+                }
+            }
+        }
+
+        if !has_noto_color_emoji(db) {
+            let fallback_families = [
+                "Noto Emoji",
+                "Twemoji Mozilla",
+                "OpenMoji",
+                "EmojiOne",
+                "Symbola",
+            ];
+            let matched = fallback_families.iter().find_map(|target| {
+                db.faces()
+                    .find(|f| f.families.iter().any(|(name, _)| name == target))
+                    .cloned()
+            });
+            if let Some(face) = matched {
+                push_noto_color_emoji_alias(db, &face);
+            }
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -22,8 +22,8 @@ use subverse_core::{
     WeaveSummary,
 };
 use theme::{
-    card_box, chip_box, hue_to_color, panel_box, primary_button, subtle_button, txt as text,
-    Palette,
+    card_box, chip_box, configure_emoji_fonts, hue_to_color, panel_box, primary_button,
+    subtle_button, txt as text, Palette,
 };
 use ui_tree::{render_ui_tree, UiAction};
 
@@ -138,6 +138,7 @@ struct SubverseDesktop {
 
 impl SubverseDesktop {
     fn boot() -> (Self, Task<Message>) {
+        configure_emoji_fonts();
         let data_dir = resolve_desktop_data_dir();
         let db_path = data_dir.join("subverse.db");
         let cache_dir = resolve_kcats_cache_dir();
@@ -1545,6 +1546,7 @@ impl SubverseDesktop {
 }
 
 fn main() -> iced::Result {
+    configure_emoji_fonts();
     iced::application(
         SubverseDesktop::title,
         SubverseDesktop::update,
@@ -1592,5 +1594,83 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn emoji_buttons_and_spec_glyphs_rasterize_to_non_empty_pixels() {
+        use iced::advanced::graphics::text::{cosmic_text, font_system};
+
+        configure_emoji_fonts();
+
+        let colrv1_path =
+            std::path::Path::new("/usr/share/fonts/google-noto-color-emoji-fonts/Noto-COLRv1.ttf");
+        if colrv1_path.is_file() {
+            let colrv1_bytes = std::fs::read(colrv1_path).unwrap();
+            assert!(
+                theme::is_unrenderable_colrv1_face(&colrv1_bytes, 0),
+                "expected system Noto-COLRv1.ttf to be detected as unrenderable COLRv1"
+            );
+        }
+
+        let mut fs = font_system().write().unwrap();
+        let raw = fs.raw();
+        for face in raw.db().faces() {
+            let id = face.id;
+            let unrenderable = raw
+                .db()
+                .with_face_data(id, theme::is_unrenderable_colrv1_face)
+                .unwrap_or(false);
+            assert!(
+                !unrenderable,
+                "unrenderable COLRv1 face should have been pruned from fontdb: {:?}",
+                face.families
+            );
+        }
+
+        let mut glyphs_to_test: Vec<&str> = KCATS_GLYPHS.iter().map(|(g, _)| *g).collect();
+        glyphs_to_test.extend(["🗑️", "👥", "🎤", "🖼️", "📍"]);
+
+        let mut swash_cache = cosmic_text::SwashCache::new();
+        for family in [
+            cosmic_text::Family::SansSerif,
+            cosmic_text::Family::Monospace,
+        ] {
+            for glyph in &glyphs_to_test {
+                let mut buffer =
+                    cosmic_text::Buffer::new(raw, cosmic_text::Metrics::new(14.0, 18.0));
+                buffer.set_size(raw, Some(200.0), Some(40.0));
+                buffer.set_text(
+                    raw,
+                    glyph,
+                    cosmic_text::Attrs::new().family(family),
+                    cosmic_text::Shaping::Advanced,
+                );
+                buffer.shape_until_scroll(raw, false);
+
+                let cache_keys: Vec<_> = buffer
+                    .layout_runs()
+                    .flat_map(|run| {
+                        run.glyphs
+                            .iter()
+                            .map(|g| g.physical((0.0, 0.0), 1.0).cache_key)
+                    })
+                    .collect();
+
+                let rendered = cache_keys.into_iter().any(|key| {
+                    swash_cache
+                        .get_image_uncached(raw, key)
+                        .is_some_and(|img| {
+                            img.placement.width > 0
+                                && img.placement.height > 0
+                                && img.data.iter().any(|&b| b > 0)
+                        })
+                });
+
+                assert!(
+                    rendered,
+                    "glyph {glyph:?} failed to rasterize non-empty pixels under family {family:?}"
+                );
+            }
+        }
     }
 }
