@@ -1,0 +1,1539 @@
+mod platform;
+mod theme;
+mod ui_tree;
+
+use iced::futures::stream;
+use iced::keyboard;
+use iced::widget::{
+    button, column, container, horizontal_rule, horizontal_space, pane_grid, row, scrollable, text,
+    text_editor, text_input,
+};
+use iced::{Alignment, Background, Element, Font, Length, Subscription, Task, Theme};
+use platform::{
+    default_device_name, resolve_desktop_data_dir, resolve_kcats_cache_dir, resolve_schemas_dir,
+    DesktopPlatformHost,
+};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use subverse_core::{
+    CollectionMode, ConversationSummary, HistoryEntry, HostNetworkState, NodeEvent, PeerMeshStatus,
+    PlatformHost, PublicIdentity, SchemaSummary, StackPill, SubverseNode, SuggestedWord,
+    TimelineMessage, UiTree,
+};
+use theme::{card_box, chip_box, hue_to_color, panel_box, primary_button, subtle_button, Palette};
+use ui_tree::{render_ui_tree, UiAction};
+
+const KCATS_GLYPHS: &[(&str, &str)] = &[
+    ("🔳", "Empty list / false"),
+    ("📮", "Put into container"),
+    ("📤", "Take from pipe"),
+    ("▶️", "Apply / run quotation"),
+    ("🔀", "Swap top two"),
+    ("🗑️", "Drop ToS"),
+    ("🔍", "Lookup key"),
+    ("🚜", "Map"),
+    ("🛡️", "Dip / shield"),
+    ("⚖️", "Choose"),
+    ("🎒", "Pack"),
+    ("✅", "True"),
+    ("☯️", "Not"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdePane {
+    Sidebar,
+    Inspector,
+    Workbench,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarTab {
+    Chats,
+    Schemas,
+    History,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopDrawer {
+    Mesh,
+    Identity,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    NodeEvent(NodeEvent),
+    ToggleTheme,
+    ToggleDrawer(TopDrawer),
+    SelectSidebarTab(SidebarTab),
+    SchemaFilterChanged(String),
+    FocusWorkbench,
+    SelectConversation(String),
+    ToggleChatAnonymous(bool),
+    ChatDraftChanged(String),
+    SendChatMessage,
+    PushChatPipe,
+    SelectStackSlot(u32),
+    ToggleStackEdit,
+    DropStackSlot(u32),
+    MoveStackSlot { from: u32, to: u32 },
+    SwapTopTwo,
+    PutTosInto(u32),
+    SendSlotToChat(u32),
+    RunWord(String),
+    EditorAction(text_editor::Action),
+    InsertGlyph(String),
+    LoadEditorText(String),
+    RunEditor,
+    ClearEditor,
+    DismissError,
+    RelayInputChanged(String),
+    ConnectRelay,
+    PeerInputChanged(String),
+    ConnectPeer,
+    RefreshMesh,
+    UiTreeAction(UiAction),
+    PaneResized(pane_grid::ResizeEvent),
+    PaneDragged(pane_grid::DragEvent),
+}
+
+struct SubverseDesktop {
+    node: Arc<SubverseNode>,
+    event_rx: flume::Receiver<NodeEvent>,
+    db_path: PathBuf,
+    dark_mode: bool,
+    panes: pane_grid::State<IdePane>,
+    sidebar_tab: SidebarTab,
+    schema_filter: String,
+    open_drawer: Option<TopDrawer>,
+
+    // Live snapshots from SubverseNode
+    identity: PublicIdentity,
+    net_state: HostNetworkState,
+    mesh: PeerMeshStatus,
+    schemas: Vec<SchemaSummary>,
+    conversations: Vec<ConversationSummary>,
+    active_chat_id: Option<String>,
+    timeline: Vec<TimelineMessage>,
+    stack: Vec<StackPill>,
+    selected_slot: u32,
+    inspected_tree: Option<UiTree>,
+    suggested_words: Vec<SuggestedWord>,
+    history: Vec<HistoryEntry>,
+
+    // Interactive UI state
+    stack_edit_mode: bool,
+    editor: text_editor::Content,
+    chat_draft: String,
+    relay_input: String,
+    peer_input: String,
+    last_error: Option<String>,
+    status_note: Option<String>,
+    collection_modes: HashMap<u32, CollectionMode>,
+}
+
+impl SubverseDesktop {
+    fn boot() -> (Self, Task<Message>) {
+        let data_dir = resolve_desktop_data_dir();
+        let db_path = data_dir.join("subverse.db");
+        let cache_dir = resolve_kcats_cache_dir();
+        let schemas_dir = resolve_schemas_dir();
+        let device_name = default_device_name();
+
+        let (event_tx, event_rx) = flume::unbounded();
+        let host = Arc::new(DesktopPlatformHost::new(&data_dir, event_tx));
+        let net_state = host.network_state();
+
+        let node = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_path.to_string_lossy().to_string(),
+            device_name,
+            host,
+        );
+
+        let identity = node.public_identity();
+        let mesh = node.peer_mesh_status();
+        let schemas = node.loaded_schemas();
+        let conversations = node.conversations();
+        let stack = node.stack_strip();
+        let inspected_tree = if !stack.is_empty() {
+            node.inspect_slot(0)
+        } else {
+            None
+        };
+        let suggested_words = node.suggested_words("workspace".to_string());
+        let history = node.command_history();
+
+        // Build 3-pane IDE layout: Sidebar on left, Inspector over Workbench on right
+        let (mut panes, sidebar_pane) = pane_grid::State::new(IdePane::Sidebar);
+        if let Some((inspector_pane, split_lr)) =
+            panes.split(pane_grid::Axis::Vertical, sidebar_pane, IdePane::Inspector)
+        {
+            panes.resize(split_lr, 0.24);
+            if let Some((_workbench_pane, split_tb)) = panes.split(
+                pane_grid::Axis::Horizontal,
+                inspector_pane,
+                IdePane::Workbench,
+            ) {
+                panes.resize(split_tb, 0.58);
+            }
+        }
+
+        let app = Self {
+            node,
+            event_rx,
+            db_path,
+            dark_mode: true,
+            panes,
+            sidebar_tab: SidebarTab::Schemas,
+            schema_filter: String::new(),
+            open_drawer: None,
+            identity,
+            net_state,
+            mesh,
+            schemas,
+            conversations,
+            active_chat_id: None,
+            timeline: Vec::new(),
+            stack,
+            selected_slot: 0,
+            inspected_tree,
+            suggested_words,
+            history,
+            stack_edit_mode: false,
+            editor: text_editor::Content::new(),
+            chat_draft: String::new(),
+            relay_input: "/ip4/127.0.0.1/tcp/41017".to_string(),
+            peer_input: String::new(),
+            last_error: None,
+            status_note: None,
+            collection_modes: HashMap::new(),
+        };
+
+        (app, Task::none())
+    }
+
+    fn active_context_id(&self) -> String {
+        self.active_chat_id
+            .clone()
+            .unwrap_or_else(|| "workspace".to_string())
+    }
+
+    fn refresh_stack_and_suggestions(&mut self) {
+        self.stack = self.node.stack_strip();
+        if self.stack.is_empty() {
+            self.selected_slot = 0;
+            self.inspected_tree = None;
+        } else {
+            if self.selected_slot as usize >= self.stack.len() {
+                self.selected_slot = 0;
+            }
+            self.inspected_tree = self.node.inspect_slot(self.selected_slot);
+        }
+        self.suggested_words = self.node.suggested_words(self.active_context_id());
+        self.history = self.node.command_history();
+    }
+
+    fn refresh_conversations(&mut self) {
+        self.conversations = self.node.conversations();
+        if let Some(ref cid) = self.active_chat_id {
+            self.timeline = self.node.timeline_messages(cid.clone());
+        }
+    }
+
+    fn eval_code(&mut self, code: String) {
+        let trimmed = code.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let outcome = self.node.eval_kcats(self.active_context_id(), trimmed);
+        if outcome.ok {
+            self.last_error = None;
+            self.selected_slot = 0;
+        } else {
+            self.last_error = outcome.error_message;
+        }
+        self.refresh_stack_and_suggestions();
+        self.refresh_conversations();
+    }
+
+    fn title(&self) -> String {
+        match &self.active_chat_id {
+            Some(cid) => {
+                let name = self
+                    .conversations
+                    .iter()
+                    .find(|c| &c.chat_id == cid)
+                    .map(|c| c.display_name.as_str())
+                    .unwrap_or(cid.as_str());
+                format!("Subverse Workbench — {name}")
+            }
+            None => "Subverse Workbench — Local IDE".to_string(),
+        }
+    }
+
+    fn theme(&self) -> Theme {
+        if self.dark_mode {
+            Theme::Dark
+        } else {
+            Theme::Light
+        }
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let rx = self.event_rx.clone();
+        Subscription::run_with_id(
+            "subverse-node-events",
+            stream::unfold(rx, |rx| async move {
+                rx.recv_async()
+                    .await
+                    .ok()
+                    .map(|ev| (Message::NodeEvent(ev), rx))
+            }),
+        )
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::NodeEvent(ev) => match ev {
+                NodeEvent::StackChanged { .. } => {
+                    self.refresh_stack_and_suggestions();
+                }
+                NodeEvent::ConversationUpdated { .. } => {
+                    self.refresh_conversations();
+                }
+                NodeEvent::NetworkChanged { state } => {
+                    self.net_state = state;
+                }
+                NodeEvent::PeersChanged { .. } => {
+                    self.mesh = self.node.peer_mesh_status();
+                    self.refresh_conversations();
+                }
+            },
+
+            Message::ToggleTheme => {
+                self.dark_mode = !self.dark_mode;
+            }
+
+            Message::ToggleDrawer(drawer) => {
+                if self.open_drawer == Some(drawer) {
+                    self.open_drawer = None;
+                } else {
+                    if drawer == TopDrawer::Mesh {
+                        self.mesh = self.node.peer_mesh_status();
+                    }
+                    self.open_drawer = Some(drawer);
+                }
+            }
+
+            Message::SelectSidebarTab(tab) => {
+                self.sidebar_tab = tab;
+            }
+
+            Message::SchemaFilterChanged(q) => {
+                self.schema_filter = q;
+            }
+
+            Message::FocusWorkbench => {
+                self.active_chat_id = None;
+                self.timeline.clear();
+                self.suggested_words = self.node.suggested_words("workspace".to_string());
+            }
+
+            Message::SelectConversation(cid) => {
+                self.active_chat_id = Some(cid.clone());
+                self.timeline = self.node.timeline_messages(cid.clone());
+                self.suggested_words = self.node.suggested_words(cid);
+            }
+
+            Message::ToggleChatAnonymous(anon) => {
+                if let Some(ref cid) = self.active_chat_id {
+                    self.node.set_persona_anonymous(cid.clone(), anon);
+                    self.refresh_conversations();
+                }
+            }
+
+            Message::ChatDraftChanged(text) => {
+                self.chat_draft = text;
+            }
+
+            Message::SendChatMessage => {
+                if let Some(ref cid) = self.active_chat_id {
+                    let msg = self.chat_draft.trim().to_string();
+                    if !msg.is_empty() {
+                        self.node.send_chat_message(cid.clone(), msg);
+                        self.chat_draft.clear();
+                        self.refresh_conversations();
+                    }
+                }
+            }
+
+            Message::PushChatPipe => {
+                if let Some(ref cid) = self.active_chat_id {
+                    self.node.push_chat_pipe(cid.clone());
+                    self.selected_slot = 0;
+                    self.refresh_stack_and_suggestions();
+                }
+            }
+
+            Message::SelectStackSlot(idx) => {
+                self.selected_slot = idx;
+                self.inspected_tree = self.node.inspect_slot(idx);
+            }
+
+            Message::ToggleStackEdit => {
+                self.stack_edit_mode = !self.stack_edit_mode;
+            }
+
+            Message::DropStackSlot(idx) => {
+                self.node.drop_slot(idx);
+                self.refresh_stack_and_suggestions();
+            }
+
+            Message::MoveStackSlot { from, to } => {
+                self.node.reorder_stack(from, to);
+                self.selected_slot = to.min(self.stack.len().saturating_sub(1) as u32);
+                self.refresh_stack_and_suggestions();
+            }
+
+            Message::SwapTopTwo => {
+                if self.stack.len() >= 2 {
+                    self.node.reorder_stack(0, 1);
+                    self.selected_slot = 0;
+                    self.refresh_stack_and_suggestions();
+                }
+            }
+
+            Message::PutTosInto(container_idx) => {
+                self.node.put_into(0, container_idx);
+                self.selected_slot = 0;
+                self.refresh_stack_and_suggestions();
+                self.refresh_conversations();
+            }
+
+            Message::SendSlotToChat(slot_idx) => {
+                if let Some(ref cid) = self.active_chat_id.clone() {
+                    let out = self.node.send_stack_slot_to_chat(slot_idx, cid.clone());
+                    if !out.ok {
+                        self.last_error = out.error_message;
+                    } else {
+                        self.last_error = None;
+                    }
+                    self.refresh_stack_and_suggestions();
+                    self.refresh_conversations();
+                }
+            }
+
+            Message::RunWord(code) => {
+                self.eval_code(code);
+            }
+
+            Message::EditorAction(action) => {
+                self.editor.perform(action);
+            }
+
+            Message::InsertGlyph(glyph) => {
+                self.editor
+                    .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                        Arc::new(glyph),
+                    )));
+            }
+
+            Message::LoadEditorText(src) => {
+                self.editor = text_editor::Content::with_text(&src);
+            }
+
+            Message::RunEditor => {
+                let code = self.editor.text();
+                if !code.trim().is_empty() {
+                    self.eval_code(code);
+                    self.editor = text_editor::Content::new();
+                }
+            }
+
+            Message::ClearEditor => {
+                self.editor = text_editor::Content::new();
+                self.last_error = None;
+            }
+
+            Message::DismissError => {
+                self.last_error = None;
+            }
+
+            Message::RelayInputChanged(val) => {
+                self.relay_input = val;
+            }
+
+            Message::ConnectRelay => {
+                let addr = self.relay_input.trim().to_string();
+                if !addr.is_empty() {
+                    let out = self.node.connect_relay(addr.clone());
+                    if out.ok {
+                        self.status_note = Some(format!("Connected relay: {addr}"));
+                        self.last_error = None;
+                    } else {
+                        self.last_error = out.error_message;
+                    }
+                    self.mesh = self.node.peer_mesh_status();
+                    self.history = self.node.command_history();
+                }
+            }
+
+            Message::PeerInputChanged(val) => {
+                self.peer_input = val;
+            }
+
+            Message::ConnectPeer => {
+                let addr = self.peer_input.trim().to_string();
+                if !addr.is_empty() {
+                    let out = self.node.connect_peer(addr.clone());
+                    if out.ok {
+                        self.status_note = Some(format!("Dialed peer: {addr}"));
+                        self.last_error = None;
+                    } else {
+                        self.last_error = out.error_message;
+                    }
+                    self.mesh = self.node.peer_mesh_status();
+                    self.history = self.node.command_history();
+                }
+            }
+
+            Message::RefreshMesh => {
+                self.mesh = self.node.peer_mesh_status();
+                self.refresh_conversations();
+            }
+
+            Message::UiTreeAction(act) => match act {
+                UiAction::TapHandle(handle) => {
+                    self.node.tap_item_handle(handle);
+                    self.selected_slot = 0;
+                    self.refresh_stack_and_suggestions();
+                }
+                UiAction::LoadSnippet(code) => {
+                    self.editor = text_editor::Content::with_text(&code);
+                }
+                UiAction::PayInvoice(inv_id) => {
+                    if let Some(ref cid) = self.active_chat_id.clone() {
+                        self.node.pay_invoice(cid.clone(), inv_id);
+                        self.refresh_conversations();
+                    }
+                }
+                UiAction::SetCollectionMode { node_id, mode } => {
+                    self.collection_modes.insert(node_id, mode);
+                }
+            },
+
+            Message::PaneResized(pane_grid::ResizeEvent { split, ratio }) => {
+                self.panes.resize(split, ratio);
+            }
+
+            Message::PaneDragged(pane_grid::DragEvent::Dropped { pane, target }) => {
+                self.panes.drop(pane, target);
+            }
+
+            Message::PaneDragged(_) => {}
+        }
+
+        Task::none()
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+
+        let top_bar = self.view_top_bar();
+        let grid = pane_grid(&self.panes, |_pane_id, pane_kind, _is_maximized| {
+            let content: Element<'_, Message> = match pane_kind {
+                IdePane::Sidebar => self.view_sidebar(),
+                IdePane::Inspector => self.view_inspector(),
+                IdePane::Workbench => self.view_workbench(),
+            };
+            pane_grid::Content::new(content).style(panel_box(dark))
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .spacing(6)
+        .on_resize(8, Message::PaneResized)
+        .on_drag(Message::PaneDragged);
+
+        let mut root_col = column![top_bar].spacing(0);
+        if let Some(drawer) = self.open_drawer {
+            root_col = root_col.push(self.view_drawer(drawer));
+        }
+        root_col = root_col.push(
+            container(grid)
+                .padding(6)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        );
+
+        container(root_col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_theme| container::Style {
+                background: Some(Background::Color(p.bg_app)),
+                text_color: Some(p.text_primary),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn view_top_bar(&self) -> Element<'_, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+
+        let net_dot_color = if !self.net_state.online {
+            p.danger
+        } else if self.net_state.metered {
+            p.warn
+        } else {
+            p.ok
+        };
+        let net_kind = self.net_state.kind.as_deref().unwrap_or("offline");
+        let peer_count = self.mesh.connected_peers.len();
+
+        let mesh_btn = button(
+            row![
+                text("●").size(12).color(net_dot_color),
+                text(format!("Mesh · {net_kind}")).size(12),
+                container(
+                    text(format!("{peer_count} peers"))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.accent)
+                )
+                .padding([1, 6])
+                .style(chip_box(dark, 6.0)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 10])
+        .style(subtle_button(
+            dark,
+            self.open_drawer == Some(TopDrawer::Mesh),
+            8.0,
+        ))
+        .on_press(Message::ToggleDrawer(TopDrawer::Mesh));
+
+        let schemas_btn = button(
+            text(format!("📚 {} Schemas", self.schemas.len()))
+                .size(12)
+                .font(Font::MONOSPACE),
+        )
+        .padding([5, 10])
+        .style(subtle_button(dark, false, 8.0))
+        .on_press(Message::RunWord("schemas".to_string()));
+
+        let active_chat_anon = self
+            .active_chat_id
+            .as_ref()
+            .and_then(|cid| self.conversations.iter().find(|c| &c.chat_id == cid))
+            .map(|c| c.is_anonymous)
+            .unwrap_or(false);
+
+        let short_addr = if self.identity.address.len() > 10 {
+            format!("{}…", &self.identity.address[..10])
+        } else {
+            self.identity.address.clone()
+        };
+
+        let ident_label = if active_chat_anon {
+            "🕶️ Anon Persona".to_string()
+        } else {
+            format!(
+                "{} · {} ({short_addr})",
+                self.identity.initials, self.identity.display_name
+            )
+        };
+
+        let identity_btn = button(text(ident_label).size(12))
+            .padding([5, 12])
+            .style(subtle_button(
+                dark,
+                self.open_drawer == Some(TopDrawer::Identity),
+                14.0,
+            ))
+            .on_press(Message::ToggleDrawer(TopDrawer::Identity));
+
+        let theme_btn = button(text(if dark { "☀" } else { "☾" }).size(13))
+            .padding([5, 9])
+            .style(subtle_button(dark, false, 8.0))
+            .on_press(Message::ToggleTheme);
+
+        let context_subtitle = match &self.active_chat_id {
+            Some(cid) => self
+                .conversations
+                .iter()
+                .find(|c| &c.chat_id == cid)
+                .map(|c| format!("{}  ·  {}", c.display_name, c.provenance))
+                .unwrap_or_else(|| cid.clone()),
+            None => format!("Local REPL & Stack IDE  ·  {}", self.db_path.display()),
+        };
+
+        container(
+            row![
+                column![
+                    text("Subverse Workbench").size(16).color(p.text_primary),
+                    text(context_subtitle)
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_muted),
+                ]
+                .spacing(1),
+                horizontal_space(),
+                schemas_btn,
+                mesh_btn,
+                identity_btn,
+                theme_btn,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(panel_box(dark))
+        .into()
+    }
+
+    fn view_drawer(&self, drawer: TopDrawer) -> Element<'_, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+
+        let content: Element<'_, Message> = match drawer {
+            TopDrawer::Mesh => {
+                let addrs = if self.mesh.listen_addrs.is_empty() {
+                    "Listening on ephemeral TCP/QUIC…".to_string()
+                } else {
+                    self.mesh.listen_addrs.join("  |  ")
+                };
+                let peers_txt = if self.mesh.connected_peers.is_empty() {
+                    "None connected yet (mDNS active on LAN)".to_string()
+                } else {
+                    self.mesh.connected_peers.join(", ")
+                };
+
+                let mut col = column![
+                    row![
+                        text("P2P Mesh & Relay Hub").size(14).color(p.text_primary),
+                        horizontal_space(),
+                        button(text("↻ Refresh").size(11))
+                            .padding([3, 8])
+                            .style(subtle_button(dark, false, 6.0))
+                            .on_press(Message::RefreshMesh),
+                    ]
+                    .align_y(Alignment::Center),
+                    text(format!("Local PeerId: {}", self.mesh.peer_id))
+                        .size(12)
+                        .font(Font::MONOSPACE)
+                        .color(p.accent),
+                    text(format!("Listen: {addrs}"))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_muted),
+                    text(format!("Connected Peers: {peers_txt}"))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_muted),
+                    row![
+                        text_input(
+                            "Relay multiaddr (e.g. /ip4/127.0.0.1/tcp/41017)",
+                            &self.relay_input
+                        )
+                        .size(12)
+                        .font(Font::MONOSPACE)
+                        .on_input(Message::RelayInputChanged)
+                        .on_submit(Message::ConnectRelay)
+                        .width(Length::FillPortion(2)),
+                        button(text("Connect Relay").size(12))
+                            .padding([6, 12])
+                            .style(primary_button(dark, 6.0))
+                            .on_press(Message::ConnectRelay),
+                        text_input("Direct peer multiaddr", &self.peer_input)
+                            .size(12)
+                            .font(Font::MONOSPACE)
+                            .on_input(Message::PeerInputChanged)
+                            .on_submit(Message::ConnectPeer)
+                            .width(Length::FillPortion(2)),
+                        button(text("Dial Peer").size(12))
+                            .padding([6, 12])
+                            .style(subtle_button(dark, false, 6.0))
+                            .on_press(Message::ConnectPeer),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(6);
+
+                if let Some(ref note) = self.status_note {
+                    col = col.push(text(note.as_str()).size(11).color(p.ok));
+                }
+                col.into()
+            }
+
+            TopDrawer::Identity => {
+                let mut row_actions = row![
+                    button(text("Inspect `identity` on Stack").size(12))
+                        .padding([5, 10])
+                        .style(primary_button(dark, 6.0))
+                        .on_press(Message::RunWord("identity".to_string())),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                if let Some(ref cid) = self.active_chat_id {
+                    let is_anon = self
+                        .conversations
+                        .iter()
+                        .find(|c| &c.chat_id == cid)
+                        .map(|c| c.is_anonymous)
+                        .unwrap_or(false);
+                    row_actions = row_actions.push(
+                        button(
+                            text(if is_anon {
+                                "Switch Conversation to Public Persona"
+                            } else {
+                                "Switch Conversation to Anonymous Persona"
+                            })
+                            .size(12),
+                        )
+                        .padding([5, 10])
+                        .style(subtle_button(dark, is_anon, 6.0))
+                        .on_press(Message::ToggleChatAnonymous(!is_anon)),
+                    );
+                }
+
+                column![
+                    row![
+                        text(format!(
+                            "{}  ({})",
+                            self.identity.display_name, self.identity.handle
+                        ))
+                        .size(14)
+                        .color(p.text_primary),
+                        horizontal_space(),
+                        text("Internal Ed25519 + Script Root Keygen (Onboarding placeholder)")
+                            .size(11)
+                            .color(p.text_muted),
+                    ]
+                    .align_y(Alignment::Center),
+                    text(format!("Subverse Root Address: {}", self.identity.address))
+                        .size(12)
+                        .font(Font::MONOSPACE)
+                        .color(p.accent),
+                    text(self.identity.bio.as_str())
+                        .size(12)
+                        .color(p.text_muted),
+                    row_actions,
+                ]
+                .spacing(6)
+                .into()
+            }
+        };
+
+        container(content)
+            .padding([10, 16])
+            .width(Length::Fill)
+            .style(card_box(dark, true, 0.0))
+            .into()
+    }
+
+    fn view_sidebar(&self) -> Element<'_, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+
+        let wb_active = self.active_chat_id.is_none();
+        let workbench_btn = button(
+            row![
+                text(">_").font(Font::MONOSPACE).size(13).color(p.accent),
+                text("Local Workbench").size(13),
+                horizontal_space(),
+                text(format!("{} on stack", self.stack.len()))
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(p.text_muted),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(subtle_button(dark, wb_active, 8.0))
+        .on_press(Message::FocusWorkbench);
+
+        let tabs = row![
+            button(
+                text(format!("Chats ({})", self.conversations.len()))
+                    .size(12)
+                    .width(Length::Fill)
+            )
+            .padding([5, 8])
+            .width(Length::FillPortion(1))
+            .style(subtle_button(
+                dark,
+                self.sidebar_tab == SidebarTab::Chats,
+                6.0
+            ))
+            .on_press(Message::SelectSidebarTab(SidebarTab::Chats)),
+            button(
+                text(format!("Schemas ({})", self.schemas.len()))
+                    .size(12)
+                    .width(Length::Fill)
+            )
+            .padding([5, 8])
+            .width(Length::FillPortion(1))
+            .style(subtle_button(
+                dark,
+                self.sidebar_tab == SidebarTab::Schemas,
+                6.0
+            ))
+            .on_press(Message::SelectSidebarTab(SidebarTab::Schemas)),
+            button(
+                text(format!("History ({})", self.history.len()))
+                    .size(12)
+                    .width(Length::Fill)
+            )
+            .padding([5, 8])
+            .width(Length::FillPortion(1))
+            .style(subtle_button(
+                dark,
+                self.sidebar_tab == SidebarTab::History,
+                6.0
+            ))
+            .on_press(Message::SelectSidebarTab(SidebarTab::History)),
+        ]
+        .spacing(4);
+
+        let body: Element<'_, Message> = match self.sidebar_tab {
+            SidebarTab::Chats => {
+                if self.conversations.is_empty() {
+                    container(
+                        column![
+                            text("No conversations yet").size(14).color(p.text_primary),
+                            text(
+                                "Conversations start empty with zero mockups. Connect a Subverse peer over LAN (mDNS) or a Relay Hub to start live P2P streams."
+                            )
+                            .size(12)
+                            .color(p.text_muted),
+                            button(text("⇄ Configure Relay / Dial Peer").size(12))
+                                .padding([6, 10])
+                                .style(subtle_button(dark, false, 6.0))
+                                .on_press(Message::ToggleDrawer(TopDrawer::Mesh)),
+                        ]
+                        .spacing(10),
+                    )
+                    .padding(12)
+                    .width(Length::Fill)
+                    .style(card_box(dark, false, 10.0))
+                    .into()
+                } else {
+                    let mut list = column![].spacing(6);
+                    for c in &self.conversations {
+                        let selected = self.active_chat_id.as_ref() == Some(&c.chat_id);
+                        list = list.push(
+                            button(
+                                column![
+                                    row![
+                                        text(c.avatar_glyph.as_str()).size(15),
+                                        text(c.display_name.as_str()).size(13),
+                                    ]
+                                    .spacing(6)
+                                    .align_y(Alignment::Center),
+                                    text(c.preview.as_str()).size(11).color(p.text_muted),
+                                ]
+                                .spacing(2),
+                            )
+                            .padding([8, 10])
+                            .width(Length::Fill)
+                            .style(subtle_button(dark, selected, 8.0))
+                            .on_press(Message::SelectConversation(c.chat_id.clone())),
+                        );
+                    }
+                    scrollable(list).height(Length::Fill).into()
+                }
+            }
+
+            SidebarTab::Schemas => {
+                let q = self.schema_filter.trim().to_lowercase();
+                let mut list = column![].spacing(5);
+                for s in &self.schemas {
+                    if !q.is_empty()
+                        && !s.name.to_lowercase().contains(&q)
+                        && !s.description.to_lowercase().contains(&q)
+                    {
+                        continue;
+                    }
+                    let cmd = format!("\"{}\" schema", s.name);
+                    let desc_short: String = if s.description.chars().count() > 68 {
+                        let d: String = s.description.chars().take(65).collect();
+                        format!("{d}…")
+                    } else {
+                        s.description.clone()
+                    };
+                    list = list.push(
+                        button(
+                            column![
+                                row![
+                                    text(s.name.as_str())
+                                        .size(13)
+                                        .font(Font::MONOSPACE)
+                                        .color(p.accent),
+                                    horizontal_space(),
+                                    text("inspect →").size(10).color(p.text_muted),
+                                ]
+                                .align_y(Alignment::Center),
+                                text(desc_short).size(11).color(p.text_muted),
+                            ]
+                            .spacing(2),
+                        )
+                        .padding([7, 9])
+                        .width(Length::Fill)
+                        .style(subtle_button(dark, false, 7.0))
+                        .on_press(Message::RunWord(cmd)),
+                    );
+                }
+
+                column![
+                    text_input("Filter core NodeType schemas…", &self.schema_filter)
+                        .size(12)
+                        .on_input(Message::SchemaFilterChanged),
+                    scrollable(list).height(Length::Fill),
+                ]
+                .spacing(8)
+                .height(Length::Fill)
+                .into()
+            }
+
+            SidebarTab::History => {
+                if self.history.is_empty() {
+                    text("No commands evaluated yet.")
+                        .size(12)
+                        .color(p.text_muted)
+                        .into()
+                } else {
+                    let mut list = column![].spacing(6);
+                    for entry in self.history.iter().rev() {
+                        list = list.push(
+                            container(
+                                column![
+                                    text(entry.action_label.as_str())
+                                        .size(11)
+                                        .color(p.text_muted),
+                                    text(entry.kcats_source.as_str())
+                                        .size(12)
+                                        .font(Font::MONOSPACE)
+                                        .color(p.text_primary),
+                                    row![
+                                        button(text("↳ Editor").size(11))
+                                            .padding([2, 7])
+                                            .style(subtle_button(dark, false, 5.0))
+                                            .on_press(Message::LoadEditorText(
+                                                entry.kcats_source.clone()
+                                            )),
+                                        button(text("▶ Re-run").size(11))
+                                            .padding([2, 7])
+                                            .style(subtle_button(dark, false, 5.0))
+                                            .on_press(Message::RunWord(entry.kcats_source.clone())),
+                                    ]
+                                    .spacing(6),
+                                ]
+                                .spacing(4),
+                            )
+                            .padding(8)
+                            .width(Length::Fill)
+                            .style(card_box(dark, false, 8.0)),
+                        );
+                    }
+                    scrollable(list).height(Length::Fill).into()
+                }
+            }
+        };
+
+        container(
+            column![workbench_btn, horizontal_rule(1), tabs, body]
+                .spacing(8)
+                .height(Length::Fill),
+        )
+        .padding(10)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_inspector(&self) -> Element<'_, Message> {
+        if let Some(ref cid) = self.active_chat_id {
+            return self.view_conversation_and_inspector(cid);
+        }
+        self.view_stack_inspector_canvas()
+    }
+
+    fn view_stack_inspector_canvas(&self) -> Element<'_, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+
+        let Some(ref tree) = self.inspected_tree else {
+            return container(
+                column![
+                    text("Stack Inspector").size(16).color(p.text_primary),
+                    text(format!(
+                        "Stack is empty. {} core graph_node schemas are loaded in local subverse.db.",
+                        self.schemas.len()
+                    ))
+                    .size(13)
+                    .color(p.text_muted),
+                    row![
+                        button(text("schemas").size(12).font(Font::MONOSPACE))
+                            .padding([6, 12])
+                            .style(subtle_button(dark, false, 7.0))
+                            .on_press(Message::RunWord("schemas".to_string())),
+                        button(text("identity").size(12).font(Font::MONOSPACE))
+                            .padding([6, 12])
+                            .style(subtle_button(dark, false, 7.0))
+                            .on_press(Message::RunWord("identity".to_string())),
+                        button(text("peers").size(12).font(Font::MONOSPACE))
+                            .padding([6, 12])
+                            .style(subtle_button(dark, false, 7.0))
+                            .on_press(Message::RunWord("peers".to_string())),
+                        button(text("platform").size(12).font(Font::MONOSPACE))
+                            .padding([6, 12])
+                            .style(subtle_button(dark, false, 7.0))
+                            .on_press(Message::RunWord("platform".to_string())),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(12),
+            )
+            .padding(20)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+        };
+
+        let slot_pill = self.stack.get(self.selected_slot as usize);
+        let slot_title = match slot_pill {
+            Some(sp) => {
+                let role = if sp.index == 0 {
+                    "ToS #0"
+                } else if sp.index == 1 {
+                    "NoS #1"
+                } else {
+                    ""
+                };
+                if role.is_empty() {
+                    format!("Slot #{} · {} ({})", sp.index, sp.type_name, sp.summary)
+                } else {
+                    format!("{role} · {} ({})", sp.type_name, sp.summary)
+                }
+            }
+            None => format!("Slot #{}", self.selected_slot),
+        };
+
+        let mut header_actions = row![].spacing(6).align_y(Alignment::Center);
+        if self.stack.len() >= 2 {
+            header_actions = header_actions.push(
+                button(text("🔀 Swap #0/#1").size(11).font(Font::MONOSPACE))
+                    .padding([4, 8])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(Message::SwapTopTwo),
+            );
+        }
+        header_actions = header_actions.push(
+            button(text("🗑️ Drop Slot").size(11))
+                .padding([4, 8])
+                .style(subtle_button(dark, false, 6.0))
+                .on_press(Message::DropStackSlot(self.selected_slot)),
+        );
+
+        let header = row![
+            text(slot_title)
+                .size(14)
+                .font(Font::MONOSPACE)
+                .color(p.accent),
+            horizontal_space(),
+            header_actions,
+        ]
+        .align_y(Alignment::Center);
+
+        let rendered = render_ui_tree(tree, &self.collection_modes, dark).map(Message::UiTreeAction);
+
+        container(
+            column![
+                header,
+                horizontal_rule(1),
+                scrollable(container(rendered).padding([4, 6]).width(Length::Fill))
+                    .height(Length::Fill),
+            ]
+            .spacing(8)
+            .height(Length::Fill),
+        )
+        .padding(12)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_conversation_and_inspector(&self, cid: &str) -> Element<'_, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+
+        let title = self
+            .conversations
+            .iter()
+            .find(|c| c.chat_id == cid)
+            .map(|c| format!("{} {}", c.avatar_glyph, c.display_name))
+            .unwrap_or_else(|| cid.to_string());
+
+        let chat_header = row![
+            text(title).size(15).color(p.text_primary),
+            horizontal_space(),
+            button(text("+ Push chat-pipe to Stack").size(11).font(Font::MONOSPACE))
+                .padding([4, 9])
+                .style(subtle_button(dark, false, 6.0))
+                .on_press(Message::PushChatPipe),
+        ]
+        .align_y(Alignment::Center);
+
+        let timeline_body: Element<'_, Message> = if self.timeline.is_empty() {
+            container(
+                text("No messages yet. Type below or send an item from the Stack Strip.")
+                    .size(12)
+                    .color(p.text_muted),
+            )
+            .padding(12)
+            .height(Length::Fill)
+            .into()
+        } else {
+            let mut msgs = column![].spacing(8);
+            for m in &self.timeline {
+                let sender = if m.from_me {
+                    "You"
+                } else {
+                    m.sender_label.as_str()
+                };
+                let body = render_ui_tree(&m.content, &self.collection_modes, dark)
+                    .map(Message::UiTreeAction);
+                msgs = msgs.push(
+                    container(
+                        column![
+                            text(sender)
+                                .size(11)
+                                .font(Font::MONOSPACE)
+                                .color(if m.from_me { p.accent } else { p.text_muted }),
+                            body,
+                        ]
+                        .spacing(4),
+                    )
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(card_box(dark, m.from_me, 10.0)),
+                );
+            }
+            scrollable(msgs).height(Length::Fill).into()
+        };
+
+        let composer = row![
+            text_input("Send message to peer (Enter to send)…", &self.chat_draft)
+                .size(13)
+                .on_input(Message::ChatDraftChanged)
+                .on_submit(Message::SendChatMessage)
+                .width(Length::Fill),
+            button(text("Send").size(13))
+                .padding([6, 14])
+                .style(primary_button(dark, 7.0))
+                .on_press(Message::SendChatMessage),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let chat_col = container(
+            column![chat_header, horizontal_rule(1), timeline_body, composer]
+                .spacing(8)
+                .height(Length::Fill),
+        )
+        .padding(12)
+        .width(Length::FillPortion(1))
+        .height(Length::Fill);
+
+        if self.inspected_tree.is_some() {
+            row![
+                chat_col,
+                container(self.view_stack_inspector_canvas())
+                    .width(Length::FillPortion(1))
+                    .height(Length::Fill),
+            ]
+            .spacing(8)
+            .height(Length::Fill)
+            .into()
+        } else {
+            chat_col.into()
+        }
+    }
+
+    fn view_workbench(&self) -> Element<'_, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+
+        // 1. Live Stack Strip (ToS on left)
+        let mut stack_header = row![
+            text(format!("Stack ({})", self.stack.len()))
+                .size(12)
+                .font(Font::MONOSPACE)
+                .color(p.text_muted),
+            horizontal_space(),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(6);
+
+        if !self.stack.is_empty() {
+            stack_header = stack_header.push(
+                button(
+                    text(if self.stack_edit_mode {
+                        "✓ Done Editing"
+                    } else {
+                        "✎ Edit Stack"
+                    })
+                    .size(11),
+                )
+                .padding([3, 8])
+                .style(subtle_button(dark, self.stack_edit_mode, 6.0))
+                .on_press(Message::ToggleStackEdit),
+            );
+        }
+
+        let stack_strip_el: Element<'_, Message> = if self.stack.is_empty() {
+            text("Stack empty — evaluate kcats below or click a schema on the left.")
+                .size(12)
+                .color(p.text_muted)
+                .into()
+        } else {
+            let mut pills_row = row![].spacing(8).align_y(Alignment::Center);
+            for pill in &self.stack {
+                let selected = pill.index == self.selected_slot;
+                let type_color = hue_to_color(pill.type_hue, dark);
+                let slot_tag = if pill.index == 0 {
+                    "ToS".to_string()
+                } else {
+                    format!("#{}", pill.index)
+                };
+
+                let mut pill_inner = column![
+                    row![
+                        text(slot_tag).size(10).font(Font::MONOSPACE).color(p.text_muted),
+                        text(pill.type_name.as_str())
+                            .size(12)
+                            .font(Font::MONOSPACE)
+                            .color(type_color),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                    text(pill.summary.as_str()).size(12).color(p.text_primary),
+                ]
+                .spacing(2);
+
+                if self.stack_edit_mode {
+                    let mut edit_ops = row![].spacing(4).align_y(Alignment::Center);
+                    if pill.index > 0 {
+                        edit_ops = edit_ops.push(
+                            button(text("←").size(10))
+                                .padding([1, 5])
+                                .style(subtle_button(dark, false, 4.0))
+                                .on_press(Message::MoveStackSlot {
+                                    from: pill.index,
+                                    to: pill.index - 1,
+                                }),
+                        );
+                    }
+                    if (pill.index as usize) + 1 < self.stack.len() {
+                        edit_ops = edit_ops.push(
+                            button(text("→").size(10))
+                                .padding([1, 5])
+                                .style(subtle_button(dark, false, 4.0))
+                                .on_press(Message::MoveStackSlot {
+                                    from: pill.index,
+                                    to: pill.index + 1,
+                                }),
+                        );
+                    }
+                    if pill.is_container && pill.index > 0 {
+                        edit_ops = edit_ops.push(
+                            button(text("📮 Put #0").size(10))
+                                .padding([1, 6])
+                                .style(subtle_button(dark, true, 4.0))
+                                .on_press(Message::PutTosInto(pill.index)),
+                        );
+                    }
+                    if self.active_chat_id.is_some() && pill.can_send_to_chat {
+                        edit_ops = edit_ops.push(
+                            button(text("↑ Chat").size(10))
+                                .padding([1, 6])
+                                .style(subtle_button(dark, false, 4.0))
+                                .on_press(Message::SendSlotToChat(pill.index)),
+                        );
+                    }
+                    edit_ops = edit_ops.push(
+                        button(text("🗑️").size(10))
+                            .padding([1, 5])
+                            .style(subtle_button(dark, false, 4.0))
+                            .on_press(Message::DropStackSlot(pill.index)),
+                    );
+                    pill_inner = pill_inner.push(edit_ops);
+                }
+
+                pills_row = pills_row.push(
+                    button(pill_inner)
+                        .padding([6, 10])
+                        .style(subtle_button(dark, selected, 8.0))
+                        .on_press(Message::SelectStackSlot(pill.index)),
+                );
+            }
+
+            scrollable(pills_row)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::default(),
+                ))
+                .into()
+        };
+
+        // 2. Spec-driven Suggested Words strip
+        let mut words_row = row![text("[spec]:")
+            .size(11)
+            .font(Font::MONOSPACE)
+            .color(p.text_muted)]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        for sw in &self.suggested_words {
+            words_row = words_row.push(
+                button(text(sw.label.as_str()).size(12).font(Font::MONOSPACE))
+                    .padding([3, 8])
+                    .style(subtle_button(dark, sw.is_primary, 6.0))
+                    .on_press(Message::RunWord(sw.word.clone())),
+            );
+        }
+        let words_scroll = scrollable(words_row).direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::default(),
+        ));
+
+        // 3. Quick kcats Glyph Bar + Editor Controls
+        let mut glyph_bar = row![].spacing(4).align_y(Alignment::Center);
+        for (glyph, _tip) in KCATS_GLYPHS {
+            glyph_bar = glyph_bar.push(
+                button(text(*glyph).size(13))
+                    .padding([2, 6])
+                    .style(subtle_button(dark, false, 5.0))
+                    .on_press(Message::InsertGlyph((*glyph).to_string())),
+            );
+        }
+        glyph_bar = glyph_bar.push(horizontal_space());
+        glyph_bar = glyph_bar.push(
+            button(text("Clear").size(12))
+                .padding([4, 10])
+                .style(subtle_button(dark, false, 6.0))
+                .on_press(Message::ClearEditor),
+        );
+        glyph_bar = glyph_bar.push(
+            button(text("▶ Eval (Ctrl+Enter)").size(12))
+                .padding([4, 12])
+                .style(primary_button(dark, 6.0))
+                .on_press(Message::RunEditor),
+        );
+
+        // 4. Error banner (if any)
+        let mut col = column![stack_header, stack_strip_el, words_scroll, glyph_bar].spacing(6);
+        if let Some(ref err) = self.last_error {
+            col = col.push(
+                container(
+                    row![
+                        text(format!("Error: {err}"))
+                            .size(12)
+                            .font(Font::MONOSPACE)
+                            .color(p.danger)
+                            .width(Length::Fill),
+                        button(text("✕").size(11))
+                            .padding([2, 6])
+                            .style(subtle_button(dark, false, 4.0))
+                            .on_press(Message::DismissError),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(card_box(dark, false, 6.0)),
+            );
+        }
+
+        // 5. Multi-line cosmic-text kcats code editor
+        let code_editor = text_editor(&self.editor)
+            .placeholder(
+                "Write kcats expressions or quotations here… (Ctrl+Enter to evaluate on live stack)",
+            )
+            .font(Font::MONOSPACE)
+            .size(14)
+            .height(Length::Fill)
+            .on_action(Message::EditorAction)
+            .key_binding(|key_press| {
+                if key_press.key == keyboard::Key::Named(keyboard::key::Named::Enter)
+                    && key_press.modifiers.command()
+                {
+                    return Some(text_editor::Binding::Custom(Message::RunEditor));
+                }
+                text_editor::Binding::from_key_press(key_press)
+            });
+
+        col = col.push(code_editor);
+
+        container(col.height(Length::Fill))
+            .padding(10)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+}
+
+fn main() -> iced::Result {
+    iced::application(
+        SubverseDesktop::title,
+        SubverseDesktop::update,
+        SubverseDesktop::view,
+    )
+    .subscription(SubverseDesktop::subscription)
+    .theme(SubverseDesktop::theme)
+    .window_size((1320.0, 840.0))
+    .run_with(SubverseDesktop::boot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn desktop_boots_inside_tokio_runtime_with_empty_chats_and_core_schemas() {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            assert!(app.conversations.is_empty());
+            assert!(!app.schemas.is_empty());
+            assert_eq!(app.identity.display_name, "Alex Mercer");
+            assert!(!app.identity.address.is_empty());
+
+            let _ = app.update(Message::RunWord("\"SubverseIdentity\" schema".to_string()));
+            assert_eq!(app.stack.len(), 1);
+            assert!(app.inspected_tree.is_some());
+
+            // Also exercise full view tree construction without panic
+            let _element = app.view();
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
