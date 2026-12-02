@@ -1,23 +1,24 @@
 package org.skyrod.subverse
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.OpenableColumns
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.core.content.IntentCompat
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,7 +31,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -52,6 +52,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -59,6 +60,7 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
@@ -82,239 +84,58 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
-import java.io.ByteArrayOutputStream
-import kotlinx.coroutines.CoroutineScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.skyrod.subverse.ffi.WeaveSummary
 import org.skyrod.subverse.ffi.HistoryEntry
 import org.skyrod.subverse.ffi.HostNetworkState
 import org.skyrod.subverse.ffi.PeerMeshStatus
 import org.skyrod.subverse.ffi.StackPill
 import org.skyrod.subverse.ffi.SubverseNode
 import org.skyrod.subverse.ffi.SuggestedWord
-import org.skyrod.subverse.ffi.WeaveItem
 import org.skyrod.subverse.ffi.UiTree
+import org.skyrod.subverse.ffi.WeaveItem
+import org.skyrod.subverse.ffi.WeaveSummary
 import org.skyrod.subverse.ui.PersonaBadgeButton
 import org.skyrod.subverse.ui.ReceptionBarsButton
 import org.skyrod.subverse.ui.StackWorkbenchDock
 import org.skyrod.subverse.ui.TypeIconBadge
 import org.skyrod.subverse.ui.UiTreeView
-import kotlin.math.roundToInt
-
-private data class ShareArrival(
-    val ingestedCount: Int,
-    val errorMessage: String?
-)
-
-private object SubverseRuntime {
-    val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val shareChannel = Channel<ShareArrival>(Channel.BUFFERED)
-    val shareEvents = shareChannel.receiveAsFlow()
-
-    @Volatile
-    var host: AndroidPlatformHost? = null
-
-    @Volatile
-    var node: SubverseNode? = null
-
-    @Synchronized
-    fun ensure(appContext: Context): Pair<AndroidPlatformHost, SubverseNode> {
-        val existingHost = host
-        val existingNode = node
-        if (existingHost != null && existingNode != null) {
-            return existingHost to existingNode
-        }
-
-        val cache = Cache(appContext)
-        cache.init()
-        val cachePath = cache.getPath().canonicalPath
-        val schemasPath = cache.getSchemasPath().canonicalPath
-        val dbFile = appContext.getDatabasePath("subverse.db").apply {
-            parentFile?.mkdirs()
-        }
-        val dbPath = dbFile.canonicalPath
-        val deviceName = listOfNotNull(
-            Build.MANUFACTURER?.trim()?.takeIf { it.isNotEmpty() },
-            Build.MODEL?.trim()?.takeIf { it.isNotEmpty() }
-        ).distinct().joinToString(" ").ifBlank { "Android" }
-
-        val newHost = AndroidPlatformHost(appContext)
-        val newNode = SubverseNode(cachePath, schemasPath, dbPath, deviceName, newHost)
-        newHost.attachedNode = newNode
-        newHost.startMonitoring()
-
-        host = newHost
-        node = newNode
-        return newHost to newNode
-    }
-
-    fun ingestShareIntent(appContext: Context, node: SubverseNode, intent: Intent?) {
-        val action = intent?.action ?: return
-        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
-
-        ioScope.launch {
-            val uris = LinkedHashSet<Uri>()
-            if (action == Intent.ACTION_SEND) {
-                IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-                    ?.let { uris.add(it) }
-            } else if (action == Intent.ACTION_SEND_MULTIPLE) {
-                IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-                    ?.forEach { uris.add(it) }
-            }
-            intent.clipData?.let { clip ->
-                for (i in 0 until clip.itemCount) {
-                    clip.getItemAt(i)?.uri?.let { uris.add(it) }
-                }
-            }
-
-            var ingested = 0
-            var firstError: String? = null
-
-            for (uri in uris) {
-                val res = runCatching {
-                    ingestSingleUri(appContext, node, uri, intent.type)
-                }
-                res.fold(
-                    onSuccess = { outcome ->
-                        if (outcome.ok) {
-                            ingested++
-                        } else if (firstError == null) {
-                            firstError = outcome.errorMessage
-                        }
-                    },
-                    onFailure = { err ->
-                        if (firstError == null) {
-                            firstError = err.message ?: "Failed reading shared item"
-                        }
-                    }
-                )
-            }
-
-            if (uris.isEmpty()) {
-                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
-                if (sharedText.isNotEmpty()) {
-                    val outcome = if (sharedText.contains("BEGIN:VCARD", ignoreCase = true)) {
-                        node.ingestSharedVcard(sharedText)
-                    } else {
-                        node.ingestSharedText(sharedText)
-                    }
-                    if (outcome.ok) {
-                        ingested++
-                    } else if (firstError == null) {
-                        firstError = outcome.errorMessage
-                    }
-                }
-            }
-
-            if (ingested > 0 || firstError != null) {
-                shareChannel.trySend(ShareArrival(ingestedCount = ingested, errorMessage = firstError))
-            }
-        }
-    }
-
-    private fun ingestSingleUri(
-        appContext: Context,
-        node: SubverseNode,
-        uri: Uri,
-        fallbackMime: String?
-    ): org.skyrod.subverse.ffi.EvalOutcome {
-        val resolver = appContext.contentResolver
-        val displayName = queryDisplayName(appContext, uri)
-        val mime = (resolver.getType(uri) ?: fallbackMime ?: "").lowercase()
-        val lowerName = displayName.lowercase()
-
-        if (mime.contains("vcard") || lowerName.endsWith(".vcf")) {
-            val vcfText = resolver.openInputStream(uri)?.use {
-                it.bufferedReader(Charsets.UTF_8).readText()
-            } ?: throw IllegalArgumentException("Unable to open shared vCard URI")
-            return node.ingestSharedVcard(vcfText)
-        }
-
-        val looksLikeImage = mime.startsWith("image/") ||
-            lowerName.endsWith(".jpg") ||
-            lowerName.endsWith(".jpeg") ||
-            lowerName.endsWith(".png") ||
-            lowerName.endsWith(".webp")
-
-        if (looksLikeImage) {
-            val rawBytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: throw IllegalArgumentException("Unable to read shared image URI")
-            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
-                ?: throw IllegalArgumentException("Unsupported image format: $displayName")
-
-            val w = decoded.width
-            val h = decoded.height
-            val maxEdge = maxOf(w, h)
-            return if (maxEdge <= 1280 && rawBytes.size <= 512_000) {
-                val outMime = mime.takeIf { it.startsWith("image/") } ?: "image/jpeg"
-                node.ingestSharedImage(displayName, outMime, w.toUInt(), h.toUInt(), rawBytes)
-            } else {
-                val scale = if (maxEdge > 1280) 1280f / maxEdge.toFloat() else 1f
-                val targetW = (w * scale).roundToInt().coerceAtLeast(1)
-                val targetH = (h * scale).roundToInt().coerceAtLeast(1)
-                val scaled = if (targetW != w || targetH != h) {
-                    Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
-                } else {
-                    decoded
-                }
-                val out = ByteArrayOutputStream()
-                scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
-                val jpegBytes = out.toByteArray()
-                val baseName = displayName.substringBeforeLast('.', displayName)
-                node.ingestSharedImage(
-                    "$baseName.jpg",
-                    "image/jpeg",
-                    scaled.width.toUInt(),
-                    scaled.height.toUInt(),
-                    jpegBytes
-                )
-            }
-        }
-
-        val textContent = resolver.openInputStream(uri)?.use {
-            it.bufferedReader(Charsets.UTF_8).readText()
-        } ?: throw IllegalArgumentException("Unable to read shared content")
-        return if (textContent.contains("BEGIN:VCARD", ignoreCase = true)) {
-            node.ingestSharedVcard(textContent)
-        } else {
-            node.ingestSharedText(textContent)
-        }
-    }
-
-    private fun queryDisplayName(appContext: Context, uri: Uri): String {
-        runCatching {
-            appContext.contentResolver.query(
-                uri,
-                arrayOf(OpenableColumns.DISPLAY_NAME),
-                null,
-                null,
-                null
-            )?.use { cursor ->
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0 && cursor.moveToFirst()) {
-                    val name = cursor.getString(idx)
-                    if (!name.isNullOrBlank()) return name
-                }
-            }
-        }
-        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
-            ?: "shared_item"
-    }
-}
 
 class MainActivity : ComponentActivity() {
+    private val requestNotificationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
+
+    private fun handleOpenWeaveIntent(intent: Intent?) {
+        val targetWeaveId = intent
+            ?.getStringExtra(SubverseNotifications.EXTRA_OPEN_WEAVE_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?: return
+        intent.removeExtra(SubverseNotifications.EXTRA_OPEN_WEAVE_ID)
+        SubverseRuntime.notifyOpenWeave(targetWeaveId)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        SubverseNotifications.ensureChannels(applicationContext)
         val (platformHost, subverseNode) = SubverseRuntime.ensure(applicationContext)
+        SubverseRuntime.syncBackgroundSchedule(applicationContext)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !SubverseNotifications.canPostNotifications(this)
+        ) {
+            requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
         if (savedInstanceState == null) {
             SubverseRuntime.ingestShareIntent(applicationContext, subverseNode, intent)
         }
+        handleOpenWeaveIntent(intent)
 
         setContent {
             SubverseTheme {
@@ -328,6 +149,7 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         val (_, subverseNode) = SubverseRuntime.ensure(applicationContext)
         SubverseRuntime.ingestShareIntent(applicationContext, subverseNode, intent)
+        handleOpenWeaveIntent(intent)
     }
 }
 
@@ -366,6 +188,8 @@ fun SubverseTheme(content: @Composable () -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val netState by host.liveNetwork.collectAsState()
 
@@ -404,6 +228,16 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     }
 
     LaunchedEffect(Unit) {
+        SubverseRuntime.openWeaveEvents.collect { targetId ->
+            showContactInfo = false
+            errorBanner = null
+            activeWeaveId = targetId
+            SubverseNotifications.cancelForWeave(context, targetId)
+            refreshTick++
+        }
+    }
+
+    LaunchedEffect(Unit) {
         SubverseRuntime.shareEvents.collect { arrival ->
             if (activeWeaveId == null) {
                 activeWeaveId = "workspace"
@@ -414,6 +248,39 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             }
             errorBanner = arrival.errorMessage
             refreshTick++
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, activeWeaveId) {
+        fun syncFg(resumed: Boolean) {
+            val fg = if (resumed && activeWeaveId != null && activeWeaveId != "workspace") {
+                activeWeaveId
+            } else {
+                null
+            }
+            if (fg != null) {
+                SubverseNotifications.cancelForWeave(context, fg)
+            }
+            SubverseRuntime.ioScope.launch {
+                runCatching { node.setActiveForegroundWeave(fg) }
+            }
+        }
+
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> syncFg(true)
+                Lifecycle.Event.ON_PAUSE -> syncFg(false)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        syncFg(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            SubverseRuntime.ioScope.launch {
+                runCatching { node.setActiveForegroundWeave(null) }
+            }
         }
     }
 
@@ -544,6 +411,31 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                     }
                                 }
 
+                                if (!isWorkspace && currentSummary != null) {
+                                    val bellGlyph = when {
+                                        currentSummary.isMuted -> "🔕"
+                                        !currentSummary.notifyInherited -> "⚡"
+                                        else -> "🔔"
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (showContactInfo) {
+                                            MaterialTheme.colorScheme.secondaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                                        },
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { showContactInfo = !showContactInfo }
+                                    ) {
+                                        Text(
+                                            text = bellGlyph,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+
                                 ReceptionBarsButton(
                                     netState = netState,
                                     peerCount = peerMesh.connectedPeers.size,
@@ -558,21 +450,164 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         }
 
                         AnimatedVisibility(visible = showContactInfo && currentSummary != null) {
+                            val summary = currentSummary
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Text(
-                                        text = currentSummary?.provenance ?: "",
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
-                                    TextButton(onClick = { showContactInfo = false }) {
-                                        Text("Close")
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = summary?.provenance ?: "",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(onClick = { showContactInfo = false }) {
+                                            Text("Close")
+                                        }
+                                    }
+
+                                    if (!isWorkspace && summary != null) {
+                                        var predicateDraft by remember(cidNonNull, summary.notifyPredicate) {
+                                            mutableStateOf(summary.notifyPredicate)
+                                        }
+                                        var policyFeedback by remember(cidNonNull) {
+                                            mutableStateOf<String?>(null)
+                                        }
+                                        var policyFeedbackError by remember(cidNonNull) {
+                                            mutableStateOf(false)
+                                        }
+
+                                        fun applyPolicy(preset: String?, successLabel: String) {
+                                            scope.launch(Dispatchers.IO) {
+                                                val outcome = node.setWeaveNotifyPolicy(cidNonNull, preset)
+                                                withContext(Dispatchers.Main) {
+                                                    if (outcome.ok) {
+                                                        policyFeedback = successLabel
+                                                        policyFeedbackError = false
+                                                        refreshTick++
+                                                    } else {
+                                                        policyFeedback = outcome.errorMessage
+                                                            ?: "Failed to update notification policy"
+                                                        policyFeedbackError = true
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        val trimmedCurrent = summary.notifyPredicate.trim()
+                                        val presets = listOf(
+                                            Triple("Default", summary.notifyInherited, null),
+                                            Triple("All", !summary.notifyInherited && trimmedCurrent in setOf("[]", "[all]"), "[all]"),
+                                            Triple("Mentions", !summary.notifyInherited && trimmedCurrent == "[mentions]", "[mentions]"),
+                                            Triple("Contacts", !summary.notifyInherited && trimmedCurrent == "[1 min-trust]", "[1 min-trust]"),
+                                            Triple("Payments/Streams", !summary.notifyInherited && trimmedCurrent == "[[Invoice Stream] kinds]", "[[Invoice Stream] kinds]"),
+                                            Triple("Silent", !summary.notifyInherited && summary.isMuted, "[silent]")
+                                        )
+
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            for ((label, isSelected, presetExpr) in presets) {
+                                                FilterChip(
+                                                    selected = isSelected,
+                                                    onClick = {
+                                                        val msg = if (presetExpr == null) {
+                                                            "Reset to category default"
+                                                        } else {
+                                                            "Applied $presetExpr"
+                                                        }
+                                                        applyPolicy(presetExpr, msg)
+                                                    },
+                                                    label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                                                )
+                                            }
+                                        }
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            OutlinedTextField(
+                                                value = predicateDraft,
+                                                onValueChange = { predicateDraft = it },
+                                                label = { Text("Notify Predicate (kcats)") },
+                                                singleLine = true,
+                                                textStyle = MaterialTheme.typography.bodySmall.copy(
+                                                    fontFamily = FontFamily.Monospace
+                                                ),
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            TextButton(
+                                                onClick = {
+                                                    val expr = predicateDraft
+                                                    scope.launch(Dispatchers.IO) {
+                                                        val rep = node.testWeaveNotifyPolicy(cidNonNull, expr)
+                                                        withContext(Dispatchers.Main) {
+                                                            if (rep.valid) {
+                                                                policyFeedback =
+                                                                    "✓ Valid · Matches ${rep.matchedCount} of ${rep.totalTested} items"
+                                                                policyFeedbackError = false
+                                                            } else {
+                                                                policyFeedback =
+                                                                    rep.errorMessage ?: "Invalid predicate"
+                                                                policyFeedbackError = true
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            ) {
+                                                Text("Test")
+                                            }
+                                            TextButton(
+                                                onClick = {
+                                                    val expr = predicateDraft
+                                                    applyPolicy(expr, "Saved $expr")
+                                                }
+                                            ) {
+                                                Text("Apply")
+                                            }
+                                        }
+
+                                        Text(
+                                            text = "Words: all · silent · mentions · [\"kw\"] keywords · 5 min-trust · [Invoice Stream] kinds · \"Alice\" from",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+
+                                        if (!policyFeedback.isNullOrBlank()) {
+                                            Text(
+                                                text = policyFeedback!!,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (policyFeedbackError) {
+                                                    MaterialTheme.colorScheme.error
+                                                } else {
+                                                    MaterialTheme.colorScheme.primary
+                                                }
+                                            )
+                                        }
+
+                                        val runtimeErr = summary.lastNotifyError
+                                        if (!runtimeErr.isNullOrBlank()) {
+                                            Text(
+                                                text = "Last predicate runtime error: $runtimeErr",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -863,6 +898,13 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     if (showNetDialog) {
         var peerAddrInput by remember { mutableStateOf("") }
         var meshFeedback by remember { mutableStateOf<String?>(null) }
+        var bgMeshEnabled by remember {
+            mutableStateOf(SubverseRuntime.isBackgroundMeshEnabled(context))
+        }
+        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val ignoringBatteryOpt = runCatching {
+            pm.isIgnoringBatteryOptimizations(context.packageName)
+        }.getOrDefault(false)
 
         AlertDialog(
             onDismissRequest = { showNetDialog = false },
@@ -890,6 +932,47 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         },
                         style = MaterialTheme.typography.bodySmall
                     )
+                    HorizontalDivider()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "Background Mesh Service",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                            Text(
+                                text = "Keep P2P relay & weaves active in background (uses 15m sync when off)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = bgMeshEnabled,
+                            onCheckedChange = { checked ->
+                                bgMeshEnabled = checked
+                                SubverseRuntime.setBackgroundMeshEnabled(context, checked)
+                            }
+                        )
+                    }
+                    if (!ignoringBatteryOpt) {
+                        TextButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(
+                                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                            Uri.parse("package:${context.packageName}")
+                                        )
+                                    )
+                                }
+                            }
+                        ) {
+                            Text("Allow Unrestricted Battery")
+                        }
+                    }
                     HorizontalDivider()
                     Text(
                         text = "Local PeerId: ${peerMesh.peerId.ifBlank { "initializing…" }}",
@@ -1148,9 +1231,34 @@ private fun WeavesScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(w.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = w.title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (w.weaveId != "workspace") {
+                                    when {
+                                        w.isMuted -> Text(
+                                            text = "🔕",
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                        !w.notifyInherited -> Text(
+                                            text = "⚡",
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                }
+                            }
                             if (w.isAnonymous) {
                                 Text(
                                     text = "Anon",
