@@ -896,10 +896,13 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     }
 
     if (showNetDialog) {
-        var peerAddrInput by remember { mutableStateOf("") }
+        var peerAddrInput by remember { mutableStateOf("/dns6/home.jweiss.com/tcp/41017") }
         var meshFeedback by remember { mutableStateOf<String?>(null) }
         var bgMeshEnabled by remember {
             mutableStateOf(SubverseRuntime.isBackgroundMeshEnabled(context))
+        }
+        LaunchedEffect(Unit) {
+            peerMesh = withContext(Dispatchers.IO) { node.peerMeshStatus() }
         }
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         val ignoringBatteryOpt = runCatching {
@@ -912,6 +915,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 Text(
                     when {
                         !netState.online -> "Offline · P2P Mesh"
+                        peerMesh.connectedPeers.isEmpty() -> "No Peers (${netState.kind ?: "online"}) · P2P Mesh"
                         netState.metered -> "Connected (Metered) · P2P Mesh"
                         else -> "Connected (${netState.kind ?: "online"}) · P2P Mesh"
                     }
@@ -925,6 +929,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     Text(
                         if (!netState.online) {
                             "No network connection. Messages and stream seals stay queued locally."
+                        } else if (peerMesh.connectedPeers.isEmpty()) {
+                            "Network is online (${netState.kind ?: "connected"}), but no P2P peers or relay are connected yet."
                         } else if (netState.metered) {
                             "Metered connection detected; mDNS + Relay circuit discovery active."
                         } else {
@@ -1001,7 +1007,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         value = peerAddrInput,
                         onValueChange = { peerAddrInput = it },
                         label = { Text("Relay or Peer Multiaddr") },
-                        placeholder = { Text("/ip4/192.168.1.10/tcp/41017") },
+                        placeholder = { Text("/dns6/home.jweiss.com/tcp/41017") },
                         singleLine = true,
                         textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                         modifier = Modifier.fillMaxWidth()

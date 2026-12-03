@@ -16,13 +16,14 @@ if [ -x "${ADB_BIN}" ]; then
 fi
 
 LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || echo '127.0.0.1')"
-echo "==> Starting Subverse libp2p Relay v2 + Kademlia Hub on 0.0.0.0:${PORT}"
+echo "==> Starting Subverse libp2p Relay v2 + Kademlia Hub on [::]:${PORT} and 0.0.0.0:${PORT}"
+echo "    - Public IPv6 DNS clients connect to: /dns6/home.jweiss.com/tcp/${PORT}"
 echo "    - Android Emulator auto-connects to: /ip4/10.0.2.2/tcp/${PORT}"
 echo "    - USB Phone (adb reverse) auto-connects to: /ip4/127.0.0.1/tcp/${PORT}"
 echo "    - Wi-Fi LAN devices can connect to: /ip4/${LAN_IP}/tcp/${PORT}"
 
 exec "${KCATS_BIN}" -p "
-[[listen [\"/ip4/0.0.0.0/tcp/${PORT}\"]]
+[[listen [\"/ip6/::/tcp/${PORT}\" \"/ip4/0.0.0.0/tcp/${PORT}\"]]
  [relay-server ✅]
  [mdns ✅]
  [db \"${HUB_DB}\"]]

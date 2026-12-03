@@ -95,7 +95,8 @@ fun ReceptionBarsButton(
     val dark = isSystemInDarkTheme()
     val (barColor, activeBars) = when {
         !netState.online -> (if (dark) Color(0xFFF87171) else Color(0xFFDC2626)) to 0
-        netState.metered -> (if (dark) Color(0xFFFBBF24) else Color(0xFFD97706)) to 2
+        peerCount == 0 -> (if (dark) Color(0xFFFBBF24) else Color(0xFFD97706)) to 1
+        netState.metered -> (if (dark) Color(0xFFFBBF24) else Color(0xFFD97706)) to 3
         else -> (if (dark) Color(0xFF4ADE80) else Color(0xFF16A34A)) to 4
     }
     val inactiveColor = MaterialTheme.colorScheme.outlineVariant

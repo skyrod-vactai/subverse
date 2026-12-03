@@ -243,7 +243,7 @@ impl SubverseDesktop {
             stack_edit_mode: false,
             editor: text_editor::Content::new(),
             input_draft: String::new(),
-            relay_input: "/ip4/127.0.0.1/tcp/41017".to_string(),
+            relay_input: "/dns6/home.jweiss.com/tcp/41017".to_string(),
             peer_input: String::new(),
             last_error: None,
             status_note: None,
@@ -1101,7 +1101,7 @@ impl SubverseDesktop {
                         .color(p.text_muted),
                     row![
                         text_input(
-                            "Relay multiaddr (e.g. /ip4/127.0.0.1/tcp/41017)",
+                            "Relay multiaddr (e.g. /dns6/home.jweiss.com/tcp/41017)",
                             &self.relay_input
                         )
                         .size(12)

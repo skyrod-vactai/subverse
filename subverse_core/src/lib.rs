@@ -5578,20 +5578,28 @@ fn spawn_role_stream_watcher(
     }
 }
 
+pub const DEFAULT_RELAY_MULTIADDR: &str = "/dns6/home.jweiss.com/tcp/41017";
+
 /// Background Tokio mesh task:
-/// - Reconnects saved relays from the Vault `settings` stream and standard Android host relay candidates.
+/// - Reconnects saved relays from the Vault `settings` stream and the default IPv6 relay hub.
 /// - Discovers connected peers' `PeerCard` capabilities (`root_address`, `dh_pubkey`, `author_pubkey`, `rooms`).
 /// - Establishes persistent X25519 DH rendezvous 1:1 peer weaves and multi-party group room weaves.
 fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
     TOKIO_RT.spawn(async move {
-        // Attempt reconnecting saved relays on startup cleanly in background
+        // Attempt reconnecting saved relays (and default relay outside tests) on startup cleanly in background
         if let Some(node_init) = weak_node.upgrade() {
             let (pa, relays) = {
                 let g = node_init.inner.lock().unwrap();
                 (g.peer_assoc.clone(), g.saved_relays.clone())
             };
-            for r in relays {
-                let _ = kcats_p2p::peer_relay(pa.clone(), r.fit()).into_future().await;
+            for r in &relays {
+                let _ = kcats_p2p::peer_relay(pa.clone(), r.clone().fit()).into_future().await;
+            }
+            #[cfg(not(test))]
+            if !relays.iter().any(|r| r == DEFAULT_RELAY_MULTIADDR) {
+                let _ = kcats_p2p::peer_relay(pa.clone(), DEFAULT_RELAY_MULTIADDR.to_string().fit())
+                    .into_future()
+                    .await;
             }
         }
 
@@ -5613,18 +5621,27 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                     _ => Vec::new(),
                 };
 
-            // Re-dial saved relays and Android host relay ports only when disconnected, with 10s backoff
+            // Re-dial saved relays and default relay hub only when disconnected, with 10s backoff
             if connected.is_empty()
                 && last_relay_dial
                     .is_none_or(|t| Instant::now().duration_since(t) >= Duration::from_secs(10))
             {
                 last_relay_dial = Some(Instant::now());
-                for r in saved_relays {
-                    let _ = kcats_p2p::peer_relay(peer_assoc.clone(), r.fit())
+                for r in &saved_relays {
+                    let _ = kcats_p2p::peer_relay(peer_assoc.clone(), r.clone().fit())
                         .into_future()
                         .await;
                 }
-                #[cfg(target_os = "android")]
+                #[cfg(not(test))]
+                if !saved_relays.iter().any(|r| r == DEFAULT_RELAY_MULTIADDR) {
+                    let _ = kcats_p2p::peer_relay(
+                        peer_assoc.clone(),
+                        DEFAULT_RELAY_MULTIADDR.to_string().fit(),
+                    )
+                    .into_future()
+                    .await;
+                }
+                #[cfg(all(target_os = "android", not(test)))]
                 for cand in ["/ip4/127.0.0.1/tcp/41017", "/ip4/10.0.2.2/tcp/41017"] {
                     let _ = kcats_p2p::peer_relay(peer_assoc.clone(), cand.to_string().fit())
                         .into_future()
