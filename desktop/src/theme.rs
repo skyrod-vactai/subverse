@@ -1,7 +1,10 @@
 use iced::advanced::graphics::text::{cosmic_text, font_system};
+use iced::advanced::text::Highlighter;
+use iced::border;
 use iced::widget::{button, container, text, tooltip};
 use iced::{Background, Border, Color, Element, Font, Theme};
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Once;
 
@@ -153,13 +156,13 @@ pub fn configure_emoji_fonts() {
             }
             for root in roots {
                 candidates.push(root.join(
-                    "android-studio/plugins/design-tools/resources/layoutlib/data/fonts/NotoColorEmojiLegacy.ttf",
-                ));
-                candidates.push(root.join(
                     ".local/share/torbrowser/tbb/x86_64/tor-browser/Browser/fonts/NotoColorEmoji.ttf",
                 ));
                 candidates.push(root.join(
                     ".local/share/torbrowser/tbb/x86_64/tor-browser/Browser/fonts/TwemojiMozilla.ttf",
+                ));
+                candidates.push(root.join(
+                    "android-studio/plugins/design-tools/resources/layoutlib/data/fonts/NotoColorEmojiLegacy.ttf",
                 ));
             }
 
@@ -207,7 +210,206 @@ pub fn configure_emoji_fonts() {
                 push_noto_color_emoji_alias(db, &face);
             }
         }
+
+        // `cosmic-text`'s Linux `common_fallback()` tries `DejaVu Sans`, `FreeSans`,
+        // `DejaVu Sans Mono`, `FreeMono`, and `Noto Sans Symbols*` BEFORE `Noto Color Emoji`.
+        // Those fonts ship monochrome outline glyphs for emoticons (😀..😱) and BMP emoji
+        // (☑, ▶, ☀, ⚡, ⚖, ☯), hijacking color emoji in regular text widgets.
+        // When we have a real color emoji font AND clean replacement Sans/Mono families,
+        // prune those monochrome emoji-stealing families so fallback reaches `Noto Color Emoji`.
+        if has_noto_color_emoji(db) {
+            let clean_sans = [
+                "Noto Sans",
+                "Adwaita Sans",
+                "Cantarell",
+                "Liberation Sans",
+                "Inter",
+                "Roboto",
+                "Ubuntu",
+            ]
+            .iter()
+            .copied()
+            .find(|target| {
+                db.faces()
+                    .any(|f| f.families.iter().any(|(name, _)| name == target))
+            });
+
+            let clean_mono = [
+                "Noto Sans Mono",
+                "Adwaita Mono",
+                "Liberation Mono",
+                "JetBrains Mono",
+                "Source Code Pro",
+                "Ubuntu Mono",
+            ]
+            .iter()
+            .copied()
+            .find(|target| {
+                db.faces()
+                    .any(|f| f.families.iter().any(|(name, _)| name == target))
+            });
+
+            if let (Some(sans_fam), Some(mono_fam)) = (clean_sans, clean_mono) {
+                const MONOCHROME_EMOJI_STEALERS: &[&str] = &[
+                    "DejaVu Sans",
+                    "DejaVu Sans Condensed",
+                    "DejaVu Sans Light",
+                    "DejaVu Sans Mono",
+                    "FreeSans",
+                    "FreeMono",
+                    "Noto Emoji",
+                    "Symbola",
+                    "Noto Sans Symbols",
+                    "Noto Sans Symbols 2",
+                    "Noto Sans Symbols2",
+                ];
+
+                let to_remove: Vec<cosmic_text::fontdb::ID> = db
+                    .faces()
+                    .filter(|f| {
+                        let is_color_alias = f
+                            .families
+                            .iter()
+                            .any(|(name, _)| name == "Noto Color Emoji");
+                        !is_color_alias
+                            && f.families
+                                .iter()
+                                .any(|(name, _)| MONOCHROME_EMOJI_STEALERS.contains(&name.as_str()))
+                    })
+                    .map(|f| f.id)
+                    .collect();
+
+                for id in to_remove {
+                    db.remove_face(id);
+                }
+
+                let cur_sans = db.family_name(&cosmic_text::Family::SansSerif);
+                if MONOCHROME_EMOJI_STEALERS.contains(&cur_sans) {
+                    db.set_sans_serif_family(sans_fam);
+                }
+                let cur_mono = db.family_name(&cosmic_text::Family::Monospace);
+                if MONOCHROME_EMOJI_STEALERS.contains(&cur_mono) {
+                    db.set_monospace_family(mono_fam);
+                }
+            }
+        }
     });
+}
+
+/// Returns `true` when `ch` is an emoji / kcats pictograph that should be rendered with
+/// `EMOJI_FONT` in the monospace kcats editor so monochrome code-font glyphs (like `▶` or `☑`)
+/// never override full-color emoji.
+pub fn is_emoji_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x1F000..=0x1FAFF
+            | 0x2600..=0x26FF
+            | 0x2700..=0x27BF
+            | 0x231A..=0x231B
+            | 0x2328
+            | 0x23CF
+            | 0x23E9..=0x23F3
+            | 0x23F8..=0x23FA
+            | 0x25AA..=0x25AB
+            | 0x25B6
+            | 0x25C0
+            | 0x25FB..=0x25FE
+            | 0x2B05..=0x2B07
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x203C
+            | 0x2049
+            | 0x2122
+            | 0x2139
+            | 0x2194..=0x2199
+            | 0x21A9..=0x21AA
+            | 0x24C2
+            | 0x2934..=0x2935
+            | 0x3030
+            | 0x303D
+            | 0x3297
+            | 0x3299
+    )
+}
+
+fn is_emoji_joiner_or_modifier(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0xFE0F | 0x200D | 0x20E3 | 0xE0020..=0xE007F
+    )
+}
+
+/// Computes byte ranges of emoji runs within a single line of kcats code.
+pub fn find_emoji_ranges(line: &str) -> Vec<Range<usize>> {
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let mut ranges = Vec::new();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let (start_byte, ch) = chars[i];
+        let next_is_fe0f = chars
+            .get(i + 1)
+            .is_some_and(|&(_, next_ch)| next_ch == '\u{FE0F}');
+        if is_emoji_char(ch) || next_is_fe0f {
+            let mut end_byte = start_byte + ch.len_utf8();
+            i += 1;
+            while i < chars.len() {
+                let (b, c) = chars[i];
+                let following_is_fe0f = chars
+                    .get(i + 1)
+                    .is_some_and(|&(_, next_ch)| next_ch == '\u{FE0F}');
+                if is_emoji_char(c) || is_emoji_joiner_or_modifier(c) || following_is_fe0f {
+                    end_byte = b + c.len_utf8();
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            ranges.push(start_byte..end_byte);
+        } else {
+            i += 1;
+        }
+    }
+
+    ranges
+}
+
+/// Custom `text_editor` highlighter that routes emoji runs to `EMOJI_FONT` while leaving
+/// ASCII/code tokens in the editor's `Font::MONOSPACE`.
+#[derive(Debug, Default)]
+pub struct KcatsEmojiHighlighter {
+    current_line: usize,
+}
+
+impl Highlighter for KcatsEmojiHighlighter {
+    type Settings = ();
+    type Highlight = bool;
+    type Iterator<'a> = std::vec::IntoIter<(Range<usize>, Self::Highlight)>;
+
+    fn new(_settings: &Self::Settings) -> Self {
+        Self { current_line: 0 }
+    }
+
+    fn update(&mut self, _new_settings: &Self::Settings) {}
+
+    fn change_line(&mut self, line: usize) {
+        self.current_line = self.current_line.min(line);
+    }
+
+    fn highlight_line(&mut self, line: &str) -> Self::Iterator<'_> {
+        self.current_line += 1;
+        find_emoji_ranges(line)
+            .into_iter()
+            .map(|r| (r, true))
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    fn current_line(&self) -> usize {
+        self.current_line
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -321,6 +523,86 @@ pub fn card_box(dark: bool, highlighted: bool, radius: f32) -> impl Fn(&Theme) -
                 },
                 width: if highlighted { 1.5 } else { 1.0 },
                 radius: radius.into(),
+            },
+            text_color: Some(p.text_primary),
+            ..Default::default()
+        }
+    }
+}
+
+pub fn message_bubble_box(dark: bool, is_own: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| {
+        let p = Palette::for_theme(dark);
+        let (bg, border_color, radius) = if is_own {
+            let bg = if dark {
+                Color::from_rgba(0.22, 0.42, 0.76, 0.28)
+            } else {
+                Color::from_rgb8(219, 234, 254)
+            };
+            let bc = if dark {
+                Color::from_rgba(0.376, 0.647, 0.980, 0.48)
+            } else {
+                Color::from_rgba(0.145, 0.388, 0.922, 0.35)
+            };
+            (
+                bg,
+                bc,
+                border::Radius {
+                    top_left: 14.0,
+                    top_right: 4.0,
+                    bottom_right: 14.0,
+                    bottom_left: 14.0,
+                },
+            )
+        } else {
+            let bg = if dark { p.bg_elevated } else { Color::WHITE };
+            (
+                bg,
+                p.border_subtle,
+                border::Radius {
+                    top_left: 4.0,
+                    top_right: 14.0,
+                    bottom_right: 14.0,
+                    bottom_left: 14.0,
+                },
+            )
+        };
+        container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius,
+            },
+            text_color: Some(p.text_primary),
+            ..Default::default()
+        }
+    }
+}
+
+pub fn drop_target_box(dark: bool, active_hover: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| {
+        let p = Palette::for_theme(dark);
+        container::Style {
+            background: Some(Background::Color(if active_hover {
+                Color {
+                    a: if dark { 0.14 } else { 0.10 },
+                    ..p.accent
+                }
+            } else {
+                Color::TRANSPARENT
+            })),
+            border: Border {
+                color: if active_hover {
+                    p.accent
+                } else {
+                    Color {
+                        a: 0.45,
+                        ..p.accent
+                    }
+                },
+                width: if active_hover { 2.0 } else { 1.0 },
+                radius: 8.0.into(),
             },
             text_color: Some(p.text_primary),
             ..Default::default()

@@ -1,6 +1,6 @@
 use crate::theme::{
-    card_box, chip_box, primary_button, subtle_button, txt as text, with_tooltip, Palette,
-    EMOJI_FONT,
+    card_box, chip_box, message_bubble_box, primary_button, subtle_button, txt as text,
+    with_tooltip, Palette, EMOJI_FONT,
 };
 use iced::widget::{button, column, container, horizontal_space, image, row, scrollable};
 use iced::{Alignment, ContentFit, Element, Font, Length};
@@ -338,38 +338,42 @@ fn render_ui_node<'a>(
                 .map(|n| render_ui_node(tree, n, mode_overrides, dark, false))
                 .unwrap_or_else(|| text("").into());
 
-            let mut col = column![].spacing(4);
-            if !*is_own && !author_name.is_empty() {
-                col = col.push(
-                    text(author_name.as_str())
-                        .size(11)
-                        .font(Font::MONOSPACE)
-                        .color(p.accent),
-                );
-            }
-            col = col.push(inner);
-            if !sent_at_display.is_empty() {
-                col = col.push(
-                    row![
-                        horizontal_space(),
-                        text(sent_at_display.as_str()).size(10).color(p.text_muted),
-                    ]
-                    .width(Length::Fill),
-                );
-            }
-
-            let bubble = container(col)
-                .padding([9, 12])
-                .width(Length::FillPortion(4))
-                .style(card_box(dark, *is_own, 12.0));
+            let bubble = container(inner)
+                .padding([8, 12])
+                .width(Length::Shrink)
+                .max_width(520.0)
+                .style(message_bubble_box(dark, *is_own));
 
             if *is_own {
-                row![horizontal_space().width(Length::FillPortion(1)), bubble]
+                let mut msg_col = column![bubble].spacing(3).align_x(Alignment::End);
+                if !sent_at_display.is_empty() {
+                    msg_col = msg_col.push(
+                        container(text(sent_at_display.as_str()).size(10).color(p.text_muted))
+                            .padding([0, 4]),
+                    );
+                }
+                container(msg_col)
                     .width(Length::Fill)
+                    .align_x(Alignment::End)
                     .into()
             } else {
-                row![bubble, horizontal_space().width(Length::FillPortion(1))]
+                let mut msg_col = column![].spacing(3).align_x(Alignment::Start);
+                if !author_name.is_empty() || !sent_at_display.is_empty() {
+                    let mut meta_row = row![].spacing(6).align_y(Alignment::Center);
+                    if !author_name.is_empty() {
+                        meta_row =
+                            meta_row.push(text(author_name.as_str()).size(11).color(p.accent));
+                    }
+                    if !sent_at_display.is_empty() {
+                        meta_row = meta_row
+                            .push(text(sent_at_display.as_str()).size(10).color(p.text_muted));
+                    }
+                    msg_col = msg_col.push(container(meta_row).padding([0, 4]));
+                }
+                msg_col = msg_col.push(bubble);
+                container(msg_col)
                     .width(Length::Fill)
+                    .align_x(Alignment::Start)
                     .into()
             }
         }

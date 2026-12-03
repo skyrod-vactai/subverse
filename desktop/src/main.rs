@@ -2,13 +2,17 @@ mod platform;
 mod theme;
 mod ui_tree;
 
+use iced::advanced::text::highlighter;
 use iced::futures::stream;
 use iced::keyboard;
+use iced::mouse;
 use iced::widget::{
-    button, column, container, horizontal_rule, horizontal_space, image as iced_image, opaque,
-    pane_grid, row, scrollable, stack, text_editor, text_input,
+    button, column, container, horizontal_rule, horizontal_space, image as iced_image, mouse_area,
+    opaque, pane_grid, row, scrollable, stack, text_editor, text_input, vertical_rule,
 };
-use iced::{Alignment, Background, Color, Element, Font, Length, Subscription, Task, Theme};
+use iced::{
+    Alignment, Background, Color, Element, Font, Length, Padding, Point, Subscription, Task, Theme,
+};
 use platform::{
     default_device_name, resolve_desktop_data_dir, resolve_kcats_cache_dir, resolve_schemas_dir,
     DesktopPlatformHost,
@@ -22,8 +26,9 @@ use subverse_core::{
     WeaveSummary,
 };
 use theme::{
-    card_box, chip_box, configure_emoji_fonts, hue_to_color, panel_box, primary_button,
-    subtle_button, txt as text, with_tooltip, Palette, EMOJI_FONT,
+    card_box, chip_box, configure_emoji_fonts, drop_target_box, hue_to_color, panel_box,
+    primary_button, subtle_button, txt as text, with_tooltip, KcatsEmojiHighlighter, Palette,
+    EMOJI_FONT,
 };
 use ui_tree::{render_ui_tree, UiAction};
 
@@ -96,7 +101,12 @@ enum Message {
     PushWeavePipe,
     InspectWeaveProgram,
     EditWeaveNotifyPolicy,
-    SelectStackSlot(u32),
+    StackPillPressed(u32),
+    StackDragMoved(Point),
+    StackDragReleased,
+    WeaveDropTargetEnter(String),
+    WeaveDropTargetExit(String),
+    ToggleWorkbenchInspector,
     ToggleStackEdit,
     DropStackSlot(u32),
     MoveStackSlot { from: u32, to: u32 },
@@ -126,6 +136,14 @@ enum Message {
     ImageFileDropped(PathBuf),
     PaneResized(pane_grid::ResizeEvent),
     PaneDragged(pane_grid::DragEvent),
+}
+
+#[derive(Debug, Clone)]
+struct StackDragState {
+    slot: u32,
+    origin: Option<Point>,
+    current: Option<Point>,
+    active: bool,
 }
 
 struct LightboxState {
@@ -160,6 +178,9 @@ struct SubverseDesktop {
 
     // Interactive UI state
     stack_edit_mode: bool,
+    show_workbench_inspector: bool,
+    stack_drag: Option<StackDragState>,
+    weave_drop_target: Option<String>,
     editor: text_editor::Content,
     input_draft: String,
     relay_input: String,
@@ -241,6 +262,9 @@ impl SubverseDesktop {
             suggested_words,
             history,
             stack_edit_mode: false,
+            show_workbench_inspector: true,
+            stack_drag: None,
+            weave_drop_target: None,
             editor: text_editor::Content::new(),
             input_draft: String::new(),
             relay_input: "/dns6/home.jweiss.com/tcp/41017".to_string(),
@@ -470,6 +494,22 @@ impl SubverseDesktop {
         }
     }
 
+    fn map_drag_event(
+        event: iced::Event,
+        _status: iced::event::Status,
+        _window: iced::window::Id,
+    ) -> Option<Message> {
+        match event {
+            iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                Some(Message::StackDragMoved(position))
+            }
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                Some(Message::StackDragReleased)
+            }
+            _ => None,
+        }
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         let rx = self.event_rx.clone();
         let node_sub = Subscription::run_with_id(
@@ -482,7 +522,12 @@ impl SubverseDesktop {
             }),
         );
         let win_sub = iced::event::listen_with(Self::map_window_event);
-        Subscription::batch([node_sub, win_sub])
+        if self.stack_drag.is_some() {
+            let drag_sub = iced::event::listen_with(Self::map_drag_event);
+            Subscription::batch([node_sub, win_sub, drag_sub])
+        } else {
+            Subscription::batch([node_sub, win_sub])
+        }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -596,9 +641,74 @@ impl SubverseDesktop {
                 }
             }
 
-            Message::SelectStackSlot(idx) => {
+            Message::StackPillPressed(idx) => {
                 self.selected_slot = idx;
                 self.inspected_tree = self.node.inspect_slot(idx);
+                self.stack_drag = Some(StackDragState {
+                    slot: idx,
+                    origin: None,
+                    current: None,
+                    active: false,
+                });
+                self.weave_drop_target = None;
+            }
+
+            Message::StackDragMoved(pos) => {
+                if let Some(ref mut drag) = self.stack_drag {
+                    let origin = *drag.origin.get_or_insert(pos);
+                    drag.current = Some(pos);
+                    if !drag.active && origin.distance(pos) >= 6.0 {
+                        drag.active = true;
+                    }
+                }
+            }
+
+            Message::StackDragReleased => {
+                let drag = self.stack_drag.take();
+                let drop_target = self.weave_drop_target.take();
+                if let (Some(drag), Some(wid)) = (drag, drop_target) {
+                    if drag.active {
+                        let accepts_input = self
+                            .weaves
+                            .iter()
+                            .any(|w| w.weave_id == wid && w.has_local_input);
+                        let can_send = self
+                            .stack
+                            .get(drag.slot as usize)
+                            .is_some_and(|p| p.can_send_to_weave);
+                        if accepts_input && can_send {
+                            let out = self.node.send_stack_slot_to_weave(drag.slot, wid.clone());
+                            if !out.ok {
+                                self.last_error = out.error_message;
+                            } else {
+                                self.last_error = None;
+                                self.status_note = Some(format!("Sent stack #{} to {wid}", drag.slot));
+                            }
+                            self.refresh_stack_and_suggestions();
+                            self.refresh_weaves();
+                        } else if !can_send {
+                            self.last_error = Some(
+                                "This stack value cannot be sent directly to a weave.".to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+
+            Message::WeaveDropTargetEnter(wid) => {
+                if self.stack_drag.is_some() {
+                    self.weave_drop_target = Some(wid);
+                }
+            }
+
+            Message::WeaveDropTargetExit(wid) => {
+                if self.weave_drop_target.as_deref() == Some(wid.as_str()) {
+                    self.weave_drop_target = None;
+                }
+            }
+
+            Message::ToggleWorkbenchInspector => {
+                self.show_workbench_inspector = !self.show_workbench_inspector;
             }
 
             Message::ToggleStackEdit => {
@@ -754,6 +864,8 @@ impl SubverseDesktop {
 
             Message::CloseLightbox => {
                 self.lightbox = None;
+                self.stack_drag = None;
+                self.weave_drop_target = None;
             }
 
             Message::PickImageFile { send_to_weave } => {
@@ -931,6 +1043,58 @@ impl SubverseDesktop {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
+        } else if let Some(drag) = self.stack_drag.as_ref().filter(|d| d.active) {
+            if let (Some(pos), Some(pill)) = (drag.current, self.stack.get(drag.slot as usize)) {
+                let type_color = hue_to_color(pill.type_hue, dark);
+                let over_target = self.weave_drop_target.is_some() && pill.can_send_to_weave;
+                let badge_hint = if over_target {
+                    "Drop to send →"
+                } else if pill.can_send_to_weave {
+                    "Drag to weave"
+                } else {
+                    "Cannot send"
+                };
+                let ghost = container(
+                    column![
+                        row![
+                            text(format!("#{}", pill.index))
+                                .size(10)
+                                .font(Font::MONOSPACE)
+                                .color(p.text_muted),
+                            text(pill.type_name.as_str())
+                                .size(12)
+                                .font(Font::MONOSPACE)
+                                .color(type_color),
+                            text(badge_hint)
+                                .size(10)
+                                .color(if over_target { p.ok } else { p.text_muted }),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                        text(pill.summary.as_str()).size(12).color(p.text_primary),
+                    ]
+                    .spacing(2),
+                )
+                .padding([6, 10])
+                .style(card_box(dark, true, 8.0));
+
+                let positioned = container(ghost)
+                    .padding(Padding {
+                        top: (pos.y + 14.0).max(0.0),
+                        left: (pos.x + 14.0).max(0.0),
+                        right: 0.0,
+                        bottom: 0.0,
+                    })
+                    .width(Length::Fill)
+                    .height(Length::Fill);
+
+                stack![base_root, positioned]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            } else {
+                base_root
+            }
         } else {
             base_root
         }
@@ -1312,19 +1476,29 @@ impl SubverseDesktop {
                         } else if !w.notify_inherited {
                             title_row = title_row.push(text("⚡").size(12).font(EMOJI_FONT));
                         }
-                        list = list.push(
-                            button(
-                                column![
-                                    title_row,
-                                    text(w.preview.as_str()).size(11).color(p.text_muted),
-                                ]
-                                .spacing(2),
-                            )
-                            .padding([8, 10])
-                            .width(Length::Fill)
-                            .style(subtle_button(dark, selected, 8.0))
-                            .on_press(Message::SelectWeave(w.weave_id.clone())),
-                        );
+                        let is_drop_hovered = self.stack_drag.as_ref().is_some_and(|d| d.active)
+                            && self.weave_drop_target.as_deref() == Some(w.weave_id.as_str());
+                        let weave_btn = button(
+                            column![
+                                title_row,
+                                text(w.preview.as_str()).size(11).color(p.text_muted),
+                            ]
+                            .spacing(2),
+                        )
+                        .padding([8, 10])
+                        .width(Length::Fill)
+                        .style(subtle_button(dark, selected || is_drop_hovered, 8.0))
+                        .on_press(Message::SelectWeave(w.weave_id.clone()));
+
+                        let item_el: Element<'_, Message> = if w.has_local_input {
+                            mouse_area(weave_btn)
+                                .on_enter(Message::WeaveDropTargetEnter(w.weave_id.clone()))
+                                .on_exit(Message::WeaveDropTargetExit(w.weave_id.clone()))
+                                .into()
+                        } else {
+                            weave_btn.into()
+                        };
+                        list = list.push(item_el);
                     }
                     scrollable(list).height(Length::Fill).into()
                 }
@@ -1671,7 +1845,7 @@ impl SubverseDesktop {
         let items_body: Element<'_, Message> = if self.weave_items.is_empty() {
             container(
                 text(if has_local_input {
-                    "No items yet. Send input below or from the Stack Strip."
+                    "No items yet. Send input below or drag a value from the Stack Strip."
                 } else {
                     "No derived items emitted by this weave yet."
                 })
@@ -1679,22 +1853,81 @@ impl SubverseDesktop {
                 .color(p.text_muted),
             )
             .padding(12)
+            .width(Length::Fill)
             .height(Length::Fill)
             .into()
         } else {
-            let mut items_col = column![].spacing(8);
+            let mut items_col = column![].spacing(10).width(Length::Fill);
             for item in &self.weave_items {
                 items_col = items_col.push(
                     render_ui_tree(&item.content, &self.collection_modes, dark)
                         .map(Message::UiTreeAction),
                 );
             }
-            scrollable(items_col).height(Length::Fill).into()
+            scrollable(
+                container(items_col)
+                    .padding(Padding {
+                        top: 4.0,
+                        right: 16.0,
+                        bottom: 8.0,
+                        left: 4.0,
+                    })
+                    .width(Length::Fill),
+            )
+            .height(Length::Fill)
+            .into()
         };
 
-        let mut weave_inner = column![weave_header, horizontal_rule(1), items_body]
+        let active_drag_pill = self
+            .stack_drag
+            .as_ref()
+            .filter(|d| d.active)
+            .and_then(|d| self.stack.get(d.slot as usize));
+        let is_drop_hovered = active_drag_pill.is_some()
+            && self.weave_drop_target.as_deref() == Some(wid);
+
+        let mut weave_inner = column![weave_header, horizontal_rule(1)]
             .spacing(8)
             .height(Length::Fill);
+
+        if let Some(drag_pill) = active_drag_pill {
+            if has_local_input {
+                let banner_text = if !drag_pill.can_send_to_weave {
+                    format!(
+                        "Stack #{} ({}) cannot be sent directly to a weave",
+                        drag_pill.index, drag_pill.type_name
+                    )
+                } else if is_drop_hovered {
+                    format!(
+                        "Release to send Stack #{} ({}: {}) to this weave",
+                        drag_pill.index, drag_pill.type_name, drag_pill.summary
+                    )
+                } else {
+                    format!(
+                        "Drop Stack #{} ({}: {}) here to send to this weave",
+                        drag_pill.index, drag_pill.type_name, drag_pill.summary
+                    )
+                };
+                weave_inner = weave_inner.push(
+                    container(
+                        text(banner_text)
+                            .size(12)
+                            .color(if !drag_pill.can_send_to_weave {
+                                p.warn
+                            } else if is_drop_hovered {
+                                p.ok
+                            } else {
+                                p.accent
+                            }),
+                    )
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(chip_box(dark, 6.0)),
+                );
+            }
+        }
+
+        weave_inner = weave_inner.push(items_body);
 
         if has_local_input {
             let input_dock = row![
@@ -1738,23 +1971,26 @@ impl SubverseDesktop {
             weave_inner = weave_inner.push(input_dock);
         }
 
-        let weave_col = container(weave_inner)
-            .padding(12)
-            .width(Length::FillPortion(1))
-            .height(Length::Fill);
-
-        if self.inspected_tree.is_some() {
-            row![
-                weave_col,
-                container(self.view_stack_inspector_canvas())
-                    .width(Length::FillPortion(1))
-                    .height(Length::Fill),
-            ]
-            .spacing(8)
-            .height(Length::Fill)
-            .into()
+        let weave_box = if active_drag_pill.is_some() && has_local_input {
+            container(weave_inner)
+                .padding(12)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(drop_target_box(dark, is_drop_hovered))
         } else {
-            weave_col.into()
+            container(weave_inner)
+                .padding(12)
+                .width(Length::Fill)
+                .height(Length::Fill)
+        };
+
+        if has_local_input {
+            mouse_area(weave_box)
+                .on_enter(Message::WeaveDropTargetEnter(wid.to_string()))
+                .on_exit(Message::WeaveDropTargetExit(wid.to_string()))
+                .into()
+        } else {
+            weave_box.into()
         }
     }
 
@@ -1774,6 +2010,23 @@ impl SubverseDesktop {
         .spacing(6);
 
         if !self.stack.is_empty() {
+            if self.active_weave_id.is_some() && self.inspected_tree.is_some() {
+                stack_header = stack_header.push(with_tooltip(
+                    button(
+                        text(if self.show_workbench_inspector {
+                            "Hide Inspector"
+                        } else {
+                            "Show Inspector"
+                        })
+                        .size(11),
+                    )
+                    .padding([3, 8])
+                    .style(subtle_button(dark, self.show_workbench_inspector, 6.0))
+                    .on_press(Message::ToggleWorkbenchInspector),
+                    "Toggle Stack Inspector split inside the Workbench pane",
+                    dark,
+                ));
+            }
             stack_header = stack_header.push(
                 button(
                     text(if self.stack_edit_mode {
@@ -1889,11 +2142,46 @@ impl SubverseDesktop {
                     pill_inner = pill_inner.push(edit_ops);
                 }
 
+                let is_being_dragged = self
+                    .stack_drag
+                    .as_ref()
+                    .is_some_and(|d| d.active && d.slot == pill.index);
+                let pill_box = container(pill_inner)
+                    .padding([6, 10])
+                    .style(move |_theme| {
+                        let bg = if selected {
+                            p.accent_soft
+                        } else {
+                            p.bg_elevated
+                        };
+                        container::Style {
+                            background: Some(Background::Color(if is_being_dragged {
+                                Color { a: 0.45, ..bg }
+                            } else {
+                                bg
+                            })),
+                            border: iced::Border {
+                                color: if selected || is_being_dragged {
+                                    p.accent
+                                } else {
+                                    p.border_subtle
+                                },
+                                width: if selected { 1.5 } else { 1.0 },
+                                radius: 8.0.into(),
+                            },
+                            text_color: Some(p.text_primary),
+                            ..Default::default()
+                        }
+                    });
+
                 pills_row = pills_row.push(
-                    button(pill_inner)
-                        .padding([6, 10])
-                        .style(subtle_button(dark, selected, 8.0))
-                        .on_press(Message::SelectStackSlot(pill.index)),
+                    mouse_area(pill_box)
+                        .on_press(Message::StackPillPressed(pill.index))
+                        .interaction(if is_being_dragged {
+                            mouse::Interaction::Grabbing
+                        } else {
+                            mouse::Interaction::Grab
+                        }),
                 );
             }
 
@@ -1953,27 +2241,33 @@ impl SubverseDesktop {
         ));
 
         // 3. Quick kcats Glyph Bar + Editor Controls
-        let mut glyph_bar = row![].spacing(6).align_y(Alignment::Center);
+        let mut glyph_buttons = row![].spacing(6).align_y(Alignment::Center);
         for (glyph, tip) in KCATS_GLYPHS {
             let btn = button(text(*glyph).size(18).font(EMOJI_FONT))
                 .padding([5, 9])
                 .style(subtle_button(dark, false, 7.0))
                 .on_press(Message::InsertGlyph((*glyph).to_string()));
-            glyph_bar = glyph_bar.push(with_tooltip(btn, format!("{glyph}  {tip}"), dark));
+            glyph_buttons = glyph_buttons.push(with_tooltip(btn, format!("{glyph}  {tip}"), dark));
         }
-        glyph_bar = glyph_bar.push(horizontal_space());
-        glyph_bar = glyph_bar.push(
+        let glyph_scroll = scrollable(glyph_buttons)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::default(),
+            ))
+            .width(Length::Fill);
+
+        let glyph_bar = row![
+            glyph_scroll,
             button(text("Clear").size(12))
                 .padding([4, 10])
                 .style(subtle_button(dark, false, 6.0))
                 .on_press(Message::ClearEditor),
-        );
-        glyph_bar = glyph_bar.push(
             button(text("▶ Eval (Ctrl+Enter)").size(12))
                 .padding([4, 12])
                 .style(primary_button(dark, 6.0))
                 .on_press(Message::RunEditor),
-        );
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
 
         // 4. Error banner (if any)
         let mut col = column![stack_header, stack_strip_el, words_scroll, glyph_bar].spacing(6);
@@ -2000,15 +2294,25 @@ impl SubverseDesktop {
             );
         }
 
-        // 5. Multi-line cosmic-text kcats code editor
+        // 5. Multi-line cosmic-text kcats code editor (larger font + color-emoji highlighter)
         let code_editor = text_editor(&self.editor)
             .placeholder(
                 "Write kcats expressions or quotations here… (Ctrl+Enter to evaluate on live stack)",
             )
             .font(Font::MONOSPACE)
-            .size(14)
+            .size(18)
             .height(Length::Fill)
             .on_action(Message::EditorAction)
+            .highlight_with::<KcatsEmojiHighlighter>((), |is_emoji, _theme| {
+                if *is_emoji {
+                    highlighter::Format {
+                        color: None,
+                        font: Some(EMOJI_FONT),
+                    }
+                } else {
+                    highlighter::Format::default()
+                }
+            })
             .key_binding(|key_press| {
                 if key_press.key == keyboard::Key::Named(keyboard::key::Named::Enter)
                     && key_press.modifiers.command()
@@ -2020,11 +2324,32 @@ impl SubverseDesktop {
 
         col = col.push(code_editor);
 
-        container(col.height(Length::Fill))
+        let workbench_main = container(col.height(Length::Fill))
             .padding(10)
+            .width(Length::FillPortion(3))
+            .height(Length::Fill);
+
+        if self.active_weave_id.is_some()
+            && self.inspected_tree.is_some()
+            && self.show_workbench_inspector
+        {
+            row![
+                workbench_main,
+                vertical_rule(1),
+                container(self.view_stack_inspector_canvas())
+                    .width(Length::FillPortion(2))
+                    .height(Length::Fill),
+            ]
+            .spacing(0)
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+        } else {
+            container(workbench_main)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        }
     }
 }
 
@@ -2175,7 +2500,7 @@ mod tests {
         }
 
         let mut glyphs_to_test: Vec<&str> = KCATS_GLYPHS.iter().map(|(g, _)| *g).collect();
-        glyphs_to_test.extend(["🗑️", "👥", "🎤", "🖼️", "📍"]);
+        glyphs_to_test.extend(["🗑️", "👥", "🎤", "🖼️", "📍", "☑", "▶"]);
 
         let mut swash_cache = cosmic_text::SwashCache::new();
         for glyph in &glyphs_to_test {
@@ -2252,5 +2577,138 @@ mod tests {
                 "glyph {glyph:?} failed to rasterize non-empty pixels under family Monospace"
             );
         }
+
+        // Chat message & general SansSerif text must render face emojis and BMP kcats emojis
+        // in full RGBA color (not hijacked by monochrome DejaVu Sans / FreeSans / Noto Emoji).
+        let sans_color_emojis = [
+            "😱", "😀", "🔥", "❤️", "☑", "🗑️", "👥", "✅", "🔳", "⚖️", "☯️", "🛡️",
+        ];
+        for glyph in &sans_color_emojis {
+            let mut buffer =
+                cosmic_text::Buffer::new(raw, cosmic_text::Metrics::new(16.0, 20.0));
+            buffer.set_size(raw, Some(200.0), Some(40.0));
+            buffer.set_text(
+                raw,
+                glyph,
+                cosmic_text::Attrs::new().family(cosmic_text::Family::SansSerif),
+                cosmic_text::Shaping::Advanced,
+            );
+            buffer.shape_until_scroll(raw, false);
+
+            let cache_keys: Vec<_> = buffer
+                .layout_runs()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .map(|g| g.physical((0.0, 0.0), 1.0).cache_key)
+                })
+                .collect();
+
+            let rendered_color = cache_keys.into_iter().any(|key| {
+                swash_cache
+                    .get_image_uncached(raw, key)
+                    .is_some_and(|img| {
+                        img.content == cosmic_text::SwashContent::Color
+                            && img.placement.width > 0
+                            && img.placement.height > 0
+                            && img.data.iter().any(|&b| b > 0)
+                    })
+            });
+
+            assert!(
+                rendered_color,
+                "glyph {glyph:?} failed to rasterize in full RGBA color under Family::SansSerif"
+            );
+        }
+
+        // Non-emoji UI symbols must still rasterize to non-empty pixels after pruning
+        // monochrome emoji-stealing fallback fonts.
+        let ui_symbols = ["→", "←", "↳", "✕", "✓", "✎", "●", "⇄", "↻", "×", "☾", "…"];
+        for sym in &ui_symbols {
+            let mut buffer =
+                cosmic_text::Buffer::new(raw, cosmic_text::Metrics::new(14.0, 18.0));
+            buffer.set_size(raw, Some(200.0), Some(40.0));
+            buffer.set_text(
+                raw,
+                sym,
+                cosmic_text::Attrs::new().family(cosmic_text::Family::SansSerif),
+                cosmic_text::Shaping::Advanced,
+            );
+            buffer.shape_until_scroll(raw, false);
+
+            let cache_keys: Vec<_> = buffer
+                .layout_runs()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .map(|g| g.physical((0.0, 0.0), 1.0).cache_key)
+                })
+                .collect();
+
+            let rendered = cache_keys.into_iter().any(|key| {
+                swash_cache
+                    .get_image_uncached(raw, key)
+                    .is_some_and(|img| {
+                        img.placement.width > 0
+                            && img.placement.height > 0
+                            && img.data.iter().any(|&b| b > 0)
+                    })
+            });
+
+            assert!(
+                rendered,
+                "UI symbol {sym:?} failed to rasterize under Family::SansSerif"
+            );
+        }
+    }
+
+    #[test]
+    fn kcats_emoji_highlighter_isolates_bmp_and_color_emojis() {
+        let sample = "[[☑] [🗑️ 👥 [inputs] 🔍 [📤] 🚜 ▶ [display] 🔍 🔀 [📮]";
+        let ranges = theme::find_emoji_ranges(sample);
+        let slices: Vec<&str> = ranges.iter().map(|r| &sample[r.clone()]).collect();
+        assert_eq!(
+            slices,
+            vec!["☑", "🗑️", "👥", "🔍", "📤", "🚜", "▶", "🔍", "🔀", "📮"]
+        );
+    }
+
+    #[test]
+    fn stack_drag_state_activates_after_threshold_and_clears_on_release() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_drag_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let _ = app.update(Message::RunWord("\"hello\" ".to_string()));
+            assert_eq!(app.stack.len(), 1);
+
+            let _ = app.update(Message::StackPillPressed(0));
+            assert!(app.stack_drag.as_ref().is_some_and(|d| !d.active));
+
+            let _ = app.update(Message::StackDragMoved(Point::new(100.0, 500.0)));
+            assert!(app.stack_drag.as_ref().is_some_and(|d| !d.active));
+
+            let _ = app.update(Message::StackDragMoved(Point::new(100.0, 480.0)));
+            assert!(app.stack_drag.as_ref().is_some_and(|d| d.active));
+
+            let _ = app.update(Message::WeaveDropTargetEnter("peer:test".to_string()));
+            assert_eq!(app.weave_drop_target.as_deref(), Some("peer:test"));
+
+            // Exercise view() while drag ghost is active
+            let _ = app.view();
+
+            let _ = app.update(Message::StackDragReleased);
+            assert!(app.stack_drag.is_none());
+            assert!(app.weave_drop_target.is_none());
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
