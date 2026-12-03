@@ -531,11 +531,13 @@ struct SessionInner {
     media_index_pipe: Option<Item>,
     contacts: HashMap<String, PeerContactInfo>,
     known_peer_cards: HashMap<String, Vec<RoomAdvertisement>>,
+    known_peer_card_bytes: HashMap<String, Vec<u8>>,
     peer_card_probe_times: HashMap<String, Instant>,
     last_peer_count: usize,
     weaves: HashMap<String, WeaveInstance>,
     weave_order: Vec<String>,
     handoff_labels: HashMap<usize, String>,
+    watched_local_inputs: HashMap<String, AbortHandle>,
     jobs: BTreeMap<String, Item>,
     shipping_address: String,
     saved_relays: Vec<String>,
@@ -1481,6 +1483,9 @@ fn hydrate_weave_inputs_sync(db_path: &Path, w: &mut WeaveInstance) -> Vec<(Stre
     let caps = w.input_caps.clone();
     let mut to_watch = Vec::new();
     for cap in caps {
+        if w.watched_inputs.contains_key(&cap.stream_id) {
+            continue;
+        }
         let _ = register_read_cap_in_store(db_path, &cap);
         let (items, frontier) = read_stream_with_frontier(db_path, &cap.stream_id);
         for (idx, item) in items.iter().enumerate() {
@@ -1496,16 +1501,17 @@ fn hydrate_weave_inputs_sync(db_path: &Path, w: &mut WeaveInstance) -> Vec<(Stre
                 }
             }
         }
-        if !w.watched_inputs.contains_key(&cap.stream_id) {
-            to_watch.push((cap, frontier));
-        }
+        to_watch.push((cap, frontier));
+    }
+    w.summary.source_count = w.input_caps.len().max(1) as u32;
+    w.summary.output_count = w.output_caps.len() as u32;
+    if to_watch.is_empty() {
+        return Vec::new();
     }
     for out_cap in &w.output_caps {
         let _ = register_write_cap_in_store(db_path, out_cap);
     }
     w.items.sort_by_key(|r| r.sent_at);
-    w.summary.source_count = w.input_caps.len().max(1) as u32;
-    w.summary.output_count = w.output_caps.len() as u32;
     if let Some(last) = w.items.last() {
         let last_preview = preview_summary_for_item(db_path, &last.item);
         w.preview_update(&last_preview);
@@ -2218,6 +2224,9 @@ fn apply_persisted_weave_item(
     if t != "weave" {
         if entries.get("op").and_then(item_as_str).as_deref() == Some("tombstone") {
             if let Some(wid) = entries.get("id").and_then(item_as_str) {
+                if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
+                    ah.abort();
+                }
                 if let Some(mut prev) = guard.weaves.remove(&wid) {
                     for (_, ah) in prev.watched_inputs.drain() {
                         ah.abort();
@@ -2243,6 +2252,9 @@ fn apply_persisted_weave_item(
         .and_then(item_as_str)
         .unwrap_or_else(|| "active".to_string());
     if status.eq_ignore_ascii_case("archived") {
+        if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
+            ah.abort();
+        }
         if let Some(mut prev) = guard.weaves.remove(&wid) {
             for (_, ah) in prev.watched_inputs.drain() {
                 ah.abort();
@@ -2316,7 +2328,13 @@ fn apply_persisted_weave_item(
         );
         guard.handoff_labels = labels_clone;
         if let Ok((inst, display_rx)) = res {
+            if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
+                ah.abort();
+            }
             if let Some(mut prev) = guard.weaves.insert(wid.clone(), inst) {
+                for (_, ah) in prev.watched_inputs.drain() {
+                    ah.abort();
+                }
                 if let Some(Item::Task(old_t)) = prev.task_handle.take() {
                     old_t.halt();
                 }
@@ -2593,11 +2611,13 @@ impl SubverseNode {
             media_index_pipe,
             contacts,
             known_peer_cards: HashMap::new(),
+            known_peer_card_bytes: HashMap::new(),
             peer_card_probe_times: HashMap::new(),
             last_peer_count: 0,
             weaves: HashMap::new(),
             weave_order: Vec::new(),
             handoff_labels: HashMap::new(),
+            watched_local_inputs: HashMap::new(),
             jobs: BTreeMap::new(),
             shipping_address,
             saved_relays,
@@ -2653,6 +2673,7 @@ impl SubverseNode {
             spawn_weave_display_pump(Arc::downgrade(&node), wid, rx);
         }
         spawn_weave_input_watchers(&node, pending_watchers);
+        spawn_weave_local_input_pumps(&node);
 
         // Watch Root Identity, Private Vault, Settings, Contacts, Weaves for recovery/sync updates
         spawn_system_stream_watchers(
@@ -2673,6 +2694,9 @@ impl Drop for SubverseNode {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.inner.lock() {
             for (_sid, ah) in std::mem::take(&mut guard.watched_system_streams) {
+                ah.abort();
+            }
+            for (_wid, ah) in std::mem::take(&mut guard.watched_local_inputs) {
                 ah.abort();
             }
             for (_name, j_item) in std::mem::take(&mut guard.jobs) {
@@ -3408,6 +3432,7 @@ impl SubverseNode {
                 spawn_weave_display_pump(Arc::downgrade(&weak_node), wid, rx);
             }
             spawn_weave_input_watchers(&weak_node, new_input_watchers);
+            spawn_weave_local_input_pumps(&weak_node);
         }
 
         self.host.on_event(NodeEvent::StackChanged {
@@ -4014,6 +4039,61 @@ fn spawn_weave_input_watchers(
     }
 }
 
+fn spawn_weave_local_input_pumps(node: &Arc<SubverseNode>) {
+    let weak_node = Arc::downgrade(node);
+    let to_spawn: Vec<(String, flume::Receiver<Item>)> = {
+        let g = node.inner.lock().unwrap();
+        g.weaves
+            .iter()
+            .filter_map(|(wid, w)| {
+                if g.watched_local_inputs.contains_key(wid) {
+                    None
+                } else {
+                    w.local_input_rx.as_ref().map(|rx| (wid.clone(), rx.clone()))
+                }
+            })
+            .collect()
+    };
+    for (wid, rx) in to_spawn {
+        let weak_w = Weak::clone(&weak_node);
+        let wid_task = wid.clone();
+        let join = TOKIO_RT.spawn(async move {
+            while let Ok(raw_item) = rx.recv_async().await {
+                let Ok(wire_item) = serialize_for_conversation(raw_item) else {
+                    continue;
+                };
+                let Some(node_live) = weak_w.upgrade() else {
+                    return;
+                };
+                let (peer_assoc, outbound) = {
+                    let mut g = node_live.inner.lock().unwrap();
+                    let out = append_outbound_item_to_weave(
+                        &node_live.db_path,
+                        &mut g,
+                        &wid_task,
+                        wire_item,
+                    );
+                    (g.peer_assoc.clone(), out)
+                };
+                if let Some((out_cap, msg_item)) = outbound {
+                    flush_pending_writes_async(&peer_assoc, vec![(out_cap, vec![msg_item])]).await;
+                } else {
+                    node_live.host.on_event(NodeEvent::WeaveUpdated {
+                        weave_id: wid_task.clone(),
+                    });
+                }
+            }
+        });
+        let ah = join.abort_handle();
+        let mut g = node.inner.lock().unwrap();
+        if !g.weaves.contains_key(&wid) || g.watched_local_inputs.contains_key(&wid) {
+            ah.abort();
+        } else {
+            g.watched_local_inputs.insert(wid, ah);
+        }
+    }
+}
+
 fn spawn_system_stream_watchers(
     node: &Arc<SubverseNode>,
     root_frontier: u64,
@@ -4186,6 +4266,7 @@ fn spawn_role_stream_watcher(
                             spawn_weave_display_pump(Arc::downgrade(&node_live), pwid, rx);
                         }
                         spawn_weave_input_watchers(&node_live, watchers);
+                        spawn_weave_local_input_pumps(&node_live);
                         node_live.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
                     }
                 }
@@ -4277,7 +4358,8 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
             }
         }
 
-        let mut tick_idx: u64 = 0;
+        let mut fast_ticks_remaining: u8 = 8;
+        let mut last_relay_dial: Option<Instant> = None;
         loop {
             let Some(node) = weak_node.upgrade() else {
                 return;
@@ -4288,45 +4370,47 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                 (g.peer_assoc.clone(), g.peer_id.clone(), g.saved_relays.clone())
             };
 
-            // Re-dial saved relays every ~3s in case a relay restarted or network came up
-            if tick_idx > 0 && tick_idx % 10 == 0 {
-                for r in saved_relays {
-                    let _ = kcats_p2p::peer_relay(peer_assoc.clone(), r.fit())
-                        .into_future()
-                        .await;
-                }
-            }
-
-            // Periodically attempt standard host relay hub ports on Android (non-blocking if offline)
-            #[cfg(target_os = "android")]
-            if tick_idx % 10 == 0 {
-                for cand in ["/ip4/127.0.0.1/tcp/41017", "/ip4/10.0.2.2/tcp/41017"] {
-                    let _ = kcats_p2p::peer_relay(peer_assoc.clone(), cand.to_string().fit())
-                        .into_future()
-                        .await;
-                }
-            }
-            tick_idx = tick_idx.wrapping_add(1);
-
             let connected: Vec<String> =
                 match kcats_p2p::peer_peers(peer_assoc.clone()).into_future().await {
                     Ok(Item::List(l)) => l.iter().filter_map(item_as_str).collect(),
                     _ => Vec::new(),
                 };
 
+            // Re-dial saved relays and Android host relay ports only when disconnected, with 10s backoff
+            if connected.is_empty()
+                && last_relay_dial
+                    .is_none_or(|t| Instant::now().duration_since(t) >= Duration::from_secs(10))
+            {
+                last_relay_dial = Some(Instant::now());
+                for r in saved_relays {
+                    let _ = kcats_p2p::peer_relay(peer_assoc.clone(), r.fit())
+                        .into_future()
+                        .await;
+                }
+                #[cfg(target_os = "android")]
+                for cand in ["/ip4/127.0.0.1/tcp/41017", "/ip4/10.0.2.2/tcp/41017"] {
+                    let _ = kcats_p2p::peer_relay(peer_assoc.clone(), cand.to_string().fit())
+                        .into_future()
+                        .await;
+                }
+            }
+
             let mut to_probe: Vec<String> = Vec::new();
             let mut count_changed: Option<u32> = None;
             let mut should_republish_on_connect = false;
-            let (async_touched_weaves, async_writes) = {
+            {
                 let mut g = node.inner.lock().unwrap();
-                let drained = drain_weave_receivers(&node.db_path, &mut g);
                 if connected.len() != g.last_peer_count {
                     if connected.len() > g.last_peer_count {
                         should_republish_on_connect = true;
                     }
                     g.last_peer_count = connected.len();
                     count_changed = Some(connected.len() as u32);
+                    fast_ticks_remaining = 8;
                 }
+                g.known_peer_cards.retain(|pid, _| connected.contains(pid));
+                g.known_peer_card_bytes.retain(|pid, _| connected.contains(pid));
+                g.peer_card_probe_times.retain(|pid, _| connected.contains(pid));
                 let now_inst = Instant::now();
                 for pid in &connected {
                     if pid == &my_peer_id {
@@ -4335,12 +4419,10 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                     let ready = match g.peer_card_probe_times.get(pid) {
                         None => true,
                         Some(last) => {
-                            // If we already know this peer has a card, re-reading local kv_records is instant;
-                            // if it's a relay hub without a card, back off 3s between network probes!
                             let backoff = if g.known_peer_cards.contains_key(pid) {
-                                Duration::from_millis(200)
+                                Duration::from_millis(1500)
                             } else {
-                                Duration::from_secs(3)
+                                Duration::from_secs(5)
                             };
                             now_inst.duration_since(*last) >= backoff
                         }
@@ -4350,8 +4432,7 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                         to_probe.push(pid.clone());
                     }
                 }
-                drained
-            };
+            }
 
             if should_republish_on_connect {
                 let (dkey, citem) = {
@@ -4362,12 +4443,6 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                     )
                 };
                 publish_peer_card_async(&peer_assoc, dkey, citem).await;
-            }
-
-            flush_pending_writes_async(&peer_assoc, async_writes).await;
-            for wid in async_touched_weaves {
-                node.host
-                    .on_event(NodeEvent::WeaveUpdated { weave_id: wid });
             }
 
             if let Some(c) = count_changed {
@@ -4408,6 +4483,12 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                     let Ok(Ok(Item::Bytes(card_bytes))) = res else {
                         continue;
                     };
+                    if g.known_peer_card_bytes
+                        .get(&remote_pid)
+                        .is_some_and(|prev| prev.as_slice() == card_bytes.as_slice())
+                    {
+                        continue;
+                    }
                     let Ok(card_str) = String::from_utf8(card_bytes.to_vec()) else {
                         continue;
                     };
@@ -4459,6 +4540,8 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                         }
                     }
                     g.known_peer_cards.insert(remote_pid.clone(), rooms.clone());
+                    g.known_peer_card_bytes
+                        .insert(remote_pid.clone(), card_bytes.to_vec());
 
                     let contact_changed = match g.contacts.get(&remote_root_addr) {
                         Some(prev) => {
@@ -4537,11 +4620,18 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                 publish_peer_card_async(&peer_assoc, dkey, citem).await;
             }
             spawn_weave_input_watchers(&node, discovered_watchers);
+            spawn_weave_local_input_pumps(&node);
             for wid in updated_weaves {
                 node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
             }
 
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            let sleep_dur = if fast_ticks_remaining > 0 {
+                fast_ticks_remaining -= 1;
+                Duration::from_millis(250)
+            } else {
+                Duration::from_millis(1500)
+            };
+            tokio::time::sleep(sleep_dur).await;
         }
     });
 }
@@ -4610,11 +4700,19 @@ fn ensure_peer_weave_locked(
         if let Some(ref pipe) = existing.local_input_pipe {
             guard.handoff_labels.insert(pipe.id, display_name);
         }
-        let watchers: Vec<(String, StreamReadCap, u64)> =
+        let needs_hydrate = changed
+            || existing
+                .input_caps
+                .iter()
+                .any(|c| !existing.watched_inputs.contains_key(&c.stream_id));
+        let watchers: Vec<(String, StreamReadCap, u64)> = if needs_hydrate {
             hydrate_weave_inputs_sync(db_path, existing)
                 .into_iter()
                 .map(|(c, f)| (weave_id.clone(), c, f))
-                .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
         if changed {
             queue_weave_persist(keys, guard, &weave_id, pending_writes);
         }
@@ -4697,11 +4795,19 @@ fn ensure_group_weave_locked(
                 cap_added = true;
             }
         }
-        let watchers: Vec<(String, StreamReadCap, u64)> =
+        let needs_hydrate = cap_added
+            || existing
+                .input_caps
+                .iter()
+                .any(|c| !existing.watched_inputs.contains_key(&c.stream_id));
+        let watchers: Vec<(String, StreamReadCap, u64)> = if needs_hydrate {
             hydrate_weave_inputs_sync(db_path, existing)
                 .into_iter()
                 .map(|(c, f)| (weave_id.clone(), c, f))
-                .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
         let pipe = existing
             .local_input_pipe
             .clone()
@@ -5101,7 +5207,13 @@ fn process_workspace_sentinels(
                 let (instance, display_rx) = launched?;
                 let weave_id = instance.summary.weave_id.clone();
 
+                if let Some(ah) = guard.watched_local_inputs.remove(&weave_id) {
+                    ah.abort();
+                }
                 if let Some(mut prev) = guard.weaves.insert(weave_id.clone(), instance) {
+                    for (_, ah) in prev.watched_inputs.drain() {
+                        ah.abort();
+                    }
                     if let Some(Item::Task(old_t)) = prev.task_handle.take() {
                         old_t.halt();
                     }
