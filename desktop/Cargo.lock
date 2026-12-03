@@ -5925,6 +5925,7 @@ dependencies = [
  "flume",
  "hex",
  "iced",
+ "image",
  "serde",
  "serde_json",
  "subverse_core",

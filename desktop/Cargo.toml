@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 subverse_core = { path = "../subverse_core" }
 iced = { version = "0.13", features = ["tokio", "image", "advanced"] }
+image = { version = "0.24", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 directories = "5"
 flume = "=0.11.0"
 tokio = { version = "=1.38.1", features = ["rt-multi-thread", "sync", "time"] }
