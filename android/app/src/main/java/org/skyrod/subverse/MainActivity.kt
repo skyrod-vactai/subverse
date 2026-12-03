@@ -214,7 +214,16 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var showHistorySheet by remember { mutableStateOf(false) }
     var shippingAddress by remember { mutableStateOf("") }
     var peerMesh by remember {
-        mutableStateOf(PeerMeshStatus(peerId = "", listenAddrs = emptyList(), connectedPeers = emptyList()))
+        mutableStateOf(
+            PeerMeshStatus(
+                peerId = "",
+                listenAddrs = emptyList(),
+                connectedPeers = emptyList(),
+                natStatus = "unknown",
+                relayRole = "client",
+                knownPeerCount = 0u
+            )
+        )
     }
 
     var dockTopRootY by remember { mutableFloatStateOf(Float.MAX_VALUE) }
@@ -986,6 +995,12 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         fontFamily = FontFamily.Monospace
                     )
                     Text(
+                        text = "Role: ${peerMesh.relayRole} · NAT: ${peerMesh.natStatus} · Known: ${peerMesh.knownPeerCount}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
                         text = "Connected Peers (${peerMesh.connectedPeers.size}): " +
                             if (peerMesh.connectedPeers.isEmpty()) {
                                 "none yet"
@@ -997,7 +1012,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     )
                     if (peerMesh.listenAddrs.isNotEmpty()) {
                         Text(
-                            text = "Listen: ${peerMesh.listenAddrs.take(2).joinToString(", ")}",
+                            text = "Listen: ${peerMesh.listenAddrs.take(3).joinToString(", ")}",
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.onSurfaceVariant

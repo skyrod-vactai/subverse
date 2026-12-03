@@ -21,6 +21,9 @@ pub struct PeerMeshStatus {
     pub peer_id: String,
     pub listen_addrs: Vec<String>,
     pub connected_peers: Vec<String>,
+    pub nat_status: String,
+    pub relay_role: String,
+    pub known_peer_count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]

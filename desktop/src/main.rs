@@ -1091,6 +1091,13 @@ impl SubverseDesktop {
                         .size(12)
                         .font(Font::MONOSPACE)
                         .color(p.accent),
+                    text(format!(
+                        "Role: {}  ·  NAT: {}  ·  Known Peers: {}",
+                        self.mesh.relay_role, self.mesh.nat_status, self.mesh.known_peer_count
+                    ))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_muted),
                     text(format!("Listen: {addrs}"))
                         .size(11)
                         .font(Font::MONOSPACE)

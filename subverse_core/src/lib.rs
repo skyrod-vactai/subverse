@@ -3637,6 +3637,14 @@ impl SubverseNode {
 
     pub fn notify_network_changed(&self, state: HostNetworkState) {
         self.state_hub.update_network(to_net_snapshot(&state));
+        self.state_hub.update_power(to_power_snapshot(&self.host.power_state()));
+        let peer_assoc = {
+            let guard = self.inner.lock().unwrap();
+            guard.peer_assoc.clone()
+        };
+        TOKIO_RT.spawn(async move {
+            let _ = kcats_p2p::peer_refresh_network(peer_assoc).into_future().await;
+        });
         self.host.on_event(NodeEvent::NetworkChanged { state });
     }
 
@@ -3649,6 +3657,18 @@ impl SubverseNode {
             let guard = self.inner.lock().unwrap();
             (guard.peer_assoc.clone(), guard.peer_id.clone())
         };
+        if let Ok(info) =
+            block_on_tokio(kcats_p2p::peer_runtime_info(peer_assoc.clone()).into_future())
+        {
+            return PeerMeshStatus {
+                peer_id: info.peer_id,
+                listen_addrs: info.listen_addrs,
+                connected_peers: info.connected_peers,
+                nat_status: info.nat_status,
+                relay_role: info.relay_role,
+                known_peer_count: info.known_peer_count as u32,
+            };
+        }
         let listen_addrs = extract_assoc_entries(&peer_assoc)
             .and_then(|e| match e.get("addrs") {
                 Some(Item::List(l)) => {
@@ -3666,6 +3686,9 @@ impl SubverseNode {
             peer_id,
             listen_addrs,
             connected_peers,
+            nat_status: "unknown".to_string(),
+            relay_role: "client".to_string(),
+            known_peer_count: 0,
         }
     }
 
@@ -5605,10 +5628,22 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
 
         let mut fast_ticks_remaining: u8 = 8;
         let mut last_relay_dial: Option<Instant> = None;
+        let mut last_platform_poll: Option<Instant> = None;
         loop {
             let Some(node) = weak_node.upgrade() else {
                 return;
             };
+
+            // Periodically refresh OS network + power snapshots (handles laptop AC plug/unplug & desktop net changes)
+            if last_platform_poll
+                .is_none_or(|t| Instant::now().duration_since(t) >= Duration::from_secs(15))
+            {
+                last_platform_poll = Some(Instant::now());
+                node.state_hub
+                    .update_network(to_net_snapshot(&node.host.network_state()));
+                node.state_hub
+                    .update_power(to_power_snapshot(&node.host.power_state()));
+            }
 
             let (peer_assoc, my_peer_id, saved_relays) = {
                 let g = node.inner.lock().unwrap();

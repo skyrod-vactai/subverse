@@ -3146,7 +3146,10 @@ public object FfiConverterTypeNotifyTestReport: FfiConverterRustBuffer<NotifyTes
 data class PeerMeshStatus (
     var `peerId`: kotlin.String, 
     var `listenAddrs`: List<kotlin.String>, 
-    var `connectedPeers`: List<kotlin.String>
+    var `connectedPeers`: List<kotlin.String>, 
+    var `natStatus`: kotlin.String, 
+    var `relayRole`: kotlin.String, 
+    var `knownPeerCount`: kotlin.UInt
 ) {
     
     companion object
@@ -3161,19 +3164,28 @@ public object FfiConverterTypePeerMeshStatus: FfiConverterRustBuffer<PeerMeshSta
             FfiConverterString.read(buf),
             FfiConverterSequenceString.read(buf),
             FfiConverterSequenceString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
         )
     }
 
     override fun allocationSize(value: PeerMeshStatus) = (
             FfiConverterString.allocationSize(value.`peerId`) +
             FfiConverterSequenceString.allocationSize(value.`listenAddrs`) +
-            FfiConverterSequenceString.allocationSize(value.`connectedPeers`)
+            FfiConverterSequenceString.allocationSize(value.`connectedPeers`) +
+            FfiConverterString.allocationSize(value.`natStatus`) +
+            FfiConverterString.allocationSize(value.`relayRole`) +
+            FfiConverterUInt.allocationSize(value.`knownPeerCount`)
     )
 
     override fun write(value: PeerMeshStatus, buf: ByteBuffer) {
             FfiConverterString.write(value.`peerId`, buf)
             FfiConverterSequenceString.write(value.`listenAddrs`, buf)
             FfiConverterSequenceString.write(value.`connectedPeers`, buf)
+            FfiConverterString.write(value.`natStatus`, buf)
+            FfiConverterString.write(value.`relayRole`, buf)
+            FfiConverterUInt.write(value.`knownPeerCount`, buf)
     }
 }
 

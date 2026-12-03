@@ -3,6 +3,7 @@ package org.skyrod.subverse
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -53,6 +54,7 @@ class AndroidPlatformHost(private val appContext: Context) : PlatformHost {
         override fun onAvailable(network: Network) = pushNetUpdate()
         override fun onLost(network: Network) = pushNetUpdate()
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = pushNetUpdate()
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = pushNetUpdate()
     }
 
     fun startMonitoring() {
