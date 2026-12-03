@@ -95,6 +95,7 @@ enum Message {
     SendToWeave,
     PushWeavePipe,
     InspectWeaveProgram,
+    EditWeaveNotifyPolicy,
     SelectStackSlot(u32),
     ToggleStackEdit,
     DropStackSlot(u32),
@@ -500,6 +501,17 @@ impl SubverseDesktop {
                     self.mesh = self.node.peer_mesh_status();
                     self.refresh_weaves();
                 }
+                NodeEvent::Notify { notification } => {
+                    self.status_note =
+                        Some(format!("🔔 {}: {}", notification.title, notification.body));
+                    #[cfg(target_os = "linux")]
+                    {
+                        let _ = std::process::Command::new("notify-send")
+                            .arg(&notification.title)
+                            .arg(&notification.body)
+                            .spawn();
+                    }
+                }
             },
 
             Message::ToggleTheme => {
@@ -527,12 +539,14 @@ impl SubverseDesktop {
 
             Message::FocusWorkbench => {
                 self.active_weave_id = None;
+                self.node.set_active_foreground_weave(None);
                 self.weave_items.clear();
                 self.suggested_words = self.node.suggested_words("workspace".to_string());
             }
 
             Message::SelectWeave(wid) => {
                 self.active_weave_id = Some(wid.clone());
+                self.node.set_active_foreground_weave(Some(wid.clone()));
                 self.weave_items = self.node.weave_items(wid.clone());
                 self.suggested_words = self.node.suggested_words(wid);
             }
@@ -572,6 +586,13 @@ impl SubverseDesktop {
                     if let Some(src) = self.node.inspect_weave_program(wid.clone()) {
                         self.editor = text_editor::Content::with_text(&src);
                     }
+                }
+            }
+
+            Message::EditWeaveNotifyPolicy => {
+                if let Some(w) = self.active_weave_summary() {
+                    let cmd = format!("\"{}\" {} notify-when", w.weave_id, w.notify_predicate);
+                    self.editor = text_editor::Content::with_text(&cmd);
                 }
             }
 
@@ -1273,15 +1294,21 @@ impl SubverseDesktop {
                     let mut list = column![].spacing(6);
                     for w in &self.weaves {
                         let selected = self.active_weave_id.as_ref() == Some(&w.weave_id);
+                        let mut title_row = row![
+                            text(w.avatar_glyph.as_str()).size(16).font(EMOJI_FONT),
+                            text(w.title.as_str()).size(13),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center);
+                        if w.is_muted {
+                            title_row = title_row.push(text("🔕").size(12).font(EMOJI_FONT));
+                        } else if !w.notify_inherited {
+                            title_row = title_row.push(text("⚡").size(12).font(EMOJI_FONT));
+                        }
                         list = list.push(
                             button(
                                 column![
-                                    row![
-                                        text(w.avatar_glyph.as_str()).size(16).font(EMOJI_FONT),
-                                        text(w.title.as_str()).size(13),
-                                    ]
-                                    .spacing(6)
-                                    .align_y(Alignment::Center),
+                                    title_row,
                                     text(w.preview.as_str()).size(11).color(p.text_muted),
                                 ]
                                 .spacing(2),
@@ -1603,6 +1630,32 @@ impl SubverseDesktop {
                     .style(subtle_button(dark, false, 6.0))
                     .on_press(Message::PushWeavePipe),
             );
+        }
+        if wid != "workspace" {
+            if let Some(w) = summary_opt {
+                let (badge_glyph, badge_txt) = if w.is_muted {
+                    ("🔕", "[silent]".to_string())
+                } else if !w.notify_inherited {
+                    ("⚡", w.notify_predicate.clone())
+                } else {
+                    ("🔔", w.notify_predicate.clone())
+                };
+                header_actions = header_actions.push(with_tooltip(
+                    button(
+                        row![
+                            text(badge_glyph).size(13).font(EMOJI_FONT),
+                            text(badge_txt).size(11).font(Font::MONOSPACE),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([4, 9])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(Message::EditWeaveNotifyPolicy),
+                    "Load weave notification predicate into Workbench editor",
+                    dark,
+                ));
+            }
         }
 
         let weave_header = row![title_el, horizontal_space(), header_actions]

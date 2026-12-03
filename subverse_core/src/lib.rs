@@ -15,6 +15,7 @@ use kcats::derivation::*;
 use kcats::fit;
 use kcats::serialize::{self, Emit};
 use kcats::types::container::associative as assoc;
+use kcats::types::container::dictionary::Dictionary;
 use kcats::types::container::environment::Environment;
 use kcats::types::container::pipe::channel::Handoff;
 use kcats::types::container::pipe::db as kcats_db;
@@ -26,6 +27,7 @@ use kcats::types::container::List;
 use kcats::types::Item;
 use mapper::{extract_assoc_entries, is_non_stream_pipe, item_as_str, ArenaBuilder};
 use once_cell::sync::Lazy;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::IntoFuture;
@@ -39,6 +41,13 @@ uniffi::setup_scaffolding!();
 
 static TOKIO_RT: Lazy<Runtime> =
     Lazy::new(|| Runtime::new().expect("Failed to initialize Tokio runtime"));
+
+static DB_EVAL_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+const NOTIFY_MODULE_SRC: &str = include_str!("notify.kcats");
+const NOTIFY_CURSOR_CONSUMER: &str = "subverse_notify_v1";
+const NOTIFY_PREFS_KEY: &str = "notify_prefs_v1";
+const NOTIFY_STEP_LIMIT: usize = 100_000;
 
 const SUBVERSE_MODULE_TEMPLATE: &str = r#"[[local-peer [[spec [🔳 [association]]]
               [doc "Returns this SubverseNode's active libp2p peer handle."]
@@ -113,7 +122,19 @@ const SUBVERSE_MODULE_TEMPLATE: &str = r#"[[local-peer [[spec [🔳 [association
          [definition [[[_subverse_op "stop"]] 🔀 [name] 🔀 assign]]]]
   [checkout [[spec [[[list items]] [association]]]
              [doc "Submits the ToS list of selected store items as an order and requests an invoice."]
-             [definition [[[_subverse_op "checkout"]] 🔀 [items] 🔀 assign]]]]]"#;
+             [definition [[[_subverse_op "checkout"]] 🔀 [items] 🔀 assign]]]]
+  [notify-when [[spec [[program [string weave-id]] [association]]]
+                [doc "Sets the kcats notification predicate quotation for a weave (e.g. \"party\" [\"pizza\" keywords] notify-when)."]
+                [definition [[[_subverse_op "notify-when"]] 🔀 [predicate] 🔀 assign 🔀 [weave_id] 🔀 assign]]]]
+  [reset-notify [[spec [[[string weave-id]] [association]]]
+                 [doc "Resets a weave's notification policy to inherit its category default."]
+                 [definition [[[_subverse_op "reset-notify"]] 🔀 [weave_id] 🔀 assign]]]]
+  [notify-policy [[spec [[[string weave-id]] [association]]]
+                  [doc "Pushes the effective notification predicate quotation for weave-id onto ToS."]
+                  [definition [[[_subverse_op "notify-policy"]] 🔀 [weave_id] 🔀 assign]]]]
+  [notify-default [[spec [[program [string category]] [association]]]
+                   [doc "Sets the default notification predicate for a category (dm, group, merchant, agent, custom)."]
+                   [definition [[[_subverse_op "notify-default"]] 🔀 [predicate] 🔀 assign 🔀 [category] 🔀 assign]]]]]"#;
 
 /// Bidirectional callback interface implemented by Android (Kotlin) and iOS (Swift).
 #[uniffi::export(with_foreign)]
@@ -503,6 +524,9 @@ impl WeaveKind {
 struct WeaveInstance {
     summary: WeaveSummary,
     kind: WeaveKind,
+    category: WeaveCategory,
+    explicit_notify_policy: Option<String>,
+    last_notify_error: Option<String>,
     room_id: Option<String>,
     peer_root: Option<String>,
     peer_dh_pub: Option<[u8; 32]>,
@@ -519,8 +543,27 @@ struct WeaveInstance {
     task_handle: Option<Item>,
 }
 
+fn category_for_weave(weave_id: &str, kind: WeaveKind) -> WeaveCategory {
+    if weave_id == "workspace" {
+        return WeaveCategory::Workspace;
+    }
+    if weave_id == "llm" {
+        return WeaveCategory::Agent;
+    }
+    if weave_id == "shoes" {
+        return WeaveCategory::Merchant;
+    }
+    match kind {
+        WeaveKind::Peer => WeaveCategory::Dm,
+        WeaveKind::Group => WeaveCategory::Group,
+        WeaveKind::Custom => WeaveCategory::Custom,
+        WeaveKind::LocalDemo => WeaveCategory::Group,
+    }
+}
+
 struct SessionInner {
     env: Environment,
+    notify_dict: Dictionary,
     peer_assoc: Item,
     peer_id: String,
     device_name: String,
@@ -545,6 +588,10 @@ struct SessionInner {
     handles: HashMap<String, Item>,
     next_handle_seq: u64,
     next_msg_seq: u64,
+    category_defaults: HashMap<WeaveCategory, String>,
+    persisted_weave_policies: BTreeMap<String, String>,
+    active_foreground_weave: Option<String>,
+    total_notifications_emitted: u64,
     self_ref: Option<Weak<SubverseNode>>,
 }
 
@@ -607,7 +654,6 @@ where
 }
 
 fn eval_with_scoped_db(db_path: &Path, env: Environment) -> Environment {
-    static DB_EVAL_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
     let _g = DB_EVAL_LOCK.lock().unwrap();
     std::env::set_var("KCATS_DB", db_path);
     block_on_tokio(axiom::eval(env))
@@ -640,15 +686,569 @@ fn install_subverse_module(
     if serialize::parse_input(&mut builder, prog).is_ok() {
         let mut out = block_on_tokio(axiom::eval(builder));
         if let Some(top) = out.stack.pop_front() {
-            if let Ok(mut dict) =
-                kcats::types::container::dictionary::Dictionary::try_derive(top)
-            {
+            if let Ok(mut dict) = Dictionary::try_derive(top) {
                 dict.resolve();
                 env.dictionary = dict;
             }
         }
     }
     env
+}
+
+/// Builds the read-only DB sandbox dictionary for notification predicates:
+/// strips mutating/I/O/network/concurrency/sentinel words while retaining read-only
+/// `graph-query`, `cypher`, `graph-fts`, `graph-activate`, `identity-status`, `timestamps`,
+/// `photos`, `images`, `contacts`, `identity`, `weaves-db`, `schemas`, `schema`, and inscribes `notify.kcats`.
+fn build_notify_dictionary(base_env: &Environment) -> Dictionary {
+    let mut builder = base_env.clone();
+    builder.stack = Default::default();
+    builder.program = Default::default();
+    let escaped = NOTIFY_MODULE_SRC
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let revoked = "aead-seal animate attend cache cypher-write database decache \
+        default-peer dht-get dht-put file-in file-out graph-edge graph-node \
+        graph-stream graph-tombstone halt handoff peer-connect peer-peers \
+        peer-relay peer-start peer-stop persist pipe-info platform random \
+        receiver root-assign root-create root-revoke root-revoke-self sender \
+        serversocket socket standard stream-chunk stream-create stream-freeze \
+        stream-info stream-ingest stream-open stream-seal stream-share \
+        stream-sync stream-unlock stream-watch timer vault \
+        local-peer new-stream new-weave weave-pipe chat-pipe join-room \
+        send-to bg jobs stop checkout notify-when reset-notify notify-policy \
+        notify-default";
+    let prog = format!(
+        "dictionary [words] [[{revoked}] [resolve 🎁 unassign] 🪜 ▶️] update \
+         \"{escaped}\" encode inscribe 🔀 🎁 [1️⃣ 🔗] 🎒 [modules] 🔀 update"
+    );
+    if serialize::parse_input(&mut builder, prog).is_ok() {
+        let mut out = block_on_tokio(axiom::eval(builder));
+        if let Some(top) = out.stack.pop_front() {
+            if let Ok(mut dict) = Dictionary::try_derive(top) {
+                dict.resolve();
+                return dict;
+            }
+        }
+    }
+    base_env.dictionary.clone()
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct NotifyPrefsV1 {
+    #[serde(default)]
+    category_defaults: BTreeMap<String, String>,
+    #[serde(default)]
+    weave_policies: BTreeMap<String, String>,
+}
+
+fn category_key(cat: WeaveCategory) -> &'static str {
+    match cat {
+        WeaveCategory::Workspace => "workspace",
+        WeaveCategory::Dm => "dm",
+        WeaveCategory::Group => "group",
+        WeaveCategory::Merchant => "merchant",
+        WeaveCategory::Agent => "agent",
+        WeaveCategory::Custom => "custom",
+    }
+}
+
+fn parse_category_key(raw: &str) -> Option<WeaveCategory> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "workspace" => Some(WeaveCategory::Workspace),
+        "dm" | "peer" | "direct" => Some(WeaveCategory::Dm),
+        "group" | "room" | "rooms" => Some(WeaveCategory::Group),
+        "merchant" | "shop" => Some(WeaveCategory::Merchant),
+        "agent" | "llm" | "assistant" => Some(WeaveCategory::Agent),
+        "custom" | "weave" => Some(WeaveCategory::Custom),
+        _ => None,
+    }
+}
+
+fn default_predicate_for_category(cat: WeaveCategory) -> &'static str {
+    match cat {
+        WeaveCategory::Workspace | WeaveCategory::Custom => "[silent]",
+        WeaveCategory::Dm
+        | WeaveCategory::Group
+        | WeaveCategory::Merchant
+        | WeaveCategory::Agent => "[all]",
+    }
+}
+
+fn default_category_defaults_map() -> HashMap<WeaveCategory, String> {
+    let mut m = HashMap::new();
+    for cat in [
+        WeaveCategory::Workspace,
+        WeaveCategory::Dm,
+        WeaveCategory::Group,
+        WeaveCategory::Merchant,
+        WeaveCategory::Agent,
+        WeaveCategory::Custom,
+    ] {
+        m.insert(cat, default_predicate_for_category(cat).to_string());
+    }
+    m
+}
+
+fn is_predicate_trivially_silent(pred: &str) -> bool {
+    matches!(pred.trim(), "[silent]" | "[🔳]" | "[[]]")
+}
+
+fn item_to_predicate_source(item: &Item) -> String {
+    match item {
+        Item::Nothing => "[]".to_string(),
+        Item::List(l) if l.is_empty() => "[]".to_string(),
+        Item::Program(p) if List::derive((**p).clone()).is_empty() => "[]".to_string(),
+        other => other.emit(),
+    }
+}
+
+fn parse_notify_predicate_quotation(raw: &str) -> Result<(String, Item), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Notification predicate cannot be empty.".to_string());
+    }
+    let mut parsed = serialize::parse(trimmed.to_string()).map_err(|e| format!("{e:?}"))?;
+    if parsed.is_empty() {
+        return Err("Notification predicate cannot be empty.".to_string());
+    }
+    if trimmed == "[]" {
+        return Ok(("[]".to_string(), List::default().fit()));
+    }
+    if trimmed.starts_with('[') && trimmed.ends_with(']') && parsed.len() == 1 {
+        let prog_item = parsed.pop_front().unwrap_or(Item::Nothing);
+        match prog_item {
+            Item::Nothing => {
+                return Ok((trimmed.to_string(), List::default().fit()));
+            }
+            Item::List(_) | Item::Program(_) => {
+                return Ok((trimmed.to_string(), prog_item));
+            }
+            other => {
+                return Ok((format!("[{trimmed}]"), List::derive_iter([other]).fit()));
+            }
+        }
+    }
+    Ok((format!("[{trimmed}]"), parsed.fit()))
+}
+
+fn effective_notify_predicate_for_weave(
+    w: &WeaveInstance,
+    category_defaults: &HashMap<WeaveCategory, String>,
+) -> String {
+    if w.category == WeaveCategory::Workspace {
+        return "[silent]".to_string();
+    }
+    if let Some(ref explicit) = w.explicit_notify_policy {
+        return explicit.clone();
+    }
+    category_defaults
+        .get(&w.category)
+        .cloned()
+        .unwrap_or_else(|| default_predicate_for_category(w.category).to_string())
+}
+
+fn build_weave_summary(
+    w: &WeaveInstance,
+    category_defaults: &HashMap<WeaveCategory, String>,
+) -> WeaveSummary {
+    let mut s = w.summary.clone();
+    let eff = effective_notify_predicate_for_weave(w, category_defaults);
+    s.category = w.category;
+    s.notify_inherited =
+        w.category != WeaveCategory::Workspace && w.explicit_notify_policy.is_none();
+    s.is_muted = w.category == WeaveCategory::Workspace || is_predicate_trivially_silent(&eff);
+    s.notify_predicate = eff;
+    s.last_notify_error = w.last_notify_error.clone();
+    if let Some(Item::Task(ref t)) = w.task_handle {
+        s.is_running = t.status_str() == "running";
+    }
+    s
+}
+
+fn sync_weave_notify_summary(
+    w: &mut WeaveInstance,
+    category_defaults: &HashMap<WeaveCategory, String>,
+) {
+    w.summary = build_weave_summary(w, category_defaults);
+}
+
+fn load_notify_prefs(
+    host: &Arc<dyn PlatformHost>,
+) -> (HashMap<WeaveCategory, String>, BTreeMap<String, String>) {
+    let mut cat_map = default_category_defaults_map();
+    let mut weave_map = BTreeMap::new();
+    if let Some(raw) = host.secure_get(NOTIFY_PREFS_KEY.to_string()) {
+        if let Ok(prefs) = serde_json::from_slice::<NotifyPrefsV1>(&raw) {
+            for (k, v) in prefs.category_defaults {
+                if let Some(cat) = parse_category_key(&k) {
+                    if cat != WeaveCategory::Workspace {
+                        if let Ok((canon, _)) = parse_notify_predicate_quotation(&v) {
+                            cat_map.insert(cat, canon);
+                        }
+                    }
+                }
+            }
+            for (wid, v) in prefs.weave_policies {
+                if wid != "workspace" {
+                    if let Ok((canon, _)) = parse_notify_predicate_quotation(&v) {
+                        weave_map.insert(wid, canon);
+                    }
+                }
+            }
+        }
+    }
+    (cat_map, weave_map)
+}
+
+fn serialize_notify_prefs_bytes(guard: &SessionInner) -> Option<Vec<u8>> {
+    let mut cat_out = BTreeMap::new();
+    for (cat, pred) in &guard.category_defaults {
+        if *cat != WeaveCategory::Workspace {
+            cat_out.insert(category_key(*cat).to_string(), pred.clone());
+        }
+    }
+    let prefs = NotifyPrefsV1 {
+        category_defaults: cat_out,
+        weave_policies: guard.persisted_weave_policies.clone(),
+    };
+    serde_json::to_vec(&prefs).ok()
+}
+
+fn extract_numeric_field(row: &BTreeMap<String, Item>, key: &str) -> Option<i64> {
+    match row.get(key) {
+        Some(Item::Int(n)) => Some(*n),
+        Some(Item::Float(f)) => Some(f.round() as i64),
+        _ => None,
+    }
+}
+
+/// Resolves a numeric trust score for an incoming item's sender from local `GraphStore`.
+/// Must be called only while `DB_EVAL_LOCK` is held and `KCATS_DB` is set.
+fn resolve_sender_trust_locked_db(author_id: &str, author_name: &str) -> i64 {
+    if author_id.trim().is_empty() && author_name.trim().is_empty() {
+        return 0;
+    }
+    let params: Item = assoc::Association::derive_iter([
+        (fit!("aid"), author_id.to_string().fit()),
+        (fit!("name"), author_name.to_string().fit()),
+    ])
+    .fit();
+    let mut best: i64 = 0;
+
+    if let Ok(Item::List(rows)) = kcats_db::cypher(
+        "MATCH (p:Person) WHERE p.name = $name OR p.id = $aid RETURN p.name AS n, p.trust AS t"
+            .to_string()
+            .fit(),
+        params.clone(),
+    ) {
+        if !rows.is_empty() {
+            best = best.max(1);
+            for r in rows.iter() {
+                if let Some(entries) = extract_assoc_entries(r) {
+                    if let Some(t) = extract_numeric_field(&entries, "t") {
+                        best = best.max(t);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(Item::List(rows)) = kcats_db::cypher(
+        "MATCH (s:SubverseIdentity) WHERE s.address = $aid OR s.display_name = $name RETURN s.trust AS t"
+            .to_string()
+            .fit(),
+        params.clone(),
+    ) {
+        for r in rows.iter() {
+            if let Some(entries) = extract_assoc_entries(r) {
+                if let Some(t) = extract_numeric_field(&entries, "t") {
+                    best = best.max(t);
+                }
+            }
+        }
+    }
+
+    if let Ok(Item::List(rows)) = kcats_db::cypher(
+        "MATCH ()-[r:trusts|knows]->(x) WHERE x.name = $name OR x.address = $aid OR x.id = $aid RETURN r.trust AS t, r.weight AS w"
+            .to_string()
+            .fit(),
+        params,
+    ) {
+        if !rows.is_empty() {
+            best = best.max(1);
+            for r in rows.iter() {
+                if let Some(entries) = extract_assoc_entries(r) {
+                    if let Some(t) = extract_numeric_field(&entries, "t") {
+                        best = best.max(t);
+                    }
+                    if let Some(w) = extract_numeric_field(&entries, "w") {
+                        best = best.max(w);
+                    }
+                }
+            }
+        }
+    }
+
+    best
+}
+
+fn build_mentions_list(identity: &PublicIdentity) -> Item {
+    let mut seen: Vec<String> = Vec::new();
+    let mut push_unique = |cand: &str| {
+        let clean = cand.trim();
+        if !clean.is_empty() && !seen.iter().any(|x| x.eq_ignore_ascii_case(clean)) {
+            seen.push(clean.to_string());
+        }
+    };
+    push_unique(&identity.display_name);
+    if let Some(first_word) = identity.display_name.split_whitespace().next() {
+        push_unique(first_word);
+    }
+    push_unique(&identity.handle);
+    if let Some(stripped) = identity.handle.strip_prefix('@') {
+        push_unique(stripped);
+    }
+    List::derive_iter(seen.into_iter().map(|s| -> Item { s.fit() })).fit()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_notify_predicate_sync(
+    db_path: &Path,
+    notify_dict: &Dictionary,
+    identity: &PublicIdentity,
+    weave_id: &str,
+    weave_title: &str,
+    category: WeaveCategory,
+    is_anonymous: bool,
+    predicate_src: &str,
+    item: &Item,
+    net: &HostNetworkState,
+    power: &HostPowerState,
+) -> Result<Option<(Option<String>, Option<String>, bool)>, String> {
+    let (_canon, pred_item) = parse_notify_predicate_quotation(predicate_src)?;
+    let item_entries = extract_assoc_entries(item);
+    let author_id = item_entries
+        .as_ref()
+        .and_then(|e| e.get("author_id").and_then(item_as_str))
+        .unwrap_or_default();
+    let author_name = item_entries
+        .as_ref()
+        .and_then(|e| {
+            e.get("author_name")
+                .or_else(|| e.get("author"))
+                .or_else(|| e.get("sender"))
+                .and_then(item_as_str)
+        })
+        .unwrap_or_default();
+
+    let _db_guard = DB_EVAL_LOCK.lock().unwrap();
+    std::env::set_var("KCATS_DB", db_path);
+
+    let sender_trust = resolve_sender_trust_locked_db(&author_id, &author_name);
+    let ctx = assoc::Association::derive_iter([
+        (fit!("weave_id"), weave_id.to_string().fit()),
+        (fit!("title"), weave_title.to_string().fit()),
+        (fit!("category"), category_key(category).to_string().fit()),
+        (fit!("anonymous?"), is_anonymous.fit()),
+        (fit!("mentions"), build_mentions_list(identity)),
+        (fit!("my_address"), identity.address.clone().fit()),
+        (fit!("sender_trust"), Item::Int(sender_trust)),
+        (fit!("network"), to_net_snapshot(net).to_item()),
+        (fit!("power"), to_power_snapshot(power).to_item()),
+    ])
+    .fit();
+
+    let mut env = Environment {
+        stack: Default::default(),
+        program: Default::default(),
+        dictionary: notify_dict.clone(),
+    };
+    env.stack.push_front(ctx);
+    env.stack.push_front(item.clone());
+    env.stack.push_front(pred_item);
+    serialize::parse_input(&mut env, "▶️".to_string()).map_err(|e| format!("{e:?}"))?;
+
+    let done = block_on_tokio(axiom::eval_with_limit(env, NOTIFY_STEP_LIMIT))
+        .map_err(|e| format!("{e:?}"))?;
+
+    let Some(tos) = done.stack.front() else {
+        return Ok(None);
+    };
+    if let Item::Error(err) = tos {
+        return Err(format!("{err:?}"));
+    }
+    if !axiom::is_truthy(tos) {
+        return Ok(None);
+    }
+    if let Some(entries) = extract_assoc_entries(tos) {
+        let is_notif = entries
+            .get("type")
+            .and_then(item_as_str)
+            .map(|t| t.eq_ignore_ascii_case("notification"))
+            .unwrap_or(false);
+        if is_notif {
+            let title_opt = entries
+                .get("title")
+                .and_then(item_as_str)
+                .filter(|s| !s.trim().is_empty());
+            let body_opt = entries
+                .get("body")
+                .and_then(item_as_str)
+                .filter(|s| !s.trim().is_empty());
+            let urgent = entries
+                .get("urgent?")
+                .map(mapper::item_as_bool)
+                .unwrap_or(false);
+            return Ok(Some((title_opt, body_opt, urgent)));
+        }
+    }
+    Ok(Some((None, None, false)))
+}
+
+fn message_body_for_notification(db_path: &Path, item: &Item) -> String {
+    if let Some(entries) = extract_assoc_entries(item) {
+        let is_msg = entries
+            .get("type")
+            .and_then(item_as_str)
+            .map(|t| t.eq_ignore_ascii_case("message") || t.eq_ignore_ascii_case("chatmessage"))
+            .unwrap_or(false);
+        if is_msg {
+            if let Some(content) = entries.get("content") {
+                return preview_summary_for_item(db_path, content);
+            }
+        }
+    }
+    preview_summary_for_item(db_path, item)
+}
+
+fn maybe_evaluate_and_emit_notification(
+    node: &SubverseNode,
+    weave_id: &str,
+    item: &Item,
+    default_body: &str,
+    timestamp_ms: i64,
+) {
+    let snapshot = {
+        let guard = node.inner.lock().unwrap();
+        if guard.active_foreground_weave.as_deref() == Some(weave_id) {
+            return;
+        }
+        let Some(w) = guard.weaves.get(weave_id) else {
+            return;
+        };
+        if w.category == WeaveCategory::Workspace {
+            return;
+        }
+        let entries_opt = extract_assoc_entries(item);
+        let author_id = entries_opt
+            .as_ref()
+            .and_then(|e| e.get("author_id").and_then(item_as_str))
+            .unwrap_or_default();
+        if !author_id.is_empty() && local_identity_list(&guard).contains(&author_id) {
+            return;
+        }
+        let eff = effective_notify_predicate_for_weave(w, &guard.category_defaults);
+        if is_predicate_trivially_silent(&eff) {
+            return;
+        }
+        let sender_name = entries_opt.as_ref().and_then(|e| {
+            e.get("author_name")
+                .or_else(|| e.get("author"))
+                .or_else(|| e.get("sender"))
+                .and_then(item_as_str)
+                .filter(|s| !s.trim().is_empty())
+        });
+        (
+            guard.notify_dict.clone(),
+            guard.public_identity.clone(),
+            w.summary.title.clone(),
+            w.summary.avatar_glyph.clone(),
+            w.category,
+            w.summary.is_anonymous,
+            eff,
+            sender_name,
+        )
+    };
+
+    let (
+        notify_dict,
+        identity,
+        weave_title,
+        avatar_glyph,
+        category,
+        is_anonymous,
+        effective_pred,
+        sender_name,
+    ) = snapshot;
+
+    let net = node.host.network_state();
+    let pow = node.host.power_state();
+    let res = eval_notify_predicate_sync(
+        &node.db_path,
+        &notify_dict,
+        &identity,
+        weave_id,
+        &weave_title,
+        category,
+        is_anonymous,
+        &effective_pred,
+        item,
+        &net,
+        &pow,
+    );
+
+    match res {
+        Ok(Some((title_opt, body_opt, urgent))) => {
+            {
+                let mut guard = node.inner.lock().unwrap();
+                if let Some(w) = guard.weaves.get_mut(weave_id) {
+                    w.last_notify_error = None;
+                }
+                guard.total_notifications_emitted += 1;
+            }
+            let title = title_opt.unwrap_or_else(|| match (&sender_name, category) {
+                (Some(s), WeaveCategory::Group) => format!("{s} in {weave_title}"),
+                _ => weave_title.clone(),
+            });
+            let body = body_opt.unwrap_or_else(|| default_body.to_string());
+            node.host.on_event(NodeEvent::Notify {
+                notification: NotificationPayload {
+                    weave_id: weave_id.to_string(),
+                    weave_title,
+                    avatar_glyph,
+                    category,
+                    sender_name,
+                    title,
+                    body,
+                    urgent,
+                    timestamp_ms,
+                },
+            });
+        }
+        Ok(None) => {
+            let mut guard = node.inner.lock().unwrap();
+            if let Some(w) = guard.weaves.get_mut(weave_id) {
+                w.last_notify_error = None;
+            }
+        }
+        Err(err_msg) => {
+            let changed = {
+                let mut guard = node.inner.lock().unwrap();
+                if let Some(w) = guard.weaves.get_mut(weave_id) {
+                    let prev = w.last_notify_error.as_deref() != Some(err_msg.as_str());
+                    w.last_notify_error = Some(err_msg);
+                    prev
+                } else {
+                    false
+                }
+            };
+            if changed {
+                node.host.on_event(NodeEvent::WeaveUpdated {
+                    weave_id: weave_id.to_string(),
+                });
+            }
+        }
+    }
 }
 
 fn peer_card_dht_key(peer_id: &str) -> Vec<u8> {
@@ -1404,6 +2004,7 @@ fn build_weave_spec_item(
     input_caps: &[StreamReadCap],
     output_caps: &[StreamWriteCap],
     program_item: Option<&Item>,
+    explicit_notify_policy: Option<&str>,
 ) -> Item {
     let inputs_list: List = input_caps.iter().map(StreamReadCap::to_item).collect();
     let outputs_list: List = output_caps.iter().map(StreamWriteCap::to_write_item).collect();
@@ -1439,6 +2040,9 @@ fn build_weave_spec_item(
     if let Some(pk) = peer_author_pk {
         pairs.push((fit!("peer_author_pk"), pk.to_vec().fit()));
     }
+    if let Some(np) = explicit_notify_policy {
+        pairs.push((fit!("notify_policy"), np.to_string().fit()));
+    }
     assoc::Association::derive_iter(pairs).fit()
 }
 
@@ -1453,6 +2057,7 @@ fn build_weave_spec_from_instance(w: &WeaveInstance) -> Item {
         &w.input_caps,
         &w.output_caps,
         w.program_item.as_ref(),
+        w.explicit_notify_policy.as_deref(),
     )
 }
 
@@ -1627,6 +2232,22 @@ fn hydrate_weave_inputs_sync(db_path: &Path, w: &mut WeaveInstance) -> Vec<(Stre
         }
         let _ = register_read_cap_in_store(db_path, &cap);
         let (items, frontier) = read_stream_with_frontier(db_path, &cap.stream_id);
+        if frontier > 0 {
+            if let Ok(shared) = kcats_db::open_shared_store(db_path) {
+                if let Ok(store_guard) = shared.lock() {
+                    let cur = store_guard
+                        .get_cursor(NOTIFY_CURSOR_CONSUMER, &cap.stream_id)
+                        .unwrap_or(0);
+                    if frontier > cur {
+                        let _ = store_guard.set_cursor(
+                            NOTIFY_CURSOR_CONSUMER,
+                            &cap.stream_id,
+                            frontier,
+                        );
+                    }
+                }
+            }
+        }
         for (idx, item) in items.iter().enumerate() {
             if let Some((msg_id, sent_at, msg_item)) =
                 parse_message_from_stream_item(item, &cap.stream_id, idx)
@@ -1668,44 +2289,51 @@ fn seed_demo_weaves(
     let base_ts = now_epoch_ms();
 
     if !guard.weaves.contains_key("workspace") {
-        guard.weaves.insert(
-            "workspace".to_string(),
-            WeaveInstance {
-                summary: WeaveSummary {
-                    weave_id: "workspace".to_string(),
-                    title: "Personal Workspace".to_string(),
-                    avatar_glyph: "🗂️".to_string(),
-                    has_local_input: false,
-                    is_anonymous: false,
-                    provenance: "Private kcats REPL over local subverse.db (schemas loaded)".to_string(),
-                    preview: "Try: schemas, vault, photos, contacts, peers".to_string(),
-                    source_count: 1,
-                    output_count: 0,
-                    is_running: false,
-                },
-                kind: WeaveKind::LocalDemo,
-                room_id: None,
-                peer_root: None,
-                peer_dh_pub: None,
-                peer_author_pk: None,
-                input_caps: Vec::new(),
-                output_caps: Vec::new(),
-                watched_inputs: HashMap::new(),
-                seen_msg_ids: HashSet::new(),
-                program_item: None,
-                program_source: None,
-                items: vec![WeaveRecord {
-                    id: "w_0".to_string(),
-                    sent_at: base_ts - 200_000,
-                    item: "REPL over subverse.db (schemas loaded). Try `schemas`, `vault`, `photos`, `contacts`, `peers`, or share photos/contacts from Android!"
-                        .to_string()
-                        .fit(),
-                }],
-                local_input_pipe: None,
-                local_input_rx: None,
-                task_handle: None,
+        let mut workspace = WeaveInstance {
+            summary: WeaveSummary {
+                weave_id: "workspace".to_string(),
+                title: "Personal Workspace".to_string(),
+                avatar_glyph: "🗂️".to_string(),
+                has_local_input: false,
+                is_anonymous: false,
+                provenance: "Private kcats REPL over local subverse.db (schemas loaded)".to_string(),
+                preview: "Try: schemas, vault, photos, contacts, peers".to_string(),
+                source_count: 1,
+                output_count: 0,
+                is_running: false,
+                category: WeaveCategory::Workspace,
+                notify_predicate: "[silent]".to_string(),
+                notify_inherited: false,
+                is_muted: true,
+                last_notify_error: None,
             },
-        );
+            kind: WeaveKind::LocalDemo,
+            category: WeaveCategory::Workspace,
+            explicit_notify_policy: Some("[silent]".to_string()),
+            last_notify_error: None,
+            room_id: None,
+            peer_root: None,
+            peer_dh_pub: None,
+            peer_author_pk: None,
+            input_caps: Vec::new(),
+            output_caps: Vec::new(),
+            watched_inputs: HashMap::new(),
+            seen_msg_ids: HashSet::new(),
+            program_item: None,
+            program_source: None,
+            items: vec![WeaveRecord {
+                id: "w_0".to_string(),
+                sent_at: base_ts - 200_000,
+                item: "REPL over subverse.db (schemas loaded). Try `schemas`, `vault`, `photos`, `contacts`, `peers`, or share photos/contacts from Android!"
+                    .to_string()
+                    .fit(),
+            }],
+            local_input_pipe: None,
+            local_input_rx: None,
+            task_handle: None,
+        };
+        sync_weave_notify_summary(&mut workspace, &guard.category_defaults);
+        guard.weaves.insert("workspace".to_string(), workspace);
         guard.weave_order.insert(0, "workspace".to_string());
     }
 
@@ -1714,6 +2342,7 @@ fn seed_demo_weaves(
         let _ = register_write_cap_in_store(db_path, &my_party_cap);
         let (party_pipe, party_rx) = Handoff::unbounded_sink();
         guard.handoff_labels.insert(party_pipe.id, "Saturday Party".to_string());
+        let party_policy = guard.persisted_weave_policies.get("party").cloned();
         let mut party = WeaveInstance {
             summary: WeaveSummary {
                 weave_id: "party".to_string(),
@@ -1726,8 +2355,16 @@ fn seed_demo_weaves(
                 source_count: 1,
                 output_count: 1,
                 is_running: true,
+                category: WeaveCategory::Group,
+                notify_predicate: "[all]".to_string(),
+                notify_inherited: true,
+                is_muted: false,
+                last_notify_error: None,
             },
             kind: WeaveKind::Group,
+            category: WeaveCategory::Group,
+            explicit_notify_policy: party_policy,
+            last_notify_error: None,
             room_id: Some("party".to_string()),
             peer_root: None,
             peer_dh_pub: None,
@@ -1774,6 +2411,7 @@ fn seed_demo_weaves(
         for (cap, frontier) in hydrate_weave_inputs_sync(db_path, &mut party) {
             to_watch.push(("party".to_string(), cap, frontier));
         }
+        sync_weave_notify_summary(&mut party, &guard.category_defaults);
         guard.weaves.insert("party".to_string(), party);
         if !guard.weave_order.contains(&"party".to_string()) {
             let pos = if guard.weave_order.first().map(String::as_str) == Some("workspace") {
@@ -1792,59 +2430,67 @@ fn seed_demo_weaves(
         );
         let (llm_pipe, llm_rx) = Handoff::unbounded_sink();
         guard.handoff_labels.insert(llm_pipe.id, "Local Assistant".to_string());
-        guard.weaves.insert(
-            "llm".to_string(),
-            WeaveInstance {
-                summary: WeaveSummary {
-                    weave_id: "llm".to_string(),
-                    title: "Local Assistant".to_string(),
-                    avatar_glyph: "🤖".to_string(),
-                    has_local_input: true,
-                    is_anonymous: false,
-                    provenance: "Local Hub Agent · Translates English to kcats".to_string(),
-                    preview: "Ask me to write a query or filter quotation".to_string(),
-                    source_count: 1,
-                    output_count: 1,
-                    is_running: true,
-                },
-                kind: WeaveKind::LocalDemo,
-                room_id: None,
-                peer_root: None,
-                peer_dh_pub: None,
-                peer_author_pk: None,
-                input_caps: Vec::new(),
-                output_caps: Vec::new(),
-                watched_inputs: HashMap::new(),
-                seen_msg_ids: HashSet::new(),
-                program_item: None,
-                program_source: Some(
-                    ";; Local Assistant weave\n;; local-input -> query quotation suggestions -> display"
-                        .to_string(),
-                ),
-                items: vec![
-                    WeaveRecord {
-                        id: "l_1".to_string(),
-                        sent_at: base_ts - 90_000,
-                        item: make_message_item(
-                            "agent_llm",
-                            "Assistant",
-                            base_ts - 90_000,
-                            "Ask for a query, tap + to push the quotation onto your stack, then tap ▶️."
-                                .to_string()
-                                .fit(),
-                        ),
-                    },
-                    WeaveRecord {
-                        id: "l_2".to_string(),
-                        sent_at: base_ts - 85_000,
-                        item: make_message_item("agent_llm", "Assistant", base_ts - 85_000, llm_prog),
-                    },
-                ],
-                local_input_pipe: Some(llm_pipe),
-                local_input_rx: Some(llm_rx),
-                task_handle: None,
+        let llm_policy = guard.persisted_weave_policies.get("llm").cloned();
+        let mut llm = WeaveInstance {
+            summary: WeaveSummary {
+                weave_id: "llm".to_string(),
+                title: "Local Assistant".to_string(),
+                avatar_glyph: "🤖".to_string(),
+                has_local_input: true,
+                is_anonymous: false,
+                provenance: "Local Hub Agent · Translates English to kcats".to_string(),
+                preview: "Ask me to write a query or filter quotation".to_string(),
+                source_count: 1,
+                output_count: 1,
+                is_running: true,
+                category: WeaveCategory::Agent,
+                notify_predicate: "[all]".to_string(),
+                notify_inherited: true,
+                is_muted: false,
+                last_notify_error: None,
             },
-        );
+            kind: WeaveKind::LocalDemo,
+            category: WeaveCategory::Agent,
+            explicit_notify_policy: llm_policy,
+            last_notify_error: None,
+            room_id: None,
+            peer_root: None,
+            peer_dh_pub: None,
+            peer_author_pk: None,
+            input_caps: Vec::new(),
+            output_caps: Vec::new(),
+            watched_inputs: HashMap::new(),
+            seen_msg_ids: HashSet::new(),
+            program_item: None,
+            program_source: Some(
+                ";; Local Assistant weave\n;; local-input -> query quotation suggestions -> display"
+                    .to_string(),
+            ),
+            items: vec![
+                WeaveRecord {
+                    id: "l_1".to_string(),
+                    sent_at: base_ts - 90_000,
+                    item: make_message_item(
+                        "agent_llm",
+                        "Assistant",
+                        base_ts - 90_000,
+                        "Ask for a query, tap + to push the quotation onto your stack, then tap ▶️."
+                            .to_string()
+                            .fit(),
+                    ),
+                },
+                WeaveRecord {
+                    id: "l_2".to_string(),
+                    sent_at: base_ts - 85_000,
+                    item: make_message_item("agent_llm", "Assistant", base_ts - 85_000, llm_prog),
+                },
+            ],
+            local_input_pipe: Some(llm_pipe),
+            local_input_rx: Some(llm_rx),
+            task_handle: None,
+        };
+        sync_weave_notify_summary(&mut llm, &guard.category_defaults);
+        guard.weaves.insert("llm".to_string(), llm);
         guard.weave_order.push("llm".to_string());
     }
 
@@ -1878,64 +2524,72 @@ fn seed_demo_weaves(
 
         let (shoes_pipe, shoes_rx) = Handoff::unbounded_sink();
         guard.handoff_labels.insert(shoes_pipe.id, "Joe's Shoes".to_string());
-        guard.weaves.insert(
-            "shoes".to_string(),
-            WeaveInstance {
-                summary: WeaveSummary {
-                    weave_id: "shoes".to_string(),
-                    title: "Joe's Shoes".to_string(),
-                    avatar_glyph: "👞".to_string(),
-                    has_local_input: true,
-                    is_anonymous: true,
-                    provenance: "Introduced by Alice Smith".to_string(),
-                    preview: "Men's dress shoes catalog · Size 10".to_string(),
-                    source_count: 2,
-                    output_count: 1,
-                    is_running: true,
-                },
-                kind: WeaveKind::LocalDemo,
-                room_id: None,
-                peer_root: None,
-                peer_dh_pub: None,
-                peer_author_pk: None,
-                input_caps: Vec::new(),
-                output_caps: Vec::new(),
-                watched_inputs: HashMap::new(),
-                seen_msg_ids: HashSet::new(),
-                program_item: None,
-                program_source: Some(
-                    ";; Merchant catalog weave\n;; inputs: [my_stream merchant_catalog]\n;; local-input: enabled"
-                        .to_string(),
-                ),
-                items: vec![
-                    WeaveRecord {
-                        id: "s_1".to_string(),
-                        sent_at: base_ts - 50_000,
-                        item: make_message_item(
-                            &keys.root_address,
-                            "You",
-                            base_ts - 50_000,
-                            "Hi, I'm looking for men's dress shoes size 10"
-                                .to_string()
-                                .fit(),
-                        ),
-                    },
-                    WeaveRecord {
-                        id: "s_2".to_string(),
-                        sent_at: base_ts - 40_000,
-                        item: make_message_item(
-                            "merchant_shoes",
-                            "Joe's Shoes",
-                            base_ts - 40_000,
-                            shoe_catalog,
-                        ),
-                    },
-                ],
-                local_input_pipe: Some(shoes_pipe),
-                local_input_rx: Some(shoes_rx),
-                task_handle: None,
+        let shoes_policy = guard.persisted_weave_policies.get("shoes").cloned();
+        let mut shoes = WeaveInstance {
+            summary: WeaveSummary {
+                weave_id: "shoes".to_string(),
+                title: "Joe's Shoes".to_string(),
+                avatar_glyph: "👞".to_string(),
+                has_local_input: true,
+                is_anonymous: true,
+                provenance: "Introduced by Alice Smith".to_string(),
+                preview: "Men's dress shoes catalog · Size 10".to_string(),
+                source_count: 2,
+                output_count: 1,
+                is_running: true,
+                category: WeaveCategory::Merchant,
+                notify_predicate: "[all]".to_string(),
+                notify_inherited: true,
+                is_muted: false,
+                last_notify_error: None,
             },
-        );
+            kind: WeaveKind::LocalDemo,
+            category: WeaveCategory::Merchant,
+            explicit_notify_policy: shoes_policy,
+            last_notify_error: None,
+            room_id: None,
+            peer_root: None,
+            peer_dh_pub: None,
+            peer_author_pk: None,
+            input_caps: Vec::new(),
+            output_caps: Vec::new(),
+            watched_inputs: HashMap::new(),
+            seen_msg_ids: HashSet::new(),
+            program_item: None,
+            program_source: Some(
+                ";; Merchant catalog weave\n;; inputs: [my_stream merchant_catalog]\n;; local-input: enabled"
+                    .to_string(),
+            ),
+            items: vec![
+                WeaveRecord {
+                    id: "s_1".to_string(),
+                    sent_at: base_ts - 50_000,
+                    item: make_message_item(
+                        &keys.root_address,
+                        "You",
+                        base_ts - 50_000,
+                        "Hi, I'm looking for men's dress shoes size 10"
+                            .to_string()
+                            .fit(),
+                    ),
+                },
+                WeaveRecord {
+                    id: "s_2".to_string(),
+                    sent_at: base_ts - 40_000,
+                    item: make_message_item(
+                        "merchant_shoes",
+                        "Joe's Shoes",
+                        base_ts - 40_000,
+                        shoe_catalog,
+                    ),
+                },
+            ],
+            local_input_pipe: Some(shoes_pipe),
+            local_input_rx: Some(shoes_rx),
+            task_handle: None,
+        };
+        sync_weave_notify_summary(&mut shoes, &guard.category_defaults);
+        guard.weaves.insert("shoes".to_string(), shoes);
         guard.weave_order.push("shoes".to_string());
     }
 
@@ -2122,6 +2776,17 @@ fn launch_custom_weave_instance(
         .cloned()
         .filter(|p| matches!(p, Item::Program(_) | Item::List(_)))
         .ok_or_else(|| "new-weave spec requires a [program [ ... ]] quotation".to_string())?;
+    let explicit_notify = if let Some(raw_notify) = spec.get("notify") {
+        let raw_src = item_to_predicate_source(raw_notify);
+        let (canon, _) = parse_notify_predicate_quotation(&raw_src)?;
+        Some(canon)
+    } else if let Some(np_str) = spec.get("notify_policy").and_then(item_as_str) {
+        parse_notify_predicate_quotation(&np_str)
+            .ok()
+            .map(|(c, _)| c)
+    } else {
+        None
+    };
     let program_source = raw_prog.emit();
     let resolved_prog = resolve_embedded_weave_pipes(weaves, raw_prog.clone())?;
 
@@ -2288,8 +2953,16 @@ fn launch_custom_weave_instance(
             source_count,
             output_count,
             is_running: true,
+            category: WeaveCategory::Custom,
+            notify_predicate: "[silent]".to_string(),
+            notify_inherited: explicit_notify.is_none(),
+            is_muted: explicit_notify.as_deref().is_none_or(is_predicate_trivially_silent),
+            last_notify_error: None,
         },
         kind: WeaveKind::Custom,
+        category: WeaveCategory::Custom,
+        explicit_notify_policy: explicit_notify,
+        last_notify_error: None,
         room_id: None,
         peer_root: None,
         peer_dh_pub: None,
@@ -2466,7 +3139,11 @@ fn apply_persisted_weave_item(
             spec_item,
         );
         guard.handoff_labels = labels_clone;
-        if let Ok((inst, display_rx)) = res {
+        if let Ok((mut inst, display_rx)) = res {
+            if inst.explicit_notify_policy.is_none() {
+                inst.explicit_notify_policy = guard.persisted_weave_policies.get(&wid).cloned();
+            }
+            sync_weave_notify_summary(&mut inst, &guard.category_defaults);
             if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
                 ah.abort();
             }
@@ -2495,6 +3172,18 @@ fn apply_persisted_weave_item(
         .filter_map(StreamWriteCap::from_item)
         .collect();
     let prog_item = entries.get("program").cloned();
+    let cat = category_for_weave(&wid, kind);
+    let spec_policy = entries
+        .get("notify_policy")
+        .and_then(item_as_str)
+        .and_then(|s| parse_notify_predicate_quotation(&s).ok().map(|(c, _)| c));
+    let persisted_policy = guard.persisted_weave_policies.get(&wid).cloned();
+    let effective_explicit_policy = if cat == WeaveCategory::Workspace {
+        Some("[silent]".to_string())
+    } else {
+        persisted_policy.or(spec_policy)
+    };
+    let cat_defaults_copy = guard.category_defaults.clone();
 
     if let Some(existing) = guard.weaves.get_mut(&wid) {
         existing.summary.title = title;
@@ -2502,6 +3191,10 @@ fn apply_persisted_weave_item(
         existing.summary.has_local_input = has_local_input;
         existing.summary.is_anonymous = is_anonymous;
         existing.summary.provenance = provenance;
+        existing.category = cat;
+        if let Some(p) = effective_explicit_policy {
+            existing.explicit_notify_policy = Some(p);
+        }
         existing.room_id = room_id;
         existing.peer_root = peer_root;
         existing.peer_dh_pub = peer_dh_pub;
@@ -2516,6 +3209,7 @@ fn apply_persisted_weave_item(
                 existing.output_caps.push(ocap);
             }
         }
+        sync_weave_notify_summary(existing, &cat_defaults_copy);
         let watchers: Vec<(String, StreamReadCap, u64)> =
             hydrate_weave_inputs_sync(db_path, existing)
                 .into_iter()
@@ -2542,8 +3236,16 @@ fn apply_persisted_weave_item(
             source_count: input_caps.len().max(1) as u32,
             output_count: output_caps.len().max(1) as u32,
             is_running: true,
+            category: cat,
+            notify_predicate: default_predicate_for_category(cat).to_string(),
+            notify_inherited: true,
+            is_muted: cat == WeaveCategory::Workspace || cat == WeaveCategory::Custom,
+            last_notify_error: None,
         },
         kind,
+        category: cat,
+        explicit_notify_policy: effective_explicit_policy,
+        last_notify_error: None,
         room_id,
         peer_root,
         peer_dh_pub,
@@ -2559,6 +3261,7 @@ fn apply_persisted_weave_item(
         local_input_rx: Some(rx),
         task_handle: None,
     };
+    sync_weave_notify_summary(&mut inst, &cat_defaults_copy);
     let watchers: Vec<(String, StreamReadCap, u64)> = hydrate_weave_inputs_sync(db_path, &mut inst)
         .into_iter()
         .map(|(c, f)| (wid.clone(), c, f))
@@ -2727,8 +3430,10 @@ impl SubverseNode {
         )
         .ok();
 
-        // Install Subverse kcats words
+        // Install Subverse kcats words + Notification Policy Sandbox Dictionary
         let env = install_subverse_module(Environment::default(), &peer_assoc, &keys.dh_assoc);
+        let notify_dict = build_notify_dictionary(&env);
+        let (category_defaults, persisted_weave_policies) = load_notify_prefs(&host);
 
         if seed_demos {
             seed_demo_images_if_empty(&db_path_buf, &env, &peer_assoc, media_index_pipe.as_ref());
@@ -2740,6 +3445,7 @@ impl SubverseNode {
 
         let mut inner = SessionInner {
             env,
+            notify_dict,
             peer_assoc: peer_assoc.clone(),
             peer_id,
             device_name: clean_dev_name,
@@ -2764,6 +3470,10 @@ impl SubverseNode {
             handles: HashMap::new(),
             next_handle_seq: 1,
             next_msg_seq: 100,
+            category_defaults,
+            persisted_weave_policies,
+            active_foreground_weave: None,
+            total_notifications_emitted: 0,
             self_ref: None,
         };
 
@@ -3315,15 +4025,298 @@ impl SubverseNode {
             .weave_order
             .iter()
             .filter_map(|id| {
-                guard.weaves.get(id).map(|w| {
-                    let mut s = w.summary.clone();
-                    if let Some(Item::Task(ref t)) = w.task_handle {
-                        s.is_running = t.status_str() == "running";
-                    }
-                    s
-                })
+                guard
+                    .weaves
+                    .get(id)
+                    .map(|w| build_weave_summary(w, &guard.category_defaults))
             })
             .collect()
+    }
+
+    pub fn set_active_foreground_weave(&self, weave_id: Option<String>) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.active_foreground_weave = weave_id.filter(|s| !s.trim().is_empty());
+    }
+
+    pub fn set_weave_notify_policy(
+        &self,
+        weave_id: String,
+        predicate: Option<String>,
+    ) -> EvalOutcome {
+        let parsed_opt = match predicate {
+            Some(ref raw) => match parse_notify_predicate_quotation(raw) {
+                Ok((canon, _)) => Some(canon),
+                Err(msg) => {
+                    let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(msg),
+                        stack_depth: depth,
+                    };
+                }
+            },
+            None => None,
+        };
+
+        let (peer_assoc, w_writes, prefs_bytes, depth, err_opt) = {
+            let mut guard = self.inner.lock().unwrap();
+            let depth = guard.env.stack.len() as u32;
+            let cat_defaults = guard.category_defaults.clone();
+            let mut writes = Vec::new();
+            let peer_assoc = guard.peer_assoc.clone();
+            enum PolicyUpdate {
+                NotFound,
+                WorkspaceFixed,
+                Updated,
+            }
+            let status = match guard.weaves.get_mut(&weave_id) {
+                None => PolicyUpdate::NotFound,
+                Some(w) if w.category == WeaveCategory::Workspace => PolicyUpdate::WorkspaceFixed,
+                Some(w) => {
+                    w.explicit_notify_policy = parsed_opt.clone();
+                    w.last_notify_error = None;
+                    sync_weave_notify_summary(w, &cat_defaults);
+                    PolicyUpdate::Updated
+                }
+            };
+            match status {
+                PolicyUpdate::NotFound => (
+                    peer_assoc,
+                    writes,
+                    None,
+                    depth,
+                    Some(format!("Unknown weave \"{weave_id}\"")),
+                ),
+                PolicyUpdate::WorkspaceFixed => (
+                    peer_assoc,
+                    writes,
+                    None,
+                    depth,
+                    Some("Personal Workspace notifications are always silent.".to_string()),
+                ),
+                PolicyUpdate::Updated => {
+                    let action_src = if let Some(ref canon) = parsed_opt {
+                        guard
+                            .persisted_weave_policies
+                            .insert(weave_id.clone(), canon.clone());
+                        format!("\"{weave_id}\" {canon} notify-when")
+                    } else {
+                        guard.persisted_weave_policies.remove(&weave_id);
+                        format!("\"{weave_id}\" reset-notify")
+                    };
+                    guard.history.push(HistoryEntry {
+                        action_label: if parsed_opt.is_some() {
+                            format!("Updated notification policy for {weave_id}")
+                        } else {
+                            format!("Reset notification policy for {weave_id}")
+                        },
+                        kcats_source: action_src,
+                    });
+                    queue_weave_persist(&self.keys, &mut guard, &weave_id, &mut writes);
+                    (
+                        peer_assoc,
+                        writes,
+                        serialize_notify_prefs_bytes(&guard),
+                        depth,
+                        None,
+                    )
+                }
+            }
+        };
+
+        if let Some(msg) = err_opt {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some(msg),
+                stack_depth: depth,
+            };
+        }
+        flush_pending_writes_sync(&peer_assoc, w_writes);
+        if let Some(bytes) = prefs_bytes {
+            let _ = self.host.secure_set(NOTIFY_PREFS_KEY.to_string(), bytes);
+        }
+        self.host.on_event(NodeEvent::WeaveUpdated { weave_id });
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn category_notify_default(&self, category: WeaveCategory) -> String {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .category_defaults
+            .get(&category)
+            .cloned()
+            .unwrap_or_else(|| default_predicate_for_category(category).to_string())
+    }
+
+    pub fn set_category_notify_default(
+        &self,
+        category: WeaveCategory,
+        predicate: String,
+    ) -> EvalOutcome {
+        if category == WeaveCategory::Workspace {
+            let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("Personal Workspace notifications are always silent.".to_string()),
+                stack_depth: depth,
+            };
+        }
+        let canon = match parse_notify_predicate_quotation(&predicate) {
+            Ok((c, _)) => c,
+            Err(msg) => {
+                let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                };
+            }
+        };
+
+        let (prefs_bytes, touched_weaves, depth) = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.category_defaults.insert(category, canon.clone());
+            let defaults_copy = guard.category_defaults.clone();
+            let mut touched = Vec::new();
+            for (wid, w) in guard.weaves.iter_mut() {
+                if w.category == category && w.explicit_notify_policy.is_none() {
+                    w.last_notify_error = None;
+                    sync_weave_notify_summary(w, &defaults_copy);
+                    touched.push(wid.clone());
+                }
+            }
+            guard.history.push(HistoryEntry {
+                action_label: format!("Set {} notification default", category_key(category)),
+                kcats_source: format!("\"{}\" {canon} notify-default", category_key(category)),
+            });
+            let depth = guard.env.stack.len() as u32;
+            (serialize_notify_prefs_bytes(&guard), touched, depth)
+        };
+
+        if let Some(bytes) = prefs_bytes {
+            let _ = self.host.secure_set(NOTIFY_PREFS_KEY.to_string(), bytes);
+        }
+        for wid in touched_weaves {
+            self.host
+                .on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+        }
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn test_weave_notify_policy(
+        &self,
+        weave_id: String,
+        predicate: String,
+    ) -> NotifyTestReport {
+        let canonical = match parse_notify_predicate_quotation(&predicate) {
+            Ok((c, _)) => c,
+            Err(msg) => {
+                return NotifyTestReport {
+                    valid: false,
+                    canonical_predicate: predicate,
+                    matched_count: 0,
+                    total_tested: 0,
+                    error_message: Some(msg),
+                };
+            }
+        };
+
+        let (notify_dict, identity, title, category, is_anon, sample_items) = {
+            let guard = self.inner.lock().unwrap();
+            let local_ids = local_identity_list(&guard);
+            let Some(w) = guard.weaves.get(&weave_id) else {
+                return NotifyTestReport {
+                    valid: false,
+                    canonical_predicate: canonical,
+                    matched_count: 0,
+                    total_tested: 0,
+                    error_message: Some(format!("Unknown weave \"{weave_id}\"")),
+                };
+            };
+            let mut non_own: Vec<Item> = w
+                .items
+                .iter()
+                .filter(|rec| {
+                    let aid = extract_assoc_entries(&rec.item)
+                        .and_then(|e| e.get("author_id").and_then(item_as_str))
+                        .unwrap_or_default();
+                    aid.is_empty() || !local_ids.contains(&aid)
+                })
+                .map(|rec| rec.item.clone())
+                .collect();
+            if non_own.len() > 20 {
+                non_own = non_own.split_off(non_own.len() - 20);
+            }
+            (
+                guard.notify_dict.clone(),
+                guard.public_identity.clone(),
+                w.summary.title.clone(),
+                w.category,
+                w.summary.is_anonymous,
+                non_own,
+            )
+        };
+
+        let net = self.host.network_state();
+        let pow = self.host.power_state();
+        let total_tested = sample_items.len() as u32;
+        let mut matched_count = 0u32;
+
+        for item in &sample_items {
+            match eval_notify_predicate_sync(
+                &self.db_path,
+                &notify_dict,
+                &identity,
+                &weave_id,
+                &title,
+                category,
+                is_anon,
+                &canonical,
+                item,
+                &net,
+                &pow,
+            ) {
+                Ok(Some(_)) => matched_count += 1,
+                Ok(None) => {}
+                Err(err_msg) => {
+                    return NotifyTestReport {
+                        valid: false,
+                        canonical_predicate: canonical,
+                        matched_count,
+                        total_tested,
+                        error_message: Some(err_msg),
+                    };
+                }
+            }
+        }
+
+        NotifyTestReport {
+            valid: true,
+            canonical_predicate: canonical,
+            matched_count,
+            total_tested,
+            error_message: None,
+        }
+    }
+
+    pub fn sync_once_for_background(&self, wait_ms: u64) -> u32 {
+        let before = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.peer_card_probe_times.clear();
+            guard.total_notifications_emitted
+        };
+        let clamped_ms = wait_ms.clamp(250, 15_000);
+        block_on_tokio(tokio::time::sleep(Duration::from_millis(clamped_ms)));
+        let after = self.inner.lock().unwrap().total_notifications_emitted;
+        after.saturating_sub(before) as u32
     }
 
     pub fn set_persona_anonymous(&self, weave_id: String, anonymous: bool) {
@@ -3464,6 +4457,7 @@ impl SubverseNode {
         let mut new_input_watchers: Vec<(String, StreamReadCap, u64)> = Vec::new();
         let mut new_display_pumps: Vec<(String, flume::Receiver<Item>)> = Vec::new();
         let mut card_update: Option<(Item, Vec<u8>, Item)> = None;
+        let mut notify_prefs_to_save: Option<Vec<u8>> = None;
         let self_weak: Option<Weak<SubverseNode>>;
 
         let outcome = {
@@ -3482,13 +4476,14 @@ impl SubverseNode {
                         kcats_source: trimmed.to_string(),
                     });
 
-                    // Process workspace job/pipe/room/weave/vault sentinels cleanly
+                    // Process workspace job/pipe/room/weave/vault/notify sentinels cleanly
                     match process_workspace_sentinels(&self.db_path, &self.keys, &mut guard) {
                         Ok(s_res) => {
                             updated_weaves.extend(s_res.touched_weaves);
                             new_display_pumps.extend(s_res.display_pumps);
                             new_input_watchers.extend(s_res.new_watchers);
                             stream_writes.extend(s_res.writes);
+                            notify_prefs_to_save = s_res.prefs_bytes;
                             if s_res.card_changed {
                                 card_update = Some((
                                     peer_assoc.clone(),
@@ -3561,6 +4556,10 @@ impl SubverseNode {
 
         let peer_assoc_out = self.inner.lock().unwrap().peer_assoc.clone();
         flush_pending_writes_sync(&peer_assoc_out, stream_writes);
+
+        if let Some(bytes) = notify_prefs_to_save {
+            let _ = self.host.secure_set(NOTIFY_PREFS_KEY.to_string(), bytes);
+        }
 
         if let Some((pa, dkey, citem)) = card_update {
             block_on_tokio(publish_peer_card_async(&pa, dkey, citem));
@@ -4139,13 +5138,35 @@ fn spawn_weave_input_watchers(
                 return;
             };
 
+            let mut notified_cursor: u64 = kcats_db::open_shared_store(&db_path)
+                .ok()
+                .and_then(|s| {
+                    s.lock()
+                        .ok()
+                        .and_then(|g| g.get_cursor(NOTIFY_CURSOR_CONSUMER, &sid_task).ok())
+                })
+                .unwrap_or(0);
             let mut local_seq = from_seq;
             while let Ok(ev_item) = stream_out.receiver.recv_async().await {
                 let seq_idx = local_seq as usize;
+                let cur_seq_u64 = local_seq;
                 local_seq = local_seq.saturating_add(1);
                 let Some(node_live) = weak_w.upgrade() else {
                     return;
                 };
+                let is_unseen = cur_seq_u64 >= notified_cursor;
+                if local_seq > notified_cursor {
+                    notified_cursor = local_seq;
+                    if let Ok(shared) = kcats_db::open_shared_store(&db_path) {
+                        if let Ok(store_guard) = shared.lock() {
+                            let _ = store_guard.set_cursor(
+                                NOTIFY_CURSOR_CONSUMER,
+                                &sid_task,
+                                notified_cursor,
+                            );
+                        }
+                    }
+                }
                 let Some((msg_id, sent_at, msg_item)) =
                     parse_message_from_stream_item(&ev_item, &sid_task, seq_idx)
                 else {
@@ -4169,6 +5190,8 @@ fn spawn_weave_input_watchers(
                         );
                     }
                 }
+                let notif_body = message_body_for_notification(&node_live.db_path, &msg_item);
+                let msg_for_notify = msg_item.clone();
                 let inserted = {
                     let mut g = node_live.inner.lock().unwrap();
                     if let Some(w) = g.weaves.get_mut(&wid_task) {
@@ -4181,6 +5204,20 @@ fn spawn_weave_input_watchers(
                     node_live.host.on_event(NodeEvent::WeaveUpdated {
                         weave_id: wid_task.clone(),
                     });
+                    if is_unseen {
+                        let node_eval = Arc::clone(&node_live);
+                        let wid_eval = wid_task.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            maybe_evaluate_and_emit_notification(
+                                &node_eval,
+                                &wid_eval,
+                                &msg_for_notify,
+                                &notif_body,
+                                sent_at,
+                            );
+                        })
+                        .await;
+                    }
                     for blob_sid in unresolved_blobs {
                         let weak_late = Weak::clone(&weak_w);
                         let db_late = node_live.db_path.clone();
@@ -4923,6 +5960,7 @@ fn ensure_peer_weave_locked(
     let _ = register_read_cap_in_store(db_path, &peer_in_cap);
     let (dm_pipe, dm_rx) = Handoff::unbounded_sink();
     guard.handoff_labels.insert(dm_pipe.id, display_name.clone());
+    let explicit_policy = guard.persisted_weave_policies.get(&weave_id).cloned();
 
     let mut inst = WeaveInstance {
         summary: WeaveSummary {
@@ -4936,8 +5974,16 @@ fn ensure_peer_weave_locked(
             source_count: 2,
             output_count: 1,
             is_running: true,
+            category: WeaveCategory::Dm,
+            notify_predicate: "[all]".to_string(),
+            notify_inherited: true,
+            is_muted: false,
+            last_notify_error: None,
         },
         kind: WeaveKind::Peer,
+        category: WeaveCategory::Dm,
+        explicit_notify_policy: explicit_policy,
+        last_notify_error: None,
         room_id: None,
         peer_root: Some(remote_root_addr.to_string()),
         peer_dh_pub: Some(*remote_dh_pk),
@@ -4956,6 +6002,7 @@ fn ensure_peer_weave_locked(
         local_input_rx: Some(dm_rx),
         task_handle: None,
     };
+    sync_weave_notify_summary(&mut inst, &guard.category_defaults);
     let watchers: Vec<(String, StreamReadCap, u64)> = hydrate_weave_inputs_sync(db_path, &mut inst)
         .into_iter()
         .map(|(c, f)| (weave_id.clone(), c, f))
@@ -5042,6 +6089,7 @@ fn ensure_group_weave_locked(
 
     let (pipe, rx) = Handoff::unbounded_sink();
     guard.handoff_labels.insert(pipe.id, title.clone());
+    let explicit_policy = guard.persisted_weave_policies.get(&weave_id).cloned();
     let mut inst = WeaveInstance {
         summary: WeaveSummary {
             weave_id: weave_id.clone(),
@@ -5054,8 +6102,16 @@ fn ensure_group_weave_locked(
             source_count: input_caps.len() as u32,
             output_count: 1,
             is_running: true,
+            category: WeaveCategory::Group,
+            notify_predicate: "[all]".to_string(),
+            notify_inherited: true,
+            is_muted: false,
+            last_notify_error: None,
         },
         kind: WeaveKind::Group,
+        category: WeaveCategory::Group,
+        explicit_notify_policy: explicit_policy,
+        last_notify_error: None,
         room_id: Some(weave_id.clone()),
         peer_root: None,
         peer_dh_pub: None,
@@ -5074,6 +6130,7 @@ fn ensure_group_weave_locked(
         local_input_rx: Some(rx),
         task_handle: None,
     };
+    sync_weave_notify_summary(&mut inst, &guard.category_defaults);
     let watchers: Vec<(String, StreamReadCap, u64)> = hydrate_weave_inputs_sync(db_path, &mut inst)
         .into_iter()
         .map(|(c, f)| (weave_id.clone(), c, f))
@@ -5089,6 +6146,31 @@ fn ensure_group_weave_locked(
     }
     queue_weave_persist(keys, guard, &weave_id, pending_writes);
     (weave_id, pipe, true, false, watchers)
+}
+
+fn lookup_weave_id_flexible(
+    weaves: &HashMap<String, WeaveInstance>,
+    query: &str,
+) -> Option<String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    if weaves.contains_key(q) {
+        return Some(q.to_string());
+    }
+    let q_low = q.to_lowercase();
+    for (wid, w) in weaves.iter() {
+        if w.summary.title.to_lowercase() == q_low {
+            return Some(wid.clone());
+        }
+    }
+    for (wid, w) in weaves.iter() {
+        if w.summary.title.to_lowercase().contains(&q_low) || wid.to_lowercase().contains(&q_low) {
+            return Some(wid.clone());
+        }
+    }
+    None
 }
 
 fn lookup_weave_pipe_flexible(
@@ -5181,29 +6263,87 @@ fn spawn_weave_display_pump(
     display_rx: flume::Receiver<Item>,
 ) {
     TOKIO_RT.spawn(async move {
+        let display_cursor_key = format!("weave_display:{weave_id}");
+        let mut notified_display_seq: Option<u64> = None;
+        let mut display_seq: u64 = 0;
+
         while let Ok(item) = display_rx.recv_async().await {
             let Some(node) = weak_node.upgrade() else {
                 return;
             };
+            let cur_seq = display_seq;
+            display_seq = display_seq.saturating_add(1);
             let preview_str = preview_summary_for_item(&node.db_path, &item);
-            {
+            let notif_body = message_body_for_notification(&node.db_path, &item);
+            let item_for_notify = item.clone();
+            let sent_at = extract_assoc_entries(&item)
+                .and_then(|e| e.get("sent_at").and_then(mapper::item_as_i64))
+                .unwrap_or_else(now_epoch_ms);
+            let has_stream_inputs = {
                 let mut g = node.inner.lock().unwrap();
                 g.next_msg_seq += 1;
                 let rec_id = format!("wv_{}", g.next_msg_seq);
                 if let Some(w) = g.weaves.get_mut(&weave_id) {
+                    let has_streams = !w.input_caps.is_empty();
                     w.preview_update(&preview_str);
                     w.items.push(WeaveRecord {
                         id: rec_id,
-                        sent_at: now_epoch_ms(),
+                        sent_at,
                         item,
                     });
+                    has_streams
                 } else {
                     return;
                 }
-            }
+            };
             node.host.on_event(NodeEvent::WeaveUpdated {
                 weave_id: weave_id.clone(),
             });
+
+            let should_notify = if has_stream_inputs {
+                let prev = *notified_display_seq.get_or_insert_with(|| {
+                    kcats_db::open_shared_store(&node.db_path)
+                        .ok()
+                        .and_then(|s| {
+                            s.lock()
+                                .ok()
+                                .and_then(|g| g.get_cursor(NOTIFY_CURSOR_CONSUMER, &display_cursor_key).ok())
+                        })
+                        .unwrap_or(0)
+                });
+                if cur_seq >= prev {
+                    notified_display_seq = Some(display_seq);
+                    if let Ok(shared) = kcats_db::open_shared_store(&node.db_path) {
+                        if let Ok(sg) = shared.lock() {
+                            let _ = sg.set_cursor(
+                                NOTIFY_CURSOR_CONSUMER,
+                                &display_cursor_key,
+                                display_seq,
+                            );
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+
+            if should_notify {
+                let node_eval = Arc::clone(&node);
+                let wid_eval = weave_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    maybe_evaluate_and_emit_notification(
+                        &node_eval,
+                        &wid_eval,
+                        &item_for_notify,
+                        &notif_body,
+                        sent_at,
+                    );
+                })
+                .await;
+            }
         }
     });
 }
@@ -5237,6 +6377,7 @@ struct SentinelResult {
     display_pumps: Vec<(String, flume::Receiver<Item>)>,
     new_watchers: Vec<(String, StreamReadCap, u64)>,
     writes: Vec<(StreamWriteCap, Vec<Item>)>,
+    prefs_bytes: Option<Vec<u8>>,
     card_changed: bool,
 }
 
@@ -5250,8 +6391,10 @@ fn process_workspace_sentinels(
         display_pumps: Vec::new(),
         new_watchers: Vec::new(),
         writes: Vec::new(),
+        prefs_bytes: None,
         card_changed: false,
     };
+    let mut prefs_dirty = false;
 
     // Process stack items in chronological execution order (bottom-of-stack -> ToS)
     // so compound one-liners like `... "bot" bg jobs` run `bg` before `jobs`!
@@ -5271,6 +6414,10 @@ fn process_workspace_sentinels(
                         | "bg"
                         | "jobs"
                         | "stop"
+                        | "notify-when"
+                        | "reset-notify"
+                        | "notify-policy"
+                        | "notify-default"
                 )
             })
             .unwrap_or(false)
@@ -5404,8 +6551,13 @@ fn process_workspace_sentinels(
                     &spec_val,
                 );
                 guard.handoff_labels = labels_tmp;
-                let (instance, display_rx) = launched?;
+                let (mut instance, display_rx) = launched?;
                 let weave_id = instance.summary.weave_id.clone();
+                if instance.explicit_notify_policy.is_none() {
+                    instance.explicit_notify_policy =
+                        guard.persisted_weave_policies.get(&weave_id).cloned();
+                }
+                sync_weave_notify_summary(&mut instance, &guard.category_defaults);
 
                 if let Some(ah) = guard.watched_local_inputs.remove(&weave_id) {
                     ah.abort();
@@ -5509,12 +6661,118 @@ fn process_workspace_sentinels(
                 };
                 new_stack_oldest_first.push(stopped.fit());
             }
+            "notify-when" => {
+                let query = entries
+                    .get("weave_id")
+                    .and_then(item_as_str)
+                    .unwrap_or_default();
+                let wid = lookup_weave_id_flexible(&guard.weaves, &query)
+                    .ok_or_else(|| format!("Unknown weave: \"{query}\""))?;
+                if guard
+                    .weaves
+                    .get(&wid)
+                    .is_some_and(|w| w.category == WeaveCategory::Workspace)
+                {
+                    return Err("Personal Workspace notifications are always silent.".to_string());
+                }
+                let pred_item = entries.get("predicate").cloned().unwrap_or(Item::Nothing);
+                let raw_src = item_to_predicate_source(&pred_item);
+                let (canon, _) = parse_notify_predicate_quotation(&raw_src)?;
+                let cat_defaults = guard.category_defaults.clone();
+                if let Some(w) = guard.weaves.get_mut(&wid) {
+                    w.explicit_notify_policy = Some(canon.clone());
+                    w.last_notify_error = None;
+                    sync_weave_notify_summary(w, &cat_defaults);
+                }
+                guard.persisted_weave_policies.insert(wid.clone(), canon);
+                queue_weave_persist(keys, guard, &wid, &mut res.writes);
+                prefs_dirty = true;
+                if !res.touched_weaves.contains(&wid) {
+                    res.touched_weaves.push(wid);
+                }
+                new_stack_oldest_first.push(true.fit());
+            }
+            "reset-notify" => {
+                let query = entries
+                    .get("weave_id")
+                    .and_then(item_as_str)
+                    .unwrap_or_default();
+                let wid = lookup_weave_id_flexible(&guard.weaves, &query)
+                    .ok_or_else(|| format!("Unknown weave: \"{query}\""))?;
+                if guard
+                    .weaves
+                    .get(&wid)
+                    .is_some_and(|w| w.category == WeaveCategory::Workspace)
+                {
+                    return Err("Personal Workspace notifications are always silent.".to_string());
+                }
+                let cat_defaults = guard.category_defaults.clone();
+                if let Some(w) = guard.weaves.get_mut(&wid) {
+                    w.explicit_notify_policy = None;
+                    w.last_notify_error = None;
+                    sync_weave_notify_summary(w, &cat_defaults);
+                }
+                guard.persisted_weave_policies.remove(&wid);
+                queue_weave_persist(keys, guard, &wid, &mut res.writes);
+                prefs_dirty = true;
+                if !res.touched_weaves.contains(&wid) {
+                    res.touched_weaves.push(wid);
+                }
+                new_stack_oldest_first.push(true.fit());
+            }
+            "notify-policy" => {
+                let query = entries
+                    .get("weave_id")
+                    .and_then(item_as_str)
+                    .unwrap_or_default();
+                let wid = lookup_weave_id_flexible(&guard.weaves, &query)
+                    .ok_or_else(|| format!("Unknown weave: \"{query}\""))?;
+                let eff = guard
+                    .weaves
+                    .get(&wid)
+                    .map(|w| effective_notify_predicate_for_weave(w, &guard.category_defaults))
+                    .unwrap_or_else(|| "[silent]".to_string());
+                let (_, pred_item) = parse_notify_predicate_quotation(&eff)?;
+                new_stack_oldest_first.push(pred_item);
+            }
+            "notify-default" => {
+                let cat_raw = entries
+                    .get("category")
+                    .and_then(item_as_str)
+                    .unwrap_or_default();
+                let cat = parse_category_key(&cat_raw)
+                    .filter(|c| *c != WeaveCategory::Workspace)
+                    .ok_or_else(|| {
+                        format!(
+                            "Invalid notification category \"{cat_raw}\" (use dm, group, merchant, agent, or custom)."
+                        )
+                    })?;
+                let pred_item = entries.get("predicate").cloned().unwrap_or(Item::Nothing);
+                let raw_src = item_to_predicate_source(&pred_item);
+                let (canon, _) = parse_notify_predicate_quotation(&raw_src)?;
+                guard.category_defaults.insert(cat, canon);
+                let cat_defaults = guard.category_defaults.clone();
+                for (wid, w) in guard.weaves.iter_mut() {
+                    if w.category == cat && w.explicit_notify_policy.is_none() {
+                        w.last_notify_error = None;
+                        sync_weave_notify_summary(w, &cat_defaults);
+                        if !res.touched_weaves.contains(wid) {
+                            res.touched_weaves.push(wid.clone());
+                        }
+                    }
+                }
+                prefs_dirty = true;
+                new_stack_oldest_first.push(true.fit());
+            }
             _ => new_stack_oldest_first.push(item),
         }
     }
 
     new_stack_oldest_first.reverse();
     set_stack_from_vec(&mut guard.env, new_stack_oldest_first);
+    if prefs_dirty {
+        res.prefs_bytes = serialize_notify_prefs_bytes(guard);
+    }
     Ok(res)
 }
 
@@ -7309,5 +8567,407 @@ END:VCARD\r\n";
         for p in [&hub_db, &db_a, &db_b] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    #[test]
+    fn notification_module_predicates_watermarks_and_custom_weaves() {
+        struct RecordingHost {
+            store: Mutex<HashMap<String, Vec<u8>>>,
+            notifications: Mutex<Vec<NotificationPayload>>,
+        }
+        impl RecordingHost {
+            fn new() -> Self {
+                Self {
+                    store: Mutex::new(HashMap::new()),
+                    notifications: Mutex::new(Vec::new()),
+                }
+            }
+            fn take_notifications(&self) -> Vec<NotificationPayload> {
+                std::mem::take(&mut *self.notifications.lock().unwrap())
+            }
+        }
+        impl PlatformHost for RecordingHost {
+            fn network_state(&self) -> HostNetworkState {
+                HostNetworkState {
+                    online: true,
+                    metered: false,
+                    saver: false,
+                    kind: Some("wifi".to_string()),
+                }
+            }
+            fn power_state(&self) -> HostPowerState {
+                HostPowerState {
+                    source: "battery".to_string(),
+                    level: Some(85),
+                    charging: false,
+                    saver: false,
+                }
+            }
+            fn secure_get(&self, key: String) -> Option<Vec<u8>> {
+                self.store.lock().unwrap().get(&key).cloned()
+            }
+            fn secure_set(&self, key: String, value: Vec<u8>) -> bool {
+                self.store.lock().unwrap().insert(key, value);
+                true
+            }
+            fn set_multicast_lock(&self, _enabled: bool) {}
+            fn launch_payment_uri(&self, _uri: String) -> bool {
+                true
+            }
+            fn on_event(&self, event: NodeEvent) {
+                if let NodeEvent::Notify { notification } = event {
+                    self.notifications.lock().unwrap().push(notification);
+                }
+            }
+        }
+
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_nhub_{unique_ns}.db"));
+        let db_sender = std::env::temp_dir().join(format!("subverse_nsender_{unique_ns}.db"));
+        let db_recv = std::env::temp_dir().join(format!("subverse_nrecv_{unique_ns}.db"));
+
+        let sender_host = Arc::new(RecordingHost::new());
+        let recv_host = Arc::new(RecordingHost::new());
+
+        let sender_node = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_sender.to_string_lossy().to_string(),
+            "Alice Phone".to_string(),
+            sender_host,
+        );
+        let recv_node = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_recv.to_string_lossy().to_string(),
+            "Alex Phone".to_string(),
+            recv_host.clone(),
+        );
+
+        // 1. Custom `new-weave` defaults to `[silent]` when `[notify ...]` is omitted
+        let silent_weave_res = recv_node.eval_kcats(
+            "workspace".to_string(),
+            r#"
+            [[title "Silent Feed"]
+             [local-input? ✅]
+             [program [[✅] [🗑️ 👥 [local-input] 🔍 📤 •🗑️ •👥 🔀 [display] 🔍 🔀 📮 🗑️] ⏳ ▶️]]]
+            new-weave
+            "#
+            .to_string(),
+        );
+        assert!(
+            silent_weave_res.ok,
+            "silent custom weave failed: {:?}",
+            silent_weave_res.error_message
+        );
+        recv_node.drop_slot(0);
+        let silent_summary = recv_node
+            .weaves()
+            .into_iter()
+            .find(|w| w.title == "Silent Feed")
+            .unwrap();
+        assert_eq!(silent_summary.category, WeaveCategory::Custom);
+        assert!(silent_summary.is_muted);
+        assert!(silent_summary.notify_inherited);
+        assert_eq!(silent_summary.notify_predicate, "[silent]");
+
+        recv_node.send_to_weave("weave_silent_feed".to_string(), "Quiet ping".to_string());
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(recv_node.weave_items("weave_silent_feed".to_string()).len(), 1);
+        assert!(
+            recv_host.take_notifications().is_empty(),
+            "custom weave without [notify ...] must default to silent"
+        );
+
+        // 2. Custom `new-weave` with `[notify ...]` predicate + Notification association override
+        let alert_weave_res = recv_node.eval_kcats(
+            "workspace".to_string(),
+            r#"
+            "Ticks" new-stream
+            [[btc_usd 95000]] association 📮
+            [[btc_usd 105000]] association 📮
+            [[title "BTC Watcher"]
+             [inputs [1️⃣]]
+             [notify [[btc_usd] 🔍 100000 >= [🗑️ [[type Notification] [title "BTC Alert"] [body "Crossed $100k!"] [urgent? ✅]]] [🔳] ↔️]]
+             [program [👥 [inputs] 🔍 first 📤 🗑️ 🗑️
+                       [✅] [🗑️ 👥 [inputs] 🔍 first 📤 •🗑️ over [display] 🔍 🔀 📮 🗑️] ⏳ ▶️]]] 🎒
+            new-weave
+            "#
+            .to_string(),
+        );
+        assert!(
+            alert_weave_res.ok,
+            "BTC Watcher new-weave failed: {:?}",
+            alert_weave_res.error_message
+        );
+        recv_node.drop_slot(0);
+
+        let mut btc_notifs = Vec::new();
+        for _ in 0..30 {
+            btc_notifs.extend(recv_host.take_notifications());
+            if !btc_notifs.is_empty() && recv_node.weave_items("weave_btc_watcher".to_string()).len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert_eq!(btc_notifs.len(), 1, "only >= 100000 tick should notify");
+        assert_eq!(btc_notifs[0].title, "BTC Alert");
+        assert_eq!(btc_notifs[0].body, "Crossed $100k!");
+        assert!(btc_notifs[0].urgent);
+
+        // 3. Raw empty list `[]` (`all`) passed to `new-weave` `[notify []]` notifies on items
+        let raw_all_res = recv_node.eval_kcats(
+            "workspace".to_string(),
+            r#"
+            [[title "All Box"]
+             [local-input? ✅]
+             [notify []]
+             [program [[✅] [🗑️ 👥 [local-input] 🔍 📤 •🗑️ •👥 🔀 [display] 🔍 🔀 📮 🗑️] ⏳ ▶️]]]
+            new-weave
+            "#
+            .to_string(),
+        );
+        assert!(raw_all_res.ok, "All Box failed: {:?}", raw_all_res.error_message);
+        recv_node.drop_slot(0);
+        let all_box_summary = recv_node
+            .weaves()
+            .into_iter()
+            .find(|w| w.title == "All Box")
+            .unwrap();
+        assert!(!all_box_summary.is_muted);
+        assert_eq!(all_box_summary.notify_predicate, "[]");
+
+        recv_node.send_to_weave("weave_all_box".to_string(), "Ping All".to_string());
+        let mut all_box_notifs = Vec::new();
+        for _ in 0..25 {
+            all_box_notifs.extend(recv_host.take_notifications());
+            if !all_box_notifs.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert_eq!(all_box_notifs.len(), 1);
+        assert_eq!(all_box_notifs[0].body, "Ping All");
+
+        // 4. Live P2P chat over Relay Hub: default [all] notifies, foreground suppresses
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+
+        assert!(sender_node.connect_relay(hub_addr.clone()).ok);
+        assert!(recv_node.connect_relay(hub_addr.clone()).ok);
+
+        for _ in 0..35 {
+            if recv_node
+                .weaves()
+                .iter()
+                .any(|w| w.title == "Alice Phone")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(recv_node.weaves().iter().any(|w| w.title == "Alice Phone"));
+
+        let send1 = sender_node.eval_kcats(
+            "workspace".to_string(),
+            r#""party" "Hey Alex, want pizza?" send-to"#.to_string(),
+        );
+        assert!(send1.ok);
+
+        let mut p2p_notifs = Vec::new();
+        for _ in 0..60 {
+            p2p_notifs.extend(recv_host.take_notifications());
+            if !p2p_notifs.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert_eq!(p2p_notifs.len(), 1, "group message should notify by default");
+        assert_eq!(p2p_notifs[0].weave_id, "party");
+        assert_eq!(p2p_notifs[0].body, "Hey Alex, want pizza?");
+
+        // Suppress notifications while viewing `party` in foreground
+        recv_node.set_active_foreground_weave(Some("party".to_string()));
+        let send2 = sender_node.eval_kcats(
+            "workspace".to_string(),
+            r#""party" "Quiet while open" send-to"#.to_string(),
+        );
+        assert!(send2.ok);
+        for _ in 0..35 {
+            if recv_node.weave_items("party".to_string()).len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(recv_node.weave_items("party".to_string()).len(), 2);
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            recv_host.take_notifications().is_empty(),
+            "foreground weave must suppress notifications"
+        );
+        recv_node.set_active_foreground_weave(None);
+
+        // 5. REPL words (`notify-when`, `notify-policy`, `reset-notify`), `min-trust`, and sandbox safety
+        let nw_res = recv_node.eval_kcats(
+            "workspace".to_string(),
+            r#""party" [["pizza" "urgent"] keywords] notify-when"#.to_string(),
+        );
+        assert!(nw_res.ok, "notify-when failed: {:?}", nw_res.error_message);
+        recv_node.drop_slot(0);
+
+        let pol_res = recv_node.eval_kcats(
+            "workspace".to_string(),
+            r#""party" notify-policy"#.to_string(),
+        );
+        assert!(pol_res.ok);
+        assert!(recv_node.eval_kcats("workspace".to_string(), "emit".to_string()).ok);
+        let pol_tree = recv_node.inspect_slot(0).expect("emitted policy on ToS");
+        assert!(
+            matches!(
+                &pol_tree.nodes[pol_tree.root as usize].kind,
+                UiKind::Text { value, .. } if value.contains("keywords")
+            ),
+            "expected emitted notify-policy to contain 'keywords'"
+        );
+        recv_node.drop_slot(0);
+
+        let kw_report = recv_node.test_weave_notify_policy(
+            "party".to_string(),
+            r#"[["pizza"] keywords]"#.to_string(),
+        );
+        assert!(kw_report.valid);
+        assert_eq!(kw_report.matched_count, 1);
+        assert_eq!(kw_report.total_tested, 2);
+
+        let mention_report =
+            recv_node.test_weave_notify_policy("party".to_string(), "[mentions]".to_string());
+        assert!(mention_report.valid);
+        assert_eq!(mention_report.matched_count, 1);
+
+        // Trust predicate: 0 for unknown sender -> after adding Person trust 5, `1 min-trust` & `5 min-trust` match!
+        let trust_before =
+            recv_node.test_weave_notify_policy("party".to_string(), "[1 min-trust]".to_string());
+        assert!(trust_before.valid);
+        assert_eq!(trust_before.matched_count, 0);
+
+        let add_trust = recv_node.eval_kcats(
+            "workspace".to_string(),
+            r#"
+            "TrustBook" new-stream stream-info [id] 🔍
+            [[type Person] [name "Alice Phone"] [trust 5]] graph-node 🗑️
+            "#
+            .to_string(),
+        );
+        assert!(add_trust.ok, "adding Person trust failed: {:?}", add_trust.error_message);
+
+        let trust_5 =
+            recv_node.test_weave_notify_policy("party".to_string(), "[5 min-trust]".to_string());
+        assert!(trust_5.valid);
+        assert_eq!(trust_5.matched_count, 2);
+        let trust_10 =
+            recv_node.test_weave_notify_policy("party".to_string(), "[10 min-trust]".to_string());
+        assert!(trust_10.valid);
+        assert_eq!(trust_10.matched_count, 0);
+
+        // Sandbox safety: file I/O rejected & infinite loop bounded
+        let io_blocked = recv_node.test_weave_notify_policy(
+            "party".to_string(),
+            r#"["/etc/passwd" file-out slurp]"#.to_string(),
+        );
+        assert!(!io_blocked.valid);
+        assert!(io_blocked
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("word is not defined"));
+
+        let loop_blocked = recv_node.test_weave_notify_policy(
+            "party".to_string(),
+            "[✅ [🗑️ ✅] 🌀 ▶️]".to_string(),
+        );
+        assert!(!loop_blocked.valid);
+        assert!(loop_blocked
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("step budget"));
+
+        // Persist `[mentions]` for `party` before restarting `recv_node`
+        assert!(recv_node.set_weave_notify_policy("party".to_string(), Some("[mentions]".to_string())).ok);
+        drop(recv_node);
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = recv_host.take_notifications();
+
+        // 6. Restart on same SQLite DB & keystore: replays messages into `weave_items` with ZERO duplicate notifications!
+        let recv_node2 = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_recv.to_string_lossy().to_string(),
+            "Alex Phone".to_string(),
+            recv_host.clone(),
+        );
+        assert!(recv_node2.connect_relay(hub_addr).ok);
+
+        for _ in 0..45 {
+            if recv_node2.weave_items("party".to_string()).len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert_eq!(recv_node2.weave_items("party".to_string()).len(), 2);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            recv_host.take_notifications().is_empty(),
+            "replayed items past subverse_notify_v1 cursor must emit 0 duplicate notifications"
+        );
+        let party_after = recv_node2
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id == "party")
+            .unwrap();
+        assert_eq!(party_after.notify_predicate, "[mentions]");
+        assert!(!party_after.notify_inherited);
+
+        // New message matching `[mentions]` fires 1 notification after restart
+        let send3 = sender_node.eval_kcats(
+            "workspace".to_string(),
+            r#""party" "Hey Alex, dinner ready!" send-to"#.to_string(),
+        );
+        assert!(send3.ok);
+        let mut post_restart_notifs = Vec::new();
+        for _ in 0..60 {
+            post_restart_notifs.extend(recv_host.take_notifications());
+            if !post_restart_notifs.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert_eq!(post_restart_notifs.len(), 1);
+        assert_eq!(post_restart_notifs[0].body, "Hey Alex, dinner ready!");
+
+        let _ = block_on_tokio(kcats_p2p::peer_stop(hub_peer).into_future());
     }
 }
