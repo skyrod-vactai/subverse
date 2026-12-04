@@ -3736,7 +3736,8 @@ data class DeviceDelegationInfo (
     var `childHashB64`: kotlin.String, 
     var `hopDepth`: kotlin.UInt, 
     var `knownDeviceCount`: kotlin.UInt, 
-    var `canUpgradeToDirect`: kotlin.Boolean
+    var `canUpgradeToDirect`: kotlin.Boolean, 
+    var `supportsChainDelegation`: kotlin.Boolean
 ) {
     
     companion object
@@ -3754,6 +3755,7 @@ public object FfiConverterTypeDeviceDelegationInfo: FfiConverterRustBuffer<Devic
             FfiConverterUInt.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -3763,7 +3765,8 @@ public object FfiConverterTypeDeviceDelegationInfo: FfiConverterRustBuffer<Devic
             FfiConverterString.allocationSize(value.`childHashB64`) +
             FfiConverterUInt.allocationSize(value.`hopDepth`) +
             FfiConverterUInt.allocationSize(value.`knownDeviceCount`) +
-            FfiConverterBoolean.allocationSize(value.`canUpgradeToDirect`)
+            FfiConverterBoolean.allocationSize(value.`canUpgradeToDirect`) +
+            FfiConverterBoolean.allocationSize(value.`supportsChainDelegation`)
     )
 
     override fun write(value: DeviceDelegationInfo, buf: ByteBuffer) {
@@ -3773,6 +3776,7 @@ public object FfiConverterTypeDeviceDelegationInfo: FfiConverterRustBuffer<Devic
             FfiConverterUInt.write(value.`hopDepth`, buf)
             FfiConverterUInt.write(value.`knownDeviceCount`, buf)
             FfiConverterBoolean.write(value.`canUpgradeToDirect`, buf)
+            FfiConverterBoolean.write(value.`supportsChainDelegation`, buf)
     }
 }
 

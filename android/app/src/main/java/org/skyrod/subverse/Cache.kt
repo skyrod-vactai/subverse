@@ -11,11 +11,17 @@ class Cache(private val context: Context) {
         dataDir.mkdirs()
         schemasDir.mkdirs()
 
-        // Version-stamped stdlib cache sync so updates to kcats stdlib/dictionary propagate cleanly
-        val initializedFlag = File(dataDir, ".initialized_v4")
-        if (!initializedFlag.exists()) {
+        // Content-stamped stdlib cache sync so any kcats stdlib update propagates automatically
+        val bundledStamp = runCatching {
+            context.assets.open("cache_stamp.txt").bufferedReader().use { it.readText().trim() }
+        }.getOrDefault("v5")
+        val stampFile = File(dataDir, ".cache_stamp")
+        val currentStamp = runCatching {
+            if (stampFile.exists()) stampFile.readText().trim() else ""
+        }.getOrDefault("")
+        if (currentStamp != bundledStamp) {
             copyAssetsFolder("cache", dataDir)
-            initializedFlag.createNewFile()
+            stampFile.writeText(bundledStamp)
         }
 
         // Always keep core graph_node JSON schemas synced (fast, ~50 KB total)
@@ -29,11 +35,20 @@ class Cache(private val context: Context) {
     private fun copyAssetsFolder(assetPath: String, targetDir: File) {
         targetDir.mkdirs()
         context.assets.list(assetPath)?.forEach { name ->
-            val destFile = File(targetDir, name)
-            destFile.parentFile?.mkdirs()
-            context.assets.open("$assetPath/$name").use { input ->
-                destFile.outputStream().use { output ->
-                    input.copyTo(output)
+            if (name.startsWith(".")) return@forEach
+            val childAsset = "$assetPath/$name"
+            val subEntries = context.assets.list(childAsset)
+            if (!subEntries.isNullOrEmpty()) {
+                copyAssetsFolder(childAsset, File(targetDir, name))
+            } else {
+                val destFile = File(targetDir, name)
+                destFile.parentFile?.mkdirs()
+                runCatching {
+                    context.assets.open(childAsset).use { input ->
+                        destFile.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                    }
                 }
             }
         }

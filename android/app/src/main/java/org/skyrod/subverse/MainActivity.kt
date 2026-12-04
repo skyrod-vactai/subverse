@@ -1254,7 +1254,12 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("🔗 ${delegationInfo.hopDepth}-hop Chained · Upgrade to 1-Hop Direct")
+                        val upgradeLabel = if (!delegationInfo.supportsChainDelegation) {
+                            "🔑 Legacy 1-Hop Key · Upgrade for Multi-Device"
+                        } else {
+                            "🔗 ${delegationInfo.hopDepth}-hop Chained · Upgrade to 1-Hop Direct"
+                        }
+                        Text(upgradeLabel)
                     }
                 } else {
                     Text(

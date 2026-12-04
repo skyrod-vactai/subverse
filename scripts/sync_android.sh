@@ -53,7 +53,9 @@ CACHE_SRC="${HOME}/.local/share/kcats/cache"
 ASSETS_CACHE_DIR="${ANDROID_APP_DIR}/src/main/assets/cache"
 rm -rf "${ASSETS_CACHE_DIR}"
 mkdir -p "${ASSETS_CACHE_DIR}"
-cp -a "${CACHE_SRC}/." "${ASSETS_CACHE_DIR}/"
+find "${CACHE_SRC}" -maxdepth 1 \( -type f -o -type l \) ! -name '.*' -exec cp -aL {} "${ASSETS_CACHE_DIR}/" \;
+(cd "${ASSETS_CACHE_DIR}" && LC_ALL=C find . -maxdepth 1 -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}') \
+  > "${ANDROID_APP_DIR}/src/main/assets/cache_stamp.txt"
 
 echo "==> [5/5] Syncing core graph_node JSON schemas into Android assets..."
 SCHEMAS_SRC="${SCHEMAS_SRC:-/home/jweiss/workspace/graph_node/schemas}"

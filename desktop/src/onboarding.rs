@@ -1266,8 +1266,24 @@ pub fn view_upgrade_delegation_modal<'a>(
 ) -> Element<'a, OnboardingAction> {
     let p = Palette::for_theme(dark);
 
+    let (modal_title, modal_desc) = if !info.supports_chain_delegation {
+        (
+            "🔑 Upgrade Legacy Key for Multi-Device",
+            "This device uses a legacy 1-hop key that cannot delegate to other devices yet. Enter your 12-word recovery phrase once to upgrade it in place (your address and streams stay the same)."
+                .to_string(),
+        )
+    } else {
+        (
+            "🛡️ Upgrade to 1-Hop Direct Delegation",
+            format!(
+                "Current path depth: {}-hop chained. Enter your 12-word recovery phrase once to sign a direct 1-hop root delegation without changing any existing streams.",
+                info.hop_depth
+            ),
+        )
+    };
+
     let header = row![
-        text("🛡️ Upgrade to 1-Hop Direct Delegation")
+        text(modal_title)
             .size(16)
             .color(p.text_primary),
         horizontal_space(),
@@ -1281,10 +1297,7 @@ pub fn view_upgrade_delegation_modal<'a>(
     let mut col = column![
         header,
         horizontal_rule(1),
-        text(format!(
-            "Current path depth: {}-hop chained. Enter your 12-word recovery phrase once to sign a direct 1-hop root delegation without changing any existing streams.",
-            info.hop_depth
-        ))
+        text(modal_desc)
         .size(12)
         .color(p.text_muted),
         text_input(

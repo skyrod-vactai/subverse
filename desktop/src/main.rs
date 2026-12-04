@@ -2016,17 +2016,19 @@ impl SubverseDesktop {
                 );
                 profile_head = profile_head.push(horizontal_space());
                 if self.delegation_info.can_upgrade_to_direct {
-                    profile_head = profile_head.push(
-                        button(
-                            text(format!(
-                                "🔗 {}-hop Chained · Upgrade",
-                                self.delegation_info.hop_depth
-                            ))
-                            .size(11),
+                    let upgrade_label = if !self.delegation_info.supports_chain_delegation {
+                        "🔑 Legacy 1-Hop Key · Upgrade for Multi-Device".to_string()
+                    } else {
+                        format!(
+                            "🔗 {}-hop Chained · Upgrade",
+                            self.delegation_info.hop_depth
                         )
-                        .padding([3, 8])
-                        .style(subtle_button(dark, true, 6.0))
-                        .on_press(Message::Onboarding(OnboardingAction::OpenUpgradeModal)),
+                    };
+                    profile_head = profile_head.push(
+                        button(text(upgrade_label).size(11))
+                            .padding([3, 8])
+                            .style(subtle_button(dark, true, 6.0))
+                            .on_press(Message::Onboarding(OnboardingAction::OpenUpgradeModal)),
                     );
                 } else {
                     profile_head = profile_head.push(

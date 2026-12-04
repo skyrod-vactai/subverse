@@ -594,6 +594,14 @@ fn build_kcats_chain_grant(
     let parent_item: Item = assoc::Associative::try_derive(raw_parent)
         .map_err(|e| format!("Corrupt parent delegation bundle association: {e:?}"))?
         .fit();
+    let parent_entries = extract_assoc_entries(&parent_item)
+        .ok_or_else(|| "Corrupt parent delegation bundle association".to_string())?;
+    if !parent_entries.contains_key("wrap-proof") {
+        return Err(
+            "This device uses a legacy 1-hop key that cannot delegate to other devices yet. Open your Profile menu and tap Upgrade with your 12-word recovery phrase once (your address and data stay the same), then try linking again."
+                .to_string(),
+        );
+    }
     let child_pub: Item = assoc::Association::derive_iter([
         (fit!("type"), fit!("elliptic-curve-key")),
         (fit!("public"), child_pk.to_vec().fit()),
@@ -614,8 +622,10 @@ fn build_kcats_chain_grant(
     if grant_edn.contains("secret") {
         return Err("Security violation: delegate-chain-grant contained secret key".to_string());
     }
-    let entries = extract_assoc_entries(&grant)
-        .ok_or_else(|| "delegate-chain-grant did not return an association".to_string())?;
+    let entries = extract_assoc_entries(&grant).ok_or_else(|| {
+        let snippet: String = grant_edn.chars().take(120).collect();
+        format!("delegate-chain-grant did not return an association (got: {snippet})")
+    })?;
     let ch = entries
         .get("child-hash")
         .and_then(extract_bytes_32)
@@ -780,6 +790,7 @@ struct NodeKeys {
     deleg_lock_edn: String,
     deleg_signer_edn: String,
     hop_depth: u32,
+    supports_chain_delegation: bool,
     child_hash: [u8; 32],
     dh_secret: [u8; 32],
     dh_public: [u8; 32],
@@ -812,6 +823,7 @@ impl NodeKeys {
             deleg_lock_edn: String::new(),
             deleg_signer_edn: String::new(),
             hop_depth: 0,
+            supports_chain_delegation: false,
             child_hash: [0u8; 32],
             dh_secret: [0u8; 32],
             dh_public: [0u8; 32],
@@ -842,7 +854,7 @@ impl NodeKeys {
         ])
         .fit();
 
-        let (deleg_lock_edn, deleg_signer_edn, parsed_ch, parsed_hop) =
+        let (deleg_lock_edn, deleg_signer_edn, parsed_ch, parsed_hop, supports_chain_delegation) =
             serialize::parse(drawer.deleg_bundle_edn.clone())
                 .ok()
                 .and_then(|mut l| l.pop_front())
@@ -853,9 +865,10 @@ impl NodeKeys {
                         e.get("signer").map(|v| v.emit()).unwrap_or_default(),
                         e.get("child-hash").and_then(extract_bytes_32),
                         e.get("hop-depth").and_then(mapper::item_as_i64),
+                        e.contains_key("wrap-proof"),
                     )
                 })
-                .unwrap_or((String::new(), String::new(), None, None));
+                .unwrap_or((String::new(), String::new(), None, None, false));
         let child_hash = if drawer.child_hash != [0u8; 32] {
             drawer.child_hash
         } else {
@@ -904,6 +917,7 @@ impl NodeKeys {
             deleg_lock_edn,
             deleg_signer_edn,
             hop_depth,
+            supports_chain_delegation,
             child_hash,
             dh_secret,
             dh_public,
@@ -7919,7 +7933,9 @@ impl SubverseNode {
             child_hash_b64: encode_b64(&keys.child_hash),
             hop_depth: keys.hop_depth,
             known_device_count: keys.known_device_slots.len() as u32,
-            can_upgrade_to_direct: keys.provisioned && keys.hop_depth > 1,
+            can_upgrade_to_direct: keys.provisioned
+                && (keys.hop_depth > 1 || !keys.supports_chain_delegation),
+            supports_chain_delegation: keys.supports_chain_delegation,
         }
     }
 
@@ -8379,14 +8395,27 @@ impl SubverseNode {
                 stack_depth: depth,
             };
         }
-        if keys.child_hash != [0u8; 32] && derived_child_hash != keys.child_hash {
-            return EvalOutcome {
-                ok: false,
-                error_message: Some(
-                    "Upgraded child key hash mismatch for this device key.".to_string(),
-                ),
-                stack_depth: depth,
+        if keys.child_hash != [0u8; 32] {
+            let expected_matches = if keys.supports_chain_delegation {
+                derived_child_hash == keys.child_hash
+            } else {
+                let derived_inner_hash = serialize::parse(new_bundle_edn.clone())
+                    .ok()
+                    .and_then(|mut l| l.pop_front())
+                    .and_then(|it| extract_assoc_entries(&it))
+                    .and_then(|e| e.get("child-inner-hash").and_then(extract_bytes_32));
+                derived_child_hash == keys.child_hash
+                    || derived_inner_hash == Some(keys.child_hash)
             };
+            if !expected_matches {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(
+                        "Upgraded child key hash mismatch for this device key.".to_string(),
+                    ),
+                    stack_depth: depth,
+                };
+            }
         }
 
         let peer_assoc = self.inner.lock().unwrap().peer_assoc.clone();
@@ -8451,6 +8480,7 @@ impl SubverseNode {
             kw.deleg_lock_edn = new_lock_edn.clone();
             kw.deleg_signer_edn = new_signer_edn.clone();
             kw.hop_depth = 1;
+            kw.supports_chain_delegation = true;
             kw.child_hash = derived_child_hash;
             if let Some((_, _, rid)) = kw.vault_cap.script_auth {
                 kw.vault_cap.script_auth =
@@ -17327,5 +17357,110 @@ END:VCARD\r\n";
         );
 
         let _ = block_on_tokio(kcats_p2p::peer_stop(hub_peer).into_future());
+    }
+
+    #[test]
+    fn legacy_delegate_auth_upgrade_then_pair_2hop() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_phone = std::env::temp_dir().join(format!("subverse_leg_{unique_ns}.db"));
+        let ks_phone = Arc::new(Mutex::new(HashMap::new()));
+
+        let (phone, phrase) = provision_via_onboarding(
+            &cache_dir,
+            &schemas_dir,
+            &db_phone,
+            Arc::clone(&ks_phone),
+            "Legacy Phone",
+            "Alice Legacy",
+            "Bio",
+        );
+        let original_root = phone.public_identity().address;
+        let orig_keys = phone.keys_snapshot();
+        assert!(orig_keys.supports_chain_delegation);
+        drop(phone);
+
+        // Synthesize a legacy `delegate-auth` bundle for the exact same root + working keypairs
+        let (words, _) = seed::validate_and_decode_mnemonic_12(&phrase).unwrap();
+        let bip39_seed = seed::mnemonic_to_bip39_seed(&words, "");
+        let master_seed = seed::master_seed_from_bip39(&*bip39_seed);
+        let hierarchy = seed::derive_master_hierarchy(&*master_seed);
+        let (root_sk, root_pk) = signing_keypair_from_seed(&*hierarchy.root_sk_seed);
+        let root_kp: Item = assoc::Association::derive_iter([
+            (fit!("type"), fit!("elliptic-curve-key")),
+            (fit!("public"), root_pk.to_vec().fit()),
+            (fit!("secret"), root_sk.to_vec().fit()),
+        ])
+        .fit();
+        let child_kp: Item = assoc::Association::derive_iter([
+            (fit!("type"), fit!("elliptic-curve-key")),
+            (fit!("public"), orig_keys.author_pk.to_vec().fit()),
+            (fit!("secret"), orig_keys.author_sk.to_vec().fit()),
+        ])
+        .fit();
+        let mut lenv = Environment::default();
+        lenv.stack.push_front(root_kp);
+        lenv.stack.push_front(child_kp);
+        serialize::parse_input(&mut lenv, "delegate-auth".to_string()).unwrap();
+        let mut ldone = block_on_tokio(axiom::eval(lenv));
+        let leg_bundle = ldone.stack.pop_front().unwrap();
+        let leg_entries = extract_assoc_entries(&leg_bundle).unwrap();
+        let leg_child_hash = extract_bytes_32(leg_entries.get("child-hash").unwrap()).unwrap();
+        assert!(!leg_entries.contains_key("wrap-proof"));
+
+        let host = Arc::new(SharedKeystoreHost {
+            store: Arc::clone(&ks_phone),
+        });
+        let host_dyn: Arc<dyn PlatformHost> = host.clone();
+        let (mut dr, _) = load_or_migrate_drawer_state(&host_dyn).unwrap();
+        dr.deleg_bundle_edn = leg_bundle.emit();
+        dr.child_hash = leg_child_hash;
+        dr.hop_depth = 1;
+        save_drawer_state(&host_dyn, &dr).unwrap();
+
+        let legacy_phone = SubverseNode::new_unprovisioned(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_phone.to_string_lossy().to_string(),
+            "Legacy Phone".to_string(),
+            host,
+        );
+        let info_before = legacy_phone.device_delegation_info();
+        assert_eq!(info_before.root_address, original_root);
+        assert_eq!(info_before.hop_depth, 1);
+        assert!(!info_before.supports_chain_delegation);
+        assert!(info_before.can_upgrade_to_direct);
+
+        let (laptop_sk, laptop_pk) = signing_keypair_from_seed(&[0x42u8; 32]);
+        let pre_upg = build_kcats_chain_grant(&legacy_phone.keys_snapshot().deleg_bundle_edn, &laptop_pk);
+        assert!(
+            matches!(pre_upg, Err(ref m) if m.contains("legacy 1-hop key")),
+            "Legacy delegate-auth must fail with actionable message, got: {pre_upg:?}"
+        );
+
+        let upg = legacy_phone.upgrade_delegation_with_mnemonic(phrase, String::new());
+        assert!(upg.ok, "Legacy upgrade failed: {:?}", upg.error_message);
+        let info_after = legacy_phone.device_delegation_info();
+        assert_eq!(info_after.root_address, original_root);
+        assert_eq!(info_after.hop_depth, 1);
+        assert!(info_after.supports_chain_delegation);
+        assert!(!info_after.can_upgrade_to_direct);
+
+        let (grant_edn, _ch, grant_hop) =
+            build_kcats_chain_grant(&legacy_phone.keys_snapshot().deleg_bundle_edn, &laptop_pk)
+                .expect("Upgraded device must issue 2-hop grant");
+        assert_eq!(grant_hop, 2);
+        let (_, _, _, laptop_root_id, _, completed_hop) =
+            complete_kcats_chain_grant(&grant_edn, &laptop_pk, &laptop_sk)
+                .expect("Laptop must complete 2-hop grant");
+        assert_eq!(completed_hop, 2);
+        assert_eq!(laptop_root_id, legacy_phone.keys_snapshot().root_id_bytes);
     }
 }

@@ -429,6 +429,7 @@ pub struct DeviceDelegationInfo {
     pub hop_depth: u32,
     pub known_device_count: u32,
     pub can_upgrade_to_direct: bool,
+    pub supports_chain_delegation: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

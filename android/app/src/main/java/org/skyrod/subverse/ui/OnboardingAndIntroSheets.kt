@@ -1561,13 +1561,24 @@ fun UpgradeDelegationDialog(
     var passphrase by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
+    val dialogTitle = if (!info.supportsChainDelegation) {
+        "🔑 Upgrade Key for Multi-Device"
+    } else {
+        "🛡️ Upgrade to 1-Hop Direct"
+    }
+    val dialogBody = if (!info.supportsChainDelegation) {
+        "This device uses a legacy 1-hop key that cannot delegate to other devices yet. Enter your 12-word recovery phrase once to upgrade it in place — your Subverse address and streams stay the same."
+    } else {
+        "Current path depth: ${info.hopDepth}-hop chained. Enter your 12-word recovery phrase once to mint a direct 1-hop root delegation without changing existing streams."
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("🛡️ Upgrade to 1-Hop Direct") },
+        title = { Text(dialogTitle) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Current path depth: ${info.hopDepth}-hop chained. Enter your 12-word recovery phrase once to mint a direct 1-hop root delegation without changing existing streams.",
+                    text = dialogBody,
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedTextField(
