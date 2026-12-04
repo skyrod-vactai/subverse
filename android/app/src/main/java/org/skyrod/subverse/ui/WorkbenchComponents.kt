@@ -3,6 +3,9 @@ package org.skyrod.subverse.ui
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.ui.layout.ContentScale
+import org.skyrod.subverse.ffi.PublicIdentity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -155,9 +158,18 @@ fun ReceptionBarsButton(
 @Composable
 fun PersonaBadgeButton(
     isAnonymous: Boolean,
+    identity: PublicIdentity? = null,
     onClick: () -> Unit
 ) {
     val accent = MaterialTheme.colorScheme.primary
+    val avatarBmp = rememberDecodedBitmap(identity?.avatarBytes)
+    val initials = identity?.initials?.ifBlank { "SV" } ?: "SV"
+    val shortName = identity?.displayName
+        ?.trim()
+        ?.substringBefore(' ')
+        ?.ifBlank { "Profile" }
+        ?: "Profile"
+
     Surface(
         onClick = onClick,
         shape = CircleShape,
@@ -195,24 +207,37 @@ fun PersonaBadgeButton(
                     fontWeight = FontWeight.Medium
                 )
             } else {
-                Box(
-                    modifier = Modifier
-                        .size(24.dp)
-                        .clip(CircleShape)
-                        .background(accent),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "AM",
-                        color = MaterialTheme.colorScheme.onPrimary,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold
+                if (avatarBmp != null) {
+                    Image(
+                        bitmap = avatarBmp,
+                        contentDescription = identity?.displayName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
                     )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .background(accent),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = initials,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
                 Text(
-                    text = "Alex",
+                    text = shortName,
                     style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }

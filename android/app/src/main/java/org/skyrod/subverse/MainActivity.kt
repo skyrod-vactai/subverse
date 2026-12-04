@@ -15,6 +15,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -76,6 +78,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
@@ -91,20 +94,30 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.skyrod.subverse.ffi.ContactProvenance
 import org.skyrod.subverse.ffi.HistoryEntry
 import org.skyrod.subverse.ffi.HostNetworkState
+import org.skyrod.subverse.ffi.OnboardingStage
+import org.skyrod.subverse.ffi.OnboardingStatus
 import org.skyrod.subverse.ffi.PeerMeshStatus
+import org.skyrod.subverse.ffi.PublicIdentity
+import org.skyrod.subverse.ffi.QrIntroStage
 import org.skyrod.subverse.ffi.StackPill
 import org.skyrod.subverse.ffi.SubverseNode
 import org.skyrod.subverse.ffi.SuggestedWord
+import org.skyrod.subverse.ffi.UiKind
 import org.skyrod.subverse.ffi.UiTree
 import org.skyrod.subverse.ffi.WeaveItem
 import org.skyrod.subverse.ffi.WeaveSummary
+import org.skyrod.subverse.ui.GettingStartedScreen
+import org.skyrod.subverse.ui.OnlineIntroConfirmDialog
 import org.skyrod.subverse.ui.PersonaBadgeButton
+import org.skyrod.subverse.ui.QrIntroduceSheet
 import org.skyrod.subverse.ui.ReceptionBarsButton
 import org.skyrod.subverse.ui.StackWorkbenchDock
 import org.skyrod.subverse.ui.TypeIconBadge
 import org.skyrod.subverse.ui.UiTreeView
+import org.skyrod.subverse.ui.rememberDecodedBitmap
 
 class MainActivity : ComponentActivity() {
     private val requestNotificationPermission =
@@ -212,6 +225,12 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var showNetDialog by remember { mutableStateOf(false) }
     var showPersonaSheet by remember { mutableStateOf(false) }
     var showHistorySheet by remember { mutableStateOf(false) }
+    var showQrIntroSheet by remember { mutableStateOf(false) }
+    var pendingOnlineInvite by remember { mutableStateOf<UiKind.IntroInvite?>(null) }
+    var onboardingStatus by remember { mutableStateOf(node.onboardingStatus()) }
+    var publicIdentity by remember { mutableStateOf(node.publicIdentity()) }
+    var qrIntroStatus by remember { mutableStateOf(node.qrIntroStatus()) }
+    var activeProvenance by remember { mutableStateOf<ContactProvenance?>(null) }
     var shippingAddress by remember { mutableStateOf("") }
     var peerMesh by remember {
         mutableStateOf(
@@ -309,7 +328,11 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             val hist = node.commandHistory()
             val addr = node.shippingAddress()
             val mesh = node.peerMeshStatus()
-            RefreshSnapshot(weaveList, items, pills, safeSlot, tree, words, hist, addr, mesh)
+            val onb = node.onboardingStatus()
+            val pubId = node.publicIdentity()
+            val qrSt = node.qrIntroStatus()
+            val prov = if (wid != null) node.contactProvenance(wid) else null
+            RefreshSnapshot(weaveList, items, pills, safeSlot, tree, words, hist, addr, mesh, onb, pubId, qrSt, prov)
         }
         weaves = snapshot.weaves
         weaveItems = snapshot.items
@@ -320,11 +343,30 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         historyEntries = snapshot.history
         shippingAddress = snapshot.shippingAddress
         peerMesh = snapshot.peerMesh
+        onboardingStatus = snapshot.onboarding
+        publicIdentity = snapshot.publicIdentity
+        if (snapshot.qrStage is QrIntroStage.Confirming && qrIntroStatus !is QrIntroStage.Confirming) {
+            showQrIntroSheet = true
+        }
+        qrIntroStatus = snapshot.qrStage
+        activeProvenance = snapshot.provenance
+    }
+
+    if (onboardingStatus.stage !is OnboardingStage.Ready) {
+        GettingStartedScreen(
+            node = node,
+            status = onboardingStatus,
+            defaultDeviceName = publicIdentity.displayName,
+            onCompleted = { refreshTick++ },
+            onStatusRefresh = { refreshTick++ }
+        )
+        return
     }
 
     if (activeWeaveId == null) {
         WeavesScreen(
             weaves = weaves,
+            identity = publicIdentity,
             netState = netState,
             peerCount = peerMesh.connectedPeers.size,
             onOpenWeave = { id ->
@@ -453,6 +495,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
 
                                 PersonaBadgeButton(
                                     isAnonymous = currentSummary?.isAnonymous == true,
+                                    identity = publicIdentity,
                                     onClick = { showPersonaSheet = true }
                                 )
                             }
@@ -482,6 +525,41 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         )
                                         TextButton(onClick = { showContactInfo = false }) {
                                             Text("Close")
+                                        }
+                                    }
+
+                                    activeProvenance?.let { prov ->
+                                        val viaLabel = when (prov.introducedByName) {
+                                            "You (in person)" -> "🤝 Introduced in person (QR)"
+                                            null -> "🤝 Trusted Contact"
+                                            else -> "🔗 Introduced by ${prov.introducedByName}"
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                                Text(
+                                                    text = viaLabel,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                                Text(
+                                                    text = "Allow ${prov.localName} to introduce me to others",
+                                                    style = MaterialTheme.typography.bodySmall
+                                                )
+                                            }
+                                            Switch(
+                                                checked = prov.canIntroduce,
+                                                onCheckedChange = { allowed ->
+                                                    scope.launch(Dispatchers.IO) {
+                                                        node.updateContactTrust(cidNonNull, "", allowed)
+                                                        withContext(Dispatchers.Main) { refreshTick++ }
+                                                    }
+                                                }
+                                            )
                                         }
                                     }
 
@@ -831,6 +909,15 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         withContext(Dispatchers.Main) { refreshTick++ }
                                     }
                                 },
+                                onAcceptIntro = { invite ->
+                                    pendingOnlineInvite = invite
+                                },
+                                onIgnoreIntro = { invId ->
+                                    scope.launch(Dispatchers.IO) {
+                                        node.ignoreIntroduction(invId)
+                                        withContext(Dispatchers.Main) { refreshTick++ }
+                                    }
+                                },
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
@@ -1090,15 +1177,71 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         val cid = activeWeaveId
         val currentAnon = weaves.find { it.weaveId == cid }?.isAnonymous == true
         var editedAddr by remember(shippingAddress) { mutableStateOf(shippingAddress) }
+        val avatarBmp = rememberDecodedBitmap(publicIdentity.avatarBytes)
 
         ModalBottomSheet(onDismissRequest = { showPersonaSheet = false }) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text("Identity & Profile", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                if (avatarBmp != null) {
+                    Image(
+                        bitmap = avatarBmp,
+                        contentDescription = publicIdentity.displayName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(CircleShape)
+                    )
+                } else {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(64.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = publicIdentity.initials.ifBlank { "SV" },
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = publicIdentity.displayName,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = publicIdentity.address,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Button(
+                    onClick = {
+                        showPersonaSheet = false
+                        scope.launch(Dispatchers.IO) {
+                            val st = node.startQrIntroduction()
+                            withContext(Dispatchers.Main) {
+                                qrIntroStatus = st
+                                showQrIntroSheet = true
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("🤝 Introduce (Show / Scan QR)")
+                }
+
+                HorizontalDivider()
                 if (cid != null) {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         FilterChip(
@@ -1119,14 +1262,14 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                     withContext(Dispatchers.Main) { refreshTick++ }
                                 }
                             },
-                            label = { Text("Alex Mercer (Public)") }
+                            label = { Text("${publicIdentity.displayName} (Public)") }
                         )
                     }
                 }
                 OutlinedTextField(
                     value = editedAddr,
                     onValueChange = { editedAddr = it },
-                    label = { Text("Saved Shipping Address") },
+                    label = { Text("Private Vault Shipping Address") },
                     modifier = Modifier.fillMaxWidth()
                 )
                 TextButton(
@@ -1143,6 +1286,45 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 }
             }
         }
+    }
+
+    if (showQrIntroSheet) {
+        QrIntroduceSheet(
+            node = node,
+            qrStage = qrIntroStatus,
+            onDismiss = {
+                showQrIntroSheet = false
+                scope.launch(Dispatchers.IO) {
+                    node.cancelQrIntroduction()
+                    withContext(Dispatchers.Main) { refreshTick++ }
+                }
+            },
+            onConfirmedWeave = { targetWid ->
+                showQrIntroSheet = false
+                if (!targetWid.isNullOrBlank()) {
+                    activeWeaveId = targetWid
+                }
+                refreshTick++
+            }
+        )
+    }
+
+    pendingOnlineInvite?.let { invite ->
+        OnlineIntroConfirmDialog(
+            invite = invite,
+            onDismiss = { pendingOnlineInvite = null },
+            onConfirm = { localName, canIntroduce ->
+                val invId = invite.inviteId
+                pendingOnlineInvite = null
+                scope.launch(Dispatchers.IO) {
+                    val out = node.acceptIntroduction(invId, localName, canIntroduce)
+                    withContext(Dispatchers.Main) {
+                        if (!out.ok) errorBanner = out.errorMessage
+                        refreshTick++
+                    }
+                }
+            }
+        )
     }
 
     if (showHistorySheet) {
@@ -1190,12 +1372,17 @@ private data class RefreshSnapshot(
     val words: List<SuggestedWord>,
     val history: List<HistoryEntry>,
     val shippingAddress: String,
-    val peerMesh: PeerMeshStatus
+    val peerMesh: PeerMeshStatus,
+    val onboarding: OnboardingStatus,
+    val publicIdentity: PublicIdentity,
+    val qrStage: QrIntroStage,
+    val provenance: ContactProvenance?
 )
 
 @Composable
 private fun WeavesScreen(
     weaves: List<WeaveSummary>,
+    identity: PublicIdentity,
     netState: HostNetworkState,
     peerCount: Int,
     onOpenWeave: (String) -> Unit,
@@ -1218,7 +1405,7 @@ private fun WeavesScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         ReceptionBarsButton(netState = netState, peerCount = peerCount, onClick = onOpenNetDialog)
-                        PersonaBadgeButton(isAnonymous = false, onClick = onOpenPersona)
+                        PersonaBadgeButton(isAnonymous = false, identity = identity, onClick = onOpenPersona)
                     }
                 }
                 HorizontalDivider()

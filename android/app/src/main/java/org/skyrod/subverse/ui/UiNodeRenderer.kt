@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -69,6 +70,8 @@ fun UiTreeView(
     tree: UiTree,
     onTapHandle: (String) -> Unit,
     onPayInvoice: (String) -> Unit,
+    onAcceptIntro: ((UiKind.IntroInvite) -> Unit)? = null,
+    onIgnoreIntro: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val rootIdx = tree.root.toInt()
@@ -78,6 +81,8 @@ fun UiTreeView(
             node = tree.nodes[rootIdx],
             onTapHandle = onTapHandle,
             onPayInvoice = onPayInvoice,
+            onAcceptIntro = onAcceptIntro,
+            onIgnoreIntro = onIgnoreIntro,
             modifier = modifier
         )
     }
@@ -90,6 +95,8 @@ fun UiNodeView(
     node: UiNode,
     onTapHandle: (String) -> Unit,
     onPayInvoice: (String) -> Unit,
+    onAcceptIntro: ((UiKind.IntroInvite) -> Unit)? = null,
+    onIgnoreIntro: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val accentColor = MaterialTheme.colorScheme.primary
@@ -365,7 +372,9 @@ fun UiNodeView(
                                 tree = tree,
                                 node = tree.nodes[contentIdx],
                                 onTapHandle = onTapHandle,
-                                onPayInvoice = onPayInvoice
+                                onPayInvoice = onPayInvoice,
+                                onAcceptIntro = onAcceptIntro,
+                                onIgnoreIntro = onIgnoreIntro
                             )
                         }
                         if (k.sentAtDisplay.isNotBlank()) {
@@ -590,6 +599,71 @@ fun UiNodeView(
             }
         }
 
+        is UiKind.IntroInvite -> {
+            val isPending = k.status == "pending"
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(
+                    1.5.dp,
+                    if (isPending) accentColor else MaterialTheme.colorScheme.outlineVariant
+                ),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "🔗 ${k.introducerName} wants to introduce you to ${k.subjectDisplayName}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        )
+                        val badgeText = when (k.status) {
+                            "accepted" -> "Accepted"
+                            "ignored" -> "Ignored"
+                            else -> "Pending"
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = if (isPending) accentColor.copy(alpha = 0.15f) else MaterialTheme.colorScheme.surfaceVariant
+                        ) {
+                            Text(
+                                text = badgeText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isPending) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = "ID: ${k.subjectAddress.take(18)}…",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (isPending && (onAcceptIntro != null || onIgnoreIntro != null)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (onAcceptIntro != null) {
+                                Button(onClick = { onAcceptIntro(k) }) {
+                                    Text("Accept…")
+                                }
+                            }
+                            if (onIgnoreIntro != null) {
+                                OutlinedButton(onClick = { onIgnoreIntro(k.inviteId) }) {
+                                    Text("Ignore")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         is UiKind.AssociationCard -> {
             Card(
                 shape = RoundedCornerShape(14.dp),
@@ -765,7 +839,9 @@ fun UiNodeView(
                                                     tree = tree,
                                                     node = tree.nodes[cIdx],
                                                     onTapHandle = onTapHandle,
-                                                    onPayInvoice = onPayInvoice
+                                                    onPayInvoice = onPayInvoice,
+                                                    onAcceptIntro = onAcceptIntro,
+                                                    onIgnoreIntro = onIgnoreIntro
                                                 )
                                             }
                                         }
@@ -793,7 +869,9 @@ fun UiNodeView(
                                             tree = tree,
                                             node = tree.nodes[cIdx],
                                             onTapHandle = onTapHandle,
-                                            onPayInvoice = onPayInvoice
+                                            onPayInvoice = onPayInvoice,
+                                            onAcceptIntro = onAcceptIntro,
+                                            onIgnoreIntro = onIgnoreIntro
                                         )
                                     }
                                 }
@@ -886,7 +964,7 @@ private fun ComparisonTableView(tree: UiTree, collection: UiKind.CollectionView)
 }
 
 @Composable
-private fun rememberDecodedBitmap(bytes: ByteArray?): ImageBitmap? {
+internal fun rememberDecodedBitmap(bytes: ByteArray?): ImageBitmap? {
     if (bytes == null || bytes.isEmpty()) return null
     val key = remember(bytes) { bytes.contentHashCode() to bytes.size }
     return remember(key) {

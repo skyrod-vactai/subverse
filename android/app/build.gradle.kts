@@ -60,6 +60,14 @@ dependencies {
     // Required by UniFFI-generated Kotlin JNA bindings
     implementation("net.java.dev.jna:jna:5.14.0@aar")
 
+    // 100% FOSS / Play-Services-free CameraX + ZXing QR generation & scanning
+    val cameraxVersion = "1.4.1"
+    implementation("androidx.camera:camera-core:$cameraxVersion")
+    implementation("androidx.camera:camera-camera2:$cameraxVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
+    implementation("androidx.camera:camera-view:$cameraxVersion")
+    implementation("com.google.zxing:core:3.5.3")
+
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)

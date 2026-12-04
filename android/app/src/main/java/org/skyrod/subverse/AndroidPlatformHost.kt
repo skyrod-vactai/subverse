@@ -23,6 +23,7 @@ import org.skyrod.subverse.ffi.NodeEvent
 import org.skyrod.subverse.ffi.PlatformHost
 import org.skyrod.subverse.ffi.SubverseNode
 import java.security.KeyStore
+import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -40,6 +41,7 @@ class AndroidPlatformHost(private val appContext: Context) : PlatformHost {
         appContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
 
     private var multicastLock: WifiManager.MulticastLock? = null
+    private val secureRandom = SecureRandom()
 
     @Volatile
     var attachedNode: SubverseNode? = null
@@ -108,6 +110,14 @@ class AndroidPlatformHost(private val appContext: Context) : PlatformHost {
         val saver = powerManager.isPowerSaveMode
         val src = if (level != null) "battery" else "ac"
         return HostPowerState(source = src, level = level, charging = charging, saver = saver)
+    }
+
+    override fun osEntropy(numBytes: UInt): ByteArray {
+        val count = numBytes.toInt().coerceAtLeast(0)
+        if (count == 0) return ByteArray(0)
+        val out = ByteArray(count)
+        secureRandom.nextBytes(out)
+        return out
     }
 
     override fun secureGet(key: String): ByteArray? {
