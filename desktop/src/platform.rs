@@ -54,6 +54,15 @@ impl PlatformHost for DesktopPlatformHost {
         detect_desktop_power()
     }
 
+    fn os_entropy(&self, num_bytes: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; num_bytes as usize];
+        if getrandom::getrandom(&mut buf).is_ok() {
+            buf
+        } else {
+            Vec::new()
+        }
+    }
+
     fn secure_get(&self, key: String) -> Option<Vec<u8>> {
         let _g = self.keystore_lock.lock().ok()?;
         let map = self.read_keystore_map();

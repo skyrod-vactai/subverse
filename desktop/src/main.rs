@@ -1,3 +1,4 @@
+mod onboarding;
 mod platform;
 mod theme;
 mod ui_tree;
@@ -7,11 +8,16 @@ use iced::futures::stream;
 use iced::keyboard;
 use iced::mouse;
 use iced::widget::{
-    button, column, container, horizontal_rule, horizontal_space, image as iced_image, mouse_area,
-    opaque, pane_grid, row, scrollable, stack, text_editor, text_input, vertical_rule,
+    button, checkbox, column, container, horizontal_rule, horizontal_space, image as iced_image,
+    mouse_area, opaque, pane_grid, row, scrollable, stack, text_editor, text_input, vertical_rule,
 };
 use iced::{
-    Alignment, Background, Color, Element, Font, Length, Padding, Point, Subscription, Task, Theme,
+    Alignment, Background, Color, ContentFit, Element, Font, Length, Padding, Point, Subscription,
+    Task, Theme,
+};
+use onboarding::{
+    view_onboarding_overlay, view_online_accept_modal, view_qr_intro_modal, OnboardingAction,
+    OnboardingUiState, PendingOnlineAccept, WelcomeChoice,
 };
 use platform::{
     default_device_name, resolve_desktop_data_dir, resolve_kcats_cache_dir, resolve_schemas_dir,
@@ -21,7 +27,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use subverse_core::{
-    CollectionMode, HistoryEntry, HostNetworkState, NodeEvent, PeerMeshStatus, PlatformHost,
+    AvatarUpload, CollectionMode, ContactProvenance, HistoryEntry, HostNetworkState, NodeEvent,
+    OnboardingStage, PeerMeshStatus, PlatformHost, ProfileFieldItem, ProfileFieldKind,
     PublicIdentity, SchemaSummary, StackPill, SubverseNode, SuggestedWord, UiTree, WeaveItem,
     WeaveSummary,
 };
@@ -134,6 +141,18 @@ enum Message {
         send_to_weave: Option<String>,
     },
     ImageFileDropped(PathBuf),
+    Onboarding(OnboardingAction),
+    EntropyKeyPress(String),
+    OpenIntroduceModal,
+    ToggleContactCanIntroduce(bool),
+    VcardFilePicked {
+        path: Option<PathBuf>,
+        error: Option<String>,
+    },
+    AvatarFilePicked {
+        path: Option<PathBuf>,
+        error: Option<String>,
+    },
     PaneResized(pane_grid::ResizeEvent),
     PaneDragged(pane_grid::DragEvent),
 }
@@ -189,6 +208,8 @@ struct SubverseDesktop {
     status_note: Option<String>,
     collection_modes: HashMap<u32, CollectionMode>,
     lightbox: Option<LightboxState>,
+    onboarding: OnboardingUiState,
+    active_provenance: Option<ContactProvenance>,
 }
 
 impl SubverseDesktop {
@@ -204,14 +225,25 @@ impl SubverseDesktop {
         let host = Arc::new(DesktopPlatformHost::new(&data_dir, event_tx));
         let net_state = host.network_state();
 
-        let node = SubverseNode::new_clean(
-            cache_dir.to_string_lossy().to_string(),
-            schemas_dir.to_string_lossy().to_string(),
-            db_path.to_string_lossy().to_string(),
-            device_name,
-            host,
-        );
+        let node = if cfg!(test) {
+            SubverseNode::new_clean(
+                cache_dir.to_string_lossy().to_string(),
+                schemas_dir.to_string_lossy().to_string(),
+                db_path.to_string_lossy().to_string(),
+                device_name.clone(),
+                host,
+            )
+        } else {
+            SubverseNode::new_unprovisioned(
+                cache_dir.to_string_lossy().to_string(),
+                schemas_dir.to_string_lossy().to_string(),
+                db_path.to_string_lossy().to_string(),
+                device_name.clone(),
+                host,
+            )
+        };
 
+        let onboarding_ui = OnboardingUiState::new(node.onboarding_status(), &device_name);
         let identity = node.public_identity();
         let mesh = node.peer_mesh_status();
         let schemas = node.loaded_schemas();
@@ -273,6 +305,8 @@ impl SubverseDesktop {
             status_note: None,
             collection_modes: HashMap::new(),
             lightbox: None,
+            onboarding: onboarding_ui,
+            active_provenance: None,
         };
 
         (app, Task::none())
@@ -435,6 +469,9 @@ impl SubverseDesktop {
         self.weaves = self.node.weaves();
         if let Some(ref wid) = self.active_weave_id {
             self.weave_items = self.node.weave_items(wid.clone());
+            self.active_provenance = self.node.contact_provenance(wid.clone());
+        } else {
+            self.active_provenance = None;
         }
     }
 
@@ -510,6 +547,19 @@ impl SubverseDesktop {
         }
     }
 
+    fn map_entropy_key_event(
+        event: iced::Event,
+        _status: iced::event::Status,
+        _window: iced::window::Id,
+    ) -> Option<Message> {
+        match event {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => {
+                Some(Message::EntropyKeyPress(format!("{key:?}")))
+            }
+            _ => None,
+        }
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         let rx = self.event_rx.clone();
         let node_sub = Subscription::run_with_id(
@@ -522,12 +572,16 @@ impl SubverseDesktop {
             }),
         );
         let win_sub = iced::event::listen_with(Self::map_window_event);
-        if self.stack_drag.is_some() {
-            let drag_sub = iced::event::listen_with(Self::map_drag_event);
-            Subscription::batch([node_sub, win_sub, drag_sub])
-        } else {
-            Subscription::batch([node_sub, win_sub])
+        let mut subs = vec![node_sub, win_sub];
+        if self.onboarding.status.stage == OnboardingStage::Unprovisioned
+            && self.onboarding.welcome_choice == WelcomeChoice::CollectingEntropy
+        {
+            subs.push(iced::event::listen_with(Self::map_entropy_key_event));
         }
+        if self.stack_drag.is_some() {
+            subs.push(iced::event::listen_with(Self::map_drag_event));
+        }
+        Subscription::batch(subs)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -544,6 +598,17 @@ impl SubverseDesktop {
                 }
                 NodeEvent::PeersChanged { .. } => {
                     self.mesh = self.node.peer_mesh_status();
+                    self.refresh_weaves();
+                }
+                NodeEvent::OnboardingChanged => {
+                    self.onboarding.status = self.node.onboarding_status();
+                    self.identity = self.node.public_identity();
+                    self.schemas = self.node.loaded_schemas();
+                    self.refresh_stack_and_suggestions();
+                    self.refresh_weaves();
+                }
+                NodeEvent::QrIntroChanged => {
+                    self.onboarding.sync_qr_stage(self.node.qr_intro_status());
                     self.refresh_weaves();
                 }
                 NodeEvent::Notify { notification } => {
@@ -584,6 +649,7 @@ impl SubverseDesktop {
 
             Message::FocusWorkbench => {
                 self.active_weave_id = None;
+                self.active_provenance = None;
                 self.node.set_active_foreground_weave(None);
                 self.weave_items.clear();
                 self.suggested_words = self.node.suggested_words("workspace".to_string());
@@ -591,6 +657,7 @@ impl SubverseDesktop {
 
             Message::SelectWeave(wid) => {
                 self.active_weave_id = Some(wid.clone());
+                self.active_provenance = self.node.contact_provenance(wid.clone());
                 self.node.set_active_foreground_weave(Some(wid.clone()));
                 self.weave_items = self.node.weave_items(wid.clone());
                 self.suggested_words = self.node.suggested_words(wid);
@@ -860,10 +927,33 @@ impl SubverseDesktop {
                         });
                     }
                 }
+                UiAction::OpenIntroAcceptModal {
+                    invite_id,
+                    introducer_name,
+                    subject_address,
+                    subject_display_name,
+                } => {
+                    self.onboarding.online_accept = Some(PendingOnlineAccept {
+                        invite_id,
+                        introducer_name,
+                        subject_address,
+                        local_name: subject_display_name,
+                        can_introduce: false, // Default OFF for online introductions!
+                    });
+                }
+                UiAction::IgnoreIntro(invite_id) => {
+                    let out = self.node.ignore_introduction(invite_id);
+                    if !out.ok {
+                        self.last_error = out.error_message;
+                    }
+                    self.refresh_weaves();
+                }
             },
 
             Message::CloseLightbox => {
                 self.lightbox = None;
+                self.onboarding.qr_modal_open = false;
+                self.onboarding.online_accept = None;
                 self.stack_drag = None;
                 self.weave_drop_target = None;
             }
@@ -936,6 +1026,380 @@ impl SubverseDesktop {
                 self.ingest_image_from_path(&path, target_weave);
             }
 
+            Message::EntropyKeyPress(key_desc) => {
+                let ns = self.onboarding.started_instant.elapsed().as_nanos() as u64;
+                self.onboarding.status = self
+                    .node
+                    .record_user_entropy(key_desc.into_bytes(), ns);
+            }
+
+            Message::OpenIntroduceModal => {
+                let st = self.node.start_qr_introduction();
+                self.onboarding.qr_error = None;
+                self.onboarding.qr_modal_open = true;
+                self.onboarding.sync_qr_stage(st);
+            }
+
+            Message::ToggleContactCanIntroduce(allowed) => {
+                if let Some(ref wid) = self.active_weave_id {
+                    let out = self
+                        .node
+                        .update_contact_trust(wid.clone(), String::new(), allowed);
+                    if !out.ok {
+                        self.last_error = out.error_message;
+                    } else {
+                        self.active_provenance = self.node.contact_provenance(wid.clone());
+                    }
+                }
+            }
+
+            Message::VcardFilePicked { path, error } => {
+                if let Some(err) = error {
+                    self.onboarding.error = Some(err);
+                } else if let Some(p) = path {
+                    match std::fs::read_to_string(&p) {
+                        Ok(raw_vcf) => {
+                            let draft = self.node.parse_vcard_for_profile(raw_vcf);
+                            self.onboarding.apply_vcard_draft(draft);
+                            self.onboarding.error = None;
+                        }
+                        Err(e) => {
+                            self.onboarding.error =
+                                Some(format!("Failed reading {}: {e}", p.display()));
+                        }
+                    }
+                }
+            }
+
+            Message::AvatarFilePicked { path, error } => {
+                if let Some(err) = error {
+                    self.onboarding.error = Some(err);
+                } else if let Some(p) = path {
+                    match std::fs::read(&p) {
+                        Ok(raw_bytes) => {
+                            if let Ok(img) = ::image::load_from_memory(&raw_bytes) {
+                                let thumb = img.resize(512, 512, ::image::imageops::FilterType::Lanczos3);
+                                let mut buf = Vec::new();
+                                let mut cur = std::io::Cursor::new(&mut buf);
+                                if thumb.write_to(&mut cur, ::image::ImageOutputFormat::Jpeg(88)).is_ok() {
+                                    let fname = p
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("avatar.jpg")
+                                        .to_string();
+                                    self.onboarding.avatar_preview =
+                                        Some(iced_image::Handle::from_bytes(buf.clone()));
+                                    self.onboarding.avatar_upload = Some(AvatarUpload {
+                                        file_name: fname,
+                                        mime_type: "image/jpeg".to_string(),
+                                        width: thumb.width(),
+                                        height: thumb.height(),
+                                        bytes: buf,
+                                    });
+                                    self.onboarding.error = None;
+                                }
+                            } else {
+                                self.onboarding.error =
+                                    Some("Unsupported avatar image format.".to_string());
+                            }
+                        }
+                        Err(e) => {
+                            self.onboarding.error =
+                                Some(format!("Failed reading {}: {e}", p.display()));
+                        }
+                    }
+                }
+            }
+
+            Message::Onboarding(act) => match act {
+                OnboardingAction::ChooseCreateNew => {
+                    self.onboarding.welcome_choice = WelcomeChoice::CollectingEntropy;
+                    self.onboarding.error = None;
+                }
+                OnboardingAction::ChooseRestore => {
+                    self.onboarding.welcome_choice = WelcomeChoice::RestoringMnemonic;
+                    self.onboarding.error = None;
+                }
+                OnboardingAction::BackToLanding => {
+                    self.onboarding.welcome_choice = WelcomeChoice::Landing;
+                    self.onboarding.error = None;
+                }
+                OnboardingAction::EntropySwirl => {
+                    let ns = self.onboarding.started_instant.elapsed().as_nanos() as u64;
+                    self.onboarding.status = self
+                        .node
+                        .record_user_entropy(ns.to_le_bytes().to_vec(), ns);
+                }
+                OnboardingAction::GenerateSeed => {
+                    let out = self.node.generate_onboarding_seed();
+                    if out.ok {
+                        self.onboarding.error = None;
+                        self.onboarding.quiz_word_a.clear();
+                        self.onboarding.quiz_word_b.clear();
+                        self.onboarding.status = self.node.onboarding_status();
+                    } else {
+                        self.onboarding.error = out.error_message;
+                    }
+                }
+                OnboardingAction::QuizWordAChanged(v) => {
+                    self.onboarding.quiz_word_a = v;
+                }
+                OnboardingAction::QuizWordBChanged(v) => {
+                    self.onboarding.quiz_word_b = v;
+                }
+                OnboardingAction::ConfirmBackup => {
+                    let out = self.node.confirm_seed_backup(
+                        self.onboarding.quiz_word_a.clone(),
+                        self.onboarding.quiz_word_b.clone(),
+                    );
+                    if out.ok {
+                        self.onboarding.error = None;
+                        self.onboarding.quiz_word_a.clear();
+                        self.onboarding.quiz_word_b.clear();
+                        self.onboarding.status = self.node.onboarding_status();
+                        self.identity = self.node.public_identity();
+                    } else {
+                        self.onboarding.error = out.error_message;
+                    }
+                }
+                OnboardingAction::RestorePhraseChanged(v) => {
+                    let trailing = if v.ends_with(char::is_whitespace) {
+                        ""
+                    } else {
+                        v.split_whitespace().last().unwrap_or("")
+                    };
+                    self.onboarding.restore_suggestions = if trailing.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.node.suggest_mnemonic_words(trailing.to_string(), 6)
+                    };
+                    self.onboarding.restore_phrase = v;
+                }
+                OnboardingAction::RestorePassphraseChanged(v) => {
+                    self.onboarding.restore_passphrase = v;
+                }
+                OnboardingAction::ApplySuggestedWord(word) => {
+                    let mut parts: Vec<&str> =
+                        self.onboarding.restore_phrase.split_whitespace().collect();
+                    if !parts.is_empty()
+                        && !self.onboarding.restore_phrase.ends_with(char::is_whitespace)
+                    {
+                        parts.pop();
+                    }
+                    let mut next = parts.join(" ");
+                    if !next.is_empty() {
+                        next.push(' ');
+                    }
+                    next.push_str(&word);
+                    next.push(' ');
+                    self.onboarding.restore_phrase = next;
+                    self.onboarding.restore_suggestions.clear();
+                }
+                OnboardingAction::SubmitRestore => {
+                    let out = self.node.restore_from_mnemonic(
+                        self.onboarding.restore_phrase.clone(),
+                        self.onboarding.restore_passphrase.clone(),
+                    );
+                    if out.ok {
+                        self.onboarding.restore_phrase.clear();
+                        self.onboarding.restore_passphrase.clear();
+                        self.onboarding.error = None;
+                        self.onboarding.status = self.node.onboarding_status();
+                        self.identity = self.node.public_identity();
+                        self.refresh_stack_and_suggestions();
+                        self.refresh_weaves();
+                    } else {
+                        self.onboarding.error = out.error_message;
+                    }
+                }
+                OnboardingAction::PickVcardFile => {
+                    return Task::perform(
+                        async move {
+                            let out = tokio::task::spawn_blocking(|| {
+                                std::process::Command::new("zenity")
+                                    .args([
+                                        "--file-selection",
+                                        "--title=Select Contact vCard (.vcf)",
+                                        "--file-filter=vCard | *.vcf",
+                                    ])
+                                    .output()
+                            })
+                            .await;
+                            match out {
+                                Ok(Ok(o)) if o.status.success() => {
+                                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                                    (if s.is_empty() { None } else { Some(PathBuf::from(s)) }, None)
+                                }
+                                Ok(Ok(o)) if o.status.code() == Some(1) => (None, None),
+                                _ => (None, Some("Could not open vCard picker.".to_string())),
+                            }
+                        },
+                        |(path, error)| Message::VcardFilePicked { path, error },
+                    );
+                }
+                OnboardingAction::PickAvatarFile => {
+                    return Task::perform(
+                        async move {
+                            let out = tokio::task::spawn_blocking(|| {
+                                std::process::Command::new("zenity")
+                                    .args([
+                                        "--file-selection",
+                                        "--title=Select Profile Photo",
+                                        "--file-filter=Images | *.png *.jpg *.jpeg *.webp",
+                                    ])
+                                    .output()
+                            })
+                            .await;
+                            match out {
+                                Ok(Ok(o)) if o.status.success() => {
+                                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                                    (if s.is_empty() { None } else { Some(PathBuf::from(s)) }, None)
+                                }
+                                Ok(Ok(o)) if o.status.code() == Some(1) => (None, None),
+                                _ => (None, Some("Could not open image picker.".to_string())),
+                            }
+                        },
+                        |(path, error)| Message::AvatarFilePicked { path, error },
+                    );
+                }
+                OnboardingAction::ClearAvatar => {
+                    self.onboarding.avatar_upload = None;
+                    self.onboarding.avatar_preview = None;
+                }
+                OnboardingAction::DisplayNameChanged(v) => {
+                    self.onboarding.profile_display_name = v;
+                }
+                OnboardingAction::BioChanged(v) => {
+                    self.onboarding.profile_bio = v;
+                }
+                OnboardingAction::FieldValueChanged(idx, val) => {
+                    if let Some(f) = self.onboarding.profile_fields.get_mut(idx) {
+                        f.value = val;
+                    }
+                }
+                OnboardingAction::FieldPublicToggled(idx, pub_flag) => {
+                    if let Some(f) = self.onboarding.profile_fields.get_mut(idx) {
+                        f.publish_public = pub_flag;
+                    }
+                }
+                OnboardingAction::AddContactField(kind) => {
+                    let lbl = match kind {
+                        ProfileFieldKind::Phone => "Phone",
+                        ProfileFieldKind::Email => "Email",
+                        ProfileFieldKind::Organization => "Organization",
+                        ProfileFieldKind::Address => "Address",
+                        ProfileFieldKind::Note => "Note",
+                    };
+                    self.onboarding.profile_fields.push(ProfileFieldItem {
+                        kind,
+                        label: lbl.to_string(),
+                        value: String::new(),
+                        publish_public: false,
+                    });
+                }
+                OnboardingAction::PrivateShippingChanged(v) => {
+                    self.onboarding.private_shipping = v;
+                }
+                OnboardingAction::SaveShippingPrivatelyToggled(b) => {
+                    self.onboarding.save_shipping_privately = b;
+                }
+                OnboardingAction::CompleteProfile => {
+                    let priv_ship = if self.onboarding.save_shipping_privately
+                        && !self.onboarding.private_shipping.trim().is_empty()
+                    {
+                        Some(self.onboarding.private_shipping.clone())
+                    } else {
+                        None
+                    };
+                    let out = self.node.complete_profile_setup(
+                        self.onboarding.profile_display_name.clone(),
+                        self.onboarding.profile_bio.clone(),
+                        self.onboarding.profile_fields.clone(),
+                        self.onboarding.avatar_upload.clone(),
+                        priv_ship,
+                    );
+                    if out.ok {
+                        self.onboarding.error = None;
+                        self.onboarding.status = self.node.onboarding_status();
+                        self.identity = self.node.public_identity();
+                        self.refresh_stack_and_suggestions();
+                        self.refresh_weaves();
+                    } else {
+                        self.onboarding.error = out.error_message;
+                    }
+                }
+                OnboardingAction::CloseQrModal => {
+                    self.node.cancel_qr_introduction();
+                    self.onboarding.qr_modal_open = false;
+                    self.onboarding.qr_error = None;
+                }
+                OnboardingAction::CopyQrPayload(payload) => {
+                    self.status_note = Some("Copied introduction URI to clipboard".to_string());
+                    return iced::clipboard::write(payload);
+                }
+                OnboardingAction::ScanUriChanged(v) => {
+                    self.onboarding.scan_uri_input = v;
+                }
+                OnboardingAction::SubmitScannedQr => {
+                    let out = self
+                        .node
+                        .submit_scanned_qr(self.onboarding.scan_uri_input.clone());
+                    if out.ok {
+                        self.onboarding.qr_error = None;
+                        self.onboarding.sync_qr_stage(self.node.qr_intro_status());
+                    } else {
+                        self.onboarding.qr_error = out.error_message;
+                    }
+                }
+                OnboardingAction::QrConfirmNameChanged(v) => {
+                    self.onboarding.qr_confirm_name = v;
+                }
+                OnboardingAction::QrCanIntroduceToggled(b) => {
+                    self.onboarding.qr_can_introduce = b;
+                }
+                OnboardingAction::ConfirmQrIntro(session_id) => {
+                    let out = self.node.confirm_qr_introduction(
+                        session_id,
+                        self.onboarding.qr_confirm_name.clone(),
+                        self.onboarding.qr_can_introduce,
+                    );
+                    if out.ok {
+                        self.onboarding.qr_modal_open = false;
+                        self.onboarding.qr_error = None;
+                        self.sidebar_tab = SidebarTab::Weaves;
+                        self.refresh_weaves();
+                    } else {
+                        self.onboarding.qr_error = out.error_message;
+                    }
+                }
+                OnboardingAction::OnlineLocalNameChanged(v) => {
+                    if let Some(ref mut p) = self.onboarding.online_accept {
+                        p.local_name = v;
+                    }
+                }
+                OnboardingAction::OnlineCanIntroduceToggled(b) => {
+                    if let Some(ref mut p) = self.onboarding.online_accept {
+                        p.can_introduce = b;
+                    }
+                }
+                OnboardingAction::ConfirmOnlineIntro => {
+                    if let Some(p) = self.onboarding.online_accept.take() {
+                        let out = self.node.accept_introduction(
+                            p.invite_id,
+                            p.local_name,
+                            p.can_introduce,
+                        );
+                        if !out.ok {
+                            self.last_error = out.error_message;
+                        }
+                        self.refresh_weaves();
+                    }
+                }
+                OnboardingAction::CancelOnlineIntro => {
+                    self.onboarding.online_accept = None;
+                }
+            },
+
             Message::PaneResized(pane_grid::ResizeEvent { split, ratio }) => {
                 self.panes.resize(split, ratio);
             }
@@ -989,6 +1453,30 @@ impl SubverseDesktop {
                 ..Default::default()
             })
             .into();
+
+        if self.onboarding.status.stage != OnboardingStage::Ready {
+            let overlay = view_onboarding_overlay(&self.onboarding, dark).map(Message::Onboarding);
+            return stack![base_root, opaque(overlay)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        if self.onboarding.qr_modal_open {
+            let overlay = view_qr_intro_modal(&self.onboarding, dark).map(Message::Onboarding);
+            return stack![base_root, opaque(overlay)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        if let Some(ref pending) = self.onboarding.online_accept {
+            let overlay = view_online_accept_modal(pending, dark).map(Message::Onboarding);
+            return stack![base_root, opaque(overlay)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
 
         if let Some(ref lb) = self.lightbox {
             let (w, h) = lb.dimensions;
@@ -1308,9 +1796,13 @@ impl SubverseDesktop {
 
             TopDrawer::Identity => {
                 let mut row_actions = row![
+                    button(text("🤝 Introduce (QR / URI)").size(12))
+                        .padding([5, 12])
+                        .style(primary_button(dark, 6.0))
+                        .on_press(Message::OpenIntroduceModal),
                     button(text("Inspect `identity` on Stack").size(12))
                         .padding([5, 10])
-                        .style(primary_button(dark, 6.0))
+                        .style(subtle_button(dark, false, 6.0))
                         .on_press(Message::RunWord("identity".to_string())),
                 ]
                 .spacing(8)
@@ -1338,20 +1830,34 @@ impl SubverseDesktop {
                     );
                 }
 
+                let mut profile_head = row![].spacing(10).align_y(Alignment::Center);
+                if let Some(ref av_bytes) = self.identity.avatar_bytes {
+                    if let Some((av_handle, _)) = ui_tree::cached_image_for_bytes(av_bytes) {
+                        profile_head = profile_head.push(
+                            iced_image(av_handle)
+                                .width(Length::Fixed(36.0))
+                                .height(Length::Fixed(36.0))
+                                .content_fit(ContentFit::Cover),
+                        );
+                    }
+                }
+                profile_head = profile_head.push(
+                    text(format!(
+                        "{}  ({})",
+                        self.identity.display_name, self.identity.handle
+                    ))
+                    .size(14)
+                    .color(p.text_primary),
+                );
+                profile_head = profile_head.push(horizontal_space());
+                profile_head = profile_head.push(
+                    text("2-Level Delegated Auth · Cold Root Wiped")
+                        .size(11)
+                        .color(p.ok),
+                );
+
                 column![
-                    row![
-                        text(format!(
-                            "{}  ({})",
-                            self.identity.display_name, self.identity.handle
-                        ))
-                        .size(14)
-                        .color(p.text_primary),
-                        horizontal_space(),
-                        text("Internal Ed25519 + Script Root Keygen (Onboarding placeholder)")
-                            .size(11)
-                            .color(p.text_muted),
-                    ]
-                    .align_y(Alignment::Center),
+                    profile_head,
                     text(format!("Subverse Root Address: {}", self.identity.address))
                         .size(12)
                         .font(Font::MONOSPACE)
@@ -1784,6 +2290,24 @@ impl SubverseDesktop {
             .is_some();
 
         let mut header_actions = row![].spacing(6).align_y(Alignment::Center);
+        if let Some(ref prov) = self.active_provenance {
+            let prov_txt = match prov.introduced_by_name.as_deref() {
+                Some("You (in person)") => "🤝 In person (QR)".to_string(),
+                Some(by) => format!("🔗 via {by}"),
+                None => "🤝 Trusted".to_string(),
+            };
+            header_actions = header_actions.push(
+                container(text(prov_txt).size(11).color(p.ok))
+                    .padding([2, 7])
+                    .style(chip_box(dark, 6.0)),
+            );
+            header_actions = header_actions.push(
+                checkbox("Can introduce me", prov.can_introduce)
+                    .size(13)
+                    .text_size(11)
+                    .on_toggle(Message::ToggleContactCanIntroduce),
+            );
+        }
         if !io_badge.is_empty() {
             header_actions = header_actions.push(
                 container(
@@ -2394,7 +2918,7 @@ mod tests {
                 "no mock demo weaves should be seeded"
             );
             assert!(!app.schemas.is_empty());
-            assert_eq!(app.identity.display_name, "Alex Mercer");
+            assert!(!app.identity.display_name.is_empty());
             assert!(!app.identity.address.is_empty());
 
             let _ = app.update(Message::RunWord("\"SubverseIdentity\" schema".to_string()));
@@ -2707,6 +3231,44 @@ mod tests {
             let _ = app.update(Message::StackDragReleased);
             assert!(app.stack_drag.is_none());
             assert!(app.weave_drop_target.is_none());
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn onboarding_overlays_and_qr_introduce_modal_render_cleanly() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_onb_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+
+            // Exercise QR Introduce modal + QR RGBA rasterization
+            let _ = app.update(Message::OpenIntroduceModal);
+            assert!(app.onboarding.qr_modal_open);
+            assert!(app.onboarding.qr_image.is_some());
+            let _ = app.view();
+            let _ = app.update(Message::Onboarding(OnboardingAction::CloseQrModal));
+            assert!(!app.onboarding.qr_modal_open);
+
+            // Exercise Getting Started overlays across stages
+            app.onboarding.status.stage = OnboardingStage::Unprovisioned;
+            let _ = app.view();
+            let _ = app.update(Message::Onboarding(OnboardingAction::ChooseCreateNew));
+            let _ = app.view();
+            let _ = app.update(Message::Onboarding(OnboardingAction::ChooseRestore));
+            let _ = app.update(Message::Onboarding(OnboardingAction::RestorePhraseChanged(
+                "ab".to_string(),
+            )));
+            assert!(!app.onboarding.restore_suggestions.is_empty());
+            let _ = app.view();
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

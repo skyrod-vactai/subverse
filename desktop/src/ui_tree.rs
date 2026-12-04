@@ -60,6 +60,13 @@ pub enum UiAction {
     PayInvoice(String),
     SetCollectionMode { node_id: u32, mode: CollectionMode },
     OpenImage { title: String, bytes: Vec<u8> },
+    OpenIntroAcceptModal {
+        invite_id: String,
+        introducer_name: String,
+        subject_address: String,
+        subject_display_name: String,
+    },
+    IgnoreIntro(String),
 }
 
 pub fn render_ui_tree<'a>(
@@ -519,6 +526,73 @@ fn render_ui_node<'a>(
                 .padding(12)
                 .width(Length::Fill)
                 .style(card_box(dark, !paid, 12.0))
+                .into()
+        }
+
+        UiKind::IntroInvite {
+            invite_id,
+            introducer_name,
+            subject_address,
+            subject_display_name,
+            status,
+            ..
+        } => {
+            let short_subj = if subject_address.len() > 14 {
+                format!("{}…", &subject_address[..14])
+            } else {
+                subject_address.clone()
+            };
+            let is_pending = status == "pending";
+            let status_badge = match status.as_str() {
+                "accepted" => ("✓ Accepted", p.ok),
+                "ignored" => ("Ignored", p.text_muted),
+                _ => ("Pending", p.accent),
+            };
+            let mut col = column![
+                row![
+                    text(format!(
+                        "🔗 {} wants to introduce you to {}",
+                        introducer_name, subject_display_name
+                    ))
+                    .size(14)
+                    .color(p.text_primary),
+                    horizontal_space(),
+                    text(status_badge.0).size(12).color(status_badge.1),
+                ]
+                .align_y(Alignment::Center),
+                text(format!("Subverse ID: {short_subj}"))
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(p.text_muted),
+            ]
+            .spacing(6);
+
+            if is_pending {
+                col = col.push(
+                    row![
+                        button(text("Accept Introduction…").size(12))
+                            .padding([5, 12])
+                            .style(primary_button(dark, 7.0))
+                            .on_press(UiAction::OpenIntroAcceptModal {
+                                invite_id: invite_id.clone(),
+                                introducer_name: introducer_name.clone(),
+                                subject_address: subject_address.clone(),
+                                subject_display_name: subject_display_name.clone(),
+                            }),
+                        button(text("Ignore").size(12))
+                            .padding([5, 12])
+                            .style(subtle_button(dark, false, 7.0))
+                            .on_press(UiAction::IgnoreIntro(invite_id.clone())),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+
+            container(col)
+                .padding(12)
+                .width(Length::Fill)
+                .style(card_box(dark, is_pending, 12.0))
                 .into()
         }
 

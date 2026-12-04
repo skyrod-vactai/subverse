@@ -4817,6 +4817,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quick-protobuf"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5904,10 +5910,14 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "subverse_core"
 version = "0.1.0"
 dependencies = [
+ "base64ct",
  "cache",
  "flume",
+ "getrandom 0.2.17",
  "graph_store",
  "hex",
+ "hkdf",
+ "hmac",
  "kcats",
  "once_cell",
  "serde",
@@ -5915,6 +5925,7 @@ dependencies = [
  "sha2",
  "tokio",
  "uniffi",
+ "zeroize",
 ]
 
 [[package]]
@@ -5923,9 +5934,11 @@ version = "0.1.0"
 dependencies = [
  "directories",
  "flume",
+ "getrandom 0.2.17",
  "hex",
  "iced",
  "image",
+ "qrcode",
  "serde",
  "serde_json",
  "subverse_core",

@@ -1,0 +1,886 @@
+use crate::theme::{
+    card_box, chip_box, panel_box, primary_button, subtle_button, txt as text, Palette, EMOJI_FONT,
+};
+use iced::widget::{
+    button, checkbox, column, container, horizontal_rule, horizontal_space, image as iced_image,
+    mouse_area, row, scrollable, text_input,
+};
+use iced::{Alignment, Background, Color, ContentFit, Element, Font, Length};
+use qrcode::{EcLevel, QrCode};
+use std::time::Instant;
+use subverse_core::{
+    AvatarUpload, OnboardingStage, OnboardingStatus, ParsedProfileDraft, ProfileFieldItem,
+    ProfileFieldKind, QrIntroStage,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WelcomeChoice {
+    Landing,
+    CollectingEntropy,
+    RestoringMnemonic,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingOnlineAccept {
+    pub invite_id: String,
+    pub introducer_name: String,
+    pub subject_address: String,
+    pub local_name: String,
+    pub can_introduce: bool,
+}
+
+pub struct OnboardingUiState {
+    pub status: OnboardingStatus,
+    pub welcome_choice: WelcomeChoice,
+    pub started_instant: Instant,
+    pub quiz_word_a: String,
+    pub quiz_word_b: String,
+    pub restore_phrase: String,
+    pub restore_passphrase: String,
+    pub restore_suggestions: Vec<String>,
+    pub profile_display_name: String,
+    pub profile_bio: String,
+    pub profile_fields: Vec<ProfileFieldItem>,
+    pub private_shipping: String,
+    pub save_shipping_privately: bool,
+    pub avatar_upload: Option<AvatarUpload>,
+    pub avatar_preview: Option<iced_image::Handle>,
+    pub error: Option<String>,
+
+    // QR Introduction modal state
+    pub qr_modal_open: bool,
+    pub qr_stage: QrIntroStage,
+    pub qr_image: Option<(String, iced_image::Handle)>,
+    pub scan_uri_input: String,
+    pub qr_confirm_name: String,
+    pub qr_can_introduce: bool,
+    pub qr_error: Option<String>,
+
+    // Online introduction confirmation modal
+    pub online_accept: Option<PendingOnlineAccept>,
+}
+
+impl OnboardingUiState {
+    pub fn new(initial_status: OnboardingStatus, default_name: &str) -> Self {
+        let mut s = Self {
+            status: initial_status,
+            welcome_choice: WelcomeChoice::Landing,
+            started_instant: Instant::now(),
+            quiz_word_a: String::new(),
+            quiz_word_b: String::new(),
+            restore_phrase: String::new(),
+            restore_passphrase: String::new(),
+            restore_suggestions: Vec::new(),
+            profile_display_name: default_name.to_string(),
+            profile_bio: String::new(),
+            profile_fields: vec![
+                ProfileFieldItem {
+                    kind: ProfileFieldKind::Phone,
+                    label: "Phone".to_string(),
+                    value: String::new(),
+                    publish_public: false,
+                },
+                ProfileFieldItem {
+                    kind: ProfileFieldKind::Email,
+                    label: "Email".to_string(),
+                    value: String::new(),
+                    publish_public: false,
+                },
+                ProfileFieldItem {
+                    kind: ProfileFieldKind::Organization,
+                    label: "Organization".to_string(),
+                    value: String::new(),
+                    publish_public: false,
+                },
+            ],
+            private_shipping: String::new(),
+            save_shipping_privately: true,
+            avatar_upload: None,
+            avatar_preview: None,
+            error: None,
+            qr_modal_open: false,
+            qr_stage: QrIntroStage::Idle,
+            qr_image: None,
+            scan_uri_input: String::new(),
+            qr_confirm_name: String::new(),
+            qr_can_introduce: true,
+            qr_error: None,
+            online_accept: None,
+        };
+        s.sync_qr_cache();
+        s
+    }
+
+    pub fn apply_vcard_draft(&mut self, draft: ParsedProfileDraft) {
+        if !draft.display_name.trim().is_empty() {
+            self.profile_display_name = draft.display_name;
+        }
+        if !draft.bio.trim().is_empty() {
+            self.profile_bio = draft.bio;
+        }
+        if !draft.fields.is_empty() {
+            self.profile_fields = draft.fields;
+        }
+        if !draft.private_shipping_address.trim().is_empty() {
+            self.private_shipping = draft.private_shipping_address;
+            self.save_shipping_privately = draft.save_shipping_privately;
+        }
+    }
+
+    pub fn sync_qr_stage(&mut self, next: QrIntroStage) {
+        if let QrIntroStage::Confirming {
+            ref peer_display_name,
+            ..
+        } = next
+        {
+            if !matches!(self.qr_stage, QrIntroStage::Confirming { .. }) {
+                self.qr_confirm_name = peer_display_name.clone();
+                self.qr_can_introduce = true; // Default ON for in-person QR intros!
+                self.qr_modal_open = true;
+            }
+        }
+        if matches!(next, QrIntroStage::Completed { .. }) {
+            self.qr_modal_open = false;
+            self.scan_uri_input.clear();
+            self.qr_error = None;
+        }
+        self.qr_stage = next;
+        self.sync_qr_cache();
+    }
+
+    fn sync_qr_cache(&mut self) {
+        if let QrIntroStage::WaitingForScan { ref qr_payload, .. } = self.qr_stage {
+            let needs_rebuild = self
+                .qr_image
+                .as_ref()
+                .map(|(cached, _)| cached != qr_payload)
+                .unwrap_or(true);
+            if needs_rebuild {
+                self.qr_image = qr_payload_to_handle(qr_payload).map(|h| (qr_payload.clone(), h));
+            }
+        } else {
+            self.qr_image = None;
+        }
+    }
+}
+
+pub fn qr_payload_to_handle(payload: &str) -> Option<iced_image::Handle> {
+    let code = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M).ok()?;
+    let width = code.width();
+    let quiet = 4usize;
+    let scale = 6usize;
+    let total_modules = width + quiet * 2;
+    let img_px = total_modules * scale;
+    let colors = code.to_colors();
+
+    let mut rgba = vec![255u8; img_px * img_px * 4];
+    for my in 0..width {
+        for mx in 0..width {
+            if colors[my * width + mx] == qrcode::Color::Dark {
+                let py0 = (my + quiet) * scale;
+                let px0 = (mx + quiet) * scale;
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let off = ((py0 + dy) * img_px + (px0 + dx)) * 4;
+                        rgba[off] = 16;
+                        rgba[off + 1] = 20;
+                        rgba[off + 2] = 28;
+                        rgba[off + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+    Some(iced_image::Handle::from_rgba(
+        img_px as u32,
+        img_px as u32,
+        rgba,
+    ))
+}
+
+#[derive(Debug, Clone)]
+pub enum OnboardingAction {
+    ChooseCreateNew,
+    ChooseRestore,
+    BackToLanding,
+    EntropySwirl,
+    GenerateSeed,
+    QuizWordAChanged(String),
+    QuizWordBChanged(String),
+    ConfirmBackup,
+    RestorePhraseChanged(String),
+    RestorePassphraseChanged(String),
+    ApplySuggestedWord(String),
+    SubmitRestore,
+    PickVcardFile,
+    PickAvatarFile,
+    ClearAvatar,
+    DisplayNameChanged(String),
+    BioChanged(String),
+    FieldValueChanged(usize, String),
+    FieldPublicToggled(usize, bool),
+    AddContactField(ProfileFieldKind),
+    PrivateShippingChanged(String),
+    SaveShippingPrivatelyToggled(bool),
+    CompleteProfile,
+
+    // QR Introduce modal
+    CloseQrModal,
+    CopyQrPayload(String),
+    ScanUriChanged(String),
+    SubmitScannedQr,
+    QrConfirmNameChanged(String),
+    QrCanIntroduceToggled(bool),
+    ConfirmQrIntro(String),
+
+    // Online Intro Confirmation modal
+    OnlineLocalNameChanged(String),
+    OnlineCanIntroduceToggled(bool),
+    ConfirmOnlineIntro,
+    CancelOnlineIntro,
+}
+
+pub fn view_onboarding_overlay<'a>(
+    ui: &'a OnboardingUiState,
+    dark: bool,
+) -> Element<'a, OnboardingAction> {
+    let p = Palette::for_theme(dark);
+
+    let card_body: Element<'a, OnboardingAction> = match &ui.status.stage {
+        OnboardingStage::Unprovisioned => match ui.welcome_choice {
+            WelcomeChoice::Landing => column![
+                text("Welcome to Subverse").size(24).color(p.text_primary),
+                text(
+                    "Your Subverse identity, social graph, and encrypted Vault belong strictly to you. \
+                     There are no central accounts, passwords, or servers."
+                )
+                .size(13)
+                .color(p.text_muted),
+                horizontal_rule(1),
+                column![
+                    button(
+                        column![
+                            text("✨ Create New Subverse Identity").size(15),
+                            text(
+                                "Mix OS hardware randomness with your own live keystrokes & mouse motion, \
+                                 generate a 12-word paper recovery phrase, and delegate a hot device key."
+                            )
+                            .size(12)
+                            .color(p.text_muted),
+                        ]
+                        .spacing(4),
+                    )
+                    .padding(14)
+                    .width(Length::Fill)
+                    .style(primary_button(dark, 10.0))
+                    .on_press(OnboardingAction::ChooseCreateNew),
+                    button(
+                        column![
+                            text("🔑 Restore from 12-Word Recovery Phrase").size(15),
+                            text(
+                                "Recover your existing Subverse root identity and encrypted Vault streams onto this device."
+                            )
+                            .size(12)
+                            .color(p.text_muted),
+                        ]
+                        .spacing(4),
+                    )
+                    .padding(14)
+                    .width(Length::Fill)
+                    .style(subtle_button(dark, false, 10.0))
+                    .on_press(OnboardingAction::ChooseRestore),
+                ]
+                .spacing(10),
+            ]
+            .spacing(14)
+            .into(),
+
+            WelcomeChoice::CollectingEntropy => {
+                let collected = ui.status.entropy_events;
+                let target = ui.status.entropy_target.max(1);
+                let pct = ((collected as f32 / target as f32) * 100.0).min(100.0) as u32;
+
+                let swirl_pad = mouse_area(
+                    container(
+                        column![
+                            text("🎲 Entropy Mixing Pad")
+                                .size(15)
+                                .color(p.accent),
+                            text(
+                                "Move your mouse randomly across this box and mash random keys on your keyboard. \
+                                 Nanosecond timing jitter is mixed via HKDF-SHA256 with dual OS CSPRNG sources."
+                            )
+                            .size(12)
+                            .color(p.text_muted),
+                            text(format!(
+                                "Progress: {collected} / {target} entropy events ({pct}%)"
+                            ))
+                            .size(13)
+                            .font(Font::MONOSPACE)
+                            .color(if ui.status.entropy_ready { p.ok } else { p.text_primary }),
+                        ]
+                        .spacing(8),
+                    )
+                    .padding(22)
+                    .width(Length::Fill)
+                    .style(chip_box(dark, 10.0)),
+                )
+                .on_move(|_| OnboardingAction::EntropySwirl);
+
+                let mut actions = row![
+                    button(text("← Back").size(13))
+                        .padding([7, 14])
+                        .style(subtle_button(dark, false, 8.0))
+                        .on_press(OnboardingAction::BackToLanding),
+                    horizontal_space(),
+                ]
+                .align_y(Alignment::Center);
+
+                let gen_btn = button(text("Generate 12-Word Master Key →").size(13))
+                    .padding([8, 16])
+                    .style(primary_button(dark, 8.0));
+                actions = actions.push(if ui.status.entropy_ready {
+                    gen_btn.on_press(OnboardingAction::GenerateSeed)
+                } else {
+                    gen_btn
+                });
+
+                column![
+                    text("Step 1 of 3 · Gather True Randomness")
+                        .size(20)
+                        .color(p.text_primary),
+                    swirl_pad,
+                    actions,
+                ]
+                .spacing(14)
+                .into()
+            }
+
+            WelcomeChoice::RestoringMnemonic => {
+                let mut chip_row = row![].spacing(6).align_y(Alignment::Center);
+                for w in &ui.restore_suggestions {
+                    chip_row = chip_row.push(
+                        button(text(w.as_str()).size(12).font(Font::MONOSPACE))
+                            .padding([4, 9])
+                            .style(subtle_button(dark, false, 6.0))
+                            .on_press(OnboardingAction::ApplySuggestedWord(w.clone())),
+                    );
+                }
+
+                let mut col = column![
+                    text("Restore 12-Word Recovery Phrase")
+                        .size(20)
+                        .color(p.text_primary),
+                    text(
+                        "Enter your 12 BIP-39 words separated by spaces. Your master root key will sign a \
+                         fresh delegated device key for this workbench and then wipe itself from RAM and disk."
+                    )
+                    .size(12)
+                    .color(p.text_muted),
+                    text_input(
+                        "abandon ability able about above absent ...",
+                        &ui.restore_phrase
+                    )
+                    .size(14)
+                    .font(Font::MONOSPACE)
+                    .on_input(OnboardingAction::RestorePhraseChanged),
+                ]
+                .spacing(10);
+
+                if !ui.restore_suggestions.is_empty() {
+                    col = col.push(chip_row);
+                }
+
+                col = col.push(
+                    text_input(
+                        "Optional BIP-39 passphrase (leave empty if none)",
+                        &ui.restore_passphrase,
+                    )
+                    .size(12)
+                    .on_input(OnboardingAction::RestorePassphraseChanged),
+                );
+                col = col.push(
+                    row![
+                        button(text("← Back").size(13))
+                            .padding([7, 14])
+                            .style(subtle_button(dark, false, 8.0))
+                            .on_press(OnboardingAction::BackToLanding),
+                        horizontal_space(),
+                        button(text("Restore Subverse Identity →").size(13))
+                            .padding([8, 16])
+                            .style(primary_button(dark, 8.0))
+                            .on_press(OnboardingAction::SubmitRestore),
+                    ]
+                    .align_y(Alignment::Center),
+                );
+                col.into()
+            }
+        },
+
+        OnboardingStage::AwaitingBackup {
+            words,
+            quiz_index_a,
+            quiz_index_b,
+        } => {
+            let mut grid = column![].spacing(6);
+            for (row_idx, chunk) in words.chunks(3).enumerate() {
+                let mut r = row![].spacing(8);
+                for (col_idx, w) in chunk.iter().enumerate() {
+                    let num = row_idx * 3 + col_idx + 1;
+                    r = r.push(
+                        container(
+                            row![
+                                text(format!("{num:>2}."))
+                                    .size(12)
+                                    .font(Font::MONOSPACE)
+                                    .color(p.text_muted),
+                                text(w.as_str())
+                                    .size(14)
+                                    .font(Font::MONOSPACE)
+                                    .color(p.accent),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([7, 10])
+                        .width(Length::FillPortion(1))
+                        .style(chip_box(dark, 7.0)),
+                    );
+                }
+                grid = grid.push(r);
+            }
+
+            column![
+                text("Step 2 of 3 · Write Down Your 12-Word Key")
+                    .size(20)
+                    .color(p.text_primary),
+                container(
+                    text(
+                        "⚠️ Write these 12 words on a physical piece of paper in exact order. \
+                         These words are the keys to your Subverse kingdom and all your encrypted Vault data. \
+                         As soon as you verify below, the master root key is permanently wiped from this device!"
+                    )
+                    .size(12)
+                    .color(p.warn),
+                )
+                .padding(10)
+                .width(Length::Fill)
+                .style(chip_box(dark, 8.0)),
+                grid,
+                horizontal_rule(1),
+                text("Confirm your paper backup by entering these two words:")
+                    .size(13)
+                    .color(p.text_primary),
+                row![
+                    text_input(
+                        &format!("Word #{}", quiz_index_a + 1),
+                        &ui.quiz_word_a,
+                    )
+                    .size(13)
+                    .font(Font::MONOSPACE)
+                    .on_input(OnboardingAction::QuizWordAChanged)
+                    .width(Length::FillPortion(1)),
+                    text_input(
+                        &format!("Word #{}", quiz_index_b + 1),
+                        &ui.quiz_word_b,
+                    )
+                    .size(13)
+                    .font(Font::MONOSPACE)
+                    .on_input(OnboardingAction::QuizWordBChanged)
+                    .width(Length::FillPortion(1)),
+                ]
+                .spacing(10),
+                row![
+                    horizontal_space(),
+                    button(text("Verify Backup & Wipe Root Key →").size(13))
+                        .padding([8, 16])
+                        .style(primary_button(dark, 8.0))
+                        .on_press(OnboardingAction::ConfirmBackup),
+                ],
+            ]
+            .spacing(12)
+            .into()
+        }
+
+        OnboardingStage::AwaitingProfile { root_address } => {
+            let mut fields_col = column![].spacing(6);
+            for (idx, f) in ui.profile_fields.iter().enumerate() {
+                fields_col = fields_col.push(
+                    row![
+                        container(
+                            text(f.label.as_str())
+                                .size(12)
+                                .font(Font::MONOSPACE)
+                                .color(p.text_muted)
+                        )
+                        .width(Length::Fixed(96.0)),
+                        text_input(&format!("{} (optional)", f.label), &f.value)
+                            .size(13)
+                            .on_input(move |v| OnboardingAction::FieldValueChanged(idx, v))
+                            .width(Length::Fill),
+                        checkbox("Public", f.publish_public)
+                            .size(14)
+                            .text_size(12)
+                            .on_toggle(move |b| OnboardingAction::FieldPublicToggled(idx, b)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+
+            let mut avatar_row = row![
+                button(text("📷 Choose Photo…").size(12))
+                    .padding([5, 10])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(OnboardingAction::PickAvatarFile),
+                button(text("📇 Import vCard (.vcf)…").size(12))
+                    .padding([5, 10])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(OnboardingAction::PickVcardFile),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if let Some(ref handle) = ui.avatar_preview {
+                avatar_row = avatar_row.push(
+                    iced_image(handle.clone())
+                        .width(Length::Fixed(38.0))
+                        .height(Length::Fixed(38.0))
+                        .content_fit(ContentFit::Cover),
+                );
+                avatar_row = avatar_row.push(
+                    button(text("✕ Remove").size(11))
+                        .padding([3, 7])
+                        .style(subtle_button(dark, false, 5.0))
+                        .on_press(OnboardingAction::ClearAvatar),
+                );
+            }
+
+            column![
+                text("Step 3 of 3 · Public Profile Stream")
+                    .size(20)
+                    .color(p.text_primary),
+                text(format!("Root Identity: {root_address}"))
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(p.accent),
+                text(
+                    "Choose what goes into your public profile stream. Sensitive contact fields \
+                     default to unchecked so they stay off your public stream unless you opt in."
+                )
+                .size(12)
+                .color(p.text_muted),
+                avatar_row,
+                row![
+                    text_input("Display Name (public)", &ui.profile_display_name)
+                        .size(14)
+                        .on_input(OnboardingAction::DisplayNameChanged)
+                        .width(Length::FillPortion(1)),
+                    text_input("Short bio / note (optional, public)", &ui.profile_bio)
+                        .size(13)
+                        .on_input(OnboardingAction::BioChanged)
+                        .width(Length::FillPortion(1)),
+                ]
+                .spacing(8),
+                fields_col,
+                row![
+                    button(text("+ Phone").size(11))
+                        .padding([3, 8])
+                        .style(subtle_button(dark, false, 5.0))
+                        .on_press(OnboardingAction::AddContactField(ProfileFieldKind::Phone)),
+                    button(text("+ Email").size(11))
+                        .padding([3, 8])
+                        .style(subtle_button(dark, false, 5.0))
+                        .on_press(OnboardingAction::AddContactField(ProfileFieldKind::Email)),
+                ]
+                .spacing(6),
+                horizontal_rule(1),
+                checkbox(
+                    "Save shipping address to Private Encrypted Vault only (never public)",
+                    ui.save_shipping_privately,
+                )
+                .size(14)
+                .text_size(12)
+                .on_toggle(OnboardingAction::SaveShippingPrivatelyToggled),
+                text_input(
+                    "Private shipping address (stored only in your encrypted Vault)",
+                    &ui.private_shipping,
+                )
+                .size(12)
+                .on_input(OnboardingAction::PrivateShippingChanged),
+                row![
+                    horizontal_space(),
+                    button(text("Seal Public Profile & Enter Subverse →").size(13))
+                        .padding([8, 16])
+                        .style(primary_button(dark, 8.0))
+                        .on_press(OnboardingAction::CompleteProfile),
+                ],
+            ]
+            .spacing(10)
+            .into()
+        }
+
+        OnboardingStage::Ready => text("Ready").size(14).into(),
+    };
+
+    let mut outer = column![card_body].spacing(10);
+    if let Some(ref err) = ui.error {
+        outer = outer.push(
+            container(text(err.as_str()).size(12).color(p.danger))
+                .padding([8, 10])
+                .width(Length::Fill)
+                .style(chip_box(dark, 6.0)),
+        );
+    }
+
+    let modal = container(scrollable(outer))
+        .padding(24)
+        .max_width(640.0)
+        .style(card_box(dark, true, 14.0));
+
+    container(modal)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.02, 0.03, 0.06, 0.88))),
+            ..Default::default()
+        })
+        .into()
+}
+
+pub fn view_qr_intro_modal<'a>(
+    ui: &'a OnboardingUiState,
+    dark: bool,
+) -> Element<'a, OnboardingAction> {
+    let p = Palette::for_theme(dark);
+
+    let header = row![
+        text("🤝 In-Person Introduction").size(17).color(p.text_primary),
+        horizontal_space(),
+        button(text("✕ Cancel").size(12))
+            .padding([4, 10])
+            .style(subtle_button(dark, false, 6.0))
+            .on_press(OnboardingAction::CloseQrModal),
+    ]
+    .align_y(Alignment::Center);
+
+    let body: Element<'a, OnboardingAction> = match &ui.qr_stage {
+        QrIntroStage::WaitingForScan { qr_payload, .. } => {
+            let mut col = column![
+                text(
+                    "Either let the other person scan this QR code with their Subverse camera, \
+                     OR paste their `subverse:intro1:...` code below. Only ONE scan is needed!"
+                )
+                .size(12)
+                .color(p.text_muted),
+            ]
+            .spacing(10)
+            .align_x(Alignment::Center);
+
+            if let Some((_, ref handle)) = ui.qr_image {
+                col = col.push(
+                    container(
+                        iced_image(handle.clone())
+                            .width(Length::Fixed(240.0))
+                            .height(Length::Fixed(240.0))
+                            .content_fit(ContentFit::Contain),
+                    )
+                    .padding(8)
+                    .style(panel_box(false)),
+                );
+            }
+
+            col = col.push(
+                row![
+                    text_input("QR URI", qr_payload)
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .width(Length::Fill),
+                    button(text("Copy URI").size(12))
+                        .padding([6, 12])
+                        .style(subtle_button(dark, false, 6.0))
+                        .on_press(OnboardingAction::CopyQrPayload(qr_payload.clone())),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+            col = col.push(horizontal_rule(1));
+            col = col.push(
+                row![
+                    text_input(
+                        "Or paste someone else's subverse:intro1:... URI here",
+                        &ui.scan_uri_input,
+                    )
+                    .size(12)
+                    .font(Font::MONOSPACE)
+                    .on_input(OnboardingAction::ScanUriChanged)
+                    .on_submit(OnboardingAction::SubmitScannedQr)
+                    .width(Length::Fill),
+                    button(text("Connect QR →").size(12))
+                        .padding([6, 14])
+                        .style(primary_button(dark, 6.0))
+                        .on_press(OnboardingAction::SubmitScannedQr),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+            col.into()
+        }
+
+        QrIntroStage::Connecting { .. } => column![
+            text("⏳ Performing mutual X25519 + delegated-auth handshake…")
+                .size(14)
+                .color(p.accent),
+            text("Verifying single-use QR secret over LAN / Relay…")
+                .size(12)
+                .color(p.text_muted),
+        ]
+        .spacing(8)
+        .into(),
+
+        QrIntroStage::Confirming {
+            session_id,
+            peer_address,
+            sas_emoji,
+            sas_code,
+            ..
+        } => column![
+            text("Verify Short Authentication Code")
+                .size(15)
+                .color(p.text_primary),
+            container(
+                row![
+                    text(sas_emoji.as_str()).size(26).font(EMOJI_FONT),
+                    text(format!("Code: {sas_code}"))
+                        .size(20)
+                        .font(Font::MONOSPACE)
+                        .color(p.accent),
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 16])
+            .width(Length::Fill)
+            .style(chip_box(dark, 8.0)),
+            text(format!("Peer Root ID: {peer_address}"))
+                .size(11)
+                .font(Font::MONOSPACE)
+                .color(p.text_muted),
+            text_input("Local Name for Contact", &ui.qr_confirm_name)
+                .size(13)
+                .on_input(OnboardingAction::QrConfirmNameChanged),
+            checkbox(
+                "Allow this person to introduce me to others",
+                ui.qr_can_introduce,
+            )
+            .size(15)
+            .text_size(13)
+            .on_toggle(OnboardingAction::QrCanIntroduceToggled),
+            row![
+                horizontal_space(),
+                button(text("✓ Confirm & Add to Trust Graph").size(13))
+                    .padding([8, 16])
+                    .style(primary_button(dark, 8.0))
+                    .on_press(OnboardingAction::ConfirmQrIntro(session_id.clone())),
+            ],
+        ]
+        .spacing(10)
+        .into(),
+
+        QrIntroStage::Failed { message } => column![
+            text(format!("Introduction failed: {message}"))
+                .size(13)
+                .color(p.danger),
+        ]
+        .spacing(8)
+        .into(),
+
+        _ => text("Starting QR session…").size(13).into(),
+    };
+
+    let mut outer = column![header, horizontal_rule(1), body].spacing(10);
+    if let Some(ref err) = ui.qr_error {
+        outer = outer.push(text(err.as_str()).size(12).color(p.danger));
+    }
+
+    container(
+        container(outer)
+            .padding(20)
+            .max_width(520.0)
+            .style(card_box(dark, true, 12.0)),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .style(move |_theme| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.78))),
+        ..Default::default()
+    })
+    .into()
+}
+
+pub fn view_online_accept_modal<'a>(
+    pending: &'a PendingOnlineAccept,
+    dark: bool,
+) -> Element<'a, OnboardingAction> {
+    let p = Palette::for_theme(dark);
+
+    let card = container(
+        column![
+            row![
+                text(format!(
+                    "🔗 Introduction from {}",
+                    pending.introducer_name
+                ))
+                .size(16)
+                .color(p.text_primary),
+                horizontal_space(),
+                button(text("✕ Cancel").size(12))
+                    .padding([4, 9])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(OnboardingAction::CancelOnlineIntro),
+            ]
+            .align_y(Alignment::Center),
+            horizontal_rule(1),
+            text(format!("Subject Root ID: {}", pending.subject_address))
+                .size(11)
+                .font(Font::MONOSPACE)
+                .color(p.text_muted),
+            text_input("Local Name for Contact", &pending.local_name)
+                .size(13)
+                .on_input(OnboardingAction::OnlineLocalNameChanged),
+            checkbox(
+                "Allow this person to introduce me to others",
+                pending.can_introduce,
+            )
+            .size(15)
+            .text_size(13)
+            .on_toggle(OnboardingAction::OnlineCanIntroduceToggled),
+            row![
+                horizontal_space(),
+                button(text("✓ Accept Introduction").size(13))
+                    .padding([8, 16])
+                    .style(primary_button(dark, 8.0))
+                    .on_press(OnboardingAction::ConfirmOnlineIntro),
+            ],
+        ]
+        .spacing(10),
+    )
+    .padding(20)
+    .max_width(480.0)
+    .style(card_box(dark, true, 12.0));
+
+    container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.78))),
+            ..Default::default()
+        })
+        .into()
+}
