@@ -522,8 +522,8 @@ pub fn summarize_stack_item(
                         .get("author_name")
                         .or_else(|| entries.get("author"))
                         .or_else(|| entries.get("sender"))
-                        .or_else(|| entries.get("author_id"))
                         .and_then(item_as_str)
+                        .filter(|s| !s.trim().is_empty())
                         .unwrap_or_default();
                     let preview = entries
                         .get("content")
@@ -596,6 +596,7 @@ pub struct ArenaBuilder<'a> {
     pub stack_items: &'a [Item],
     pub handoff_labels: &'a HashMap<usize, String>,
     pub local_identities: &'a [String],
+    pub author_names: &'a HashMap<String, String>,
     pub intro_statuses: &'a HashMap<String, String>,
 }
 
@@ -1092,18 +1093,28 @@ impl<'a> ArenaBuilder<'a> {
                     .or_else(|| entries.get("sender"))
                     .and_then(item_as_str)
                     .unwrap_or_default();
-                let author_name = entries
-                    .get("author_name")
-                    .or_else(|| entries.get("author"))
-                    .or_else(|| entries.get("sender"))
-                    .and_then(item_as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| truncate_str(&author_id, 12));
                 let is_own = !author_id.is_empty()
                     && self
                         .local_identities
                         .iter()
                         .any(|id| !id.is_empty() && id == &author_id);
+                let author_name = if author_id == "anon" {
+                    "Anonymous".to_string()
+                } else if let Some(resolved) = self
+                    .author_names
+                    .get(&author_id)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    resolved.clone()
+                } else {
+                    entries
+                        .get("author_name")
+                        .or_else(|| entries.get("author"))
+                        .or_else(|| entries.get("sender"))
+                        .and_then(item_as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| truncate_str(&author_id, 12))
+                };
                 let sent_at_ms = entries
                     .get("sent_at")
                     .or_else(|| entries.get("timestamp"))

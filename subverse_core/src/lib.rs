@@ -1361,6 +1361,101 @@ fn local_identity_list(guard: &SessionInner) -> Vec<String> {
     ]
 }
 
+/// Loads authoritative `address -> display_name` from local `GraphStore` `SubverseIdentity` nodes,
+/// preferring the latest `updated_at_ms` (and self-asserted rows on timestamp ties).
+/// Must NOT be called while holding `self.inner`.
+fn load_subverse_identity_names(db_path: &Path) -> HashMap<String, String> {
+    let mut best: HashMap<String, (bool, i64, String)> = HashMap::new();
+    let Ok(shared) = kcats_db::open_shared_store(db_path) else {
+        return HashMap::new();
+    };
+    let Ok(store) = shared.lock() else {
+        return HashMap::new();
+    };
+    let Ok(res) = store.execute_cypher(
+        "MATCH (s:SubverseIdentity) RETURN s.address AS addr, s.display_name AS dn, s.name AS n, s.updated_at_ms AS ts, s._asserter AS asserter",
+        &HashMap::new(),
+    ) else {
+        return HashMap::new();
+    };
+    for row in &res.rows {
+        let Some(addr) = row.get("addr").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let name = row
+            .get("dn")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                row.get("n")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let Some(clean_name) = name else {
+            continue;
+        };
+        let ts = row
+            .get("ts")
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+            .unwrap_or(0);
+        let self_asserted = row.get("asserter").and_then(|v| v.as_str()) == Some(addr);
+        let replace = match best.get(addr) {
+            None => true,
+            Some(&(prev_sa, prev_ts, _)) => (self_asserted, ts) >= (prev_sa, prev_ts),
+        };
+        if replace {
+            best.insert(addr.to_string(), (self_asserted, ts, clean_name.to_string()));
+        }
+    }
+    best.into_iter().map(|(k, (_, _, v))| (k, v)).collect()
+}
+
+/// Builds the authoritative local `author_id -> display_name` map:
+/// synced `SubverseIdentity` profiles -> `"anon"` -> local contacts (petname) -> own persona.
+fn build_known_author_names(
+    mut names: HashMap<String, String>,
+    guard: &SessionInner,
+) -> HashMap<String, String> {
+    names.insert("anon".to_string(), "Anonymous".to_string());
+    for (root_addr, c) in &guard.contacts {
+        if !c.device_name.trim().is_empty() {
+            names.insert(root_addr.clone(), c.device_name.clone());
+        }
+    }
+    if !guard.public_identity.address.is_empty()
+        && !guard.public_identity.display_name.trim().is_empty()
+    {
+        names.insert(
+            guard.public_identity.address.clone(),
+            guard.public_identity.display_name.clone(),
+        );
+    }
+    names
+}
+
+fn resolve_author_name_from_map(
+    author_names: &HashMap<String, String>,
+    author_id: &str,
+    wire_fallback: Option<&str>,
+) -> Option<String> {
+    if author_id == "anon" {
+        return Some("Anonymous".to_string());
+    }
+    if let Some(resolved) = author_names
+        .get(author_id)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(resolved.to_string());
+    }
+    wire_fallback
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
 #[derive(uniffi::Object)]
 pub struct SubverseNode {
     db_path: PathBuf,
@@ -1824,6 +1919,7 @@ fn eval_notify_predicate_sync(
     is_anonymous: bool,
     predicate_src: &str,
     item: &Item,
+    resolved_author_name: Option<&str>,
     net: &HostNetworkState,
     power: &HostPowerState,
 ) -> Result<Option<(Option<String>, Option<String>, bool)>, String> {
@@ -1833,15 +1929,30 @@ fn eval_notify_predicate_sync(
         .as_ref()
         .and_then(|e| e.get("author_id").and_then(item_as_str))
         .unwrap_or_default();
-    let author_name = item_entries
-        .as_ref()
-        .and_then(|e| {
-            e.get("author_name")
-                .or_else(|| e.get("author"))
-                .or_else(|| e.get("sender"))
-                .and_then(item_as_str)
+    let author_name = resolved_author_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            item_entries.as_ref().and_then(|e| {
+                e.get("author_name")
+                    .or_else(|| e.get("author"))
+                    .or_else(|| e.get("sender"))
+                    .and_then(item_as_str)
+            })
         })
         .unwrap_or_default();
+    let eval_item = if !author_name.is_empty() {
+        match assoc::Associative::try_derive(item.clone()) {
+            Ok(a) => a
+                .insert(fit!("author_name"), author_name.clone().fit())
+                .0
+                .fit(),
+            Err(_) => item.clone(),
+        }
+    } else {
+        item.clone()
+    };
 
     let _db_guard = DB_EVAL_LOCK.lock().unwrap();
     std::env::set_var("KCATS_DB", db_path);
@@ -1866,7 +1977,7 @@ fn eval_notify_predicate_sync(
         dictionary: notify_dict.clone(),
     };
     env.stack.push_front(ctx);
-    env.stack.push_front(item.clone());
+    env.stack.push_front(eval_item);
     env.stack.push_front(pred_item);
     serialize::parse_input(&mut env, "▶️".to_string()).map_err(|e| format!("{e:?}"))?;
 
@@ -1930,6 +2041,7 @@ fn maybe_evaluate_and_emit_notification(
     default_body: &str,
     timestamp_ms: i64,
 ) {
+    let db_names = load_subverse_identity_names(&node.db_path);
     let snapshot = {
         let guard = node.inner.lock().unwrap();
         if guard.active_foreground_weave.as_deref() == Some(weave_id) {
@@ -1953,13 +2065,16 @@ fn maybe_evaluate_and_emit_notification(
         if is_predicate_trivially_silent(&eff) {
             return;
         }
-        let sender_name = entries_opt.as_ref().and_then(|e| {
+        let wire_sender = entries_opt.as_ref().and_then(|e| {
             e.get("author_name")
                 .or_else(|| e.get("author"))
                 .or_else(|| e.get("sender"))
                 .and_then(item_as_str)
                 .filter(|s| !s.trim().is_empty())
         });
+        let author_names = build_known_author_names(db_names, &guard);
+        let sender_name =
+            resolve_author_name_from_map(&author_names, &author_id, wire_sender.as_deref());
         (
             guard.notify_dict.clone(),
             guard.public_identity.clone(),
@@ -1995,6 +2110,7 @@ fn maybe_evaluate_and_emit_notification(
         is_anonymous,
         &effective_pred,
         item,
+        sender_name.as_deref(),
         &net,
         &pow,
     );
@@ -5816,7 +5932,7 @@ impl SubverseNode {
         image_bytes: Vec<u8>,
     ) -> EvalOutcome {
         let keys = self.keys_snapshot();
-        let (peer_assoc, media_pipe, dev_name, media_vault_write) = {
+        let (peer_assoc, media_pipe, author_label, media_vault_write) = {
             let mut guard = self.inner.lock().unwrap();
             let mut vault_writes = Vec::new();
             if keys.provisioned && !guard.recorded_vault_roles.contains("media") {
@@ -5828,10 +5944,19 @@ impl SubverseNode {
                     ));
                 }
             }
+            let author_label = if !guard.public_identity.display_name.trim().is_empty()
+                && guard.public_identity.display_name != guard.device_name
+            {
+                guard.public_identity.display_name.clone()
+            } else if !keys.root_address.is_empty() {
+                keys.root_address.clone()
+            } else {
+                guard.public_identity.display_name.clone()
+            };
             (
                 guard.peer_assoc.clone(),
                 guard.media_index_pipe.clone(),
-                guard.device_name.clone(),
+                author_label,
                 vault_writes,
             )
         };
@@ -5847,7 +5972,7 @@ impl SubverseNode {
             media_pipe.as_ref(),
             &filename,
             &caption,
-            &dev_name,
+            &author_label,
             None,
             &mime_type,
             width,
@@ -6205,9 +6330,11 @@ impl SubverseNode {
             }
         };
 
-        let (notify_dict, identity, title, category, is_anon, sample_items) = {
+        let db_names = load_subverse_identity_names(&self.db_path);
+        let (notify_dict, identity, title, category, is_anon, sample_items, author_names) = {
             let guard = self.inner.lock().unwrap();
             let local_ids = local_identity_list(&guard);
+            let author_names = build_known_author_names(db_names, &guard);
             let Some(w) = guard.weaves.get(&weave_id) else {
                 return NotifyTestReport {
                     valid: false,
@@ -6238,6 +6365,7 @@ impl SubverseNode {
                 w.category,
                 w.summary.is_anonymous,
                 non_own,
+                author_names,
             )
         };
 
@@ -6247,6 +6375,18 @@ impl SubverseNode {
         let mut matched_count = 0u32;
 
         for item in &sample_items {
+            let e_opt = extract_assoc_entries(item);
+            let aid = e_opt
+                .as_ref()
+                .and_then(|e| e.get("author_id").and_then(item_as_str))
+                .unwrap_or_default();
+            let wire_fb = e_opt.as_ref().and_then(|e| {
+                e.get("author_name")
+                    .or_else(|| e.get("author"))
+                    .or_else(|| e.get("sender"))
+                    .and_then(item_as_str)
+            });
+            let resolved = resolve_author_name_from_map(&author_names, &aid, wire_fb.as_deref());
             match eval_notify_predicate_sync(
                 &self.db_path,
                 &notify_dict,
@@ -6257,6 +6397,7 @@ impl SubverseNode {
                 is_anon,
                 &canonical,
                 item,
+                resolved.as_deref(),
                 &net,
                 &pow,
             ) {
@@ -6328,9 +6469,11 @@ impl SubverseNode {
     }
 
     pub fn weave_items(&self, weave_id: String) -> Vec<WeaveItem> {
+        let db_names = load_subverse_identity_names(&self.db_path);
         let mut guard = self.inner.lock().unwrap();
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
+        let author_names = build_known_author_names(db_names, &guard);
         let items = guard
             .weaves
             .get(&weave_id)
@@ -6356,6 +6499,7 @@ impl SubverseNode {
                     stack_items: &stack_snapshot,
                     handoff_labels,
                     local_identities: &local_ids,
+                    author_names: &author_names,
                     intro_statuses,
                 };
                 let tree = builder.build_tree(&rec.item, true);
@@ -6381,9 +6525,11 @@ impl SubverseNode {
 
     /// Projects stack slot `index` into a semantic `UiTree` for the expandable Stack Detail Canvas.
     pub fn inspect_slot(&self, index: u32) -> Option<UiTree> {
+        let db_names = load_subverse_identity_names(&self.db_path);
         let mut guard = self.inner.lock().unwrap();
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
+        let author_names = build_known_author_names(db_names, &guard);
         let target = stack_snapshot.get(index as usize)?.clone();
         let SessionInner {
             ref mut handles,
@@ -6400,6 +6546,7 @@ impl SubverseNode {
             stack_items: &stack_snapshot,
             handoff_labels,
             local_identities: &local_ids,
+            author_names: &author_names,
             intro_statuses,
         };
         Some(builder.build_tree(&target, true))
@@ -7316,7 +7463,6 @@ impl SubverseNode {
                 bio: clean_bio,
                 avatar_bytes: avatar_bytes_opt.or_else(|| guard.public_identity.avatar_bytes.take()),
             };
-            guard.device_name = clean_name.clone();
             guard.onboarding = OnboardingInternalStage::Ready;
 
             queue_role_write(
@@ -9094,12 +9240,21 @@ fn spawn_pair_new_device_watcher(
                                 g.saved_relays.push(r.clone());
                             }
                         }
-                        if g.device_name == "Subverse Device" && !payload.display_name.is_empty() {
-                            g.device_name = payload.display_name.clone();
-                        }
                     }
 
                     nl.activate_provisioned_drawer(&drawer, false, false);
+                    let fallback_dn = payload.display_name.trim().to_string();
+                    if !fallback_dn.is_empty() {
+                        let mut g = nl.inner.lock().unwrap();
+                        if g.public_identity.display_name.trim().is_empty()
+                            || g.public_identity.display_name == g.device_name
+                        {
+                            let (initials, handle) = compute_initials_and_handle(&fallback_dn);
+                            g.public_identity.display_name = fallback_dn;
+                            g.public_identity.initials = initials;
+                            g.public_identity.handle = handle;
+                        }
+                    }
                     sync_device_manifest_async(&nl).await;
                     poll_contact_profile_slots_async(&nl).await;
                     {
@@ -9771,23 +9926,12 @@ fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
                 } else if raw_t.eq_ignore_ascii_case("message")
                     || raw_t.eq_ignore_ascii_case("chatmessage")
                 {
-                    let author = entries
-                        .get("author_name")
-                        .or_else(|| entries.get("author"))
-                        .or_else(|| entries.get("sender"))
-                        .and_then(item_as_str)
-                        .unwrap_or_default();
-                    let inner = entries
+                    entries
                         .get("content")
                         .or_else(|| entries.get("payload"))
                         .or_else(|| entries.get("text"))
                         .map(|c| preview_summary_for_item(db_path, c))
-                        .unwrap_or_default();
-                    if author.is_empty() {
-                        inner
-                    } else {
-                        format!("{author}: {inner}")
-                    }
+                        .unwrap_or_default()
                 } else {
                     other.emit()
                 }
@@ -9844,11 +9988,6 @@ fn append_outbound_item_to_weave(
     } else {
         guard.public_identity.address.clone()
     };
-    let sender_name = if is_anon {
-        "Anonymous".to_string()
-    } else {
-        guard.device_name.clone()
-    };
 
     if let Some(out_cap) = out_cap_opt {
         let short_sid = &out_cap.stream_id[..8.min(out_cap.stream_id.len())];
@@ -9857,7 +9996,6 @@ fn append_outbound_item_to_weave(
             (fit!("type"), fit!("Message")),
             (fit!("id"), msg_id.fit()),
             (fit!("author_id"), author_id.fit()),
-            (fit!("author_name"), sender_name.fit()),
             (fit!("sent_at"), Item::Int(sent_at_ms)),
             (fit!("content"), item),
         ])
@@ -10138,16 +10276,28 @@ fn spawn_weave_input_watchers(
                         );
                     }
                 }
+                let msg_author_id = extract_assoc_entries(&msg_item)
+                    .and_then(|e| e.get("author_id").and_then(item_as_str))
+                    .unwrap_or_default();
                 let notif_body = message_body_for_notification(&node_live.db_path, &msg_item);
                 let msg_for_notify = msg_item.clone();
-                let inserted = {
+                let (inserted, watch_sender_root) = {
                     let mut g = node_live.inner.lock().unwrap();
-                    if let Some(w) = g.weaves.get_mut(&wid_task) {
+                    let need_profile = !msg_author_id.is_empty()
+                        && msg_author_id != "anon"
+                        && !local_identity_list(&g).contains(&msg_author_id)
+                        && decode_digest_32(&msg_author_id).is_ok()
+                        && !g.watched_public_profiles.contains_key(&msg_author_id);
+                    let ins = if let Some(w) = g.weaves.get_mut(&wid_task) {
                         insert_weave_record_ordered(&node_live.db_path, w, msg_id, sent_at, msg_item)
                     } else {
                         false
-                    }
+                    };
+                    (ins, if need_profile { Some(msg_author_id) } else { None })
                 };
+                if let Some(sender_root) = watch_sender_root {
+                    spawn_public_profile_watcher(&node_live, &sender_root);
+                }
                 if inserted {
                     node_live.host.on_event(NodeEvent::WeaveUpdated {
                         weave_id: wid_task.clone(),
@@ -15306,13 +15456,15 @@ END:VCARD\r\n";
         assert!(trust_before.valid);
         assert_eq!(trust_before.matched_count, 0);
 
+        let sender_addr = sender_node.public_identity().address;
         let add_trust = recv_node.eval_kcats(
             "workspace".to_string(),
-            r#"
+            format!(
+                r#"
             "TrustBook" new-stream stream-info [id] 🔍
-            [[type Person] [name "Alice Phone"] [trust 5]] graph-node 🗑️
+            [[type Person] [id "{sender_addr}"] [name "Alice"] [trust 5]] graph-node 🗑️
             "#
-            .to_string(),
+            ),
         );
         assert!(add_trust.ok, "adding Person trust failed: {:?}", add_trust.error_message);
 
@@ -16644,10 +16796,108 @@ END:VCARD\r\n";
         assert!(
             converged,
             "Expected all 3 nodes to converge to 3 DMs across 2 sending devices: bob={} phone={} laptop={}",
-            bob2.weave_items(alice_wid).len(),
+            bob2.weave_items(alice_wid.clone()).len(),
             phone2.weave_items(bob_wid.clone()).len(),
-            laptop2.weave_items(bob_wid).len()
+            laptop2.weave_items(bob_wid.clone()).len()
         );
+
+        // Verify wire messages never leak device names (`author_name` omitted on wire) and peers see
+        // identical resolved sender identity ("Alice") regardless of which device sent!
+        for sid in [&p_dm_sid, &l_dm_sid] {
+            let (raw_msgs, _) = read_stream_with_frontier(&db_bob, sid);
+            for raw in &raw_msgs {
+                if let Some(e) = extract_assoc_entries(raw) {
+                    if e.get("type").and_then(item_as_str).as_deref() == Some("Message") {
+                        assert!(
+                            !e.contains_key("author_name"),
+                            "Wire Message must omit author_name/device_name; got {e:?}"
+                        );
+                    }
+                }
+                let emitted = raw.emit();
+                assert!(!emitted.contains("Alice Phone") && !emitted.contains("Alice Laptop"));
+            }
+        }
+        for w_item in bob2.weave_items(alice_wid) {
+            match &w_item.content.nodes[w_item.content.root as usize].kind {
+                UiKind::Message {
+                    is_own,
+                    author_name,
+                    ..
+                } => {
+                    assert!(!*is_own);
+                    assert_eq!(
+                        author_name, "Alice",
+                        "Bob must see unified 'Alice' author regardless of Phone vs Laptop"
+                    );
+                }
+                other => panic!("expected UiKind::Message on Bob's weave, got {other:?}"),
+            }
+        }
+        for peer_node in [&phone2, &laptop2] {
+            for w_item in peer_node.weave_items(bob_wid.clone()) {
+                match &w_item.content.nodes[w_item.content.root as usize].kind {
+                    UiKind::Message { is_own, .. } => {
+                        assert!(*is_own, "own message sent from any device must render is_own=true");
+                    }
+                    other => panic!("expected UiKind::Message on own weave, got {other:?}"),
+                }
+            }
+            let summary = peer_node
+                .weaves()
+                .into_iter()
+                .find(|w| w.weave_id == bob_wid)
+                .expect("Bob weave summary");
+            assert!(
+                !summary.preview.contains("Alice Phone")
+                    && !summary.preview.contains("Alice Laptop")
+            );
+        }
+
+        // Retroactive fix check: even a legacy wire message stamped with "Google Pixel 10 Pro XL"
+        // resolves to authoritative contact/profile name "Alice" via author_id!
+        let legacy_leaked_msg = make_message_item(
+            &alice_root,
+            "Google Pixel 10 Pro XL",
+            now_epoch_ms(),
+            "old msg".to_string().fit(),
+        );
+        let db_names = load_subverse_identity_names(&db_bob);
+        let resolved_tree = {
+            let mut bg = bob2.inner.lock().unwrap();
+            let local_ids = local_identity_list(&bg);
+            let author_names = build_known_author_names(db_names, &bg);
+            let SessionInner {
+                ref mut handles,
+                ref mut next_handle_seq,
+                ref handoff_labels,
+                ref intro_statuses,
+                ..
+            } = *bg;
+            let mut builder = ArenaBuilder {
+                db_path: &db_bob,
+                nodes: Vec::new(),
+                handle_registry: handles,
+                next_handle_seq,
+                stack_items: &[],
+                handoff_labels,
+                local_identities: &local_ids,
+                author_names: &author_names,
+                intro_statuses,
+            };
+            builder.build_tree(&legacy_leaked_msg, false)
+        };
+        match &resolved_tree.nodes[resolved_tree.root as usize].kind {
+            UiKind::Message {
+                is_own,
+                author_name,
+                ..
+            } => {
+                assert!(!*is_own);
+                assert_eq!(author_name, "Alice");
+            }
+            other => panic!("expected UiKind::Message, got {other:?}"),
+        }
 
         let _ = block_on_tokio(kcats_p2p::peer_stop(hub_peer).into_future());
     }
