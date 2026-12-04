@@ -596,6 +596,7 @@ pub struct ArenaBuilder<'a> {
     pub stack_items: &'a [Item],
     pub handoff_labels: &'a HashMap<usize, String>,
     pub local_identities: &'a [String],
+    pub intro_statuses: &'a HashMap<String, String>,
 }
 
 impl<'a> ArenaBuilder<'a> {
@@ -1007,6 +1008,64 @@ impl<'a> ArenaBuilder<'a> {
                     Some(raw_item),
                 );
             }
+            "introductioninvite" => {
+                let invite_id = entries
+                    .get("invite_id")
+                    .or_else(|| entries.get("id"))
+                    .and_then(item_as_str)
+                    .unwrap_or_default();
+                let introducer_address = entries
+                    .get("introducer_address")
+                    .and_then(item_as_str)
+                    .unwrap_or_default();
+                let introducer_name = entries
+                    .get("introducer_name")
+                    .and_then(item_as_str)
+                    .unwrap_or_else(|| "Contact".to_string());
+                let subj_entries = entries.get("subject").and_then(extract_assoc_entries);
+                let subject_address = entries
+                    .get("subject_address")
+                    .and_then(item_as_str)
+                    .or_else(|| {
+                        subj_entries
+                            .as_ref()
+                            .and_then(|se| se.get("address").and_then(item_as_str))
+                    })
+                    .unwrap_or_default();
+                let subject_display_name = entries
+                    .get("subject_display_name")
+                    .and_then(item_as_str)
+                    .or_else(|| {
+                        subj_entries.as_ref().and_then(|se| {
+                            se.get("display_name")
+                                .or_else(|| se.get("name"))
+                                .and_then(item_as_str)
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        format!(
+                            "Peer {}",
+                            &subject_address[..8.min(subject_address.len())]
+                        )
+                    });
+                let status = self
+                    .intro_statuses
+                    .get(&invite_id)
+                    .cloned()
+                    .or_else(|| entries.get("status").and_then(item_as_str))
+                    .unwrap_or_else(|| "pending".to_string());
+                return self.alloc(
+                    UiKind::IntroInvite {
+                        invite_id,
+                        introducer_address,
+                        introducer_name,
+                        subject_address,
+                        subject_display_name,
+                        status,
+                    },
+                    Some(raw_item),
+                );
+            }
             "stream" => {
                 // Serialized stream reference (`[[type Stream] [id <32-byte Bytes>]]`):
                 // Fetch metadata (item #1) and items dynamically from local `GraphStore`!
@@ -1276,6 +1335,7 @@ pub fn suggest_words_from_specs(env: &Environment, weave_id: &str) -> Vec<Sugges
         "launch",
         "halt",
         "📮",
+        "introduce",
         "checkout",
         "new-stream",
         "new-weave",
@@ -1285,6 +1345,7 @@ pub fn suggest_words_from_specs(env: &Environment, weave_id: &str) -> Vec<Sugges
         "pair",
         "photos",
         "contacts",
+        "identity",
         "schemas",
         "peers",
         "jobs",
@@ -1390,15 +1451,39 @@ pub fn suggest_words_from_specs(env: &Environment, weave_id: &str) -> Vec<Sugges
             }
         }
 
-        if matches!(w_str, "photos" | "contacts" | "schemas" | "peers" | "jobs")
+        if w_str == "introduce" {
+            let is_intro_party = |it: &Item| -> bool {
+                extract_assoc_entries(it)
+                    .map(|e| {
+                        let t = e
+                            .get("type")
+                            .and_then(item_as_str)
+                            .unwrap_or_default()
+                            .to_lowercase();
+                        t == "subverseidentity"
+                            || t == "person"
+                            || (e.contains_key("address") && e.contains_key("display_name"))
+                    })
+                    .unwrap_or(false)
+            };
+            if stack_vec.len() < 2
+                || !is_intro_party(&stack_vec[0])
+                || !is_intro_party(&stack_vec[1])
+            {
+                continue;
+            }
+        }
+
+        if matches!(w_str, "photos" | "contacts" | "identity" | "schemas" | "peers" | "jobs")
             && weave_id != "workspace"
         {
             continue;
         }
 
-        let is_primary =
-            matches!(w_str, "▶️" | "halt" | "📮" | "checkout" | "new-stream" | "new-weave")
-                || (w_str == "photos" && stack_vec.is_empty());
+        let is_primary = matches!(
+            w_str,
+            "▶️" | "halt" | "📮" | "introduce" | "checkout" | "new-stream" | "new-weave"
+        ) || (w_str == "photos" && stack_vec.is_empty());
 
         out.push(SuggestedWord {
             word: w_str.to_string(),

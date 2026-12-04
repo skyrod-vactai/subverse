@@ -65,6 +65,8 @@ pub enum NodeEvent {
     NetworkChanged { state: HostNetworkState },
     PeersChanged { count: u32 },
     Notify { notification: NotificationPayload },
+    OnboardingChanged,
+    QrIntroChanged,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -156,6 +158,14 @@ pub enum UiKind {
         memo: String,
         shipping_address: Option<String>,
         paid: bool,
+    },
+    IntroInvite {
+        invite_id: String,
+        introducer_address: String,
+        introducer_name: String,
+        subject_address: String,
+        subject_display_name: String,
+        status: String,
     },
     StreamView {
         stream_id: String,
@@ -265,6 +275,7 @@ pub struct PublicIdentity {
     pub handle: String,
     pub initials: String,
     pub bio: String,
+    pub avatar_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -272,4 +283,112 @@ pub struct SchemaSummary {
     pub name: String,
     pub description: String,
     pub stream_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum OnboardingStage {
+    Unprovisioned,
+    AwaitingBackup {
+        words: Vec<String>,
+        quiz_index_a: u32,
+        quiz_index_b: u32,
+    },
+    AwaitingProfile {
+        root_address: String,
+    },
+    Ready,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OnboardingStatus {
+    pub stage: OnboardingStage,
+    pub entropy_events: u32,
+    pub entropy_target: u32,
+    pub entropy_ready: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ProfileFieldKind {
+    Phone,
+    Email,
+    Organization,
+    Address,
+    Note,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ProfileFieldItem {
+    pub kind: ProfileFieldKind,
+    pub label: String,
+    pub value: String,
+    pub publish_public: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ParsedProfileDraft {
+    pub display_name: String,
+    pub bio: String,
+    pub fields: Vec<ProfileFieldItem>,
+    pub private_shipping_address: String,
+    pub save_shipping_privately: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AvatarUpload {
+    pub file_name: String,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum QrIntroStage {
+    Idle,
+    WaitingForScan {
+        session_id: String,
+        qr_payload: String,
+        expires_at_ms: i64,
+    },
+    Connecting {
+        session_id: String,
+    },
+    Confirming {
+        session_id: String,
+        peer_address: String,
+        peer_display_name: String,
+        peer_avatar_bytes: Option<Vec<u8>>,
+        sas_emoji: String,
+        sas_code: String,
+    },
+    Completed {
+        peer_address: String,
+        weave_id: String,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PendingIntroView {
+    pub invite_id: String,
+    pub introducer_address: String,
+    pub introducer_name: String,
+    pub subject_address: String,
+    pub subject_display_name: String,
+    pub sent_at_ms: i64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ContactProvenance {
+    pub address: String,
+    pub display_name: String,
+    pub local_name: String,
+    pub method: String,
+    pub introduced_by_address: Option<String>,
+    pub introduced_by_name: Option<String>,
+    pub hop_depth: u32,
+    pub can_introduce: bool,
 }

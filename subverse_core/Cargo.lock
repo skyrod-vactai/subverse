@@ -3733,11 +3733,15 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "subverse_core"
 version = "0.1.0"
 dependencies = [
+ "base64ct",
  "cache",
  "directories",
  "flume",
+ "getrandom 0.2.17",
  "graph_store",
  "hex",
+ "hkdf",
+ "hmac",
  "kcats",
  "once_cell",
  "serde",
@@ -3745,6 +3749,7 @@ dependencies = [
  "sha2",
  "tokio",
  "uniffi",
+ "zeroize",
 ]
 
 [[package]]
