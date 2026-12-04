@@ -1409,6 +1409,7 @@ fun LinkNewDeviceSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
                 .padding(horizontal = 20.dp, vertical = 12.dp)
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -1535,9 +1536,10 @@ fun LinkNewDeviceSheet(
                 }
             }
 
-            if (!errorMsg.isNullOrBlank()) {
+            val displayError = errorMsg ?: (pairStage as? PairDeviceStage.Failed)?.message
+            if (!displayError.isNullOrBlank()) {
                 Text(
-                    text = errorMsg!!,
+                    text = displayError,
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall
                 )

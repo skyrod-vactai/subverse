@@ -62,6 +62,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -1192,11 +1193,17 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         val currentAnon = weaves.find { it.weaveId == cid }?.isAnonymous == true
         var editedAddr by remember(shippingAddress) { mutableStateOf(shippingAddress) }
         val avatarBmp = rememberDecodedBitmap(publicIdentity.avatarBytes)
+        val personaSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-        ModalBottomSheet(onDismissRequest = { showPersonaSheet = false }) {
+        ModalBottomSheet(
+            onDismissRequest = { showPersonaSheet = false },
+            sheetState = personaSheetState
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .imePadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
