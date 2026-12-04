@@ -12,6 +12,7 @@ import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.ContactsContract
+import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -60,6 +61,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -74,6 +76,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -96,8 +99,10 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.skyrod.subverse.ffi.AvatarUpload
@@ -131,6 +136,9 @@ fun GettingStartedScreen(
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     // Backup quiz state
+    var backupQuizStep by remember { mutableStateOf(false) }
+    var backupQuizFailed by remember { mutableStateOf(false) }
+    var acceptLostKeyRisk by remember { mutableStateOf(false) }
     var quizWordA by remember { mutableStateOf("") }
     var quizWordB by remember { mutableStateOf("") }
 
@@ -401,6 +409,9 @@ fun GettingStartedScreen(
                                                 liveStatus = next
                                                 if (out.ok) {
                                                     errorMsg = null
+                                                    backupQuizStep = false
+                                                    backupQuizFailed = false
+                                                    acceptLostKeyRisk = false
                                                     quizWordA = ""
                                                     quizWordB = ""
                                                     onStatusRefresh()
@@ -515,92 +526,206 @@ fun GettingStartedScreen(
                 }
 
                 is OnboardingStage.AwaitingBackup -> {
-                    Text(
-                        text = "Step 2 of 3 · Back Up Your 12 Words",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.errorContainer,
-                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
+                    if (!backupQuizStep) {
                         Text(
-                            text = "⚠️ Write these 12 words on a physical piece of paper in exact order. They are the keys to your Subverse kingdom and all your data. Screenshots are disabled, and your master root key is permanently wiped from this phone once verified!",
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(12.dp)
+                            text = "Step 2 of 3 · Back Up Your 12 Words",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold
                         )
-                    }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "⚠️ Write these 12 words on a physical piece of paper in exact order. They are the keys to your Subverse kingdom and all your data. Screenshots are disabled — on the next screen these words will be hidden to test your backup, and your master root key is permanently wiped from this phone.",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
 
-                    st.words.chunked(2).forEachIndexed { rowIdx, pair ->
+                        st.words.chunked(2).forEachIndexed { rowIdx, pair ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                pair.forEachIndexed { colIdx, w ->
+                                    val idxNum = rowIdx * 2 + colIdx + 1
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(
+                                            text = "${idxNum.toString().padStart(2, ' ')}. $w",
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Button(
+                            onClick = {
+                                backupQuizStep = true
+                                backupQuizFailed = false
+                                acceptLostKeyRisk = false
+                                quizWordA = ""
+                                quizWordB = ""
+                                errorMsg = null
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("OK, I've Written Them Down →")
+                        }
+                    } else {
+                        Text(
+                            text = "Step 2 of 3 · Verify Your Paper Backup",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Your 12 words are hidden. Enter these two words from your written backup:",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            pair.forEachIndexed { colIdx, w ->
-                                val idxNum = rowIdx * 2 + colIdx + 1
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text(
-                                        text = "${idxNum.toString().padStart(2, ' ')}. $w",
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                                    )
+                            OutlinedTextField(
+                                value = quizWordA,
+                                onValueChange = { quizWordA = it },
+                                label = { Text("Word #${st.quizIndexA.toInt() + 1}") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = quizWordB,
+                                onValueChange = { quizWordB = it },
+                                label = { Text("Word #${st.quizIndexB.toInt() + 1}") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                scope.launch(Dispatchers.IO) {
+                                    val out = node.confirmSeedBackup(quizWordA, quizWordB)
+                                    val next = node.onboardingStatus()
+                                    withContext(Dispatchers.Main) {
+                                        liveStatus = next
+                                        if (out.ok) {
+                                            quizWordA = ""
+                                            quizWordB = ""
+                                            backupQuizStep = false
+                                            backupQuizFailed = false
+                                            acceptLostKeyRisk = false
+                                            errorMsg = null
+                                            onStatusRefresh()
+                                        } else {
+                                            backupQuizFailed = true
+                                            errorMsg = out.errorMessage
+                                        }
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Verify Backup & Wipe Root Key →")
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    backupQuizStep = false
+                                    backupQuizFailed = false
+                                    acceptLostKeyRisk = false
+                                    errorMsg = null
+                                }
+                            ) {
+                                Text("← Go Back & View 12 Words")
+                            }
+                            if (!backupQuizFailed) {
+                                TextButton(onClick = { backupQuizFailed = true }) {
+                                    Text("Didn't write them down?")
                                 }
                             }
                         }
-                    }
-
-                    HorizontalDivider()
-                    Text(
-                        text = "Verify your paper backup:",
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = quizWordA,
-                            onValueChange = { quizWordA = it },
-                            label = { Text("Word #${st.quizIndexA.toInt() + 1}") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedTextField(
-                            value = quizWordB,
-                            onValueChange = { quizWordB = it },
-                            label = { Text("Word #${st.quizIndexB.toInt() + 1}") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    Button(
-                        onClick = {
-                            scope.launch(Dispatchers.IO) {
-                                val out = node.confirmSeedBackup(quizWordA, quizWordB)
-                                val next = node.onboardingStatus()
-                                withContext(Dispatchers.Main) {
-                                    liveStatus = next
-                                    if (out.ok) {
-                                        quizWordA = ""
-                                        quizWordB = ""
-                                        errorMsg = null
-                                        onStatusRefresh()
-                                    } else {
-                                        errorMsg = out.errorMessage
+                        if (backupQuizFailed) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "⚠️ If you didn't write down all 12 words, losing, wiping, or breaking this phone means permanently losing your Subverse identity and encrypted data and starting over from scratch.",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    OutlinedButton(
+                                        onClick = {
+                                            backupQuizStep = false
+                                            backupQuizFailed = false
+                                            acceptLostKeyRisk = false
+                                            errorMsg = null
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("← Go Back & View 12 Words")
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Checkbox(
+                                            checked = acceptLostKeyRisk,
+                                            onCheckedChange = { acceptLostKeyRisk = it }
+                                        )
+                                        Text(
+                                            text = "I accept that losing my keys means starting over",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                    Button(
+                                        enabled = acceptLostKeyRisk,
+                                        onClick = {
+                                            scope.launch(Dispatchers.IO) {
+                                                val out = node.skipSeedBackupAcceptingRisk()
+                                                val next = node.onboardingStatus()
+                                                withContext(Dispatchers.Main) {
+                                                    liveStatus = next
+                                                    if (out.ok) {
+                                                        quizWordA = ""
+                                                        quizWordB = ""
+                                                        backupQuizStep = false
+                                                        backupQuizFailed = false
+                                                        acceptLostKeyRisk = false
+                                                        errorMsg = null
+                                                        onStatusRefresh()
+                                                    } else {
+                                                        errorMsg = out.errorMessage
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("Continue Without Backup →")
                                     }
                                 }
                             }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Verify Backup & Wipe Root Key →")
+                        }
                     }
                 }
 
@@ -819,7 +944,11 @@ fun QrIntroduceSheet(
         }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -846,7 +975,8 @@ fun QrIntroduceSheet(
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = androidx.compose.ui.graphics.Color.White,
-                            modifier = Modifier.size(210.dp)
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.size(190.dp)
                         ) {
                             Image(
                                 bitmap = qrBmp,
@@ -866,29 +996,56 @@ fun QrIntroduceSheet(
                         Text("Copy Intro URI")
                     }
 
+                    HorizontalDivider()
+
                     if (hasCameraPerm) {
                         Text(
-                            text = "Point camera at peer's QR code:",
+                            text = "Aim camera at peer's QR code:",
                             style = MaterialTheme.typography.labelMedium
                         )
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(190.dp)
+                                .height(230.dp)
                                 .clip(RoundedCornerShape(14.dp))
+                                .background(androidx.compose.ui.graphics.Color.Black)
                         ) {
                             CameraXQrScannerView(
-                                onQrDetected = { raw ->
+                                onQrDetected = { raw, resetScan ->
                                     scope.launch(Dispatchers.IO) {
                                         val res = node.submitScannedQr(raw)
                                         if (!res.ok) {
                                             withContext(Dispatchers.Main) {
                                                 errorMsg = res.errorMessage
                                             }
+                                            delay(1500)
+                                            resetScan()
                                         }
                                     }
                                 }
                             )
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val frameSize = minOf(size.width, size.height) * 0.62f
+                                val left = (size.width - frameSize) / 2f
+                                val top = (size.height - frameSize) / 2f
+                                val right = left + frameSize
+                                val bottom = top + frameSize
+                                val corner = frameSize * 0.18f
+                                val stroke = 3.dp.toPx()
+                                val c = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.85f)
+                                // Top-left corner
+                                drawLine(c, Offset(left, top), Offset(left + corner, top), stroke, StrokeCap.Round)
+                                drawLine(c, Offset(left, top), Offset(left, top + corner), stroke, StrokeCap.Round)
+                                // Top-right corner
+                                drawLine(c, Offset(right - corner, top), Offset(right, top), stroke, StrokeCap.Round)
+                                drawLine(c, Offset(right, top), Offset(right, top + corner), stroke, StrokeCap.Round)
+                                // Bottom-left corner
+                                drawLine(c, Offset(left, bottom), Offset(left + corner, bottom), stroke, StrokeCap.Round)
+                                drawLine(c, Offset(left, bottom - corner), Offset(left, bottom), stroke, StrokeCap.Round)
+                                // Bottom-right corner
+                                drawLine(c, Offset(right - corner, bottom), Offset(right, bottom), stroke, StrokeCap.Round)
+                                drawLine(c, Offset(right, bottom - corner), Offset(right, bottom), stroke, StrokeCap.Round)
+                            }
                         }
                     } else {
                         OutlinedButton(
@@ -1105,23 +1262,37 @@ private fun rememberQrCodeBitmap(payload: String): ImageBitmap? {
 }
 
 @Composable
-private fun CameraXQrScannerView(onQrDetected: (String) -> Unit) {
+private fun CameraXQrScannerView(onQrDetected: (String, () -> Unit) -> Unit) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val detectedOnce = remember { AtomicBoolean(false) }
+    val boundProvider = remember { AtomicReference<ProcessCameraProvider?>(null) }
     val executor = remember { Executors.newSingleThreadExecutor() }
 
     DisposableEffect(Unit) {
-        onDispose { executor.shutdown() }
+        onDispose {
+            runCatching { boundProvider.getAndSet(null)?.unbindAll() }
+            executor.shutdown()
+        }
     }
 
     AndroidView(
         factory = { ctx ->
-            val previewView = PreviewView(ctx)
+            // COMPATIBLE uses TextureView so CameraX obeys Compose Z-order, rounded clipping,
+            // and vertical scrolling inside ModalBottomSheet instead of SurfaceView punch-through.
+            val previewView = PreviewView(ctx).apply {
+                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                scaleType = PreviewView.ScaleType.FILL_CENTER
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
             val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
             cameraProviderFuture.addListener({
                 runCatching {
                     val cameraProvider = cameraProviderFuture.get()
+                    boundProvider.set(cameraProvider)
                     val preview = Preview.Builder().build().also {
                         it.setSurfaceProvider(previewView.surfaceProvider)
                     }
@@ -1142,7 +1313,9 @@ private fun CameraXQrScannerView(onQrDetected: (String) -> Unit) {
                                     if (text.startsWith("subverse:intro1:") &&
                                         detectedOnce.compareAndSet(false, true)
                                     ) {
-                                        onQrDetected(text)
+                                        onQrDetected(text) {
+                                            detectedOnce.set(false)
+                                        }
                                     }
                                 }
                             }

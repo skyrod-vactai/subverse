@@ -278,7 +278,7 @@ impl SubverseDesktop {
             db_path,
             dark_mode: true,
             panes,
-            sidebar_tab: SidebarTab::Schemas,
+            sidebar_tab: SidebarTab::Weaves,
             schema_filter: String::new(),
             open_drawer: None,
             identity,
@@ -1134,9 +1134,50 @@ impl SubverseDesktop {
                     let out = self.node.generate_onboarding_seed();
                     if out.ok {
                         self.onboarding.error = None;
+                        self.onboarding.backup_quiz_step = false;
+                        self.onboarding.backup_quiz_failed = false;
+                        self.onboarding.accept_lost_key_risk = false;
                         self.onboarding.quiz_word_a.clear();
                         self.onboarding.quiz_word_b.clear();
                         self.onboarding.status = self.node.onboarding_status();
+                    } else {
+                        self.onboarding.error = out.error_message;
+                    }
+                }
+                OnboardingAction::ProceedToBackupQuiz => {
+                    self.onboarding.backup_quiz_step = true;
+                    self.onboarding.backup_quiz_failed = false;
+                    self.onboarding.accept_lost_key_risk = false;
+                    self.onboarding.quiz_word_a.clear();
+                    self.onboarding.quiz_word_b.clear();
+                    self.onboarding.error = None;
+                }
+                OnboardingAction::BackToBackupWords => {
+                    self.onboarding.backup_quiz_step = false;
+                    self.onboarding.backup_quiz_failed = false;
+                    self.onboarding.accept_lost_key_risk = false;
+                    self.onboarding.error = None;
+                }
+                OnboardingAction::RevealBackupRiskEscape => {
+                    self.onboarding.backup_quiz_failed = true;
+                }
+                OnboardingAction::AcceptLostKeyRiskToggled(v) => {
+                    self.onboarding.accept_lost_key_risk = v;
+                }
+                OnboardingAction::SkipBackupAcceptingRisk => {
+                    if !self.onboarding.accept_lost_key_risk {
+                        return Task::none();
+                    }
+                    let out = self.node.skip_seed_backup_accepting_risk();
+                    if out.ok {
+                        self.onboarding.error = None;
+                        self.onboarding.backup_quiz_step = false;
+                        self.onboarding.backup_quiz_failed = false;
+                        self.onboarding.accept_lost_key_risk = false;
+                        self.onboarding.quiz_word_a.clear();
+                        self.onboarding.quiz_word_b.clear();
+                        self.onboarding.status = self.node.onboarding_status();
+                        self.identity = self.node.public_identity();
                     } else {
                         self.onboarding.error = out.error_message;
                     }
@@ -1154,11 +1195,15 @@ impl SubverseDesktop {
                     );
                     if out.ok {
                         self.onboarding.error = None;
+                        self.onboarding.backup_quiz_step = false;
+                        self.onboarding.backup_quiz_failed = false;
+                        self.onboarding.accept_lost_key_risk = false;
                         self.onboarding.quiz_word_a.clear();
                         self.onboarding.quiz_word_b.clear();
                         self.onboarding.status = self.node.onboarding_status();
                         self.identity = self.node.public_identity();
                     } else {
+                        self.onboarding.backup_quiz_failed = true;
                         self.onboarding.error = out.error_message;
                     }
                 }
@@ -3249,6 +3294,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let (mut app, _task) = SubverseDesktop::boot();
+            assert_eq!(app.sidebar_tab, SidebarTab::Weaves);
 
             // Exercise QR Introduce modal + QR RGBA rasterization
             let _ = app.update(Message::OpenIntroduceModal);
@@ -3268,6 +3314,48 @@ mod tests {
                 "ab".to_string(),
             )));
             assert!(!app.onboarding.restore_suggestions.is_empty());
+            let _ = app.view();
+
+            // Exercise 2-step backup flow: view 12 words -> hidden quiz -> caught failure -> back -> accept risk
+            app.onboarding.status.stage = OnboardingStage::AwaitingBackup {
+                words: vec![
+                    "abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract",
+                    "absurd", "abuse", "access", "accident",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                quiz_index_a: 0,
+                quiz_index_b: 5,
+            };
+            assert!(!app.onboarding.backup_quiz_step);
+            let _ = app.view();
+
+            let _ = app.update(Message::Onboarding(OnboardingAction::ProceedToBackupQuiz));
+            assert!(app.onboarding.backup_quiz_step);
+            assert!(!app.onboarding.backup_quiz_failed);
+            let _ = app.view();
+
+            let _ = app.update(Message::Onboarding(OnboardingAction::QuizWordAChanged(
+                "wrong".to_string(),
+            )));
+            let _ = app.update(Message::Onboarding(OnboardingAction::ConfirmBackup));
+            assert!(app.onboarding.backup_quiz_failed);
+            let _ = app.view();
+
+            let _ = app.update(Message::Onboarding(OnboardingAction::BackToBackupWords));
+            assert!(!app.onboarding.backup_quiz_step);
+            assert!(!app.onboarding.backup_quiz_failed);
+            assert!(!app.onboarding.accept_lost_key_risk);
+            let _ = app.view();
+
+            let _ = app.update(Message::Onboarding(OnboardingAction::ProceedToBackupQuiz));
+            let _ = app.update(Message::Onboarding(OnboardingAction::RevealBackupRiskEscape));
+            assert!(app.onboarding.backup_quiz_failed);
+            let _ = app.update(Message::Onboarding(
+                OnboardingAction::AcceptLostKeyRiskToggled(true),
+            ));
+            assert!(app.onboarding.accept_lost_key_risk);
             let _ = app.view();
         });
 

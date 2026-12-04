@@ -33,6 +33,9 @@ pub struct OnboardingUiState {
     pub status: OnboardingStatus,
     pub welcome_choice: WelcomeChoice,
     pub started_instant: Instant,
+    pub backup_quiz_step: bool,
+    pub backup_quiz_failed: bool,
+    pub accept_lost_key_risk: bool,
     pub quiz_word_a: String,
     pub quiz_word_b: String,
     pub restore_phrase: String,
@@ -66,6 +69,9 @@ impl OnboardingUiState {
             status: initial_status,
             welcome_choice: WelcomeChoice::Landing,
             started_instant: Instant::now(),
+            backup_quiz_step: false,
+            backup_quiz_failed: false,
+            accept_lost_key_risk: false,
             quiz_word_a: String::new(),
             quiz_word_b: String::new(),
             restore_phrase: String::new(),
@@ -205,6 +211,11 @@ pub enum OnboardingAction {
     BackToLanding,
     EntropySwirl,
     GenerateSeed,
+    ProceedToBackupQuiz,
+    BackToBackupWords,
+    RevealBackupRiskEscape,
+    AcceptLostKeyRiskToggled(bool),
+    SkipBackupAcceptingRisk,
     QuizWordAChanged(String),
     QuizWordBChanged(String),
     ConfirmBackup,
@@ -422,84 +433,163 @@ pub fn view_onboarding_overlay<'a>(
             quiz_index_a,
             quiz_index_b,
         } => {
-            let mut grid = column![].spacing(6);
-            for (row_idx, chunk) in words.chunks(3).enumerate() {
-                let mut r = row![].spacing(8);
-                for (col_idx, w) in chunk.iter().enumerate() {
-                    let num = row_idx * 3 + col_idx + 1;
-                    r = r.push(
-                        container(
-                            row![
-                                text(format!("{num:>2}."))
-                                    .size(12)
-                                    .font(Font::MONOSPACE)
-                                    .color(p.text_muted),
-                                text(w.as_str())
-                                    .size(14)
-                                    .font(Font::MONOSPACE)
-                                    .color(p.accent),
-                            ]
-                            .spacing(6)
-                            .align_y(Alignment::Center),
+            if !ui.backup_quiz_step {
+                let mut grid = column![].spacing(6);
+                for (row_idx, chunk) in words.chunks(3).enumerate() {
+                    let mut r = row![].spacing(8);
+                    for (col_idx, w) in chunk.iter().enumerate() {
+                        let num = row_idx * 3 + col_idx + 1;
+                        r = r.push(
+                            container(
+                                row![
+                                    text(format!("{num:>2}."))
+                                        .size(12)
+                                        .font(Font::MONOSPACE)
+                                        .color(p.text_muted),
+                                    text(w.as_str())
+                                        .size(14)
+                                        .font(Font::MONOSPACE)
+                                        .color(p.accent),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([7, 10])
+                            .width(Length::FillPortion(1))
+                            .style(chip_box(dark, 7.0)),
+                        );
+                    }
+                    grid = grid.push(r);
+                }
+
+                column![
+                    text("Step 2 of 3 · Write Down Your 12-Word Key")
+                        .size(20)
+                        .color(p.text_primary),
+                    container(
+                        text(
+                            "⚠️ Write these 12 words on a physical piece of paper in exact order. \
+                             These words are the keys to your Subverse kingdom and all your encrypted Vault data. \
+                             On the next screen these words will be hidden to test your written backup, and your master root key will be permanently wiped from this device."
                         )
-                        .padding([7, 10])
-                        .width(Length::FillPortion(1))
-                        .style(chip_box(dark, 7.0)),
+                        .size(12)
+                        .color(p.warn),
+                    )
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(chip_box(dark, 8.0)),
+                    grid,
+                    row![
+                        horizontal_space(),
+                        button(text("OK, I've Written Them Down →").size(13))
+                            .padding([8, 16])
+                            .style(primary_button(dark, 8.0))
+                            .on_press(OnboardingAction::ProceedToBackupQuiz),
+                    ],
+                ]
+                .spacing(12)
+                .into()
+            } else {
+                let mut controls = row![
+                    button(text("← Go Back & View 12 Words").size(12))
+                        .padding([7, 12])
+                        .style(subtle_button(dark, false, 8.0))
+                        .on_press(OnboardingAction::BackToBackupWords),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                if !ui.backup_quiz_failed {
+                    controls = controls.push(
+                        button(text("Didn't write them down?").size(12))
+                            .padding([7, 12])
+                            .style(subtle_button(dark, false, 8.0))
+                            .on_press(OnboardingAction::RevealBackupRiskEscape),
                     );
                 }
-                grid = grid.push(r);
-            }
-
-            column![
-                text("Step 2 of 3 · Write Down Your 12-Word Key")
-                    .size(20)
-                    .color(p.text_primary),
-                container(
-                    text(
-                        "⚠️ Write these 12 words on a physical piece of paper in exact order. \
-                         These words are the keys to your Subverse kingdom and all your encrypted Vault data. \
-                         As soon as you verify below, the master root key is permanently wiped from this device!"
-                    )
-                    .size(12)
-                    .color(p.warn),
-                )
-                .padding(10)
-                .width(Length::Fill)
-                .style(chip_box(dark, 8.0)),
-                grid,
-                horizontal_rule(1),
-                text("Confirm your paper backup by entering these two words:")
-                    .size(13)
-                    .color(p.text_primary),
-                row![
-                    text_input(
-                        &format!("Word #{}", quiz_index_a + 1),
-                        &ui.quiz_word_a,
-                    )
-                    .size(13)
-                    .font(Font::MONOSPACE)
-                    .on_input(OnboardingAction::QuizWordAChanged)
-                    .width(Length::FillPortion(1)),
-                    text_input(
-                        &format!("Word #{}", quiz_index_b + 1),
-                        &ui.quiz_word_b,
-                    )
-                    .size(13)
-                    .font(Font::MONOSPACE)
-                    .on_input(OnboardingAction::QuizWordBChanged)
-                    .width(Length::FillPortion(1)),
-                ]
-                .spacing(10),
-                row![
-                    horizontal_space(),
+                controls = controls.push(horizontal_space());
+                controls = controls.push(
                     button(text("Verify Backup & Wipe Root Key →").size(13))
                         .padding([8, 16])
                         .style(primary_button(dark, 8.0))
                         .on_press(OnboardingAction::ConfirmBackup),
-                ],
-            ]
-            .spacing(12)
-            .into()
+                );
+
+                let mut col = column![
+                    text("Step 2 of 3 · Verify Your Paper Backup")
+                        .size(20)
+                        .color(p.text_primary),
+                    text("Your 12 words are hidden. Enter these two words from your written backup:")
+                        .size(13)
+                        .color(p.text_muted),
+                    row![
+                        text_input(
+                            &format!("Word #{}", quiz_index_a + 1),
+                            &ui.quiz_word_a,
+                        )
+                        .size(13)
+                        .font(Font::MONOSPACE)
+                        .on_input(OnboardingAction::QuizWordAChanged)
+                        .width(Length::FillPortion(1)),
+                        text_input(
+                            &format!("Word #{}", quiz_index_b + 1),
+                            &ui.quiz_word_b,
+                        )
+                        .size(13)
+                        .font(Font::MONOSPACE)
+                        .on_input(OnboardingAction::QuizWordBChanged)
+                        .width(Length::FillPortion(1)),
+                    ]
+                    .spacing(10),
+                    controls,
+                ]
+                .spacing(12);
+
+                if ui.backup_quiz_failed {
+                    let mut skip_btn = button(text("Continue Without Backup →").size(12))
+                        .padding([7, 14])
+                        .style(primary_button(dark, 8.0));
+                    if ui.accept_lost_key_risk {
+                        skip_btn = skip_btn.on_press(OnboardingAction::SkipBackupAcceptingRisk);
+                    }
+
+                    let risk_box = container(
+                        column![
+                            text(
+                                "⚠️ Caught without a matching paper backup! If you did not write down all 12 words, \
+                                 losing, wiping, or breaking this device means losing your Subverse identity and encrypted data \
+                                 forever and having to start over from scratch."
+                            )
+                            .size(12)
+                            .color(p.warn),
+                            checkbox(
+                                "I accept that losing my keys means starting over — my identity and data cannot be recovered",
+                                ui.accept_lost_key_risk,
+                            )
+                            .size(14)
+                            .text_size(12)
+                            .on_toggle(OnboardingAction::AcceptLostKeyRiskToggled),
+                            row![
+                                button(text("← Go Back & View 12 Words").size(12))
+                                    .padding([7, 12])
+                                    .style(subtle_button(dark, false, 8.0))
+                                    .on_press(OnboardingAction::BackToBackupWords),
+                                horizontal_space(),
+                                skip_btn,
+                            ]
+                            .align_y(Alignment::Center),
+                        ]
+                        .spacing(8),
+                    )
+                    .padding(12)
+                    .width(Length::Fill)
+                    .style(chip_box(dark, 8.0));
+
+                    col = col.push(risk_box);
+                }
+
+                col.into()
+            }
         }
 
         OnboardingStage::AwaitingProfile { root_address } => {

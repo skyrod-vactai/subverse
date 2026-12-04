@@ -908,6 +908,8 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
 
 
 
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1045,6 +1047,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_method_subversenode_set_weave_notify_policy(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`predicate`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_shipping_address(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_skip_seed_backup_accepting_risk(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_stack_strip(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1280,6 +1284,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_shipping_address(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_skip_seed_backup_accepting_risk(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_stack_strip(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_start_qr_introduction(
@@ -1475,6 +1481,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_shipping_address() != 18561.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_skip_seed_backup_accepting_risk() != 4695.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_stack_strip() != 61934.toShort()) {
@@ -2542,6 +2551,8 @@ public interface SubverseNodeInterface {
     
     fun `shippingAddress`(): kotlin.String
     
+    fun `skipSeedBackupAcceptingRisk`(): EvalOutcome
+    
     /**
      * Returns the horizontal Stack Strip ordered ToS-first (`index = 0` on the left).
      */
@@ -3165,6 +3176,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     callWithPointer {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_shipping_address(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `skipSeedBackupAcceptingRisk`(): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_skip_seed_backup_accepting_risk(
         it, _status)
 }
     }

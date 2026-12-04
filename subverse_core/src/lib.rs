@@ -4464,6 +4464,40 @@ impl SubverseNode {
             spawn_system_stream_watchers(&node_arc, root_frontier, vault_frontier, 0, 0, 0);
         }
     }
+
+    fn finalize_pending_seed_backup(
+        &self,
+        master_seed: Zeroizing<[u8; 32]>,
+        depth: u32,
+    ) -> EvalOutcome {
+        let drawer = match provision_drawer_from_master_seed(&*master_seed, None, false) {
+            Ok(dr) => dr,
+            Err(msg) => {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                };
+            }
+        };
+        drop(master_seed);
+
+        if let Err(msg) = save_drawer_state(&self.host, &drawer) {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some(msg),
+                stack_depth: depth,
+            };
+        }
+
+        self.activate_provisioned_drawer(&drawer, true, false);
+        self.host.on_event(NodeEvent::OnboardingChanged);
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
 }
 
 impl Drop for SubverseNode {
@@ -6051,7 +6085,7 @@ impl SubverseNode {
                 return EvalOutcome {
                     ok: false,
                     error_message: Some(format!(
-                        "Verification mismatch for Word #{} or Word #{} — please check your paper backup.",
+                        "Word #{} or Word #{} didn't match — go back to view your 12 words, or confirm below if you accept starting over.",
                         eph.quiz_index_a + 1,
                         eph.quiz_index_b + 1
                     )),
@@ -6064,33 +6098,27 @@ impl SubverseNode {
             (ms, d)
         };
 
-        let drawer = match provision_drawer_from_master_seed(&*master_seed, None, false) {
-            Ok(dr) => dr,
-            Err(msg) => {
+        self.finalize_pending_seed_backup(master_seed, depth)
+    }
+
+    pub fn skip_seed_backup_accepting_risk(&self) -> EvalOutcome {
+        let (master_seed, depth) = {
+            let mut guard = self.inner.lock().unwrap();
+            let d = guard.env.stack.len() as u32;
+            let OnboardingInternalStage::AwaitingBackup(ref eph) = guard.onboarding else {
                 return EvalOutcome {
                     ok: false,
-                    error_message: Some(msg),
-                    stack_depth: depth,
+                    error_message: Some("No pending seed backup to skip.".to_string()),
+                    stack_depth: d,
                 };
-            }
-        };
-        drop(master_seed);
-
-        if let Err(msg) = save_drawer_state(&self.host, &drawer) {
-            return EvalOutcome {
-                ok: false,
-                error_message: Some(msg),
-                stack_depth: depth,
             };
-        }
+            let ms = Zeroizing::new(eph.master_seed);
+            // Immediately zeroize and drop EphemeralOnboardingSeed (`words` + `master_seed`)
+            guard.onboarding = OnboardingInternalStage::Unprovisioned;
+            (ms, d)
+        };
 
-        self.activate_provisioned_drawer(&drawer, true, false);
-        self.host.on_event(NodeEvent::OnboardingChanged);
-        EvalOutcome {
-            ok: true,
-            error_message: None,
-            stack_depth: depth,
-        }
+        self.finalize_pending_seed_backup(master_seed, depth)
     }
 
     pub fn restore_from_mnemonic(&self, phrase: String, passphrase: String) -> EvalOutcome {
@@ -12251,6 +12279,92 @@ END:VCARD\r\n";
             node1.keys_snapshot().author_pk,
             "second device MUST generate its own independent hot working_pk"
         );
+    }
+
+    #[test]
+    fn test_skip_seed_backup_accepting_risk_still_wipes_root_and_provisions_drawer() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let db_path = std::env::temp_dir().join(format!("subverse_skip_onb_{unique_ns}.db"));
+        let ks = Arc::new(Mutex::new(HashMap::new()));
+
+        let node = SubverseNode::new_unprovisioned(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_path.to_string_lossy().to_string(),
+            "Skip Test Device".to_string(),
+            Arc::new(SharedKeystoreHost {
+                store: Arc::clone(&ks),
+            }),
+        );
+
+        let st0 = node.onboarding_status();
+        for i in 0..st0.entropy_target {
+            let sample = format!("skip-entropy-{i}").into_bytes();
+            let _ = node.record_user_entropy(sample, 200_000 + (i as u64) * 3_571);
+        }
+
+        let gen = node.generate_onboarding_seed();
+        assert!(gen.ok, "generate_onboarding_seed failed: {:?}", gen.error_message);
+        let words = match node.onboarding_status().stage {
+            OnboardingStage::AwaitingBackup { words, .. } => words,
+            other => panic!("expected AwaitingBackup stage, got {other:?}"),
+        };
+        assert_eq!(words.len(), 12);
+
+        // Wrong verification must reject while remaining in AwaitingBackup
+        let wrong = node.confirm_seed_backup("wrong".to_string(), "words".to_string());
+        assert!(!wrong.ok);
+        assert!(matches!(
+            node.onboarding_status().stage,
+            OnboardingStage::AwaitingBackup { .. }
+        ));
+
+        let b39_seed = seed::mnemonic_to_bip39_seed(&words, "");
+        let test_master = seed::master_seed_from_bip39(&*b39_seed);
+        let test_hier = seed::derive_master_hierarchy(&*test_master);
+        let (test_root_sk, _) = signing_keypair_from_seed(&*test_hier.root_sk_seed);
+
+        // Skipping backup after accepting lost-key risk still provisions Drawer-Split and wipes root!
+        let skipped = node.skip_seed_backup_accepting_risk();
+        assert!(
+            skipped.ok,
+            "skip_seed_backup_accepting_risk failed: {:?}",
+            skipped.error_message
+        );
+        let root_addr = match node.onboarding_status().stage {
+            OnboardingStage::AwaitingProfile { root_address } => root_address,
+            other => panic!("expected AwaitingProfile stage, got {other:?}"),
+        };
+        assert!(!root_addr.is_empty());
+
+        let drawer_raw = ks
+            .lock()
+            .unwrap()
+            .get("drawer_bundle_v1")
+            .cloned()
+            .expect("drawer_bundle_v1 must be persisted");
+        let drawer_json = String::from_utf8(drawer_raw).expect("utf8 drawer json");
+        assert!(!drawer_json.contains(&hex::encode(&*test_master)));
+        assert!(!drawer_json.contains(&encode_b64(&*test_master)));
+        assert!(!drawer_json.contains(&hex::encode(test_root_sk)));
+        assert!(!drawer_json.contains(&encode_b64(&test_root_sk)));
+        assert!(drawer_json.contains("authenticate") && drawer_json.contains("del-proof"));
+        assert!(!ks.lock().unwrap().contains_key("root_seed_v1"));
+
+        // Calling skip again after transition must fail cleanly
+        let second_skip = node.skip_seed_backup_accepting_risk();
+        assert!(!second_skip.ok);
+
+        let _ = std::fs::remove_file(&db_path);
     }
 
     #[test]
