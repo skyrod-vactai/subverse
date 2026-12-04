@@ -18,6 +18,7 @@ class SubverseMeshService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP_MESH) {
             SubverseRuntime.meshServiceActive = false
+            SubverseRuntime.lastMeshNotifKey = null
             SubverseRuntime.setBackgroundMeshEnabled(applicationContext, false)
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -45,12 +46,15 @@ class SubverseMeshService : Service() {
             notif,
             fgType
         )
+        SubverseRuntime.lastKnownPeerCount = peerCount
+        SubverseRuntime.lastMeshNotifKey = (netOnline to peerCount)
         SubverseRuntime.meshServiceActive = true
         return START_STICKY
     }
 
     override fun onDestroy() {
         SubverseRuntime.meshServiceActive = false
+        SubverseRuntime.lastMeshNotifKey = null
         super.onDestroy()
     }
 }

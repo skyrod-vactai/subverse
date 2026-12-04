@@ -930,6 +930,8 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
 
 
 
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1071,6 +1073,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_method_subversenode_send_to_weave(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_set_active_foreground_weave(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_subverse_core_fn_method_subversenode_set_app_foreground(`ptr`: Pointer,`foreground`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_set_category_notify_default(`ptr`: Pointer,`category`: RustBuffer.ByValue,`predicate`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1328,6 +1332,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_set_active_foreground_weave(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_set_app_foreground(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_set_category_notify_default(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_set_persona_anonymous(
@@ -1547,6 +1553,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_set_active_foreground_weave() != 19850.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_set_app_foreground() != 53384.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_set_category_notify_default() != 21157.toShort()) {
@@ -2645,6 +2654,8 @@ public interface SubverseNodeInterface {
     
     fun `setActiveForegroundWeave`(`weaveId`: kotlin.String?)
     
+    fun `setAppForeground`(`foreground`: kotlin.Boolean)
+    
     fun `setCategoryNotifyDefault`(`category`: WeaveCategory, `predicate`: kotlin.String): EvalOutcome
     
     fun `setPersonaAnonymous`(`weaveId`: kotlin.String, `anonymous`: kotlin.Boolean)
@@ -3313,6 +3324,17 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_set_active_foreground_weave(
         it, FfiConverterOptionalString.lower(`weaveId`),_status)
+}
+    }
+    
+    
+
+    override fun `setAppForeground`(`foreground`: kotlin.Boolean)
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_set_app_foreground(
+        it, FfiConverterBoolean.lower(`foreground`),_status)
 }
     }
     

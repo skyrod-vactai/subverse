@@ -92,6 +92,7 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -161,6 +162,16 @@ class MainActivity : ComponentActivity() {
                 SubverseApp(node = subverseNode, host = platformHost)
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        SubverseRuntime.setAppForeground(true)
+    }
+
+    override fun onStop() {
+        SubverseRuntime.setAppForeground(false)
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -259,9 +270,12 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var draggingPill by remember { mutableStateOf<StackPill?>(null) }
     var dragRootOffset by remember { mutableStateOf<Offset?>(null) }
 
-    LaunchedEffect(Unit) {
-        host.events.collect {
+    LaunchedEffect(lifecycleOwner, host) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             refreshTick++
+            host.events.collect {
+                refreshTick++
+            }
         }
     }
 

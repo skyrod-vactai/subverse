@@ -54,6 +54,45 @@ internal object SubverseRuntime {
     @Volatile
     var meshServiceActive: Boolean = false
 
+    @Volatile
+    var foregroundActive: Boolean = false
+
+    @Volatile
+    var lastKnownPeerCount: Int = 0
+
+    @Volatile
+    var lastMeshNotifKey: Pair<Boolean, Int>? = null
+
+    fun setAppForeground(foreground: Boolean) {
+        foregroundActive = foreground
+        ioScope.launch {
+            runCatching { node?.setAppForeground(foregroundActive) }
+        }
+    }
+
+    @Synchronized
+    fun updateMeshNotificationIfNeeded(ctx: Context, online: Boolean, peerCount: Int) {
+        if (!meshServiceActive || !SubverseNotifications.canPostNotifications(ctx)) {
+            return
+        }
+        val key = online to peerCount
+        if (key == lastMeshNotifKey) {
+            return
+        }
+        lastMeshNotifKey = key
+        runCatching {
+            val notif = SubverseNotifications.buildMeshForegroundNotification(
+                ctx,
+                online = online,
+                peerCount = peerCount
+            )
+            NotificationManagerCompat.from(ctx).notify(
+                SubverseNotifications.MESH_NOTIFICATION_ID,
+                notif
+            )
+        }
+    }
+
     fun notifyOpenWeave(weaveId: String) {
         if (weaveId.isNotBlank()) {
             openWeaveChannel.trySend(weaveId)
@@ -86,6 +125,9 @@ internal object SubverseRuntime {
         val newNode = SubverseNode(cachePath, schemasPath, dbPath, deviceName, newHost)
         newHost.attachedNode = newNode
         newHost.startMonitoring()
+        if (foregroundActive) {
+            newNode.setAppForeground(true)
+        }
 
         ioScope.launch(start = CoroutineStart.UNDISPATCHED) {
             newHost.events.collect { event ->
@@ -107,24 +149,21 @@ internal object SubverseRuntime {
                         }
                     }
 
-                    is NodeEvent.NetworkChanged, is NodeEvent.PeersChanged -> {
-                        if (meshServiceActive && SubverseNotifications.canPostNotifications(ctx)) {
-                            runCatching {
-                                val online = newHost.liveNetwork.value.online
-                                val peerCount = runCatching {
-                                    newNode.peerMeshStatus().connectedPeers.size
-                                }.getOrDefault(0)
-                                val notif = SubverseNotifications.buildMeshForegroundNotification(
-                                    ctx,
-                                    online = online,
-                                    peerCount = peerCount
-                                )
-                                NotificationManagerCompat.from(ctx).notify(
-                                    SubverseNotifications.MESH_NOTIFICATION_ID,
-                                    notif
-                                )
-                            }
-                        }
+                    is NodeEvent.PeersChanged -> {
+                        lastKnownPeerCount = event.count.toInt()
+                        updateMeshNotificationIfNeeded(
+                            ctx,
+                            newHost.liveNetwork.value.online,
+                            lastKnownPeerCount
+                        )
+                    }
+
+                    is NodeEvent.NetworkChanged -> {
+                        updateMeshNotificationIfNeeded(
+                            ctx,
+                            event.state.online,
+                            lastKnownPeerCount
+                        )
                     }
 
                     else -> Unit

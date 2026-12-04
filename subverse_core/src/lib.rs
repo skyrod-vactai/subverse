@@ -42,8 +42,22 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 uniffi::setup_scaffolding!();
 
-static TOKIO_RT: Lazy<Runtime> =
-    Lazy::new(|| Runtime::new().expect("Failed to initialize Tokio runtime"));
+static TOKIO_RT: Lazy<Runtime> = Lazy::new(|| {
+    #[cfg(target_os = "android")]
+    {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .thread_name("subverse-rt")
+            .enable_all()
+            .build()
+            .expect("Failed to initialize Android Tokio runtime")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Runtime::new().expect("Failed to initialize Tokio runtime")
+    }
+});
 
 static DB_EVAL_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
@@ -1456,18 +1470,76 @@ fn resolve_author_name_from_map(
         .map(ToString::to_string)
 }
 
+fn is_ac_power_snapshot(pow: &PowerSnapshot) -> bool {
+    !pow.saver && (pow.charging || pow.level.is_none() || pow.source == "ac")
+}
+
+fn should_hold_multicast_lock_for(
+    net: &NetworkSnapshot,
+    pow: &PowerSnapshot,
+    app_foreground: bool,
+    allow_multicast: bool,
+) -> bool {
+    allow_multicast
+        && net.online
+        && !net.metered
+        && !net.saver
+        && !pow.saver
+        && net.kind.as_deref() == Some("wifi")
+        && (is_ac_power_snapshot(pow) || app_foreground)
+}
+
+fn should_hold_multicast_lock(
+    net: &NetworkSnapshot,
+    pow: &PowerSnapshot,
+    app_foreground: bool,
+) -> bool {
+    should_hold_multicast_lock_for(net, pow, app_foreground, !cfg!(test))
+}
+
 #[derive(uniffi::Object)]
 pub struct SubverseNode {
     db_path: PathBuf,
     host: Arc<dyn PlatformHost>,
     state_hub: Arc<PlatformStateHub>,
     keys: std::sync::RwLock<NodeKeys>,
+    app_foreground: std::sync::atomic::AtomicBool,
+    last_multicast_lock: std::sync::atomic::AtomicBool,
+    mesh_wake_tx: tokio::sync::watch::Sender<u64>,
     inner: Mutex<SessionInner>,
 }
 
 impl SubverseNode {
     fn keys_snapshot(&self) -> NodeKeys {
         self.keys.read().unwrap().clone()
+    }
+
+    fn reconcile_power_and_multicast(&self) {
+        let net = self.state_hub.latest_network();
+        let pow = self.state_hub.latest_power();
+        let fg = self
+            .app_foreground
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let want_mc = should_hold_multicast_lock(&net, &pow, fg);
+        let prev_mc = self
+            .last_multicast_lock
+            .swap(want_mc, std::sync::atomic::Ordering::AcqRel);
+        if prev_mc != want_mc {
+            self.host.set_multicast_lock(want_mc);
+        }
+        let peer_assoc = {
+            let guard = self.inner.lock().unwrap();
+            guard.peer_assoc.clone()
+        };
+        TOKIO_RT.spawn(async move {
+            let _ = kcats_p2p::peer_update_power_policy(peer_assoc, fg)
+                .into_future()
+                .await;
+        });
+    }
+
+    fn wake_mesh_worker(&self) {
+        self.mesh_wake_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 }
 
@@ -5030,7 +5102,6 @@ impl SubverseNode {
         let cache = Cache::new(PathBuf::from(cache_path)).expect("valid kcats stdlib cache path");
         let _ = PlatformConfig::init_with_hub(db_path_buf.clone(), cache, state_hub.clone());
         kcats_db::ensure_head_verifier_registered();
-        host.set_multicast_lock(true);
 
         // 1. Load core `graph_node` JSON schemas idempotently into `subverse.db` at startup!
         let schema_dir = PathBuf::from(&schemas_path);
@@ -5341,14 +5412,19 @@ impl SubverseNode {
         }
 
         let initial_contact_roots: Vec<String> = inner.contacts.keys().cloned().collect();
+        let (mesh_wake_tx, _mesh_wake_rx) = tokio::sync::watch::channel(0u64);
         let node = Arc::new(Self {
             db_path: db_path_buf,
             host,
             state_hub,
             keys: std::sync::RwLock::new(keys),
+            app_foreground: std::sync::atomic::AtomicBool::new(!cfg!(target_os = "android")),
+            last_multicast_lock: std::sync::atomic::AtomicBool::new(false),
+            mesh_wake_tx,
             inner: Mutex::new(inner),
         });
         node.inner.lock().unwrap().self_ref = Some(Arc::downgrade(&node));
+        node.reconcile_power_and_multicast();
 
         if is_provisioned {
             flush_pending_writes_sync(&peer_assoc, pending_writes);
@@ -5641,21 +5717,41 @@ impl SubverseNode {
         out
     }
 
+    pub fn set_app_foreground(&self, foreground: bool) {
+        let prev = self
+            .app_foreground
+            .swap(foreground, std::sync::atomic::Ordering::AcqRel);
+        if prev != foreground {
+            self.reconcile_power_and_multicast();
+            self.wake_mesh_worker();
+        }
+    }
+
     pub fn notify_network_changed(&self, state: HostNetworkState) {
+        let prev_online = self.state_hub.latest_network().online;
         self.state_hub.update_network(to_net_snapshot(&state));
-        self.state_hub.update_power(to_power_snapshot(&self.host.power_state()));
-        let peer_assoc = {
-            let guard = self.inner.lock().unwrap();
-            guard.peer_assoc.clone()
-        };
-        TOKIO_RT.spawn(async move {
-            let _ = kcats_p2p::peer_refresh_network(peer_assoc).into_future().await;
-        });
+        self.state_hub
+            .update_power(to_power_snapshot(&self.host.power_state()));
+        self.reconcile_power_and_multicast();
+        self.wake_mesh_worker();
+        if state.online || prev_online {
+            let peer_assoc = {
+                let guard = self.inner.lock().unwrap();
+                guard.peer_assoc.clone()
+            };
+            TOKIO_RT.spawn(async move {
+                let _ = kcats_p2p::peer_refresh_network(peer_assoc)
+                    .into_future()
+                    .await;
+            });
+        }
         self.host.on_event(NodeEvent::NetworkChanged { state });
     }
 
     pub fn notify_power_changed(&self, state: HostPowerState) {
         self.state_hub.update_power(to_power_snapshot(&state));
+        self.reconcile_power_and_multicast();
+        self.wake_mesh_worker();
     }
 
     pub fn peer_mesh_status(&self) -> PeerMeshStatus {
@@ -6426,6 +6522,7 @@ impl SubverseNode {
 
     pub fn sync_once_for_background(&self, wait_ms: u64) -> u32 {
         let before = self.inner.lock().unwrap().total_notifications_emitted;
+        self.wake_mesh_worker();
         let clamped_ms = wait_ms.clamp(250, 15_000);
         block_on_tokio(tokio::time::sleep(Duration::from_millis(clamped_ms)));
         let after = self.inner.lock().unwrap().total_notifications_emitted;
@@ -9267,6 +9364,7 @@ fn spawn_pair_new_device_watcher(
                     }
                     nl.host.on_event(NodeEvent::OnboardingChanged);
                     nl.host.on_event(NodeEvent::DevicePairChanged);
+                    nl.wake_mesh_worker();
                     return;
                 }
                 _ => {}
@@ -11747,121 +11845,304 @@ fn spawn_public_profile_watcher(node: &Arc<SubverseNode>, peer_root: &str) {
 
 pub const DEFAULT_RELAY_MULTIADDR: &str = "/dns6/home.jweiss.com/tcp/41017";
 
-/// Background Tokio mesh task:
-/// - Reconnects saved relays from the Vault `settings` stream and the default IPv6 relay hub.
-/// - Polls encrypted device manifest, peer DM slots, and contact profile slots while online.
-/// - Tracks connected anonymous libp2p transport/chunk peers (`Peers != Identities`: unknown mesh
-///   peers are NEVER added to `contacts` or DM weaves without an out-of-band or trusted online introduction).
+async fn dial_configured_relays_async(
+    peer_assoc: &Item,
+    saved_relays: &[String],
+    online: bool,
+) {
+    if online || cfg!(test) {
+        for r in saved_relays {
+            let _ = kcats_p2p::peer_relay(peer_assoc.clone(), r.clone().fit())
+                .into_future()
+                .await;
+        }
+        #[cfg(not(test))]
+        if !saved_relays.iter().any(|r| r == DEFAULT_RELAY_MULTIADDR) {
+            let _ = kcats_p2p::peer_relay(
+                peer_assoc.clone(),
+                DEFAULT_RELAY_MULTIADDR.to_string().fit(),
+            )
+            .into_future()
+            .await;
+        }
+        #[cfg(all(target_os = "android", target_arch = "x86_64", not(test)))]
+        {
+            let _ = kcats_p2p::peer_relay(
+                peer_assoc.clone(),
+                "/ip4/10.0.2.2/tcp/41017".to_string().fit(),
+            )
+            .into_future()
+            .await;
+        }
+    }
+    #[cfg(all(target_os = "android", not(test)))]
+    {
+        let usb_tunnel_up = tokio::task::spawn_blocking(|| {
+            std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], 41017)),
+                Duration::from_millis(80),
+            )
+            .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if usb_tunnel_up {
+            let _ = kcats_p2p::peer_relay(
+                peer_assoc.clone(),
+                "/ip4/127.0.0.1/tcp/41017".to_string().fit(),
+            )
+            .into_future()
+            .await;
+        }
+    }
+}
+
+async fn run_slot_sync_async(node: &Arc<SubverseNode>) {
+    sync_device_manifest_async(node).await;
+    poll_peer_dm_slots_async(node).await;
+    poll_contact_profile_slots_async(node).await;
+}
+
+fn compute_bg_worker_wait(
+    prev_count: usize,
+    online: bool,
+    ac: bool,
+    fg: bool,
+    relay_backoff_secs: u64,
+) -> Duration {
+    if prev_count == 0 {
+        if !online && !cfg!(test) {
+            Duration::from_secs(3600)
+        } else {
+            Duration::from_secs(relay_backoff_secs.clamp(10, 300))
+        }
+    } else if cfg!(test) {
+        Duration::from_secs(3)
+    } else if cfg!(all(not(target_os = "android"), not(test))) {
+        Duration::from_secs(60)
+    } else if !ac && !fg {
+        Duration::from_secs(1800)
+    } else {
+        Duration::from_secs(300)
+    }
+}
+
+/// Event-driven background Tokio mesh task:
+/// - Connects saved relays and the default IPv6 relay hub (with exponential backoff when offline/disconnected).
+/// - Subscribes to `peer_subscribe_count` so peer count changes and initial slot syncs run instantaneously with zero polling.
+/// - Runs periodic slot polling infrequently on AC/foreground (5m) and minimally on battery background (30m).
 fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
     TOKIO_RT.spawn(async move {
-        if let Some(node_init) = weak_node.upgrade() {
-            let (pa, relays) = {
-                let g = node_init.inner.lock().unwrap();
-                (g.peer_assoc.clone(), g.saved_relays.clone())
-            };
-            for r in &relays {
-                let _ = kcats_p2p::peer_relay(pa.clone(), r.clone().fit())
-                    .into_future()
-                    .await;
-            }
-            #[cfg(not(test))]
-            if !relays.iter().any(|r| r == DEFAULT_RELAY_MULTIADDR) {
-                let _ = kcats_p2p::peer_relay(pa.clone(), DEFAULT_RELAY_MULTIADDR.to_string().fit())
-                    .into_future()
-                    .await;
+        let Some(node_init) = weak_node.upgrade() else {
+            return;
+        };
+        let (pa_init, relays_init, online_init) = {
+            let g = node_init.inner.lock().unwrap();
+            (
+                g.peer_assoc.clone(),
+                g.saved_relays.clone(),
+                node_init.state_hub.latest_network().online,
+            )
+        };
+        let Ok(mut peer_count_rx) = kcats_p2p::peer_subscribe_count(pa_init.clone()) else {
+            return;
+        };
+        let mut wake_rx = node_init.mesh_wake_tx.subscribe();
+        drop(node_init);
+
+        dial_configured_relays_async(&pa_init, &relays_init, online_init).await;
+
+        let mut prev_count = *peer_count_rx.borrow_and_update();
+        let mut last_slot_sync: Option<Instant> = None;
+        let mut relay_backoff_secs: u64 = 10;
+
+        if prev_count > 0 {
+            if let Some(node) = weak_node.upgrade() {
+                let changed = {
+                    let mut g = node.inner.lock().unwrap();
+                    if prev_count != g.last_peer_count {
+                        g.last_peer_count = prev_count;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    node.host.on_event(NodeEvent::PeersChanged {
+                        count: prev_count as u32,
+                    });
+                }
+                if node.keys_snapshot().provisioned {
+                    last_slot_sync = Some(Instant::now());
+                    run_slot_sync_async(&node).await;
+                }
+            } else {
+                return;
             }
         }
 
-        let mut fast_ticks_remaining: u8 = 8;
-        let mut last_relay_dial: Option<Instant> = None;
-        let mut last_platform_poll: Option<Instant> = None;
-        let mut last_dht_poll: Option<Instant> = None;
-        loop {
+        let init_wait = {
             let Some(node) = weak_node.upgrade() else {
                 return;
             };
+            let net = node.state_hub.latest_network();
+            let pow = node.state_hub.latest_power();
+            let fg = node
+                .app_foreground
+                .load(std::sync::atomic::Ordering::Relaxed);
+            compute_bg_worker_wait(
+                prev_count,
+                net.online,
+                is_ac_power_snapshot(&pow),
+                fg,
+                relay_backoff_secs,
+            )
+        };
+        let timer = tokio::time::sleep(init_wait);
+        tokio::pin!(timer);
 
-            if last_platform_poll
-                .is_none_or(|t| Instant::now().duration_since(t) >= Duration::from_secs(15))
-            {
-                last_platform_poll = Some(Instant::now());
-                node.state_hub
-                    .update_network(to_net_snapshot(&node.host.network_state()));
-                node.state_hub
-                    .update_power(to_power_snapshot(&node.host.power_state()));
-            }
+        loop {
+            tokio::select! {
+                res = peer_count_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    let count = *peer_count_rx.borrow_and_update();
+                    let Some(node) = weak_node.upgrade() else {
+                        return;
+                    };
+                    let changed = {
+                        let mut g = node.inner.lock().unwrap();
+                        if count != g.last_peer_count {
+                            g.last_peer_count = count;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        node.host.on_event(NodeEvent::PeersChanged {
+                            count: count as u32,
+                        });
+                    }
+                    if count > 0 {
+                        relay_backoff_secs = 10;
+                    }
+                    if count > prev_count
+                        && node.keys_snapshot().provisioned
+                        && last_slot_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                    {
+                        last_slot_sync = Some(Instant::now());
+                        run_slot_sync_async(&node).await;
+                    }
+                    prev_count = count;
 
-            let (peer_assoc, saved_relays) = {
-                let g = node.inner.lock().unwrap();
-                (g.peer_assoc.clone(), g.saved_relays.clone())
-            };
-
-            let connected: Vec<String> =
-                match kcats_p2p::peer_peers(peer_assoc.clone()).into_future().await {
-                    Ok(Item::List(l)) => l.iter().filter_map(item_as_str).collect(),
-                    _ => Vec::new(),
-                };
-
-            if connected.is_empty()
-                && last_relay_dial
-                    .is_none_or(|t| Instant::now().duration_since(t) >= Duration::from_secs(10))
-            {
-                last_relay_dial = Some(Instant::now());
-                for r in &saved_relays {
-                    let _ = kcats_p2p::peer_relay(peer_assoc.clone(), r.clone().fit())
-                        .into_future()
-                        .await;
+                    let net = node.state_hub.latest_network();
+                    let pow = node.state_hub.latest_power();
+                    let fg = node
+                        .app_foreground
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    let next_wait = compute_bg_worker_wait(
+                        prev_count,
+                        net.online,
+                        is_ac_power_snapshot(&pow),
+                        fg,
+                        relay_backoff_secs,
+                    );
+                    timer.as_mut().reset(tokio::time::Instant::now() + next_wait);
                 }
-                #[cfg(not(test))]
-                if !saved_relays.iter().any(|r| r == DEFAULT_RELAY_MULTIADDR) {
-                    let _ = kcats_p2p::peer_relay(
-                        peer_assoc.clone(),
-                        DEFAULT_RELAY_MULTIADDR.to_string().fit(),
-                    )
-                    .into_future()
-                    .await;
+                res = wake_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    let _ = wake_rx.borrow_and_update();
+                    let Some(node) = weak_node.upgrade() else {
+                        return;
+                    };
+                    let net = node.state_hub.latest_network();
+                    let pow = node.state_hub.latest_power();
+                    let ac = is_ac_power_snapshot(&pow);
+                    let fg = node
+                        .app_foreground
+                        .load(std::sync::atomic::Ordering::Relaxed);
+
+                    if prev_count == 0 && (net.online || cfg!(test)) {
+                        relay_backoff_secs = 10;
+                        let (pa, relays) = {
+                            let g = node.inner.lock().unwrap();
+                            (g.peer_assoc.clone(), g.saved_relays.clone())
+                        };
+                        dial_configured_relays_async(&pa, &relays, net.online).await;
+                    } else if prev_count > 0
+                        && node.keys_snapshot().provisioned
+                        && (fg || ac)
+                        && last_slot_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                    {
+                        last_slot_sync = Some(Instant::now());
+                        run_slot_sync_async(&node).await;
+                    }
+
+                    let next_wait = compute_bg_worker_wait(
+                        prev_count,
+                        net.online,
+                        ac,
+                        fg,
+                        relay_backoff_secs,
+                    );
+                    timer.as_mut().reset(tokio::time::Instant::now() + next_wait);
                 }
-                #[cfg(all(target_os = "android", not(test)))]
-                for cand in ["/ip4/127.0.0.1/tcp/41017", "/ip4/10.0.2.2/tcp/41017"] {
-                    let _ = kcats_p2p::peer_relay(peer_assoc.clone(), cand.to_string().fit())
-                        .into_future()
-                        .await;
+                _ = &mut timer => {
+                    let Some(node) = weak_node.upgrade() else {
+                        return;
+                    };
+                    #[cfg(all(not(target_os = "android"), not(test)))]
+                    {
+                        node.state_hub
+                            .update_network(to_net_snapshot(&node.host.network_state()));
+                        node.state_hub
+                            .update_power(to_power_snapshot(&node.host.power_state()));
+                        node.reconcile_power_and_multicast();
+                    }
+                    let net = node.state_hub.latest_network();
+                    let pow = node.state_hub.latest_power();
+                    let ac = is_ac_power_snapshot(&pow);
+                    let fg = node
+                        .app_foreground
+                        .load(std::sync::atomic::Ordering::Relaxed);
+
+                    if prev_count == 0 {
+                        if net.online || cfg!(test) {
+                            let (pa, relays) = {
+                                let g = node.inner.lock().unwrap();
+                                (g.peer_assoc.clone(), g.saved_relays.clone())
+                            };
+                            dial_configured_relays_async(&pa, &relays, net.online).await;
+                            relay_backoff_secs = (relay_backoff_secs * 2).min(300);
+                        }
+                    } else if node.keys_snapshot().provisioned {
+                        let slot_interval = if cfg!(test) {
+                            Duration::from_secs(3)
+                        } else if !ac && !fg {
+                            Duration::from_secs(1800)
+                        } else {
+                            Duration::from_secs(300)
+                        };
+                        if last_slot_sync.is_none_or(|t| t.elapsed() >= slot_interval) {
+                            last_slot_sync = Some(Instant::now());
+                            run_slot_sync_async(&node).await;
+                        }
+                    }
+
+                    let next_wait = compute_bg_worker_wait(
+                        prev_count,
+                        net.online,
+                        ac,
+                        fg,
+                        relay_backoff_secs,
+                    );
+                    timer.as_mut().reset(tokio::time::Instant::now() + next_wait);
                 }
             }
-
-            if !connected.is_empty()
-                && node.keys_snapshot().provisioned
-                && last_dht_poll
-                    .is_none_or(|t| Instant::now().duration_since(t) >= Duration::from_secs(5))
-            {
-                last_dht_poll = Some(Instant::now());
-                sync_device_manifest_async(&node).await;
-                poll_peer_dm_slots_async(&node).await;
-                poll_contact_profile_slots_async(&node).await;
-            }
-
-            let count_changed: Option<u32> = {
-                let mut g = node.inner.lock().unwrap();
-                if connected.len() != g.last_peer_count {
-                    g.last_peer_count = connected.len();
-                    fast_ticks_remaining = 8;
-                    Some(connected.len() as u32)
-                } else {
-                    None
-                }
-            };
-
-            if let Some(c) = count_changed {
-                node.host.on_event(NodeEvent::PeersChanged { count: c });
-            }
-
-            let sleep_dur = if fast_ticks_remaining > 0 {
-                fast_ticks_remaining -= 1;
-                Duration::from_millis(250)
-            } else {
-                Duration::from_millis(1000)
-            };
-            tokio::time::sleep(sleep_dur).await;
         }
     });
 }
@@ -17712,5 +17993,57 @@ END:VCARD\r\n";
                 .expect("Laptop must complete 2-hop grant");
         assert_eq!(completed_hop, 2);
         assert_eq!(laptop_root_id, legacy_phone.keys_snapshot().root_id_bytes);
+    }
+
+    #[test]
+    fn should_hold_multicast_lock_respects_wifi_ac_and_foreground() {
+        let wifi = NetworkSnapshot {
+            online: true,
+            metered: false,
+            saver: false,
+            kind: Some("wifi".to_string()),
+        };
+        let cellular = NetworkSnapshot {
+            online: true,
+            metered: false,
+            saver: false,
+            kind: Some("cellular".to_string()),
+        };
+        let offline = NetworkSnapshot {
+            online: false,
+            metered: false,
+            saver: false,
+            kind: None,
+        };
+        let ac = PowerSnapshot {
+            source: "ac".to_string(),
+            level: Some(80),
+            charging: true,
+            saver: false,
+        };
+        let bat = PowerSnapshot {
+            source: "battery".to_string(),
+            level: Some(80),
+            charging: false,
+            saver: false,
+        };
+        let bat_saver = PowerSnapshot {
+            source: "battery".to_string(),
+            level: Some(15),
+            charging: false,
+            saver: true,
+        };
+
+        assert!(!should_hold_multicast_lock(&wifi, &ac, true));
+        assert!(is_ac_power_snapshot(&ac));
+        assert!(!is_ac_power_snapshot(&bat));
+        assert!(!is_ac_power_snapshot(&bat_saver));
+
+        assert!(should_hold_multicast_lock_for(&wifi, &ac, false, true));
+        assert!(should_hold_multicast_lock_for(&wifi, &bat, true, true));
+        assert!(!should_hold_multicast_lock_for(&wifi, &bat, false, true));
+        assert!(!should_hold_multicast_lock_for(&cellular, &ac, true, true));
+        assert!(!should_hold_multicast_lock_for(&wifi, &bat_saver, true, true));
+        assert!(!should_hold_multicast_lock_for(&offline, &ac, true, true));
     }
 }

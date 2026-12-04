@@ -1,7 +1,9 @@
 package org.skyrod.subverse
 
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -13,10 +15,14 @@ import android.os.PowerManager
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import org.skyrod.subverse.ffi.HostNetworkState
 import org.skyrod.subverse.ffi.HostPowerState
 import org.skyrod.subverse.ffi.NodeEvent
@@ -49,6 +55,18 @@ class AndroidPlatformHost(private val appContext: Context) : PlatformHost {
     private val _events = MutableSharedFlow<NodeEvent>(extraBufferCapacity = 32)
     val events: SharedFlow<NodeEvent> = _events
 
+    private data class NetworkSignature(
+        val state: HostNetworkState,
+        val networkHandle: Long?,
+        val linkIps: Set<String>
+    )
+
+    private val sigLock = Any()
+    private var lastNetworkSig: NetworkSignature? = null
+    private var lastPowerSig: Triple<String, Boolean, Boolean>? = null
+    private var netDebounceJob: Job? = null
+    private var powerReceiverRegistered = false
+
     private val _liveNetwork = MutableStateFlow(readCurrentNetwork())
     val liveNetwork: StateFlow<HostNetworkState> = _liveNetwork
 
@@ -59,29 +77,118 @@ class AndroidPlatformHost(private val appContext: Context) : PlatformHost {
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = pushNetUpdate()
     }
 
+    private val powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            pushPowerUpdate()
+        }
+    }
+
     fun startMonitoring() {
+        synchronized(sigLock) {
+            val initSig = readCurrentSignature()
+            lastNetworkSig = initSig
+            _liveNetwork.value = initSig.state
+            val initPow = powerState()
+            lastPowerSig = Triple(initPow.source, initPow.charging, initPow.saver)
+        }
         runCatching {
             connectivityManager.registerDefaultNetworkCallback(networkCallback)
+        }
+        if (!powerReceiverRegistered) {
+            runCatching {
+                val filter = IntentFilter().apply {
+                    addAction(Intent.ACTION_POWER_CONNECTED)
+                    addAction(Intent.ACTION_POWER_DISCONNECTED)
+                    addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+                    addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+                }
+                ContextCompat.registerReceiver(
+                    appContext,
+                    powerReceiver,
+                    filter,
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+                powerReceiverRegistered = true
+            }
         }
     }
 
     fun stopMonitoring() {
+        synchronized(sigLock) {
+            netDebounceJob?.cancel()
+            netDebounceJob = null
+        }
         runCatching {
             connectivityManager.unregisterNetworkCallback(networkCallback)
+        }
+        if (powerReceiverRegistered) {
+            runCatching {
+                appContext.unregisterReceiver(powerReceiver)
+            }
+            powerReceiverRegistered = false
         }
         setMulticastLock(false)
     }
 
-    private fun pushNetUpdate() {
-        val next = readCurrentNetwork()
-        _liveNetwork.value = next
-        attachedNode?.notifyNetworkChanged(next)
+    private fun readCurrentSignature(): NetworkSignature {
+        val net = connectivityManager.activeNetwork
+        val state = readCurrentNetwork(net)
+        val linkProps = net?.let { runCatching { connectivityManager.getLinkProperties(it) }.getOrNull() }
+        val linkIps = linkProps?.linkAddresses
+            ?.mapNotNull { la ->
+                val addr = la.address ?: return@mapNotNull null
+                if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isMulticastAddress) {
+                    return@mapNotNull null
+                }
+                addr.hostAddress
+            }
+            ?.toSortedSet()
+            ?: emptySet()
+        return NetworkSignature(
+            state = state,
+            networkHandle = net?.networkHandle,
+            linkIps = linkIps
+        )
     }
 
-    private fun readCurrentNetwork(): HostNetworkState {
-        val net = connectivityManager.activeNetwork
+    private fun pushNetUpdate() {
+        val nextSig = readCurrentSignature()
+        synchronized(sigLock) {
+            if (nextSig == lastNetworkSig) {
+                return
+            }
+            lastNetworkSig = nextSig
+            _liveNetwork.value = nextSig.state
+            netDebounceJob?.cancel()
+            netDebounceJob = SubverseRuntime.ioScope.launch {
+                delay(500L)
+                attachedNode?.notifyNetworkChanged(nextSig.state)
+            }
+        }
+    }
+
+    private fun pushPowerUpdate() {
+        val nextPower = powerState()
+        val sig = Triple(nextPower.source, nextPower.charging, nextPower.saver)
+        val changed = synchronized(sigLock) {
+            if (sig == lastPowerSig) {
+                false
+            } else {
+                lastPowerSig = sig
+                true
+            }
+        }
+        if (changed) {
+            SubverseRuntime.ioScope.launch {
+                attachedNode?.notifyPowerChanged(nextPower)
+            }
+        }
+    }
+
+    private fun readCurrentNetwork(net: Network? = connectivityManager.activeNetwork): HostNetworkState {
+        val activeNet = net
             ?: return HostNetworkState(online = false, metered = false, saver = false, kind = null)
-        val caps = connectivityManager.getNetworkCapabilities(net)
+        val caps = connectivityManager.getNetworkCapabilities(activeNet)
             ?: return HostNetworkState(online = false, metered = false, saver = false, kind = null)
 
         val online = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -106,9 +213,14 @@ class AndroidPlatformHost(private val appContext: Context) : PlatformHost {
         val level = batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
             .takeIf { it in 0..100 }
             ?.toLong()
-        val charging = batteryManager.isCharging
-        val saver = powerManager.isPowerSaveMode
-        val src = if (level != null) "battery" else "ac"
+        val batteryIntent = runCatching {
+            appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
+        val plugged = batteryIntent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+        val isPlugged = plugged != 0
+        val charging = isPlugged || batteryManager.isCharging
+        val saver = powerManager.isPowerSaveMode || powerManager.isDeviceIdleMode
+        val src = if (charging || level == null) "ac" else "battery"
         return HostPowerState(source = src, level = level, charging = charging, saver = saver)
     }
 
