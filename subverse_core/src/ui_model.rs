@@ -67,6 +67,7 @@ pub enum NodeEvent {
     Notify { notification: NotificationPayload },
     OnboardingChanged,
     QrIntroChanged,
+    DevicePairChanged,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -391,4 +392,48 @@ pub struct ContactProvenance {
     pub introduced_by_name: Option<String>,
     pub hop_depth: u32,
     pub can_introduce: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum PairDeviceStage {
+    Idle,
+    WaitingForExistingDevice {
+        session_id: String,
+        qr_payload: String,
+        expires_at_ms: i64,
+    },
+    Connecting {
+        session_id: String,
+    },
+    Confirming {
+        session_id: String,
+        peer_device_name: String,
+        sas_emoji: String,
+        sas_code: String,
+        is_authorizer: bool,
+    },
+    Completed {
+        root_address: String,
+        hop_depth: u32,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DeviceDelegationInfo {
+    pub root_address: String,
+    pub device_slot_hex: String,
+    pub child_hash_b64: String,
+    pub hop_depth: u32,
+    pub known_device_count: u32,
+    pub can_upgrade_to_direct: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LinkedIdentityView {
+    pub source_address: String,
+    pub target_address: String,
+    pub verified_at_ms: i64,
 }

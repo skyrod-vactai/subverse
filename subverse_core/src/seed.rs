@@ -387,6 +387,20 @@ pub fn derive_device_working_seeds(
     (working_sk_seed, working_dh_seed)
 }
 
+/// Derives the shared persona-level X25519 encryption seed from `persona_drawer_secret`
+/// so all paired devices of a persona can read the single inbound DM stream per counterparty.
+pub fn derive_persona_dh_seed(persona_drawer_secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(hkdf_derive_32(
+        persona_drawer_secret,
+        b"subverse-persona-dh-v1",
+        b"persona/0",
+    ))
+}
+
+fn default_hop_depth() -> u32 {
+    1
+}
+
 /// On-device persisted keystore record after Drawer-Split wipe (`master_seed` and `root_sk` omitted!).
 #[derive(Clone, serde::Serialize, serde::Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct PersistedDrawerStateV1 {
@@ -402,6 +416,16 @@ pub struct PersistedDrawerStateV1 {
     pub persona_drawer_secret: [u8; 32],
     pub device_slot_hex: String,
     pub profile_completed: bool,
+    #[serde(default = "default_hop_depth")]
+    pub hop_depth: u32,
+    #[serde(default)]
+    pub persona_dh_sk: [u8; 32],
+    #[serde(default)]
+    pub persona_dh_pk: [u8; 32],
+    #[serde(default)]
+    pub known_device_slots: Vec<String>,
+    #[serde(default)]
+    pub child_hash: [u8; 32],
 }
 
 #[cfg(test)]

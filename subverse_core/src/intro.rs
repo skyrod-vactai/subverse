@@ -9,7 +9,87 @@ use graph_store::{
 };
 
 pub const QR_URI_PREFIX: &str = "subverse:intro1:";
+pub const PAIR_QR_URI_PREFIX: &str = "subverse:pair1:";
 pub const QR_TTL_MS: i64 = 5 * 60 * 1000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedPairQrPayload {
+    pub new_working_pk: [u8; 32],
+    pub new_ephemeral_dh_pub: [u8; 32],
+    pub secret_k: [u8; 32],
+    pub dial_hints: Vec<String>,
+}
+
+/// Encodes `(new_working_pk, new_ephemeral_dh_pub, secret_k, dial_hints)` into a compact QR URI
+/// (`subverse:pair1:<base64url>`) for local same-persona device pairing.
+pub fn encode_pair_qr_payload(
+    new_working_pk: &[u8; 32],
+    new_ephemeral_dh_pub: &[u8; 32],
+    secret_k: &[u8; 32],
+    dial_hints: &[String],
+) -> String {
+    let joined_hints = dial_hints
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(2)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let hint_bytes = joined_hints.as_bytes();
+
+    let mut raw = Vec::with_capacity(1 + 32 + 32 + 32 + hint_bytes.len());
+    raw.push(1u8);
+    raw.extend_from_slice(new_working_pk);
+    raw.extend_from_slice(new_ephemeral_dh_pub);
+    raw.extend_from_slice(secret_k);
+    raw.extend_from_slice(hint_bytes);
+
+    format!("{PAIR_QR_URI_PREFIX}{}", encode_b64(&raw))
+}
+
+/// Parses and validates a `subverse:pair1:<base64url>` device pairing QR payload.
+pub fn decode_pair_qr_payload(raw_qr: &str) -> Result<DecodedPairQrPayload, String> {
+    let trimmed = raw_qr.trim();
+    let encoded = trimmed
+        .strip_prefix(PAIR_QR_URI_PREFIX)
+        .ok_or_else(|| "Not a valid Subverse device pairing QR code".to_string())?;
+
+    let mut buf = vec![0u8; encoded.len() + 4];
+    let decoded = Base64UrlUnpadded::decode(encoded, &mut buf)
+        .map_err(|_| "Malformed base64url in device pairing QR code".to_string())?;
+
+    if decoded.len() < 97 {
+        return Err("Device pairing QR payload is truncated".to_string());
+    }
+    if decoded[0] != 1 {
+        return Err(format!("Unsupported device pairing QR version {}", decoded[0]));
+    }
+
+    let mut new_working_pk = [0u8; 32];
+    new_working_pk.copy_from_slice(&decoded[1..33]);
+    let mut new_ephemeral_dh_pub = [0u8; 32];
+    new_ephemeral_dh_pub.copy_from_slice(&decoded[33..65]);
+    let mut secret_k = [0u8; 32];
+    secret_k.copy_from_slice(&decoded[65..97]);
+
+    let dial_hints = if decoded.len() > 97 {
+        String::from_utf8_lossy(&decoded[97..])
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok(DecodedPairQrPayload {
+        new_working_pk,
+        new_ephemeral_dh_pub,
+        secret_k,
+        dial_hints,
+    })
+}
 
 const SAS_EMOJIS: [&str; 32] = [
     "🦊", "🐙", "🦉", "🐢", "🐝", "🐬", "🦋", "🍄", "🌻", "🌲", "⚡", "🔥", "🌙", "🌈", "⚓", "🧭",
@@ -168,6 +248,55 @@ pub fn derive_qr_sas(secret_k: &[u8; 32], root_a: &[u8; 32], root_b: &[u8; 32]) 
     let e2 = SAS_EMOJIS[(digest[1] as usize) % SAS_EMOJIS.len()];
     let code_num = u16::from_be_bytes([digest[2], digest[3]]) % 10_000;
     (format!("{e1} {e2}"), format!("{code_num:04}"))
+}
+
+/// Derives a symmetric 2-emoji + 4-digit SAS for local device pairing from
+/// `(secret_k, root_id, new_working_pk)` so both devices verify zero MITM substitution.
+pub fn derive_pair_sas(
+    secret_k: &[u8; 32],
+    root_id: &[u8; 32],
+    new_working_pk: &[u8; 32],
+) -> (String, String) {
+    let mut info = Vec::with_capacity(64);
+    info.extend_from_slice(root_id);
+    info.extend_from_slice(new_working_pk);
+    let digest = hkdf_derive_32(secret_k, b"subverse-pair-sas-v1", &info);
+    let e1 = SAS_EMOJIS[(digest[0] as usize) % SAS_EMOJIS.len()];
+    let e2 = SAS_EMOJIS[(digest[1] as usize) % SAS_EMOJIS.len()];
+    let code_num = u16::from_be_bytes([digest[2], digest[3]]) % 10_000;
+    (format!("{e1} {e2}"), format!("{code_num:04}"))
+}
+
+/// Computes a counterparty-scoped, deniable X25519 DH + HKDF proof linking `current_id`
+/// and `other_id` specifically for `peer_id` (matching `kcats` `dh-link-proof` byte-for-byte).
+pub fn compute_dh_link_proof(
+    my_dh_sk: &[u8; 32],
+    peer_dh_pk: &[u8; 32],
+    current_id: &str,
+    other_id: &str,
+    peer_id: &str,
+) -> [u8; 32] {
+    let shared = dh_shared_secret(my_dh_sk, peer_dh_pk);
+    let info = format!("subverse-id-link-v1:{current_id}|{other_id}|{peer_id}");
+    hkdf_derive_32(&shared, b"subverse-dh-link-salt-v1", info.as_bytes())
+}
+
+/// Verifies a deniable `dh-link-proof` using `my_dh_sk` and the claimed `other_id`'s
+/// authenticated `other_dh_pk`, scoped strictly to `my_id`.
+pub fn verify_dh_link_proof(
+    my_dh_sk: &[u8; 32],
+    other_dh_pk: &[u8; 32],
+    current_id: &str,
+    other_id: &str,
+    my_id: &str,
+    proof: &[u8; 32],
+) -> bool {
+    let expected = compute_dh_link_proof(my_dh_sk, other_dh_pk, current_id, other_id, my_id);
+    let mut diff = 0u8;
+    for (a, b) in expected.iter().zip(proof.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 pub fn seal_qr_envelope(
@@ -433,5 +562,64 @@ mod tests {
         assert!(draft.fields.iter().all(|f| !f.publish_public));
         assert!(draft.save_shipping_privately);
         assert!(draft.private_shipping_address.contains("123 Maple St"));
+    }
+
+    #[test]
+    fn pair_qr_and_deniable_dh_link_proof_match_security_invariants() {
+        let (_, new_wpk) = signing_keypair_from_seed(b"new-device-wk");
+        let (_, new_epk) = dh_keypair_from_seed(b"new-device-ephem-dh");
+        let secret_k = [0x99u8; 32];
+        let hints = vec!["/ip4/192.168.1.9/tcp/40123/p2p/12D3KooWPair".to_string()];
+
+        let uri = encode_pair_qr_payload(&new_wpk, &new_epk, &secret_k, &hints);
+        assert!(uri.starts_with(PAIR_QR_URI_PREFIX));
+        let dec = decode_pair_qr_payload(&uri).unwrap();
+        assert_eq!(dec.new_working_pk, new_wpk);
+        assert_eq!(dec.new_ephemeral_dh_pub, new_epk);
+        assert_eq!(dec.secret_k, secret_k);
+        assert_eq!(dec.dial_hints, hints);
+
+        let root_id = [0x77u8; 32];
+        let (e1, c1) = derive_pair_sas(&secret_k, &root_id, &new_wpk);
+        let (e2, c2) = derive_pair_sas(&secret_k, &root_id, &new_wpk);
+        assert_eq!((e1, c1), (e2, c2));
+
+        let (alice_dh_sk, alice_dh_pk) = dh_keypair_from_seed(b"alice-main-dh");
+        let (joe_dh_sk, joe_dh_pk) = dh_keypair_from_seed(b"joe-dh");
+        let (eve_dh_sk, _eve_dh_pk) = dh_keypair_from_seed(b"eve-dh");
+
+        let proof = compute_dh_link_proof(
+            &alice_dh_sk,
+            &joe_dh_pk,
+            "anon-42",
+            "alice-root",
+            "joe-root",
+        );
+        assert!(verify_dh_link_proof(
+            &joe_dh_sk,
+            &alice_dh_pk,
+            "anon-42",
+            "alice-root",
+            "joe-root",
+            &proof
+        ));
+        // Non-replayable to Eve
+        assert!(!verify_dh_link_proof(
+            &eve_dh_sk,
+            &alice_dh_pk,
+            "anon-42",
+            "alice-root",
+            "eve-root",
+            &proof
+        ));
+        // Deniable: Joe himself computes the exact same tag using Joe's own secret key!
+        let joe_forged = compute_dh_link_proof(
+            &joe_dh_sk,
+            &alice_dh_pk,
+            "anon-42",
+            "alice-root",
+            "joe-root",
+        );
+        assert_eq!(joe_forged, proof);
     }
 }

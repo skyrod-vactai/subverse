@@ -51,6 +51,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -95,10 +96,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.skyrod.subverse.ffi.ContactProvenance
+import org.skyrod.subverse.ffi.DeviceDelegationInfo
 import org.skyrod.subverse.ffi.HistoryEntry
 import org.skyrod.subverse.ffi.HostNetworkState
 import org.skyrod.subverse.ffi.OnboardingStage
 import org.skyrod.subverse.ffi.OnboardingStatus
+import org.skyrod.subverse.ffi.PairDeviceStage
 import org.skyrod.subverse.ffi.PeerMeshStatus
 import org.skyrod.subverse.ffi.PublicIdentity
 import org.skyrod.subverse.ffi.QrIntroStage
@@ -110,6 +113,7 @@ import org.skyrod.subverse.ffi.UiTree
 import org.skyrod.subverse.ffi.WeaveItem
 import org.skyrod.subverse.ffi.WeaveSummary
 import org.skyrod.subverse.ui.GettingStartedScreen
+import org.skyrod.subverse.ui.LinkNewDeviceSheet
 import org.skyrod.subverse.ui.OnlineIntroConfirmDialog
 import org.skyrod.subverse.ui.PersonaBadgeButton
 import org.skyrod.subverse.ui.QrIntroduceSheet
@@ -117,6 +121,7 @@ import org.skyrod.subverse.ui.ReceptionBarsButton
 import org.skyrod.subverse.ui.StackWorkbenchDock
 import org.skyrod.subverse.ui.TypeIconBadge
 import org.skyrod.subverse.ui.UiTreeView
+import org.skyrod.subverse.ui.UpgradeDelegationDialog
 import org.skyrod.subverse.ui.rememberDecodedBitmap
 
 class MainActivity : ComponentActivity() {
@@ -226,10 +231,14 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var showPersonaSheet by remember { mutableStateOf(false) }
     var showHistorySheet by remember { mutableStateOf(false) }
     var showQrIntroSheet by remember { mutableStateOf(false) }
+    var showLinkDeviceSheet by remember { mutableStateOf(false) }
+    var showUpgradeDelegationDialog by remember { mutableStateOf(false) }
     var pendingOnlineInvite by remember { mutableStateOf<UiKind.IntroInvite?>(null) }
     var onboardingStatus by remember { mutableStateOf(node.onboardingStatus()) }
     var publicIdentity by remember { mutableStateOf(node.publicIdentity()) }
     var qrIntroStatus by remember { mutableStateOf(node.qrIntroStatus()) }
+    var pairStage by remember { mutableStateOf(node.devicePairStatus()) }
+    var delegationInfo by remember { mutableStateOf(node.deviceDelegationInfo()) }
     var activeProvenance by remember { mutableStateOf<ContactProvenance?>(null) }
     var shippingAddress by remember { mutableStateOf("") }
     var peerMesh by remember {
@@ -331,8 +340,10 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             val onb = node.onboardingStatus()
             val pubId = node.publicIdentity()
             val qrSt = node.qrIntroStatus()
+            val pairSt = node.devicePairStatus()
+            val delInfo = node.deviceDelegationInfo()
             val prov = if (wid != null) node.contactProvenance(wid) else null
-            RefreshSnapshot(weaveList, items, pills, safeSlot, tree, words, hist, addr, mesh, onb, pubId, qrSt, prov)
+            RefreshSnapshot(weaveList, items, pills, safeSlot, tree, words, hist, addr, mesh, onb, pubId, qrSt, pairSt, delInfo, prov)
         }
         weaves = snapshot.weaves
         weaveItems = snapshot.items
@@ -349,6 +360,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             showQrIntroSheet = true
         }
         qrIntroStatus = snapshot.qrStage
+        pairStage = snapshot.pairStage
+        delegationInfo = snapshot.delegationInfo
         activeProvenance = snapshot.provenance
     }
 
@@ -356,6 +369,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         GettingStartedScreen(
             node = node,
             status = onboardingStatus,
+            pairStage = pairStage,
             defaultDeviceName = publicIdentity.displayName,
             onCompleted = { refreshTick++ },
             onStatusRefresh = { refreshTick++ }
@@ -1225,6 +1239,23 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (delegationInfo.canUpgradeToDirect) {
+                    OutlinedButton(
+                        onClick = {
+                            showPersonaSheet = false
+                            showUpgradeDelegationDialog = true
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("🔗 ${delegationInfo.hopDepth}-hop Chained · Upgrade to 1-Hop Direct")
+                    }
+                } else {
+                    Text(
+                        text = "🛡️ ${delegationInfo.hopDepth.toInt().coerceAtLeast(1)}-hop Direct · ${delegationInfo.knownDeviceCount} Device(s)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
                 Button(
                     onClick = {
                         showPersonaSheet = false
@@ -1239,6 +1270,15 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("🤝 Introduce (Show / Scan QR)")
+                }
+                OutlinedButton(
+                    onClick = {
+                        showPersonaSheet = false
+                        showLinkDeviceSheet = true
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("🔗 Link New Device")
                 }
 
                 HorizontalDivider()
@@ -1304,6 +1344,36 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 if (!targetWid.isNullOrBlank()) {
                     activeWeaveId = targetWid
                 }
+                refreshTick++
+            }
+        )
+    }
+
+    if (showLinkDeviceSheet) {
+        LinkNewDeviceSheet(
+            node = node,
+            pairStage = pairStage,
+            onDismiss = {
+                showLinkDeviceSheet = false
+                scope.launch(Dispatchers.IO) {
+                    node.cancelDevicePairing()
+                    withContext(Dispatchers.Main) { refreshTick++ }
+                }
+            },
+            onPaired = {
+                showLinkDeviceSheet = false
+                refreshTick++
+            }
+        )
+    }
+
+    if (showUpgradeDelegationDialog) {
+        UpgradeDelegationDialog(
+            node = node,
+            info = delegationInfo,
+            onDismiss = { showUpgradeDelegationDialog = false },
+            onUpgraded = {
+                showUpgradeDelegationDialog = false
                 refreshTick++
             }
         )
@@ -1376,6 +1446,8 @@ private data class RefreshSnapshot(
     val onboarding: OnboardingStatus,
     val publicIdentity: PublicIdentity,
     val qrStage: QrIntroStage,
+    val pairStage: PairDeviceStage,
+    val delegationInfo: DeviceDelegationInfo,
     val provenance: ContactProvenance?
 )
 

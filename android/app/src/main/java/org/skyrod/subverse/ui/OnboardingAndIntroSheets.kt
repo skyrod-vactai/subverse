@@ -106,8 +106,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.skyrod.subverse.ffi.AvatarUpload
+import org.skyrod.subverse.ffi.DeviceDelegationInfo
 import org.skyrod.subverse.ffi.OnboardingStage
 import org.skyrod.subverse.ffi.OnboardingStatus
+import org.skyrod.subverse.ffi.PairDeviceStage
 import org.skyrod.subverse.ffi.ProfileFieldItem
 import org.skyrod.subverse.ffi.ProfileFieldKind
 import org.skyrod.subverse.ffi.QrIntroStage
@@ -117,13 +119,15 @@ import org.skyrod.subverse.ffi.UiKind
 private enum class AndroidWelcomeMode {
     LANDING,
     ENTROPY,
-    RESTORE
+    RESTORE,
+    PAIR_DEVICE
 }
 
 @Composable
 fun GettingStartedScreen(
     node: SubverseNode,
     status: OnboardingStatus,
+    pairStage: PairDeviceStage = PairDeviceStage.Idle,
     defaultDeviceName: String,
     onCompleted: () -> Unit,
     onStatusRefresh: () -> Unit
@@ -302,6 +306,21 @@ fun GettingStartedScreen(
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text("🔑 Restore from 12-Word Phrase")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    errorMsg = null
+                                    mode = AndroidWelcomeMode.PAIR_DEVICE
+                                    scope.launch(Dispatchers.IO) {
+                                        node.startPairNewDevice()
+                                        withContext(Dispatchers.Main) {
+                                            onStatusRefresh()
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("📱 Pair with Existing Device")
                             }
                         }
 
@@ -519,6 +538,121 @@ fun GettingStartedScreen(
                                     }
                                 ) {
                                     Text("Restore Identity →")
+                                }
+                            }
+                        }
+
+                        AndroidWelcomeMode.PAIR_DEVICE -> {
+                            Text(
+                                text = "Pair with Existing Subverse Device",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            when (pairStage) {
+                                is PairDeviceStage.WaitingForExistingDevice -> {
+                                    val qrBmp = rememberQrCodeBitmap(pairStage.qrPayload)
+                                    Text(
+                                        text = "Scan this QR code from your already signed-in Subverse device (no paper recovery phrase needed).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (qrBmp != null) {
+                                        Surface(
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = androidx.compose.ui.graphics.Color.White,
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                            modifier = Modifier
+                                                .size(210.dp)
+                                                .align(Alignment.CenterHorizontally)
+                                        ) {
+                                            Image(
+                                                bitmap = qrBmp,
+                                                contentDescription = "Subverse Device Pair QR",
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .padding(8.dp)
+                                            )
+                                        }
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cb.setPrimaryClip(ClipData.newPlainText("Subverse Pair URI", pairStage.qrPayload))
+                                        },
+                                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                                    ) {
+                                        Text("Copy Pairing URI")
+                                    }
+                                }
+
+                                is PairDeviceStage.Confirming -> {
+                                    Text(
+                                        text = "Verify this code matches ${pairStage.peerDeviceName} and tap Approve on that device:",
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(14.dp),
+                                            horizontalArrangement = Arrangement.SpaceEvenly,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(pairStage.sasEmoji, style = MaterialTheme.typography.headlineMedium)
+                                            Spacer(modifier = Modifier.width(12.dp))
+                                            Text(
+                                                text = "SAS: ${pairStage.sasCode}",
+                                                style = MaterialTheme.typography.titleLarge,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+
+                                is PairDeviceStage.Failed -> {
+                                    Text(
+                                        text = pairStage.message,
+                                        color = MaterialTheme.colorScheme.error,
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                }
+
+                                else -> {
+                                    Text(
+                                        text = "⏳ Starting secure device pairing session…",
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                TextButton(
+                                    onClick = {
+                                        scope.launch(Dispatchers.IO) {
+                                            node.cancelDevicePairing()
+                                            withContext(Dispatchers.Main) {
+                                                mode = AndroidWelcomeMode.LANDING
+                                                onStatusRefresh()
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    Text("← Back")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch(Dispatchers.IO) {
+                                            node.startPairNewDevice()
+                                            withContext(Dispatchers.Main) { onStatusRefresh() }
+                                        }
+                                    }
+                                ) {
+                                    Text("↻ New QR")
                                 }
                             }
                         }
@@ -1238,6 +1372,255 @@ fun OnlineIntroConfirmDialog(
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun LinkNewDeviceSheet(
+    node: SubverseNode,
+    pairStage: PairDeviceStage,
+    onDismiss: () -> Unit,
+    onPaired: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    var manualUri by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var hasCameraPerm by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val cameraPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted -> hasCameraPerm = granted }
+
+    LaunchedEffect(pairStage) {
+        if (pairStage is PairDeviceStage.Completed) {
+            onPaired()
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 12.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = "🔗 Link New Device",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+
+            when (pairStage) {
+                is PairDeviceStage.Confirming -> {
+                    if (pairStage.isAuthorizer) {
+                        Text(
+                            text = "Confirm SAS code matches ${pairStage.peerDeviceName}:",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(pairStage.sasEmoji, style = MaterialTheme.typography.headlineMedium)
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Text(
+                                    text = "SAS: ${pairStage.sasCode}",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        Button(
+                            onClick = {
+                                scope.launch(Dispatchers.IO) {
+                                    val out = node.confirmDevicePairing(pairStage.sessionId)
+                                    withContext(Dispatchers.Main) {
+                                        if (out.ok) {
+                                            onPaired()
+                                        } else {
+                                            errorMsg = out.errorMessage
+                                        }
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("✓ Approve Device Delegation")
+                        }
+                    } else {
+                        Text("Waiting for pairing confirmation…", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+
+                else -> {
+                    Text(
+                        text = "Scan the `subverse:pair1:...` QR shown on your new device or paste the URI below.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (hasCameraPerm) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(220.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(androidx.compose.ui.graphics.Color.Black)
+                        ) {
+                            CameraXQrScannerView(
+                                expectedPrefix = "subverse:pair1:",
+                                onQrDetected = { raw, resetScan ->
+                                    scope.launch(Dispatchers.IO) {
+                                        val res = node.submitScannedPairQr(raw)
+                                        if (!res.ok) {
+                                            withContext(Dispatchers.Main) {
+                                                errorMsg = res.errorMessage
+                                            }
+                                            delay(1500)
+                                            resetScan()
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    } else {
+                        OutlinedButton(onClick = { cameraPermLauncher.launch(Manifest.permission.CAMERA) }) {
+                            Text("📷 Enable Camera to Scan Pair QR")
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = manualUri,
+                            onValueChange = { manualUri = it },
+                            label = { Text("Or paste subverse:pair1:…") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            enabled = manualUri.isNotBlank(),
+                            onClick = {
+                                val raw = manualUri.trim()
+                                scope.launch(Dispatchers.IO) {
+                                    val res = node.submitScannedPairQr(raw)
+                                    withContext(Dispatchers.Main) {
+                                        if (!res.ok) errorMsg = res.errorMessage
+                                    }
+                                }
+                            }
+                        ) {
+                            Text("Go")
+                        }
+                    }
+                }
+            }
+
+            if (!errorMsg.isNullOrBlank()) {
+                Text(
+                    text = errorMsg!!,
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+        }
+    }
+}
+
+@Composable
+fun UpgradeDelegationDialog(
+    node: SubverseNode,
+    info: DeviceDelegationInfo,
+    onDismiss: () -> Unit,
+    onUpgraded: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var phrase by remember { mutableStateOf("") }
+    var passphrase by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("🛡️ Upgrade to 1-Hop Direct") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Current path depth: ${info.hopDepth}-hop chained. Enter your 12-word recovery phrase once to mint a direct 1-hop root delegation without changing existing streams.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                OutlinedTextField(
+                    value = phrase,
+                    onValueChange = { phrase = it },
+                    label = { Text("12-word recovery phrase") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = passphrase,
+                    onValueChange = { passphrase = it },
+                    label = { Text("Optional passphrase") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (!errorMsg.isNullOrBlank()) {
+                    Text(
+                        text = errorMsg!!,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = phrase.isNotBlank(),
+                onClick = {
+                    val p = phrase
+                    val pp = passphrase
+                    scope.launch(Dispatchers.IO) {
+                        val out = node.upgradeDelegationWithMnemonic(p, pp)
+                        withContext(Dispatchers.Main) {
+                            if (out.ok) {
+                                phrase = ""
+                                passphrase = ""
+                                onUpgraded()
+                            } else {
+                                errorMsg = out.errorMessage
+                            }
+                        }
+                    }
+                }
+            ) {
+                Text("Upgrade")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
 @Composable
 private fun rememberQrCodeBitmap(payload: String): ImageBitmap? {
     if (payload.isBlank()) return null
@@ -1262,7 +1645,10 @@ private fun rememberQrCodeBitmap(payload: String): ImageBitmap? {
 }
 
 @Composable
-private fun CameraXQrScannerView(onQrDetected: (String, () -> Unit) -> Unit) {
+private fun CameraXQrScannerView(
+    expectedPrefix: String = "subverse:intro1:",
+    onQrDetected: (String, () -> Unit) -> Unit
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val detectedOnce = remember { AtomicBoolean(false) }
@@ -1310,7 +1696,7 @@ private fun CameraXQrScannerView(onQrDetected: (String, () -> Unit) -> Unit) {
                         .also { ia ->
                             ia.setAnalyzer(executor) { imageProxy ->
                                 decodeZxingQrFrame(reader, imageProxy)?.let { text ->
-                                    if (text.startsWith("subverse:intro1:") &&
+                                    if (text.startsWith(expectedPrefix) &&
                                         detectedOnce.compareAndSet(false, true)
                                     ) {
                                         onQrDetected(text) {

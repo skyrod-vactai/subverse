@@ -9,8 +9,8 @@ use iced::{Alignment, Background, Color, ContentFit, Element, Font, Length};
 use qrcode::{EcLevel, QrCode};
 use std::time::Instant;
 use subverse_core::{
-    AvatarUpload, OnboardingStage, OnboardingStatus, ParsedProfileDraft, ProfileFieldItem,
-    ProfileFieldKind, QrIntroStage,
+    AvatarUpload, DeviceDelegationInfo, OnboardingStage, OnboardingStatus, PairDeviceStage,
+    ParsedProfileDraft, ProfileFieldItem, ProfileFieldKind, QrIntroStage,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +18,7 @@ pub enum WelcomeChoice {
     Landing,
     CollectingEntropy,
     RestoringMnemonic,
+    PairingNewDevice,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +62,19 @@ pub struct OnboardingUiState {
 
     // Online introduction confirmation modal
     pub online_accept: Option<PendingOnlineAccept>,
+
+    // Device pairing modal / wizard state
+    pub pair_stage: PairDeviceStage,
+    pub pair_qr_image: Option<(String, iced_image::Handle)>,
+    pub pair_modal_open: bool,
+    pub pair_uri_input: String,
+    pub pair_error: Option<String>,
+
+    // Delegation upgrade modal state
+    pub upgrade_modal_open: bool,
+    pub upgrade_phrase: String,
+    pub upgrade_passphrase: String,
+    pub upgrade_error: Option<String>,
 }
 
 impl OnboardingUiState {
@@ -112,6 +126,15 @@ impl OnboardingUiState {
             qr_can_introduce: true,
             qr_error: None,
             online_accept: None,
+            pair_stage: PairDeviceStage::Idle,
+            pair_qr_image: None,
+            pair_modal_open: false,
+            pair_uri_input: String::new(),
+            pair_error: None,
+            upgrade_modal_open: false,
+            upgrade_phrase: String::new(),
+            upgrade_passphrase: String::new(),
+            upgrade_error: None,
         };
         s.sync_qr_cache();
         s
@@ -167,6 +190,28 @@ impl OnboardingUiState {
         } else {
             self.qr_image = None;
         }
+    }
+
+    pub fn sync_pair_stage(&mut self, next: PairDeviceStage) {
+        if matches!(next, PairDeviceStage::Completed { .. }) {
+            self.pair_modal_open = false;
+            self.pair_uri_input.clear();
+            self.pair_error = None;
+        }
+        if let PairDeviceStage::WaitingForExistingDevice { ref qr_payload, .. } = next {
+            let needs_rebuild = self
+                .pair_qr_image
+                .as_ref()
+                .map(|(cached, _)| cached != qr_payload)
+                .unwrap_or(true);
+            if needs_rebuild {
+                self.pair_qr_image =
+                    qr_payload_to_handle(qr_payload).map(|h| (qr_payload.clone(), h));
+            }
+        } else {
+            self.pair_qr_image = None;
+        }
+        self.pair_stage = next;
     }
 }
 
@@ -249,6 +294,20 @@ pub enum OnboardingAction {
     OnlineCanIntroduceToggled(bool),
     ConfirmOnlineIntro,
     CancelOnlineIntro,
+
+    // Device pairing & 1-hop delegation upgrade
+    ChoosePairDevice,
+    CopyPairQrPayload(String),
+    OpenLinkDeviceModal,
+    CloseLinkDeviceModal,
+    PairUriChanged(String),
+    SubmitPairUri,
+    ConfirmDevicePair(String),
+    OpenUpgradeModal,
+    CloseUpgradeModal,
+    UpgradePhraseChanged(String),
+    UpgradePassphraseChanged(String),
+    SubmitUpgradeDelegation,
 }
 
 pub fn view_onboarding_overlay<'a>(
@@ -300,6 +359,21 @@ pub fn view_onboarding_overlay<'a>(
                     .width(Length::Fill)
                     .style(subtle_button(dark, false, 10.0))
                     .on_press(OnboardingAction::ChooseRestore),
+                    button(
+                        column![
+                            text("📱 Pair with Existing Device (QR)").size(15),
+                            text(
+                                "Link this device directly from an already signed-in phone or laptop via QR pairing (no cold paper seed required)."
+                            )
+                            .size(12)
+                            .color(p.text_muted),
+                        ]
+                        .spacing(4),
+                    )
+                    .padding(14)
+                    .width(Length::Fill)
+                    .style(subtle_button(dark, false, 10.0))
+                    .on_press(OnboardingAction::ChoosePairDevice),
                 ]
                 .spacing(10),
             ]
@@ -421,6 +495,115 @@ pub fn view_onboarding_overlay<'a>(
                             .padding([8, 16])
                             .style(primary_button(dark, 8.0))
                             .on_press(OnboardingAction::SubmitRestore),
+                    ]
+                    .align_y(Alignment::Center),
+                );
+                col.into()
+            }
+
+            WelcomeChoice::PairingNewDevice => {
+                let mut col = column![
+                    text("Pair with an Existing Subverse Device")
+                        .size(20)
+                        .color(p.text_primary),
+                ]
+                .spacing(12);
+
+                match &ui.pair_stage {
+                    PairDeviceStage::WaitingForExistingDevice { qr_payload, .. } => {
+                        col = col.push(
+                            text(
+                                "Scan this QR code (or paste the `subverse:pair1:...` URI) on your signed-in Subverse device."
+                            )
+                            .size(12)
+                            .color(p.text_muted),
+                        );
+                        if let Some((_, ref handle)) = ui.pair_qr_image {
+                            col = col.push(
+                                container(
+                                    iced_image(handle.clone())
+                                        .width(Length::Fixed(220.0))
+                                        .height(Length::Fixed(220.0))
+                                        .content_fit(ContentFit::Contain),
+                                )
+                                .padding(8)
+                                .style(panel_box(false)),
+                            );
+                        }
+                        col = col.push(
+                            row![
+                                text_input("Pair URI", qr_payload)
+                                    .size(11)
+                                    .font(Font::MONOSPACE)
+                                    .width(Length::Fill),
+                                button(text("Copy URI").size(12))
+                                    .padding([6, 12])
+                                    .style(subtle_button(dark, false, 6.0))
+                                    .on_press(OnboardingAction::CopyPairQrPayload(
+                                        qr_payload.clone()
+                                    )),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        );
+                    }
+                    PairDeviceStage::Confirming {
+                        peer_device_name,
+                        sas_emoji,
+                        sas_code,
+                        ..
+                    } => {
+                        col = col.push(
+                            text(format!(
+                                "Verify this code matches {peer_device_name} and tap Approve on that device:"
+                            ))
+                            .size(13)
+                            .color(p.text_primary),
+                        );
+                        col = col.push(
+                            container(
+                                row![
+                                    text(sas_emoji.as_str()).size(26).font(EMOJI_FONT),
+                                    text(format!("SAS: {sas_code}"))
+                                        .size(20)
+                                        .font(Font::MONOSPACE)
+                                        .color(p.accent),
+                                ]
+                                .spacing(14)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([10, 16])
+                            .width(Length::Fill)
+                            .style(chip_box(dark, 8.0)),
+                        );
+                    }
+                    PairDeviceStage::Failed { message } => {
+                        col = col.push(
+                            text(format!("Pairing failed: {message}"))
+                                .size(13)
+                                .color(p.danger),
+                        );
+                    }
+                    _ => {
+                        col = col.push(
+                            text("⏳ Starting secure X25519 + delegation handshake…")
+                                .size(13)
+                                .color(p.accent),
+                        );
+                    }
+                }
+
+                col = col.push(
+                    row![
+                        button(text("← Back").size(13))
+                            .padding([7, 14])
+                            .style(subtle_button(dark, false, 8.0))
+                            .on_press(OnboardingAction::BackToLanding),
+                        horizontal_space(),
+                        button(text("↻ New QR").size(12))
+                            .padding([7, 14])
+                            .style(subtle_button(dark, false, 8.0))
+                            .on_press(OnboardingAction::ChoosePairDevice),
                     ]
                     .align_y(Alignment::Center),
                 );
@@ -973,4 +1156,177 @@ pub fn view_online_accept_modal<'a>(
             ..Default::default()
         })
         .into()
+}
+
+pub fn view_link_device_modal<'a>(
+    ui: &'a OnboardingUiState,
+    dark: bool,
+) -> Element<'a, OnboardingAction> {
+    let p = Palette::for_theme(dark);
+
+    let header = row![
+        text("🔗 Link New Device").size(17).color(p.text_primary),
+        horizontal_space(),
+        button(text("✕ Cancel").size(12))
+            .padding([4, 10])
+            .style(subtle_button(dark, false, 6.0))
+            .on_press(OnboardingAction::CloseLinkDeviceModal),
+    ]
+    .align_y(Alignment::Center);
+
+    let body: Element<'a, OnboardingAction> = match &ui.pair_stage {
+        PairDeviceStage::Confirming {
+            session_id,
+            peer_device_name,
+            sas_emoji,
+            sas_code,
+            is_authorizer: true,
+        } => column![
+            text(format!(
+                "Confirm SAS matches on {peer_device_name} before granting hot device delegation:"
+            ))
+            .size(13)
+            .color(p.text_primary),
+            container(
+                row![
+                    text(sas_emoji.as_str()).size(26).font(EMOJI_FONT),
+                    text(format!("Code: {sas_code}"))
+                        .size(20)
+                        .font(Font::MONOSPACE)
+                        .color(p.accent),
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 16])
+            .width(Length::Fill)
+            .style(chip_box(dark, 8.0)),
+            row![
+                horizontal_space(),
+                button(text("✓ Approve Device Delegation").size(13))
+                    .padding([8, 16])
+                    .style(primary_button(dark, 8.0))
+                    .on_press(OnboardingAction::ConfirmDevicePair(session_id.clone())),
+            ],
+        ]
+        .spacing(10)
+        .into(),
+
+        _ => column![
+            text(
+                "Paste the `subverse:pair1:...` pairing URI shown on the new device. Neither your cold seed nor this device's private key leaves your machine."
+            )
+            .size(12)
+            .color(p.text_muted),
+            row![
+                text_input("subverse:pair1:...", &ui.pair_uri_input)
+                    .size(12)
+                    .font(Font::MONOSPACE)
+                    .on_input(OnboardingAction::PairUriChanged)
+                    .on_submit(OnboardingAction::SubmitPairUri)
+                    .width(Length::Fill),
+                button(text("Verify URI →").size(12))
+                    .padding([6, 14])
+                    .style(primary_button(dark, 6.0))
+                    .on_press(OnboardingAction::SubmitPairUri),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10)
+        .into(),
+    };
+
+    let mut outer = column![header, horizontal_rule(1), body].spacing(10);
+    if let Some(ref err) = ui.pair_error {
+        outer = outer.push(text(err.as_str()).size(12).color(p.danger));
+    }
+
+    container(
+        container(outer)
+            .padding(20)
+            .max_width(520.0)
+            .style(card_box(dark, true, 12.0)),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .style(move |_theme| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.78))),
+        ..Default::default()
+    })
+    .into()
+}
+
+pub fn view_upgrade_delegation_modal<'a>(
+    ui: &'a OnboardingUiState,
+    info: &'a DeviceDelegationInfo,
+    dark: bool,
+) -> Element<'a, OnboardingAction> {
+    let p = Palette::for_theme(dark);
+
+    let header = row![
+        text("🛡️ Upgrade to 1-Hop Direct Delegation")
+            .size(16)
+            .color(p.text_primary),
+        horizontal_space(),
+        button(text("✕ Cancel").size(12))
+            .padding([4, 10])
+            .style(subtle_button(dark, false, 6.0))
+            .on_press(OnboardingAction::CloseUpgradeModal),
+    ]
+    .align_y(Alignment::Center);
+
+    let mut col = column![
+        header,
+        horizontal_rule(1),
+        text(format!(
+            "Current path depth: {}-hop chained. Enter your 12-word recovery phrase once to sign a direct 1-hop root delegation without changing any existing streams.",
+            info.hop_depth
+        ))
+        .size(12)
+        .color(p.text_muted),
+        text_input(
+            "12 BIP-39 recovery words separated by spaces",
+            &ui.upgrade_phrase,
+        )
+        .size(13)
+        .font(Font::MONOSPACE)
+        .on_input(OnboardingAction::UpgradePhraseChanged),
+        text_input(
+            "Optional BIP-39 passphrase (leave empty if none)",
+            &ui.upgrade_passphrase,
+        )
+        .size(12)
+        .on_input(OnboardingAction::UpgradePassphraseChanged),
+        row![
+            horizontal_space(),
+            button(text("Upgrade Now →").size(13))
+                .padding([8, 16])
+                .style(primary_button(dark, 8.0))
+                .on_press(OnboardingAction::SubmitUpgradeDelegation),
+        ],
+    ]
+    .spacing(10);
+
+    if let Some(ref err) = ui.upgrade_error {
+        col = col.push(text(err.as_str()).size(12).color(p.danger));
+    }
+
+    container(
+        container(col)
+            .padding(20)
+            .max_width(520.0)
+            .style(card_box(dark, true, 12.0)),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .style(move |_theme| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.78))),
+        ..Default::default()
+    })
+    .into()
 }

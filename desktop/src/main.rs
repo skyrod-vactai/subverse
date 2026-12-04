@@ -16,8 +16,9 @@ use iced::{
     Task, Theme,
 };
 use onboarding::{
-    view_onboarding_overlay, view_online_accept_modal, view_qr_intro_modal, OnboardingAction,
-    OnboardingUiState, PendingOnlineAccept, WelcomeChoice,
+    view_link_device_modal, view_onboarding_overlay, view_online_accept_modal, view_qr_intro_modal,
+    view_upgrade_delegation_modal, OnboardingAction, OnboardingUiState, PendingOnlineAccept,
+    WelcomeChoice,
 };
 use platform::{
     default_device_name, resolve_desktop_data_dir, resolve_kcats_cache_dir, resolve_schemas_dir,
@@ -27,10 +28,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use subverse_core::{
-    AvatarUpload, CollectionMode, ContactProvenance, HistoryEntry, HostNetworkState, NodeEvent,
-    OnboardingStage, PeerMeshStatus, PlatformHost, ProfileFieldItem, ProfileFieldKind,
-    PublicIdentity, SchemaSummary, StackPill, SubverseNode, SuggestedWord, UiTree, WeaveItem,
-    WeaveSummary,
+    AvatarUpload, CollectionMode, ContactProvenance, DeviceDelegationInfo, HistoryEntry,
+    HostNetworkState, NodeEvent, OnboardingStage, PairDeviceStage, PeerMeshStatus, PlatformHost,
+    ProfileFieldItem, ProfileFieldKind, PublicIdentity, SchemaSummary, StackPill, SubverseNode,
+    SuggestedWord, UiTree, WeaveItem, WeaveSummary,
 };
 use theme::{
     card_box, chip_box, configure_emoji_fonts, drop_target_box, hue_to_color, panel_box,
@@ -209,6 +210,7 @@ struct SubverseDesktop {
     collection_modes: HashMap<u32, CollectionMode>,
     lightbox: Option<LightboxState>,
     onboarding: OnboardingUiState,
+    delegation_info: DeviceDelegationInfo,
     active_provenance: Option<ContactProvenance>,
 }
 
@@ -244,6 +246,7 @@ impl SubverseDesktop {
         };
 
         let onboarding_ui = OnboardingUiState::new(node.onboarding_status(), &device_name);
+        let delegation_info = node.device_delegation_info();
         let identity = node.public_identity();
         let mesh = node.peer_mesh_status();
         let schemas = node.loaded_schemas();
@@ -306,6 +309,7 @@ impl SubverseDesktop {
             collection_modes: HashMap::new(),
             lightbox: None,
             onboarding: onboarding_ui,
+            delegation_info,
             active_provenance: None,
         };
 
@@ -602,6 +606,7 @@ impl SubverseDesktop {
                 }
                 NodeEvent::OnboardingChanged => {
                     self.onboarding.status = self.node.onboarding_status();
+                    self.delegation_info = self.node.device_delegation_info();
                     self.identity = self.node.public_identity();
                     self.schemas = self.node.loaded_schemas();
                     self.refresh_stack_and_suggestions();
@@ -609,6 +614,15 @@ impl SubverseDesktop {
                 }
                 NodeEvent::QrIntroChanged => {
                     self.onboarding.sync_qr_stage(self.node.qr_intro_status());
+                    self.refresh_weaves();
+                }
+                NodeEvent::DevicePairChanged => {
+                    let st = self.node.device_pair_status();
+                    self.onboarding.sync_pair_stage(st);
+                    self.delegation_info = self.node.device_delegation_info();
+                    self.onboarding.status = self.node.onboarding_status();
+                    self.identity = self.node.public_identity();
+                    self.schemas = self.node.loaded_schemas();
                     self.refresh_weaves();
                 }
                 NodeEvent::Notify { notification } => {
@@ -1121,8 +1135,18 @@ impl SubverseDesktop {
                     self.onboarding.error = None;
                 }
                 OnboardingAction::BackToLanding => {
+                    if self.onboarding.welcome_choice == WelcomeChoice::PairingNewDevice {
+                        self.node.cancel_device_pairing();
+                        self.onboarding.sync_pair_stage(PairDeviceStage::Idle);
+                    }
                     self.onboarding.welcome_choice = WelcomeChoice::Landing;
                     self.onboarding.error = None;
+                }
+                OnboardingAction::ChoosePairDevice => {
+                    self.onboarding.welcome_choice = WelcomeChoice::PairingNewDevice;
+                    self.onboarding.error = None;
+                    let st = self.node.start_pair_new_device();
+                    self.onboarding.sync_pair_stage(st);
                 }
                 OnboardingAction::EntropySwirl => {
                     let ns = self.onboarding.started_instant.elapsed().as_nanos() as u64;
@@ -1443,6 +1467,80 @@ impl SubverseDesktop {
                 OnboardingAction::CancelOnlineIntro => {
                     self.onboarding.online_accept = None;
                 }
+                OnboardingAction::CopyPairQrPayload(payload) => {
+                    self.status_note = Some("Copied device pairing URI to clipboard".to_string());
+                    return iced::clipboard::write(payload);
+                }
+                OnboardingAction::OpenLinkDeviceModal => {
+                    self.onboarding.pair_modal_open = true;
+                    self.onboarding.pair_error = None;
+                    self.onboarding.sync_pair_stage(self.node.device_pair_status());
+                }
+                OnboardingAction::CloseLinkDeviceModal => {
+                    self.node.cancel_device_pairing();
+                    self.onboarding.pair_modal_open = false;
+                    self.onboarding.pair_uri_input.clear();
+                    self.onboarding.pair_error = None;
+                    self.onboarding.sync_pair_stage(PairDeviceStage::Idle);
+                }
+                OnboardingAction::PairUriChanged(v) => {
+                    self.onboarding.pair_uri_input = v;
+                }
+                OnboardingAction::SubmitPairUri => {
+                    let out = self
+                        .node
+                        .submit_scanned_pair_qr(self.onboarding.pair_uri_input.clone());
+                    if out.ok {
+                        self.onboarding.pair_error = None;
+                        self.onboarding.sync_pair_stage(self.node.device_pair_status());
+                    } else {
+                        self.onboarding.pair_error = out.error_message;
+                    }
+                }
+                OnboardingAction::ConfirmDevicePair(session_id) => {
+                    let out = self.node.confirm_device_pairing(session_id);
+                    if out.ok {
+                        self.onboarding.pair_modal_open = false;
+                        self.onboarding.pair_uri_input.clear();
+                        self.onboarding.pair_error = None;
+                        self.delegation_info = self.node.device_delegation_info();
+                        self.status_note = Some("Paired new device cleanly".to_string());
+                        self.refresh_weaves();
+                    } else {
+                        self.onboarding.pair_error = out.error_message;
+                    }
+                }
+                OnboardingAction::OpenUpgradeModal => {
+                    self.onboarding.upgrade_modal_open = true;
+                    self.onboarding.upgrade_error = None;
+                }
+                OnboardingAction::CloseUpgradeModal => {
+                    self.onboarding.upgrade_modal_open = false;
+                    self.onboarding.upgrade_phrase.clear();
+                    self.onboarding.upgrade_passphrase.clear();
+                    self.onboarding.upgrade_error = None;
+                }
+                OnboardingAction::UpgradePhraseChanged(v) => {
+                    self.onboarding.upgrade_phrase = v;
+                }
+                OnboardingAction::UpgradePassphraseChanged(v) => {
+                    self.onboarding.upgrade_passphrase = v;
+                }
+                OnboardingAction::SubmitUpgradeDelegation => {
+                    let phrase = self.onboarding.upgrade_phrase.clone();
+                    let pass = self.onboarding.upgrade_passphrase.clone();
+                    let out = self.node.upgrade_delegation_with_mnemonic(phrase, pass);
+                    if out.ok {
+                        self.onboarding.upgrade_modal_open = false;
+                        self.onboarding.upgrade_phrase.clear();
+                        self.onboarding.upgrade_passphrase.clear();
+                        self.onboarding.upgrade_error = None;
+                        self.delegation_info = self.node.device_delegation_info();
+                        self.status_note = Some("Upgraded to 1-hop direct delegation".to_string());
+                    } else {
+                        self.onboarding.upgrade_error = out.error_message;
+                    }
+                }
             },
 
             Message::PaneResized(pane_grid::ResizeEvent { split, ratio }) => {
@@ -1509,6 +1607,24 @@ impl SubverseDesktop {
 
         if self.onboarding.qr_modal_open {
             let overlay = view_qr_intro_modal(&self.onboarding, dark).map(Message::Onboarding);
+            return stack![base_root, opaque(overlay)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        if self.onboarding.pair_modal_open {
+            let overlay = view_link_device_modal(&self.onboarding, dark).map(Message::Onboarding);
+            return stack![base_root, opaque(overlay)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        if self.onboarding.upgrade_modal_open {
+            let overlay =
+                view_upgrade_delegation_modal(&self.onboarding, &self.delegation_info, dark)
+                    .map(Message::Onboarding);
             return stack![base_root, opaque(overlay)]
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -1845,6 +1961,10 @@ impl SubverseDesktop {
                         .padding([5, 12])
                         .style(primary_button(dark, 6.0))
                         .on_press(Message::OpenIntroduceModal),
+                    button(text("🔗 Link New Device").size(12))
+                        .padding([5, 12])
+                        .style(subtle_button(dark, false, 6.0))
+                        .on_press(Message::Onboarding(OnboardingAction::OpenLinkDeviceModal)),
                     button(text("Inspect `identity` on Stack").size(12))
                         .padding([5, 10])
                         .style(subtle_button(dark, false, 6.0))
@@ -1895,11 +2015,30 @@ impl SubverseDesktop {
                     .color(p.text_primary),
                 );
                 profile_head = profile_head.push(horizontal_space());
-                profile_head = profile_head.push(
-                    text("2-Level Delegated Auth · Cold Root Wiped")
+                if self.delegation_info.can_upgrade_to_direct {
+                    profile_head = profile_head.push(
+                        button(
+                            text(format!(
+                                "🔗 {}-hop Chained · Upgrade",
+                                self.delegation_info.hop_depth
+                            ))
+                            .size(11),
+                        )
+                        .padding([3, 8])
+                        .style(subtle_button(dark, true, 6.0))
+                        .on_press(Message::Onboarding(OnboardingAction::OpenUpgradeModal)),
+                    );
+                } else {
+                    profile_head = profile_head.push(
+                        text(format!(
+                            "🛡️ {}-hop Direct · {} Device(s)",
+                            self.delegation_info.hop_depth.max(1),
+                            self.delegation_info.known_device_count.max(1)
+                        ))
                         .size(11)
                         .color(p.ok),
-                );
+                    );
+                }
 
                 column![
                     profile_head,
@@ -3357,6 +3496,25 @@ mod tests {
             ));
             assert!(app.onboarding.accept_lost_key_risk);
             let _ = app.view();
+
+            // Exercise Device Pairing onboarding view + Link New Device modal + Upgrade Delegation modal
+            app.onboarding.status.stage = OnboardingStage::Unprovisioned;
+            let _ = app.update(Message::Onboarding(OnboardingAction::ChoosePairDevice));
+            let _ = app.view();
+            let _ = app.update(Message::Onboarding(OnboardingAction::BackToLanding));
+
+            app.onboarding.status.stage = OnboardingStage::Ready;
+            let _ = app.update(Message::Onboarding(OnboardingAction::OpenLinkDeviceModal));
+            assert!(app.onboarding.pair_modal_open);
+            let _ = app.view();
+            let _ = app.update(Message::Onboarding(OnboardingAction::CloseLinkDeviceModal));
+            assert!(!app.onboarding.pair_modal_open);
+
+            let _ = app.update(Message::Onboarding(OnboardingAction::OpenUpgradeModal));
+            assert!(app.onboarding.upgrade_modal_open);
+            let _ = app.view();
+            let _ = app.update(Message::Onboarding(OnboardingAction::CloseUpgradeModal));
+            assert!(!app.onboarding.upgrade_modal_open);
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
