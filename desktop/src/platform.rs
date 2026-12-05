@@ -115,6 +115,7 @@ fn detect_desktop_network() -> HostNetworkState {
     #[cfg(target_os = "linux")]
     {
         if let Ok(entries) = fs::read_dir("/sys/class/net") {
+            let mut saw_any_non_lo = false;
             let mut saw_wifi = false;
             let mut saw_wired = false;
             for entry in entries.flatten() {
@@ -122,6 +123,7 @@ fn detect_desktop_network() -> HostNetworkState {
                 if name == "lo" || name.starts_with("docker") || name.starts_with("veth") {
                     continue;
                 }
+                saw_any_non_lo = true;
                 let oper = fs::read_to_string(entry.path().join("operstate"))
                     .unwrap_or_default()
                     .trim()
@@ -150,6 +152,14 @@ fn detect_desktop_network() -> HostNetworkState {
                     kind: Some("wifi".to_string()),
                 };
             }
+            if saw_any_non_lo {
+                return HostNetworkState {
+                    online: false,
+                    metered: false,
+                    saver: false,
+                    kind: None,
+                };
+            }
         }
     }
 
@@ -165,13 +175,23 @@ fn detect_desktop_power() -> HostPowerState {
     #[cfg(target_os = "linux")]
     {
         if let Ok(entries) = fs::read_dir("/sys/class/power_supply") {
+            let mut mains_online = false;
+            let mut battery: Option<(Option<i64>, String)> = None;
             for entry in entries.flatten() {
                 let p = entry.path();
                 let kind = fs::read_to_string(p.join("type"))
                     .unwrap_or_default()
                     .trim()
                     .to_lowercase();
-                if kind == "battery" {
+                if kind == "mains" {
+                    let online = fs::read_to_string(p.join("online"))
+                        .unwrap_or_default()
+                        .trim()
+                        == "1";
+                    if online {
+                        mains_online = true;
+                    }
+                } else if kind == "battery" && battery.is_none() {
                     let level = fs::read_to_string(p.join("capacity"))
                         .ok()
                         .and_then(|s| s.trim().parse::<i64>().ok());
@@ -179,14 +199,21 @@ fn detect_desktop_power() -> HostPowerState {
                         .unwrap_or_default()
                         .trim()
                         .to_lowercase();
-                    let charging = status == "charging" || status == "full";
-                    return HostPowerState {
-                        source: "battery".to_string(),
-                        level,
-                        charging,
-                        saver: false,
-                    };
+                    battery = Some((level, status));
                 }
+            }
+            if let Some((level, status)) = battery {
+                let charging = mains_online || status == "charging" || status == "full";
+                return HostPowerState {
+                    source: if mains_online {
+                        "ac".to_string()
+                    } else {
+                        "battery".to_string()
+                    },
+                    level,
+                    charging,
+                    saver: false,
+                };
             }
         }
     }

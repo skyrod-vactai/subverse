@@ -11499,6 +11499,8 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
         let mut prev_count = *peer_count_rx.borrow_and_update();
         let mut last_slot_sync: Option<Instant> = None;
         let mut relay_backoff_secs: u64 = 10;
+        #[cfg(all(not(target_os = "android"), not(test)))]
+        let mut last_desktop_refresh: Option<Instant> = None;
 
         if prev_count > 0 {
             if let Some(node) = weak_node.upgrade() {
@@ -11572,6 +11574,30 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                     if count > 0 {
                         relay_backoff_secs = 10;
                     }
+                    #[cfg(all(not(target_os = "android"), not(test)))]
+                    if prev_count > 0 && count == 0 {
+                        let prev_net = node.state_hub.latest_network();
+                        let new_net_host = node.host.network_state();
+                        let new_net_snap = to_net_snapshot(&new_net_host);
+                        if new_net_snap != prev_net {
+                            last_desktop_refresh = Some(Instant::now());
+                            node.notify_network_changed(new_net_host);
+                        } else if new_net_host.online
+                            && last_desktop_refresh
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+                        {
+                            last_desktop_refresh = Some(Instant::now());
+                            let pa = {
+                                let g = node.inner.lock().unwrap();
+                                g.peer_assoc.clone()
+                            };
+                            TOKIO_RT.spawn(async move {
+                                let _ = kcats_p2p::peer_refresh_network(pa)
+                                    .into_future()
+                                    .await;
+                            });
+                        }
+                    }
                     if count > prev_count
                         && node.keys_snapshot().provisioned
                         && last_slot_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
@@ -11641,11 +11667,17 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                     };
                     #[cfg(all(not(target_os = "android"), not(test)))]
                     {
-                        node.state_hub
-                            .update_network(to_net_snapshot(&node.host.network_state()));
-                        node.state_hub
-                            .update_power(to_power_snapshot(&node.host.power_state()));
-                        node.reconcile_power_and_multicast();
+                        let prev_net = node.state_hub.latest_network();
+                        let new_net_host = node.host.network_state();
+                        let new_net_snap = to_net_snapshot(&new_net_host);
+                        if new_net_snap != prev_net {
+                            last_desktop_refresh = Some(Instant::now());
+                            node.notify_network_changed(new_net_host);
+                        } else {
+                            node.state_hub
+                                .update_power(to_power_snapshot(&node.host.power_state()));
+                            node.reconcile_power_and_multicast();
+                        }
                     }
                     let net = node.state_hub.latest_network();
                     let pow = node.state_hub.latest_power();
