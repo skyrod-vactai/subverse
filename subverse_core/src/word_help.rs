@@ -505,14 +505,6 @@ fn apply_token_to_projected(
                         return;
                     }
                 }
-                "dictionary" => {
-                    stack.insert(0, ProjectedSlot::Abstract("dictionary".to_string()));
-                    return;
-                }
-                "lingo" | "words" => {
-                    stack.insert(0, ProjectedSlot::Abstract("words".to_string()));
-                    return;
-                }
                 _ => {}
             }
 
@@ -596,128 +588,11 @@ fn slot_looks_like_program(slot: &ProjectedSlot, env: &Environment) -> bool {
     }
 }
 
-fn passes_semantic_guard(
-    word: &str,
-    stack: &[ProjectedSlot],
-    weave_id: &str,
-    env: &Environment,
-) -> bool {
-    if matches!(
-        word,
-        "photos"
-            | "images"
-            | "contacts"
-            | "identity"
-            | "identities"
-            | "linked-identities"
-            | "schemas"
-            | "peers"
-            | "jobs"
-            | "vault"
-            | "weaves-db"
-    ) && weave_id != "workspace"
-    {
-        return false;
-    }
-
-    if matches!(word, "▶️" | "launch") {
-        return stack
-            .first()
-            .is_some_and(|s| slot_looks_like_program(s, env));
-    }
-
-    if word == "halt" {
-        return matches!(stack.first(), Some(ProjectedSlot::Concrete(Item::Task(_))));
-    }
-
-    if word == "📮" {
-        if stack.len() < 2 {
-            return false;
-        }
-        let valid_container = match &stack[1] {
-            ProjectedSlot::Concrete(nos) => {
-                matches!(
-                    nos,
-                    Item::Nothing | Item::List(_) | Item::StreamIn(_) | Item::Handoff(_)
-                ) && extract_assoc_entries(nos).is_none()
-            }
-            ProjectedSlot::Abstract(ty) => {
-                matches!(ty.as_str(), "list" | "pipe" | "receptacle" | "sized")
-            }
-        };
-        if !valid_container {
-            return false;
-        }
-        if let (ProjectedSlot::Concrete(tos), ProjectedSlot::Concrete(nos)) =
-            (&stack[0], &stack[1])
-        {
-            if matches!(nos, Item::StreamIn(_) | Item::Handoff(_))
-                && crate::mapper::is_non_stream_pipe(tos)
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    if word == "new-stream" {
-        return match stack.first() {
-            Some(ProjectedSlot::Concrete(Item::String(s))) => !s.trim().is_empty(),
-            Some(ProjectedSlot::Concrete(other)) => extract_assoc_entries(other)
-                .map(|e| {
-                    let t = e
-                        .get("type")
-                        .and_then(crate::mapper::item_as_str)
-                        .unwrap_or_default()
-                        .to_lowercase();
-                    (t.is_empty() || t == "streammeta" || t == "metadata")
-                        && e.contains_key("title")
-                })
-                .unwrap_or(false),
-            Some(ProjectedSlot::Abstract(ty)) => matches!(ty.as_str(), "string" | "association"),
-            None => false,
-        };
-    }
-
-    if word == "new-weave" {
-        return match stack.first() {
-            Some(ProjectedSlot::Concrete(it)) => extract_assoc_entries(it)
-                .map(|e| e.contains_key("title") && e.contains_key("program"))
-                .unwrap_or(false),
-            Some(ProjectedSlot::Abstract(ty)) => ty == "association",
-            None => false,
-        };
-    }
-
-    if word == "introduce" {
-        let is_intro_party = |slot: &ProjectedSlot| -> bool {
-            match slot {
-                ProjectedSlot::Concrete(it) => extract_assoc_entries(it)
-                    .map(|e| {
-                        let t = e
-                            .get("type")
-                            .and_then(crate::mapper::item_as_str)
-                            .unwrap_or_default()
-                            .to_lowercase();
-                        t == "subverseidentity"
-                            || t == "person"
-                            || (e.contains_key("address") && e.contains_key("display_name"))
-                    })
-                    .unwrap_or(false),
-                ProjectedSlot::Abstract(ty) => ty == "association",
-            }
-        };
-        return stack.len() >= 2 && is_intro_party(&stack[0]) && is_intro_party(&stack[1]);
-    }
-
-    true
-}
-
 fn check_entry_fits_stack(
-    word: &str,
+    _word: &str,
     entry: &Entry,
     stack: &[ProjectedSlot],
-    weave_id: &str,
+    _weave_id: &str,
     env: &Environment,
 ) -> (bool, Vec<SpecSlotCheck>) {
     let Some((in_spec, _out_spec)) = &entry.spec else {
@@ -727,42 +602,38 @@ fn check_entry_fits_stack(
     let mut checks = Vec::with_capacity(in_spec.len());
     for (idx, el) in in_spec.iter().enumerate() {
         let actual = stack.get(idx);
-        let ok = actual.is_some_and(|s| check_projected_type(s, &el.elemtype));
+        let expected_ty = el.elemtype.data.as_str();
+        let mut ok = actual.is_some_and(|s| check_projected_type(s, &el.elemtype));
+        if ok && expected_ty == "program" {
+            ok = actual.is_some_and(|s| slot_looks_like_program(s, env));
+        }
         if !ok {
             all_ok = false;
         }
         checks.push(SpecSlotCheck {
             slot_index: idx as u32,
-            expected_type: el.elemtype.data.to_string(),
+            expected_type: expected_ty.to_string(),
             param_name: el.name.map(|n| n.data.to_string()),
             actual_type: actual.map(ProjectedSlot::type_label),
             matches: ok,
         });
     }
 
-    let fits = all_ok && passes_semantic_guard(word, stack, weave_id, env);
-    (fits, checks)
+    (all_ok, checks)
 }
 
-fn format_spec_side(spec: &StackSpec, prefix_slot_nums: bool) -> String {
+fn format_spec_side(spec: &StackSpec, _prefix_slot_nums: bool) -> String {
     if spec.is_empty() {
         return "🔳".to_string();
     }
-    let show_slot = prefix_slot_nums && spec.len() > 1;
     let parts: Vec<String> = spec
         .iter()
-        .enumerate()
-        .map(|(idx, el)| {
+        .map(|el| {
             let ty = el.elemtype.data.as_str();
-            let base = if let Some(n) = el.name {
+            if let Some(n) = el.name {
                 format!("[{ty} {}]", n.data)
             } else {
                 ty.to_string()
-            };
-            if show_slot {
-                format!("#{idx}:{base}")
-            } else {
-                base
             }
         })
         .collect();
@@ -817,55 +688,32 @@ pub fn extract_word_examples(entry: &Entry) -> Vec<WordExample> {
     out
 }
 
-fn type_specificity_weight(ty: &str) -> i32 {
-    match ty {
-        "dictionary" | "environment" | "error" | "pipe" | "bytes" | "string" | "integer"
-        | "float" | "character" | "word" | "set" | "program" | "association" | "associative" => 30,
-        "number" | "list" | "ordered" => 20,
-        "sized" | "dispenser" | "receptacle" => 12,
-        "item" => 4,
-        _ => 18,
+fn slot_match_weight(slot: &ProjectedSlot, expected_ty: &str, env: &Environment) -> i32 {
+    if expected_ty == "item" {
+        return 2;
     }
-}
-
-fn is_combinator_word(w: &str) -> bool {
-    matches!(
-        w,
-        "▶️" | "launch"
-            | "🚜"
-            | "🚜🔗"
-            | "🧲"
-            | "🪜"
-            | "🪗"
-            | "🛡️"
-            | "•🛡️"
-            | "••🛡️"
-            | "🪄"
-            | "•🪄"
-            | "••🪄"
-            | "🐋"
-            | "•🐋"
-            | "••🐋"
-            | "💯"
-            | "📣"
-            | "🎭"
-            | "⚖️"
-            | "when"
-            | "⏳"
-            | "until"
-            | "🌀"
-            | "times"
-            | "both"
-            | "both?"
-            | "🩹"
-            | "💉"
-            | "dipped"
-            | "decide"
-            | "🧤"
-            | "sort"
-            | "walk"
-            | "primrec"
-    )
+    if expected_ty == "program" && slot_looks_like_program(slot, env) {
+        return 40;
+    }
+    let actual_ty = slot.type_label();
+    if actual_ty == expected_ty
+        || (matches!(actual_ty.as_str(), "pipe" | "stream" | "task") && expected_ty == "pipe")
+        || (actual_ty == "association" && matches!(expected_ty, "association" | "associative"))
+    {
+        40
+    } else if matches!(
+        expected_ty,
+        "number" | "ordered" | "association" | "associative"
+    ) {
+        24
+    } else if matches!(
+        expected_ty,
+        "sized" | "dispenser" | "receptacle" | "list"
+    ) {
+        14
+    } else {
+        16
+    }
 }
 
 fn mru_bonus(word: &str, mru_words: &[String]) -> i32 {
@@ -885,103 +733,54 @@ fn score_fitting_word(
     env: &Environment,
     mru_words: &[String],
 ) -> (i32, bool) {
-    let Some((in_spec, _)) = &entry.spec else {
+    let Some((in_spec, out_spec)) = &entry.spec else {
         return (0, false);
     };
 
     let mut score: i32 = if in_spec.is_empty() {
-        if stack.is_empty() {
-            match word {
-                "dictionary" => 96,
-                "photos" | "contacts" | "identity" | "schemas" | "peers" => 84,
-                "lingo" | "words" | "platform" | "handoff" | "timestamps" => 72,
-                _ => 32,
-            }
-        } else {
-            // Producers stay available when stack is non-empty, but rank behind stack-consuming words
-            2
+        // Empty-stack producer ranking derived solely from declared output spec
+        match out_spec.first().map(|el| el.elemtype.data.as_str()) {
+            Some("dictionary") => 40,
+            Some("list" | "association" | "associative") => 25,
+            Some("pipe") => 15,
+            Some("program") => 5,
+            None => -10,
+            Some(_) => 10,
         }
     } else {
         let spec_sum: i32 = in_spec
             .iter()
-            .map(|el| type_specificity_weight(el.elemtype.data.as_str()))
+            .enumerate()
+            .map(|(idx, el)| {
+                stack
+                    .get(idx)
+                    .map_or(16, |s| slot_match_weight(s, el.elemtype.data.as_str(), env))
+            })
             .sum();
-        spec_sum + (in_spec.len() as i32) * 6
-    };
-
-    // Context boosts
-    let tos_is_program = stack
-        .first()
-        .is_some_and(|s| slot_looks_like_program(s, env));
-    let is_dict_or_words = |s: &ProjectedSlot| match s {
-        ProjectedSlot::Concrete(Item::Dictionary(_) | Item::Words(_)) => true,
-        ProjectedSlot::Abstract(ty) => matches!(ty.as_str(), "dictionary" | "words"),
-        _ => false,
-    };
-    let tos_is_dict_or_words = stack.first().is_some_and(is_dict_or_words);
-    let slot1_is_dict_or_words = stack.get(1).is_some_and(is_dict_or_words);
-
-    if tos_is_program && is_combinator_word(word) {
-        score += if matches!(word, "▶️" | "launch") {
-            45
+        let non_wildcard_count = in_spec
+            .iter()
+            .filter(|el| el.elemtype.data.as_str() != "item")
+            .count() as i32;
+        let predicate_demotion = if in_spec.len() == 1
+            && in_spec[0].elemtype.data.as_str() == "item"
+            && out_spec.len() == 1
+            && out_spec[0].elemtype.data.as_str() == "boolean"
+        {
+            4
         } else {
-            28
+            0
         };
-    }
-
-    if tos_is_dict_or_words
-        && matches!(
-            word,
-            "lingo" | "words" | "📏" | "📤" | "empty" | "unassign"
-        )
-    {
-        score += 80;
-    }
-
-    if (tos_is_dict_or_words || slot1_is_dict_or_words)
-        && matches!(word, "🔍" | "🧲" | "assign" | "update")
-    {
-        score += 80;
-    }
-
-    // Domain-level high-signal matches
-    if word == "halt" && matches!(stack.first(), Some(ProjectedSlot::Concrete(Item::Task(_)))) {
-        score += 65;
-    }
-    if word == "📮" && !in_spec.is_empty() {
-        score += 24;
-    }
-    if matches!(word, "introduce" | "new-stream" | "new-weave") && !in_spec.is_empty() {
-        score += 45;
-    }
-
-    // Mild penalty on type-predicate spam unless ToS is already ambiguous
-    if word.ends_with('?') && word != "between?" && word != "contains?" && word != "both?" {
-        score -= 6;
-    }
-
-    // Penalize debug/noise words slightly
-    if matches!(word, "disassemble" | "trace" | "fail") {
-        score -= 8;
-    }
+        spec_sum + (non_wildcard_count * 4) - predicate_demotion
+    };
 
     score += mru_bonus(word, mru_words);
 
-    let is_primary = (stack.is_empty()
-        && matches!(word, "dictionary" | "photos" | "contacts" | "schemas" | "peers"))
-        || (tos_is_program && matches!(word, "▶️" | "launch"))
-        || matches!(
-            word,
-            "halt" | "📮" | "introduce" | "new-stream" | "new-weave"
-        )
-        || (tos_is_dict_or_words && word == "lingo")
-        || ((tos_is_dict_or_words || slot1_is_dict_or_words) && matches!(word, "🔍" | "🧲"));
-
-    (score, is_primary)
+    (score, score >= 40)
 }
 
 /// Evaluates EVERY word in `env.dictionary.lingo` against the projected stack for `draft_before_cursor`.
-/// Only directly fitting words are included, and labels contain ONLY the canonical word (never English names).
+/// Only directly fitting words are included (excluding 0-arity producers when stack is non-empty),
+/// and labels contain ONLY the canonical word (never English names).
 pub fn suggest_words_for_draft(
     env: &Environment,
     weave_id: &str,
@@ -995,6 +794,11 @@ pub fn suggest_words_for_draft(
 
     for (w, entry) in env.dictionary.lingo.iter() {
         let w_str = w.data.as_str();
+        let is_zero_arity = entry.spec.as_ref().is_some_and(|(in_s, _)| in_s.is_empty());
+        if is_zero_arity && !proj_stack.is_empty() {
+            continue;
+        }
+
         let (fits, slot_checks) =
             check_entry_fits_stack(w_str, entry, &proj_stack, weave_id, env);
         if !fits {
@@ -1021,19 +825,8 @@ pub fn suggest_words_for_draft(
         });
     }
 
-    // Surface `🔳` literal (empty list / false) cleanly when useful
-    let has_list_top = proj_stack.iter().take(2).any(|s| match s {
-        ProjectedSlot::Concrete(Item::Nothing) => true,
-        ProjectedSlot::Concrete(Item::List(_)) => {
-            if let ProjectedSlot::Concrete(it) = s {
-                extract_assoc_entries(it).is_none()
-            } else {
-                false
-            }
-        }
-        _ => false,
-    });
-    if proj_stack.is_empty() || !has_list_top {
+    // Surface `🔳` literal (empty list / false) cleanly when stack is empty
+    if proj_stack.is_empty() {
         let module = "Collections".to_string();
         *module_counts.entry(module.clone()).or_insert(0) += 1;
         words.push(SuggestedWord {
@@ -1046,7 +839,7 @@ pub fn suggest_words_for_draft(
             spec_summary: "( -- list )".to_string(),
             slot_checks: Vec::new(),
             examples: Vec::new(),
-            score: if proj_stack.is_empty() { 40 } else { 15 },
+            score: 20,
         });
     }
 

@@ -10,7 +10,7 @@ use iced::mouse;
 use iced::widget::{
     button, checkbox, column, container, horizontal_rule, horizontal_space, image as iced_image,
     mouse_area, opaque, pane_grid, row, scrollable, stack, text_editor, text_input, vertical_rule,
-    Row,
+    Column, Row, Space,
 };
 use iced::{
     Alignment, Background, Color, ContentFit, Element, Font, Length, Padding, Point, Subscription,
@@ -74,10 +74,93 @@ fn char_after_cursor(editor: &text_editor::Content) -> Option<char> {
     line_str[safe..].chars().next()
 }
 
+fn slim_scrollbar() -> scrollable::Scrollbar {
+    scrollable::Scrollbar::new()
+        .width(6)
+        .scroller_width(6)
+        .spacing(4)
+}
+
+fn append_word_details_to_col<'a>(
+    mut col: Column<'a, Message>,
+    spec_summary: &'a str,
+    slot_checks: &'a [subverse_core::SpecSlotCheck],
+    doc: Option<&'a String>,
+    examples: &'a [subverse_core::WordExample],
+    dark: bool,
+) -> Column<'a, Message> {
+    let p = Palette::for_theme(dark);
+    if !spec_summary.is_empty() {
+        col = col.push(
+            text(spec_summary)
+                .size(12)
+                .font(Font::MONOSPACE)
+                .color(p.accent),
+        );
+    }
+
+    if !slot_checks.is_empty() {
+        let mut checks_col = column![].spacing(2);
+        for sc in slot_checks {
+            let slot_lbl = if sc.slot_index == 0 {
+                "ToS".to_string()
+            } else {
+                format!("#{}", sc.slot_index)
+            };
+            let actual = sc.actual_type.as_deref().unwrap_or("<empty>");
+            let param = sc
+                .param_name
+                .as_deref()
+                .map(|n| format!(" {n}"))
+                .unwrap_or_default();
+            let mark = if sc.matches { "✓" } else { "✗" };
+            checks_col = checks_col.push(
+                text(format!(
+                    "{mark} {slot_lbl}: {actual}  vs  {}{param}",
+                    sc.expected_type
+                ))
+                .size(11)
+                .font(Font::MONOSPACE)
+                .color(if sc.matches { p.ok } else { p.danger }),
+            );
+        }
+        col = col.push(checks_col);
+    }
+
+    if let Some(doc_str) = doc {
+        let trimmed = doc_str.trim();
+        if !trimmed.is_empty() {
+            col = col.push(text(trimmed).size(12).color(p.text_primary));
+        }
+    }
+
+    if !examples.is_empty() {
+        let mut ex_col = column![text("Examples:")
+            .size(11)
+            .font(Font::MONOSPACE)
+            .color(p.text_muted)]
+        .spacing(2);
+        for ex in examples.iter().take(3) {
+            let mut ex_row = row![text(format!("{}  =>  {}", ex.code, ex.expected))
+                .size(11)
+                .font(Font::MONOSPACE)
+                .color(p.text_primary)]
+            .spacing(6);
+            if let Some(ref desc) = ex.description {
+                ex_row = ex_row.push(text(format!("· {desc}")).size(11).color(p.text_muted));
+            }
+            ex_col = ex_col.push(ex_row);
+        }
+        col = col.push(ex_col);
+    }
+
+    col
+}
+
 fn build_word_rich_tooltip<'a>(sw: &'a SuggestedWord, dark: bool) -> Element<'a, Message> {
     let p = Palette::for_theme(dark);
     let is_pure_emoji = !sw.word.is_ascii() && !sw.word.chars().any(|c| c.is_ascii_alphanumeric());
-    let mut tip_col = column![row![
+    let header_col = column![row![
         text(sw.word.as_str())
             .size(if is_pure_emoji { 18 } else { 14 })
             .font(if is_pure_emoji {
@@ -95,69 +178,77 @@ fn build_word_rich_tooltip<'a>(sw: &'a SuggestedWord, dark: bool) -> Element<'a,
     .align_y(Alignment::Center)]
     .spacing(4);
 
-    if !sw.spec_summary.is_empty() {
-        tip_col = tip_col.push(
-            text(sw.spec_summary.as_str())
-                .size(12)
+    append_word_details_to_col(
+        header_col,
+        sw.spec_summary.as_str(),
+        &sw.slot_checks,
+        sw.doc.as_ref(),
+        &sw.examples,
+        dark,
+    )
+    .into()
+}
+
+fn build_completion_rich_tooltip<'a>(c: &'a WordCompletion, dark: bool) -> Element<'a, Message> {
+    let p = Palette::for_theme(dark);
+    let is_pure_emoji = !c.word.is_ascii() && !c.word.chars().any(|ch| ch.is_ascii_alphanumeric());
+    let mut title_row = row![text(c.word.as_str())
+        .size(if is_pure_emoji { 18 } else { 14 })
+        .font(if is_pure_emoji {
+            EMOJI_FONT
+        } else {
+            Font::MONOSPACE
+        })
+        .color(p.text_primary)]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if let Some(ref alias) = c.matched_alias {
+        title_row = title_row.push(
+            text(format!("· {alias}"))
+                .size(11)
                 .font(Font::MONOSPACE)
-                .color(p.accent),
+                .color(p.text_muted),
         );
     }
-
-    if !sw.slot_checks.is_empty() {
-        let mut checks_col = column![].spacing(2);
-        for sc in &sw.slot_checks {
-            let actual = sc.actual_type.as_deref().unwrap_or("<empty>");
-            let param = sc
-                .param_name
-                .as_deref()
-                .map(|n| format!(" {n}"))
-                .unwrap_or_default();
-            let mark = if sc.matches { "✓" } else { "✗" };
-            checks_col = checks_col.push(
-                text(format!(
-                    "{mark} #{}: {actual}  vs  {}{param}",
-                    sc.slot_index, sc.expected_type
-                ))
-                .size(11)
-                .font(Font::MONOSPACE)
-                .color(if sc.matches { p.ok } else { p.danger }),
-            );
-        }
-        tip_col = tip_col.push(checks_col);
-    }
-
-    if let Some(ref doc) = sw.doc {
-        let trimmed = doc.trim();
-        if !trimmed.is_empty() {
-            tip_col = tip_col.push(text(trimmed).size(12).color(p.text_primary));
-        }
-    }
-
-    if !sw.examples.is_empty() {
-        let mut ex_col = column![text("Examples:")
+    title_row = title_row.push(
+        text(format!("[{}]", c.module))
             .size(11)
             .font(Font::MONOSPACE)
-            .color(p.text_muted)]
-        .spacing(2);
-        for ex in sw.examples.iter().take(3) {
-            let mut ex_row = row![text(format!("{}  =>  {}", ex.code, ex.expected))
-                .size(11)
-                .font(Font::MONOSPACE)
-                .color(p.text_primary)]
-            .spacing(6);
-            if let Some(ref desc) = ex.description {
-                ex_row = ex_row.push(text(format!("· {desc}")).size(11).color(p.text_muted));
-            }
-            ex_col = ex_col.push(ex_row);
-        }
-        tip_col = tip_col.push(ex_col);
-    }
+            .color(p.text_muted),
+    );
 
+    let mut tip_col = append_word_details_to_col(
+        column![title_row].spacing(4),
+        c.spec_summary.as_str(),
+        &c.slot_checks,
+        c.doc.as_ref(),
+        &c.examples,
+        dark,
+    );
+    if !c.fits_stack && !c.bridges.is_empty() {
+        let mut br_col = column![text("Stack bridges:")
+            .size(11)
+            .font(Font::MONOSPACE)
+            .color(p.warn)]
+        .spacing(2);
+        for b in &c.bridges {
+            br_col = br_col.push(
+                text(format!("{}  ·  {}", b.code, b.explanation))
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(p.accent),
+            );
+        }
+        tip_col = tip_col.push(br_col);
+    }
     tip_col.into()
 }
 
-fn render_word_chip<'a>(sw: &'a SuggestedWord, dark: bool) -> Element<'a, Message> {
+fn render_word_chip<'a>(
+    sw: &'a SuggestedWord,
+    is_inspected: bool,
+    dark: bool,
+) -> Element<'a, Message> {
     let is_pure_emoji = !sw.word.chars().any(|c| c.is_ascii_alphanumeric());
     let (btn_body, pad): (Element<'a, Message>, [u16; 2]) = if is_pure_emoji {
         (
@@ -175,9 +266,13 @@ fn render_word_chip<'a>(sw: &'a SuggestedWord, dark: bool) -> Element<'a, Messag
     };
     let btn = button(btn_body)
         .padding(pad)
-        .style(subtle_button(dark, sw.is_primary, 7.0))
+        .style(subtle_button(dark, sw.is_primary || is_inspected, 7.0))
         .on_press(Message::InsertWord(sw.word.clone()));
-    with_rich_tooltip(btn, build_word_rich_tooltip(sw, dark), dark)
+    with_rich_tooltip(
+        mouse_area(btn).on_right_press(Message::InspectWord(sw.word.clone())),
+        build_word_rich_tooltip(sw, dark),
+        dark,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +326,8 @@ enum Message {
     InsertWord(String),
     ToggleWordsExpanded,
     SelectWordModule(Option<String>),
+    InspectWord(String),
+    CloseInspectedWord,
     EditorAction(text_editor::Action),
     EditorOpenBracket,
     EditorCloseBracket,
@@ -318,6 +415,7 @@ struct SubverseDesktop {
     selected_word_module: Option<String>,
     completions: Vec<WordCompletion>,
     completion_index: usize,
+    inspected_word: Option<String>,
     history_cursor: Option<usize>,
     history_stashed_draft: String,
     history: Vec<HistoryEntry>,
@@ -430,6 +528,7 @@ impl SubverseDesktop {
             selected_word_module: None,
             completions: Vec::new(),
             completion_index: 0,
+            inspected_word: None,
             history_cursor: None,
             history_stashed_draft: String::new(),
             history,
@@ -1065,6 +1164,18 @@ impl SubverseDesktop {
                 self.selected_word_module = module;
             }
 
+            Message::InspectWord(word) => {
+                if self.inspected_word.as_deref() == Some(word.as_str()) {
+                    self.inspected_word = None;
+                } else {
+                    self.inspected_word = Some(word);
+                }
+            }
+
+            Message::CloseInspectedWord => {
+                self.inspected_word = None;
+            }
+
             Message::EditorAction(action) => {
                 let is_edit = matches!(action, text_editor::Action::Edit(_));
                 self.editor.perform(action);
@@ -1219,6 +1330,7 @@ impl SubverseDesktop {
                     self.eval_code(code);
                     self.editor = text_editor::Content::new();
                     self.history_cursor = None;
+                    self.inspected_word = None;
                     self.completions.clear();
                     self.completion_index = 0;
                     self.refresh_draft_help();
@@ -1229,6 +1341,7 @@ impl SubverseDesktop {
                 self.editor = text_editor::Content::new();
                 self.last_error = None;
                 self.history_cursor = None;
+                self.inspected_word = None;
                 self.completions.clear();
                 self.completion_index = 0;
                 self.refresh_draft_help();
@@ -1962,16 +2075,22 @@ impl SubverseDesktop {
         .on_resize(8, Message::PaneResized)
         .on_drag(Message::PaneDragged);
 
-        let mut root_col = column![top_bar].spacing(0);
-        if let Some(drawer) = self.open_drawer {
-            root_col = root_col.push(self.view_drawer(drawer));
-        }
-        root_col = root_col.push(
+        let drawer_slot: Element<'_, Message> = if let Some(drawer) = self.open_drawer {
+            container(self.view_drawer(drawer))
+                .width(Length::Fill)
+                .into()
+        } else {
+            container(Space::with_height(0)).width(Length::Fill).into()
+        };
+        let root_col = column![
+            top_bar,
+            drawer_slot,
             container(grid)
                 .padding(6)
                 .width(Length::Fill)
                 .height(Length::Fill),
-        );
+        ]
+        .spacing(0);
 
         let base_root: Element<'_, Message> = container(root_col)
             .width(Length::Fill)
@@ -3282,14 +3401,29 @@ impl SubverseDesktop {
             }
 
             scrollable(pills_row)
-                .direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::default(),
-                ))
+                .direction(scrollable::Direction::Horizontal(slim_scrollbar()))
                 .into()
         };
 
-        // 2. Spec-driven Suggested Words strip + Expandable Module Browser + REPL controls
-        let mut col = column![stack_header, stack_strip_el].spacing(6);
+        // 2. Spec-driven Suggested Words strip + Expandable Module Browser + Pinned Inspector + REPL controls
+        let header_slot: Element<'_, Message> = container(stack_header)
+            .padding(Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 6.0,
+                left: 0.0,
+            })
+            .width(Length::Fill)
+            .into();
+        let strip_slot: Element<'_, Message> = container(stack_strip_el)
+            .padding(Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 6.0,
+                left: 0.0,
+            })
+            .width(Length::Fill)
+            .into();
 
         let clear_btn = button(text("Clear").size(12))
             .padding([4, 10])
@@ -3300,6 +3434,8 @@ impl SubverseDesktop {
             .style(primary_button(dark, 6.0))
             .on_press(Message::RunEditor);
 
+        let mut spec_col = column![].spacing(6).width(Length::Fill);
+
         if !self.words_expanded {
             let mut words_row = row![text("[spec]:")
                 .size(11)
@@ -3309,12 +3445,11 @@ impl SubverseDesktop {
             .align_y(Alignment::Center);
 
             for sw in self.suggested_words.iter().take(14) {
-                words_row = words_row.push(render_word_chip(sw, dark));
+                let is_insp = self.inspected_word.as_deref() == Some(sw.word.as_str());
+                words_row = words_row.push(render_word_chip(sw, is_insp, dark));
             }
             let words_scroll = scrollable(words_row)
-                .direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::default(),
-                ))
+                .direction(scrollable::Direction::Horizontal(slim_scrollbar()))
                 .width(Length::Fill);
 
             let total_words = self.suggested_words.len();
@@ -3328,7 +3463,7 @@ impl SubverseDesktop {
                 .style(subtle_button(dark, false, 6.0))
                 .on_press(Message::ToggleWordsExpanded);
 
-            col = col.push(
+            spec_col = spec_col.push(
                 row![words_scroll, expand_btn, clear_btn, eval_btn]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -3363,9 +3498,7 @@ impl SubverseDesktop {
             }
 
             let mod_scroll = scrollable(mod_row)
-                .direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::default(),
-                ))
+                .direction(scrollable::Direction::Horizontal(slim_scrollbar()))
                 .width(Length::Fill);
 
             let collapse_btn = button(text("Collapse").size(11).font(Font::MONOSPACE))
@@ -3373,7 +3506,7 @@ impl SubverseDesktop {
                 .style(subtle_button(dark, true, 6.0))
                 .on_press(Message::ToggleWordsExpanded);
 
-            col = col.push(
+            spec_col = spec_col.push(
                 row![mod_scroll, collapse_btn, clear_btn, eval_btn]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -3387,7 +3520,10 @@ impl SubverseDesktop {
                         .as_ref()
                         .is_none_or(|m| &sw.module == m)
                 })
-                .map(|sw| render_word_chip(sw, dark))
+                .map(|sw| {
+                    let is_insp = self.inspected_word.as_deref() == Some(sw.word.as_str());
+                    render_word_chip(sw, is_insp, dark)
+                })
                 .collect();
 
             let grid_box = container(
@@ -3398,21 +3534,112 @@ impl SubverseDesktop {
                             .align_y(Alignment::Center)
                             .wrap(),
                     )
-                    .padding([4, 2])
+                    .padding([8, 8])
                     .width(Length::Fill),
                 )
-                .height(Length::Fixed(156.0)),
+                .direction(scrollable::Direction::Vertical(slim_scrollbar()))
+                .width(Length::Fill)
+                .height(Length::Fixed(164.0)),
             )
             .padding([6, 8])
             .width(Length::Fill)
             .style(card_box(dark, false, 8.0));
 
-            col = col.push(grid_box);
+            spec_col = spec_col.push(grid_box);
         }
 
-        // 3. Error banner (if any)
-        if let Some(ref err) = self.last_error {
-            col = col.push(
+        if let Some(ref w_name) = self.inspected_word {
+            let sw_opt = self
+                .suggested_words
+                .iter()
+                .find(|sw| &sw.word == w_name);
+            let comp_opt = self
+                .completions
+                .iter()
+                .find(|c| &c.word == w_name);
+
+            if let Some((word_txt, module_txt, spec_s, checks, doc_opt, examples_slice)) = sw_opt
+                .map(|sw| {
+                    (
+                        sw.word.as_str(),
+                        sw.module.as_str(),
+                        sw.spec_summary.as_str(),
+                        sw.slot_checks.as_slice(),
+                        sw.doc.as_ref(),
+                        sw.examples.as_slice(),
+                    )
+                })
+                .or_else(|| {
+                    comp_opt.map(|c| {
+                        (
+                            c.word.as_str(),
+                            c.module.as_str(),
+                            c.spec_summary.as_str(),
+                            c.slot_checks.as_slice(),
+                            c.doc.as_ref(),
+                            c.examples.as_slice(),
+                        )
+                    })
+                })
+            {
+                let is_pure_emoji =
+                    !word_txt.is_ascii() && !word_txt.chars().any(|c| c.is_ascii_alphanumeric());
+                let detail_header = row![
+                    text(word_txt)
+                        .size(if is_pure_emoji { 18 } else { 14 })
+                        .font(if is_pure_emoji {
+                            EMOJI_FONT
+                        } else {
+                            Font::MONOSPACE
+                        })
+                        .color(p.text_primary),
+                    text(format!("[{module_txt}]"))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_muted),
+                    horizontal_space(),
+                    button(text("Insert").size(11).font(Font::MONOSPACE))
+                        .padding([2, 8])
+                        .style(subtle_button(dark, true, 5.0))
+                        .on_press(Message::InsertWord(word_txt.to_string())),
+                    button(text("✕").size(11))
+                        .padding([2, 6])
+                        .style(subtle_button(dark, false, 4.0))
+                        .on_press(Message::CloseInspectedWord),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                let detail_col = append_word_details_to_col(
+                    column![detail_header].spacing(4),
+                    spec_s,
+                    checks,
+                    doc_opt,
+                    examples_slice,
+                    dark,
+                );
+                spec_col = spec_col.push(
+                    container(detail_col)
+                        .padding([8, 10])
+                        .width(Length::Fill)
+                        .style(card_box(dark, true, 8.0)),
+                );
+            }
+        }
+
+        let spec_slot: Element<'_, Message> = container(spec_col)
+            .padding(Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 6.0,
+                left: 0.0,
+            })
+            .width(Length::Fill)
+            .into();
+
+        // 3. Fixed positional error banner slot
+        let error_slot: Element<'_, Message> = if let Some(ref err) = self.last_error {
+            container(
                 container(
                     row![
                         text(format!("Error: {err}"))
@@ -3431,11 +3658,21 @@ impl SubverseDesktop {
                 .padding([6, 10])
                 .width(Length::Fill)
                 .style(card_box(dark, false, 6.0)),
-            );
-        }
+            )
+            .padding(Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 6.0,
+                left: 0.0,
+            })
+            .width(Length::Fill)
+            .into()
+        } else {
+            container(Space::with_height(0)).width(Length::Fill).into()
+        };
 
-        // 4. Inline Completion Strip (canonical + English alias match + shuffle/coercion bridges)
-        if !self.completions.is_empty() {
+        // 4. Fixed positional Inline Completion Strip (compact chips without specs; specs on hover/right-click)
+        let completion_slot: Element<'_, Message> = if !self.completions.is_empty() {
             let mut comp_row = row![text("Tab ↹")
                 .size(11)
                 .font(Font::MONOSPACE)
@@ -3465,14 +3702,6 @@ impl SubverseDesktop {
                             .color(p.text_muted),
                     );
                 }
-                if !c.spec_summary.is_empty() {
-                    chip_row = chip_row.push(
-                        text(c.spec_summary.as_str())
-                            .size(11)
-                            .font(Font::MONOSPACE)
-                            .color(p.text_muted),
-                    );
-                }
                 chip_row = chip_row.push(
                     text(if c.fits_stack { "✓" } else { "⚠" })
                         .size(11)
@@ -3480,17 +3709,20 @@ impl SubverseDesktop {
                         .color(if c.fits_stack { p.ok } else { p.warn }),
                 );
 
-                comp_row = comp_row.push(
-                    button(chip_row)
-                        .padding([4, 8])
-                        .style(subtle_button(dark, is_sel, 6.0))
-                        .on_press(Message::AcceptCompletion(c.word.clone())),
-                );
+                let comp_btn = button(chip_row)
+                    .padding([4, 8])
+                    .style(subtle_button(dark, is_sel, 6.0))
+                    .on_press(Message::AcceptCompletion(c.word.clone()));
+                comp_row = comp_row.push(with_rich_tooltip(
+                    mouse_area(comp_btn).on_right_press(Message::InspectWord(c.word.clone())),
+                    build_completion_rich_tooltip(c, dark),
+                    dark,
+                ));
             }
 
-            let mut comp_col = column![scrollable(comp_row).direction(
-                scrollable::Direction::Horizontal(scrollable::Scrollbar::default()),
-            )]
+            let mut comp_col = column![scrollable(comp_row)
+                .direction(scrollable::Direction::Horizontal(slim_scrollbar()))
+                .width(Length::Fill)]
             .spacing(4);
 
             if let Some(sel) = self.completions.get(self.completion_index) {
@@ -3512,30 +3744,43 @@ impl SubverseDesktop {
                         .padding([3, 8])
                         .style(subtle_button(dark, false, 6.0))
                         .on_press(Message::AcceptCompletion(b.code.clone()));
-                        bridge_row = bridge_row.push(with_tooltip(btn, b.explanation.as_str(), dark));
+                        bridge_row =
+                            bridge_row.push(with_tooltip(btn, b.explanation.as_str(), dark));
                     }
-                    comp_col = comp_col.push(scrollable(bridge_row).direction(
-                        scrollable::Direction::Horizontal(scrollable::Scrollbar::default()),
-                    ));
+                    comp_col = comp_col.push(
+                        scrollable(bridge_row)
+                            .direction(scrollable::Direction::Horizontal(slim_scrollbar()))
+                            .width(Length::Fill),
+                    );
                 }
             }
 
-            col = col.push(
+            container(
                 container(comp_col)
                     .padding([5, 8])
                     .width(Length::Fill)
                     .style(card_box(dark, false, 8.0)),
-            );
-        }
+            )
+            .padding(Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 6.0,
+                left: 0.0,
+            })
+            .width(Length::Fill)
+            .into()
+        } else {
+            container(Space::with_height(0)).width(Length::Fill).into()
+        };
 
-        // 5. Multi-line cosmic-text kcats code editor (Ctrl+Enter runs; right-click opens browser; Tab completes)
+        // 5. Fixed positional code editor at index 5 (keeps TextEditor focus alive across all updates!)
         let has_completions = !self.completions.is_empty();
         let can_cycle_history = !has_completions
             && (self.history_cursor.is_some() || self.editor.text().trim().is_empty());
 
         let code_editor = text_editor(&self.editor)
             .placeholder(
-                "Write kcats expressions or quotations here… (Ctrl+Enter eval, Tab complete, right-click words)",
+                "Write kcats expressions… (Ctrl+Enter eval · Tab complete · Right-click here for word browser)",
             )
             .font(Font::MONOSPACE)
             .size(18)
@@ -3610,34 +3855,58 @@ impl SubverseDesktop {
                 text_editor::Binding::from_key_press(key_press)
             });
 
-        col = col.push(mouse_area(code_editor).on_right_press(Message::ToggleWordsExpanded));
+        let editor_slot: Element<'_, Message> =
+            mouse_area(code_editor).on_right_press(Message::ToggleWordsExpanded).into();
+
+        let col = column![
+            header_slot,
+            strip_slot,
+            spec_slot,
+            error_slot,
+            completion_slot,
+            editor_slot,
+        ]
+        .spacing(0);
+
+        let show_inspector = self.active_weave_id.is_some()
+            && self.inspected_tree.is_some()
+            && self.show_workbench_inspector;
 
         let workbench_main = container(col.height(Length::Fill))
             .padding(10)
-            .width(Length::FillPortion(3))
+            .width(if show_inspector {
+                Length::FillPortion(3)
+            } else {
+                Length::Fill
+            })
             .height(Length::Fill);
 
-        if self.active_weave_id.is_some()
-            && self.inspected_tree.is_some()
-            && self.show_workbench_inspector
-        {
-            row![
-                workbench_main,
-                vertical_rule(1),
-                container(self.view_stack_inspector_canvas())
-                    .width(Length::FillPortion(2))
-                    .height(Length::Fill),
-            ]
+        let inspector_slot: Element<'_, Message> = if show_inspector {
+            container(
+                row![
+                    vertical_rule(1),
+                    container(self.view_stack_inspector_canvas())
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                ]
+                .spacing(0)
+                .width(Length::Fill)
+                .height(Length::Fill),
+            )
+            .width(Length::FillPortion(2))
+            .height(Length::Fill)
+            .into()
+        } else {
+            container(Space::with_width(0))
+                .width(Length::Shrink)
+                .into()
+        };
+
+        row![workbench_main, inspector_slot]
             .spacing(0)
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
-        } else {
-            container(workbench_main)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        }
     }
 }
 
@@ -4238,6 +4507,172 @@ mod tests {
             assert_eq!(app.editor.text().trim_end_matches('\n'), "2 +");
             let _ = app.update(Message::HistoryNext);
             assert_eq!(app.editor.text().trim_end_matches('\n'), "in-progress");
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn workbench_preserves_editor_focus_and_right_click_opens_browser() {
+        use iced::advanced::widget::tree::{State, Tag, Tree};
+        use iced::{Event, Point, Rectangle, Size};
+
+        fn collect_editor_state_ptrs(tree: &Tree, tag: Tag, out: &mut Vec<usize>) {
+            if tree.tag == tag {
+                if let State::Some(ref b) = tree.state {
+                    out.push(&**b as *const dyn std::any::Any as *const () as usize);
+                }
+            }
+            for child in &tree.children {
+                collect_editor_state_ptrs(child, tag, out);
+            }
+        }
+
+        fn find_mouse_areas_right_click_count(tree: &Tree) -> usize {
+            let ma_el: Element<'_, Message> =
+                mouse_area(Space::new(0, 0))
+                    .on_right_press(Message::ToggleWordsExpanded)
+                    .into();
+            let ma_tag = ma_el.as_widget().tag();
+            fn count(t: &Tree, ma_tag: Tag) -> usize {
+                let mut n = usize::from(t.tag == ma_tag);
+                for c in &t.children {
+                    n += count(c, ma_tag);
+                }
+                n
+            }
+            count(tree, ma_tag)
+        }
+
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_focus_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            app.onboarding.status.stage = OnboardingStage::Ready;
+
+            let editor_tag = {
+                let editor_el: Element<'_, Message> = text_editor(&app.editor)
+                    .highlight_with::<KcatsEmojiHighlighter>((), |_, _| {
+                        highlighter::Format::default()
+                    })
+                    .into();
+                editor_el.as_widget().tag()
+            };
+            let (mut tree, editor_ptr) = {
+                let initial_el = app.view();
+                let tree = Tree::new(&initial_el);
+                let mut initial_ptrs = Vec::new();
+                collect_editor_state_ptrs(&tree, editor_tag, &mut initial_ptrs);
+                assert_eq!(initial_ptrs.len(), 1, "expected exactly 1 TextEditor in workbench");
+                assert!(find_mouse_areas_right_click_count(&tree) >= 1);
+                (tree, initial_ptrs[0])
+            };
+
+            // 1. Typing 's' opens completions bar: TextEditor state MUST NOT be recreated!
+            let _ = app.update(Message::EditorAction(text_editor::Action::Edit(
+                text_editor::Edit::Insert('s'),
+            )));
+            assert!(!app.completions.is_empty());
+            tree.diff(&app.view());
+            let mut ptrs_after_s = Vec::new();
+            collect_editor_state_ptrs(&tree, editor_tag, &mut ptrs_after_s);
+            assert_eq!(
+                ptrs_after_s,
+                vec![editor_ptr],
+                "typing 's' to open completions must NOT recreate TextEditor widget state"
+            );
+
+            // 2. Accepting completion closes completions bar: TextEditor state MUST remain intact!
+            let _ = app.update(Message::AcceptSelectedCompletion);
+            assert!(app.completions.is_empty());
+            tree.diff(&app.view());
+            let mut ptrs_after_tab = Vec::new();
+            collect_editor_state_ptrs(&tree, editor_tag, &mut ptrs_after_tab);
+            assert_eq!(
+                ptrs_after_tab,
+                vec![editor_ptr],
+                "Tab completion must NOT recreate TextEditor widget state"
+            );
+
+            // 3. Expanding [spec] grid + inspecting word chip + opening top drawer all preserve editor state!
+            let _ = app.update(Message::ToggleWordsExpanded);
+            assert!(app.words_expanded);
+            tree.diff(&app.view());
+            let mut ptrs_expanded = Vec::new();
+            collect_editor_state_ptrs(&tree, editor_tag, &mut ptrs_expanded);
+            assert_eq!(ptrs_expanded, vec![editor_ptr]);
+
+            let first_word = app.suggested_words.first().map(|w| w.word.clone()).unwrap();
+            let _ = app.update(Message::InspectWord(first_word.clone()));
+            assert_eq!(app.inspected_word.as_deref(), Some(first_word.as_str()));
+            tree.diff(&app.view());
+            let mut ptrs_inspect = Vec::new();
+            collect_editor_state_ptrs(&tree, editor_tag, &mut ptrs_inspect);
+            assert_eq!(ptrs_inspect, vec![editor_ptr]);
+
+            let _ = app.update(Message::ToggleDrawer(TopDrawer::Mesh));
+            tree.diff(&app.view());
+            let mut ptrs_drawer = Vec::new();
+            collect_editor_state_ptrs(&tree, editor_tag, &mut ptrs_drawer);
+            assert_eq!(ptrs_drawer, vec![editor_ptr]);
+
+            // 4. Evaluating when active weave transitions inspected_tree None -> Some & toggling inspector preserve editor state!
+            app.active_weave_id = Some("workspace".to_string());
+            let _ = app.update(Message::RunWord("1".to_string()));
+            assert!(app.inspected_tree.is_some());
+            tree.diff(&app.view());
+            let mut ptrs_insp_tree = Vec::new();
+            collect_editor_state_ptrs(&tree, editor_tag, &mut ptrs_insp_tree);
+            assert_eq!(
+                ptrs_insp_tree,
+                vec![editor_ptr],
+                "opening workbench inspector pane after RunWord must NOT recreate TextEditor widget state"
+            );
+
+            let _ = app.update(Message::ToggleWorkbenchInspector);
+            tree.diff(&app.view());
+            let mut ptrs_toggle_insp = Vec::new();
+            collect_editor_state_ptrs(&tree, editor_tag, &mut ptrs_toggle_insp);
+            assert_eq!(
+                ptrs_toggle_insp,
+                vec![editor_ptr],
+                "ToggleWorkbenchInspector must NOT recreate TextEditor widget state"
+            );
+
+            // Clicking same inspected word toggles it closed
+            let _ = app.update(Message::InspectWord(first_word));
+            assert_eq!(app.inspected_word, None);
+
+            // MouseArea wrapping TextEditor captures ButtonPressed(Right) cleanly
+            let bounds = Rectangle::new(Point::ORIGIN, Size::new(300.0, 120.0));
+            let mut ma_el: iced::advanced::graphics::core::Element<'_, Message, Theme, ()> =
+                mouse_area(Space::new(300, 120))
+                    .on_right_press(Message::ToggleWordsExpanded)
+                    .into();
+            let mut ma_tree = Tree::new(&ma_el);
+            let ma_node = iced::advanced::layout::Node::new(bounds.size());
+            let mut msgs = Vec::new();
+            let mut shell = iced::advanced::Shell::new(&mut msgs);
+            let mut dummy_clip = iced::advanced::clipboard::Null;
+            let status = ma_el.as_widget_mut().on_event(
+                &mut ma_tree,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+                iced::advanced::Layout::new(&ma_node),
+                mouse::Cursor::Available(Point::new(50.0, 50.0)),
+                &(),
+                &mut dummy_clip,
+                &mut shell,
+                &bounds,
+            );
+            assert_eq!(status, iced::event::Status::Captured);
+            assert!(matches!(msgs.as_slice(), [Message::ToggleWordsExpanded]));
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

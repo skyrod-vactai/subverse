@@ -17603,49 +17603,67 @@ END:VCARD\r\n";
             .iter()
             .position(|w| w.word == "dictionary")
             .expect("empty stack must suggest `dictionary`");
-        assert!(
-            dict_pos < 4,
-            "expected `dictionary` in top 4 on empty stack, got index {dict_pos}: {:?}",
+        assert_eq!(
+            dict_pos, 0,
+            "expected `dictionary` to rank #1 on empty stack, got index {dict_pos}: {:?}",
             empty_res.words.iter().take(6).map(|w| &w.word).collect::<Vec<_>>()
         );
 
-        // 2. Dictionary on stack boosts `lingo`, `words`, `📏`, etc.; with key list / predicate boosts `🔍` / `🧲`
+        // 2. Dictionary on stack suggests association/sized ops (0-arity producers excluded);
+        //    [lingo] + Dictionary boosts `🔍`; [🔍] + Words boosts `🔍`; [🗑️ ✅] + Words boosts `🧲`.
         assert!(node.eval_kcats("workspace".to_string(), "dictionary".to_string()).ok);
         let dict_res = node.suggest_words_for_draft("workspace".to_string(), String::new());
         let top_dict_words: Vec<&str> = dict_res.words.iter().take(12).map(|w| w.word.as_str()).collect();
         assert!(
-            top_dict_words.contains(&"lingo") && top_dict_words.contains(&"📏"),
-            "Dictionary on stack should boost `lingo` and `📏`, got top: {top_dict_words:?}"
+            top_dict_words.contains(&"empty") || top_dict_words.contains(&"value") || top_dict_words.contains(&"📏"),
+            "Dictionary on stack should surface association/sized ops, got top: {top_dict_words:?}"
+        );
+        assert!(
+            !dict_res.words.iter().any(|w| w.word == "lingo" || w.word == "photos"),
+            "0-arity producers must be excluded when stack is non-empty"
+        );
+        let dict_lookup_res =
+            node.suggest_words_for_draft("workspace".to_string(), r#"["lingo"] "#.to_string());
+        let top_dict_lookup: Vec<&str> = dict_lookup_res
+            .words
+            .iter()
+            .take(8)
+            .map(|w| w.word.as_str())
+            .collect();
+        assert!(
+            top_dict_lookup.contains(&"🔍"),
+            "Key-list + Dictionary on stack should rank `🔍` near top, got: {top_dict_lookup:?}"
         );
 
-        // Words at #1 + key list (`[🔍]`) at #0 boosts `🔍`; predicate (`[🗑️ ✅]`) at #0 + Words at #1 boosts `🧲`
+        // Words at #1 + key list (`[🔍]`) at #0 ranks `🔍` near top; predicate (`[🗑️ ✅]`) at #0 + Words at #1 ranks `🧲`
         assert!(node.eval_kcats("workspace".to_string(), "🗑️ lingo".to_string()).ok);
         let words_res = node.suggest_words_for_draft("workspace".to_string(), "[🔍] ".to_string());
         let top_words_words: Vec<&str> = words_res.words.iter().take(8).map(|w| w.word.as_str()).collect();
         assert!(
             top_words_words.contains(&"🔍"),
-            "Key-list + Words on stack should boost `🔍`, got top: {top_words_words:?}"
+            "Key-list + Words on stack should rank `🔍` near top, got top: {top_words_words:?}"
         );
         let filter_res = node.suggest_words_for_draft("workspace".to_string(), "[🗑️ ✅] ".to_string());
         let top_filter_words: Vec<&str> = filter_res.words.iter().take(10).map(|w| w.word.as_str()).collect();
         assert!(
             top_filter_words.contains(&"🧲"),
-            "Predicate + Words on stack should boost `🧲`, got top: {top_filter_words:?}"
+            "Predicate + Words on stack should rank `🧲` near top, got top: {top_filter_words:?}"
         );
 
-        // 3. `looks_like_program`: data list `[1 2 3]` & assoc pair-list do NOT look like programs; `[1 +]` DOES
+        // 3. `looks_like_program`: data list `[1 2 3]` & assoc pair-list do NOT match `[program]` (`🛡️`); `[1 +]` DOES
         assert!(node.eval_kcats("workspace".to_string(), "🗑️ [1 2 3]".to_string()).ok);
-        let data_list_score_apply = {
+        let data_list_score_shield = {
             let res = node.suggest_words_for_draft("workspace".to_string(), String::new());
-            res.words.iter().find(|w| w.word == "▶️").map(|w| w.score)
+            res.words.iter().find(|w| w.word == "🛡️").map(|w| w.score)
         };
         assert!(node.eval_kcats("workspace".to_string(), "🗑️ [1 +]".to_string()).ok);
         let prog_res = node.suggest_words_for_draft("workspace".to_string(), String::new());
-        let prog_score_apply = prog_res.words.iter().find(|w| w.word == "▶️").map(|w| w.score);
+        let prog_score_shield = prog_res.words.iter().find(|w| w.word == "🛡️").map(|w| w.score);
         assert!(
-            data_list_score_apply.is_none() && prog_score_apply.unwrap_or(0) > 0,
-            "data list `[1 2 3]` should not surface `▶️` while program list `[1 +]` boosts it ({prog_score_apply:?} vs {data_list_score_apply:?})"
+            data_list_score_shield.is_none() && prog_score_shield.unwrap_or(0) >= 40,
+            "data list `[1 2 3]` should not surface `[program]` op `🛡️` while `[1 +]` scores high ({prog_score_shield:?} vs {data_list_score_shield:?})"
         );
+        assert!(prog_res.words.iter().any(|w| w.word == "▶️"));
         {
             let guard = node.inner.lock().unwrap();
             let prog_list = parse_kcats_literal("[1 +]");
@@ -17667,7 +17685,7 @@ END:VCARD\r\n";
             node.suggest_words_for_draft("workspace".to_string(), "dictionary lingo ".to_string());
         assert_eq!(
             dict_lingo_draft.draft_projected_types.first().map(String::as_str),
-            Some("words")
+            Some("association")
         );
     }
 
@@ -17884,5 +17902,88 @@ END:VCARD\r\n";
             &err_tree.nodes[err_tree.root as usize].kind,
             UiKind::KeyValueCard { type_label, is_error: true, .. } if type_label == "Error"
         ));
+    }
+
+    #[test]
+    fn word_suggestions_peers_and_string_ranking_is_clean_and_accurate() {
+        let node = boot_ide_test_node("peers_str_ranking");
+
+        // 1. `peers` on stack: `[program]` ops like `🛡️`/`🚜` must NOT match data lists; 0-arity producers excluded;
+        //    exact `[list]` words rank above `[ordered]` above `[sized]` above `[item]`.
+        assert!(node.eval_kcats("workspace".to_string(), "peers".to_string()).ok);
+        let peers_res = node.suggest_words_for_draft("workspace".to_string(), String::new());
+        let peer_words: Vec<&str> = peers_res.words.iter().map(|w| w.word.as_str()).collect();
+        assert!(!peer_words.contains(&"🛡️"), "must not suggest 🛡️ for `peers` list");
+        assert!(!peer_words.contains(&"🚜"), "must not suggest 🚜 for `peers` list");
+        assert!(!peer_words.contains(&"photos"), "must not suggest 0-arity `photos` when stack non-empty");
+        assert!(!peer_words.contains(&"my-dh"), "must not suggest 0-arity `my-dh` when stack non-empty");
+        let list_pos = peer_words.iter().position(|w| *w == "flatten").unwrap();
+        let ordered_pos = peer_words.iter().position(|w| *w == "first").unwrap();
+        let sized_pos = peer_words.iter().position(|w| *w == "📏").unwrap();
+        let item_pos = peer_words.iter().position(|w| *w == "👥").unwrap();
+        assert!(
+            list_pos < ordered_pos && ordered_pos < sized_pos && sized_pos < item_pos,
+            "expected exact list ({list_pos}) < ordered ({ordered_pos}) < sized ({sized_pos}) < item ({item_pos}); top={:?}",
+            &peer_words[..peer_words.len().min(16)]
+        );
+
+        // Also test a non-empty evaluated peer list shape `[[[address "peer1"]] association]` (`🎁` wrapped)
+        assert!(
+            node.eval_kcats(
+                "workspace".to_string(),
+                r#"🗑️ [[address "peer1"]] association 🎁"#.to_string()
+            )
+            .ok
+        );
+        let list_res = node.suggest_words_for_draft("workspace".to_string(), String::new());
+        let list_words: Vec<&str> = list_res.words.iter().map(|w| w.word.as_str()).collect();
+        assert!(!list_words.contains(&"🛡️"));
+        assert!(!list_words.contains(&"photos"));
+
+        // 2. `"hello"` on stack: `new-stream` is NOT #1; exact `[string]` > `[ordered]` > `[sized]` > `[item]` > `[item -- boolean]`;
+        //    0-arity producers are excluded.
+        assert!(node.eval_kcats("workspace".to_string(), "🗑️ \"hello\"".to_string()).ok);
+        let str_res = node.suggest_words_for_draft("workspace".to_string(), String::new());
+        let str_words: Vec<&str> = str_res.words.iter().map(|w| w.word.as_str()).collect();
+        assert_ne!(str_words.first().copied(), Some("new-stream"));
+        assert!(!str_words.contains(&"my-dh"));
+        assert!(!str_words.contains(&"photos"));
+        assert!(!str_words.contains(&"🛡️"));
+        let read_pos = str_words.iter().position(|w| *w == "read").unwrap();
+        let first_pos = str_words.iter().position(|w| *w == "first").unwrap();
+        let new_stream_pos = str_words.iter().position(|w| *w == "new-stream").unwrap();
+        let item_pos = str_words.iter().position(|w| *w == "encode").unwrap();
+        let pred_pos = str_words.iter().position(|w| *w == "string?").unwrap();
+        assert!(
+            read_pos < first_pos && first_pos < new_stream_pos && new_stream_pos < item_pos && item_pos < pred_pos,
+            "expected [string] `read`@{read_pos} < [ordered] `first`@{first_pos} < [sized] `new-stream`@{new_stream_pos} < [item] `encode`@{item_pos} < [pred] `string?`@{pred_pos}"
+        );
+
+        // 3. `format_spec_summary` does not include `#0:` or `#1:`
+        let sw_hits = node.complete_kcats_token(
+            "workspace".to_string(),
+            "swap".to_string(),
+            "1 2 ".to_string(),
+        );
+        let swap_comp = sw_hits.iter().find(|c| c.word == "🔀").unwrap();
+        assert!(
+            !swap_comp.spec_summary.contains("#0:") && !swap_comp.spec_summary.contains("#1:"),
+            "spec_summary should not show #0:/#1:, got: {}",
+            swap_comp.spec_summary
+        );
+
+        // 4. `complete_kcats_token` still finds 0-arity producers & debug words when typed explicitly
+        let disas = node.complete_kcats_token(
+            "workspace".to_string(),
+            "disas".to_string(),
+            String::new(),
+        );
+        assert!(disas.iter().any(|c| c.word == "disassemble"));
+        let photos_comp = node.complete_kcats_token(
+            "workspace".to_string(),
+            "photos".to_string(),
+            "\"hello\" ".to_string(),
+        );
+        assert!(photos_comp.iter().any(|c| c.word == "photos"));
     }
 }
