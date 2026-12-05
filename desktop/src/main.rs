@@ -10,6 +10,7 @@ use iced::mouse;
 use iced::widget::{
     button, checkbox, column, container, horizontal_rule, horizontal_space, image as iced_image,
     mouse_area, opaque, pane_grid, row, scrollable, stack, text_editor, text_input, vertical_rule,
+    Row,
 };
 use iced::{
     Alignment, Background, Color, ContentFit, Element, Font, Length, Padding, Point, Subscription,
@@ -31,47 +32,152 @@ use subverse_core::{
     AvatarUpload, CollectionMode, ContactProvenance, DeviceDelegationInfo, HistoryEntry,
     HostNetworkState, NodeEvent, OnboardingStage, PairDeviceStage, PeerMeshStatus, PlatformHost,
     ProfileFieldItem, ProfileFieldKind, PublicIdentity, SchemaSummary, StackPill, SubverseNode,
-    SuggestedWord, UiTree, WeaveItem, WeaveSummary,
+    SuggestedWord, UiTree, WeaveItem, WeaveSummary, WordCompletion, WordModuleCount,
 };
 use theme::{
     card_box, chip_box, configure_emoji_fonts, drop_target_box, hue_to_color, panel_box,
-    primary_button, subtle_button, txt as text, with_tooltip, KcatsEmojiHighlighter, Palette,
-    EMOJI_FONT,
+    primary_button, subtle_button, txt as text, with_rich_tooltip, with_tooltip,
+    KcatsEmojiHighlighter, Palette, EMOJI_FONT,
 };
 use ui_tree::{render_ui_tree, UiAction};
 
-const KCATS_GLYPHS: &[(&str, &str)] = &[
-    ("🔳", "Empty list / false"),
-    ("📮", "Put into container"),
-    ("📤", "Take from pipe"),
-    ("▶️", "Apply / run quotation"),
-    ("🔀", "Swap top two"),
-    ("🗑️", "Drop ToS"),
-    ("🔍", "Lookup key"),
-    ("🚜", "Map"),
-    ("🛡️", "Dip / shield"),
-    ("⚖️", "Choose"),
-    ("🎒", "Pack"),
-    ("✅", "True"),
-    ("☯️", "Not"),
-];
+fn clamp_char_boundary(s: &str, byte_idx: usize) -> usize {
+    let mut i = byte_idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
 
-fn suggested_word_tooltip(sw: &SuggestedWord) -> String {
-    if let Some(doc) = sw
-        .doc
-        .as_deref()
-        .and_then(|d| d.lines().map(str::trim).find(|l| !l.is_empty()))
-    {
-        return format!("{} — {}", sw.word, doc);
+fn draft_before_cursor(editor: &text_editor::Content) -> String {
+    let (line_idx, col_bytes) = editor.cursor_position();
+    let mut out = String::new();
+    for i in 0..=line_idx {
+        let Some(line_str) = editor.line(i) else {
+            break;
+        };
+        if i < line_idx {
+            out.push_str(&line_str);
+            out.push('\n');
+        } else {
+            let safe = clamp_char_boundary(&line_str, col_bytes);
+            out.push_str(&line_str[..safe]);
+        }
     }
-    match sw.word.as_str() {
-        "▶️" => "▶️ — Apply / run quotation on ToS".to_string(),
-        "📮" => "📮 — Put ToS item into container #1".to_string(),
-        "🔀" => "🔀 — Swap top two stack items".to_string(),
-        "🗑️" => "🗑️ — Drop ToS item".to_string(),
-        "👥" => "👥 — Duplicate ToS item".to_string(),
-        other => format!("Run '{other}'"),
+    out
+}
+
+fn char_after_cursor(editor: &text_editor::Content) -> Option<char> {
+    let (line_idx, col_bytes) = editor.cursor_position();
+    let line_str = editor.line(line_idx)?;
+    let safe = clamp_char_boundary(&line_str, col_bytes);
+    line_str[safe..].chars().next()
+}
+
+fn build_word_rich_tooltip<'a>(sw: &'a SuggestedWord, dark: bool) -> Element<'a, Message> {
+    let p = Palette::for_theme(dark);
+    let is_pure_emoji = !sw.word.is_ascii() && !sw.word.chars().any(|c| c.is_ascii_alphanumeric());
+    let mut tip_col = column![row![
+        text(sw.word.as_str())
+            .size(if is_pure_emoji { 18 } else { 14 })
+            .font(if is_pure_emoji {
+                EMOJI_FONT
+            } else {
+                Font::MONOSPACE
+            })
+            .color(p.text_primary),
+        text(format!("[{}]", sw.module))
+            .size(11)
+            .font(Font::MONOSPACE)
+            .color(p.text_muted),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)]
+    .spacing(4);
+
+    if !sw.spec_summary.is_empty() {
+        tip_col = tip_col.push(
+            text(sw.spec_summary.as_str())
+                .size(12)
+                .font(Font::MONOSPACE)
+                .color(p.accent),
+        );
     }
+
+    if !sw.slot_checks.is_empty() {
+        let mut checks_col = column![].spacing(2);
+        for sc in &sw.slot_checks {
+            let actual = sc.actual_type.as_deref().unwrap_or("<empty>");
+            let param = sc
+                .param_name
+                .as_deref()
+                .map(|n| format!(" {n}"))
+                .unwrap_or_default();
+            let mark = if sc.matches { "✓" } else { "✗" };
+            checks_col = checks_col.push(
+                text(format!(
+                    "{mark} #{}: {actual}  vs  {}{param}",
+                    sc.slot_index, sc.expected_type
+                ))
+                .size(11)
+                .font(Font::MONOSPACE)
+                .color(if sc.matches { p.ok } else { p.danger }),
+            );
+        }
+        tip_col = tip_col.push(checks_col);
+    }
+
+    if let Some(ref doc) = sw.doc {
+        let trimmed = doc.trim();
+        if !trimmed.is_empty() {
+            tip_col = tip_col.push(text(trimmed).size(12).color(p.text_primary));
+        }
+    }
+
+    if !sw.examples.is_empty() {
+        let mut ex_col = column![text("Examples:")
+            .size(11)
+            .font(Font::MONOSPACE)
+            .color(p.text_muted)]
+        .spacing(2);
+        for ex in sw.examples.iter().take(3) {
+            let mut ex_row = row![text(format!("{}  =>  {}", ex.code, ex.expected))
+                .size(11)
+                .font(Font::MONOSPACE)
+                .color(p.text_primary)]
+            .spacing(6);
+            if let Some(ref desc) = ex.description {
+                ex_row = ex_row.push(text(format!("· {desc}")).size(11).color(p.text_muted));
+            }
+            ex_col = ex_col.push(ex_row);
+        }
+        tip_col = tip_col.push(ex_col);
+    }
+
+    tip_col.into()
+}
+
+fn render_word_chip<'a>(sw: &'a SuggestedWord, dark: bool) -> Element<'a, Message> {
+    let is_pure_emoji = !sw.word.chars().any(|c| c.is_ascii_alphanumeric());
+    let (btn_body, pad): (Element<'a, Message>, [u16; 2]) = if is_pure_emoji {
+        (
+            text(sw.word.as_str()).size(17).font(EMOJI_FONT).into(),
+            [4, 9],
+        )
+    } else {
+        (
+            text(sw.word.as_str())
+                .size(13)
+                .font(Font::MONOSPACE)
+                .into(),
+            [5, 10],
+        )
+    };
+    let btn = button(btn_body)
+        .padding(pad)
+        .style(subtle_button(dark, sw.is_primary, 7.0))
+        .on_press(Message::InsertWord(sw.word.clone()));
+    with_rich_tooltip(btn, build_word_rich_tooltip(sw, dark), dark)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,8 +228,20 @@ enum Message {
     PutTosInto(u32),
     SendSlotToWeave(u32),
     RunWord(String),
+    InsertWord(String),
+    ToggleWordsExpanded,
+    SelectWordModule(Option<String>),
     EditorAction(text_editor::Action),
-    InsertGlyph(String),
+    EditorOpenBracket,
+    EditorCloseBracket,
+    EditorBackspace,
+    AcceptSelectedCompletion,
+    AcceptCompletion(String),
+    CompletionNext,
+    CompletionPrev,
+    DismissCompletions,
+    HistoryPrev,
+    HistoryNext,
     LoadEditorText(String),
     RunEditor,
     ClearEditor,
@@ -194,6 +312,14 @@ struct SubverseDesktop {
     selected_slot: u32,
     inspected_tree: Option<UiTree>,
     suggested_words: Vec<SuggestedWord>,
+    word_modules: Vec<WordModuleCount>,
+    draft_projected_types: Vec<String>,
+    words_expanded: bool,
+    selected_word_module: Option<String>,
+    completions: Vec<WordCompletion>,
+    completion_index: usize,
+    history_cursor: Option<usize>,
+    history_stashed_draft: String,
     history: Vec<HistoryEntry>,
 
     // Interactive UI state
@@ -257,7 +383,10 @@ impl SubverseDesktop {
         } else {
             None
         };
-        let suggested_words = node.suggested_words("workspace".to_string());
+        let word_res = node.suggest_words_for_draft("workspace".to_string(), String::new());
+        let suggested_words = word_res.words;
+        let word_modules = word_res.modules;
+        let draft_projected_types = word_res.draft_projected_types;
         let history = node.command_history();
 
         // Build 3-pane IDE layout: Sidebar on left, Inspector over Workbench on right
@@ -295,6 +424,14 @@ impl SubverseDesktop {
             selected_slot: 0,
             inspected_tree,
             suggested_words,
+            word_modules,
+            draft_projected_types,
+            words_expanded: false,
+            selected_word_module: None,
+            completions: Vec::new(),
+            completion_index: 0,
+            history_cursor: None,
+            history_stashed_draft: String::new(),
             history,
             stack_edit_mode: false,
             show_workbench_inspector: true,
@@ -465,8 +602,72 @@ impl SubverseDesktop {
             }
             self.inspected_tree = self.node.inspect_slot(self.selected_slot);
         }
-        self.suggested_words = self.node.suggested_words(self.active_context_id());
+        self.refresh_draft_help();
         self.history = self.node.command_history();
+    }
+
+    fn refresh_draft_help(&mut self) {
+        let draft = draft_before_cursor(&self.editor);
+        let ctx = self.active_context_id();
+        let res = self.node.suggest_words_for_draft(ctx.clone(), draft.clone());
+        self.suggested_words = res.words;
+        self.word_modules = res.modules;
+        self.draft_projected_types = res.draft_projected_types;
+        if let Some(ref selected) = self.selected_word_module {
+            if !self.word_modules.iter().any(|m| &m.module == selected) {
+                self.selected_word_module = None;
+            }
+        }
+        let scan = subverse_core::word_help::tokenize_kcats_draft(&draft);
+        if !scan.in_string && !scan.in_comment && !scan.trailing_prefix.is_empty() {
+            self.completions =
+                self.node
+                    .complete_kcats_token(ctx, scan.trailing_prefix, draft);
+            if self.completion_index >= self.completions.len() {
+                self.completion_index = 0;
+            }
+        } else {
+            self.completions.clear();
+            self.completion_index = 0;
+        }
+    }
+
+    fn accept_completion_str(&mut self, replacement: String) {
+        let draft = draft_before_cursor(&self.editor);
+        let scan = subverse_core::word_help::tokenize_kcats_draft(&draft);
+        if !scan.trailing_prefix.is_empty() {
+            let target_len = draft.len().saturating_sub(scan.trailing_prefix.len());
+            let max_steps = scan.trailing_prefix.chars().count() + 4;
+            for _ in 0..max_steps {
+                if draft_before_cursor(&self.editor).len() <= target_len {
+                    break;
+                }
+                self.editor
+                    .perform(text_editor::Action::Edit(text_editor::Edit::Backspace));
+            }
+        }
+        self.editor
+            .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                Arc::new(format!("{replacement} ")),
+            )));
+        self.completions.clear();
+        self.completion_index = 0;
+        self.history_cursor = None;
+        self.refresh_draft_help();
+    }
+
+    fn unique_history_desc(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for entry in self.history.iter().rev() {
+            let trimmed = entry.kcats_source.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if out.last().map(String::as_str) != Some(trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
     }
 
     fn refresh_weaves(&mut self) {
@@ -666,15 +867,15 @@ impl SubverseDesktop {
                 self.active_provenance = None;
                 self.node.set_active_foreground_weave(None);
                 self.weave_items.clear();
-                self.suggested_words = self.node.suggested_words("workspace".to_string());
+                self.refresh_draft_help();
             }
 
             Message::SelectWeave(wid) => {
                 self.active_weave_id = Some(wid.clone());
                 self.active_provenance = self.node.contact_provenance(wid.clone());
-                self.node.set_active_foreground_weave(Some(wid.clone()));
-                self.weave_items = self.node.weave_items(wid.clone());
-                self.suggested_words = self.node.suggested_words(wid);
+                self.node.set_active_foreground_weave(Some(wid));
+                self.weave_items = self.node.weave_items(self.active_weave_id.clone().unwrap());
+                self.refresh_draft_help();
             }
 
             Message::ToggleWeaveAnonymous(anon) => {
@@ -839,19 +1040,177 @@ impl SubverseDesktop {
                 self.eval_code(code);
             }
 
-            Message::EditorAction(action) => {
-                self.editor.perform(action);
-            }
-
-            Message::InsertGlyph(glyph) => {
+            Message::InsertWord(word) => {
+                let draft = draft_before_cursor(&self.editor);
+                let needs_leading_space = !draft.is_empty()
+                    && !draft.ends_with(|c: char| c.is_whitespace() || c == '[');
+                let insertion = if needs_leading_space {
+                    format!(" {word} ")
+                } else {
+                    format!("{word} ")
+                };
                 self.editor
                     .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
-                        Arc::new(glyph),
+                        Arc::new(insertion),
                     )));
+                self.history_cursor = None;
+                self.refresh_draft_help();
+            }
+
+            Message::ToggleWordsExpanded => {
+                self.words_expanded = !self.words_expanded;
+            }
+
+            Message::SelectWordModule(module) => {
+                self.selected_word_module = module;
+            }
+
+            Message::EditorAction(action) => {
+                let is_edit = matches!(action, text_editor::Action::Edit(_));
+                self.editor.perform(action);
+                if is_edit {
+                    self.history_cursor = None;
+                }
+                self.refresh_draft_help();
+            }
+
+            Message::EditorOpenBracket => {
+                let draft = draft_before_cursor(&self.editor);
+                let scan = subverse_core::word_help::tokenize_kcats_draft(&draft);
+                if self.editor.selection().is_none() && !scan.in_string && !scan.in_comment {
+                    self.editor
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                            Arc::new("[]".to_string()),
+                        )));
+                    self.editor
+                        .perform(text_editor::Action::Move(text_editor::Motion::Left));
+                } else {
+                    self.editor
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Insert('[')));
+                }
+                self.history_cursor = None;
+                self.refresh_draft_help();
+            }
+
+            Message::EditorCloseBracket => {
+                let draft = draft_before_cursor(&self.editor);
+                let scan = subverse_core::word_help::tokenize_kcats_draft(&draft);
+                if self.editor.selection().is_none()
+                    && !scan.in_string
+                    && !scan.in_comment
+                    && char_after_cursor(&self.editor) == Some(']')
+                {
+                    self.editor
+                        .perform(text_editor::Action::Move(text_editor::Motion::Right));
+                } else {
+                    self.editor
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Insert(']')));
+                }
+                self.history_cursor = None;
+                self.refresh_draft_help();
+            }
+
+            Message::EditorBackspace => {
+                let draft = draft_before_cursor(&self.editor);
+                let scan = subverse_core::word_help::tokenize_kcats_draft(&draft);
+                if self.editor.selection().is_none()
+                    && !scan.in_string
+                    && !scan.in_comment
+                    && draft.ends_with('[')
+                    && char_after_cursor(&self.editor) == Some(']')
+                {
+                    self.editor
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Backspace));
+                    self.editor
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Delete));
+                } else {
+                    self.editor
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Backspace));
+                }
+                self.history_cursor = None;
+                self.refresh_draft_help();
+            }
+
+            Message::AcceptSelectedCompletion => {
+                if let Some(comp) = self.completions.get(self.completion_index).cloned() {
+                    self.accept_completion_str(comp.word);
+                }
+            }
+
+            Message::AcceptCompletion(word) => {
+                self.accept_completion_str(word);
+            }
+
+            Message::CompletionNext => {
+                if !self.completions.is_empty() {
+                    self.completion_index = (self.completion_index + 1) % self.completions.len();
+                }
+            }
+
+            Message::CompletionPrev => {
+                if !self.completions.is_empty() {
+                    self.completion_index = if self.completion_index == 0 {
+                        self.completions.len() - 1
+                    } else {
+                        self.completion_index - 1
+                    };
+                }
+            }
+
+            Message::DismissCompletions => {
+                self.completions.clear();
+                self.completion_index = 0;
+            }
+
+            Message::HistoryPrev => {
+                let entries = self.unique_history_desc();
+                if !entries.is_empty() {
+                    let next_idx = match self.history_cursor {
+                        None => {
+                            self.history_stashed_draft = self.editor.text();
+                            0
+                        }
+                        Some(idx) => (idx + 1).min(entries.len() - 1),
+                    };
+                    self.history_cursor = Some(next_idx);
+                    self.editor = text_editor::Content::with_text(&entries[next_idx]);
+                    self.editor.perform(text_editor::Action::Move(
+                        text_editor::Motion::DocumentEnd,
+                    ));
+                    self.refresh_draft_help();
+                }
+            }
+
+            Message::HistoryNext => {
+                if let Some(idx) = self.history_cursor {
+                    if idx == 0 {
+                        self.history_cursor = None;
+                        self.editor = text_editor::Content::with_text(&self.history_stashed_draft);
+                    } else {
+                        let entries = self.unique_history_desc();
+                        let next_idx = (idx - 1).min(entries.len().saturating_sub(1));
+                        if let Some(src) = entries.get(next_idx) {
+                            self.history_cursor = Some(next_idx);
+                            self.editor = text_editor::Content::with_text(src);
+                        } else {
+                            self.history_cursor = None;
+                            self.editor =
+                                text_editor::Content::with_text(&self.history_stashed_draft);
+                        }
+                    }
+                    self.editor.perform(text_editor::Action::Move(
+                        text_editor::Motion::DocumentEnd,
+                    ));
+                    self.refresh_draft_help();
+                }
             }
 
             Message::LoadEditorText(src) => {
                 self.editor = text_editor::Content::with_text(&src);
+                self.history_cursor = None;
+                self.completions.clear();
+                self.completion_index = 0;
+                self.refresh_draft_help();
             }
 
             Message::RunEditor => {
@@ -859,12 +1218,20 @@ impl SubverseDesktop {
                 if !code.trim().is_empty() {
                     self.eval_code(code);
                     self.editor = text_editor::Content::new();
+                    self.history_cursor = None;
+                    self.completions.clear();
+                    self.completion_index = 0;
+                    self.refresh_draft_help();
                 }
             }
 
             Message::ClearEditor => {
                 self.editor = text_editor::Content::new();
                 self.last_error = None;
+                self.history_cursor = None;
+                self.completions.clear();
+                self.completion_index = 0;
+                self.refresh_draft_help();
             }
 
             Message::DismissError => {
@@ -920,8 +1287,28 @@ impl SubverseDesktop {
                     self.selected_slot = 0;
                     self.refresh_stack_and_suggestions();
                 }
+                UiAction::DrillDown {
+                    kcats_expr,
+                    item_handle,
+                } => {
+                    if self.selected_slot == 0 {
+                        if let Some(expr) = kcats_expr {
+                            self.eval_code(expr);
+                            return Task::none();
+                        }
+                    }
+                    if let Some(handle) = item_handle {
+                        self.node.tap_item_handle(handle);
+                        self.selected_slot = 0;
+                        self.refresh_stack_and_suggestions();
+                    }
+                }
                 UiAction::LoadSnippet(code) => {
                     self.editor = text_editor::Content::with_text(&code);
+                    self.history_cursor = None;
+                    self.completions.clear();
+                    self.completion_index = 0;
+                    self.refresh_draft_help();
                 }
                 UiAction::PayInvoice(inv_id) => {
                     if let Some(ref wid) = self.active_weave_id.clone() {
@@ -2901,85 +3288,129 @@ impl SubverseDesktop {
                 .into()
         };
 
-        // 2. Spec-driven Suggested Words strip
-        let mut words_row = row![text("[spec]:")
-            .size(11)
-            .font(Font::MONOSPACE)
-            .color(p.text_muted)]
-        .spacing(6)
-        .align_y(Alignment::Center);
+        // 2. Spec-driven Suggested Words strip + Expandable Module Browser + REPL controls
+        let mut col = column![stack_header, stack_strip_el].spacing(6);
 
-        for sw in &self.suggested_words {
-            let is_pure_emoji = !sw.label.chars().any(|c| c.is_ascii_alphanumeric());
-            let (btn_body, pad): (Element<'_, Message>, [u16; 2]) = if is_pure_emoji {
-                (
-                    text(sw.label.as_str()).size(17).font(EMOJI_FONT).into(),
-                    [4, 9],
-                )
-            } else if let Some((icon, rest)) =
-                sw.label.split_once(' ').filter(|(ic, _)| !ic.is_ascii())
-            {
-                (
-                    row![
-                        text(icon).size(16).font(EMOJI_FONT),
-                        text(rest).size(13).font(Font::MONOSPACE),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center)
-                    .into(),
-                    [5, 10],
-                )
+        let clear_btn = button(text("Clear").size(12))
+            .padding([4, 10])
+            .style(subtle_button(dark, false, 6.0))
+            .on_press(Message::ClearEditor);
+        let eval_btn = button(text("▶ Eval (Ctrl+Enter)").size(12))
+            .padding([4, 12])
+            .style(primary_button(dark, 6.0))
+            .on_press(Message::RunEditor);
+
+        if !self.words_expanded {
+            let mut words_row = row![text("[spec]:")
+                .size(11)
+                .font(Font::MONOSPACE)
+                .color(p.text_muted)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+            for sw in self.suggested_words.iter().take(14) {
+                words_row = words_row.push(render_word_chip(sw, dark));
+            }
+            let words_scroll = scrollable(words_row)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::default(),
+                ))
+                .width(Length::Fill);
+
+            let total_words = self.suggested_words.len();
+            let toggle_label = if total_words > 14 {
+                format!("… (+{})", total_words - 14)
             } else {
-                (
-                    text(sw.label.as_str())
-                        .size(13)
-                        .font(Font::MONOSPACE)
-                        .into(),
-                    [5, 10],
-                )
+                format!("Browse ({total_words})")
             };
-
-            let btn = button(btn_body)
-                .padding(pad)
-                .style(subtle_button(dark, sw.is_primary, 7.0))
-                .on_press(Message::RunWord(sw.word.clone()));
-            words_row = words_row.push(with_tooltip(btn, suggested_word_tooltip(sw), dark));
-        }
-        let words_scroll = scrollable(words_row).direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::default(),
-        ));
-
-        // 3. Quick kcats Glyph Bar + Editor Controls
-        let mut glyph_buttons = row![].spacing(6).align_y(Alignment::Center);
-        for (glyph, tip) in KCATS_GLYPHS {
-            let btn = button(text(*glyph).size(18).font(EMOJI_FONT))
-                .padding([5, 9])
-                .style(subtle_button(dark, false, 7.0))
-                .on_press(Message::InsertGlyph((*glyph).to_string()));
-            glyph_buttons = glyph_buttons.push(with_tooltip(btn, format!("{glyph}  {tip}"), dark));
-        }
-        let glyph_scroll = scrollable(glyph_buttons)
-            .direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::default(),
-            ))
-            .width(Length::Fill);
-
-        let glyph_bar = row![
-            glyph_scroll,
-            button(text("Clear").size(12))
-                .padding([4, 10])
+            let expand_btn = button(text(toggle_label).size(11).font(Font::MONOSPACE))
+                .padding([4, 9])
                 .style(subtle_button(dark, false, 6.0))
-                .on_press(Message::ClearEditor),
-            button(text("▶ Eval (Ctrl+Enter)").size(12))
-                .padding([4, 12])
-                .style(primary_button(dark, 6.0))
-                .on_press(Message::RunEditor),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+                .on_press(Message::ToggleWordsExpanded);
 
-        // 4. Error banner (if any)
-        let mut col = column![stack_header, stack_strip_el, words_scroll, glyph_bar].spacing(6);
+            col = col.push(
+                row![words_scroll, expand_btn, clear_btn, eval_btn]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+            );
+        } else {
+            let total_words = self.suggested_words.len();
+            let mut mod_row = row![
+                text("[spec]:")
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(p.text_muted),
+                button(text(format!("All ({total_words})")).size(11).font(Font::MONOSPACE))
+                    .padding([3, 8])
+                    .style(subtle_button(dark, self.selected_word_module.is_none(), 6.0))
+                    .on_press(Message::SelectWordModule(None)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+            for mc in &self.word_modules {
+                let active = self.selected_word_module.as_deref() == Some(mc.module.as_str());
+                mod_row = mod_row.push(
+                    button(
+                        text(format!("{} ({})", mc.module, mc.count))
+                            .size(11)
+                            .font(Font::MONOSPACE),
+                    )
+                    .padding([3, 8])
+                    .style(subtle_button(dark, active, 6.0))
+                    .on_press(Message::SelectWordModule(Some(mc.module.clone()))),
+                );
+            }
+
+            let mod_scroll = scrollable(mod_row)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::default(),
+                ))
+                .width(Length::Fill);
+
+            let collapse_btn = button(text("Collapse").size(11).font(Font::MONOSPACE))
+                .padding([4, 9])
+                .style(subtle_button(dark, true, 6.0))
+                .on_press(Message::ToggleWordsExpanded);
+
+            col = col.push(
+                row![mod_scroll, collapse_btn, clear_btn, eval_btn]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+            );
+
+            let filtered_chips: Vec<Element<'_, Message>> = self
+                .suggested_words
+                .iter()
+                .filter(|sw| {
+                    self.selected_word_module
+                        .as_ref()
+                        .is_none_or(|m| &sw.module == m)
+                })
+                .map(|sw| render_word_chip(sw, dark))
+                .collect();
+
+            let grid_box = container(
+                scrollable(
+                    container(
+                        Row::with_children(filtered_chips)
+                            .spacing(6)
+                            .align_y(Alignment::Center)
+                            .wrap(),
+                    )
+                    .padding([4, 2])
+                    .width(Length::Fill),
+                )
+                .height(Length::Fixed(156.0)),
+            )
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(card_box(dark, false, 8.0));
+
+            col = col.push(grid_box);
+        }
+
+        // 3. Error banner (if any)
         if let Some(ref err) = self.last_error {
             col = col.push(
                 container(
@@ -3003,10 +3434,108 @@ impl SubverseDesktop {
             );
         }
 
-        // 5. Multi-line cosmic-text kcats code editor (larger font + color-emoji highlighter)
+        // 4. Inline Completion Strip (canonical + English alias match + shuffle/coercion bridges)
+        if !self.completions.is_empty() {
+            let mut comp_row = row![text("Tab ↹")
+                .size(11)
+                .font(Font::MONOSPACE)
+                .color(p.text_muted)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+            for (idx, c) in self.completions.iter().take(8).enumerate() {
+                let is_sel = idx == self.completion_index;
+                let is_pure_emoji = !c.word.chars().any(|ch| ch.is_ascii_alphanumeric());
+                let mut chip_row = row![text(c.word.as_str())
+                    .size(if is_pure_emoji { 16 } else { 13 })
+                    .font(if is_pure_emoji {
+                        EMOJI_FONT
+                    } else {
+                        Font::MONOSPACE
+                    })
+                    .color(p.text_primary)]
+                .spacing(5)
+                .align_y(Alignment::Center);
+
+                if let Some(ref alias) = c.matched_alias {
+                    chip_row = chip_row.push(
+                        text(format!("· {alias}"))
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                            .color(p.text_muted),
+                    );
+                }
+                if !c.spec_summary.is_empty() {
+                    chip_row = chip_row.push(
+                        text(c.spec_summary.as_str())
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                            .color(p.text_muted),
+                    );
+                }
+                chip_row = chip_row.push(
+                    text(if c.fits_stack { "✓" } else { "⚠" })
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(if c.fits_stack { p.ok } else { p.warn }),
+                );
+
+                comp_row = comp_row.push(
+                    button(chip_row)
+                        .padding([4, 8])
+                        .style(subtle_button(dark, is_sel, 6.0))
+                        .on_press(Message::AcceptCompletion(c.word.clone())),
+                );
+            }
+
+            let mut comp_col = column![scrollable(comp_row).direction(
+                scrollable::Direction::Horizontal(scrollable::Scrollbar::default()),
+            )]
+            .spacing(4);
+
+            if let Some(sel) = self.completions.get(self.completion_index) {
+                if !sel.fits_stack && !sel.bridges.is_empty() {
+                    let mut bridge_row = row![text("Bridge:")
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.warn)]
+                    .spacing(6)
+                    .align_y(Alignment::Center);
+
+                    for b in &sel.bridges {
+                        let btn = button(
+                            text(b.code.as_str())
+                                .size(12)
+                                .font(Font::MONOSPACE)
+                                .color(p.accent),
+                        )
+                        .padding([3, 8])
+                        .style(subtle_button(dark, false, 6.0))
+                        .on_press(Message::AcceptCompletion(b.code.clone()));
+                        bridge_row = bridge_row.push(with_tooltip(btn, b.explanation.as_str(), dark));
+                    }
+                    comp_col = comp_col.push(scrollable(bridge_row).direction(
+                        scrollable::Direction::Horizontal(scrollable::Scrollbar::default()),
+                    ));
+                }
+            }
+
+            col = col.push(
+                container(comp_col)
+                    .padding([5, 8])
+                    .width(Length::Fill)
+                    .style(card_box(dark, false, 8.0)),
+            );
+        }
+
+        // 5. Multi-line cosmic-text kcats code editor (Ctrl+Enter runs; right-click opens browser; Tab completes)
+        let has_completions = !self.completions.is_empty();
+        let can_cycle_history = !has_completions
+            && (self.history_cursor.is_some() || self.editor.text().trim().is_empty());
+
         let code_editor = text_editor(&self.editor)
             .placeholder(
-                "Write kcats expressions or quotations here… (Ctrl+Enter to evaluate on live stack)",
+                "Write kcats expressions or quotations here… (Ctrl+Enter eval, Tab complete, right-click words)",
             )
             .font(Font::MONOSPACE)
             .size(18)
@@ -3022,16 +3551,66 @@ impl SubverseDesktop {
                     highlighter::Format::default()
                 }
             })
-            .key_binding(|key_press| {
+            .key_binding(move |key_press| {
+                if key_press.status != text_editor::Status::Focused {
+                    return text_editor::Binding::from_key_press(key_press);
+                }
                 if key_press.key == keyboard::Key::Named(keyboard::key::Named::Enter)
                     && key_press.modifiers.command()
                 {
                     return Some(text_editor::Binding::Custom(Message::RunEditor));
                 }
+                if has_completions {
+                    match key_press.key.as_ref() {
+                        keyboard::Key::Named(keyboard::key::Named::Tab) => {
+                            return Some(text_editor::Binding::Custom(
+                                Message::AcceptSelectedCompletion,
+                            ));
+                        }
+                        keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
+                            return Some(text_editor::Binding::Custom(Message::CompletionNext));
+                        }
+                        keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
+                            return Some(text_editor::Binding::Custom(Message::CompletionPrev));
+                        }
+                        keyboard::Key::Named(keyboard::key::Named::Escape) => {
+                            return Some(text_editor::Binding::Custom(
+                                Message::DismissCompletions,
+                            ));
+                        }
+                        _ => {}
+                    }
+                } else if can_cycle_history {
+                    match key_press.key.as_ref() {
+                        keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
+                            return Some(text_editor::Binding::Custom(Message::HistoryPrev));
+                        }
+                        keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
+                            return Some(text_editor::Binding::Custom(Message::HistoryNext));
+                        }
+                        _ => {}
+                    }
+                }
+                if !key_press.modifiers.command() {
+                    if key_press.text.as_deref() == Some("[") {
+                        return Some(text_editor::Binding::Custom(Message::EditorOpenBracket));
+                    }
+                    if key_press.text.as_deref() == Some("]") {
+                        return Some(text_editor::Binding::Custom(Message::EditorCloseBracket));
+                    }
+                    if !key_press.modifiers.alt()
+                        && matches!(
+                            key_press.key.as_ref(),
+                            keyboard::Key::Named(keyboard::key::Named::Backspace)
+                        )
+                    {
+                        return Some(text_editor::Binding::Custom(Message::EditorBackspace));
+                    }
+                }
                 text_editor::Binding::from_key_press(key_press)
             });
 
-        col = col.push(code_editor);
+        col = col.push(mouse_area(code_editor).on_right_press(Message::ToggleWordsExpanded));
 
         let workbench_main = container(col.height(Length::Fill))
             .padding(10)
@@ -3208,8 +3787,11 @@ mod tests {
             );
         }
 
-        let mut glyphs_to_test: Vec<&str> = KCATS_GLYPHS.iter().map(|(g, _)| *g).collect();
-        glyphs_to_test.extend(["🗑️", "👥", "🎤", "🖼️", "📍", "☑", "▶"]);
+        const TEST_GLYPHS: &[&str] = &[
+            "🔳", "📮", "📤", "▶️", "🔀", "🗑️", "🔍", "🚜", "🛡️", "⚖️", "🎒", "✅", "☯️",
+            "👥", "🎤", "🖼️", "📍", "☑", "▶",
+        ];
+        let glyphs_to_test: Vec<&str> = TEST_GLYPHS.to_vec();
 
         let mut swash_cache = cosmic_text::SwashCache::new();
         for glyph in &glyphs_to_test {
@@ -3516,6 +4098,146 @@ mod tests {
             let _ = app.view();
             let _ = app.update(Message::Onboarding(OnboardingAction::CloseUpgradeModal));
             assert!(!app.onboarding.upgrade_modal_open);
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn utf8_draft_slice_balanced_brackets_and_insert_word() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_ide_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        assert_eq!(clamp_char_boundary("🔍+", 0), 0);
+        assert_eq!(clamp_char_boundary("🔍+", 1), 0);
+        assert_eq!(clamp_char_boundary("🔍+", 4), 4);
+        assert_eq!(clamp_char_boundary("🔍+", 99), 5);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+
+            // `InsertWord` inserts canonical word with trailing space and NEVER auto-evaluates
+            let _ = app.update(Message::InsertWord("dictionary".to_string()));
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "dictionary ");
+            assert!(app.stack.is_empty(), "InsertWord must not evaluate onto stack");
+
+            let _ = app.update(Message::InsertWord("🔍".to_string()));
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "dictionary 🔍 ");
+            assert!(app.stack.is_empty());
+
+            // `draft_before_cursor` handles multi-byte emoji safely
+            assert_eq!(draft_before_cursor(&app.editor), "dictionary 🔍 ");
+
+            // Balanced `[` / `]` / `Backspace` outside strings
+            let _ = app.update(Message::ClearEditor);
+            let _ = app.update(Message::EditorOpenBracket);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "[]");
+            assert_eq!(draft_before_cursor(&app.editor), "[");
+            assert_eq!(char_after_cursor(&app.editor), Some(']'));
+
+            // Typing `]` over existing closing `]` skips right
+            let _ = app.update(Message::EditorCloseBracket);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "[]");
+            assert_eq!(draft_before_cursor(&app.editor), "[]");
+
+            // Inside `[]`, Backspace deletes the empty pair together
+            let _ = app.update(Message::ClearEditor);
+            let _ = app.update(Message::EditorOpenBracket);
+            let _ = app.update(Message::EditorBackspace);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "");
+
+            // Inside string literal `"..."` or `;;` comment, `[` does NOT auto-pair
+            let _ = app.update(Message::LoadEditorText("\"".to_string()));
+            app.editor.perform(text_editor::Action::Move(
+                text_editor::Motion::DocumentEnd,
+            ));
+            let _ = app.update(Message::EditorOpenBracket);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "\"[");
+
+            let _ = app.update(Message::LoadEditorText(";; ".to_string()));
+            app.editor.perform(text_editor::Action::Move(
+                text_editor::Motion::DocumentEnd,
+            ));
+            let _ = app.update(Message::EditorOpenBracket);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), ";; [");
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn desktop_completion_alias_multibyte_replacement_and_repl_history() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_comp_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+
+            // Type `[1 2] map` character-by-character or via Paste and inspect completions
+            let _ = app.update(Message::LoadEditorText("[1 2] map".to_string()));
+            app.editor.perform(text_editor::Action::Move(
+                text_editor::Motion::DocumentEnd,
+            ));
+            app.refresh_draft_help();
+            assert!(
+                app.completions
+                    .iter()
+                    .any(|c| c.word == "🚜" && c.matched_alias.as_deref() == Some("map")),
+                "expected `map` completion to surface `🚜` with matched_alias"
+            );
+            let idx = app
+                .completions
+                .iter()
+                .position(|c| c.word == "🚜")
+                .unwrap();
+            app.completion_index = idx;
+            let _ = app.update(Message::AcceptSelectedCompletion);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "[1 2] 🚜 ");
+            assert!(app.completions.is_empty());
+
+            // Multi-byte emoji prefix replacement: `🔍` prefix -> `"🔍"` / `accept_completion_str`
+            let _ = app.update(Message::LoadEditorText("1 🔍".to_string()));
+            app.editor.perform(text_editor::Action::Move(
+                text_editor::Motion::DocumentEnd,
+            ));
+            let _ = app.update(Message::AcceptCompletion("➕".to_string()));
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "1 ➕ ");
+
+            // Expanded module filter & right-click toggle + view render smoke check
+            let _ = app.update(Message::ToggleWordsExpanded);
+            assert!(app.words_expanded);
+            let _ = app.view();
+            let _ = app.update(Message::ToggleWordsExpanded);
+            assert!(!app.words_expanded);
+
+            // REPL history cycling (`HistoryPrev` / `HistoryNext` + stashed draft restoration)
+            let _ = app.update(Message::RunWord("1".to_string()));
+            let _ = app.update(Message::RunWord("2 +".to_string()));
+            let _ = app.update(Message::LoadEditorText("in-progress".to_string()));
+            app.editor.perform(text_editor::Action::Move(
+                text_editor::Motion::DocumentEnd,
+            ));
+
+            let _ = app.update(Message::HistoryPrev);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "2 +");
+            let _ = app.update(Message::HistoryPrev);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "1");
+            let _ = app.update(Message::HistoryNext);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "2 +");
+            let _ = app.update(Message::HistoryNext);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "in-progress");
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

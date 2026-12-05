@@ -1,6 +1,6 @@
 use crate::theme::{
-    card_box, chip_box, message_bubble_box, primary_button, subtle_button, txt as text,
-    with_tooltip, Palette, EMOJI_FONT,
+    card_box, chip_box, hue_to_color, message_bubble_box, primary_button, subtle_button,
+    txt as text, with_tooltip, Palette, EMOJI_FONT,
 };
 use iced::widget::{button, column, container, horizontal_space, image, row, scrollable};
 use iced::{Alignment, ContentFit, Element, Font, Length};
@@ -56,6 +56,10 @@ pub fn cached_image_for_bytes(bytes: &[u8]) -> Option<(image::Handle, (u32, u32)
 #[derive(Debug, Clone)]
 pub enum UiAction {
     TapHandle(String),
+    DrillDown {
+        kcats_expr: Option<String>,
+        item_handle: Option<String>,
+    },
     LoadSnippet(String),
     PayInvoice(String),
     SetCollectionMode { node_id: u32, mode: CollectionMode },
@@ -714,11 +718,196 @@ fn render_ui_node<'a>(
                 .into()
         }
 
+        UiKind::KeyValueCard {
+            type_label,
+            type_hue,
+            subtitle,
+            is_error,
+            rows,
+            truncated_count,
+        } => {
+            let badge_color = if *is_error {
+                p.danger
+            } else {
+                hue_to_color(*type_hue, dark)
+            };
+            let mut header_left = row![
+                container(
+                    text(type_label)
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(badge_color),
+                )
+                .padding([2, 8])
+                .style(chip_box(dark, 6.0)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if let Some(sub) = subtitle {
+                header_left = header_left.push(
+                    text(sub)
+                        .size(13)
+                        .color(if *is_error { p.danger } else { p.text_primary }),
+                );
+            }
+
+            let mut header = row![header_left, horizontal_space()]
+                .spacing(8)
+                .align_y(Alignment::Center);
+            if let Some(ref h) = node.item_handle {
+                header = header.push(plus_stack_button(
+                    h,
+                    node.on_stack,
+                    node.sealed_in_tos_stream,
+                    dark,
+                ));
+            }
+
+            let mut body_rows = column![].spacing(6).width(Length::Fill);
+            for r in rows {
+                let Some(val_node) = tree.nodes.get(r.value_node as usize) else {
+                    continue;
+                };
+                let is_pure_emoji_key =
+                    !r.key.is_ascii() && !r.key.chars().any(|c| c.is_ascii_alphanumeric());
+                let key_text = text(&r.key)
+                    .size(if is_pure_emoji_key { 15 } else { 12 })
+                    .font(if is_pure_emoji_key {
+                        EMOJI_FONT
+                    } else {
+                        Font::MONOSPACE
+                    })
+                    .color(p.text_muted);
+                let key_cell = container(key_text).width(Length::Fixed(116.0));
+
+                let val_el = render_ui_node(tree, val_node, mode_overrides, dark, false);
+                let is_compact_val = matches!(
+                    val_node.kind,
+                    UiKind::DrilldownRef { .. }
+                        | UiKind::Text { .. }
+                        | UiKind::Number { .. }
+                        | UiKind::Bool { .. }
+                        | UiKind::BytesView { .. }
+                );
+                let val_col: Element<'a, UiAction> = if let Some(ref hint) = r.preview_hint {
+                    if is_compact_val {
+                        row![
+                            val_el,
+                            text(hint).size(11).color(p.text_muted).width(Length::Fill),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill)
+                        .into()
+                    } else {
+                        column![val_el, text(hint).size(11).color(p.text_muted)]
+                            .spacing(3)
+                            .width(Length::Fill)
+                            .into()
+                    }
+                } else {
+                    container(val_el).width(Length::Fill).into()
+                };
+
+                body_rows = body_rows.push(
+                    row![key_cell, val_col]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
+                );
+            }
+
+            if *truncated_count > 0 {
+                body_rows = body_rows.push(
+                    text(format!("… +{truncated_count} more entries"))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_muted),
+                );
+            }
+
+            let card_col = column![header, body_rows].spacing(8).width(Length::Fill);
+            container(card_col)
+                .padding(10)
+                .width(Length::Fill)
+                .style(card_box(dark, highlighted, 10.0))
+                .into()
+        }
+
+        UiKind::DrilldownRef {
+            type_name,
+            type_hue,
+            summary,
+            drill_kcats,
+        } => {
+            let tag_color = hue_to_color(*type_hue, dark);
+            let pill = button(
+                row![
+                    text(format!("[{type_name}]"))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(tag_color),
+                    text(summary).size(12).color(p.text_primary),
+                    text("↗").size(12).color(p.accent),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([3, 8])
+            .style(subtle_button(dark, false, 6.0))
+            .on_press(UiAction::DrillDown {
+                kcats_expr: drill_kcats.clone(),
+                item_handle: node.item_handle.clone(),
+            });
+
+            let tip = match drill_kcats {
+                Some(expr) => format!("Push onto stack: {expr}"),
+                None => "Push onto stack".to_string(),
+            };
+            with_tooltip(pill, tip, dark)
+        }
+
+        UiKind::BytesView { byte_len, preview } => {
+            let mut r = row![
+                container(
+                    text(format_bytes(*byte_len))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.accent),
+                )
+                .padding([2, 7])
+                .style(chip_box(dark, 6.0)),
+                text(preview)
+                    .size(12)
+                    .font(Font::MONOSPACE)
+                    .color(p.text_primary)
+                    .width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if let Some(ref h) = node.item_handle {
+                r = r.push(plus_stack_button(
+                    h,
+                    node.on_stack,
+                    node.sealed_in_tos_stream,
+                    dark,
+                ));
+            }
+            container(r)
+                .padding([5, 8])
+                .width(Length::Fill)
+                .style(chip_box(dark, 6.0))
+                .into()
+        }
+
         UiKind::CollectionView {
             default_mode,
             supports_table,
             table_columns,
             items,
+            is_set,
+            truncated_count,
         } => {
             let active_mode = mode_overrides
                 .get(&node.id)
@@ -727,52 +916,59 @@ fn render_ui_node<'a>(
 
             let mut outer = column![].spacing(8).width(Length::Fill);
 
-            if items.len() >= 2 {
+            if items.len() >= 2 || *is_set || *truncated_count > 0 {
                 let mut mode_bar = row![].spacing(6).align_y(Alignment::Center);
-                mode_bar = mode_bar.push(
-                    button(text("List").size(11))
-                        .padding([3, 9])
-                        .style(subtle_button(
-                            dark,
-                            active_mode == CollectionMode::List,
-                            6.0,
-                        ))
-                        .on_press(UiAction::SetCollectionMode {
-                            node_id: node.id,
-                            mode: CollectionMode::List,
-                        }),
-                );
-                mode_bar = mode_bar.push(
-                    button(text("Grid").size(11))
-                        .padding([3, 9])
-                        .style(subtle_button(
-                            dark,
-                            active_mode == CollectionMode::Grid,
-                            6.0,
-                        ))
-                        .on_press(UiAction::SetCollectionMode {
-                            node_id: node.id,
-                            mode: CollectionMode::Grid,
-                        }),
-                );
-                if *supports_table {
+                if items.len() >= 2 {
                     mode_bar = mode_bar.push(
-                        button(text("Table").size(11))
+                        button(text("List").size(11))
                             .padding([3, 9])
                             .style(subtle_button(
                                 dark,
-                                active_mode == CollectionMode::Table,
+                                active_mode == CollectionMode::List,
                                 6.0,
                             ))
                             .on_press(UiAction::SetCollectionMode {
                                 node_id: node.id,
-                                mode: CollectionMode::Table,
+                                mode: CollectionMode::List,
                             }),
                     );
+                    mode_bar = mode_bar.push(
+                        button(text("Grid").size(11))
+                            .padding([3, 9])
+                            .style(subtle_button(
+                                dark,
+                                active_mode == CollectionMode::Grid,
+                                6.0,
+                            ))
+                            .on_press(UiAction::SetCollectionMode {
+                                node_id: node.id,
+                                mode: CollectionMode::Grid,
+                            }),
+                    );
+                    if *supports_table {
+                        mode_bar = mode_bar.push(
+                            button(text("Table").size(11))
+                                .padding([3, 9])
+                                .style(subtle_button(
+                                    dark,
+                                    active_mode == CollectionMode::Table,
+                                    6.0,
+                                ))
+                                .on_press(UiAction::SetCollectionMode {
+                                    node_id: node.id,
+                                    mode: CollectionMode::Table,
+                                }),
+                        );
+                    }
                 }
 
+                let count_label = if *is_set {
+                    format!("Set · {} items", items.len())
+                } else {
+                    format!("{} items", items.len())
+                };
                 let mut top = row![
-                    text(format!("{} items", items.len()))
+                    text(count_label)
                         .size(12)
                         .font(Font::MONOSPACE)
                         .color(p.text_muted),
@@ -824,27 +1020,56 @@ fn render_ui_node<'a>(
                 _ => {
                     if items.is_empty() {
                         outer = outer.push(
-                            text("Empty list 🔳")
-                                .size(13)
-                                .font(Font::MONOSPACE)
-                                .color(p.text_muted),
+                            text(if *is_set {
+                                "Empty set"
+                            } else {
+                                "Empty list 🔳"
+                            })
+                            .size(13)
+                            .font(Font::MONOSPACE)
+                            .color(p.text_muted),
                         );
                     } else {
                         let mut list_col = column![].spacing(6);
-                        for child_id in items {
+                        for (idx, child_id) in items.iter().enumerate() {
                             if let Some(child_node) = tree.nodes.get(*child_id as usize) {
-                                list_col = list_col.push(render_ui_node(
+                                let child_el = render_ui_node(
                                     tree,
                                     child_node,
                                     mode_overrides,
                                     dark,
                                     false,
-                                ));
+                                );
+                                if *is_set {
+                                    list_col = list_col.push(child_el);
+                                } else {
+                                    list_col = list_col.push(
+                                        row![
+                                            text(format!("[{idx}]"))
+                                                .size(11)
+                                                .font(Font::MONOSPACE)
+                                                .color(p.text_muted)
+                                                .width(Length::Fixed(38.0)),
+                                            container(child_el).width(Length::Fill),
+                                        ]
+                                        .spacing(6)
+                                        .align_y(Alignment::Center),
+                                    );
+                                }
                             }
                         }
                         outer = outer.push(list_col);
                     }
                 }
+            }
+
+            if *truncated_count > 0 {
+                outer = outer.push(
+                    text(format!("… +{truncated_count} more items"))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_muted),
+                );
             }
 
             outer.into()
