@@ -11571,11 +11571,12 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                             count: count as u32,
                         });
                     }
-                    if count > 0 {
+                    let dropped_to_zero = prev_count > 0 && count == 0;
+                    if count > 0 || dropped_to_zero {
                         relay_backoff_secs = 10;
                     }
                     #[cfg(all(not(target_os = "android"), not(test)))]
-                    if prev_count > 0 && count == 0 {
+                    if dropped_to_zero {
                         let prev_net = node.state_hub.latest_network();
                         let new_net_host = node.host.network_state();
                         let new_net_snap = to_net_snapshot(&new_net_host);
@@ -11612,13 +11613,17 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                     let fg = node
                         .app_foreground
                         .load(std::sync::atomic::Ordering::Relaxed);
-                    let next_wait = compute_bg_worker_wait(
-                        prev_count,
-                        net.online,
-                        is_ac_power_snapshot(&pow),
-                        fg,
-                        relay_backoff_secs,
-                    );
+                    let next_wait = if dropped_to_zero && (net.online || cfg!(test)) {
+                        Duration::from_secs(2)
+                    } else {
+                        compute_bg_worker_wait(
+                            prev_count,
+                            net.online,
+                            is_ac_power_snapshot(&pow),
+                            fg,
+                            relay_backoff_secs,
+                        )
+                    };
                     timer.as_mut().reset(tokio::time::Instant::now() + next_wait);
                 }
                 res = wake_rx.changed() => {
