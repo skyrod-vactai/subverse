@@ -1357,7 +1357,6 @@ impl SubverseDesktop {
                         ProfileFieldKind::Email => "Email",
                         ProfileFieldKind::Organization => "Organization",
                         ProfileFieldKind::Address => "Address",
-                        ProfileFieldKind::Note => "Note",
                     };
                     self.onboarding.profile_fields.push(ProfileFieldItem {
                         kind,

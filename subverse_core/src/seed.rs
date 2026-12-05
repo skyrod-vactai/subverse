@@ -113,10 +113,6 @@ impl EntropyCollector {
         self.event_count
     }
 
-    pub fn progress_fraction(&self) -> f32 {
-        (self.event_count as f32 / MIN_USER_ENTROPY_EVENTS as f32).clamp(0.0, 1.0)
-    }
-
     pub fn is_ready(&self) -> bool {
         self.event_count >= MIN_USER_ENTROPY_EVENTS
     }

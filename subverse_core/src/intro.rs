@@ -503,11 +503,6 @@ pub fn checked_fields_to_vcard(display_name: &str, bio: &str, fields: &[ProfileF
                 let country = segs.get(4).copied().unwrap_or("");
                 lines.push(format!("ADR:;;{street};{city};{state};{zip};{country}"));
             }
-            ProfileFieldKind::Note => {
-                if bio.trim().is_empty() {
-                    lines.push(format!("NOTE:{}", v.replace('\n', "\\n")));
-                }
-            }
         }
     }
     lines.push("END:VCARD".to_string());

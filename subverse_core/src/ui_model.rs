@@ -314,7 +314,6 @@ pub enum ProfileFieldKind {
     Email,
     Organization,
     Address,
-    Note,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -401,9 +400,6 @@ pub enum PairDeviceStage {
         session_id: String,
         qr_payload: String,
         expires_at_ms: i64,
-    },
-    Connecting {
-        session_id: String,
     },
     Confirming {
         session_id: String,

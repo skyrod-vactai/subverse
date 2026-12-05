@@ -1415,20 +1415,6 @@ pub fn suggest_words_from_specs(env: &Environment, weave_id: &str) -> Vec<Sugges
             }
         }
 
-        if w_str == "checkout" {
-            if weave_id != "shoes" {
-                continue;
-            }
-            // Must be an actual non-empty List of items on ToS (not an association or Program)
-            let is_plain_list = match stack_vec.first() {
-                Some(Item::List(l)) => !l.is_empty() && extract_assoc_entries(&stack_vec[0]).is_none(),
-                _ => false,
-            };
-            if !is_plain_list {
-                continue;
-            }
-        }
-
         if w_str == "new-stream" {
             // Surface `new-stream` when ToS is a stream title String or a metadata Association
             let looks_like_meta = match stack_vec.first() {
@@ -1493,7 +1479,7 @@ pub fn suggest_words_from_specs(env: &Environment, weave_id: &str) -> Vec<Sugges
 
         let is_primary = matches!(
             w_str,
-            "▶️" | "halt" | "📮" | "introduce" | "checkout" | "new-stream" | "new-weave"
+            "▶️" | "halt" | "📮" | "introduce" | "new-stream" | "new-weave"
         ) || (w_str == "photos" && stack_vec.is_empty());
 
         out.push(SuggestedWord {
@@ -1506,7 +1492,7 @@ pub fn suggest_words_from_specs(env: &Environment, weave_id: &str) -> Vec<Sugges
             },
             doc: entry.doc.clone(),
             is_primary,
-            is_peer_word: w_str == "checkout",
+            is_peer_word: false,
         });
     }
 

@@ -137,9 +137,6 @@ const SUBVERSE_MODULE_TEMPLATE: &str = r#"[[local-peer [[spec [🔳 [association
   [send-to [[spec [[item [string target]] [association]]]
             [doc "Sends payload on ToS into target weave or group room on NoS (e.g. \"party\" \"Hi!\" send-to)."]
             [definition [[[_subverse_op "send-to"]] 🔀 [payload] 🔀 assign 🔀 [target] 🔀 assign]]]]
-  [chat-pipe [[spec [[[string chat-id]] [association]]]
-              [doc "Alias for weave-pipe: pushes the interactive local-input pipe for a chat weave onto ToS."]
-              [definition [[[_subverse_op "chat-pipe"]] 🔀 [chat_id] 🔀 assign]]]]
   [bg [[spec [[item item] [association]]]
        [doc "Launches a Program (or parks an existing Task pipe) as a named background job in the workspace (e.g. \"pinger\" [ ... ] bg)."]
        [definition [[[_subverse_op "bg"]] 🔀 [arg1] 🔀 assign 🔀 [arg2] 🔀 assign]]]]
@@ -149,9 +146,6 @@ const SUBVERSE_MODULE_TEMPLATE: &str = r#"[[local-peer [[spec [🔳 [association
   [stop [[spec [[[string name]] [association]]]
          [doc "Halts and drops a named background job in this workspace (e.g. \"pinger\" stop)."]
          [definition [[[_subverse_op "stop"]] 🔀 [name] 🔀 assign]]]]
-  [checkout [[spec [[[list items]] [association]]]
-             [doc "Submits the ToS list of selected store items as an order and requests an invoice."]
-             [definition [[[_subverse_op "checkout"]] 🔀 [items] 🔀 assign]]]]
   [notify-when [[spec [[program [string weave-id]] [association]]]
                 [doc "Sets the kcats notification predicate quotation for a weave (e.g. \"party\" [\"pizza\" keywords] notify-when)."]
                 [definition [[[_subverse_op "notify-when"]] 🔀 [predicate] 🔀 assign 🔀 [weave_id] 🔀 assign]]]]
@@ -793,7 +787,6 @@ fn provision_drawer_from_master_seed(
 }
 
 #[derive(Clone)]
-#[allow(dead_code)]
 struct NodeKeys {
     provisioned: bool,
     was_fresh_seed: bool,
@@ -1170,7 +1163,7 @@ struct WeaveRecord {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WeaveKind {
-    LocalDemo,
+    Workspace,
     Peer,
     Group,
     Custom,
@@ -1179,7 +1172,7 @@ enum WeaveKind {
 impl WeaveKind {
     fn as_str(self) -> &'static str {
         match self {
-            Self::LocalDemo => "demo",
+            Self::Workspace => "workspace",
             Self::Peer => "peer",
             Self::Group => "group",
             Self::Custom => "custom",
@@ -1191,7 +1184,7 @@ impl WeaveKind {
             "peer" => Self::Peer,
             "group" => Self::Group,
             "custom" => Self::Custom,
-            _ => Self::LocalDemo,
+            "workspace" | "demo" | _ => Self::Workspace,
         }
     }
 }
@@ -1222,17 +1215,11 @@ fn category_for_weave(weave_id: &str, kind: WeaveKind) -> WeaveCategory {
     if weave_id == "workspace" {
         return WeaveCategory::Workspace;
     }
-    if weave_id == "llm" {
-        return WeaveCategory::Agent;
-    }
-    if weave_id == "shoes" {
-        return WeaveCategory::Merchant;
-    }
     match kind {
         WeaveKind::Peer => WeaveCategory::Dm,
         WeaveKind::Group => WeaveCategory::Group,
         WeaveKind::Custom => WeaveCategory::Custom,
-        WeaveKind::LocalDemo => WeaveCategory::Group,
+        WeaveKind::Workspace => WeaveCategory::Workspace,
     }
 }
 
@@ -1590,6 +1577,7 @@ fn eval_with_scoped_db(db_path: &Path, env: Environment) -> Environment {
     block_on_tokio(axiom::eval(env))
 }
 
+#[cfg(test)]
 fn parse_kcats_literal(code: &str) -> Item {
     let mut tmp = Environment::default();
     if serialize::parse_input(&mut tmp, code.to_string()).is_ok() {
@@ -1675,16 +1663,16 @@ fn build_notify_dictionary(base_env: &Environment) -> Dictionary {
     let escaped = NOTIFY_MODULE_SRC
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
-    let revoked = "aead-seal animate attend cache cypher-write database decache \
+    let revoked = "aead-seal animate attend cache cypher-write decache \
         default-peer dht-get dht-put file-in file-out graph-edge graph-node \
         graph-stream graph-tombstone halt handoff peer-connect peer-peers \
-        peer-relay peer-start peer-stop persist pipe-info platform random \
+        peer-relay peer-start peer-stop pipe-info platform random \
         receiver root-assign root-create root-revoke root-revoke-self sender \
         serversocket socket standard stream-chunk stream-create stream-freeze \
         stream-info stream-ingest stream-open stream-seal stream-share \
         stream-sync stream-unlock stream-watch timer vault \
-        local-peer new-stream new-weave weave-pipe chat-pipe join-room \
-        introduce link-identity send-to bg jobs stop checkout notify-when reset-notify \
+        local-peer new-stream new-weave weave-pipe join-room \
+        introduce link-identity send-to bg jobs stop notify-when reset-notify \
         notify-policy notify-default";
     let prog = format!(
         "dictionary [words] [[{revoked}] [resolve 🎁 unassign] 🪜 ▶️] update \
@@ -2282,6 +2270,7 @@ fn create_populated_public_script_stream(
 }
 
 /// Generates a tiny valid uncompressed PNG (`w x h` RGB gradient) with zero external image crates.
+#[cfg(test)]
 fn make_gradient_png(w: u32, h: u32, r0: u8, g0: u8, b0: u8) -> Vec<u8> {
     fn crc32(bytes: &[u8]) -> u32 {
         let mut crc: u32 = 0xFFFF_FFFF;
@@ -2467,48 +2456,6 @@ fn build_image_and_blob_stream(
     }
 
     Ok(img_item)
-}
-
-fn seed_demo_images_if_empty(
-    db_path: &Path,
-    base_env: &Environment,
-    peer_assoc: &Item,
-    local_index_pipe: Option<&Item>,
-) {
-    let mut check_env = base_env.clone();
-    if serialize::parse_input(&mut check_env, "photos 📏".to_string()).is_ok() {
-        let checked = eval_with_scoped_db(db_path, check_env);
-        if let Some(Item::Int(n)) = checked.stack.front() {
-            if *n > 0 {
-                return;
-            }
-        }
-    }
-
-    let specs = [
-        ("string_lights.png", "Backyard String Lights", "Alice", Some("Sat Night"), true, (40, 85, 170)),
-        ("wood_pizza.png", "Wood-Fired Pizza", "Bob", Some("Sat Night"), true, (175, 75, 40)),
-        ("patio_toast.png", "Patio Toast", "You", Some("Sat Night"), true, (150, 115, 35)),
-        ("karaoke_duet.png", "Karaoke Duet", "Alice", Some("Sat Night"), false, (125, 50, 150)),
-        ("morning_espresso.png", "Sunday Morning Espresso", "Bob", Some("Sun Morning"), true, (45, 130, 95)),
-    ];
-
-    for (fname, caption, author, evening, reshare, (r, g, b)) in specs {
-        let png = make_gradient_png(48, 48, r, g, b);
-        let _ = build_image_and_blob_stream(
-            peer_assoc,
-            local_index_pipe,
-            fname,
-            caption,
-            author,
-            evening,
-            "image/png",
-            48,
-            48,
-            reshare,
-            png,
-        );
-    }
 }
 
 fn is_crypto_bytes_key(k: &str) -> bool {
@@ -3273,7 +3220,7 @@ fn queue_weave_persist(
     let Some(w) = guard.weaves.get(weave_id) else {
         return;
     };
-    if w.kind == WeaveKind::LocalDemo {
+    if w.kind == WeaveKind::Workspace {
         return;
     }
     if w.kind == WeaveKind::Custom && w.program_item.as_ref().is_some_and(contains_ephemeral_item) {
@@ -3691,7 +3638,7 @@ fn hydrate_weave_inputs_sync(
     w: &mut WeaveInstance,
     mut intro_ctx: Option<&mut HydrateIntroContext<'_>>,
 ) -> Vec<(StreamReadCap, u64)> {
-    if w.kind == WeaveKind::Custom || w.kind == WeaveKind::LocalDemo {
+    if w.kind == WeaveKind::Custom || w.kind == WeaveKind::Workspace {
         return Vec::new();
     }
     let caps = w.input_caps.clone();
@@ -3841,7 +3788,7 @@ fn ensure_workspace_weave(guard: &mut SessionInner) {
             is_muted: true,
             last_notify_error: None,
         },
-        kind: WeaveKind::LocalDemo,
+        kind: WeaveKind::Workspace,
         category: WeaveCategory::Workspace,
         explicit_notify_policy: Some("[silent]".to_string()),
         last_notify_error: None,
@@ -3871,275 +3818,6 @@ fn ensure_workspace_weave(guard: &mut SessionInner) {
     guard.weave_order.insert(0, "workspace".to_string());
 }
 
-fn seed_demo_weaves(
-    db_path: &Path,
-    keys: &NodeKeys,
-    guard: &mut SessionInner,
-    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
-) -> Vec<(String, StreamReadCap, u64)> {
-    let mut to_watch = Vec::new();
-    let base_ts = now_epoch_ms();
-    ensure_workspace_weave(guard);
-
-    if !guard.weaves.contains_key("party") {
-        let my_party_cap = keys.derive_group_room_cap("party");
-        let _ = register_write_cap_in_store(db_path, &my_party_cap);
-        let (party_pipe, party_rx) = Handoff::unbounded_sink();
-        guard.handoff_labels.insert(party_pipe.id, "Saturday Party".to_string());
-        let party_policy = guard.persisted_weave_policies.get("party").cloned();
-        let mut party = WeaveInstance {
-            summary: WeaveSummary {
-                weave_id: "party".to_string(),
-                title: "Saturday Party".to_string(),
-                avatar_glyph: "🎉".to_string(),
-                has_local_input: true,
-                is_anonymous: false,
-                provenance: "Live Mesh Room · Syncs across connected Subverse peers".to_string(),
-                preview: "Charlie: Anyone putting together an album stream?".to_string(),
-                source_count: 1,
-                output_count: 1,
-                is_running: true,
-                category: WeaveCategory::Group,
-                notify_predicate: "[all]".to_string(),
-                notify_inherited: true,
-                is_muted: false,
-                last_notify_error: None,
-            },
-            kind: WeaveKind::Group,
-            category: WeaveCategory::Group,
-            explicit_notify_policy: party_policy,
-            last_notify_error: None,
-            room_id: Some("party".to_string()),
-            peer_root: None,
-            peer_dh_pub: None,
-            peer_author_pk: None,
-            input_caps: vec![my_party_cap.to_read_cap()],
-            output_caps: vec![my_party_cap],
-            watched_inputs: HashMap::new(),
-            seen_msg_ids: ["p_1".to_string(), "p_2".to_string()].into_iter().collect(),
-            program_item: Some(default_chat_weaver_program()),
-            program_source: Some(
-                ";; Persistent mesh group weave\n;; inputs: [my_room_stream ...peers]\n;; outputs: [my_room_stream]\n;; local-input: enabled"
-                    .to_string(),
-            ),
-            items: vec![
-                WeaveRecord {
-                    id: "p_1".to_string(),
-                    sent_at: base_ts - 120_000,
-                    item: make_message_item(
-                        "demo_alice",
-                        "Alice",
-                        base_ts - 120_000,
-                        "Such a great night! I streamed my photos earlier."
-                            .to_string()
-                            .fit(),
-                    ),
-                },
-                WeaveRecord {
-                    id: "p_2".to_string(),
-                    sent_at: base_ts - 60_000,
-                    item: make_message_item(
-                        "demo_charlie",
-                        "Charlie",
-                        base_ts - 60_000,
-                        "Anyone putting together an album stream of everyone's shots?"
-                            .to_string()
-                            .fit(),
-                    ),
-                },
-            ],
-            local_input_pipe: Some(party_pipe),
-            local_input_rx: Some(party_rx),
-            task_handle: None,
-        };
-        for (cap, frontier) in hydrate_weave_inputs_sync(db_path, &mut party, None) {
-            to_watch.push(("party".to_string(), cap, frontier));
-        }
-        sync_weave_notify_summary(&mut party, &guard.category_defaults);
-        guard.weaves.insert("party".to_string(), party);
-        if !guard.weave_order.contains(&"party".to_string()) {
-            let pos = if guard.weave_order.first().map(String::as_str) == Some("workspace") {
-                1
-            } else {
-                0
-            };
-            guard.weave_order.insert(pos, "party".to_string());
-        }
-        queue_weave_persist(keys, guard, "party", pending_writes);
-    }
-
-    if !guard.weaves.contains_key("llm") {
-        let llm_prog = parse_kcats_literal(
-            "[[[i? Image [[evening \"Sat Night\"]]]] [i?] graph-query [[i] 🔍] 🚜 ▶️]",
-        );
-        let (llm_pipe, llm_rx) = Handoff::unbounded_sink();
-        guard.handoff_labels.insert(llm_pipe.id, "Local Assistant".to_string());
-        let llm_policy = guard.persisted_weave_policies.get("llm").cloned();
-        let mut llm = WeaveInstance {
-            summary: WeaveSummary {
-                weave_id: "llm".to_string(),
-                title: "Local Assistant".to_string(),
-                avatar_glyph: "🤖".to_string(),
-                has_local_input: true,
-                is_anonymous: false,
-                provenance: "Local Hub Agent · Translates English to kcats".to_string(),
-                preview: "Ask me to write a query or filter quotation".to_string(),
-                source_count: 1,
-                output_count: 1,
-                is_running: true,
-                category: WeaveCategory::Agent,
-                notify_predicate: "[all]".to_string(),
-                notify_inherited: true,
-                is_muted: false,
-                last_notify_error: None,
-            },
-            kind: WeaveKind::LocalDemo,
-            category: WeaveCategory::Agent,
-            explicit_notify_policy: llm_policy,
-            last_notify_error: None,
-            room_id: None,
-            peer_root: None,
-            peer_dh_pub: None,
-            peer_author_pk: None,
-            input_caps: Vec::new(),
-            output_caps: Vec::new(),
-            watched_inputs: HashMap::new(),
-            seen_msg_ids: HashSet::new(),
-            program_item: None,
-            program_source: Some(
-                ";; Local Assistant weave\n;; local-input -> query quotation suggestions -> display"
-                    .to_string(),
-            ),
-            items: vec![
-                WeaveRecord {
-                    id: "l_1".to_string(),
-                    sent_at: base_ts - 90_000,
-                    item: make_message_item(
-                        "agent_llm",
-                        "Assistant",
-                        base_ts - 90_000,
-                        "Ask for a query, tap + to push the quotation onto your stack, then tap ▶️."
-                            .to_string()
-                            .fit(),
-                    ),
-                },
-                WeaveRecord {
-                    id: "l_2".to_string(),
-                    sent_at: base_ts - 85_000,
-                    item: make_message_item("agent_llm", "Assistant", base_ts - 85_000, llm_prog),
-                },
-            ],
-            local_input_pipe: Some(llm_pipe),
-            local_input_rx: Some(llm_rx),
-            task_handle: None,
-        };
-        sync_weave_notify_summary(&mut llm, &guard.category_defaults);
-        guard.weaves.insert("llm".to_string(), llm);
-        guard.weave_order.push("llm".to_string());
-    }
-
-    if !guard.weaves.contains_key("shoes") {
-        let shoe_catalog = parse_kcats_literal(
-            r#"[[[type Product]
-                 [id "shoe_oxford_10"]
-                 [name "Cap-Toe Oxford"]
-                 [price 180]
-                 [description "Hand-welted espresso calfskin dress oxford."]
-                 [size 10]
-                 [sole "Goodyear Leather"]
-                 [photo [[type Image] [stream_id "img_oxford"] [title "Cap-Toe Oxford"]]]]
-                [[type Product]
-                 [id "shoe_wingtip_10"]
-                 [name "Wingtip Derby Brogue"]
-                 [price 195]
-                 [description "Walnut full-grain brogue with storm welt."]
-                 [size 10]
-                 [sole "Dainite Studded"]
-                 [photo [[type Image] [stream_id "img_wingtip"] [title "Wingtip Brogue"]]]]
-                [[type Product]
-                 [id "shoe_monk_10"]
-                 [name "Single Monk Strap"]
-                 [price 225]
-                 [description "Sleek black box calf with brass buckle."]
-                 [size 10]
-                 [sole "Oak Bark Leather"]
-                 [photo [[type Image] [stream_id "img_monk"] [title "Single Monk Strap"]]]]]"#,
-        );
-
-        let (shoes_pipe, shoes_rx) = Handoff::unbounded_sink();
-        guard.handoff_labels.insert(shoes_pipe.id, "Joe's Shoes".to_string());
-        let shoes_policy = guard.persisted_weave_policies.get("shoes").cloned();
-        let mut shoes = WeaveInstance {
-            summary: WeaveSummary {
-                weave_id: "shoes".to_string(),
-                title: "Joe's Shoes".to_string(),
-                avatar_glyph: "👞".to_string(),
-                has_local_input: true,
-                is_anonymous: true,
-                provenance: "Introduced by Alice Smith".to_string(),
-                preview: "Men's dress shoes catalog · Size 10".to_string(),
-                source_count: 2,
-                output_count: 1,
-                is_running: true,
-                category: WeaveCategory::Merchant,
-                notify_predicate: "[all]".to_string(),
-                notify_inherited: true,
-                is_muted: false,
-                last_notify_error: None,
-            },
-            kind: WeaveKind::LocalDemo,
-            category: WeaveCategory::Merchant,
-            explicit_notify_policy: shoes_policy,
-            last_notify_error: None,
-            room_id: None,
-            peer_root: None,
-            peer_dh_pub: None,
-            peer_author_pk: None,
-            input_caps: Vec::new(),
-            output_caps: Vec::new(),
-            watched_inputs: HashMap::new(),
-            seen_msg_ids: HashSet::new(),
-            program_item: None,
-            program_source: Some(
-                ";; Merchant catalog weave\n;; inputs: [my_stream merchant_catalog]\n;; local-input: enabled"
-                    .to_string(),
-            ),
-            items: vec![
-                WeaveRecord {
-                    id: "s_1".to_string(),
-                    sent_at: base_ts - 50_000,
-                    item: make_message_item(
-                        &keys.root_address,
-                        "You",
-                        base_ts - 50_000,
-                        "Hi, I'm looking for men's dress shoes size 10"
-                            .to_string()
-                            .fit(),
-                    ),
-                },
-                WeaveRecord {
-                    id: "s_2".to_string(),
-                    sent_at: base_ts - 40_000,
-                    item: make_message_item(
-                        "merchant_shoes",
-                        "Joe's Shoes",
-                        base_ts - 40_000,
-                        shoe_catalog,
-                    ),
-                },
-            ],
-            local_input_pipe: Some(shoes_pipe),
-            local_input_rx: Some(shoes_rx),
-            task_handle: None,
-        };
-        sync_weave_notify_summary(&mut shoes, &guard.category_defaults);
-        guard.weaves.insert("shoes".to_string(), shoes);
-        guard.weave_order.push("shoes".to_string());
-    }
-
-    to_watch
-}
-
 const DRAWER_STATE_KEY: &str = "drawer_bundle_v1";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4147,7 +3825,6 @@ enum InitMode {
     InteractiveWithWorkspace,
     InteractiveIde,
     HeadlessClean,
-    HeadlessDemos,
 }
 
 fn save_drawer_state(host: &Arc<dyn PlatformHost>, drawer: &seed::PersistedDrawerStateV1) -> Result<(), String> {
@@ -4801,7 +4478,7 @@ fn apply_persisted_weave_item(
             WeaveKind::Group if wid == "party" => "🎉".to_string(),
             WeaveKind::Group => "👥".to_string(),
             WeaveKind::Custom => "🧶".to_string(),
-            WeaveKind::LocalDemo => "🗂️".to_string(),
+            WeaveKind::Workspace => "🗂️".to_string(),
         });
     let has_local_input = entries
         .get("local-input?")
@@ -5085,10 +4762,8 @@ impl SubverseNode {
         host: Arc<dyn PlatformHost>,
         mode: InitMode,
     ) -> Arc<Self> {
-        let seed_demos = mode == InitMode::HeadlessDemos;
-        let include_workspace_weave =
-            matches!(mode, InitMode::InteractiveWithWorkspace | InitMode::HeadlessDemos);
-        let auto_provision = matches!(mode, InitMode::HeadlessClean | InitMode::HeadlessDemos);
+        let include_workspace_weave = mode == InitMode::InteractiveWithWorkspace;
+        let auto_provision = mode == InitMode::HeadlessClean;
 
         let db_path_buf = PathBuf::from(&db_path);
         if let Some(parent) = db_path_buf.parent() {
@@ -5238,9 +4913,6 @@ impl SubverseNode {
                     }
                 }
             }
-            if seed_demos && shipping_address.is_empty() {
-                shipping_address = "742 Evergreen Terrace, Springfield, OR 97477".to_string();
-            }
 
             let contacts_sid = role_caps["contacts"].stream_id.clone();
             let (contact_items, cf) = read_stream_with_frontier(&db_path_buf, &contacts_sid);
@@ -5316,10 +4988,6 @@ impl SubverseNode {
         let env = install_subverse_module(Environment::default(), &peer_assoc, &keys, &role_caps);
         let notify_dict = build_notify_dictionary(&env);
         let (category_defaults, persisted_weave_policies) = load_notify_prefs(&host);
-
-        if seed_demos && keys.provisioned {
-            seed_demo_images_if_empty(&db_path_buf, &env, &peer_assoc, media_index_pipe.as_ref());
-        }
 
         let mut inner = SessionInner {
             env,
@@ -5403,11 +5071,7 @@ impl SubverseNode {
             queue_verified_links_locked(&db_path_buf, &keys, &mut inner, pending_links, &mut pending_writes);
         }
 
-        if seed_demos && keys.provisioned {
-            let demo_watchers =
-                seed_demo_weaves(&db_path_buf, &keys, &mut inner, &mut pending_writes);
-            pending_watchers.extend(demo_watchers);
-        } else if include_workspace_weave {
+        if include_workspace_weave {
             ensure_workspace_weave(&mut inner);
         }
 
@@ -5654,24 +5318,6 @@ impl SubverseNode {
             device_name,
             host,
             InitMode::HeadlessClean,
-        )
-    }
-
-    #[uniffi::constructor]
-    pub fn new_with_demos(
-        cache_path: String,
-        schemas_path: String,
-        db_path: String,
-        device_name: String,
-        host: Arc<dyn PlatformHost>,
-    ) -> Arc<Self> {
-        Self::init_internal(
-            cache_path,
-            schemas_path,
-            db_path,
-            device_name,
-            host,
-            InitMode::HeadlessDemos,
         )
     }
 
@@ -6340,74 +5986,6 @@ impl SubverseNode {
         }
     }
 
-    pub fn category_notify_default(&self, category: WeaveCategory) -> String {
-        let guard = self.inner.lock().unwrap();
-        guard
-            .category_defaults
-            .get(&category)
-            .cloned()
-            .unwrap_or_else(|| default_predicate_for_category(category).to_string())
-    }
-
-    pub fn set_category_notify_default(
-        &self,
-        category: WeaveCategory,
-        predicate: String,
-    ) -> EvalOutcome {
-        if category == WeaveCategory::Workspace {
-            let depth = self.inner.lock().unwrap().env.stack.len() as u32;
-            return EvalOutcome {
-                ok: false,
-                error_message: Some("Personal Workspace notifications are always silent.".to_string()),
-                stack_depth: depth,
-            };
-        }
-        let canon = match parse_notify_predicate_quotation(&predicate) {
-            Ok((c, _)) => c,
-            Err(msg) => {
-                let depth = self.inner.lock().unwrap().env.stack.len() as u32;
-                return EvalOutcome {
-                    ok: false,
-                    error_message: Some(msg),
-                    stack_depth: depth,
-                };
-            }
-        };
-
-        let (prefs_bytes, touched_weaves, depth) = {
-            let mut guard = self.inner.lock().unwrap();
-            guard.category_defaults.insert(category, canon.clone());
-            let defaults_copy = guard.category_defaults.clone();
-            let mut touched = Vec::new();
-            for (wid, w) in guard.weaves.iter_mut() {
-                if w.category == category && w.explicit_notify_policy.is_none() {
-                    w.last_notify_error = None;
-                    sync_weave_notify_summary(w, &defaults_copy);
-                    touched.push(wid.clone());
-                }
-            }
-            guard.history.push(HistoryEntry {
-                action_label: format!("Set {} notification default", category_key(category)),
-                kcats_source: format!("\"{}\" {canon} notify-default", category_key(category)),
-            });
-            let depth = guard.env.stack.len() as u32;
-            (serialize_notify_prefs_bytes(&guard), touched, depth)
-        };
-
-        if let Some(bytes) = prefs_bytes {
-            let _ = self.host.secure_set(NOTIFY_PREFS_KEY.to_string(), bytes);
-        }
-        for wid in touched_weaves {
-            self.host
-                .on_event(NodeEvent::WeaveUpdated { weave_id: wid });
-        }
-        EvalOutcome {
-            ok: true,
-            error_message: None,
-            stack_depth: depth,
-        }
-    }
-
     pub fn test_weave_notify_policy(
         &self,
         weave_id: String,
@@ -6668,6 +6246,7 @@ impl SubverseNode {
     }
 
     pub fn eval_kcats(&self, weave_id: String, code: String) -> EvalOutcome {
+        let _ = &weave_id;
         let trimmed = code.trim();
         if trimmed.is_empty() {
             let depth = self.inner.lock().unwrap().env.stack.len() as u32;
@@ -6728,26 +6307,6 @@ impl SubverseNode {
                         }
                     }
                     stream_writes.extend(msg_writes);
-
-                    if let Some(checkout_err_or_weave) =
-                        process_checkout_sentinel(&mut guard, &weave_id)
-                    {
-                        match checkout_err_or_weave {
-                            Ok(wid) => {
-                                if !updated_weaves.contains(&wid) {
-                                    updated_weaves.push(wid);
-                                }
-                            }
-                            Err(msg) => {
-                                let depth = guard.env.stack.len() as u32;
-                                return EvalOutcome {
-                                    ok: false,
-                                    error_message: Some(msg),
-                                    stack_depth: depth,
-                                };
-                            }
-                        }
-                    }
 
                     let err_msg = match guard.env.stack.front() {
                         Some(Item::Error(e)) => Some(format!("{e:?}")),
@@ -7106,13 +6665,15 @@ impl SubverseNode {
                     }
                 }
             }
+            let sender_id = weave.summary.weave_id.clone();
+            let sender_name = weave.summary.title.clone();
             let rcpt_ts = now_epoch_ms();
             weave.items.push(WeaveRecord {
                 id: rcpt_id,
                 sent_at: rcpt_ts,
                 item: make_message_item(
-                    "merchant_shoes",
-                    "Joe's Shoes",
+                    &sender_id,
+                    &sender_name,
                     rcpt_ts,
                     format!("Payment confirmed! Order #{invoice_id} shipping to {addr}.").fit(),
                 ),
@@ -9023,13 +8584,10 @@ impl SubverseNode {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct PairOfferPayload {
     root_address: String,
     authorizer_device_name: String,
-    authorizer_slot: String,
-    #[serde(default)]
-    saved_relays: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -10048,8 +9606,6 @@ fn append_outbound_item_to_weave(
 ) -> Option<(StreamWriteCap, Item)> {
     guard.next_msg_seq += 1;
     let seq_num = guard.next_msg_seq;
-    guard.next_msg_seq += 1;
-    let reply_seq = guard.next_msg_seq;
     let sent_at_ms = now_epoch_ms();
     let preview_str = preview_summary_for_item(db_path, &item);
 
@@ -10101,25 +9657,13 @@ fn append_outbound_item_to_weave(
         return Some((out_cap, msg_item));
     }
 
-    // Local-only demo weaves (e.g. `llm`, `shoes`) have no backing stream
+    // Local-only weaves without a backing output stream
     if let Some(weave) = guard.weaves.get_mut(weave_id) {
         weave.items.push(WeaveRecord {
             id: format!("m_{seq_num}"),
             sent_at: sent_at_ms,
             item: make_message_item(&author_id, "You", sent_at_ms, item),
         });
-
-        if weave_id == "llm" {
-            let q = parse_kcats_literal(
-                "[[[i? Image [[evening \"Sat Night\"]]]] [i?] graph-query [[i] 🔍] 🚜 ▶️]",
-            );
-            let r_ts = now_epoch_ms();
-            weave.items.push(WeaveRecord {
-                id: format!("m_{reply_seq}"),
-                sent_at: r_ts,
-                item: make_message_item("agent_llm", "Assistant", r_ts, q),
-            });
-        }
     }
     None
 }
@@ -12600,16 +12144,6 @@ fn resolve_embedded_weave_pipes(
 ) -> Result<Item, String> {
     if let Some(entries) = extract_assoc_entries(&item) {
         match entries.get("_subverse_op").and_then(item_as_str).as_deref() {
-            Some("chat-pipe") => {
-                let cid = entries
-                    .get("chat_id")
-                    .and_then(item_as_str)
-                    .unwrap_or_default();
-                let Some(pipe) = lookup_weave_pipe_flexible(weaves, &cid) else {
-                    return Err(format!("Unknown or read-only weave: \"{cid}\""));
-                };
-                return Ok(Item::Handoff(Box::new(pipe)));
-            }
             Some("weave-pipe") => {
                 let wid = entries
                     .get("weave_id")
@@ -12962,7 +12496,6 @@ fn process_workspace_sentinels(
                     "vault"
                         | "introduce"
                         | "link-identity"
-                        | "chat-pipe"
                         | "weave-pipe"
                         | "join-room"
                         | "send-to"
@@ -13235,16 +12768,6 @@ fn process_workspace_sentinels(
                 ])
                 .fit();
                 new_stack_oldest_first.push(summary);
-            }
-            "chat-pipe" => {
-                let cid = entries
-                    .get("chat_id")
-                    .and_then(item_as_str)
-                    .unwrap_or_default();
-                let Some(pipe) = lookup_weave_pipe_flexible(&guard.weaves, &cid) else {
-                    return Err(format!("Unknown or read-only weave: \"{cid}\""));
-                };
-                new_stack_oldest_first.push(Item::Handoff(Box::new(pipe)));
             }
             "weave-pipe" => {
                 let wid = entries
@@ -13545,117 +13068,6 @@ fn process_workspace_sentinels(
     Ok(res)
 }
 
-fn process_checkout_sentinel(
-    guard: &mut SessionInner,
-    active_weave_id: &str,
-) -> Option<Result<String, String>> {
-    let tos = guard.env.stack.front()?.clone();
-    let entries = extract_assoc_entries(&tos)?;
-    if entries.get("_subverse_op").and_then(item_as_str).as_deref() != Some("checkout") {
-        return None;
-    }
-
-    guard.env.stack.pop_front();
-    let items_val = entries.get("items")?.clone();
-
-    let Item::List(list) = items_val else {
-        guard.env.stack.push_front(items_val);
-        return Some(Err(
-            "checkout expects a list of products on ToS (use 🔳 and 📮 to build a list)."
-                .to_string(),
-        ));
-    };
-
-    if extract_assoc_entries(&Item::List(list.clone())).is_some() {
-        guard.env.stack.push_front(Item::List(list));
-        return Some(Err(
-            "checkout expects a list of products on ToS, not a single association."
-                .to_string(),
-        ));
-    }
-
-    let mut chosen_names = Vec::new();
-    let mut total_usd: i64 = 0;
-
-    for elem in list.iter() {
-        if let Some(e) = extract_assoc_entries(elem) {
-            let is_prod = e
-                .get("type")
-                .and_then(item_as_str)
-                .map(|t| t.eq_ignore_ascii_case("product"))
-                .unwrap_or(false);
-            if is_prod {
-                let name = e
-                    .get("name")
-                    .and_then(item_as_str)
-                    .unwrap_or_else(|| "Item".to_string());
-                let price = e.get("price").and_then(mapper::item_as_i64).unwrap_or(180);
-                chosen_names.push(format!("{name} (${price})"));
-                total_usd += price;
-            }
-        }
-    }
-
-    if chosen_names.is_empty() {
-        guard.env.stack.push_front(Item::List(list));
-        return Some(Err(
-            "ToS list contains no store Product items to check out.".to_string(),
-        ));
-    }
-
-    let target_weave = if guard.weaves.contains_key(active_weave_id) && active_weave_id != "workspace" {
-        active_weave_id.to_string()
-    } else {
-        "shoes".to_string()
-    };
-
-    let addr = guard.shipping_address.clone();
-    let summary = chosen_names.join(" + ");
-    guard.next_msg_seq += 1;
-    let ord_msg_id = format!("m_{}", guard.next_msg_seq);
-    guard.next_msg_seq += 1;
-    let inv_msg_id = format!("m_{}", guard.next_msg_seq);
-    let inv_id = format!("inv_{}", guard.next_msg_seq);
-    let ts = now_epoch_ms();
-    let author_id = guard.public_identity.address.clone();
-
-    let inv_item: Item = assoc::Association::derive_iter([
-        (fit!("type"), fit!("Invoice")),
-        (fit!("id"), inv_id.fit()),
-        (fit!("amount_usd"), Item::Int(total_usd)),
-        (fit!("sats"), Item::Int(total_usd * 1020)),
-        (
-            fit!("bolt11"),
-            format!("lnbc{}0n1psubverse", total_usd * 1020).fit(),
-        ),
-        (fit!("memo"), summary.clone().fit()),
-        (fit!("shipping"), addr.clone().fit()),
-        (fit!("paid?"), false.fit()),
-    ])
-    .fit();
-
-    if let Some(weave) = guard.weaves.get_mut(&target_weave) {
-        weave.preview_update(&format!("Invoice: ${total_usd}.00"));
-        weave.items.push(WeaveRecord {
-            id: ord_msg_id,
-            sent_at: ts,
-            item: make_message_item(
-                &author_id,
-                "You",
-                ts,
-                format!("Order: {summary} · Ship to {addr}").fit(),
-            ),
-        });
-        weave.items.push(WeaveRecord {
-            id: inv_msg_id,
-            sent_at: ts + 1,
-            item: make_message_item("merchant_shoes", "Joe's Shoes", ts + 1, inv_item),
-        });
-    }
-
-    Some(Ok(target_weave))
-}
-
 impl WeaveInstance {
     fn preview_update(&mut self, text: &str) {
         self.summary.preview = text.chars().take(52).collect();
@@ -13821,14 +13233,14 @@ mod tests {
         let db_b = std::env::temp_dir().join(format!("subverse_emu_{unique_ns}.db"));
 
         // 1. Create Phone Node A & Emulator Node B first (which initializes PlatformConfig stdlib cache!)
-        let node_a = SubverseNode::new_with_demos(
+        let node_a = SubverseNode::new_clean(
             cache_dir.to_string_lossy().to_string(),
             schemas_dir.to_string_lossy().to_string(),
             db_a.to_string_lossy().to_string(),
             "Pixel Phone".to_string(),
             Arc::new(MockHost),
         );
-        let node_b = SubverseNode::new_with_demos(
+        let node_b = SubverseNode::new_clean(
             cache_dir.to_string_lossy().to_string(),
             schemas_dir.to_string_lossy().to_string(),
             db_b.to_string_lossy().to_string(),
@@ -13919,7 +13331,7 @@ END:VCARD\r\n";
         let mut synced_ok = false;
         for _ in 0..30 {
             let b_party = node_b.weave_items("party".to_string());
-            if !b_party.is_empty() && b_party.len() >= 3 {
+            if !b_party.is_empty() {
                 let last_tree = &b_party.last().unwrap().content;
                 if let UiKind::Message {
                     is_own: false,
@@ -13975,7 +13387,7 @@ END:VCARD\r\n";
             .as_nanos();
         let db_path = std::env::temp_dir().join(format!("subverse_tasks_{unique_ns}.db"));
 
-        let node = SubverseNode::new_with_demos(
+        let node = SubverseNode::new_clean(
             cache_dir.to_string_lossy().to_string(),
             schemas_dir.to_string_lossy().to_string(),
             db_path.to_string_lossy().to_string(),
@@ -14036,7 +13448,8 @@ END:VCARD\r\n";
         node.drop_slot(0);
 
         // 3. Workspace named background job (`bg`, `jobs`, `stop`) publishing live to `"party"`!
-        assert!(node.eval_kcats("workspace".to_string(), r#""party" join-room 🗑️"#.to_string()).ok);
+        assert!(node.eval_kcats("workspace".to_string(), r#""party" join-room"#.to_string()).ok);
+        node.drop_slot(0);
         let initial_party_len = node.weave_items("party".to_string()).len();
         let bg_res = node.eval_kcats(
             "workspace".to_string(),
@@ -14207,14 +13620,14 @@ END:VCARD\r\n";
             "Fedora Laptop".to_string(),
             Arc::new(MockHost),
         );
-        let phone = SubverseNode::new_with_demos(
+        let phone = SubverseNode::new_clean(
             cache_dir.to_string_lossy().to_string(),
             schemas_dir.to_string_lossy().to_string(),
             db_phone.to_string_lossy().to_string(),
             "Pixel Phone".to_string(),
             Arc::new(MockHost),
         );
-        let emu = SubverseNode::new_with_demos(
+        let emu = SubverseNode::new_clean(
             cache_dir.to_string_lossy().to_string(),
             schemas_dir.to_string_lossy().to_string(),
             db_emu.to_string_lossy().to_string(),
