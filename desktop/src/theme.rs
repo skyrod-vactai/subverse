@@ -719,9 +719,17 @@ pub fn with_tooltip<'a, Message: 'a>(
     tip_text: impl text::IntoFragment<'a>,
     dark: bool,
 ) -> Element<'a, Message> {
+    with_rich_tooltip(content, txt(tip_text).size(12), dark)
+}
+
+pub fn with_rich_tooltip<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    tip_content: impl Into<Element<'a, Message>>,
+    dark: bool,
+) -> Element<'a, Message> {
     tooltip(
         content,
-        container(txt(tip_text).size(12)).padding([2, 5]),
+        container(tip_content).padding([4, 6]).max_width(440),
         tooltip::Position::Top,
     )
     .gap(6)
