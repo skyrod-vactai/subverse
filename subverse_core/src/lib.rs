@@ -1132,6 +1132,15 @@ struct PeerContactInfo {
     last_seen_ms: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VaultDeviceRecord {
+    device_slot_hex: String,
+    child_hash_b64: String,
+    device_name: String,
+    hop_depth: u32,
+    updated_at_ms: i64,
+}
+
 fn slugify_weave_id(title: &str) -> String {
     let mut slug = String::new();
     let mut last_dash = false;
@@ -1330,6 +1339,7 @@ struct SessionInner {
     public_identity: PublicIdentity,
     role_caps: HashMap<String, StreamWriteCap>,
     recorded_vault_roles: HashSet<String>,
+    vault_devices: HashMap<String, VaultDeviceRecord>,
     attached_sibling_slots: HashSet<String>,
     announced_dm_weaves: HashSet<String>,
     watched_system_streams: HashMap<String, AbortHandle>,
@@ -3009,6 +3019,108 @@ fn build_vault_stream_item(role: &str, cap: &StreamWriteCap) -> Item {
     assoc::Association::derive_iter(pairs).fit()
 }
 
+fn build_vault_device_item(
+    slot: &str,
+    child_hash_b64: &str,
+    device_name: &str,
+    hop_depth: u32,
+    updated_at_ms: i64,
+) -> Item {
+    assoc::Association::derive_iter([
+        (fit!("type"), fit!("VaultDevice")),
+        (fit!("device_slot"), slot.to_string().fit()),
+        (fit!("child_hash"), child_hash_b64.to_string().fit()),
+        (fit!("device_name"), device_name.to_string().fit()),
+        (fit!("hop_depth"), Item::Int(hop_depth as i64)),
+        (fit!("updated_at_ms"), Item::Int(updated_at_ms)),
+    ])
+    .fit()
+}
+
+fn parse_vault_device_entry(e: &BTreeMap<String, Item>) -> Option<VaultDeviceRecord> {
+    let slot = e
+        .get("device_slot")
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())?;
+    let ch = e
+        .get("child_hash")
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let device_name = e
+        .get("device_name")
+        .and_then(item_as_str)
+        .unwrap_or_default();
+    let hop_depth = e
+        .get("hop_depth")
+        .and_then(mapper::item_as_i64)
+        .unwrap_or(1)
+        .max(1) as u32;
+    let updated_at_ms = e
+        .get("updated_at_ms")
+        .and_then(mapper::item_as_i64)
+        .unwrap_or(0);
+    Some(VaultDeviceRecord {
+        device_slot_hex: slot,
+        child_hash_b64: ch,
+        device_name,
+        hop_depth,
+        updated_at_ms,
+    })
+}
+
+fn upsert_vault_device_record(
+    map: &mut HashMap<String, VaultDeviceRecord>,
+    rec: VaultDeviceRecord,
+) {
+    let replace = match map.get(&rec.device_slot_hex) {
+        None => true,
+        Some(prev) => rec.updated_at_ms >= prev.updated_at_ms,
+    };
+    if replace {
+        map.insert(rec.device_slot_hex.clone(), rec);
+    }
+}
+
+fn maybe_queue_own_vault_device_write(
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+) {
+    if !keys.provisioned || keys.device_slot_hex.is_empty() || keys.child_hash == [0u8; 32] {
+        return;
+    }
+    let ch_b64 = encode_b64(&keys.child_hash);
+    let hop = keys.hop_depth.max(1);
+    let dev_name = guard.device_name.clone();
+    let unchanged = guard.vault_devices.get(&keys.device_slot_hex).is_some_and(|r| {
+        r.child_hash_b64 == ch_b64 && r.hop_depth == hop && r.device_name == dev_name
+    });
+    if unchanged {
+        return;
+    }
+    let ts = now_epoch_ms();
+    let rec = VaultDeviceRecord {
+        device_slot_hex: keys.device_slot_hex.clone(),
+        child_hash_b64: ch_b64.clone(),
+        device_name: dev_name.clone(),
+        hop_depth: hop,
+        updated_at_ms: ts,
+    };
+    upsert_vault_device_record(&mut guard.vault_devices, rec);
+    writes.push((
+        keys.vault_cap.clone(),
+        vec![build_vault_device_item(
+            &keys.device_slot_hex,
+            &ch_b64,
+            &dev_name,
+            hop,
+            ts,
+        )],
+    ));
+}
+
 fn build_settings_item(shipping_address: &str, saved_relays: &[String]) -> Item {
     let relay_list: List = saved_relays.iter().map(|r| r.clone().fit()).collect();
     assoc::Association::derive_iter([
@@ -4009,11 +4121,7 @@ fn open_and_hydrate_root_identity(
                 ])
                 .fit();
                 let _ = block_on_tokio(
-                    kcats_p2p::root_assign(Item::StreamIn(root_stream.clone()), dh_pub_item)
-                        .into_future(),
-                );
-                let _ = block_on_tokio(
-                    kcats_p2p::root_assign(Item::StreamIn(root_stream), bundle_item)
+                    kcats_p2p::root_assign(Item::StreamIn(root_stream), dh_pub_item)
                         .into_future(),
                 );
                 root_frontier = read_stream_with_frontier(db_path, &keys.root_address).1;
@@ -4854,6 +4962,7 @@ impl SubverseNode {
         let mut weaves_frontier = 0u64;
         let mut role_caps: HashMap<String, StreamWriteCap> = HashMap::new();
         let mut recorded_vault_roles = HashSet::new();
+        let mut vault_devices: HashMap<String, VaultDeviceRecord> = HashMap::new();
         let mut shipping_address = String::new();
         let mut saved_relays: Vec<String> = Vec::new();
         let mut contacts: HashMap<String, PeerContactInfo> = HashMap::new();
@@ -4873,21 +4982,29 @@ impl SubverseNode {
                 read_stream_with_frontier(&db_path_buf, &keys.vault_cap.stream_id);
             for item in &vault_items {
                 if let Some(entries) = extract_assoc_entries(item) {
-                    if entries.get("type").and_then(item_as_str).as_deref() == Some("VaultStream") {
-                        if let Some(role) = entries.get("role").and_then(item_as_str) {
-                            let expected_sid = keys.derive_role_cap(&role).stream_id;
-                            let item_sid = entries
-                                .get("stream_id")
-                                .and_then(item_as_str)
-                                .unwrap_or_default();
-                            if item_sid == expected_sid {
-                                recorded_vault_roles.insert(role);
-                            } else if let Some(cap) = StreamWriteCap::from_item(item) {
-                                let _ = register_write_cap_in_store(&db_path_buf, &cap);
-                                role_caps.insert(role.clone(), cap);
-                                recorded_vault_roles.insert(role);
+                    match entries.get("type").and_then(item_as_str).as_deref() {
+                        Some("VaultStream") => {
+                            if let Some(role) = entries.get("role").and_then(item_as_str) {
+                                let expected_sid = keys.derive_role_cap(&role).stream_id;
+                                let item_sid = entries
+                                    .get("stream_id")
+                                    .and_then(item_as_str)
+                                    .unwrap_or_default();
+                                if item_sid == expected_sid {
+                                    recorded_vault_roles.insert(role);
+                                } else if let Some(cap) = StreamWriteCap::from_item(item) {
+                                    let _ = register_write_cap_in_store(&db_path_buf, &cap);
+                                    role_caps.insert(role.clone(), cap);
+                                    recorded_vault_roles.insert(role);
+                                }
                             }
                         }
+                        Some("VaultDevice") => {
+                            if let Some(rec) = parse_vault_device_entry(&entries) {
+                                upsert_vault_device_record(&mut vault_devices, rec);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -5007,6 +5124,7 @@ impl SubverseNode {
             public_identity,
             role_caps,
             recorded_vault_roles,
+            vault_devices,
             attached_sibling_slots: HashSet::new(),
             announced_dm_weaves: HashSet::new(),
             watched_system_streams: HashMap::new(),
@@ -5069,6 +5187,9 @@ impl SubverseNode {
         }
         if keys.provisioned && !pending_links.is_empty() {
             queue_verified_links_locked(&db_path_buf, &keys, &mut inner, pending_links, &mut pending_writes);
+        }
+        if keys.provisioned && (keys.was_fresh_seed || vault_frontier > 0) {
+            maybe_queue_own_vault_device_write(&keys, &mut inner, &mut pending_writes);
         }
 
         if include_workspace_weave {
@@ -5504,24 +5625,30 @@ impl SubverseNode {
                         let mut guard = self.inner.lock().unwrap();
                         for item in &vault_items {
                             if let Some(entries) = extract_assoc_entries(item) {
-                                if entries.get("type").and_then(item_as_str).as_deref()
-                                    == Some("VaultStream")
-                                {
-                                    if let Some(role) = entries.get("role").and_then(item_as_str) {
-                                        let expected_sid = keys.derive_role_cap(&role).stream_id;
-                                        let item_sid = entries
-                                            .get("stream_id")
-                                            .and_then(item_as_str)
-                                            .unwrap_or_default();
-                                        if item_sid == expected_sid {
-                                            guard.recorded_vault_roles.insert(role);
-                                        } else if let Some(cap) = StreamWriteCap::from_item(item) {
-                                            let _ =
-                                                register_write_cap_in_store(&self.db_path, &cap);
-                                            guard.role_caps.insert(role.clone(), cap);
-                                            guard.recorded_vault_roles.insert(role);
+                                match entries.get("type").and_then(item_as_str).as_deref() {
+                                    Some("VaultStream") => {
+                                        if let Some(role) = entries.get("role").and_then(item_as_str) {
+                                            let expected_sid = keys.derive_role_cap(&role).stream_id;
+                                            let item_sid = entries
+                                                .get("stream_id")
+                                                .and_then(item_as_str)
+                                                .unwrap_or_default();
+                                            if item_sid == expected_sid {
+                                                guard.recorded_vault_roles.insert(role);
+                                            } else if let Some(cap) = StreamWriteCap::from_item(item) {
+                                                let _ =
+                                                    register_write_cap_in_store(&self.db_path, &cap);
+                                                guard.role_caps.insert(role.clone(), cap);
+                                                guard.recorded_vault_roles.insert(role);
+                                            }
                                         }
                                     }
+                                    Some("VaultDevice") => {
+                                        if let Some(rec) = parse_vault_device_entry(&entries) {
+                                            upsert_vault_device_record(&mut guard.vault_devices, rec);
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -6879,6 +7006,16 @@ impl SubverseNode {
         }
 
         self.activate_provisioned_drawer(&drawer, false, false);
+        {
+            let k_now = self.keys_snapshot();
+            let mut rec_writes = Vec::new();
+            let pa = {
+                let mut g = self.inner.lock().unwrap();
+                maybe_queue_own_vault_device_write(&k_now, &mut g, &mut rec_writes);
+                g.peer_assoc.clone()
+            };
+            flush_pending_writes_sync(&pa, rec_writes);
+        }
         self.host.on_event(NodeEvent::OnboardingChanged);
         EvalOutcome {
             ok: true,
@@ -7009,10 +7146,6 @@ impl SubverseNode {
                 kcats_p2p::root_assign(Item::StreamIn(root_stream.clone()), dh_pub_item)
                     .into_future(),
             );
-            let _ = block_on_tokio(
-                kcats_p2p::root_assign(Item::StreamIn(root_stream.clone()), bundle_item)
-                    .into_future(),
-            );
         }
 
         // Mutable profile edits go into THIS device's own unencrypted public script-signed `profile(slot)` stream
@@ -7139,6 +7272,7 @@ impl SubverseNode {
                 let s_item = build_settings_item(&guard.shipping_address, &guard.saved_relays);
                 queue_role_write(&keys, &mut guard, "settings", s_item, &mut vault_writes);
             }
+            maybe_queue_own_vault_device_write(&keys, &mut guard, &mut vault_writes);
         }
         flush_pending_writes_sync(&peer_assoc, vault_writes);
 
@@ -7731,16 +7865,86 @@ impl SubverseNode {
 
     pub fn device_delegation_info(&self) -> DeviceDelegationInfo {
         let keys = self.keys_snapshot();
+        let vault_len = self.inner.lock().unwrap().vault_devices.len();
         DeviceDelegationInfo {
             root_address: keys.root_address,
             device_slot_hex: keys.device_slot_hex,
             child_hash_b64: encode_b64(&keys.child_hash),
             hop_depth: keys.hop_depth,
-            known_device_count: keys.known_device_slots.len() as u32,
+            known_device_count: keys.known_device_slots.len().max(vault_len) as u32,
             can_upgrade_to_direct: keys.provisioned
                 && (keys.hop_depth > 1 || !keys.supports_chain_delegation),
             supports_chain_delegation: keys.supports_chain_delegation,
         }
+    }
+
+    pub fn known_devices(&self) -> Vec<VaultDeviceInfo> {
+        let keys = self.keys_snapshot();
+        if !keys.provisioned {
+            return Vec::new();
+        }
+        let mut records: HashMap<String, VaultDeviceRecord> = {
+            let guard = self.inner.lock().unwrap();
+            let mut m = guard.vault_devices.clone();
+            if !keys.device_slot_hex.is_empty() && !m.contains_key(&keys.device_slot_hex) {
+                m.insert(
+                    keys.device_slot_hex.clone(),
+                    VaultDeviceRecord {
+                        device_slot_hex: keys.device_slot_hex.clone(),
+                        child_hash_b64: encode_b64(&keys.child_hash),
+                        device_name: guard.device_name.clone(),
+                        hop_depth: keys.hop_depth.max(1),
+                        updated_at_ms: 0,
+                    },
+                );
+            }
+            m
+        };
+        for slot in &keys.known_device_slots {
+            if !slot.is_empty() && !records.contains_key(slot) {
+                records.insert(
+                    slot.clone(),
+                    VaultDeviceRecord {
+                        device_slot_hex: slot.clone(),
+                        child_hash_b64: String::new(),
+                        device_name: format!("Device {}", &slot[..8.min(slot.len())]),
+                        hop_depth: 1,
+                        updated_at_ms: 0,
+                    },
+                );
+            }
+        }
+        let shared = kcats_db::open_shared_store(&self.db_path).ok();
+        let store_guard = shared.as_ref().and_then(|s| s.lock().ok());
+        let mut out: Vec<VaultDeviceInfo> = records
+            .into_values()
+            .map(|r| {
+                let is_revoked = store_guard
+                    .as_ref()
+                    .and_then(|st| {
+                        decode_digest_32(&r.child_hash_b64)
+                            .ok()
+                            .and_then(|ch| st.is_key_revoked(&keys.root_id_bytes, &ch).ok())
+                    })
+                    .unwrap_or(false);
+                VaultDeviceInfo {
+                    is_current_device: r.device_slot_hex == keys.device_slot_hex,
+                    device_slot_hex: r.device_slot_hex,
+                    child_hash_b64: r.child_hash_b64,
+                    device_name: r.device_name,
+                    hop_depth: r.hop_depth,
+                    is_revoked,
+                    updated_at_ms: r.updated_at_ms,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.is_current_device
+                .cmp(&a.is_current_device)
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                .then_with(|| a.device_slot_hex.cmp(&b.device_slot_hex))
+        });
+        out
     }
 
     pub fn start_pair_new_device(&self) -> PairDeviceStage {
@@ -8040,24 +8244,6 @@ impl SubverseNode {
         ])
         .fit();
         let _ = block_on_tokio(kcats_p2p::stream_sync(peer_assoc.clone(), r_sync).into_future());
-
-        // Publish the child DelegatedKey + LockScript preimages + `parent_hash` onto root_address!
-        if let (Some(my_bundle), Some(grant_item)) = (
-            serialize::parse(keys.deleg_bundle_edn.clone())
-                .ok()
-                .and_then(|mut l| l.pop_front()),
-            serialize::parse(grant_edn.clone())
-                .ok()
-                .and_then(|mut l| l.pop_front()),
-        ) {
-            if let Ok(Item::StreamIn(root_stream)) =
-                block_on_tokio(kcats_p2p::root_create(peer_assoc.clone(), my_bundle).into_future())
-            {
-                let _ = block_on_tokio(
-                    kcats_p2p::root_assign(Item::StreamIn(root_stream), grant_item).into_future(),
-                );
-            }
-        }
         let root_tree_size = stream_tree_size_in_store(&self.db_path, &keys.root_address).max(1);
 
         let mut merged_slots = keys.known_device_slots.clone();
@@ -8131,14 +8317,18 @@ impl SubverseNode {
             let mut kw = self.keys.write().unwrap();
             kw.known_device_slots = merged_slots;
         }
-        {
+        let own_vault_writes = {
             let mut guard = self.inner.lock().unwrap();
+            let mut vw = Vec::new();
+            maybe_queue_own_vault_device_write(&self.keys_snapshot(), &mut guard, &mut vw);
             guard.pair_session.abort_and_zeroize();
             guard.pair_session.stage = PairDeviceStage::Completed {
                 root_address: keys.root_address.clone(),
                 hop_depth: grant_hop_depth,
             };
-        }
+            vw
+        };
+        flush_pending_writes_sync(&peer_assoc, own_vault_writes);
 
         if let Some(node_arc) = self_weak.and_then(|w| w.upgrade()) {
             attach_sibling_device_slot(&node_arc, &new_slot);
@@ -8237,26 +8427,6 @@ impl SubverseNode {
         ])
         .fit();
         let _ = block_on_tokio(kcats_p2p::stream_sync(peer_assoc.clone(), r_sync).into_future());
-
-        let root_kp: Item = assoc::Association::derive_iter([
-            (fit!("type"), fit!("elliptic-curve-key")),
-            (fit!("public"), root_pk.to_vec().fit()),
-            (fit!("secret"), root_sk.to_vec().fit()),
-        ])
-        .fit();
-        if let Some(new_bundle_item) = serialize::parse(new_bundle_edn.clone())
-            .ok()
-            .and_then(|mut l| l.pop_front())
-        {
-            if let Ok(Item::StreamIn(root_stream)) =
-                block_on_tokio(kcats_p2p::root_create(peer_assoc.clone(), root_kp).into_future())
-            {
-                let _ = block_on_tokio(
-                    kcats_p2p::root_assign(Item::StreamIn(root_stream), new_bundle_item)
-                        .into_future(),
-                );
-            }
-        }
         drop(root_sk);
         drop(master_seed);
 
@@ -8291,7 +8461,9 @@ impl SubverseNode {
                     Some((new_lock_edn.clone(), new_signer_edn.clone(), rid));
             }
         }
+        let mut upgraded_vault_writes = Vec::new();
         {
+            let keys_after = self.keys_snapshot();
             let mut guard = self.inner.lock().unwrap();
             for cap in guard.role_caps.values_mut() {
                 sids_to_update.push(cap.stream_id.clone());
@@ -8313,7 +8485,9 @@ impl SubverseNode {
                 )
                 .ok();
             }
+            maybe_queue_own_vault_device_write(&keys_after, &mut guard, &mut upgraded_vault_writes);
         }
+        flush_pending_writes_sync(&peer_assoc, upgraded_vault_writes);
         if let Ok(shared) = kcats_db::open_shared_store(&self.db_path) {
             if let Ok(store) = shared.lock() {
                 for (h, l_edn) in build_lock_preimage_map_from_bundle_edn(
@@ -8899,17 +9073,23 @@ fn spawn_pair_new_device_watcher(
 
                     nl.activate_provisioned_drawer(&drawer, false, false);
                     let fallback_dn = payload.display_name.trim().to_string();
-                    if !fallback_dn.is_empty() {
+                    let paired_writes = {
+                        let k_now = nl.keys_snapshot();
                         let mut g = nl.inner.lock().unwrap();
-                        if g.public_identity.display_name.trim().is_empty()
-                            || g.public_identity.display_name == g.device_name
+                        if !fallback_dn.is_empty()
+                            && (g.public_identity.display_name.trim().is_empty()
+                                || g.public_identity.display_name == g.device_name)
                         {
                             let (initials, handle) = compute_initials_and_handle(&fallback_dn);
                             g.public_identity.display_name = fallback_dn;
                             g.public_identity.initials = initials;
                             g.public_identity.handle = handle;
                         }
-                    }
+                        let mut vw = Vec::new();
+                        maybe_queue_own_vault_device_write(&k_now, &mut g, &mut vw);
+                        vw
+                    };
+                    flush_pending_writes_async(&peer_assoc, paired_writes).await;
                     sync_device_manifest_async(&nl).await;
                     poll_contact_profile_slots_async(&nl).await;
                     {
@@ -9644,8 +9824,14 @@ fn append_outbound_item_to_weave(
     };
 
     if let Some(out_cap) = out_cap_opt {
-        let short_sid = &out_cap.stream_id[..8.min(out_cap.stream_id.len())];
-        let msg_id = format!("msg_{short_sid}_{sent_at_ms}_{seq_num}");
+        let mut rand_id = [0u8; 16];
+        if getrandom::getrandom(&mut rand_id).is_err() {
+            let fb = Sha256::digest(
+                format!("{}:{}:{}", out_cap.stream_id, sent_at_ms, seq_num).as_bytes(),
+            );
+            rand_id.copy_from_slice(&fb[..16]);
+        }
+        let msg_id = format!("msg_{}", hex::encode(rand_id));
         let msg_item: Item = assoc::Association::derive_iter([
             (fit!("type"), fit!("Message")),
             (fit!("id"), msg_id.fit()),
@@ -10257,17 +10443,28 @@ fn spawn_sibling_vault_watcher(node: &Arc<SubverseNode>, v_cap: StreamReadCap, f
             let Some(e) = extract_assoc_entries(&ev_item) else {
                 continue;
             };
-            if e.get("type").and_then(item_as_str).as_deref() != Some("VaultStream") {
-                continue;
+            match e.get("type").and_then(item_as_str).as_deref() {
+                Some("VaultStream") => {
+                    let (Some(role), Some(cap)) = (
+                        e.get("role").and_then(item_as_str),
+                        StreamReadCap::from_item(&ev_item),
+                    ) else {
+                        continue;
+                    };
+                    let f = register_read_cap_in_store(&node_live.db_path, &cap);
+                    spawn_role_stream_watcher(&node_live, &role, cap, f, true);
+                }
+                Some("VaultDevice") => {
+                    if let Some(rec) = parse_vault_device_entry(&e) {
+                        {
+                            let mut g = node_live.inner.lock().unwrap();
+                            upsert_vault_device_record(&mut g.vault_devices, rec);
+                        }
+                        node_live.host.on_event(NodeEvent::DevicePairChanged);
+                    }
+                }
+                _ => {}
             }
-            let (Some(role), Some(cap)) = (
-                e.get("role").and_then(item_as_str),
-                StreamReadCap::from_item(&ev_item),
-            ) else {
-                continue;
-            };
-            let f = register_read_cap_in_store(&node_live.db_path, &cap);
-            spawn_role_stream_watcher(&node_live, &role, cap, f, true);
         }
     });
     let ah = join.abort_handle();
@@ -10416,11 +10613,21 @@ fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot: &str) {
     }
 
     let v_cap = keys.derive_vault_read_cap_for_slot(&clean_slot);
-    let vf = register_read_cap_in_store(&node.db_path, &v_cap);
+    let _ = register_read_cap_in_store(&node.db_path, &v_cap);
+    let (v_items, vf) = read_stream_with_frontier(&node.db_path, &v_cap.stream_id);
     spawn_sibling_vault_watcher(node, v_cap, vf);
 
     let (role_caps_frontiers, watchers_to_spawn, pump_list, updated_wids, pending_links, contact_roots, peer_assoc) = {
         let mut guard = node.inner.lock().unwrap();
+        for v_item in &v_items {
+            if let Some(e) = extract_assoc_entries(v_item) {
+                if e.get("type").and_then(item_as_str).as_deref() == Some("VaultDevice") {
+                    if let Some(rec) = parse_vault_device_entry(&e) {
+                        upsert_vault_device_record(&mut guard.vault_devices, rec);
+                    }
+                }
+            }
+        }
         let mut new_watchers = Vec::new();
         let mut pump_list = Vec::new();
         let mut all_links = Vec::new();
@@ -10596,7 +10803,11 @@ async fn sync_device_manifest_async(node: &Arc<SubverseNode>) {
 
 async fn sync_profile_slots_async(node: &Arc<SubverseNode>) {
     let keys = node.keys_snapshot();
-    if !keys.provisioned {
+    if !keys.provisioned || keys.device_slot_hex.is_empty() {
+        return;
+    }
+    let my_prof_sid = derive_profile_stream_id_for_slot(&keys.root_id_bytes, &keys.device_slot_hex);
+    if stream_tree_size_in_store(&node.db_path, &my_prof_sid) == 0 {
         return;
     }
     let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
@@ -10607,11 +10818,8 @@ async fn sync_profile_slots_async(node: &Arc<SubverseNode>) {
         .map(|p| sanitize_slot_list(p.slots))
         .unwrap_or_default();
 
-    let mut combined = keys.known_device_slots.clone();
-    if !keys.device_slot_hex.is_empty() {
-        combined.push(keys.device_slot_hex.clone());
-    }
-    combined.extend(remote_slots.iter().cloned());
+    let mut combined = remote_slots.clone();
+    combined.push(keys.device_slot_hex.clone());
     let merged = sanitize_slot_list(combined);
 
     if merged != remote_slots {
@@ -10986,23 +11194,34 @@ fn spawn_system_stream_watchers(
                 let Some(e) = extract_assoc_entries(&ev_item) else {
                     continue;
                 };
-                if e.get("type").and_then(item_as_str).as_deref() != Some("VaultStream") {
-                    continue;
-                }
-                let (Some(role), Some(cap)) = (
-                    e.get("role").and_then(item_as_str),
-                    StreamWriteCap::from_item(&ev_item),
-                ) else {
-                    continue;
-                };
-                let _ = register_write_cap_in_store(&node_live.db_path, &cap);
-                let prev_sid = {
-                    let mut g = node_live.inner.lock().unwrap();
-                    g.recorded_vault_roles.insert(role.clone());
-                    g.role_caps.insert(role.clone(), cap.clone()).map(|c| c.stream_id)
-                };
-                if prev_sid.as_deref() != Some(cap.stream_id.as_str()) {
-                    spawn_role_stream_watcher(&node_live, &role, cap.to_read_cap(), 0, false);
+                match e.get("type").and_then(item_as_str).as_deref() {
+                    Some("VaultStream") => {
+                        let (Some(role), Some(cap)) = (
+                            e.get("role").and_then(item_as_str),
+                            StreamWriteCap::from_item(&ev_item),
+                        ) else {
+                            continue;
+                        };
+                        let _ = register_write_cap_in_store(&node_live.db_path, &cap);
+                        let prev_sid = {
+                            let mut g = node_live.inner.lock().unwrap();
+                            g.recorded_vault_roles.insert(role.clone());
+                            g.role_caps.insert(role.clone(), cap.clone()).map(|c| c.stream_id)
+                        };
+                        if prev_sid.as_deref() != Some(cap.stream_id.as_str()) {
+                            spawn_role_stream_watcher(&node_live, &role, cap.to_read_cap(), 0, false);
+                        }
+                    }
+                    Some("VaultDevice") => {
+                        if let Some(rec) = parse_vault_device_entry(&e) {
+                            {
+                                let mut g = node_live.inner.lock().unwrap();
+                                upsert_vault_device_record(&mut g.vault_devices, rec);
+                            }
+                            node_live.host.on_event(NodeEvent::DevicePairChanged);
+                        }
+                    }
+                    _ => {}
                 }
             }
         });
@@ -16532,8 +16751,8 @@ END:VCARD\r\n";
             laptop2.weave_items(bob_wid.clone()).len()
         );
 
-        // Verify wire messages never leak device names (`author_name` omitted on wire) and peers see
-        // identical resolved sender identity ("Alice") regardless of which device sent!
+        // Verify wire messages never leak device names (`author_name` omitted on wire, random 128-bit `msg_id`)
+        // and peers see identical resolved sender identity ("Alice") regardless of which device sent!
         for sid in [&p_dm_sid, &l_dm_sid] {
             let (raw_msgs, _) = read_stream_with_frontier(&db_bob, sid);
             for raw in &raw_msgs {
@@ -16543,12 +16762,72 @@ END:VCARD\r\n";
                             !e.contains_key("author_name"),
                             "Wire Message must omit author_name/device_name; got {e:?}"
                         );
+                        let mid = e.get("id").and_then(item_as_str).unwrap_or_default();
+                        assert!(
+                            mid.starts_with("msg_")
+                                && mid.len() == 36
+                                && mid[4..].bytes().all(|b| b.is_ascii_hexdigit()),
+                            "Wire msg_id must be random 128-bit hex (no stream prefix/seq/ts); got {mid:?}"
+                        );
                     }
                 }
                 let emitted = raw.emit();
                 assert!(!emitted.contains("Alice Phone") && !emitted.contains("Alice Laptop"));
             }
         }
+        // Revocation-only public root stream: ZERO DelegatedKey nodes exist on Alice's public root stream!
+        for store_path in [&db_bob, &db_phone] {
+            let root_nodes = kcats_db::open_shared_store(store_path)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .list_live_nodes(&alice_root)
+                .unwrap();
+            assert!(
+                root_nodes.iter().all(|n| n.node_type != "DelegatedKey"),
+                "Public root stream must not publish DelegatedKey allow-lists; found {:?}",
+                root_nodes
+                    .iter()
+                    .filter(|n| n.node_type == "DelegatedKey")
+                    .collect::<Vec<_>>()
+            );
+        }
+        // Private Vault device inventory is synced across Alice's own devices!
+        let mut vault_synced = false;
+        for _ in 0..40 {
+            let pd = phone2.known_devices();
+            let ld = laptop2.known_devices();
+            if pd.len() == 2
+                && ld.len() == 2
+                && pd.iter().any(|d| d.device_name == "Alice Phone")
+                && pd.iter().any(|d| d.device_name == "Alice Laptop")
+                && ld.iter().any(|d| d.device_name == "Alice Phone")
+                && ld.iter().any(|d| d.device_name == "Alice Laptop")
+            {
+                vault_synced = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(
+            vault_synced,
+            "Phone and Laptop must share private VaultDevice records; phone={:?} laptop={:?}",
+            phone2.known_devices(),
+            laptop2.known_devices()
+        );
+        // Minimal public profile slots: only Phone edited its profile, so Laptop's slot is NOT in subverse-profile-slots-v1
+        let pub_prof_slots = block_on_tokio(dht_get_bytes_async(
+            &hub_peer,
+            &profile_slots_dht_key(&p_keys.root_id_bytes),
+        ))
+        .and_then(|b| serde_json::from_slice::<DhtSlotListV1>(&b).ok())
+        .map(|v| v.slots)
+        .unwrap_or_default();
+        assert!(pub_prof_slots.contains(&p_keys.device_slot_hex));
+        assert!(
+            !pub_prof_slots.contains(&l_keys.device_slot_hex),
+            "Device that never edited profile must not leak into subverse-profile-slots-v1: {pub_prof_slots:?}"
+        );
         for w_item in bob2.weave_items(alice_wid) {
             match &w_item.content.nodes[w_item.content.root as usize].kind {
                 UiKind::Message {
@@ -16832,6 +17111,33 @@ END:VCARD\r\n";
         assert!(
             bob_got_2,
             "Upgraded 1-hop Laptop's msg 2 on existing stream MUST still be accepted after Phone revocation"
+        );
+
+        // Verify ZERO DelegatedKey nodes were ever published onto Alice's public root stream!
+        let bob_root_nodes = kcats_db::open_shared_store(&db_bob)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .list_live_nodes(&alice_root)
+            .unwrap();
+        assert!(
+            bob_root_nodes.iter().all(|n| n.node_type != "DelegatedKey"),
+            "Public root stream must remain revocation-only (no DelegatedKey nodes)"
+        );
+
+        // Verify private Vault device list on Laptop shows Phone revoked and Laptop active!
+        let l_devs = laptop.known_devices();
+        assert!(
+            l_devs
+                .iter()
+                .any(|d| d.child_hash_b64 == encode_b64(&phone_child_hash) && d.is_revoked),
+            "Laptop's Vault device list must show stolen Phone as revoked; got {l_devs:?}"
+        );
+        assert!(
+            l_devs
+                .iter()
+                .any(|d| d.is_current_device && !d.is_revoked && d.hop_depth == 1),
+            "Laptop's Vault device list must show Laptop active at hop_depth=1; got {l_devs:?}"
         );
 
         let _ = block_on_tokio(kcats_p2p::peer_stop(hub_peer).into_future());

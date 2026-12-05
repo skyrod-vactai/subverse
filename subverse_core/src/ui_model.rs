@@ -429,6 +429,17 @@ pub struct DeviceDelegationInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct VaultDeviceInfo {
+    pub device_slot_hex: String,
+    pub child_hash_b64: String,
+    pub device_name: String,
+    pub hop_depth: u32,
+    pub is_current_device: bool,
+    pub is_revoked: bool,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct LinkedIdentityView {
     pub source_address: String,
     pub target_address: String,

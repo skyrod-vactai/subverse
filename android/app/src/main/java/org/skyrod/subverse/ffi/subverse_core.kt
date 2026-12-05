@@ -926,6 +926,8 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
 
 
 
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1021,6 +1023,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_method_subversenode_inspect_slot(`ptr`: Pointer,`index`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_inspect_weave_program(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_known_devices(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_linked_identities(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1276,6 +1280,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_inspect_weave_program(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_known_devices(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_linked_identities(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_loaded_schemas(
@@ -1469,6 +1475,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_inspect_weave_program() != 44517.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_known_devices() != 9082.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_linked_identities() != 3163.toShort()) {
@@ -2579,6 +2588,8 @@ public interface SubverseNodeInterface {
     
     fun `inspectWeaveProgram`(`weaveId`: kotlin.String): kotlin.String?
     
+    fun `knownDevices`(): List<VaultDeviceInfo>
+    
     fun `linkedIdentities`(): List<LinkedIdentityView>
     
     fun `loadedSchemas`(): List<SchemaSummary>
@@ -3031,6 +3042,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_inspect_weave_program(
         it, FfiConverterString.lower(`weaveId`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `knownDevices`(): List<VaultDeviceInfo> {
+            return FfiConverterSequenceTypeVaultDeviceInfo.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_known_devices(
+        it, _status)
 }
     }
     )
@@ -4595,6 +4618,58 @@ public object FfiConverterTypeUiTree: FfiConverterRustBuffer<UiTree> {
     override fun write(value: UiTree, buf: ByteBuffer) {
             FfiConverterUInt.write(value.`root`, buf)
             FfiConverterSequenceTypeUiNode.write(value.`nodes`, buf)
+    }
+}
+
+
+
+data class VaultDeviceInfo (
+    var `deviceSlotHex`: kotlin.String, 
+    var `childHashB64`: kotlin.String, 
+    var `deviceName`: kotlin.String, 
+    var `hopDepth`: kotlin.UInt, 
+    var `isCurrentDevice`: kotlin.Boolean, 
+    var `isRevoked`: kotlin.Boolean, 
+    var `updatedAtMs`: kotlin.Long
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeVaultDeviceInfo: FfiConverterRustBuffer<VaultDeviceInfo> {
+    override fun read(buf: ByteBuffer): VaultDeviceInfo {
+        return VaultDeviceInfo(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: VaultDeviceInfo) = (
+            FfiConverterString.allocationSize(value.`deviceSlotHex`) +
+            FfiConverterString.allocationSize(value.`childHashB64`) +
+            FfiConverterString.allocationSize(value.`deviceName`) +
+            FfiConverterUInt.allocationSize(value.`hopDepth`) +
+            FfiConverterBoolean.allocationSize(value.`isCurrentDevice`) +
+            FfiConverterBoolean.allocationSize(value.`isRevoked`) +
+            FfiConverterLong.allocationSize(value.`updatedAtMs`)
+    )
+
+    override fun write(value: VaultDeviceInfo, buf: ByteBuffer) {
+            FfiConverterString.write(value.`deviceSlotHex`, buf)
+            FfiConverterString.write(value.`childHashB64`, buf)
+            FfiConverterString.write(value.`deviceName`, buf)
+            FfiConverterUInt.write(value.`hopDepth`, buf)
+            FfiConverterBoolean.write(value.`isCurrentDevice`, buf)
+            FfiConverterBoolean.write(value.`isRevoked`, buf)
+            FfiConverterLong.write(value.`updatedAtMs`, buf)
     }
 }
 
@@ -6587,6 +6662,34 @@ public object FfiConverterSequenceTypeUiNode: FfiConverterRustBuffer<List<UiNode
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeUiNode.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeVaultDeviceInfo: FfiConverterRustBuffer<List<VaultDeviceInfo>> {
+    override fun read(buf: ByteBuffer): List<VaultDeviceInfo> {
+        val len = buf.getInt()
+        return List<VaultDeviceInfo>(len) {
+            FfiConverterTypeVaultDeviceInfo.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<VaultDeviceInfo>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeVaultDeviceInfo.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<VaultDeviceInfo>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeVaultDeviceInfo.write(it, buf)
         }
     }
 }
