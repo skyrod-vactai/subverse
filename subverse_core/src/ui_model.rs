@@ -105,6 +105,13 @@ pub struct UiField {
     pub value_node: u32,
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct UiKeyValueRow {
+    pub key: String,
+    pub value_node: u32,
+    pub preview_hint: Option<String>,
+}
+
 /// Fixed native leaf primitives + smart structural containers (`AssociationCard` & `CollectionView`).
 /// Child references are arena indices into `UiTree.nodes` so arbitrary nesting crosses FFI cleanly.
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -203,6 +210,26 @@ pub enum UiKind {
         supports_table: bool,
         table_columns: Vec<String>,
         items: Vec<u32>,
+        is_set: bool,
+        truncated_count: u32,
+    },
+    DrilldownRef {
+        type_name: String,
+        type_hue: u16,
+        summary: String,
+        drill_kcats: Option<String>,
+    },
+    KeyValueCard {
+        type_label: String,
+        type_hue: u16,
+        subtitle: Option<String>,
+        is_error: bool,
+        rows: Vec<UiKeyValueRow>,
+        truncated_count: u32,
+    },
+    BytesView {
+        byte_len: u64,
+        preview: String,
     },
 }
 
@@ -223,12 +250,65 @@ pub struct UiTree {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct SpecSlotCheck {
+    pub slot_index: u32,
+    pub expected_type: String,
+    pub param_name: Option<String>,
+    pub actual_type: Option<String>,
+    pub matches: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct WordExample {
+    pub code: String,
+    pub expected: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct StackBridge {
+    pub code: String,
+    pub explanation: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct WordCompletion {
+    pub word: String,
+    pub matched_alias: Option<String>,
+    pub module: String,
+    pub spec_summary: String,
+    pub fits_stack: bool,
+    pub doc: Option<String>,
+    pub slot_checks: Vec<SpecSlotCheck>,
+    pub examples: Vec<WordExample>,
+    pub bridges: Vec<StackBridge>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct WordModuleCount {
+    pub module: String,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct WordSuggestionsResult {
+    pub words: Vec<SuggestedWord>,
+    pub modules: Vec<WordModuleCount>,
+    pub draft_projected_types: Vec<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct SuggestedWord {
     pub word: String,
     pub label: String,
     pub doc: Option<String>,
     pub is_primary: bool,
     pub is_peer_word: bool,
+    pub module: String,
+    pub spec_summary: String,
+    pub slot_checks: Vec<SpecSlotCheck>,
+    pub examples: Vec<WordExample>,
+    pub score: i32,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

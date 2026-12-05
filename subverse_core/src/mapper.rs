@@ -1,8 +1,10 @@
 use crate::ui_model::*;
+use crate::word_help;
 use kcats::derivation::*;
 use kcats::serialize::Emit;
 use kcats::types::container::associative::KeyItem;
-use kcats::types::container::environment::{check_type, Environment};
+use kcats::types::container::dictionary::{Entry as DictEntry, Executable};
+use kcats::types::container::environment::Environment;
 use kcats::types::container::pipe::db as kcats_db;
 use kcats::types::{Item, Word};
 use std::collections::{BTreeMap, HashMap};
@@ -493,9 +495,53 @@ pub fn summarize_stack_item(
             false,
             false,
         ),
+        Item::Char(c) => ("Char".to_string(), format!("\\{c}"), false, false),
+        Item::Bytes(b) => ("Bytes".to_string(), format!("{} B", b.len()), false, false),
+        Item::Dictionary(d) => (
+            "Dict".to_string(),
+            format!("{} words", d.lingo.len()),
+            false,
+            false,
+        ),
+        Item::Words(w) => ("Words".to_string(), format!("{} entries", w.len()), false, false),
+        Item::DictEntry(e) => {
+            let preview = e
+                .doc
+                .as_deref()
+                .and_then(|d| d.lines().map(str::trim).find(|l| !l.is_empty()))
+                .map(|l| truncate_str(l, 22))
+                .unwrap_or_else(|| "word entry".to_string());
+            ("DictEntry".to_string(), preview, false, false)
+        }
+        Item::Env(e) => (
+            "Env".to_string(),
+            format!("stack {}", e.stack.len()),
+            false,
+            false,
+        ),
+        Item::Error(e) => {
+            let msg = e
+                .reason()
+                .and_then(item_as_str)
+                .map(|r| truncate_str(&r, 22))
+                .unwrap_or_else(|| "error".to_string());
+            ("Error".to_string(), msg, false, false)
+        }
+        Item::Set(s) => (
+            "Set".to_string(),
+            format!("{} item{}", s.len(), if s.len() == 1 { "" } else { "s" }),
+            true,
+            false,
+        ),
         Item::Word(w) if w.data.as_str() == "✅" => {
             ("Bool".to_string(), "true".to_string(), false, false)
         }
+        Item::Word(w) => (
+            "Word".to_string(),
+            truncate_str(w.data.as_str(), 22),
+            false,
+            false,
+        ),
         other => {
             if let Some(entries) = extract_assoc_entries(other) {
                 let raw_t = entries
@@ -598,11 +644,74 @@ pub struct ArenaBuilder<'a> {
     pub local_identities: &'a [String],
     pub author_names: &'a HashMap<String, String>,
     pub intro_statuses: &'a HashMap<String, String>,
+    pub shallow_drilldown: bool,
+    pub is_tos_slot: bool,
+    pub subverse_ns: Option<&'a [u8]>,
+}
+
+fn format_key_literal(key: &KeyItem) -> Option<String> {
+    match key {
+        KeyItem::Word(w) => {
+            if w.namespace.is_some() {
+                return None;
+            }
+            let s = w.data.as_str();
+            if s.is_empty()
+                || s.chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '[' | ']' | '"' | ';'))
+            {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        }
+        KeyItem::String(s) => {
+            let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+            Some(format!("\"{escaped}\""))
+        }
+        KeyItem::Int(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn format_assoc_key_literal(key_str: &str) -> Option<String> {
+    if key_str.is_empty() {
+        return None;
+    }
+    if !key_str
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '[' | ']' | '"' | ';'))
+    {
+        if let Ok(w) = Word::try_derive(key_str) {
+            if w.namespace.is_none() {
+                return Some(key_str.to_string());
+            }
+        }
+    }
+    let escaped = key_str.replace('\\', "\\\\").replace('"', "\\\"");
+    Some(format!("\"{escaped}\""))
+}
+
+fn format_bytes_preview(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "empty (0 B)".to_string();
+    }
+    let hex_str: String = bytes
+        .iter()
+        .take(24)
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if bytes.len() > 24 {
+        format!("{hex_str} …")
+    } else {
+        hex_str
+    }
 }
 
 impl<'a> ArenaBuilder<'a> {
     pub fn build_tree(&mut self, item: &Item, register_handles: bool) -> UiTree {
-        let root = self.build_node(item, register_handles);
+        let root = self.build_node_at_depth(item, register_handles, 0, None);
         UiTree {
             root,
             nodes: std::mem::take(&mut self.nodes),
@@ -689,13 +798,163 @@ impl<'a> ArenaBuilder<'a> {
     }
 
     pub fn build_node(&mut self, item: &Item, register_handle: bool) -> u32 {
+        self.build_node_at_depth(item, register_handle, 0, None)
+    }
+
+    fn collapse_nested_summary(&self, item: &Item) -> Option<(String, String)> {
+        match item {
+            Item::Nothing => Some(("List".to_string(), "0 items (🔳)".to_string())),
+            Item::List(l) => {
+                if let Some(entries) = extract_assoc_entries(item) {
+                    let t = entries
+                        .get("type")
+                        .and_then(item_as_str)
+                        .map(|s| capitalize_first(&s))
+                        .unwrap_or_else(|| "Assoc".to_string());
+                    let title = entries
+                        .get("title")
+                        .or_else(|| entries.get("name"))
+                        .and_then(item_as_str)
+                        .filter(|s| !s.trim().is_empty());
+                    let summary = match title {
+                        Some(name) => format!("{} ({} fields)", truncate_str(&name, 22), entries.len()),
+                        None => format!("{} fields", entries.len()),
+                    };
+                    Some((t, summary))
+                } else {
+                    Some((
+                        "List".to_string(),
+                        format!("{} item{}", l.len(), if l.len() == 1 { "" } else { "s" }),
+                    ))
+                }
+            }
+            Item::Set(s) => Some((
+                "Set".to_string(),
+                format!("{} item{}", s.len(), if s.len() == 1 { "" } else { "s" }),
+            )),
+            Item::Assoc(a) => {
+                let entries = extract_assoc_entries(item).unwrap_or_default();
+                let t = entries
+                    .get("type")
+                    .and_then(item_as_str)
+                    .map(|s| capitalize_first(&s))
+                    .unwrap_or_else(|| "Assoc".to_string());
+                let title = entries
+                    .get("title")
+                    .or_else(|| entries.get("name"))
+                    .and_then(item_as_str)
+                    .filter(|s| !s.trim().is_empty());
+                let summary = match title {
+                    Some(name) => format!("{} ({} fields)", truncate_str(&name, 22), a.len()),
+                    None => format!("{} fields", a.len()),
+                };
+                Some((t, summary))
+            }
+            Item::Dictionary(d) => Some(("Dict".to_string(), format!("{} words", d.lingo.len()))),
+            Item::Words(w) => Some(("Words".to_string(), format!("{} entries", w.len()))),
+            Item::DictEntry(e) => {
+                let spec_s = word_help::format_spec_summary(e);
+                let hint = e
+                    .doc
+                    .as_deref()
+                    .and_then(|d| d.lines().map(str::trim).find(|l| !l.is_empty()))
+                    .map(|l| truncate_str(l, 28))
+                    .unwrap_or_else(|| {
+                        if spec_s.is_empty() {
+                            "entry".to_string()
+                        } else {
+                            spec_s
+                        }
+                    });
+                Some(("DictEntry".to_string(), hint))
+            }
+            Item::Env(e) => Some(("Env".to_string(), format!("stack {}", e.stack.len()))),
+            Item::Error(e) => {
+                let reason = e
+                    .reason()
+                    .and_then(item_as_str)
+                    .map(|r| truncate_str(&r, 26))
+                    .unwrap_or_else(|| "error".to_string());
+                Some(("Error".to_string(), reason))
+            }
+            Item::Program(p) => Some((
+                "Program".to_string(),
+                truncate_str(&Item::Program(p.clone()).emit(), 34),
+            )),
+            Item::StreamIn(s) => Some((
+                "Stream".to_string(),
+                s.metadata()
+                    .and_then(|m| extract_meta_title(&m))
+                    .map(|t| truncate_str(&t, 24))
+                    .unwrap_or_else(|| truncate_str(&s.stream_id, 14)),
+            )),
+            Item::StreamOut(s) => Some((
+                "Stream".to_string(),
+                s.metadata()
+                    .and_then(|m| extract_meta_title(&m))
+                    .map(|t| truncate_str(&t, 24))
+                    .unwrap_or_else(|| truncate_str(&s.stream_id, 14)),
+            )),
+            Item::Bytes(b) if b.len() > 32 => {
+                Some(("Bytes".to_string(), format!("{} B", b.len())))
+            }
+            _ => None,
+        }
+    }
+
+    fn build_node_at_depth(
+        &mut self,
+        item: &Item,
+        register_handle: bool,
+        depth: usize,
+        drill_kcats: Option<String>,
+    ) -> u32 {
         let raw_opt = if register_handle { Some(item) } else { None };
+
+        if self.shallow_drilldown && depth >= 1 {
+            if let Some((type_name, summary)) = self.collapse_nested_summary(item) {
+                let kcats_expr = if self.is_tos_slot { drill_kcats } else { None };
+                return self.alloc(
+                    UiKind::DrilldownRef {
+                        type_hue: hash_type_hue(&type_name),
+                        type_name,
+                        summary,
+                        drill_kcats: kcats_expr,
+                    },
+                    Some(item),
+                );
+            }
+        }
 
         match item {
             Item::String(s) => self.alloc(
                 UiKind::Text {
                     value: (**s).clone(),
                     monospace: false,
+                },
+                raw_opt,
+            ),
+            Item::Char(c) => self.alloc(
+                UiKind::Text {
+                    value: format!("\\{c}"),
+                    monospace: true,
+                },
+                raw_opt,
+            ),
+            Item::Word(w) if w.data.as_str() == "✅" => {
+                self.alloc(UiKind::Bool { value: true }, raw_opt)
+            }
+            Item::Word(w) => self.alloc(
+                UiKind::Text {
+                    value: w.data.to_string(),
+                    monospace: true,
+                },
+                raw_opt,
+            ),
+            Item::Bytes(b) => self.alloc(
+                UiKind::BytesView {
+                    byte_len: b.len() as u64,
+                    preview: format_bytes_preview(b),
                 },
                 raw_opt,
             ),
@@ -711,18 +970,23 @@ impl<'a> ArenaBuilder<'a> {
                 },
                 raw_opt,
             ),
-            Item::Word(w) if w.data.as_str() == "✅" => {
-                self.alloc(UiKind::Bool { value: true }, raw_opt)
-            }
             Item::Nothing => self.alloc(
                 UiKind::CollectionView {
                     default_mode: CollectionMode::List,
                     supports_table: false,
                     table_columns: Vec::new(),
                     items: Vec::new(),
+                    is_set: false,
+                    truncated_count: 0,
                 },
                 raw_opt,
             ),
+            Item::Dictionary(d) => self.build_dictionary_node(d, raw_opt, depth),
+            Item::Words(w) => self.build_words_node(w, raw_opt, depth),
+            Item::DictEntry(e) => self.build_dict_entry_node(e, raw_opt, depth),
+            Item::Env(e) => self.build_env_node(e, raw_opt, depth),
+            Item::Error(e) => self.build_error_node(e, raw_opt, depth),
+            Item::Set(s) => self.build_set_node(s, raw_opt, depth),
             Item::Program(p) => {
                 let code = Item::Program(p.clone()).emit();
                 self.alloc(UiKind::Program { code }, raw_opt)
@@ -808,10 +1072,10 @@ impl<'a> ArenaBuilder<'a> {
             }
             other => {
                 if let Some(entries) = extract_assoc_entries(other) {
-                    return self.build_assoc_node(other, &entries, register_handle);
+                    return self.build_assoc_node(other, &entries, register_handle, depth);
                 }
                 if let Item::List(list) = other {
-                    return self.build_collection_node(other, list, register_handle);
+                    return self.build_collection_node(other, list, register_handle, depth);
                 }
                 self.alloc(
                     UiKind::Text {
@@ -824,11 +1088,402 @@ impl<'a> ArenaBuilder<'a> {
         }
     }
 
+    fn alloc_drilldown_kv_row(
+        &mut self,
+        key_label: String,
+        val_item: &Item,
+        depth: usize,
+        drill_kcats: Option<String>,
+        preview_hint: Option<String>,
+    ) -> UiKeyValueRow {
+        let value_node = self.build_node_at_depth(val_item, true, depth + 1, drill_kcats);
+        UiKeyValueRow {
+            key: key_label,
+            value_node,
+            preview_hint,
+        }
+    }
+
+    fn build_dictionary_node(
+        &mut self,
+        d: &kcats::types::container::dictionary::Dictionary,
+        raw_opt: Option<&Item>,
+        depth: usize,
+    ) -> u32 {
+        let lingo_item = Item::Words(d.lingo.clone());
+        let words_item = Item::Words(d.words.clone());
+        let mod_names: Vec<String> = d
+            .modules
+            .iter()
+            .map(|m| word_help::module_display_name(m.as_slice(), None, self.subverse_ns))
+            .collect();
+        let mut uniq_mods: Vec<String> = Vec::new();
+        for mn in mod_names {
+            if !uniq_mods.contains(&mn) {
+                uniq_mods.push(mn);
+            }
+        }
+        let mods_list: kcats::types::container::List = d
+            .modules
+            .iter()
+            .map(|m| Item::Bytes(Box::new(m.as_ref().clone())))
+            .collect();
+        let mods_item = if mods_list.is_empty() {
+            Item::Nothing
+        } else {
+            Item::List(Box::new(mods_list))
+        };
+
+        let rows = vec![
+            self.alloc_drilldown_kv_row(
+                "lingo".to_string(),
+                &lingo_item,
+                depth,
+                Some("[[lingo] 🔍] 🛡️ ▶️".to_string()),
+                Some("Active resolved word lookup table".to_string()),
+            ),
+            self.alloc_drilldown_kv_row(
+                "words".to_string(),
+                &words_item,
+                depth,
+                Some("[[words] 🔍] 🛡️ ▶️".to_string()),
+                Some("All module-namespaced word definitions".to_string()),
+            ),
+            self.alloc_drilldown_kv_row(
+                "modules".to_string(),
+                &mods_item,
+                depth,
+                Some("[[modules] 🔍] 🛡️ ▶️".to_string()),
+                Some(uniq_mods.join(", ")),
+            ),
+        ];
+
+        self.alloc(
+            UiKind::KeyValueCard {
+                type_label: "Dictionary".to_string(),
+                type_hue: hash_type_hue("Dict"),
+                subtitle: Some(format!("{} active words · {} modules", d.lingo.len(), d.modules.len())),
+                is_error: false,
+                rows,
+                truncated_count: 0,
+            },
+            raw_opt,
+        )
+    }
+
+    fn build_words_node(
+        &mut self,
+        w: &kcats::types::container::dictionary::Words,
+        raw_opt: Option<&Item>,
+        depth: usize,
+    ) -> u32 {
+        let mut entries: Vec<(Word, &DictEntry)> = w.iter().map(|(k, v)| (*k, v)).collect();
+        entries.sort_by(|(wa, _), (wb, _)| {
+            wa.data
+                .as_str()
+                .cmp(wb.data.as_str())
+                .then_with(|| wa.namespace.cmp(&wb.namespace))
+        });
+
+        const MAX_WORDS_ROWS: usize = 500;
+        let total = entries.len();
+        let truncated_count = total.saturating_sub(MAX_WORDS_ROWS) as u32;
+
+        let mut rows = Vec::with_capacity(total.min(MAX_WORDS_ROWS));
+        for (word, entry) in entries.into_iter().take(MAX_WORDS_ROWS) {
+            let key_str = word.data.to_string();
+            let spec_s = word_help::format_spec_summary(entry);
+            let doc_line = entry
+                .doc
+                .as_deref()
+                .and_then(|d| d.lines().map(str::trim).find(|l| !l.is_empty()))
+                .map(|l| truncate_str(l, 52));
+            let mod_name = word_help::module_display_name(
+                entry.namespace.as_slice(),
+                Some(key_str.as_str()),
+                self.subverse_ns,
+            );
+            let hint = match (spec_s.is_empty(), doc_line) {
+                (false, Some(d)) => Some(format!("[{mod_name}] {spec_s} · {d}")),
+                (false, None) => Some(format!("[{mod_name}] {spec_s}")),
+                (true, Some(d)) => Some(format!("[{mod_name}] {d}")),
+                (true, None) => Some(format!("[{mod_name}]")),
+            };
+
+            let drill_kcats = format_key_literal(&KeyItem::Word(word))
+                .map(|lit| format!("[[{lit}] 🔍] 🛡️ ▶️"));
+            let val_item = Item::DictEntry(Box::new(entry.clone()));
+            let value_node =
+                self.build_node_at_depth(&val_item, true, depth + 1, drill_kcats);
+            rows.push(UiKeyValueRow {
+                key: key_str,
+                value_node,
+                preview_hint: hint,
+            });
+        }
+
+        self.alloc(
+            UiKind::KeyValueCard {
+                type_label: "Words".to_string(),
+                type_hue: hash_type_hue("Words"),
+                subtitle: Some(format!("{total} entries")),
+                is_error: false,
+                rows,
+                truncated_count,
+            },
+            raw_opt,
+        )
+    }
+
+    fn build_dict_entry_node(
+        &mut self,
+        e: &DictEntry,
+        raw_opt: Option<&Item>,
+        depth: usize,
+    ) -> u32 {
+        let mod_name =
+            word_help::module_display_name(e.namespace.as_slice(), None, self.subverse_ns);
+        let mut rows = Vec::new();
+
+        let spec_s = word_help::format_spec_summary(e);
+        if !spec_s.is_empty() {
+            let v = self.alloc(
+                UiKind::Text {
+                    value: spec_s,
+                    monospace: true,
+                },
+                None,
+            );
+            rows.push(UiKeyValueRow {
+                key: "spec".to_string(),
+                value_node: v,
+                preview_hint: None,
+            });
+        }
+
+        if let Some(ref doc) = e.doc {
+            let v = self.alloc(
+                UiKind::Text {
+                    value: doc.trim().to_string(),
+                    monospace: false,
+                },
+                None,
+            );
+            rows.push(UiKeyValueRow {
+                key: "doc".to_string(),
+                value_node: v,
+                preview_hint: None,
+            });
+        }
+
+        if !e.names.is_empty() {
+            let v = self.alloc(
+                UiKind::Text {
+                    value: e.names.join(", "),
+                    monospace: true,
+                },
+                None,
+            );
+            rows.push(UiKeyValueRow {
+                key: "names".to_string(),
+                value_node: v,
+                preview_hint: None,
+            });
+        }
+
+        let def_node = match &e.definition {
+            Executable::Axiom(a) => self.alloc(
+                UiKind::Text {
+                    value: format!("builtin_{}", a.name),
+                    monospace: true,
+                },
+                None,
+            ),
+            Executable::Derived(chunk) => {
+                let code_list = kcats::compile::decompile(chunk);
+                let code_item = Item::List(Box::new(code_list));
+                self.build_node_at_depth(
+                    &code_item,
+                    true,
+                    depth + 1,
+                    Some("[[definition] 🔍] 🛡️ ▶️".to_string()),
+                )
+            }
+        };
+        rows.push(UiKeyValueRow {
+            key: "definition".to_string(),
+            value_node: def_node,
+            preview_hint: None,
+        });
+
+        if let Some(ref ex) = e.examples {
+            let ex_item = Item::List(Box::new(ex.clone()));
+            rows.push(self.alloc_drilldown_kv_row(
+                "examples".to_string(),
+                &ex_item,
+                depth,
+                Some("[[examples] 🔍] 🛡️ ▶️".to_string()),
+                None,
+            ));
+        }
+
+        let ns_hash_short = if e.namespace.is_empty() {
+            "core".to_string()
+        } else {
+            truncate_str(&hex::encode(e.namespace.as_slice()), 12)
+        };
+        let ns_node = self.alloc(
+            UiKind::Text {
+                value: format!("{mod_name} ({ns_hash_short})"),
+                monospace: true,
+            },
+            None,
+        );
+        rows.push(UiKeyValueRow {
+            key: "module".to_string(),
+            value_node: ns_node,
+            preview_hint: None,
+        });
+
+        self.alloc(
+            UiKind::KeyValueCard {
+                type_label: "DictEntry".to_string(),
+                type_hue: hash_type_hue("DictEntry"),
+                subtitle: Some(mod_name),
+                is_error: false,
+                rows,
+                truncated_count: 0,
+            },
+            raw_opt,
+        )
+    }
+
+    fn build_env_node(
+        &mut self,
+        e: &Environment,
+        raw_opt: Option<&Item>,
+        depth: usize,
+    ) -> u32 {
+        let stack_item = {
+            let l = e.stack.to_list();
+            if l.is_empty() {
+                Item::Nothing
+            } else {
+                Item::List(Box::new(l))
+            }
+        };
+        let prog_item = Item::Program(Box::new(e.program.clone()));
+        let dict_item = Item::Dictionary(Box::new(e.dictionary.clone()));
+
+        let rows = vec![
+            self.alloc_drilldown_kv_row(
+                "stack".to_string(),
+                &stack_item,
+                depth,
+                Some("[[stack] 🔍] 🛡️ ▶️".to_string()),
+                None,
+            ),
+            self.alloc_drilldown_kv_row(
+                "program".to_string(),
+                &prog_item,
+                depth,
+                Some("[[program] 🔍] 🛡️ ▶️".to_string()),
+                None,
+            ),
+            self.alloc_drilldown_kv_row(
+                "dictionary".to_string(),
+                &dict_item,
+                depth,
+                Some("[[dictionary] 🔍] 🛡️ ▶️".to_string()),
+                None,
+            ),
+        ];
+
+        self.alloc(
+            UiKind::KeyValueCard {
+                type_label: "Environment".to_string(),
+                type_hue: hash_type_hue("Env"),
+                subtitle: Some(format!("stack {} · {} words", e.stack.len(), e.dictionary.lingo.len())),
+                is_error: false,
+                rows,
+                truncated_count: 0,
+            },
+            raw_opt,
+        )
+    }
+
+    fn build_error_node(
+        &mut self,
+        e: &kcats::types::container::error::Error,
+        raw_opt: Option<&Item>,
+        depth: usize,
+    ) -> u32 {
+        let mut rows = Vec::new();
+        let handled_node = self.alloc(UiKind::Bool { value: e.is_handled }, None);
+        rows.push(UiKeyValueRow {
+            key: "handled?".to_string(),
+            value_node: handled_node,
+            preview_hint: None,
+        });
+
+        for (k, v) in e.data.iter() {
+            let key_str = key_to_string(k);
+            if key_str == "type" {
+                continue;
+            }
+            let drill = format_key_literal(k).map(|lit| format!("[[{lit}] 🔍] 🛡️ ▶️"));
+            rows.push(self.alloc_drilldown_kv_row(key_str, v, depth, drill, None));
+        }
+
+        let subtitle = e.reason().and_then(item_as_str);
+        self.alloc(
+            UiKind::KeyValueCard {
+                type_label: "Error".to_string(),
+                type_hue: hash_type_hue("Error"),
+                subtitle,
+                is_error: true,
+                rows,
+                truncated_count: 0,
+            },
+            raw_opt,
+        )
+    }
+
+    fn build_set_node(
+        &mut self,
+        s: &kcats::types::container::Set,
+        raw_opt: Option<&Item>,
+        depth: usize,
+    ) -> u32 {
+        const MAX_SET_ITEMS: usize = 120;
+        let total = s.len();
+        let truncated_count = total.saturating_sub(MAX_SET_ITEMS) as u32;
+        let mut child_ids = Vec::with_capacity(total.min(MAX_SET_ITEMS));
+        for elem in s.iter().take(MAX_SET_ITEMS) {
+            // Sets are unordered, so drill via handle (`drill_kcats = None`)
+            let elem_item: Item = elem.clone().fit();
+            let cid = self.build_node_at_depth(&elem_item, true, depth + 1, None);
+            child_ids.push(cid);
+        }
+        self.alloc(
+            UiKind::CollectionView {
+                default_mode: CollectionMode::List,
+                supports_table: false,
+                table_columns: Vec::new(),
+                items: child_ids,
+                is_set: true,
+                truncated_count,
+            },
+            raw_opt,
+        )
+    }
+
     fn build_assoc_node(
         &mut self,
         raw_item: &Item,
         entries: &BTreeMap<String, Item>,
         register_handle: bool,
+        depth: usize,
     ) -> u32 {
         let raw_opt = if register_handle { Some(raw_item) } else { None };
         let type_tag = entries
@@ -1154,7 +1809,7 @@ impl<'a> ArenaBuilder<'a> {
             _ => {}
         }
 
-        // Smart Structural AssociationCard:
+        // Smart Structural AssociationCard (or crisp KeyValueCard for shallow Stack Inspector without media/metric):
         let type_label = entries
             .get("type")
             .and_then(item_as_str)
@@ -1168,6 +1823,77 @@ impl<'a> ArenaBuilder<'a> {
             .get("description")
             .or_else(|| entries.get("note"))
             .and_then(item_as_str);
+
+        if self.shallow_drilldown && !entries.contains_key("blob_stream_id") && !entries.contains_key("price") {
+            let mut orig_literals: HashMap<String, String> = HashMap::new();
+            let has_exact_keys = matches!(raw_item, Item::Assoc(_) | Item::List(_));
+            match raw_item {
+                Item::Assoc(a) => {
+                    for (k, _) in a.iter() {
+                        if let Some(lit) = format_key_literal(k) {
+                            orig_literals.insert(key_to_string(k), lit);
+                        }
+                    }
+                }
+                Item::List(l) => {
+                    for elem in l.iter() {
+                        let first_opt = match elem {
+                            Item::List(p) if p.len() == 2 => Some(p[0].clone()),
+                            Item::Program(p) => {
+                                let pl = kcats::types::container::List::derive((**p).clone());
+                                if pl.len() == 2 {
+                                    Some(pl[0].clone())
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(k_item) = first_opt {
+                            if let Some(key_str) = item_as_key(&k_item) {
+                                let lit_opt = match &k_item {
+                                    Item::Word(w) => format_key_literal(&KeyItem::Word(w.clone())),
+                                    Item::String(s) => {
+                                        format_key_literal(&KeyItem::String((**s).clone()))
+                                    }
+                                    Item::Int(n) => Some(n.to_string()),
+                                    _ => None,
+                                };
+                                if let Some(lit) = lit_opt {
+                                    orig_literals.insert(key_str, lit);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut rows = Vec::with_capacity(entries.len());
+            for (k, v) in entries.iter() {
+                if k == "type" && type_label.is_some() {
+                    continue;
+                }
+                let drill_lit = if has_exact_keys {
+                    orig_literals.get(k).cloned()
+                } else {
+                    format_assoc_key_literal(k)
+                };
+                let drill = drill_lit.map(|lit| format!("[[{lit}] 🔍] 🛡️ ▶️"));
+                rows.push(self.alloc_drilldown_kv_row(k.clone(), v, depth, drill, None));
+            }
+            let lbl = type_label.unwrap_or_else(|| "Association".to_string());
+            return self.alloc(
+                UiKind::KeyValueCard {
+                    type_hue: hash_type_hue(&lbl),
+                    type_label: lbl,
+                    subtitle: title.or(description),
+                    is_error: false,
+                    rows,
+                    truncated_count: 0,
+                },
+                raw_opt,
+            );
+        }
 
         let mut media_node: Option<u32> = None;
         let mut metric_node: Option<u32> = None;
@@ -1205,7 +1931,8 @@ impl<'a> ArenaBuilder<'a> {
                 }
             }
 
-            let child_id = self.build_node(v, false);
+            let drill = format_assoc_key_literal(k).map(|lit| format!("[[{lit}] 🔍] 🛡️ ▶️"));
+            let child_id = self.build_node_at_depth(v, false, depth + 1, drill);
             let child_kind = &self.nodes[child_id as usize].kind;
             match child_kind {
                 UiKind::Image { .. } | UiKind::Video { .. } | UiKind::Audio { .. }
@@ -1276,13 +2003,27 @@ impl<'a> ArenaBuilder<'a> {
         raw_item: &Item,
         list: &kcats::types::container::List,
         register_handle: bool,
+        depth: usize,
     ) -> u32 {
-        let mut child_ids = Vec::with_capacity(list.len());
+        const MAX_LIST_ITEMS: usize = 120;
+        let total = list.len();
+        let cap = if self.shallow_drilldown {
+            total.min(MAX_LIST_ITEMS)
+        } else {
+            total
+        };
+        let truncated_count = if self.shallow_drilldown {
+            total.saturating_sub(MAX_LIST_ITEMS) as u32
+        } else {
+            0
+        };
+
+        let mut child_ids = Vec::with_capacity(cap);
         let mut all_images = !list.is_empty();
         let mut all_cards = !list.is_empty();
         let mut shared_cols: Vec<String> = Vec::new();
 
-        for (idx, elem) in list.iter().enumerate() {
+        for (idx, elem) in list.iter().take(cap).enumerate() {
             if let Some(entries) = extract_assoc_entries(elem) {
                 if idx == 0 {
                     shared_cols = entries
@@ -1297,7 +2038,12 @@ impl<'a> ArenaBuilder<'a> {
                 all_cards = false;
             }
 
-            let cid = self.build_node(elem, true);
+            let drill = if self.shallow_drilldown {
+                Some(format!("[[{idx}] 🔍] 🛡️ ▶️"))
+            } else {
+                None
+            };
+            let cid = self.build_node_at_depth(elem, true, depth + 1, drill);
             match &self.nodes[cid as usize].kind {
                 UiKind::Image { .. } => {
                     all_cards = false;
@@ -1318,7 +2064,7 @@ impl<'a> ArenaBuilder<'a> {
         } else {
             CollectionMode::List
         };
-        let supports_table = all_cards && list.len() >= 2 && !shared_cols.is_empty();
+        let supports_table = !self.shallow_drilldown && all_cards && list.len() >= 2 && !shared_cols.is_empty();
 
         self.alloc(
             UiKind::CollectionView {
@@ -1330,6 +2076,8 @@ impl<'a> ArenaBuilder<'a> {
                     Vec::new()
                 },
                 items: child_ids,
+                is_set: false,
+                truncated_count,
             },
             if register_handle { Some(raw_item) } else { None },
         )
@@ -1338,180 +2086,7 @@ impl<'a> ArenaBuilder<'a> {
 
 /// Real `[spec]`-driven word suggestion matcher over `Environment.dictionary`!
 pub fn suggest_words_from_specs(env: &Environment, weave_id: &str) -> Vec<SuggestedWord> {
-    let stack_vec: Vec<Item> = env.stack.to_list().iter().cloned().collect();
-    let mut out: Vec<SuggestedWord> = Vec::new();
-
-    let candidate_words = [
-        "▶️",
-        "launch",
-        "halt",
-        "📮",
-        "introduce",
-        "checkout",
-        "new-stream",
-        "new-weave",
-        "🔀",
-        "🗑️",
-        "👥",
-        "pair",
-        "photos",
-        "contacts",
-        "identity",
-        "schemas",
-        "peers",
-        "jobs",
-    ];
-
-    for w_str in candidate_words {
-        let Ok(w) = Word::try_derive(w_str) else {
-            continue;
-        };
-        let Some(entry) = env.dictionary.get_entry(&w) else {
-            continue;
-        };
-        let Some((in_spec, _out_spec)) = &entry.spec else {
-            continue;
-        };
-        if in_spec.len() > stack_vec.len() {
-            continue;
-        }
-        let matches = in_spec
-            .iter()
-            .enumerate()
-            .all(|(idx, spec_el)| check_type(&stack_vec[idx], &spec_el.elemtype));
-        if !matches {
-            continue;
-        }
-
-        if matches!(w_str, "▶️" | "launch") {
-            let is_quotation = match stack_vec.first() {
-                Some(Item::Program(_)) => true,
-                Some(Item::List(l)) => !l.is_empty() && extract_assoc_entries(&stack_vec[0]).is_none(),
-                _ => false,
-            };
-            if !is_quotation {
-                continue;
-            }
-        }
-
-        if w_str == "halt" && !matches!(stack_vec.first(), Some(Item::Task(_))) {
-            continue;
-        }
-
-        if w_str == "📮" {
-            let nos = &stack_vec[1];
-            let valid_container = matches!(
-                nos,
-                Item::Nothing | Item::List(_) | Item::StreamIn(_) | Item::Handoff(_)
-            ) && extract_assoc_entries(nos).is_none();
-            if !valid_container {
-                continue;
-            }
-            // Non-stream pipes cannot be put into streams or weave pipes
-            if matches!(nos, Item::StreamIn(_) | Item::Handoff(_))
-                && is_non_stream_pipe(&stack_vec[0])
-            {
-                continue;
-            }
-        }
-
-        if w_str == "new-stream" {
-            // Surface `new-stream` when ToS is a stream title String or a metadata Association
-            let looks_like_meta = match stack_vec.first() {
-                Some(Item::String(s)) => !s.trim().is_empty(),
-                Some(other) => extract_assoc_entries(other)
-                    .map(|e| {
-                        let t = e
-                            .get("type")
-                            .and_then(item_as_str)
-                            .unwrap_or_default()
-                            .to_lowercase();
-                        (t.is_empty() || t == "streammeta" || t == "metadata")
-                            && e.contains_key("title")
-                    })
-                    .unwrap_or(false),
-                None => false,
-            };
-            if !looks_like_meta {
-                continue;
-            }
-        }
-
-        if w_str == "new-weave" {
-            let looks_like_weave_spec = stack_vec
-                .first()
-                .and_then(extract_assoc_entries)
-                .map(|e| e.contains_key("title") && e.contains_key("program"))
-                .unwrap_or(false);
-            if !looks_like_weave_spec {
-                continue;
-            }
-        }
-
-        if w_str == "introduce" {
-            let is_intro_party = |it: &Item| -> bool {
-                extract_assoc_entries(it)
-                    .map(|e| {
-                        let t = e
-                            .get("type")
-                            .and_then(item_as_str)
-                            .unwrap_or_default()
-                            .to_lowercase();
-                        t == "subverseidentity"
-                            || t == "person"
-                            || (e.contains_key("address") && e.contains_key("display_name"))
-                    })
-                    .unwrap_or(false)
-            };
-            if stack_vec.len() < 2
-                || !is_intro_party(&stack_vec[0])
-                || !is_intro_party(&stack_vec[1])
-            {
-                continue;
-            }
-        }
-
-        if matches!(w_str, "photos" | "contacts" | "identity" | "schemas" | "peers" | "jobs")
-            && weave_id != "workspace"
-        {
-            continue;
-        }
-
-        let is_primary = matches!(
-            w_str,
-            "▶️" | "halt" | "📮" | "introduce" | "new-stream" | "new-weave"
-        ) || (w_str == "photos" && stack_vec.is_empty());
-
-        out.push(SuggestedWord {
-            word: w_str.to_string(),
-            label: match w_str {
-                "📮" => "📮 put".to_string(),
-                "🔀" => "🔀 swap".to_string(),
-                "▶️" => "▶️ run".to_string(),
-                other => other.to_string(),
-            },
-            doc: entry.doc.clone(),
-            is_primary,
-            is_peer_word: false,
-        });
-    }
-
-    // Surface `🔳` (empty list literal) in workspace or when stack has items without an empty/mutable list container yet
-    let has_list_container = stack_vec.iter().take(2).any(|it| {
-        matches!(it, Item::Nothing)
-            || (matches!(it, Item::List(_)) && extract_assoc_entries(it).is_none())
-    });
-    if weave_id == "workspace" || (!stack_vec.is_empty() && !has_list_container) {
-        out.push(SuggestedWord {
-            word: "🔳".to_string(),
-            label: "🔳".to_string(),
-            doc: Some("Push empty mutable list onto ToS".to_string()),
-            is_primary: false,
-            is_peer_word: false,
-        });
-    }
-
-    out
+    word_help::suggest_words_for_draft(env, weave_id, "", None, &[]).words
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {

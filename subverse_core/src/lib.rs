@@ -3,6 +3,7 @@ pub mod mapper;
 pub mod seed;
 pub mod ui_model;
 pub mod vcard;
+pub mod word_help;
 
 pub use ui_model::*;
 
@@ -1351,6 +1352,8 @@ struct SessionInner {
     persisted_weave_policies: BTreeMap<String, String>,
     active_foreground_weave: Option<String>,
     total_notifications_emitted: u64,
+    subverse_module_ns: Option<Vec<u8>>,
+    mru_words: Vec<String>,
     self_ref: Option<Weak<SubverseNode>>,
 }
 
@@ -1594,7 +1597,7 @@ fn install_subverse_module(
     peer_assoc: &Item,
     keys: &NodeKeys,
     role_caps: &HashMap<String, StreamWriteCap>,
-) -> Environment {
+) -> (Environment, Option<Vec<u8>>) {
     let mut contacts_sids: Vec<String> = Vec::new();
     for sid in keys.all_contacts_stream_ids(role_caps) {
         contacts_sids.push(format!("\"{sid}\""));
@@ -1640,16 +1643,18 @@ fn install_subverse_module(
     let prog = format!(
         "dictionary \"{escaped}\" encode inscribe 🔀 🎁 [1️⃣ 🔗] 🎒 [modules] 🔀 update"
     );
+    let mut subverse_ns = None;
     if serialize::parse_input(&mut builder, prog).is_ok() {
         let mut out = block_on_tokio(axiom::eval(builder));
         if let Some(top) = out.stack.pop_front() {
             if let Ok(mut dict) = Dictionary::try_derive(top) {
                 dict.resolve();
+                subverse_ns = dict.modules.last().map(|m| m.as_ref().clone());
                 env.dictionary = dict;
             }
         }
     }
-    env
+    (env, subverse_ns)
 }
 
 /// Builds the read-only DB sandbox dictionary for notification predicates:
@@ -4985,7 +4990,8 @@ impl SubverseNode {
         }
 
         // Install Subverse kcats words + Notification Policy Sandbox Dictionary
-        let env = install_subverse_module(Environment::default(), &peer_assoc, &keys, &role_caps);
+        let (env, subverse_module_ns) =
+            install_subverse_module(Environment::default(), &peer_assoc, &keys, &role_caps);
         let notify_dict = build_notify_dictionary(&env);
         let (category_defaults, persisted_weave_policies) = load_notify_prefs(&host);
 
@@ -5028,6 +5034,8 @@ impl SubverseNode {
             persisted_weave_policies,
             active_foreground_weave: None,
             total_notifications_emitted: 0,
+            subverse_module_ns,
+            mru_words: Vec::new(),
             self_ref: None,
         };
 
@@ -5149,7 +5157,7 @@ impl SubverseNode {
                 .into_future(),
         )
         .ok();
-        let new_env =
+        let (new_env, new_subverse_ns) =
             install_subverse_module(Environment::default(), &peer_assoc, &new_keys, &role_caps);
         let new_notify_dict = build_notify_dictionary(&new_env);
 
@@ -5161,6 +5169,7 @@ impl SubverseNode {
             let mut g = self.inner.lock().unwrap();
             let prev_stack = stack_to_vec(&g.env);
             g.env = new_env;
+            g.subverse_module_ns = new_subverse_ns;
             set_stack_from_vec(&mut g.env, prev_stack);
             g.notify_dict = new_notify_dict;
             g.public_identity = pub_ident;
@@ -6164,6 +6173,7 @@ impl SubverseNode {
                     ref mut next_handle_seq,
                     ref handoff_labels,
                     ref intro_statuses,
+                    ref subverse_module_ns,
                     ..
                 } = *guard;
                 let mut builder = ArenaBuilder {
@@ -6176,6 +6186,9 @@ impl SubverseNode {
                     local_identities: &local_ids,
                     author_names: &author_names,
                     intro_statuses,
+                    shallow_drilldown: false,
+                    is_tos_slot: false,
+                    subverse_ns: subverse_module_ns.as_deref(),
                 };
                 let tree = builder.build_tree(&rec.item, true);
                 WeaveItem {
@@ -6211,6 +6224,7 @@ impl SubverseNode {
             ref mut next_handle_seq,
             ref handoff_labels,
             ref intro_statuses,
+            ref subverse_module_ns,
             ..
         } = *guard;
         let mut builder = ArenaBuilder {
@@ -6223,13 +6237,55 @@ impl SubverseNode {
             local_identities: &local_ids,
             author_names: &author_names,
             intro_statuses,
+            shallow_drilldown: true,
+            is_tos_slot: index == 0,
+            subverse_ns: subverse_module_ns.as_deref(),
         };
         Some(builder.build_tree(&target, true))
     }
 
     pub fn suggested_words(&self, weave_id: String) -> Vec<SuggestedWord> {
         let guard = self.inner.lock().unwrap();
-        mapper::suggest_words_from_specs(&guard.env, &weave_id)
+        word_help::suggest_words_for_draft(
+            &guard.env,
+            &weave_id,
+            "",
+            guard.subverse_module_ns.as_deref(),
+            &guard.mru_words,
+        )
+        .words
+    }
+
+    pub fn suggest_words_for_draft(
+        &self,
+        weave_id: String,
+        draft_before_cursor: String,
+    ) -> WordSuggestionsResult {
+        let guard = self.inner.lock().unwrap();
+        word_help::suggest_words_for_draft(
+            &guard.env,
+            &weave_id,
+            &draft_before_cursor,
+            guard.subverse_module_ns.as_deref(),
+            &guard.mru_words,
+        )
+    }
+
+    pub fn complete_kcats_token(
+        &self,
+        weave_id: String,
+        prefix: String,
+        draft_before_cursor: String,
+    ) -> Vec<WordCompletion> {
+        let guard = self.inner.lock().unwrap();
+        word_help::complete_token(
+            &guard.env,
+            &prefix,
+            &draft_before_cursor,
+            &weave_id,
+            guard.subverse_module_ns.as_deref(),
+            &guard.mru_words,
+        )
     }
 
     pub fn command_history(&self) -> Vec<HistoryEntry> {
@@ -6275,6 +6331,15 @@ impl SubverseNode {
                 Ok(_) => {
                     env_val = eval_with_scoped_db(&self.db_path, env_val);
                     guard.env = env_val;
+                    if !matches!(guard.env.stack.front(), Some(Item::Error(_))) {
+                        for canonical in word_help::extract_recognized_words(&guard.env, trimmed) {
+                            if let Some(pos) = guard.mru_words.iter().position(|x| x == &canonical) {
+                                guard.mru_words.remove(pos);
+                            }
+                            guard.mru_words.insert(0, canonical);
+                        }
+                        guard.mru_words.truncate(32);
+                    }
                     guard.history.push(HistoryEntry {
                         action_label: "Eval".to_string(),
                         kcats_source: trimmed.to_string(),
@@ -10446,12 +10511,15 @@ fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot: &str) {
             ref peer_assoc,
             ref mut env,
             ref mut notify_dict,
+            ref mut subverse_module_ns,
             ..
         } = *guard;
 
-        let new_env = install_subverse_module(env.clone(), peer_assoc, &keys, role_caps);
+        let (new_env, new_subverse_ns) =
+            install_subverse_module(env.clone(), peer_assoc, &keys, role_caps);
         *notify_dict = build_notify_dictionary(&new_env);
         *env = new_env;
+        *subverse_module_ns = new_subverse_ns;
 
         let mut touched_wids = Vec::new();
         for (wid, weave) in weaves.iter_mut() {
@@ -16610,6 +16678,9 @@ END:VCARD\r\n";
                 local_identities: &local_ids,
                 author_names: &author_names,
                 intro_statuses,
+                shallow_drilldown: false,
+                is_tos_slot: false,
+                subverse_ns: None,
             };
             builder.build_tree(&legacy_leaked_msg, false)
         };
@@ -17490,5 +17561,328 @@ END:VCARD\r\n";
         assert!(!should_hold_multicast_lock_for(&cellular, &ac, true, true));
         assert!(!should_hold_multicast_lock_for(&wifi, &bat_saver, true, true));
         assert!(!should_hold_multicast_lock_for(&offline, &ac, true, true));
+    }
+
+    fn boot_ide_test_node(label: &str) -> Arc<SubverseNode> {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!("subverse_{label}_{unique_ns}.db"));
+        SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db.to_string_lossy().to_string(),
+            format!("IDE {label}"),
+            Arc::new(MockHost),
+        )
+    }
+
+    #[test]
+    fn word_suggestions_empty_stack_dict_words_program_detection_and_no_english_chip_labels() {
+        let node = boot_ide_test_node("suggestions");
+
+        // 1. Empty stack: `dictionary` ranks near top, modules populated, NO English labels on chips
+        let empty_res = node.suggest_words_for_draft("workspace".to_string(), String::new());
+        assert!(!empty_res.words.is_empty());
+        assert!(!empty_res.modules.is_empty());
+        for sw in &empty_res.words {
+            assert_eq!(
+                sw.label, sw.word,
+                "SuggestedWord label must equal canonical word (no English names), got {:?} != {:?}",
+                sw.label, sw.word
+            );
+        }
+        let dict_pos = empty_res
+            .words
+            .iter()
+            .position(|w| w.word == "dictionary")
+            .expect("empty stack must suggest `dictionary`");
+        assert!(
+            dict_pos < 4,
+            "expected `dictionary` in top 4 on empty stack, got index {dict_pos}: {:?}",
+            empty_res.words.iter().take(6).map(|w| &w.word).collect::<Vec<_>>()
+        );
+
+        // 2. Dictionary on stack boosts `lingo`, `words`, `📏`, etc.; with key list / predicate boosts `🔍` / `🧲`
+        assert!(node.eval_kcats("workspace".to_string(), "dictionary".to_string()).ok);
+        let dict_res = node.suggest_words_for_draft("workspace".to_string(), String::new());
+        let top_dict_words: Vec<&str> = dict_res.words.iter().take(12).map(|w| w.word.as_str()).collect();
+        assert!(
+            top_dict_words.contains(&"lingo") && top_dict_words.contains(&"📏"),
+            "Dictionary on stack should boost `lingo` and `📏`, got top: {top_dict_words:?}"
+        );
+
+        // Words at #1 + key list (`[🔍]`) at #0 boosts `🔍`; predicate (`[🗑️ ✅]`) at #0 + Words at #1 boosts `🧲`
+        assert!(node.eval_kcats("workspace".to_string(), "🗑️ lingo".to_string()).ok);
+        let words_res = node.suggest_words_for_draft("workspace".to_string(), "[🔍] ".to_string());
+        let top_words_words: Vec<&str> = words_res.words.iter().take(8).map(|w| w.word.as_str()).collect();
+        assert!(
+            top_words_words.contains(&"🔍"),
+            "Key-list + Words on stack should boost `🔍`, got top: {top_words_words:?}"
+        );
+        let filter_res = node.suggest_words_for_draft("workspace".to_string(), "[🗑️ ✅] ".to_string());
+        let top_filter_words: Vec<&str> = filter_res.words.iter().take(10).map(|w| w.word.as_str()).collect();
+        assert!(
+            top_filter_words.contains(&"🧲"),
+            "Predicate + Words on stack should boost `🧲`, got top: {top_filter_words:?}"
+        );
+
+        // 3. `looks_like_program`: data list `[1 2 3]` & assoc pair-list do NOT look like programs; `[1 +]` DOES
+        assert!(node.eval_kcats("workspace".to_string(), "🗑️ [1 2 3]".to_string()).ok);
+        let data_list_score_apply = {
+            let res = node.suggest_words_for_draft("workspace".to_string(), String::new());
+            res.words.iter().find(|w| w.word == "▶️").map(|w| w.score)
+        };
+        assert!(node.eval_kcats("workspace".to_string(), "🗑️ [1 +]".to_string()).ok);
+        let prog_res = node.suggest_words_for_draft("workspace".to_string(), String::new());
+        let prog_score_apply = prog_res.words.iter().find(|w| w.word == "▶️").map(|w| w.score);
+        assert!(
+            data_list_score_apply.is_none() && prog_score_apply.unwrap_or(0) > 0,
+            "data list `[1 2 3]` should not surface `▶️` while program list `[1 +]` boosts it ({prog_score_apply:?} vs {data_list_score_apply:?})"
+        );
+        {
+            let guard = node.inner.lock().unwrap();
+            let prog_list = parse_kcats_literal("[1 +]");
+            let data_list = parse_kcats_literal("[1 2 3]");
+            let assoc_pair_list = parse_kcats_literal("[[a 1] [b 2]]");
+            assert!(word_help::looks_like_program(&prog_list, &guard.env));
+            assert!(!word_help::looks_like_program(&data_list, &guard.env));
+            assert!(!word_help::looks_like_program(&assoc_pair_list, &guard.env));
+        }
+
+        // 4. Draft projection: clear stack, test `"hello" ` and `dictionary lingo `
+        assert!(node.eval_kcats("workspace".to_string(), "🗑️".to_string()).ok);
+        let str_draft = node.suggest_words_for_draft("workspace".to_string(), "\"hello\" ".to_string());
+        assert_eq!(
+            str_draft.draft_projected_types.first().map(String::as_str),
+            Some("string")
+        );
+        let dict_lingo_draft =
+            node.suggest_words_for_draft("workspace".to_string(), "dictionary lingo ".to_string());
+        assert_eq!(
+            dict_lingo_draft.draft_projected_types.first().map(String::as_str),
+            Some("words")
+        );
+    }
+
+    #[test]
+    fn inline_completion_aliases_bridges_and_mru_boost() {
+        let node = boot_ide_test_node("completion_mru");
+
+        // 5. Canonical vs English alias match
+        let map_hits = node.complete_kcats_token(
+            "workspace".to_string(),
+            "map".to_string(),
+            "[1 2] ".to_string(),
+        );
+        let tractor = map_hits
+            .iter()
+            .find(|c| c.word == "🚜")
+            .expect("`map` should complete to `🚜` via [names]");
+        assert_eq!(tractor.matched_alias.as_deref(), Some("map"));
+
+        let dict_hits = node.complete_kcats_token(
+            "workspace".to_string(),
+            "dict".to_string(),
+            String::new(),
+        );
+        let dict_comp = dict_hits
+            .iter()
+            .find(|c| c.word == "dictionary")
+            .expect("`dict` should complete to `dictionary`");
+        assert_eq!(dict_comp.matched_alias, None);
+
+        // 6A. Mismatch bridges: no bridges when fitting, shuffle bridge when reversed
+        // Push `[1 2] 42` -> ToS=42 (int), #1=[1 2] (list). `📮` (put) expects [item receptacle].
+        // Wait: on `[1 2] 42` ToS is item and #1 is receptacle -> fits! Reversed `42 [1 2]` -> needs `🔀 📮`!
+        let put_fits = node.complete_kcats_token(
+            "workspace".to_string(),
+            "put".to_string(),
+            "[1 2] 42 ".to_string(),
+        );
+        let put_fit_entry = put_fits.iter().find(|c| c.word == "📮").unwrap();
+        assert!(put_fit_entry.fits_stack);
+        assert!(put_fit_entry.bridges.is_empty());
+
+        let put_rev = node.complete_kcats_token(
+            "workspace".to_string(),
+            "put".to_string(),
+            "42 [1 2] ".to_string(),
+        );
+        let put_rev_entry = put_rev.iter().find(|c| c.word == "📮").unwrap();
+        assert!(!put_rev_entry.fits_stack);
+        assert!(
+            put_rev_entry.bridges.iter().any(|b| b.code.contains("🔀")),
+            "expected swap bridge for `📮` on `42 [1 2]`, got: {:?}",
+            put_rev_entry.bridges
+        );
+
+        // 6B. 1-hop pure coercion bridge: `10 "42" ` + `+` -> `number +`
+        let add_coerce = node.complete_kcats_token(
+            "workspace".to_string(),
+            "+".to_string(),
+            "10 \"42\" ".to_string(),
+        );
+        let add_entry = add_coerce.iter().find(|c| c.word == "+").unwrap();
+        assert!(!add_entry.fits_stack);
+        assert!(
+            add_entry.bridges.iter().any(|b| b.code == "number +"),
+            "expected `number +` coercion bridge for `10 \"42\"`, got: {:?}",
+            add_entry.bridges
+        );
+
+        // 7. MRU boost: run `🔀` via eval_kcats, verify it sits at index 0 of `mru_words` and gains score
+        assert!(node.eval_kcats("workspace".to_string(), "1 2".to_string()).ok);
+        let before_swap = node
+            .suggest_words_for_draft("workspace".to_string(), String::new())
+            .words
+            .into_iter()
+            .find(|w| w.word == "🔀")
+            .unwrap()
+            .score;
+        assert!(node.eval_kcats("workspace".to_string(), "🔀".to_string()).ok);
+        {
+            let guard = node.inner.lock().unwrap();
+            assert_eq!(guard.mru_words.first().map(String::as_str), Some("🔀"));
+        }
+        let after_swap = node
+            .suggest_words_for_draft("workspace".to_string(), String::new())
+            .words
+            .into_iter()
+            .find(|w| w.word == "🔀")
+            .unwrap()
+            .score;
+        assert!(
+            after_swap > before_swap,
+            "expected MRU boost for `🔀` ({before_swap} -> {after_swap})"
+        );
+    }
+
+    #[test]
+    fn shallow_object_inspector_and_drilldown_kcats_eval() {
+        let node = boot_ide_test_node("inspector");
+
+        // Bytes & Set inspection
+        assert!(node.eval_kcats("workspace".to_string(), "\"abc\" encode".to_string()).ok);
+        let bytes_tree = node.inspect_slot(0).unwrap();
+        assert!(matches!(
+            bytes_tree.nodes[bytes_tree.root as usize].kind,
+            UiKind::BytesView { byte_len: 3, .. }
+        ));
+        assert!(node.eval_kcats("workspace".to_string(), "🗑️ [1 2 3] set".to_string()).ok);
+        let set_tree = node.inspect_slot(0).unwrap();
+        assert!(matches!(
+            set_tree.nodes[set_tree.root as usize].kind,
+            UiKind::CollectionView { is_set: true, .. }
+        ));
+
+        // Dictionary on ToS -> KeyValueCard with DrilldownRef for `lingo`, runnable via eval_kcats
+        assert!(node.eval_kcats("workspace".to_string(), "🗑️ dictionary".to_string()).ok);
+        let dict_tree = node.inspect_slot(0).unwrap();
+        let lingo_drill_expr = match &dict_tree.nodes[dict_tree.root as usize].kind {
+            UiKind::KeyValueCard { type_label, rows, .. } => {
+                assert_eq!(type_label, "Dictionary");
+                let lingo_row = rows.iter().find(|r| r.key == "lingo").unwrap();
+                match &dict_tree.nodes[lingo_row.value_node as usize].kind {
+                    UiKind::DrilldownRef { drill_kcats, .. } => drill_kcats.clone().unwrap(),
+                    other => panic!("expected DrilldownRef for lingo, got {other:?}"),
+                }
+            }
+            other => panic!("expected KeyValueCard for Dictionary, got {other:?}"),
+        };
+        let depth_before = node.stack_strip().len();
+        let drill_dict_res = node.eval_kcats("workspace".to_string(), lingo_drill_expr);
+        assert!(drill_dict_res.ok, "dict drilldown failed: {:?}", drill_dict_res.error_message);
+        assert_eq!(node.stack_strip().len(), depth_before + 1);
+        assert_eq!(node.stack_strip()[0].type_name, "Words");
+        assert_eq!(node.stack_strip()[1].type_name, "Dict");
+
+        // Non-ToS slot (slot 1 is Dictionary) collapses nested nodes with `drill_kcats: None`
+        let slot1_dict = node.inspect_slot(1).unwrap();
+        match &slot1_dict.nodes[slot1_dict.root as usize].kind {
+            UiKind::KeyValueCard { rows, .. } => {
+                let lingo_row = rows.iter().find(|r| r.key == "lingo").unwrap();
+                match &slot1_dict.nodes[lingo_row.value_node as usize].kind {
+                    UiKind::DrilldownRef { drill_kcats, .. } => {
+                        assert_eq!(*drill_kcats, None, "non-ToS drilldown must not emit kcats expr");
+                    }
+                    other => panic!("expected DrilldownRef, got {other:?}"),
+                }
+            }
+            other => panic!("expected KeyValueCard, got {other:?}"),
+        }
+
+        // Words on ToS -> KeyValueCard("Words"), drilling a word pushes DictEntry above Words
+        let words_tree = node.inspect_slot(0).unwrap();
+        let word_drill_expr = match &words_tree.nodes[words_tree.root as usize].kind {
+            UiKind::KeyValueCard { type_label, rows, .. } => {
+                assert_eq!(type_label, "Words");
+                let r = rows.iter().find(|r| r.key == "🔍").unwrap();
+                match &words_tree.nodes[r.value_node as usize].kind {
+                    UiKind::DrilldownRef { drill_kcats, .. } => drill_kcats.clone().unwrap(),
+                    other => panic!("expected DrilldownRef for word entry, got {other:?}"),
+                }
+            }
+            other => panic!("expected KeyValueCard for Words, got {other:?}"),
+        };
+        let drill_word_res = node.eval_kcats("workspace".to_string(), word_drill_expr);
+        assert!(drill_word_res.ok, "words drilldown failed: {:?}", drill_word_res.error_message);
+        let entry_tree = node.inspect_slot(0).unwrap();
+        assert!(matches!(
+            &entry_tree.nodes[entry_tree.root as usize].kind,
+            UiKind::KeyValueCard { type_label, .. } if type_label == "DictEntry"
+        ));
+
+        // Assoc with Word key `a` and String key `"b"` -> both drillable cleanly via generated kcats
+        assert!(
+            node.eval_kcats(
+                "workspace".to_string(),
+                r#"🗑️ 🗑️ 🗑️ [[a [1 2]] ["b" [3 4]]] association"#.to_string()
+            )
+            .ok
+        );
+        let assoc_tree = node.inspect_slot(0).unwrap();
+        let (a_expr, b_expr) = match &assoc_tree.nodes[assoc_tree.root as usize].kind {
+            UiKind::KeyValueCard { rows, .. } => {
+                let ra = rows.iter().find(|r| r.key == "a").unwrap();
+                let rb = rows.iter().find(|r| r.key == "b").unwrap();
+                let ea = match &assoc_tree.nodes[ra.value_node as usize].kind {
+                    UiKind::DrilldownRef { drill_kcats, .. } => drill_kcats.clone().unwrap(),
+                    o => panic!("expected DrilldownRef for `a`, got {o:?}"),
+                };
+                let eb = match &assoc_tree.nodes[rb.value_node as usize].kind {
+                    UiKind::DrilldownRef { drill_kcats, .. } => drill_kcats.clone().unwrap(),
+                    o => panic!("expected DrilldownRef for `b`, got {o:?}"),
+                };
+                (ea, eb)
+            }
+            other => panic!("expected KeyValueCard for Assoc, got {other:?}"),
+        };
+        assert_eq!(b_expr, r#"[["b"] 🔍] 🛡️ ▶️"#);
+        assert!(node.eval_kcats("workspace".to_string(), a_expr).ok);
+        assert!(node.eval_kcats("workspace".to_string(), "🗑️".to_string()).ok);
+        assert!(node.eval_kcats("workspace".to_string(), b_expr).ok);
+        assert!(node.eval_kcats("workspace".to_string(), "[[0] 🔍] 🛡️ ▶️".to_string()).ok);
+
+        // Environment & Error inspection
+        assert!(node.eval_kcats("workspace".to_string(), "🗑️ 🗑️ environment".to_string()).ok);
+        let env_tree = node.inspect_slot(0).unwrap();
+        assert!(matches!(
+            &env_tree.nodes[env_tree.root as usize].kind,
+            UiKind::KeyValueCard { type_label, .. } if type_label == "Environment"
+        ));
+        let err_out = node.eval_kcats("workspace".to_string(), "🗑️ 1 \"a\" +".to_string());
+        assert!(!err_out.ok);
+        let err_tree = node.inspect_slot(0).unwrap();
+        assert!(matches!(
+            &err_tree.nodes[err_tree.root as usize].kind,
+            UiKind::KeyValueCard { type_label, is_error: true, .. } if type_label == "Error"
+        ));
     }
 }
