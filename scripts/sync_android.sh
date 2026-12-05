@@ -24,7 +24,7 @@ export CXX_x86_64_linux_android="${TOOLCHAIN}/bin/x86_64-linux-android${API_LEVE
 
 export PATH="${TOOLCHAIN}/bin:${PATH}"
 
-echo "==> [1/4] Building host libsubverse_core.so & generating Kotlin UniFFI bindings..."
+echo "==> [1/5] Building host libsubverse_core.so & generating Kotlin UniFFI bindings..."
 cd "${CORE_DIR}"
 cargo build --lib
 cargo run --features bindgen-cli --bin uniffi-bindgen -- generate \
@@ -36,13 +36,15 @@ cargo run --features bindgen-cli --bin uniffi-bindgen -- generate \
   --out-dir "${ANDROID_APP_DIR}/src/main/java" \
   --no-format
 
-echo "==> [2/4] Cross-compiling libsubverse_core.so for Android (arm64-v8a & x86_64)..."
+echo "==> [2/5] Cross-compiling libsubverse_core.so for Android (arm64-v8a & x86_64)..."
 cargo build --release --lib --target aarch64-linux-android
 cargo build --release --lib --target x86_64-linux-android
 
-echo "==> [3/4] Copying Android native libraries to jniLibs..."
+echo "==> [3/5] Copying Android native libraries to jniLibs..."
 mkdir -p "${ANDROID_APP_DIR}/src/main/jniLibs/arm64-v8a"
 mkdir -p "${ANDROID_APP_DIR}/src/main/jniLibs/x86_64"
+rm -f "${ANDROID_APP_DIR}/src/main/jniLibs/arm64-v8a/"*.so \
+      "${ANDROID_APP_DIR}/src/main/jniLibs/x86_64/"*.so
 cp "${CORE_DIR}/target/aarch64-linux-android/release/libsubverse_core.so" \
    "${ANDROID_APP_DIR}/src/main/jniLibs/arm64-v8a/libsubverse_core.so"
 cp "${CORE_DIR}/target/x86_64-linux-android/release/libsubverse_core.so" \

@@ -926,12 +926,6 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
 
 
 
-
-
-
-
-
-
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -984,16 +978,12 @@ internal interface UniffiLib : Library {
     ): Pointer
     fun uniffi_subverse_core_fn_constructor_subversenode_new_unprovisioned(`cachePath`: RustBuffer.ByValue,`schemasPath`: RustBuffer.ByValue,`dbPath`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,`host`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
-    fun uniffi_subverse_core_fn_constructor_subversenode_new_with_demos(`cachePath`: RustBuffer.ByValue,`schemasPath`: RustBuffer.ByValue,`dbPath`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,`host`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): Pointer
     fun uniffi_subverse_core_fn_method_subversenode_accept_introduction(`ptr`: Pointer,`inviteId`: RustBuffer.ByValue,`localName`: RustBuffer.ByValue,`canIntroduce`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_cancel_device_pairing(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_cancel_qr_introduction(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    fun uniffi_subverse_core_fn_method_subversenode_category_notify_default(`ptr`: Pointer,`category`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_command_history(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_complete_profile_setup(`ptr`: Pointer,`displayName`: RustBuffer.ByValue,`bio`: RustBuffer.ByValue,`checkedFields`: RustBuffer.ByValue,`avatar`: RustBuffer.ByValue,`privateShippingAddress`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1076,8 +1066,6 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_set_app_foreground(`ptr`: Pointer,`foreground`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    fun uniffi_subverse_core_fn_method_subversenode_set_category_notify_default(`ptr`: Pointer,`category`: RustBuffer.ByValue,`predicate`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_set_persona_anonymous(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`anonymous`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_set_shipping_address(`ptr`: Pointer,`address`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1250,8 +1238,6 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_cancel_qr_introduction(
     ): Short
-    fun uniffi_subverse_core_checksum_method_subversenode_category_notify_default(
-    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_command_history(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_complete_profile_setup(
@@ -1334,8 +1320,6 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_set_app_foreground(
     ): Short
-    fun uniffi_subverse_core_checksum_method_subversenode_set_category_notify_default(
-    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_set_persona_anonymous(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_set_shipping_address(
@@ -1379,8 +1363,6 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_constructor_subversenode_new_clean(
     ): Short
     fun uniffi_subverse_core_checksum_constructor_subversenode_new_unprovisioned(
-    ): Short
-    fun uniffi_subverse_core_checksum_constructor_subversenode_new_with_demos(
     ): Short
     fun ffi_subverse_core_uniffi_contract_version(
     ): Int
@@ -1430,9 +1412,6 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_cancel_qr_introduction() != 44476.toShort()) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if (lib.uniffi_subverse_core_checksum_method_subversenode_category_notify_default() != 17141.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_command_history() != 17348.toShort()) {
@@ -1558,9 +1537,6 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_set_app_foreground() != 53384.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_subverse_core_checksum_method_subversenode_set_category_notify_default() != 21157.toShort()) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_set_persona_anonymous() != 22762.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1625,9 +1601,6 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_constructor_subversenode_new_unprovisioned() != 5978.toShort()) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if (lib.uniffi_subverse_core_checksum_constructor_subversenode_new_with_demos() != 5604.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -2554,8 +2527,6 @@ public interface SubverseNodeInterface {
     
     fun `cancelQrIntroduction`()
     
-    fun `categoryNotifyDefault`(`category`: WeaveCategory): kotlin.String
-    
     fun `commandHistory`(): List<HistoryEntry>
     
     fun `completeProfileSetup`(`displayName`: kotlin.String, `bio`: kotlin.String, `checkedFields`: List<ProfileFieldItem>, `avatar`: AvatarUpload?, `privateShippingAddress`: kotlin.String?): EvalOutcome
@@ -2655,8 +2626,6 @@ public interface SubverseNodeInterface {
     fun `setActiveForegroundWeave`(`weaveId`: kotlin.String?)
     
     fun `setAppForeground`(`foreground`: kotlin.Boolean)
-    
-    fun `setCategoryNotifyDefault`(`category`: WeaveCategory, `predicate`: kotlin.String): EvalOutcome
     
     fun `setPersonaAnonymous`(`weaveId`: kotlin.String, `anonymous`: kotlin.Boolean)
     
@@ -2825,18 +2794,6 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
 }
     }
     
-    
-
-    override fun `categoryNotifyDefault`(`category`: WeaveCategory): kotlin.String {
-            return FfiConverterString.lift(
-    callWithPointer {
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_category_notify_default(
-        it, FfiConverterTypeWeaveCategory.lower(`category`),_status)
-}
-    }
-    )
-    }
     
 
     override fun `commandHistory`(): List<HistoryEntry> {
@@ -3340,18 +3297,6 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     
     
 
-    override fun `setCategoryNotifyDefault`(`category`: WeaveCategory, `predicate`: kotlin.String): EvalOutcome {
-            return FfiConverterTypeEvalOutcome.lift(
-    callWithPointer {
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_set_category_notify_default(
-        it, FfiConverterTypeWeaveCategory.lower(`category`),FfiConverterString.lower(`predicate`),_status)
-}
-    }
-    )
-    }
-    
-
     override fun `setPersonaAnonymous`(`weaveId`: kotlin.String, `anonymous`: kotlin.Boolean)
         = 
     callWithPointer {
@@ -3601,16 +3546,6 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
             return FfiConverterTypeSubverseNode.lift(
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_constructor_subversenode_new_unprovisioned(
-        FfiConverterString.lower(`cachePath`),FfiConverterString.lower(`schemasPath`),FfiConverterString.lower(`dbPath`),FfiConverterString.lower(`deviceName`),FfiConverterTypePlatformHost.lower(`host`),_status)
-}
-    )
-    }
-    
-
-         fun `newWithDemos`(`cachePath`: kotlin.String, `schemasPath`: kotlin.String, `dbPath`: kotlin.String, `deviceName`: kotlin.String, `host`: PlatformHost): SubverseNode {
-            return FfiConverterTypeSubverseNode.lift(
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_subverse_core_fn_constructor_subversenode_new_with_demos(
         FfiConverterString.lower(`cachePath`),FfiConverterString.lower(`schemasPath`),FfiConverterString.lower(`dbPath`),FfiConverterString.lower(`deviceName`),FfiConverterTypePlatformHost.lower(`host`),_status)
 }
     )
@@ -5102,11 +5037,6 @@ sealed class PairDeviceStage {
         companion object
     }
     
-    data class Connecting(
-        val `sessionId`: kotlin.String) : PairDeviceStage() {
-        companion object
-    }
-    
     data class Confirming(
         val `sessionId`: kotlin.String, 
         val `peerDeviceName`: kotlin.String, 
@@ -5144,21 +5074,18 @@ public object FfiConverterTypePairDeviceStage : FfiConverterRustBuffer<PairDevic
                 FfiConverterString.read(buf),
                 FfiConverterLong.read(buf),
                 )
-            3 -> PairDeviceStage.Connecting(
-                FfiConverterString.read(buf),
-                )
-            4 -> PairDeviceStage.Confirming(
+            3 -> PairDeviceStage.Confirming(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterBoolean.read(buf),
                 )
-            5 -> PairDeviceStage.Completed(
+            4 -> PairDeviceStage.Completed(
                 FfiConverterString.read(buf),
                 FfiConverterUInt.read(buf),
                 )
-            6 -> PairDeviceStage.Failed(
+            5 -> PairDeviceStage.Failed(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -5179,13 +5106,6 @@ public object FfiConverterTypePairDeviceStage : FfiConverterRustBuffer<PairDevic
                 + FfiConverterString.allocationSize(value.`sessionId`)
                 + FfiConverterString.allocationSize(value.`qrPayload`)
                 + FfiConverterLong.allocationSize(value.`expiresAtMs`)
-            )
-        }
-        is PairDeviceStage.Connecting -> {
-            // Add the size for the Int that specifies the variant plus the size needed for all fields
-            (
-                4UL
-                + FfiConverterString.allocationSize(value.`sessionId`)
             )
         }
         is PairDeviceStage.Confirming -> {
@@ -5229,13 +5149,8 @@ public object FfiConverterTypePairDeviceStage : FfiConverterRustBuffer<PairDevic
                 FfiConverterLong.write(value.`expiresAtMs`, buf)
                 Unit
             }
-            is PairDeviceStage.Connecting -> {
-                buf.putInt(3)
-                FfiConverterString.write(value.`sessionId`, buf)
-                Unit
-            }
             is PairDeviceStage.Confirming -> {
-                buf.putInt(4)
+                buf.putInt(3)
                 FfiConverterString.write(value.`sessionId`, buf)
                 FfiConverterString.write(value.`peerDeviceName`, buf)
                 FfiConverterString.write(value.`sasEmoji`, buf)
@@ -5244,13 +5159,13 @@ public object FfiConverterTypePairDeviceStage : FfiConverterRustBuffer<PairDevic
                 Unit
             }
             is PairDeviceStage.Completed -> {
-                buf.putInt(5)
+                buf.putInt(4)
                 FfiConverterString.write(value.`rootAddress`, buf)
                 FfiConverterUInt.write(value.`hopDepth`, buf)
                 Unit
             }
             is PairDeviceStage.Failed -> {
-                buf.putInt(6)
+                buf.putInt(5)
                 FfiConverterString.write(value.`message`, buf)
                 Unit
             }
@@ -5268,8 +5183,7 @@ enum class ProfileFieldKind {
     PHONE,
     EMAIL,
     ORGANIZATION,
-    ADDRESS,
-    NOTE;
+    ADDRESS;
     companion object
 }
 

@@ -55,7 +55,6 @@ dependencies {
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
     implementation("androidx.compose.material:material-icons-extended")
-    implementation(libs.androidx.datastore.preferences)
 
     // Required by UniFFI-generated Kotlin JNA bindings
     implementation("net.java.dev.jna:jna:5.14.0@aar")

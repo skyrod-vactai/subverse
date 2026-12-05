@@ -1662,7 +1662,6 @@ private fun CameraXQrScannerView(
     expectedPrefix: String = "subverse:intro1:",
     onQrDetected: (String, () -> Unit) -> Unit
 ) {
-    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val detectedOnce = remember { AtomicBoolean(false) }
     val boundProvider = remember { AtomicReference<ProcessCameraProvider?>(null) }

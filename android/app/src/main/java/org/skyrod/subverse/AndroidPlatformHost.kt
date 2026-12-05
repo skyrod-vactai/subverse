@@ -113,23 +113,6 @@ class AndroidPlatformHost(private val appContext: Context) : PlatformHost {
         }
     }
 
-    fun stopMonitoring() {
-        synchronized(sigLock) {
-            netDebounceJob?.cancel()
-            netDebounceJob = null
-        }
-        runCatching {
-            connectivityManager.unregisterNetworkCallback(networkCallback)
-        }
-        if (powerReceiverRegistered) {
-            runCatching {
-                appContext.unregisterReceiver(powerReceiver)
-            }
-            powerReceiverRegistered = false
-        }
-        setMulticastLock(false)
-    }
-
     private fun readCurrentSignature(): NetworkSignature {
         val net = connectivityManager.activeNetwork
         val state = readCurrentNetwork(net)
