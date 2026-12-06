@@ -462,7 +462,7 @@ pub fn summarize_stack_item(
                 .get(&h.id)
                 .cloned()
                 .unwrap_or_else(|| "channel".to_string());
-            ("Pipe".to_string(), truncate_str(&target, 20), true, true)
+            ("Pipe".to_string(), truncate_str(&target, 20), h.sender.is_some(), true)
         }
         Item::Watch(w) => (
             "Pipe".to_string(),

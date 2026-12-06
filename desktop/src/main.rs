@@ -275,6 +275,20 @@ fn render_word_chip<'a>(
     )
 }
 
+fn can_drag_put_into(src: &StackPill, dst: &StackPill) -> Result<(), &'static str> {
+    if !dst.is_container {
+        return if dst.is_append_only {
+            Err("Read-only stream/pipe cannot receive items")
+        } else {
+            Err("Target is not a container")
+        };
+    }
+    if dst.is_append_only && !src.can_send_to_weave {
+        return Err("Local pipe cannot be put into a stream or pipe");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IdePane {
     Sidebar,
@@ -315,6 +329,8 @@ enum Message {
     StackDragReleased,
     WeaveDropTargetEnter(String),
     WeaveDropTargetExit(String),
+    StackSlotDropTargetEnter(u32),
+    StackSlotDropTargetExit(u32),
     ToggleWorkbenchInspector,
     ToggleStackEdit,
     DropStackSlot(u32),
@@ -425,6 +441,7 @@ struct SubverseDesktop {
     show_workbench_inspector: bool,
     stack_drag: Option<StackDragState>,
     weave_drop_target: Option<String>,
+    stack_slot_drop_target: Option<u32>,
     editor: text_editor::Content,
     input_draft: String,
     relay_input: String,
@@ -536,6 +553,7 @@ impl SubverseDesktop {
             show_workbench_inspector: true,
             stack_drag: None,
             weave_drop_target: None,
+            stack_slot_drop_target: None,
             editor: text_editor::Content::new(),
             input_draft: String::new(),
             relay_input: "/dns6/home.jweiss.com/tcp/41017".to_string(),
@@ -1023,8 +1041,6 @@ impl SubverseDesktop {
             }
 
             Message::StackPillPressed(idx) => {
-                self.selected_slot = idx;
-                self.inspected_tree = self.node.inspect_slot(idx);
                 self.stack_drag = Some(StackDragState {
                     slot: idx,
                     origin: None,
@@ -1032,6 +1048,7 @@ impl SubverseDesktop {
                     active: false,
                 });
                 self.weave_drop_target = None;
+                self.stack_slot_drop_target = None;
             }
 
             Message::StackDragMoved(pos) => {
@@ -1046,9 +1063,40 @@ impl SubverseDesktop {
 
             Message::StackDragReleased => {
                 let drag = self.stack_drag.take();
+                let stack_target = self.stack_slot_drop_target.take();
                 let drop_target = self.weave_drop_target.take();
-                if let (Some(drag), Some(wid)) = (drag, drop_target) {
-                    if drag.active {
+                if let Some(drag) = drag {
+                    if !drag.active {
+                        self.selected_slot = drag.slot;
+                        self.inspected_tree = self.node.inspect_slot(drag.slot);
+                    } else if let Some(dst_idx) = stack_target.filter(|&d| d != drag.slot) {
+                        let src_pill_opt = self.stack.get(drag.slot as usize).cloned();
+                        let dst_pill_opt = self.stack.get(dst_idx as usize).cloned();
+                        if let (Some(src_pill), Some(dst_pill)) = (src_pill_opt, dst_pill_opt) {
+                            match can_drag_put_into(&src_pill, &dst_pill) {
+                                Ok(()) => {
+                                    let out = self.node.put_into(drag.slot, dst_idx);
+                                    if !out.ok {
+                                        self.last_error = out.error_message;
+                                    } else {
+                                        self.last_error = None;
+                                        self.selected_slot = 0;
+                                        self.status_note = Some(format!(
+                                            "Put {} into {} ({})",
+                                            src_pill.type_name, dst_pill.type_name, dst_pill.summary
+                                        ));
+                                    }
+                                    self.refresh_stack_and_suggestions();
+                                    self.refresh_weaves();
+                                }
+                                Err(msg) => {
+                                    if dst_pill.is_append_only {
+                                        self.last_error = Some(msg.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(wid) = drop_target {
                         let accepts_input = self
                             .weaves
                             .iter()
@@ -1079,12 +1127,26 @@ impl SubverseDesktop {
             Message::WeaveDropTargetEnter(wid) => {
                 if self.stack_drag.is_some() {
                     self.weave_drop_target = Some(wid);
+                    self.stack_slot_drop_target = None;
                 }
             }
 
             Message::WeaveDropTargetExit(wid) => {
                 if self.weave_drop_target.as_deref() == Some(wid.as_str()) {
                     self.weave_drop_target = None;
+                }
+            }
+
+            Message::StackSlotDropTargetEnter(slot) => {
+                if self.stack_drag.as_ref().is_some_and(|d| d.slot != slot) {
+                    self.stack_slot_drop_target = Some(slot);
+                    self.weave_drop_target = None;
+                }
+            }
+
+            Message::StackSlotDropTargetExit(slot) => {
+                if self.stack_slot_drop_target == Some(slot) {
+                    self.stack_slot_drop_target = None;
                 }
             }
 
@@ -1116,8 +1178,13 @@ impl SubverseDesktop {
             }
 
             Message::PutTosInto(container_idx) => {
-                self.node.put_into(0, container_idx);
-                self.selected_slot = 0;
+                let out = self.node.put_into(0, container_idx);
+                if !out.ok {
+                    self.last_error = out.error_message;
+                } else {
+                    self.last_error = None;
+                    self.selected_slot = 0;
+                }
                 self.refresh_stack_and_suggestions();
                 self.refresh_weaves();
             }
@@ -2200,13 +2267,24 @@ impl SubverseDesktop {
         } else if let Some(drag) = self.stack_drag.as_ref().filter(|d| d.active) {
             if let (Some(pos), Some(pill)) = (drag.current, self.stack.get(drag.slot as usize)) {
                 let type_color = hue_to_color(pill.type_hue, dark);
-                let over_target = self.weave_drop_target.is_some() && pill.can_send_to_weave;
-                let badge_hint = if over_target {
-                    "Drop to send →"
-                } else if pill.can_send_to_weave {
-                    "Drag to weave"
+                let (badge_hint, hint_color) = if let Some(dst_pill) = self
+                    .stack_slot_drop_target
+                    .filter(|&d| d != drag.slot)
+                    .and_then(|d| self.stack.get(d as usize))
+                {
+                    match can_drag_put_into(pill, dst_pill) {
+                        Ok(()) => (format!("📮 Put into {}", dst_pill.summary), p.ok),
+                        Err(msg) if dst_pill.is_append_only => (msg.to_string(), p.warn),
+                        Err(_) => ("Drag to stream, container, or weave".to_string(), p.text_muted),
+                    }
+                } else if self.weave_drop_target.is_some() {
+                    if pill.can_send_to_weave {
+                        ("Drop to send →".to_string(), p.ok)
+                    } else {
+                        ("Cannot send".to_string(), p.warn)
+                    }
                 } else {
-                    "Cannot send"
+                    ("Drag to stream, container, or weave".to_string(), p.text_muted)
                 };
                 let ghost = container(
                     column![
@@ -2221,7 +2299,7 @@ impl SubverseDesktop {
                                 .color(type_color),
                             text(badge_hint)
                                 .size(10)
-                                .color(if over_target { p.ok } else { p.text_muted }),
+                                .color(hint_color),
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
@@ -2939,20 +3017,82 @@ impl SubverseDesktop {
 
         let rendered = render_ui_tree(tree, &self.collection_modes, dark).map(Message::UiTreeAction);
 
-        container(
-            column![
-                header,
-                horizontal_rule(1),
-                scrollable(container(rendered).padding([4, 6]).width(Length::Fill))
-                    .height(Length::Fill),
-            ]
-            .spacing(8)
-            .height(Length::Fill),
-        )
-        .padding(12)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+        let is_container_slot = slot_pill.is_some_and(|sp| sp.is_container);
+        let active_drag_pill = self
+            .stack_drag
+            .as_ref()
+            .filter(|d| d.active)
+            .and_then(|d| self.stack.get(d.slot as usize));
+        let show_drop_banner =
+            is_container_slot && active_drag_pill.is_some_and(|dp| dp.index != self.selected_slot);
+        let is_drop_hovered =
+            show_drop_banner && self.stack_slot_drop_target == Some(self.selected_slot);
+
+        let mut inspector_col = column![header, horizontal_rule(1)].spacing(8).height(Length::Fill);
+
+        if show_drop_banner {
+            if let (Some(drag_pill), Some(dst_pill)) = (active_drag_pill, slot_pill) {
+                let drop_check = can_drag_put_into(drag_pill, dst_pill);
+                let (banner_text, banner_color) = match drop_check {
+                    Err(msg) => (msg.to_string(), p.warn),
+                    Ok(()) if is_drop_hovered => (
+                        format!(
+                            "Release to put Stack #{} ({}: {}) into {} ({})",
+                            drag_pill.index,
+                            drag_pill.type_name,
+                            drag_pill.summary,
+                            dst_pill.type_name,
+                            dst_pill.summary
+                        ),
+                        p.ok,
+                    ),
+                    Ok(()) => (
+                        format!(
+                            "Drop Stack #{} ({}: {}) here to put into {} ({})",
+                            drag_pill.index,
+                            drag_pill.type_name,
+                            drag_pill.summary,
+                            dst_pill.type_name,
+                            dst_pill.summary
+                        ),
+                        p.accent,
+                    ),
+                };
+                inspector_col = inspector_col.push(
+                    container(text(banner_text).size(12).color(banner_color))
+                        .padding([6, 10])
+                        .width(Length::Fill)
+                        .style(chip_box(dark, 6.0)),
+                );
+            }
+        }
+
+        inspector_col = inspector_col.push(
+            scrollable(container(rendered).padding([4, 6]).width(Length::Fill))
+                .height(Length::Fill),
+        );
+
+        let inspector_box = if show_drop_banner {
+            container(inspector_col)
+                .padding(12)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(drop_target_box(dark, is_drop_hovered))
+        } else {
+            container(inspector_col)
+                .padding(12)
+                .width(Length::Fill)
+                .height(Length::Fill)
+        };
+
+        if is_container_slot {
+            mouse_area(inspector_box)
+                .on_enter(Message::StackSlotDropTargetEnter(self.selected_slot))
+                .on_exit(Message::StackSlotDropTargetExit(self.selected_slot))
+                .into()
+        } else {
+            inspector_box.into()
+        }
     }
 
     fn view_weave_and_inspector(&self, wid: &str) -> Element<'_, Message> {
@@ -3263,6 +3403,12 @@ impl SubverseDesktop {
                 .color(p.text_muted)
                 .into()
         } else {
+            let active_drag_pill = self
+                .stack_drag
+                .as_ref()
+                .filter(|d| d.active)
+                .and_then(|d| self.stack.get(d.slot as usize))
+                .cloned();
             let mut pills_row = row![].spacing(8).align_y(Alignment::Center);
             for pill in &self.stack {
                 let selected = pill.index == self.selected_slot;
@@ -3273,16 +3419,43 @@ impl SubverseDesktop {
                     format!("#{}", pill.index)
                 };
 
+                let is_being_dragged = active_drag_pill
+                    .as_ref()
+                    .is_some_and(|d| d.index == pill.index);
+                let drop_check = active_drag_pill
+                    .as_ref()
+                    .filter(|d| d.index != pill.index)
+                    .map(|d| can_drag_put_into(d, pill));
+                let eligible_target = drop_check.as_ref().is_some_and(|r| r.is_ok());
+                let is_drop_hovered =
+                    drop_check.is_some() && self.stack_slot_drop_target == Some(pill.index);
+                let hovered_valid = is_drop_hovered && eligible_target;
+                let hovered_invalid_pipe = is_drop_hovered
+                    && pill.is_append_only
+                    && drop_check.as_ref().is_some_and(|r| r.is_err());
+
+                let mut top_row = row![
+                    text(slot_tag).size(10).font(Font::MONOSPACE).color(p.text_muted),
+                    text(pill.type_name.as_str())
+                        .size(12)
+                        .font(Font::MONOSPACE)
+                        .color(type_color),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center);
+                if hovered_valid {
+                    top_row = top_row.push(
+                        row![
+                            text("📮").size(11).font(EMOJI_FONT),
+                            text("drop").size(10).color(p.ok),
+                        ]
+                        .spacing(2)
+                        .align_y(Alignment::Center),
+                    );
+                }
+
                 let mut pill_inner = column![
-                    row![
-                        text(slot_tag).size(10).font(Font::MONOSPACE).color(p.text_muted),
-                        text(pill.type_name.as_str())
-                            .size(12)
-                            .font(Font::MONOSPACE)
-                            .color(type_color),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
+                    top_row,
                     text(pill.summary.as_str()).size(12).color(p.text_primary),
                 ]
                 .spacing(2);
@@ -3357,10 +3530,6 @@ impl SubverseDesktop {
                     pill_inner = pill_inner.push(edit_ops);
                 }
 
-                let is_being_dragged = self
-                    .stack_drag
-                    .as_ref()
-                    .is_some_and(|d| d.active && d.slot == pill.index);
                 let pill_box = container(pill_inner)
                     .padding([6, 10])
                     .style(move |_theme| {
@@ -3369,19 +3538,42 @@ impl SubverseDesktop {
                         } else {
                             p.bg_elevated
                         };
+                        let box_bg = if hovered_valid {
+                            Color {
+                                a: if dark { 0.18 } else { 0.12 },
+                                ..p.ok
+                            }
+                        } else if hovered_invalid_pipe {
+                            Color {
+                                a: if dark { 0.16 } else { 0.10 },
+                                ..p.warn
+                            }
+                        } else if is_being_dragged {
+                            Color { a: 0.45, ..bg }
+                        } else {
+                            bg
+                        };
+                        let border_color = if hovered_valid {
+                            p.ok
+                        } else if hovered_invalid_pipe {
+                            p.warn
+                        } else if selected || is_being_dragged || eligible_target {
+                            p.accent
+                        } else {
+                            p.border_subtle
+                        };
+                        let border_width = if hovered_valid || hovered_invalid_pipe {
+                            2.0
+                        } else if selected || eligible_target {
+                            1.5
+                        } else {
+                            1.0
+                        };
                         container::Style {
-                            background: Some(Background::Color(if is_being_dragged {
-                                Color { a: 0.45, ..bg }
-                            } else {
-                                bg
-                            })),
+                            background: Some(Background::Color(box_bg)),
                             border: iced::Border {
-                                color: if selected || is_being_dragged {
-                                    p.accent
-                                } else {
-                                    p.border_subtle
-                                },
-                                width: if selected { 1.5 } else { 1.0 },
+                                color: border_color,
+                                width: border_width,
                                 radius: 8.0.into(),
                             },
                             text_color: Some(p.text_primary),
@@ -3392,6 +3584,8 @@ impl SubverseDesktop {
                 pills_row = pills_row.push(
                     mouse_area(pill_box)
                         .on_press(Message::StackPillPressed(pill.index))
+                        .on_enter(Message::StackSlotDropTargetEnter(pill.index))
+                        .on_exit(Message::StackSlotDropTargetExit(pill.index))
                         .interaction(if is_being_dragged {
                             mouse::Interaction::Grabbing
                         } else {
@@ -4267,6 +4461,90 @@ mod tests {
             let _ = app.update(Message::StackDragReleased);
             assert!(app.stack_drag.is_none());
             assert!(app.weave_drop_target.is_none());
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn stack_drag_onto_stream_pipe_puts_item_and_preserves_inspector_on_press() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_stream_drag_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let _ = app.update(Message::RunWord(
+                r#""My Blog" new-stream 👥 view-stream"#.to_string(),
+            ));
+            assert!(app.last_error.is_none(), "setup error: {:?}", app.last_error);
+            let _ = app.update(Message::RunWord(r#"🗑️ "Hello Blog""#.to_string()));
+            assert!(app.last_error.is_none(), "post push error: {:?}", app.last_error);
+            assert_eq!(app.stack.len(), 2);
+            assert_eq!(app.stack[0].type_name, "Text");
+            assert_eq!(app.stack[1].type_name, "Stream");
+            assert!(app.stack[1].is_container);
+
+            // Click slot #1 (the Stream) -> selects slot 1 in inspector
+            let _ = app.update(Message::StackPillPressed(1));
+            let _ = app.update(Message::StackDragReleased);
+            assert_eq!(app.selected_slot, 1);
+
+            // Begin dragging slot #0: pressing slot #0 must NOT clobber the inspected Stream at #1!
+            let _ = app.update(Message::StackPillPressed(0));
+            assert_eq!(app.selected_slot, 1);
+            let _ = app.update(Message::StackDragMoved(Point::new(50.0, 500.0)));
+            let _ = app.update(Message::StackDragMoved(Point::new(150.0, 500.0)));
+            assert!(app.stack_drag.as_ref().is_some_and(|d| d.active));
+
+            // Hover and render while targeting slot #1
+            let _ = app.update(Message::StackSlotDropTargetEnter(1));
+            assert_eq!(app.stack_slot_drop_target, Some(1));
+            let _ = app.view();
+
+            // Release drops "Hello Blog" into the Stream pipe via `put_into`
+            let _ = app.update(Message::StackDragReleased);
+            assert!(app.last_error.is_none(), "drop error: {:?}", app.last_error);
+            assert_eq!(app.stack.len(), 1);
+            assert_eq!(app.stack[0].type_name, "Stream");
+            assert!(app
+                .status_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("My Blog"));
+
+            let blog_weave_id = app
+                .weaves
+                .iter()
+                .find(|w| w.title == "My Blog")
+                .map(|w| w.weave_id.clone())
+                .expect("view-stream weave registered");
+            let mut delivered = false;
+            for _ in 0..30 {
+                if !app.node.weave_items(blog_weave_id.clone()).is_empty() {
+                    delivered = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+            assert!(delivered, "expected dropped post to stream into My Blog weave");
+
+            // Dragging a non-stream local pipe onto the Stream pipe rejects cleanly and keeps stack intact
+            let _ = app.update(Message::RunWord("timestamps".to_string()));
+            assert_eq!(app.stack.len(), 2);
+            let _ = app.update(Message::StackPillPressed(0));
+            let _ = app.update(Message::StackDragMoved(Point::new(50.0, 500.0)));
+            let _ = app.update(Message::StackDragMoved(Point::new(150.0, 500.0)));
+            let _ = app.update(Message::StackSlotDropTargetEnter(1));
+            let _ = app.view();
+            let _ = app.update(Message::StackDragReleased);
+            assert!(app.last_error.is_some());
+            assert_eq!(app.stack.len(), 2);
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

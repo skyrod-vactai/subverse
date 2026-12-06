@@ -81,10 +81,32 @@ const SUBVERSE_MODULE_TEMPLATE: &str = r#"[[local-peer [[spec [🔳 [association
                             ⚖️ ▶️
                             [[share ✅]] 🔀 [metadata] 🔀 assign
                             local-peer 🔀 stream-open]]]]
-  [new-weave [[spec [[[sized spec]] [association]]]
+  [new-weave [[spec [[[sized spec]] [string]]]
               [doc "Registers and launches a live Weave from a spec association ([[title ...] [inputs [...]] [outputs [...]] [local-input? ...] [program [ ... ]]])."]
               [definition [[[_subverse_op "new-weave"]] 🔀 [spec] 🔀 assign]]]]
-  [weave-pipe [[spec [[[string weave-id]] [association]]]
+  [view-stream [[spec [[[pipe stream]] [string]]]
+                [names ["watch-stream" "stream-view" "view"]]
+                [doc "Creates a live output Weave viewing all non-metadata items from a Stream or Pipe on ToS (calls new-weave)."]
+                [definition [[pipe-info] 🛡️ ▶️
+                             [[[[[metadata title] 🔍] [🗑️ 🔳] 🩹 ▶️ [string?] 🛡️ [🗑️] [🗑️ 🔳] ⚖️ ▶️] []]
+                              [[[[metadata name] 🔍] [🗑️ 🔳] 🩹 ▶️ [string?] 🛡️ [🗑️] [🗑️ 🔳] ⚖️ ▶️] []]
+                              [[[metadata] 🔍 [string?] 🛡️ [🗑️] [🗑️ 🔳] ⚖️ ▶️] []]
+                              [[[topic] 🔍] [string]]
+                              [[[id] 🔍 [string?] 🛡️ [🗑️] [🗑️ 🔳] ⚖️ ▶️] [[📏 16 >] 🛡️ [🗑️ 0 12 slice "…" 🔗] when ▶️ "Stream " 🔀 🔗]]
+                              [[✅] [🗑️ "Stream View"]]]
+                             decide •🗑️
+                             [[title 1️⃣]
+                              [icon "🌊"]
+                              [inputs [2️⃣]]
+                              [program [👥 [display] 🔍 🔀 [inputs] 🔍 first
+                                        [📤]
+                                        [👥 [[type] 🔍] [🗑️ 🗑️ 🔳] 🩹 ▶️ [StreamMeta "StreamMeta"] 🔀 contains?
+                                         [🗑️ 🗑️]
+                                         [🔀 [📮] 🪄]
+                                         ↔️]
+                                        ⏳ ▶️]]] 🎒
+                             new-weave]]]]
+  [weave-pipe [[spec [[[string weave-id]] [pipe]]]
                [doc "Pushes the interactive local-input pipe for weave-id or title onto ToS."]
                [definition [[[_subverse_op "weave-pipe"]] 🔀 [weave_id] 🔀 assign]]]]
   [photos [[spec [🔳 [list]]]
@@ -132,31 +154,31 @@ const SUBVERSE_MODULE_TEMPLATE: &str = r#"[[local-peer [[spec [🔳 [association
   [my-dh-pub [[spec [🔳 [association]]]
               [doc "Returns this node's public X25519 Diffie-Hellman key (secret stripped) for sharing."]
               [definition [my-dh [secret] unassign]]]]
-  [join-room [[spec [[[string room-id]] [association]]]
+  [join-room [[spec [[[string room-id]] [pipe]]]
               [doc "Creates or joins a local/explicit-capability group room weave and pushes its local-input Pipe onto ToS."]
               [definition [[[_subverse_op "join-room"]] 🔀 [room_id] 🔀 assign]]]]
-  [send-to [[spec [[item [string target]] [association]]]
+  [send-to [[spec [[item [string target]] 🔳]]
             [doc "Sends payload on ToS into target weave or group room on NoS (e.g. \"party\" \"Hi!\" send-to)."]
             [definition [[[_subverse_op "send-to"]] 🔀 [payload] 🔀 assign 🔀 [target] 🔀 assign]]]]
-  [bg [[spec [[item item] [association]]]
+  [bg [[spec [[item item] 🔳]]
        [doc "Launches a Program (or parks an existing Task pipe) as a named background job in the workspace (e.g. \"pinger\" [ ... ] bg)."]
        [definition [[[_subverse_op "bg"]] 🔀 [arg1] 🔀 assign 🔀 [arg2] 🔀 assign]]]]
-  [jobs [[spec [🔳 [association]]]
+  [jobs [[spec [🔳 [list]]]
          [doc "Lists named background jobs running in this workspace and their live status."]
          [definition [[[_subverse_op "jobs"]] association]]]]
-  [stop [[spec [[[string name]] [association]]]
+  [stop [[spec [[[string name]] [boolean]]]
          [doc "Halts and drops a named background job in this workspace (e.g. \"pinger\" stop)."]
          [definition [[[_subverse_op "stop"]] 🔀 [name] 🔀 assign]]]]
-  [notify-when [[spec [[program [string weave-id]] [association]]]
+  [notify-when [[spec [[program [string weave-id]] [boolean]]]
                 [doc "Sets the kcats notification predicate quotation for a weave (e.g. \"party\" [\"pizza\" keywords] notify-when)."]
                 [definition [[[_subverse_op "notify-when"]] 🔀 [predicate] 🔀 assign 🔀 [weave_id] 🔀 assign]]]]
-  [reset-notify [[spec [[[string weave-id]] [association]]]
+  [reset-notify [[spec [[[string weave-id]] [boolean]]]
                  [doc "Resets a weave's notification policy to inherit its category default."]
                  [definition [[[_subverse_op "reset-notify"]] 🔀 [weave_id] 🔀 assign]]]]
-  [notify-policy [[spec [[[string weave-id]] [association]]]
+  [notify-policy [[spec [[[string weave-id]] [program]]]
                   [doc "Pushes the effective notification predicate quotation for weave-id onto ToS."]
                   [definition [[[_subverse_op "notify-policy"]] 🔀 [weave_id] 🔀 assign]]]]
-  [notify-default [[spec [[program [string category]] [association]]]
+  [notify-default [[spec [[program [string category]] [boolean]]]
                    [doc "Sets the default notification predicate for a category (dm, group, merchant, agent, custom)."]
                    [definition [[[_subverse_op "notify-default"]] 🔀 [predicate] 🔀 assign 🔀 [category] 🔀 assign]]]]]"#;
 
@@ -1686,7 +1708,7 @@ fn build_notify_dictionary(base_env: &Environment) -> Dictionary {
         serversocket socket standard stream-chunk stream-create stream-freeze \
         stream-info stream-ingest stream-open stream-seal stream-share \
         stream-sync stream-unlock stream-watch timer vault \
-        local-peer new-stream new-weave weave-pipe join-room \
+        local-peer new-stream new-weave view-stream weave-pipe join-room \
         introduce link-identity send-to bg jobs stop notify-when reset-notify \
         notify-policy notify-default";
     let prog = format!(
@@ -4624,17 +4646,17 @@ fn apply_persisted_weave_item(
         }
         let base_env = guard.env.clone();
         let peer_assoc = guard.peer_assoc.clone();
-        let mut labels_clone = std::mem::take(&mut guard.handoff_labels);
+        let mut new_labels: HashMap<usize, String> = HashMap::new();
         let res = launch_custom_weave_instance(
             db_path,
             &peer_assoc,
             &base_env,
-            &mut labels_clone,
+            &mut new_labels,
             &guard.weaves,
             spec_item,
         );
-        guard.handoff_labels = labels_clone;
         if let Ok((mut inst, display_rx)) = res {
+            guard.handoff_labels.extend(new_labels);
             if inst.explicit_notify_policy.is_none() {
                 inst.explicit_notify_policy = guard.persisted_weave_policies.get(&wid).cloned();
             }
@@ -6473,42 +6495,40 @@ impl SubverseNode {
                     });
 
                     // Process workspace job/pipe/room/weave/vault/notify/introduce sentinels cleanly
-                    match process_workspace_sentinels(&self.db_path, &keys, &mut guard) {
-                        Ok(s_res) => {
-                            updated_weaves.extend(s_res.touched_weaves);
-                            new_display_pumps.extend(s_res.display_pumps);
-                            new_input_watchers.extend(s_res.new_watchers);
-                            stream_writes.extend(s_res.writes);
-                            notify_prefs_to_save = s_res.prefs_bytes;
-                        }
-                        Err(job_err) => {
-                            let depth = guard.env.stack.len() as u32;
-                            return EvalOutcome {
-                                ok: false,
-                                error_message: Some(job_err),
-                                stack_depth: depth,
-                            };
-                        }
-                    }
+                    let s_res = process_workspace_sentinels(&self.db_path, &keys, &mut guard);
+                    updated_weaves.extend(s_res.touched_weaves);
+                    new_display_pumps.extend(s_res.display_pumps);
+                    new_input_watchers.extend(s_res.new_watchers);
+                    stream_writes.extend(s_res.writes);
+                    notify_prefs_to_save = s_res.prefs_bytes;
 
-                    // Drain any items sent into weave local-input Handoff pipes via `📮`!
-                    let (touched, msg_writes) = drain_weave_receivers(&self.db_path, &mut guard);
-                    for cid in touched {
-                        if !updated_weaves.contains(&cid) {
-                            updated_weaves.push(cid);
+                    if let Some(job_err) = s_res.error {
+                        let depth = guard.env.stack.len() as u32;
+                        EvalOutcome {
+                            ok: false,
+                            error_message: Some(job_err),
+                            stack_depth: depth,
                         }
-                    }
-                    stream_writes.extend(msg_writes);
+                    } else {
+                        // Drain any items sent into weave local-input Handoff pipes via `📮`!
+                        let (touched, msg_writes) = drain_weave_receivers(&self.db_path, &mut guard);
+                        for cid in touched {
+                            if !updated_weaves.contains(&cid) {
+                                updated_weaves.push(cid);
+                            }
+                        }
+                        stream_writes.extend(msg_writes);
 
-                    let err_msg = match guard.env.stack.front() {
-                        Some(Item::Error(e)) => Some(format!("{e:?}")),
-                        _ => None,
-                    };
-                    let depth = guard.env.stack.len() as u32;
-                    EvalOutcome {
-                        ok: err_msg.is_none(),
-                        error_message: err_msg,
-                        stack_depth: depth,
+                        let err_msg = match guard.env.stack.front() {
+                            Some(Item::Error(e)) => Some(format!("{e:?}")),
+                            _ => None,
+                        };
+                        let depth = guard.env.stack.len() as u32;
+                        EvalOutcome {
+                            ok: err_msg.is_none(),
+                            error_message: err_msg,
+                            stack_depth: depth,
+                        }
                     }
                 }
                 Err(e) => {
@@ -6774,39 +6794,104 @@ impl SubverseNode {
         self.host.on_event(NodeEvent::StackChanged { depth });
     }
 
-    pub fn put_into(&self, value_idx: u32, container_idx: u32) {
-        let ready = {
+    pub fn put_into(&self, value_idx: u32, container_idx: u32) -> EvalOutcome {
+        let (prep_outcome, pre_stack_opt) = {
             let mut guard = self.inner.lock().unwrap();
             let v_i = value_idx as usize;
             let c_i = container_idx as usize;
             let mut vec = stack_to_vec(&guard.env);
+            let depth = vec.len() as u32;
             if v_i >= vec.len() || c_i >= vec.len() || v_i == c_i {
-                false
+                (Err("Invalid stack slot.".to_string()), None)
             } else {
                 let val = vec[v_i].clone();
                 let container = vec[c_i].clone();
-                if matches!(container, Item::StreamIn(_) | Item::Handoff(_))
+                let is_writable = matches!(
+                    container,
+                    Item::StreamIn(_) | Item::List(_) | Item::Nothing | Item::Set(_)
+                ) || matches!(container, Item::Handoff(ref h) if h.sender.is_some());
+                if !is_writable {
+                    (
+                        Err(
+                            "Target stack item is not a writable stream, pipe, or container."
+                                .to_string(),
+                        ),
+                        None,
+                    )
+                } else if matches!(container, Item::StreamIn(_) | Item::Handoff(_))
                     && is_non_stream_pipe(&val)
                 {
-                    false
+                    (
+                        Err("Local pipes cannot be put into a stream or channel pipe.".to_string()),
+                        None,
+                    )
+                } else if matches!(container, Item::StreamIn(_) | Item::Handoff(_))
+                    && !axiom::is_truthy(&val)
+                {
+                    (
+                        Err(
+                            "Empty value (🔳 / \"\") cannot be appended by drag-and-drop (use 📮 in REPL to close a pipe)."
+                                .to_string(),
+                        ),
+                        None,
+                    )
                 } else {
-                    if v_i > c_i {
-                        vec.remove(v_i);
-                        vec.remove(c_i);
+                    let val_res = if matches!(container, Item::StreamIn(_))
+                        && matches!(val, Item::StreamIn(_) | Item::StreamOut(_))
+                    {
+                        serialize_for_conversation(val)
                     } else {
-                        vec.remove(c_i);
-                        vec.remove(v_i);
+                        Ok(val)
+                    };
+                    match val_res {
+                        Ok(val_to_put) => {
+                            let pre_stack = guard.env.stack.clone();
+                            if v_i > c_i {
+                                vec.remove(v_i);
+                                vec.remove(c_i);
+                            } else {
+                                vec.remove(c_i);
+                                vec.remove(v_i);
+                            }
+                            vec.insert(0, container);
+                            vec.insert(0, val_to_put);
+                            set_stack_from_vec(&mut guard.env, vec);
+                            (Ok(depth), Some(pre_stack))
+                        }
+                        Err(msg) => (Err(msg), None),
                     }
-                    vec.insert(0, container);
-                    vec.insert(0, val);
-                    set_stack_from_vec(&mut guard.env, vec);
-                    true
                 }
             }
         };
 
-        if ready {
-            let _ = self.eval_kcats("workspace".to_string(), "📮".to_string());
+        match prep_outcome {
+            Err(msg) => {
+                let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                }
+            }
+            Ok(_) => {
+                let outcome = self.eval_kcats("workspace".to_string(), "📮".to_string());
+                if !outcome.ok {
+                    if let Some(pre_stack) = pre_stack_opt {
+                        let depth = {
+                            let mut guard = self.inner.lock().unwrap();
+                            guard.env.stack = pre_stack;
+                            guard.env.stack.len() as u32
+                        };
+                        self.host.on_event(NodeEvent::StackChanged { depth });
+                        return EvalOutcome {
+                            ok: false,
+                            error_message: outcome.error_message,
+                            stack_depth: depth,
+                        };
+                    }
+                }
+                outcome
+            }
         }
     }
 
@@ -12622,6 +12707,7 @@ struct SentinelResult {
     new_watchers: Vec<(String, StreamReadCap, u64)>,
     writes: Vec<(StreamWriteCap, Vec<Item>)>,
     prefs_bytes: Option<Vec<u8>>,
+    error: Option<String>,
 }
 
 struct ResolvedIntroParty {
@@ -12794,65 +12880,96 @@ fn resolve_intro_party_locked(
     })
 }
 
-fn process_workspace_sentinels(
+fn is_workspace_sentinel_op(op: &str) -> bool {
+    matches!(
+        op,
+        "vault"
+            | "introduce"
+            | "link-identity"
+            | "weave-pipe"
+            | "join-room"
+            | "send-to"
+            | "new-weave"
+            | "bg"
+            | "jobs"
+            | "stop"
+            | "notify-when"
+            | "reset-notify"
+            | "notify-policy"
+            | "notify-default"
+    )
+}
+
+fn extract_sentinel_op(item: &Item) -> Option<(String, BTreeMap<String, Item>)> {
+    let entries = extract_assoc_entries(item)?;
+    let op = entries.get("_subverse_op").and_then(item_as_str)?;
+    if is_workspace_sentinel_op(&op) {
+        Some((op, entries))
+    } else {
+        None
+    }
+}
+
+/// Restores original stack inputs (oldest-first / bottom-to-top) when a `_subverse_op` sentinel fails,
+/// mirroring normal `kcats` spec failure semantics instead of destroying user inputs.
+fn restore_sentinel_inputs(
+    op: &str,
+    entries: &BTreeMap<String, Item>,
+    out_oldest_first: &mut Vec<Item>,
+) {
+    let mut push_key = |k: &str| {
+        if let Some(v) = entries.get(k) {
+            out_oldest_first.push(v.clone());
+        }
+    };
+    match op {
+        "new-weave" => push_key("spec"),
+        "weave-pipe" | "reset-notify" | "notify-policy" => push_key("weave_id"),
+        "join-room" => push_key("room_id"),
+        "send-to" => {
+            push_key("target");
+            push_key("payload");
+        }
+        "bg" => {
+            push_key("arg2");
+            push_key("arg1");
+        }
+        "stop" => push_key("name"),
+        "notify-when" => {
+            push_key("weave_id");
+            push_key("predicate");
+        }
+        "notify-default" => {
+            push_key("category");
+            push_key("predicate");
+        }
+        "introduce" => {
+            push_key("party_a");
+            push_key("party_b");
+        }
+        "link-identity" => {
+            push_key("weave_id");
+            push_key("other_address");
+            push_key("other_dh_secret");
+        }
+        "vault" | "jobs" => {}
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_workspace_sentinel(
     db_path: &Path,
     keys: &NodeKeys,
     guard: &mut SessionInner,
-) -> Result<SentinelResult, String> {
-    let mut res = SentinelResult {
-        touched_weaves: Vec::new(),
-        display_pumps: Vec::new(),
-        new_watchers: Vec::new(),
-        writes: Vec::new(),
-        prefs_bytes: None,
-    };
-    let mut prefs_dirty = false;
-
-    // Process stack items in chronological execution order (bottom-of-stack -> ToS)
-    // so compound one-liners like `... "bot" bg jobs` run `bg` before `jobs`!
-    let current = stack_to_vec(&guard.env);
-    let has_sentinel = current.iter().any(|it| {
-        extract_assoc_entries(it)
-            .and_then(|e| e.get("_subverse_op").and_then(item_as_str))
-            .map(|op| {
-                matches!(
-                    op.as_str(),
-                    "vault"
-                        | "introduce"
-                        | "link-identity"
-                        | "weave-pipe"
-                        | "join-room"
-                        | "send-to"
-                        | "new-weave"
-                        | "bg"
-                        | "jobs"
-                        | "stop"
-                        | "notify-when"
-                        | "reset-notify"
-                        | "notify-policy"
-                        | "notify-default"
-                )
-            })
-            .unwrap_or(false)
-    });
-    if !has_sentinel {
-        return Ok(res);
-    }
-
-    let mut new_stack_oldest_first: Vec<Item> = Vec::with_capacity(current.len());
-    for item in current.into_iter().rev() {
-        let op_opt = extract_assoc_entries(&item).and_then(|entries| {
-            let op = entries.get("_subverse_op").and_then(item_as_str)?;
-            Some((op, entries))
-        });
-
-        let Some((op, entries)) = op_opt else {
-            new_stack_oldest_first.push(item);
-            continue;
-        };
-
-        match op.as_str() {
-            "vault" => {
+    op: &str,
+    entries: &BTreeMap<String, Item>,
+    new_stack_oldest_first: &mut Vec<Item>,
+    res: &mut SentinelResult,
+    prefs_dirty: &mut bool,
+) -> Result<(), String> {
+    match op {
+        "vault" => {
                 let role_id = |r: &str| {
                     guard
                         .role_caps
@@ -13157,17 +13274,16 @@ fn process_workspace_sentinels(
                 let spec_val = entries.get("spec").cloned().unwrap_or(Item::Nothing);
                 let peer_assoc = guard.peer_assoc.clone();
                 let base_env = guard.env.clone();
-                let mut labels_tmp = std::mem::take(&mut guard.handoff_labels);
-                let launched = launch_custom_weave_instance(
+                let mut new_labels: HashMap<usize, String> = HashMap::new();
+                let (mut instance, display_rx) = launch_custom_weave_instance(
                     db_path,
                     &peer_assoc,
                     &base_env,
-                    &mut labels_tmp,
+                    &mut new_labels,
                     &guard.weaves,
                     &spec_val,
-                );
-                guard.handoff_labels = labels_tmp;
-                let (mut instance, display_rx) = launched?;
+                )?;
+                guard.handoff_labels.extend(new_labels);
                 let weave_id = instance.summary.weave_id.clone();
                 if instance.explicit_notify_policy.is_none() {
                     instance.explicit_notify_policy =
@@ -13302,7 +13418,7 @@ fn process_workspace_sentinels(
                 }
                 guard.persisted_weave_policies.insert(wid.clone(), canon);
                 queue_weave_persist(keys, guard, &wid, &mut res.writes);
-                prefs_dirty = true;
+                *prefs_dirty = true;
                 if !res.touched_weaves.contains(&wid) {
                     res.touched_weaves.push(wid);
                 }
@@ -13330,7 +13446,7 @@ fn process_workspace_sentinels(
                 }
                 guard.persisted_weave_policies.remove(&wid);
                 queue_weave_persist(keys, guard, &wid, &mut res.writes);
-                prefs_dirty = true;
+                *prefs_dirty = true;
                 if !res.touched_weaves.contains(&wid) {
                     res.touched_weaves.push(wid);
                 }
@@ -13377,10 +13493,65 @@ fn process_workspace_sentinels(
                         }
                     }
                 }
-                prefs_dirty = true;
+                *prefs_dirty = true;
                 new_stack_oldest_first.push(true.fit());
             }
-            _ => new_stack_oldest_first.push(item),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn process_workspace_sentinels(
+    db_path: &Path,
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+) -> SentinelResult {
+    let mut res = SentinelResult {
+        touched_weaves: Vec::new(),
+        display_pumps: Vec::new(),
+        new_watchers: Vec::new(),
+        writes: Vec::new(),
+        prefs_bytes: None,
+        error: None,
+    };
+    let mut prefs_dirty = false;
+
+    // Process stack items in chronological execution order (bottom-of-stack -> ToS)
+    // so compound one-liners like `... "bot" bg jobs` run `bg` before `jobs`!
+    let current = stack_to_vec(&guard.env);
+    let has_sentinel = current.iter().any(|it| extract_sentinel_op(it).is_some());
+    if !has_sentinel {
+        return res;
+    }
+
+    let mut new_stack_oldest_first: Vec<Item> = Vec::with_capacity(current.len());
+    let mut iter = current.into_iter().rev();
+    while let Some(item) = iter.next() {
+        let Some((op, entries)) = extract_sentinel_op(&item) else {
+            new_stack_oldest_first.push(item);
+            continue;
+        };
+
+        if let Err(err_msg) = run_single_workspace_sentinel(
+            db_path,
+            keys,
+            guard,
+            &op,
+            &entries,
+            &mut new_stack_oldest_first,
+            &mut res,
+            &mut prefs_dirty,
+        ) {
+            restore_sentinel_inputs(&op, &entries, &mut new_stack_oldest_first);
+            for rem in iter {
+                if let Some((rem_op, rem_entries)) = extract_sentinel_op(&rem) {
+                    restore_sentinel_inputs(&rem_op, &rem_entries, &mut new_stack_oldest_first);
+                } else {
+                    new_stack_oldest_first.push(rem);
+                }
+            }
+            res.error = Some(err_msg);
+            break;
         }
     }
 
@@ -13389,7 +13560,7 @@ fn process_workspace_sentinels(
     if prefs_dirty {
         res.prefs_bytes = serialize_notify_prefs_bytes(guard);
     }
-    Ok(res)
+    res
 }
 
 impl WeaveInstance {
@@ -14368,6 +14539,236 @@ END:VCARD\r\n";
             &s_root.kind,
             UiKind::Text { value, .. } if value == "Hello!"
         ));
+    }
+
+    #[test]
+    fn new_weave_invalid_spec_preserves_inputs_and_allows_retry() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("subverse_new_weave_invalid_{unique_ns}.db"));
+
+        let node = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_path.to_string_lossy().to_string(),
+            "Spec Tester".to_string(),
+            Arc::new(MockHost),
+        );
+
+        // 1. Missing [program ...]: fails, preserves original spec on ToS (no `_subverse_op` leak)
+        let missing_prog = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[title "My Blog"]] association new-weave"#.to_string(),
+        );
+        assert!(!missing_prog.ok);
+        assert!(missing_prog.error_message.is_some());
+        assert_eq!(missing_prog.stack_depth, 1);
+        let top_tree = node.inspect_slot(0).expect("original spec preserved on ToS");
+        let top_node = &top_tree.nodes[top_tree.root as usize];
+        assert!(matches!(
+            &top_node.kind,
+            UiKind::KeyValueCard {
+                subtitle: Some(t),
+                rows,
+                ..
+            } if t == "My Blog"
+                && rows.iter().any(|r| r.key == "title")
+                && !rows.iter().any(|r| r.key == "_subverse_op")
+        ));
+
+        // 2. Retrying immediately using the preserved spec on ToS succeeds cleanly
+        let retry_ok = node.eval_kcats(
+            "workspace".to_string(),
+            "[program] [[🗑️]] assign new-weave".to_string(),
+        );
+        assert!(retry_ok.ok, "retry failed: {:?}", retry_ok.error_message);
+        node.drop_slot(0);
+
+        // 3. Empty [title ""]: fails and leaves spec intact
+        let empty_title = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[title ""] [program [🗑️]]] association new-weave"#.to_string(),
+        );
+        assert!(!empty_title.ok);
+        assert_eq!(empty_title.stack_depth, 1);
+        assert_eq!(node.stack_strip()[0].type_name, "Assoc");
+        node.drop_slot(0);
+
+        // 4. Non-assoc sized value ("oops"): fails and preserves "oops" on ToS
+        let non_assoc = node.eval_kcats("workspace".to_string(), r#""oops" new-weave"#.to_string());
+        assert!(!non_assoc.ok);
+        assert_eq!(non_assoc.stack_depth, 1);
+        assert_eq!(node.stack_strip()[0].type_name, "Text");
+        assert_eq!(node.stack_strip()[0].summary, "\"oops\"");
+        node.drop_slot(0);
+
+        // 5. Invalid [inputs ["nonexistent"]] fails and preserves spec intact (including pair-list form)
+        let bad_inputs = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[title "Bad In"] [inputs ["nonexistent_stream"]] [program [🗑️]]] new-weave"#.to_string(),
+        );
+        assert!(!bad_inputs.ok);
+        assert_eq!(bad_inputs.stack_depth, 1);
+        assert_eq!(node.stack_strip()[0].type_name, "Assoc");
+        node.drop_slot(0);
+
+        // 6. Another sentinel (`weave-pipe`) also preserves its input on error and leaves REPL healthy
+        let bad_wp = node.eval_kcats(
+            "workspace".to_string(),
+            r#""no_such_weave" weave-pipe"#.to_string(),
+        );
+        assert!(!bad_wp.ok);
+        assert_eq!(bad_wp.stack_depth, 1);
+        assert_eq!(node.stack_strip()[0].summary, "\"no_such_weave\"");
+        node.drop_slot(0);
+
+        let follow_up = node.eval_kcats("workspace".to_string(), "1 2 +".to_string());
+        assert!(follow_up.ok);
+        assert_eq!(node.stack_strip()[0].summary, "3");
+    }
+
+    #[test]
+    fn view_stream_creates_live_output_weave_and_skips_stream_meta() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("subverse_view_stream_{unique_ns}.db"));
+
+        let node = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_path.to_string_lossy().to_string(),
+            "Blog Tester".to_string(),
+            Arc::new(MockHost),
+        );
+
+        // 1. Create a blog stream and confirm `view-stream` is suggested as a primary word
+        let mk_res = node.eval_kcats("workspace".to_string(), r#""My Blog" new-stream"#.to_string());
+        assert!(mk_res.ok, "new-stream failed: {:?}", mk_res.error_message);
+        let sug = node.suggest_words_for_draft("workspace".to_string(), String::new());
+        assert!(
+            sug.words.iter().any(|w| w.word == "view-stream" && w.is_primary),
+            "expected view-stream in primary suggestions for StreamIn"
+        );
+
+        // 2. Call `👥 view-stream` -> creates output weave titled "My Blog" and keeps StreamIn at #1
+        let vw_res = node.eval_kcats("workspace".to_string(), "👥 view-stream".to_string());
+        assert!(vw_res.ok, "view-stream failed: {:?}", vw_res.error_message);
+        let weave_id = match node.inspect_slot(0).map(|t| t.nodes[t.root as usize].kind.clone()) {
+            Some(UiKind::Text { value, .. }) => value,
+            other => panic!("expected weave_id string on ToS, got {other:?}"),
+        };
+        node.drop_slot(0);
+        assert_eq!(node.stack_strip().len(), 1);
+        assert_eq!(node.stack_strip()[0].type_name, "Stream");
+
+        let summary = node
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id == weave_id)
+            .expect("My Blog view weave registered");
+        assert_eq!(summary.title, "My Blog");
+        assert_eq!(summary.avatar_glyph, "🌊");
+        assert!(!summary.has_local_input);
+        assert_eq!(summary.source_count, 1);
+
+        // Wait briefly and confirm StreamMeta item #1 is NOT emitted into the display list
+        std::thread::sleep(Duration::from_millis(180));
+        assert!(
+            node.weave_items(weave_id.clone()).is_empty(),
+            "StreamMeta header should be filtered out by view-stream"
+        );
+
+        // 3. Drop a BlogPost at #0 into StreamIn at #1 via `put_into(0, 1)`
+        let push_post = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[type BlogPost] [title "First Post"] [body "Hello world"]] association"#.to_string(),
+        );
+        assert!(push_post.ok);
+        let put1 = node.put_into(0, 1);
+        assert!(put1.ok, "put_into(0, 1) failed: {:?}", put1.error_message);
+        assert_eq!(node.stack_strip().len(), 1);
+        assert_eq!(node.stack_strip()[0].type_name, "Stream");
+
+        let mut got_one = false;
+        for _ in 0..30 {
+            if !node.weave_items(weave_id.clone()).is_empty() {
+                got_one = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(got_one, "expected First Post to appear in view-stream weave");
+
+        // 4. Reject non-stream local pipe and empty `🔳` in `put_into` without closing the stream!
+        assert!(node.eval_kcats("workspace".to_string(), "timestamps".to_string()).ok);
+        let bad_pipe = node.put_into(0, 1);
+        assert!(!bad_pipe.ok);
+        assert!(bad_pipe.error_message.is_some());
+        assert_eq!(node.stack_strip().len(), 2);
+        node.drop_slot(0);
+
+        assert!(node.eval_kcats("workspace".to_string(), "🔳".to_string()).ok);
+        let bad_empty = node.put_into(0, 1);
+        assert!(!bad_empty.ok);
+        assert!(bad_empty.error_message.is_some());
+        assert_eq!(node.stack_strip().len(), 2);
+        node.drop_slot(0);
+
+        // 5. Drop a second post from #1 into StreamIn at #0 via `put_into(1, 0)` (proves stream stayed open!)
+        assert!(node.eval_kcats("workspace".to_string(), r#""Second Post" 🔀"#.to_string()).ok);
+        let put2 = node.put_into(1, 0);
+        assert!(put2.ok, "put_into(1, 0) failed: {:?}", put2.error_message);
+        let mut got_two = false;
+        for _ in 0..30 {
+            if node.weave_items(weave_id.clone()).len() >= 2 {
+                got_two = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(got_two, "expected both posts in view-stream weave");
+
+        // 6. Calling `view-stream` on a non-pipe fails spec check and leaves `42` intact on stack
+        node.drop_slot(0);
+        let non_pipe = node.eval_kcats("workspace".to_string(), "42 view-stream".to_string());
+        assert!(!non_pipe.ok);
+        assert!(node.stack_strip().iter().any(|p| p.type_name == "Number" && p.summary == "42"));
+
+        // 7. Completion offers `stream-watch` bridge for serialized `Stream` capability associations
+        node.drop_slot(0);
+        node.drop_slot(0);
+        assert!(node.eval_kcats("workspace".to_string(), r#"[[type Stream] [id "abc"]] association"#.to_string()).ok);
+        let comps = node.complete_kcats_token(
+            "workspace".to_string(),
+            "view".to_string(),
+            String::new(),
+        );
+        let view_comp = comps
+            .iter()
+            .find(|c| c.word == "view-stream")
+            .expect("view-stream completion present");
+        assert!(
+            view_comp
+                .bridges
+                .iter()
+                .any(|b| b.code.contains("stream-watch")),
+            "expected stream-watch bridge on Stream capability, got {:?}",
+            view_comp.bridges
+        );
     }
 
     struct SharedKeystoreHost {

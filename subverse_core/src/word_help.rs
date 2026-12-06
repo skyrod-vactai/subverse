@@ -1084,6 +1084,28 @@ fn try_pure_tos_conversions(slot: &ProjectedSlot) -> Vec<(&'static str, &'static
                 vec![ProjectedSlot::Abstract("association".to_string())],
             ));
         }
+        "association" => {
+            if let ProjectedSlot::Concrete(item) = slot {
+                if let Some(entries) = extract_assoc_entries(item) {
+                    let is_stream_cap = entries
+                        .get("type")
+                        .and_then(|v| match v {
+                            Item::String(s) => Some(s.as_str()),
+                            Item::Word(w) => Some(w.data.as_str()),
+                            _ => None,
+                        })
+                        .is_some_and(|t| t.eq_ignore_ascii_case("stream"))
+                        && entries.contains_key("id");
+                    if is_stream_cap {
+                        out.push((
+                            "local-peer 🔀 stream-watch",
+                            "Watch stream capability as live pipe",
+                            vec![ProjectedSlot::Abstract("stream".to_string())],
+                        ));
+                    }
+                }
+            }
+        }
         "pipe" => {
             out.push((
                 "📤",

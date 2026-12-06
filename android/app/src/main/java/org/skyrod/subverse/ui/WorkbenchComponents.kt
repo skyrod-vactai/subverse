@@ -55,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -63,6 +64,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -73,6 +75,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
@@ -494,6 +497,10 @@ fun StackWorkbenchDock(
                     }
 
                     // Horizontally Scrollable Thin Stack Strip (ToS at index 0 on Left)
+                    val pillBounds = remember { mutableStateMapOf<Int, Rect>() }
+                    var dragSourceIdx by remember { mutableStateOf<Int?>(null) }
+                    var hoveredTargetIdx by remember { mutableStateOf<Int?>(null) }
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -524,8 +531,13 @@ fun StackWorkbenchDock(
                             pills.forEachIndexed { idx, pill ->
                                 val isSelected = expanded && idx == selectedSlot
                                 val isMovingThis = movingIdx == idx
+                                val isDragTargetCandidate =
+                                    dragSourceIdx != null && dragSourceIdx != idx && pill.isContainer
+                                val isDragHoveredTarget =
+                                    isDragTargetCandidate && hoveredTargetIdx == idx
                                 val canAcceptPut =
-                                    editMode && movingIdx != null && movingIdx != idx && pill.isContainer
+                                    (editMode && movingIdx != null && movingIdx != idx && pill.isContainer) ||
+                                        isDragHoveredTarget
                                 var pillRootOrigin by remember { mutableStateOf(Offset.Zero) }
                                 var dragTouchRoot by remember { mutableStateOf(Offset.Zero) }
 
@@ -549,13 +561,14 @@ fun StackWorkbenchDock(
                                     },
                                     shape = RoundedCornerShape(12.dp),
                                     color = when {
-                                        isMovingThis -> accent.copy(alpha = 0.18f)
+                                        isMovingThis || isDragHoveredTarget -> accent.copy(alpha = 0.18f)
                                         else -> MaterialTheme.colorScheme.surface
                                     },
                                     border = BorderStroke(
                                         width = if (isSelected || canAcceptPut || isMovingThis) 2.dp else 1.dp,
                                         color = when {
                                             canAcceptPut -> accent
+                                            isDragTargetCandidate -> accent.copy(alpha = 0.5f)
                                             isSelected -> accent
                                             else -> MaterialTheme.colorScheme.outlineVariant
                                         }
@@ -563,28 +576,43 @@ fun StackWorkbenchDock(
                                     modifier = Modifier
                                         .onGloballyPositioned { coords ->
                                             pillRootOrigin = coords.positionInRoot()
+                                            pillBounds[idx] = coords.boundsInRoot()
                                         }
-                                        .pointerInput(idx, pill, isWorkspace) {
-                                            if (!isWorkspace) {
-                                                detectDragGesturesAfterLongPress(
-                                                    onDragStart = { startOffset ->
-                                                        dragTouchRoot = pillRootOrigin + startOffset
-                                                        onPillDragUpdate(pill, dragTouchRoot)
-                                                    },
-                                                    onDrag = { change, dragAmount ->
-                                                        change.consume()
-                                                        dragTouchRoot += dragAmount
-                                                        onPillDragUpdate(pill, dragTouchRoot)
-                                                    },
-                                                    onDragEnd = {
-                                                        onPillDropAtRoot(idx, dragTouchRoot)
-                                                        onPillDragUpdate(null, null)
-                                                    },
-                                                    onDragCancel = {
-                                                        onPillDragUpdate(null, null)
+                                        .pointerInput(idx, pill, pills.size) {
+                                            detectDragGesturesAfterLongPress(
+                                                onDragStart = { startOffset ->
+                                                    dragSourceIdx = idx
+                                                    hoveredTargetIdx = null
+                                                    dragTouchRoot = pillRootOrigin + startOffset
+                                                    onPillDragUpdate(pill, dragTouchRoot)
+                                                },
+                                                onDrag = { change, dragAmount ->
+                                                    change.consume()
+                                                    dragTouchRoot += dragAmount
+                                                    hoveredTargetIdx = pills.indices.firstOrNull { targetIdx ->
+                                                        targetIdx != idx &&
+                                                            pillBounds[targetIdx]?.contains(dragTouchRoot) == true
                                                     }
-                                                )
-                                            }
+                                                    onPillDragUpdate(pill, dragTouchRoot)
+                                                },
+                                                onDragEnd = {
+                                                    val dropTarget = hoveredTargetIdx
+                                                    val targetPill = dropTarget?.let { pills.getOrNull(it) }
+                                                    if (dropTarget != null && dropTarget != idx && targetPill?.isContainer == true) {
+                                                        onPutIntoContainer(idx, dropTarget)
+                                                    } else {
+                                                        onPillDropAtRoot(idx, dragTouchRoot)
+                                                    }
+                                                    dragSourceIdx = null
+                                                    hoveredTargetIdx = null
+                                                    onPillDragUpdate(null, null)
+                                                },
+                                                onDragCancel = {
+                                                    dragSourceIdx = null
+                                                    hoveredTargetIdx = null
+                                                    onPillDragUpdate(null, null)
+                                                }
+                                            )
                                         }
                                 ) {
                                     Row(
