@@ -67,120 +67,8 @@ const NOTIFY_CURSOR_CONSUMER: &str = "subverse_notify_v1";
 const NOTIFY_PREFS_KEY: &str = "notify_prefs_v1";
 const NOTIFY_STEP_LIMIT: usize = 100_000;
 
-const SUBVERSE_MODULE_TEMPLATE: &str = r#"[[local-peer [[spec [🔳 [association]]]
-              [doc "Returns this SubverseNode's active libp2p peer handle."]
-              [definition [__PEER_ASSOC__ association]]]]
-  [trusted [[spec [🔳 [list]]]
-            [doc "Pushes trust-path query constraints rooted at this Subverse identity so `trusted [[p? Person]] 🔗 [p?] graph-query` returns only records asserted by trusted streams."]
-            [definition [[[trusted-scope "__SELF_ROOT__" __CONTACTS_SIDS__ __OWN_STREAMS__]]]]]]
-  [new-stream [[spec [[[sized meta]] [pipe]]]
-               [doc "Creates an append-only stream using ToS (title string or metadata association) as item #1."]
-               [definition [[string?] 🛡️
-                            [🗑️ [[type StreamMeta]] 🔀 [title] 🔀 assign]
-                            [[[type] 🔍 ☯️] 🛡️ [🗑️ [type] [StreamMeta] first assign] when ▶️]
-                            ⚖️ ▶️
-                            [[share ✅]] 🔀 [metadata] 🔀 assign
-                            local-peer 🔀 stream-open]]]]
-  [new-weave [[spec [[[sized spec]] [string]]]
-              [doc "Registers and launches a live Weave from a spec association ([[title ...] [inputs [...]] [outputs [...]] [local-input? ...] [program [ ... ]]])."]
-              [definition [[[_subverse_op "new-weave"]] 🔀 [spec] 🔀 assign]]]]
-  [view-stream [[spec [[[pipe stream]] [string]]]
-                [names ["watch-stream" "stream-view" "view"]]
-                [doc "Creates a live output Weave viewing all non-metadata items from a Stream or Pipe on ToS (calls new-weave)."]
-                [definition [[pipe-info] 🛡️ ▶️
-                             [[[[[metadata title] 🔍] [🗑️ 🔳] 🩹 ▶️ [string?] 🛡️ [🗑️] [🗑️ 🔳] ⚖️ ▶️] []]
-                              [[[[metadata name] 🔍] [🗑️ 🔳] 🩹 ▶️ [string?] 🛡️ [🗑️] [🗑️ 🔳] ⚖️ ▶️] []]
-                              [[[metadata] 🔍 [string?] 🛡️ [🗑️] [🗑️ 🔳] ⚖️ ▶️] []]
-                              [[[topic] 🔍] [string]]
-                              [[[id] 🔍 [string?] 🛡️ [🗑️] [🗑️ 🔳] ⚖️ ▶️] [[📏 16 >] 🛡️ [🗑️ 0 12 slice "…" 🔗] when ▶️ "Stream " 🔀 🔗]]
-                              [[✅] [🗑️ "Stream View"]]]
-                             decide •🗑️
-                             [[title 1️⃣]
-                              [icon "🌊"]
-                              [inputs [2️⃣]]
-                              [program [👥 [display] 🔍 🔀 [inputs] 🔍 first
-                                        [📤]
-                                        [👥 [[type] 🔍] [🗑️ 🗑️ 🔳] 🩹 ▶️ [StreamMeta "StreamMeta"] 🔀 contains?
-                                         [🗑️ 🗑️]
-                                         [🔀 [📮] 🪄]
-                                         ↔️]
-                                        ⏳ ▶️]]] 🎒
-                             new-weave]]]]
-  [weave-pipe [[spec [[[string weave-id]] [pipe]]]
-               [doc "Pushes the interactive local-input pipe for weave-id or title onto ToS."]
-               [definition [[[_subverse_op "weave-pipe"]] 🔀 [weave_id] 🔀 assign]]]]
-  [photos [[spec [🔳 [list]]]
-           [doc "Queries Image / Photo records from trusted streams in local GraphStore."]
-           [definition [trusted [[i? Image]] 🔗 [i?] graph-query [[i] 🔍] 🚜 ▶️]]]]
-  [images [[spec [🔳 [list]]]
-           [doc "Queries Image records from trusted streams in local GraphStore."]
-           [definition [photos]]]]
-  [contacts [[spec [🔳 [list]]]
-             [doc "Queries Person contacts from trusted streams in local GraphStore."]
-             [definition [trusted [[p? Person]] 🔗 [p?] graph-query [[p] 🔍] 🚜 ▶️]]]]
-  [identity [[spec [🔳 [list]]]
-             [doc "Queries this node's own public SubverseIdentity record in local GraphStore."]
-             [definition [[[i? SubverseIdentity [[_asserter "__SELF_ROOT__"] [address "__SELF_ROOT__"]]] [order-by [i?.updated_at_ms desc]] [limit 1]] [i?] graph-query [[i] 🔍] 🚜 ▶️]]]]
-  [identities [[spec [🔳 [list]]]
-               [doc "Queries all SubverseIdentity records from trusted streams in local GraphStore."]
-               [definition [trusted [[i? SubverseIdentity]] 🔗 [i?] graph-query [[i] 🔍] 🚜 ▶️]]]]
-  [link-identity [[spec [[[bytes other-dh-secret] [string other-address] [string weave-id]] [association]]]
-                  [doc "Sends a counterparty-scoped deniable identity link proof tying this Subverse identity to another identity over an encrypted peer weave."]
-                  [definition [[[_subverse_op "link-identity"]] 🔀 [other_dh_secret] 🔀 assign 🔀 [other_address] 🔀 assign 🔀 [weave_id] 🔀 assign]]]]
-  [linked-identities [[spec [🔳 [list]]]
-                      [doc "Queries verified same_actor_as identity links in trusted streams."]
-                      [definition [trusted [[a? SubverseIdentity] [a? r? same_actor_as b?] [b? SubverseIdentity]] 🔗 [[source a?.address] [target b?.address] [verified r?.verified_at_ms]] graph-query]]]]
-  [introduce [[spec [[[association party-b] [association party-a]] [association]]]
-              [doc "Introduces two SubverseIdentity (or unambiguously linked Person) records on top of the stack to each other over their encrypted peer streams."]
-              [definition [[[_subverse_op "introduce"]] 🔀 [party_b] 🔀 assign 🔀 [party_a] 🔀 assign]]]]
-  [vault [[spec [🔳 [association]]]
-          [doc "Inspects this node's top-level Public Identity and Private Vault stream hierarchy."]
-          [definition [[[_subverse_op "vault"]] association]]]]
-  [weaves-db [[spec [🔳 [list]]]
-              [doc "Queries persisted Weave records from trusted streams in local GraphStore."]
-              [definition [trusted [[w? Weave]] 🔗 [w?] graph-query [[w] 🔍] 🚜 ▶️]]]]
-  [schemas [[spec [🔳 [list]]]
-            [doc "Lists loaded NodeType schemas in local GraphStore."]
-            [definition [[[t? NodeType]] [[name t?.name] [description t?.description] [stream t?.stream_id]] graph-query]]]]
-  [schema [[spec [[[string type-name]] [list]]]
-           [doc "Inspects a NodeType schema definition by name (e.g. \"Image\" schema or \"Person\" schema)."]
-           [definition [[[t? NodeType 1️⃣]] 🎒 [t?] graph-query [[t] 🔍] 🚜 ▶️]]]]
-  [peers [[spec [🔳 [list]]]
-          [doc "Lists currently connected libp2p PeerIds (transport/chunk providers)."]
-          [definition [local-peer peer-peers]]]]
-  [my-dh [[spec [🔳 [association]]]
-          [doc "Returns this node's persistent X25519 Diffie-Hellman keypair."]
-          [definition [__DH_ASSOC__ association]]]]
-  [my-dh-pub [[spec [🔳 [association]]]
-              [doc "Returns this node's public X25519 Diffie-Hellman key (secret stripped) for sharing."]
-              [definition [my-dh [secret] unassign]]]]
-  [join-room [[spec [[[string room-id]] [pipe]]]
-              [doc "Creates or joins a local/explicit-capability group room weave and pushes its local-input Pipe onto ToS."]
-              [definition [[[_subverse_op "join-room"]] 🔀 [room_id] 🔀 assign]]]]
-  [send-to [[spec [[item [string target]] 🔳]]
-            [doc "Sends payload on ToS into target weave or group room on NoS (e.g. \"party\" \"Hi!\" send-to)."]
-            [definition [[[_subverse_op "send-to"]] 🔀 [payload] 🔀 assign 🔀 [target] 🔀 assign]]]]
-  [bg [[spec [[item item] 🔳]]
-       [doc "Launches a Program (or parks an existing Task pipe) as a named background job in the workspace (e.g. \"pinger\" [ ... ] bg)."]
-       [definition [[[_subverse_op "bg"]] 🔀 [arg1] 🔀 assign 🔀 [arg2] 🔀 assign]]]]
-  [jobs [[spec [🔳 [list]]]
-         [doc "Lists named background jobs running in this workspace and their live status."]
-         [definition [[[_subverse_op "jobs"]] association]]]]
-  [stop [[spec [[[string name]] [boolean]]]
-         [doc "Halts and drops a named background job in this workspace (e.g. \"pinger\" stop)."]
-         [definition [[[_subverse_op "stop"]] 🔀 [name] 🔀 assign]]]]
-  [notify-when [[spec [[program [string weave-id]] [boolean]]]
-                [doc "Sets the kcats notification predicate quotation for a weave (e.g. \"party\" [\"pizza\" keywords] notify-when)."]
-                [definition [[[_subverse_op "notify-when"]] 🔀 [predicate] 🔀 assign 🔀 [weave_id] 🔀 assign]]]]
-  [reset-notify [[spec [[[string weave-id]] [boolean]]]
-                 [doc "Resets a weave's notification policy to inherit its category default."]
-                 [definition [[[_subverse_op "reset-notify"]] 🔀 [weave_id] 🔀 assign]]]]
-  [notify-policy [[spec [[[string weave-id]] [program]]]
-                  [doc "Pushes the effective notification predicate quotation for weave-id onto ToS."]
-                  [definition [[[_subverse_op "notify-policy"]] 🔀 [weave_id] 🔀 assign]]]]
-  [notify-default [[spec [[program [string category]] [boolean]]]
-                   [doc "Sets the default notification predicate for a category (dm, group, merchant, agent, custom)."]
-                   [definition [[[_subverse_op "notify-default"]] 🔀 [predicate] 🔀 assign 🔀 [category] 🔀 assign]]]]]"#;
+const SUBVERSE_MODULE_TEMPLATE: &str = include_str!("subverse.kcats");
+const DEFAULT_CHAT_WEAVER_SRC: &str = include_str!("chat_weaver.kcats");
 
 /// Bidirectional callback interface implemented by Android (Kotlin) and iOS (Swift).
 #[uniffi::export(with_foreign)]
@@ -2837,12 +2725,10 @@ fn collect_unresolved_blob_streams(
 }
 
 fn default_chat_weaver_program() -> Item {
-    serialize::parse(
-        "[[✅] [🗑️ 👥 [inputs] 🔍 [📤] 🚜 ▶️ [display] 🔍 🔀 [📮] 🪜 ▶️ 🗑️] ⏳ ▶️]".to_string(),
-    )
-    .ok()
-    .and_then(|mut l| l.pop_front())
-    .unwrap_or_default()
+    serialize::parse(DEFAULT_CHAT_WEAVER_SRC.trim().to_string())
+        .ok()
+        .and_then(|mut l| l.pop_front())
+        .unwrap_or_default()
 }
 
 fn contains_ephemeral_item(item: &Item) -> bool {
@@ -6806,14 +6692,10 @@ impl SubverseNode {
             } else {
                 let val = vec[v_i].clone();
                 let container = vec[c_i].clone();
-                let is_writable = matches!(
-                    container,
-                    Item::StreamIn(_) | Item::List(_) | Item::Nothing | Item::Set(_)
-                ) || matches!(container, Item::Handoff(ref h) if h.sender.is_some());
-                if !is_writable {
+                if !mapper::is_put_target(&container) {
                     (
                         Err(
-                            "Target stack item is not a writable stream, pipe, or container."
+                            "Target stack item is not a writable stream, pipe, or receptacle."
                                 .to_string(),
                         ),
                         None,
@@ -14771,6 +14653,91 @@ END:VCARD\r\n";
         );
     }
 
+    #[test]
+    fn put_into_supports_generic_kcats_receptacles_and_preserves_stack_on_error() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("subverse_put_receptacles_{unique_ns}.db"));
+
+        let node = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_path.to_string_lossy().to_string(),
+            "Put Tester".to_string(),
+            Arc::new(MockHost),
+        );
+
+        // 1. Char onto String (`"fo" \o` -> `put_into(0, 1)` -> `"foo"`)
+        assert!(node.eval_kcats("workspace".to_string(), r#""fo" \o"#.to_string()).ok);
+        let strip = node.stack_strip();
+        assert!(strip[1].is_container, "String should be a receptacle target");
+        assert!(!strip[0].is_container, "Char should not be a receptacle target");
+        let res = node.put_into(0, 1);
+        assert!(res.ok, "put Char into String failed: {:?}", res.error_message);
+        let strip = node.stack_strip();
+        assert_eq!(strip.len(), 1);
+        assert_eq!(strip[0].summary, "\"foo\"");
+
+        // 2. Unsupported type onto String (`42` -> `"foo"`): kcats raises error and stack is restored
+        assert!(node.eval_kcats("workspace".to_string(), "42".to_string()).ok);
+        let err_res = node.put_into(0, 1);
+        assert!(!err_res.ok);
+        assert!(err_res.error_message.is_some());
+        let strip = node.stack_strip();
+        assert_eq!(strip.len(), 2);
+        assert_eq!(strip[0].summary, "42");
+        assert_eq!(strip[1].summary, "\"foo\"");
+
+        // 3. Pair `[b 2]` onto Association (`[[a 1]] association` -> 2 fields)
+        assert!(node.eval_kcats("workspace".to_string(), "🗑️ 🗑️ [[a 1]] association [b 2]".to_string()).ok);
+        let strip = node.stack_strip();
+        assert!(strip[1].is_container, "Assoc should be a receptacle target");
+        let res = node.put_into(0, 1);
+        assert!(res.ok, "put [k v] into Assoc failed: {:?}", res.error_message);
+        let strip = node.stack_strip();
+        assert_eq!(strip.len(), 1);
+        assert_eq!(strip[0].summary, "2 fields");
+
+        // 4. Unsupported type (`42`) onto Association: kcats raises error and stack is restored
+        assert!(node.eval_kcats("workspace".to_string(), "42".to_string()).ok);
+        let err_res = node.put_into(0, 1);
+        assert!(!err_res.ok);
+        assert!(err_res.error_message.is_some());
+        let strip = node.stack_strip();
+        assert_eq!(strip.len(), 2);
+        assert_eq!(strip[0].summary, "42");
+        assert_eq!(strip[1].summary, "2 fields");
+
+        // 5. Byte integer onto Bytes (`"ab" encode 99` -> `3 B`)
+        assert!(node.eval_kcats("workspace".to_string(), r#"🗑️ 🗑️ "ab" encode 99"#.to_string()).ok);
+        let strip = node.stack_strip();
+        assert!(strip[1].is_container, "Bytes should be a receptacle target");
+        let res = node.put_into(0, 1);
+        assert!(res.ok, "put byte Int into Bytes failed: {:?}", res.error_message);
+        let strip = node.stack_strip();
+        assert_eq!(strip.len(), 1);
+        assert_eq!(strip[0].summary, "3 B");
+
+        // 6. Serialized Stream capability association must NOT be treated as a writable receptacle
+        assert!(node.eval_kcats(
+            "workspace".to_string(),
+            r#"🗑️ [[type Stream] [id "abc"]] association [k v]"#.to_string(),
+        ).ok);
+        let strip = node.stack_strip();
+        assert!(!strip[1].is_container, "serialized Stream capability assoc must not be drop target");
+        assert!(strip[1].is_append_only);
+        let res = node.put_into(0, 1);
+        assert!(!res.ok);
+        assert_eq!(node.stack_strip().len(), 2);
+    }
+
     struct SharedKeystoreHost {
         store: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     }
@@ -16906,20 +16873,26 @@ END:VCARD\r\n";
             Cache::new(cache_dir).expect("cache"),
         );
 
-        let mut env = Environment::default();
-        env.stack.push_front(rendered.fit());
-        serialize::parse_input(&mut env, "read".to_string()).expect("parse module read");
-        let mut env = block_on_tokio(axiom::eval(env));
-        env.stack.push_front(lint_src.fit());
-        serialize::parse_input(&mut env, "read ▶️".to_string()).expect("parse lint eval");
-        let mut done = block_on_tokio(axiom::eval(env));
-        let top = done.stack.pop_front().expect("linter output on stack");
-        assert_eq!(
-            top,
-            false.fit(),
-            "SUBVERSE_MODULE_TEMPLATE failed corpus/lint.kcats idiom linter: {}",
-            top.emit()
-        );
+        for (name, src) in [
+            ("subverse.kcats", rendered.as_str()),
+            ("notify.kcats", NOTIFY_MODULE_SRC),
+            ("chat_weaver.kcats", DEFAULT_CHAT_WEAVER_SRC.trim()),
+        ] {
+            let mut env = Environment::default();
+            env.stack.push_front(src.to_string().fit());
+            serialize::parse_input(&mut env, "read".to_string()).expect("parse module read");
+            let mut env = block_on_tokio(axiom::eval(env));
+            env.stack.push_front(lint_src.clone().fit());
+            serialize::parse_input(&mut env, "read ▶️".to_string()).expect("parse lint eval");
+            let mut done = block_on_tokio(axiom::eval(env));
+            let top = done.stack.pop_front().expect("linter output on stack");
+            assert_eq!(
+                top,
+                false.fit(),
+                "{name} failed corpus/lint.kcats idiom linter: {}",
+                top.emit()
+            );
+        }
     }
 
     fn provision_via_onboarding(

@@ -280,7 +280,7 @@ fn can_drag_put_into(src: &StackPill, dst: &StackPill) -> Result<(), &'static st
         return if dst.is_append_only {
             Err("Read-only stream/pipe cannot receive items")
         } else {
-            Err("Target is not a container")
+            Err("Target is not a receptacle")
         };
     }
     if dst.is_append_only && !src.can_send_to_weave {
@@ -4545,6 +4545,55 @@ mod tests {
             let _ = app.update(Message::StackDragReleased);
             assert!(app.last_error.is_some());
             assert_eq!(app.stack.len(), 2);
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn stack_drag_onto_generic_receptacles_and_kcats_error_recovery() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_receptacle_drag_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+
+            // 1. Drag \o (#0) onto "fo" (#1) -> "foo"
+            let _ = app.update(Message::RunWord(r#""fo" \o"#.to_string()));
+            assert!(app.last_error.is_none());
+            assert_eq!(app.stack.len(), 2);
+            assert!(app.stack[1].is_container);
+            let _ = app.update(Message::StackPillPressed(0));
+            let _ = app.update(Message::StackDragMoved(Point::new(50.0, 500.0)));
+            let _ = app.update(Message::StackDragMoved(Point::new(150.0, 500.0)));
+            let _ = app.update(Message::StackSlotDropTargetEnter(1));
+            let _ = app.view();
+            let _ = app.update(Message::StackDragReleased);
+            assert!(app.last_error.is_none(), "drop Char->String error: {:?}", app.last_error);
+            assert_eq!(app.stack.len(), 1);
+            assert_eq!(app.stack[0].summary, "\"foo\"");
+
+            // 2. Drag 42 (#0) onto [[a 1]] association (#1) -> kcats raises error, stack preserved intact
+            let _ = app.update(Message::RunWord("🗑️ [[a 1]] association 42".to_string()));
+            assert!(app.last_error.is_none());
+            assert_eq!(app.stack.len(), 2);
+            assert!(app.stack[1].is_container);
+            let _ = app.update(Message::StackPillPressed(0));
+            let _ = app.update(Message::StackDragMoved(Point::new(50.0, 500.0)));
+            let _ = app.update(Message::StackDragMoved(Point::new(150.0, 500.0)));
+            let _ = app.update(Message::StackSlotDropTargetEnter(1));
+            let _ = app.view();
+            let _ = app.update(Message::StackDragReleased);
+            assert!(app.last_error.is_some(), "expected kcats error when putting Int into Assoc");
+            assert_eq!(app.stack.len(), 2);
+            assert_eq!(app.stack[0].summary, "42");
+            assert_eq!(app.stack[1].summary, "1 fields");
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

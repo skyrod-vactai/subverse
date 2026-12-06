@@ -427,6 +427,29 @@ pub fn inspect_stream_contents(
     (title, total_bytes, subs)
 }
 
+/// Returns `true` when `item` is a serialized read-only `Stream` capability association
+/// (`[[type Stream] [id ...] ...]`). Even though it is an `Assoc`/`List` receptacle in kcats,
+/// it renders as a `"Stream"` pill and must not accept drag-and-drop `put_into` (otherwise
+/// dropping a 2-element list would silently mutate capability metadata instead of appending).
+fn is_stream_capability_assoc(item: &Item) -> bool {
+    extract_assoc_entries(item)
+        .and_then(|e| e.get("type").and_then(item_as_str))
+        .is_some_and(|t| t.eq_ignore_ascii_case("stream"))
+}
+
+/// Returns `true` when `item` is a `kcats` `receptacle` eligible as a drag-and-drop `📮` target.
+/// Delegates to `kcats`'s own `receptacle` type check instead of duplicating element-type rules;
+/// unsupported element types fail cleanly inside `📮` with the stack restored.
+pub fn is_put_target(item: &Item) -> bool {
+    if matches!(item, Item::Error(_))
+        || matches!(item, Item::Handoff(h) if h.sender.is_none())
+        || is_stream_capability_assoc(item)
+    {
+        return false;
+    }
+    kcats::types::container::environment::check_type(item, &kcats::types::S_RECEPTACLE)
+}
+
 /// Classifies the semantic type badge & short summary for the thin horizontal Stack Strip.
 pub fn summarize_stack_item(
     db_path: &Path,
@@ -435,39 +458,39 @@ pub fn summarize_stack_item(
     handoff_labels: &HashMap<usize, String>,
 ) -> StackPill {
     let can_send_to_weave = !is_non_stream_pipe(item);
+    let is_container = is_put_target(item);
 
-    let (type_name, summary, is_container, is_append_only) = match item {
-        Item::Nothing => ("List".to_string(), "0 items".to_string(), true, false),
+    let (type_name, summary, is_append_only) = match item {
+        Item::Nothing => ("List".to_string(), "0 items".to_string(), false),
         Item::Program(p) => {
             let s = Item::Program(p.clone()).emit();
             let short = truncate_str(&s, 26);
-            ("Program".to_string(), short, false, false)
+            ("Program".to_string(), short, false)
         }
         Item::StreamIn(s) => {
             let label = s
                 .metadata()
                 .and_then(|m| extract_meta_title(&m))
                 .unwrap_or_else(|| truncate_str(&s.stream_id, 14));
-            ("Stream".to_string(), truncate_str(&label, 22), true, true)
+            ("Stream".to_string(), truncate_str(&label, 22), true)
         }
         Item::StreamOut(s) => {
             let label = s
                 .metadata()
                 .and_then(|m| extract_meta_title(&m))
                 .unwrap_or_else(|| truncate_str(&s.stream_id, 14));
-            ("Stream".to_string(), truncate_str(&label, 22), false, true)
+            ("Stream".to_string(), truncate_str(&label, 22), true)
         }
         Item::Handoff(h) => {
             let target = handoff_labels
                 .get(&h.id)
                 .cloned()
                 .unwrap_or_else(|| "channel".to_string());
-            ("Pipe".to_string(), truncate_str(&target, 20), h.sender.is_some(), true)
+            ("Pipe".to_string(), truncate_str(&target, 20), true)
         }
         Item::Watch(w) => (
             "Pipe".to_string(),
             format!("platform/{}", w.topic),
-            false,
             true,
         ),
         Item::Task(t) => {
@@ -481,29 +504,26 @@ pub fn summarize_stack_item(
             (
                 "Task".to_string(),
                 format!("{icon} #{} {}", t.id, truncate_str(&t.label, 14)),
-                false,
                 true,
             )
         }
-        Item::Time => ("Pipe".to_string(), "timestamps".to_string(), false, true),
-        Item::Timer(_) => ("Pipe".to_string(), "timer".to_string(), false, true),
-        Item::Int(n) => ("Number".to_string(), n.to_string(), false, false),
-        Item::Float(f) => ("Number".to_string(), format!("{f}"), false, false),
+        Item::Time => ("Pipe".to_string(), "timestamps".to_string(), true),
+        Item::Timer(_) => ("Pipe".to_string(), "timer".to_string(), true),
+        Item::Int(n) => ("Number".to_string(), n.to_string(), false),
+        Item::Float(f) => ("Number".to_string(), format!("{f}"), false),
         Item::String(s) => (
             "Text".to_string(),
             format!("\"{}\"", truncate_str(s, 18)),
             false,
-            false,
         ),
-        Item::Char(c) => ("Char".to_string(), format!("\\{c}"), false, false),
-        Item::Bytes(b) => ("Bytes".to_string(), format!("{} B", b.len()), false, false),
+        Item::Char(c) => ("Char".to_string(), format!("\\{c}"), false),
+        Item::Bytes(b) => ("Bytes".to_string(), format!("{} B", b.len()), false),
         Item::Dictionary(d) => (
             "Dict".to_string(),
             format!("{} words", d.lingo.len()),
             false,
-            false,
         ),
-        Item::Words(w) => ("Words".to_string(), format!("{} entries", w.len()), false, false),
+        Item::Words(w) => ("Words".to_string(), format!("{} entries", w.len()), false),
         Item::DictEntry(e) => {
             let preview = e
                 .doc
@@ -511,12 +531,11 @@ pub fn summarize_stack_item(
                 .and_then(|d| d.lines().map(str::trim).find(|l| !l.is_empty()))
                 .map(|l| truncate_str(l, 22))
                 .unwrap_or_else(|| "word entry".to_string());
-            ("DictEntry".to_string(), preview, false, false)
+            ("DictEntry".to_string(), preview, false)
         }
         Item::Env(e) => (
             "Env".to_string(),
             format!("stack {}", e.stack.len()),
-            false,
             false,
         ),
         Item::Error(e) => {
@@ -525,21 +544,19 @@ pub fn summarize_stack_item(
                 .and_then(item_as_str)
                 .map(|r| truncate_str(&r, 22))
                 .unwrap_or_else(|| "error".to_string());
-            ("Error".to_string(), msg, false, false)
+            ("Error".to_string(), msg, false)
         }
         Item::Set(s) => (
             "Set".to_string(),
             format!("{} item{}", s.len(), if s.len() == 1 { "" } else { "s" }),
-            true,
             false,
         ),
         Item::Word(w) if w.data.as_str() == "✅" => {
-            ("Bool".to_string(), "true".to_string(), false, false)
+            ("Bool".to_string(), "true".to_string(), false)
         }
         Item::Word(w) => (
             "Word".to_string(),
             truncate_str(w.data.as_str(), 22),
-            false,
             false,
         ),
         other => {
@@ -558,7 +575,6 @@ pub fn summarize_stack_item(
                     (
                         "Stream".to_string(),
                         truncate_str(&resolved_title, 22),
-                        false,
                         true,
                     )
                 } else if raw_t.eq_ignore_ascii_case("message")
@@ -586,7 +602,6 @@ pub fn summarize_stack_item(
                         "Message".to_string(),
                         truncate_str(&label, 22),
                         false,
-                        false,
                     )
                 } else {
                     let title = entries
@@ -602,21 +617,18 @@ pub fn summarize_stack_item(
                         capitalize_first(&raw_t),
                         truncate_str(&title, 22),
                         false,
-                        false,
                     )
                 }
             } else if let Item::List(l) = other {
                 (
                     "List".to_string(),
                     format!("{} item{}", l.len(), if l.len() == 1 { "" } else { "s" }),
-                    true,
                     false,
                 )
             } else {
                 (
                     "Item".to_string(),
                     truncate_str(&other.emit(), 20),
-                    false,
                     false,
                 )
             }
