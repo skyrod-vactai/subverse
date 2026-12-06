@@ -46,7 +46,8 @@ Implemented in =graph_store= and exposed to =kcats= (=stream-seal=, =stream-chun
 + Wire chunks are committed into an RFC 6962 append-only Merkle tree. Signing a =StreamHead= (=stream_id=, =tree_size=, =seq_end=, =root_hash=, =timestamp=) with Ed25519 authenticates all prior chunks and fixes ordering without per-item signatures; inclusion proofs allow out-of-order chunk swarming and consistency proofs (=stream_heads=) detect forks and equivocation.
 + Untrusted durability/backup peers without the =StreamKey= verify Merkle proofs and store/serve encrypted =opaque_chunks= without reading plaintext.
 *** TODO Binary and large-blob attachment streams
-Content-addressed / chunked transport for media files (images, audio, documents) referenced by graph nodes.
+Content-addressed / chunked transport for media files (images, audio, documents, map tiles, archives) referenced by graph nodes:
++ Content-addressed =(merkle_root, chunk_index)= =BlobStore= outside =nodes_fts= with RFC 6962 inclusion proofs, range-verified partial reads (=blob-slice= for =.pmtiles=, =.zim=, and media seeking), and =encrypted: false | true= support (see [[file:republishing.org][republishing.org]]).
 ** TODO p2p protocol (libp2p)
 *** TODO Messages for exchanging identities, signed and encrypted content
 *** TODO Distributed Hash Table for network locations, stream seeding peers etc
@@ -141,6 +142,16 @@ simple mechanism to combine them and display them in some ordering
 Often these are just glorified messengers with a bit of
 activity-specific logic. For example, sports apps have builtin
 concepts of teams.
+** TODO External dataset republication & author proxies ([[file:republishing.org][republishing.org]])
+*** TODO Republication schema (=republishing.json=) & =ProxySunset= handoff support
+*** TODO Generic republication engine & =kcats= / Rust adapter harness (=subverse-republish=)
+*** TODO Wave 1 starter adapters
++ OpenStreetMap regional =.pmtiles= vector tiles + POI/address graph shards
++ RSS / Podcast / Markdown self-republisher & Project Gutenberg catalog + EPUB blobs
++ MusicBrainz metadata graph + local FLAC/Opus & Creative Commons audio catalogs
++ On-demand PeerTube / Creative Commons video pull-through weave with FTS transcripts
++ Wikidata entity/concordance graph & range-sliced Wikipedia =.zim= shards
+*** TODO Multi-participant conversion worker pool (=delegated= HRW sharding & =threshold= co-signing)
 ** TODO more detailed app design
 We need to solidify exactly how the app design and underlying
 framework will be. Yes, there's immutable authenticated streams, and

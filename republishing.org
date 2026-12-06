@@ -1,0 +1,330 @@
+#+PROPERTY: header-args:kcats :noweb yes :results code :exports both
+* Dataset Republication & Sovereign Bridging
+:PROPERTIES:
+:CREATED:  [2026-12-06 Sun]
+:END:
+
+** Motivation
+A new communication protocol faces a classic bootstrapping problem: "Why should I install Subverse today if most of my friends and favorite public resources are still on the legacy web?" As noted in [[file:marketing.org][marketing.org]], high-utility public content gives early adopters immediate standalone value—and once a peer runs Subverse for maps, reference libraries, feeds, or media, introducing friends is one tap away.
+
+Republishing external datasets as Subverse streams solves four structural problems of the legacy web at once:
+
++ *Eliminating Query Surveillance*: On the web, looking up a street address, a transit route, a medical term, a Wikipedia article, or a song tells centralized servers where you are, what you are thinking, and what you read. In Subverse, synced index shards and range-verified chunks move search and lookup locally into =graph_store= (=SQLite= + =nodes_fts=).
++ *Censorship Resistance & Archival Permanence*: Content-addressed, Merkle-authenticated streams replicated across =libp2p= peers cannot vanish behind a dead URL, expired domain, or abrupt platform takedown.
++ *Composability with Local =kcats= Recipes*: Republished datasets land in the exact same property graph (=nodes= and =edges=) as personal calendars, messages, and home sensors, immediately feeding local Value Refinery pipelines ([[file:recipes.org][recipes.org]]) and prediction workflows ([[file:prediction.org][prediction.org]]).
++ *Zero-Boilerplate Self-Publishing*: Creators can import their existing Markdown blogs, podcasts, FLAC/Opus discographies, or video archives into sovereign streams they control directly, rather than rewriting their back-catalog by hand.
+
+** Two Publisher Roles, One Adapter Pipeline
+Self-republishers and third-party open-data proxies use the exact same ingestion, chunking, and streaming machinery, differing only in identity anchoring and provenance metadata:
+
+1. *Self-Republishers (=role = "native"=)*: Authors, artists, or organizations republishing their own work (a personal blog, podcast feed, independent album folder, software release feed, or video channel) directly under their sovereign =SubverseIdentity=. They may optionally publish a =DomainProof= tying legacy web anchors (=DNS TXT=, =/.well-known/subverse=, RSS =<subverse:identity>=, or signed Git tags) to their 32-byte Subverse root address.
+2. *Authorized & Open-Data Proxies (=role = "proxy"=)*: Community operators republishing open-licensed datasets (=CC0=, =CC-BY=, =CC BY-SA=, =ODbL=, Public Domain) or works with explicit rebroadcast permission under a dedicated proxy identity—for example, *"OpenStreetMap (Skyrod's Subverse Proxy)"*. Provenance and operator accountability remain transparent, and a first-class *Graceful Sunset* protocol lets the proxy retire smoothly whenever the upstream creator launches native Subverse streams.
+
+* Candidate Dataset Taxonomy
+Datasets that gain the most from Subverse's architecture—local graph querying, privacy-preserving reads, and swarm distribution—fall into five categories:
+
+| Category | Priority Candidates | Typical License / Rights | Why Subverse Adds Immediate Value |
+| :--- | :--- | :--- | :--- |
+| *1. Zero-Leak Knowledge & Reference* | *Wikidata* (entity graph), *Wikipedia / Wiktionary* (Kiwix =.zim= shards), *Project Gutenberg / Standard Ebooks* (~75k books), Kaikki/Tatoeba dictionaries | =CC0= / =CC BY-SA= / Public Domain | Wikidata /is/ a property graph, bootstrapping Subverse's "Universal Address Book" ([[file:design-notes.org][design-notes.org]]). Gutenberg's entire catalog index fits in ~40 MB of graph nodes + tiny on-demand EPUB blobs, removing reading surveillance. |
+| *2. Zero-Location-Leak Geospatial & Mobility* | *OpenStreetMap* regional vector tiles (=.pmtiles=) + POI/address graph, *GTFS* transit schedules, OpenCelliD / GeoNames | =ODbL-1.0= / =CC-BY= / Open Gov | Legacy map and transit queries continuously leak physical movement. Syncing a home metro shard enables private offline map rendering, local geocoding, and joins against personal =Calendar= events. |
+| *3. Health, Law & Science (Wave 2+)* | DailyMed / RxNorm / OpenFDA drug & interaction databases, statutory codes & CourtListener opinions, arXiv / OpenAlex | Public Domain / =CC0= / =CC-BY= | Health and legal lookups are among the most sensitive queries people make online. Structured medical streams also prepare shared schemas for the decentralized clinical model in [[file:subverse.org][subverse.org]]. |
+| *4. Feeds, Music, Video & Creator Bridges* | Podcast Index + *RSS/Atom* blogs, *MusicBrainz* metadata + Jamendo / Internet Archive / indie FLAC/Opus folders, *PeerTube / CC-YouTube* channels | =CC0= / =CC-*= / Opt-in Syndication | Realizes the RSS replacement sketched in [[file:roadmap.org][roadmap.org]]. Spoken transcripts land in =nodes_fts= for full-text search across channels while large audio/video payloads stream on demand as range-seekable blobs. |
+| *5. Live Telemetry, Oracles & Supply Chain (Wave 2+)* | Open-Meteo / NOAA / USGS weather & seismic grids, BTC/FX/FRED time series, OSV/NVD security advisories, =crates.io=/PyPI package metadata | Public Domain / =CC-BY= / MIT/Apache | Live weather grids drive local smart-home =kcats= recipes ([[file:recipes.org][recipes.org]]); objective feeds support prediction settlement ([[file:prediction.org][prediction.org]]); local CVE/package feeds eliminate leaking private dependency graphs. |
+
+Wave 1 focuses on five representative adapters spanning all three publication modes across categories 1, 2, and 4 (Section [[*Wave 1 Starter Dataset Designs]]).
+
+* Data & Transport Architecture: Index Graphs vs. Binary Blobs
+
+** Why Graphs and Blobs Must Stay Separate
+In =graph_store= ([[file:design-notes.org][design-notes.org]], =graph_store/src/schema.sql=), every =Node= and =Edge= event is stored as canonical sorted compact JSON inside SQLite, indexed by =nodes_fts= triggers, and reconstructed deterministically as NDJSON chunks. Embedding multi-megabyte map tiles, audio tracks, EPUBs, or video segments directly inside =nodes.properties= would:
+
+1. Bloat SQLite WAL/B-tree pages and trigger expensive FTS5 indexing on binary garbage or base64 strings.
+2. Force peers who only want to /search/ a catalog (e.g., searching 75,000 books or querying a city's transit stops) to download gigabytes of opaque binary payloads first.
+
+Therefore, every republished dataset separates into two linked layers:
+
+1. *Semantic Index Streams (=graph_store= =nodes= & =edges=)*: Compact, Cypher-queryable, FTS5-searchable records (=Dataset=, =DatasetPartition=, =Book=, =Recording=, =Place=, =Video=, =TranscriptSegment=, =BlobAsset=) carrying a lightweight =BlobRef= descriptor (=merkle_root=, =byte_size=, =chunk_size=, =mime_type=, =encrypted=, optional =key=, optional plaintext =sha256=).
+2. *Merkle-Sliced Binary Blobs (=BlobStore=)*: Completes the =TODO Binary and large-blob attachment streams= milestone in [[file:roadmap.org][roadmap.org]]. Large binaries are split into fixed-size chunks outside =nodes_fts= and exchanged over =libp2p= on demand.
+
+** Merkle-Chunked Binary Blobs (=BlobStore=)
+*** Fixed Chunks and RFC 6962 Range Proofs
+Binary blobs are partitioned into fixed-size leaf blocks:
++ =65536= bytes (64 KiB) for random-access archives (=.pmtiles= map archives, =.zim= encyclopedia slices) where small range reads dominate.
++ =262144= bytes (256 KiB) for sequential streaming assets (Opus/FLAC audio, AV1/WebM video, EPUB documents).
+
+Each chunk $i \in [0, N)$ is committed into the same RFC 6962 append-only Merkle tree construction already used by =graph_store= (=SHA-256(0x00 || wire_bytes)= for leaves; =SHA-256(0x01 || left || right)= for interior nodes), yielding a 32-byte =merkle_root=.
+
+Because any leaf chunk $i$ carries a logarithmic $O(\log_2 N)$ Merkle inclusion proof against =merkle_root=, peers support *range-verified partial reads (=blob-slice=)*:
++ *Maps (=.pmtiles=)*: A mobile node fetches only the archive header/directory chunks plus the exact 64 KiB leaf blocks covering the user's current viewport, verifying every byte cryptographically before rendering.
++ *Encyclopedia (=.zim=)*: Reading one Wikipedia article fetches only the ZIM cluster chunks containing that article and its directory entry—never the full 100 GB archive.
++ *Audio & Video Seeking*: Scrubbing to timestamp 14:20 requests chunks =k..k+4= directly from swarm peers with instant Merkle verification before playback begins.
+
+*** Encryption Policy and Future-Proof Content Addressing
+Blob encryption follows dataset visibility cleanly without premature deduplication complexity:
++ *Public Open Datasets (=encrypted = 🔳= / =false=)*: Public datasets (OSM tiles, Project Gutenberg, Wikipedia ZIMs, Creative Commons media) do not need confidentiality on Subverse. Wire chunks store raw plaintext bytes directly, skipping AEAD overhead while preserving full RFC 6962 integrity against =merkle_root=.
++ *Private or Access-Controlled Datasets (=encrypted = ✅= / =true=)*: Personal media libraries, private archives, or capability-gated datasets derive a random 32-byte =BlobKey= (or inherit from =StreamKey=) and encrypt each chunk via ChaCha20-Poly1305 with deterministic per-chunk HKDF-SHA256 subkeys/nonces—preserving blind =opaque_chunks= storage and forwarding on untrusted backup relays.
++ *Future-Proof Addressing Invariant (No Dedup Implemented Now)*: Cross-publisher chunk deduplication and convergent encryption are intentionally deferred until real multi-publisher workloads justify them. To ensure nothing blocks adding deduplication later without schema or protocol migration:
+  1. Key the local =blob_chunks= storage table and =libp2p= chunk-fetch protocol strictly by =(merkle_root, chunk_index)=—never coupled to =stream_id= or =identity_id=.
+  2. Always record =chunk_size= (using the canonical 64 KiB / 256 KiB defaults) and optional plaintext =sha256= on =BlobAsset= / =BlobRef= nodes.
+  Because unencrypted public blobs chunked at the same canonical =chunk_size= yield identical =(merkle_root, chunk_index)= tuples across independent publishers, cross-publisher dedup (and optional convergent AEAD for multi-worker private blobs) will drop in later as a pure storage/fetcher optimization.
+
+*** Proposed =BlobStore= Words in =kcats= (Phase 1 Target)
+Following =kcats= ToS-first =[spec [[in1 in2 ...] [out1 ...]]]= conventions:
+
+#+begin_example kcats
+  [blob-put   [[spec [[[sized opts] [item bytes-or-path]] [association]]]]] ;; chunks file/bytes -> BlobRef
+  [blob-get   [[spec [[[association blob-ref] [association peer]] [bytes]]]]] ;; fetches & verifies whole blob
+  [blob-slice [[spec [[[integer len] [integer offset] [association blob-ref] [association peer]] [bytes]]]]] ;; range-verified partial read
+  [blob-share [[spec [[[association blob-ref] [association peer]] [boolean]]]]] ;; announces merkle_root providers on DHT
+  [blob-sync  [[spec [[[association blob-ref] [association peer]] [association]]]]] ;; syncs missing chunks into local BlobStore
+#+end_example
+
+* Three Publication Modes
+
+Every adapter declares one of three delivery modes based on total dataset size, mutability, and long-tail access patterns.
+
+** Mode 1: Eager + Incremental Diff (=eager=)
+Best for small-to-medium datasets (<100 MB index) and live feeds: RSS/Atom blogs, Podcast Index subscriptions, Project Gutenberg's catalog index, personal photo/audio folders, and security advisories.
+
++ The bridge maintains a persistent cursor table mapping =(upstream_id -> content_hash)=.
++ On each sync pass, the adapter fetches upstream items, canonicalizes each record, and compares its SHA-256 hash against the stored cursor:
+  + New or changed items emit =graph-node= / =graph-edge= upserts.
+  + Disappeared items emit =graph-tombstone= tombstones.
+  + Unchanged items emit nothing, keeping append-only streams compact.
++ After emitting deltas, the publisher seals a chunk (=stream-seal=) and announces it on the DHT (=stream-share=).
+
+In pure =kcats=, incremental record filtering compares each candidate item's =hash= against the previous state association:
+
+#+begin_src kcats
+  [[changed-items [[hash] 🛡️ [[[id] 🔍 🎁 •👥 🔍] 🪄 = ☯️] 🔗 🧲 ▶️ •🗑️]]
+   [pride [[[id "pg:1342"] [title "Pride and Prejudice"]]]]
+   [frank [[[id "pg:84"] [title "Frankenstein"]]]]]
+  [pride hash [[["pg:1342" 1️⃣]]] 🎒 first pride frank pair changed-items]
+  let ▶️
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+[[[id "pg:84"]
+  [title "Frankenstein"]]]
+#+end_src
+
+** Mode 2: Deterministic Partitioned Shards (=sharded=)
+Best for huge datasets that naturally partition by space, time, or prefix (OpenStreetMap tiles & POIs, Wikidata topic/QID slices, weather grids, Wikipedia ZIM regional/language splits).
+
++ *Root Manifest Stream*: A tiny, eagerly synced catalog stream publishing the =Dataset= descriptor and one =DatasetPartition= node per shard (=shard_key=, =geohash= / =s2_cell= / =bbox=, =time_start= / =time_end=, =key_prefix=, =stream_id=, =pubkey=, and optional =stream_secret= for capability-gated datasets).
++ *Deterministic Shard Derivation*: When a sharded dataset uses encrypted capability streams, child stream secrets derive deterministically via =HKDF-SHA256(dataset_master_secret, "subverse-dataset-shard-v1", shard_key)= so publishers and authorized workers derive identical shard IDs and keys without an external registry.
++ *Selective Local Subscription*: Clients sync only the Root Manifest Stream (kilobytes), run a local =graph-query= for shards matching their region, language, or time window, and =stream-watch= only those shards.
+
+** Mode 3: On-Demand Pull-Through Weaves (=on_demand=)
+Best for massive long-tail media archives (PeerTube, Creative Commons YouTube channels, full scientific PDF corpora, high-zoom satellite imagery) where preemptively mirroring every item would waste petabytes of storage and bandwidth.
+
+1. *Step 1 — Swarm Cache Lookup (Zero Converter Contact)*:
+   + Client computes a deterministic Kademlia DHT key:
+     =dht_key = SHA-256("subverse-ondemand-v1:" || dataset_id || ":" || upstream_id || ":" || recipe_rev)=
+   + Client calls =dht-get=. If /any/ peer already triggered conversion earlier, the DHT returns the materialized item's =stream_id= and =BlobRef= pointer, and the client swarms directly from peers without contacting any bridge operator.
+2. *Step 2 — Cache Miss via Ephemeral Request Weave*:
+   + On a DHT miss, the client creates a *fresh ephemeral Subverse identity* (per [[file:design-notes.org][design-notes.org]]'s "forget me" model, preventing the bridge from compiling a watch/search dossier across requests) and sends a structured =ConversionRequest= to an active Converter Weave (optionally attaching a small PoW stamp or paying a Lightning invoice for GPU/CPU transcoding).
+   + The Converter Weave fetches and transforms the upstream asset, writes metadata + transcripts into its shard stream, chunks media into =BlobStore=, announces both the stream and the =dht_key= pointer, and replies with the =BlobRef=. Every subsequent requester hits Step 1.
+
+* Multi-Participant Conversion & Seeding Load Sharing
+
+To prevent any single operator from becoming a bandwidth, CPU, or trust bottleneck, load sharing scales across three progressive tiers using primitives already implemented in =kcats= and =graph_store=.
+
+** Tier 1: Permissionless Seeding & Blind Relays (Bandwidth Sharing)
+Once any node converts and seals a dataset chunk or blob:
++ Subscribers who sync a public or capability-shared shard immediately re-serve verified chunks via =stream-share= / =blob-share=.
++ Untrusted durability/relay peers (without =StreamKey= for encrypted datasets) store =opaque_chunks= and serve verified Merkle proofs, absorbing bandwidth spikes at zero trust cost.
+
+** Tier 2: Federated Worker Pools (=delegated= Locks + Rendezvous Hashing)
+When a dataset is too large or transcode-heavy for one publisher machine, a proxy coordinator splits conversion work across volunteer or paid worker nodes:
+
++ *Delegated Authorization*: The dataset coordinator initializes a cold root stream (=root-create=) and delegates signing capability to each vetted worker node via =root-assign= ([[file:roadmap.org][roadmap.org]], =src/kcats/stdlib/crypto.kcats=). Each worker signs chunks under its own =DelegatedKey= while subscribers authenticate the entire pool against the single root =script_hash=.
++ *Coordinator-Free Work Assignment (HRW / Rendezvous Hashing)*: Rather than running a central job scheduler, active workers use deterministic Highest Random Weight (HRW) hashing over =(task_or_shard_id, worker_id)= to rank primary and fallback owners for any shard or on-demand request. If the primary worker is offline and fails to publish a new =StreamHead= within timeout $T$, the second-ranked worker automatically claims the work.
+
+#+begin_src kcats
+  [[rank-workers [🔀 [[over] 🪄 pair hash] sort •🗑️]]]
+  [["worker-a" "worker-b" "worker-c"] "osm:shard:9xj" rank-workers]
+  let ▶️
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+["worker-b" "worker-a" "worker-c"]
+#+end_src
+
++ *Surgical Fault & Compromise Isolation*: If a worker malfunctions or is compromised, the coordinator calls =root-revoke= with pre-compromise =(tree_size, root_hash)= checkpoints (=revocation_checkpoints= + =stream-freeze= in =graph_store/src/schema.sql=), preserving all valid historical chunks while immediately rejecting post-compromise writes from that worker.
+
+** Tier 3: Trust-Minimized Collective Proxies (=threshold= Locks + Deterministic Recipes)
+Because =graph_store= enforces canonical sorted compact JSON (=canonical.rs=) and deterministic RFC 6962 Merkle roots, $N$ independent operators running an identical deterministic =functional=-sandboxed =kcats= recipe (or pinned Rust adapter) against the same upstream snapshot (e.g., an OSM planet release, Project Gutenberg snapshot, or NVD CVE feed) compute *byte-identical* =StreamHead= =root_hash= values.
+
++ An $M$-of-$N$ =threshold= lock script (=src/kcats/stdlib/crypto.kcats=) becomes the dataset's identity.
++ $N$ independent operators run conversion independently, compare candidate =root_hash= values over a coordination weave, and emit a single co-signed =StreamHead= once $M$ operators agree.
++ Neither corruption nor censorship by fewer than $M$ operators can poison or halt the public stream.
+
+* Author Proxies, Provenance & Graceful Sunsetting
+
+When bridging third-party datasets (e.g., *"OpenStreetMap (Skyrod's Subverse Proxy)"*), subscribers must always know /who/ is vouching for the conversion, /what rights/ back it, and how to transition cleanly if the original publisher joins Subverse natively.
+
+** Dedicated Proxy Identities & Explicit Provenance
++ *Isolated Drawer Identity*: A proxy operator /never/ publishes proxied third-party datasets directly under their personal chat root identity. Instead, each proxied source receives its own dedicated root identity (isolating key lifecycle, revocations, and future sunsetting).
++ *Operator Accountability Edge*: The proxy's public profile declares a =ProxyDeclaration= node plus an explicit edge =(:SubverseIdentity {proxy})-[:operated_by]->(:SubverseIdentity {operator})=. Trust flows naturally through the user's social graph: *"I trust Skyrod not to falsify OSM data, even though this stream is a mirror operated by Skyrod."*
++ *Rights & Licensing Attestation*: =ProxyDeclaration= records =upstream_name=, =upstream_uri=, =rights_basis= (=open_license= | =public_domain= | =explicit_grant= | =self_owned=), SPDX =license= (e.g., =ODbL-1.0=, =CC-BY-SA-4.0=, =CC0-1.0=), =attribution=, and optional =evidenced_by= links to signed permission documents or license manifests.
++ *UI Distinction*: In contacts, headers, and catalog cards, proxy streams render an unmistakable badge (e.g., =⇄ Proxy by Skyrod=) so a proxy can never impersonate a sovereign native identity.
+
+** Upstream-Anchored Deterministic Entity IDs
+Adapters must derive graph =nodes.id= values deterministically from *canonical upstream identifiers*—never from the proxy's identity or random UUIDs:
++ OpenStreetMap: =osm:node:246810=, =osm:way:99123=, =osm:rel:4421=
++ Wikidata: =wikidata:Q42=
++ MusicBrainz: =mbz:artist:<uuid>=, =mbz:release:<uuid>=, =mbz:recording:<uuid>=
++ Project Gutenberg: =pg:ebook:1342=
+
+In =graph_store=, =nodes= are physically keyed by =(identity_id, id)= while =current_nodes= exposes =_asserter=. Because both Skyrod's proxy stream and a future native OpenStreetMap stream emit =osm:way:99123=, every downstream =graph-query=, =DerivedRelation=, and local =kcats= recipe automatically matches the exact same entity IDs across handoff—only the trusted =_asserter= changes.
+
+** Graceful =ProxySunset= Protocol (Never Hand Over Private Keys)
+If OpenStreetMap (or an indie musician, blogger, or weather agency) later adopts Subverse natively with their own =SubverseIdentity= =N=, the proxy operator *must never hand over the proxy's private signing keys*. Doing so destroys cryptographic accountability for who signed historical chunks vs. new chunks and leaks the operator's prior key lineage.
+
+Instead, sunsetting happens through an explicit, verifiable handoff protocol:
+
+#+begin_example
+  1. Native Identity Launches (N)
+     N publishes native streams (and optionally asserts: (N)-[:supersedes_proxy]->(P)).
+          |
+          v
+  2. Proxy Freezes History (P)
+     P calls `stream-freeze` on each proxy data stream at clean (tree_size, root_hash) checkpoints.
+          |
+          v
+  3. Proxy Publishes Sunset (P)
+     P appends `ProxySunset` (canonical_successor: N, shard_migrations, frozen_checkpoints)
+     + `supersedes_proxy` / `introduced` edge pointing to N in P's public/manifest stream.
+          |
+          v
+  4. Subscriber Clients Migrate (U)
+     - Verify P's `ProxySunset` (+ N's mutual claim if present).
+     - Mutual claim -> UI shows "Verified Mutual Handoff".
+     - Unilateral sunset -> UI prompts "Proxy recommends official successor N".
+     - Transition `trusted` scope to N, sync N's shards, keep frozen historical chunks until synced.
+#+end_example
+
+1. *Zero Dead Links*: Frozen proxy streams (=stream-freeze=) remain cryptographically verifiable forever so historical recipes, predictions, and citations referencing older chunks never break.
+2. *Seamless Query Resolution*: Catalog lookups automatically check for =supersedes_proxy= edges so clients discover native successors whenever a proxy retires:
+
+#+begin_src kcats
+  [[[d? Dataset "OpenStreetMap"]
+    [d? has_partition p?]
+    [p? DatasetPartition [[geohash ["9xj" starts?]]]]
+    [optional [d? published_by proxy?]]
+    [optional [succ? supersedes_proxy proxy?]]]
+   [[shard p?.shard_key]
+    [stream p?.stream_id]
+    [successor succ?.address]]
+   graph-cypher] ▶️
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+"MATCH (d:Dataset {name: 'OpenStreetMap'})-[:has_partition]->(p:DatasetPartition)\nWHERE p.geohash STARTS WITH '9xj'\nOPTIONAL MATCH (d)-[:published_by]->(proxy)\nOPTIONAL MATCH (succ)-[:supersedes_proxy]->(proxy)\nRETURN p.shard_key AS shard, p.stream_id AS stream, succ.address AS successor"
+#+end_src
+
+* Generic Republication Framework ("Subverse Bridge SDK")
+
+To make launching a new self-republisher or community proxy take hours instead of weeks, shared infrastructure factors out identity, diffing, sharding, chunking, seeding, and sunsetting into a reusable bridge kit.
+
+** Republication Schema Package (=schemas/republishing.json= / =stream_schema_republishing_v1=)
+Extends =subverse_public.json= and =filesystem_and_media.json= with canonical entity types:
+
++ *=Dataset=*: Top-level catalog descriptor (=name=, =upstream_uri=, =adapter_id=, =adapter_version=, =mode= [eager/sharded/on_demand], =license=, =update_cadence=).
++ *=DatasetPartition=*: Shard descriptor (=shard_key=, =geohash=, =s2_cell=, =bbox=, =time_start=, =time_end=, =key_prefix=, =stream_id=, =pubkey=, =encrypted=, optional =stream_secret=).
++ *=BlobAsset=*: Content-addressed binary descriptor (=merkle_root=, =byte_size=, =chunk_size=, =mime_type=, =encrypted=, optional =key=, optional plaintext =sha256=, =filename=).
++ *=ProxyDeclaration=*: Explicit proxy metadata (=upstream_name=, =upstream_uri=, =rights_basis=, =license=, =attribution=, =status= [active/frozen/sunset]).
++ *=ProxySunset=*: Retirement & migration record (=canonical_successor=, =shard_migrations=, =frozen_checkpoints=, =reason=, =effective_at=).
++ *=DomainProof=*: Self-republisher legacy proof (=domain_or_url=, =proof_type= [dns_txt/well_known/rss_tag/git_tag], =proof_location=, =signed_claim=).
++ *Relations*: =has_partition= (Dataset $\rightarrow$ DatasetPartition), =has_blob= (any Entity $\rightarrow$ BlobAsset), =operated_by= (SubverseIdentity $\rightarrow$ SubverseIdentity), =supersedes_proxy= (SubverseIdentity $\rightarrow$ SubverseIdentity), alongside existing =publishes_stream=, =evidenced_by=, =has_preview=, and =introduced=.
+
+** Dual Adapter Surface
+Contributors implement only the format translation step using whichever surface fits the dataset:
+
+1. *Pure-=kcats= & Subprocess Pipe Adapters* (ideal for RSS/Atom, JSON/CSV APIs, Markdown folders, and wrapping CLI extractors like =yt-dlp=, =pandoc=, =ffprobe=):
+   + Signature: =( cursor config -- [events_and_blobs] next_cursor )=.
+   + Simple adapters stay under ~50 lines of =kcats=, can run inside isolated environments, and can even be distributed inside streams as recipes.
+2. *Rust =DatasetAdapter= Trait* (ideal for multi-gigabyte binary parsing like =.osm.pbf=, =.pmtiles=, Kiwix =.zim=, or batch audio/EXIF indexing):
+   + Streams parsed =GraphOp=s and =BlobSource=s asynchronously into the shared diff/shard/seeding engine without buffering whole datasets in memory.
+
+** Shared Bridge Runtime & CLI (=subverse-republish=)
+The runtime engine provides:
++ *Incremental Diff Engine*: Persists =(stream_id, upstream_id) -> item_hash=, converting full snapshots or feeds into minimal =graph-node= / =graph-edge= / =graph-tombstone= deltas.
++ *Deterministic Shard Router*: Routes entities to =DatasetPartition= streams, creates/announces new partitions automatically, and updates the Root Manifest Stream.
++ *Blob Chunker & Seeder*: Chunks referenced files/streams into =BlobStore=, binds =BlobRef= fields onto index nodes, and calls =stream-share= + =blob-share=.
++ *On-Demand Converter Weave Template*: Reusable =kcats= weave handling DHT pointer checks, ephemeral request intake, optional PoW/Lightning gating, worker HRW dispatch, and response sealing.
++ *Lifecycle CLI / Bot Commands*:
+  + =subverse-republish init --self | --proxy <upstream> --license <spdx>=
+  + =subverse-republish prove-domain <domain|url>=
+  + =subverse-republish sync <adapter> [--watch | --cron]=
+  + =subverse-republish serve-on-demand <adapter>=
+  + =subverse-republish join-worker <manifest-stream-cap>=
+  + =subverse-republish sunset --to <native-root-address> [--freeze-all]=
+
+* Wave 1 Starter Dataset Designs
+
+These five Wave 1 datasets exercise every mode (=eager=, =sharded=, =on_demand=), both public unencrypted and private/self-published workflows, range-verified =BlobStore= reads, and cross-dataset entity linking.
+
+** 1. OpenStreetMap Regional Vector Tiles (=.pmtiles=) & POI/Address Graph
++ *Role & Mode*: Community proxy (initially) + =sharded= + range-verified =BlobStore=.
++ *Why PMTiles over PNG Tile Pyramids*: Single-file Hilbert-ordered Protomaps vector tile archives (=.pmtiles=) are an order of magnitude smaller than raster PNG pyramids, stay crisp at every zoom level, and let the client choose light/dark/custom themes locally.
++ *Partitioning & Sizing*:
+  + Regional shards partitioned by S2 cell / Geohash prefix (e.g., level-3/4 metro areas: ~30–120 MB =.pmtiles= per region).
+  + =BlobStore= settings: =encrypted: false= (=🔳=), =chunk_size: 65536= (64 KiB) for surgical range-verified viewport fetches (=blob-slice=).
++ *Semantic Graph Companion*:
+  + Extracts POIs, businesses, transit stops, and street/city hierarchies into companion per-region graph shards mapped to =contacts_and_address.json= (=Place=, =PostalAddress=, =Street=, =City=) using canonical IDs (=osm:node:...=, =osm:way:...=).
+  + Enables 100% private offline full-text search (=nodes_fts=) and reverse/forward geocoding without leaking coordinates.
++ *Update Pipeline*: Geofabrik/Planet =.osm.pbf= -> =tilemaker= / =planetiler= -> regional =.pmtiles= + POI extractor -> incremental diff -> Root Manifest update; supports multi-worker HRW sharding by metro region and deterministic =threshold= co-signing against daily OSM snapshots.
+
+** 2. RSS / Podcast / Markdown & Project Gutenberg
++ *Role & Mode*: Both =native= (self-republisher) and =proxy= (Gutenberg / public feeds); =eager= incremental diff + lazy on-read =BlobAsset= sync.
++ *Self-Republisher Flow (Blogs, Newsletters, Podcasts, Markdown Folders)*:
+  + One-command import of a local Hugo/Jekyll/Obsidian Markdown folder or existing RSS/Atom/Podcast RSS URL into a creator's sovereign stream (=Article=, =PodcastEpisode=, =Audio= =BlobAsset=, =Image= cover art).
+  + Incremental watcher diffs entry hashes/ETags/Last-Modified and appends only new posts or updated episodes, fulfilling the RSS replacement goal in [[file:roadmap.org][roadmap.org]].
++ *Project Gutenberg (~75,000 Public-Domain Books)*:
+  + Entire catalog metadata (=Book=, =Person= authors, =Subject=, =Language=, =has_blob= -> EPUB/HTML/plaintext =BlobAsset=) compresses to ~40 MB as one =eager= index stream—small enough to replicate across peers and search instantaneously offline via =nodes_fts=.
+  + Individual EPUBs (~300 KB average) live as unencrypted =BlobAsset=s (=chunk_size: 262144=) fetched via =blob-sync= only when a user opens a book, then automatically re-seeded by readers.
+
+** 3. Music Catalogs & Audio Folders (MusicBrainz + FLAC/Opus)
++ *Role & Mode*: Both =native= (indie artists importing a folder of masters) and =proxy= (MusicBrainz metadata + Jamendo / Internet Archive Creative Commons catalogs); =eager= / prefix-=sharded= catalog + =BlobStore=.
++ *Upstream-Anchored Graph Model*:
+  + =Artist= (=mbz:artist:<uuid>=), =ReleaseGroup= / =Release= (=mbz:release:<uuid>=), =Recording= (=mbz:recording:<uuid>=), =Track= -> =has_preview= (=Image= cover art) + =has_blob= (=BlobAsset=).
+  + Independent musicians without MusicBrainz IDs still use deterministic local fingerprint/ISRC or folder-anchored IDs, and can link/upgrade seamlessly later.
++ *Audio Transport & Playback*:
+  + Encodes archival masters to Opus (~128 kbps for mobile bandwidth) and optionally attaches lossless FLAC =BlobAsset=s (=chunk_size: 262144=).
+  + Range-verified =blob-slice= feeds Subverse's native =Audio= leaf primitive ([[file:ux-design.org][ux-design.org]]) for gapless streaming and instant seeking; self-published paid/patron releases simply flip =encrypted: true= with capability keys distributed via Lightning invoice weaves.
+
+** 4. On-Demand Video Bridge (PeerTube / YouTube-CC / Own-Channel)
++ *Role & Mode*: =on_demand= pull-through weave (plus =eager= channel index for subscribed creators).
++ *Index + Transcript First*:
+  + Channel/feed metadata (=Video=, =Channel=, =Image= thumbnail, =has_blob= -> subtitle VTT + segmented AV1/WebM/Opus video) lives in a tiny channel index stream.
+  + Whenever a video is indexed or transcribed (via upstream captions or local Whisper), time-coded =TranscriptSegment= nodes land in =graph_store=, making spoken dialogue across thousands of videos searchable locally via =nodes_fts= and spreading activation (=graph-activate=).
++ *Pull-Through Media Execution*:
+  + Wraps PeerTube REST APIs and =yt-dlp --dump-json= / stream extraction inside the Converter Weave.
+  + Video payloads use fragmented MP4 / WebM with cue tables placed upfront and =chunk_size: 262144=, allowing =blob-slice= range requests to start playback in <1 second and seek cleanly.
+  + Requests hit Kademlia DHT cache keys first; misses route via fresh ephemeral client identities and distribute across worker pools via HRW hashing on =upstream_video_id=.
+
+** 5. Wikidata Entity Graph & Wikipedia ZIM Shards
++ *Role & Mode*: Community proxy (=sharded= + range-verified =BlobStore=); future-proof candidate for =threshold= co-signing against periodic Wikidata/Wikimedia dumps.
++ *Wikidata Entity & Concordance Graph*:
+  + Filters Wikidata JSON/RDF dumps into topic- or prefix-sharded =graph_store= streams (=wikidata:Q42=, =Entity=, =Place=, =Person=, =Organization=, =Concept=).
+  + Emits cross-dataset concordance edges and external identifiers bridging Wikidata $\leftrightarrow$ OpenStreetMap (=wikidata= tag) $\leftrightarrow$ MusicBrainz $\leftrightarrow$ Project Gutenberg, directly powering Subverse's cross-domain "Universal Address Book" ([[file:design-notes.org][design-notes.org]]).
++ *Range-Sliced Wikipedia =.zim= Archives*:
+  + Kiwix =.zim= files (split by language and topic: e.g., =wikipedia_en_medicine=, =wikipedia_en_all_nopic=, =wiktionary=) are published as unencrypted =BlobAsset=s with =chunk_size: 65536= alongside a compact title/redirect =graph_store= index stream.
+  + Reading any article uses =blob-slice= to fetch just the ZIM directory pointer and compressed cluster chunk from peers with RFC 6962 proof verification—providing private, censorship-resistant encyclopedia access on mobile devices without downloading 100 GB upfront.
+
+* Implementation Phases
+
++ *Phase 1 — =BlobStore= & Republication Schema*:
+  + Implement content-addressed =(merkle_root, chunk_index)= =BlobStore= tables, RFC 6962 range proofs, and =libp2p= chunk exchange in =graph_store= and =kcats= (=blob-put=, =blob-get=, =blob-slice=, =blob-share=, =blob-sync=), completing [[file:roadmap.org][roadmap.org]]'s binary-blob milestone.
+  + Add =schemas/republishing.json= (=stream_schema_republishing_v1=) and wire =ProxyDeclaration= badges + =ProxySunset= handoff resolution into =subverse_core=.
++ *Phase 2 — Generic Republication Runtime & Bridge SDK*:
+  + Build =subverse-republish= (cursor diffing, deterministic HKDF shard routing, manifest management, =kcats= pipe adapter runner, on-demand request/converter weave template, and CLI lifecycle commands including =sunset=).
++ *Phase 3 — Wave 1 Starter Adapters*:
+  + Deliver end-to-end adapters and sample manifests for all five Wave 1 datasets (OSM =.pmtiles= + POI graph, RSS/Podcast/Markdown + Project Gutenberg, MusicBrainz + FLAC/Opus folders, PeerTube/CC-YouTube on-demand bridge, and Wikidata + =.zim= shards).
++ *Phase 4 — Multi-Participant Worker Pool & Collective Proxies*:
+  + Add =delegated= HRW worker coordination with automatic failover, pre-compromise checkpointing, and deterministic $M$-of-$N$ =threshold= co-signing for shared community mirrors.
