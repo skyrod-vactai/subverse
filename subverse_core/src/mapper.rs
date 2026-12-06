@@ -1,3 +1,4 @@
+use crate::markdown_doc;
 use crate::ui_model::*;
 use crate::word_help;
 use kcats::derivation::*;
@@ -233,20 +234,86 @@ pub fn resolve_stream_id_field(id_item: &Item) -> Option<String> {
     }
 }
 
-fn extract_blob_data_from_properties(props_json: &str) -> Option<Vec<u8>> {
+/// Reconstructs the original `kcats::Item` stored in a `GraphStore` node/edge `properties` JSON column.
+pub fn item_from_properties_json(props_json: &str) -> Option<Item> {
     let val: serde_json::Value = serde_json::from_str(props_json).ok()?;
     if let Some(edn_str) = val.get("_kcats").and_then(|v| v.as_str()) {
-        if let Ok(parsed) = kcats::serialize::parse(edn_str.to_string()) {
-            for item in parsed {
-                if let Some(entries) = extract_assoc_entries(&item) {
-                    if let Some(bytes) = entries.get("data").and_then(resolve_bytes_field) {
-                        return Some(bytes);
-                    }
+        if let Ok(mut parsed) = kcats::serialize::parse(edn_str.to_string()) {
+            if let Some(first) = parsed.pop_front() {
+                return Some(first);
+            }
+        }
+    }
+    kcats_db::json_to_item(&val).ok()
+}
+
+/// Looks up the latest non-Message (preferred) or any `kcats::Item` with `id == target_id` in `GraphStore`.
+pub fn lookup_item_in_store(db_path: &Path, target_id: &str) -> Option<Item> {
+    if target_id.trim().is_empty() {
+        return None;
+    }
+    let shared = kcats_db::open_shared_store(db_path).ok()?;
+    let guard = shared.lock().ok()?;
+    let sql = "SELECT properties FROM current_nodes \
+               WHERE id = ?1 \
+               ORDER BY CASE WHEN LOWER(type) IN ('message', 'chatmessage') THEN 1 ELSE 0 END, \
+                        row_id DESC \
+               LIMIT 1";
+    let props_json: String = guard
+        .connection()
+        .query_row(sql, [target_id], |row| row.get(0))
+        .ok()?;
+    item_from_properties_json(&props_json)
+}
+
+/// Resolves the canonical stable ID for an association (`Document`/`Image`/`Audio`/`Message`/etc.).
+/// For a `Message` envelope wrapping an entity that already carries its own domain `id`, returns the
+/// wrapped entity's `id` so responses across Blogs, DMs, and Groups attach to the same item.
+pub fn canonical_target_id_for_entries(entries: &BTreeMap<String, Item>) -> Option<String> {
+    let t = entries
+        .get("type")
+        .and_then(item_as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    if matches!(t.as_str(), "message" | "chatmessage") {
+        if let Some(content) = entries
+            .get("content")
+            .or_else(|| entries.get("payload"))
+            .or_else(|| entries.get("text"))
+        {
+            if let Some(inner_entries) = extract_assoc_entries(content) {
+                if let Some(inner_id) = inner_entries
+                    .get("id")
+                    .or_else(|| inner_entries.get("doc_id"))
+                    .or_else(|| inner_entries.get("audio_id"))
+                    .and_then(item_as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(inner_id);
                 }
             }
         }
     }
-    let item = kcats_db::json_to_item(&val).ok()?;
+    entries
+        .get("id")
+        .or_else(|| entries.get("doc_id"))
+        .or_else(|| entries.get("audio_id"))
+        .and_then(item_as_str)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn canonical_target_id_for_item(item: &Item) -> Option<String> {
+    let entries = extract_assoc_entries(item)?;
+    canonical_target_id_for_entries(&entries)
+}
+
+fn format_duration_compact(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
+}
+
+fn extract_blob_data_from_properties(props_json: &str) -> Option<Vec<u8>> {
+    let item = item_from_properties_json(props_json)?;
     let entries = extract_assoc_entries(&item)?;
     entries.get("data").and_then(resolve_bytes_field)
 }
@@ -283,7 +350,11 @@ pub fn resolve_blob_bytes(db_path: &Path, entries: &BTreeMap<String, Item>) -> O
         }
     }
     if let Some(id_str) = entries.get("id").and_then(item_as_str) {
-        if let Some(suffix) = id_str.trim().strip_prefix("image_") {
+        let trimmed = id_str.trim();
+        if let Some(suffix) = trimmed
+            .strip_prefix("image_")
+            .or_else(|| trimmed.strip_prefix("audio_"))
+        {
             if !suffix.is_empty() {
                 let candidate = format!("blob_{suffix}");
                 if !blob_candidates.contains(&candidate) {
@@ -603,6 +674,47 @@ pub fn summarize_stack_item(
                         truncate_str(&label, 22),
                         false,
                     )
+                } else if raw_t.eq_ignore_ascii_case("document")
+                    || raw_t.eq_ignore_ascii_case("article")
+                    || raw_t.eq_ignore_ascii_case("blogpost")
+                {
+                    let title = entries
+                        .get("title")
+                        .or_else(|| {
+                            entries
+                                .get("name")
+                                .filter(|v| item_as_str(v).as_deref() != Some(""))
+                        })
+                        .and_then(item_as_str)
+                        .unwrap_or_else(|| "Document".to_string());
+                    ("Document".to_string(), truncate_str(&title, 22), false)
+                } else if raw_t.eq_ignore_ascii_case("audio")
+                    || raw_t.eq_ignore_ascii_case("voice")
+                    || raw_t.eq_ignore_ascii_case("voicenote")
+                {
+                    let title = entries
+                        .get("title")
+                        .or_else(|| entries.get("name"))
+                        .and_then(item_as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "Voice Note".to_string());
+                    let dur_ms = entries
+                        .get("duration_ms")
+                        .and_then(item_as_i64)
+                        .map(|v| v.max(0) as u64)
+                        .or_else(|| {
+                            entries
+                                .get("duration_secs")
+                                .and_then(item_as_i64)
+                                .map(|v| (v.max(0) as u64) * 1000)
+                        })
+                        .unwrap_or(0);
+                    let label = if dur_ms > 0 {
+                        format!("{} ({})", truncate_str(&title, 13), format_duration_compact(dur_ms))
+                    } else {
+                        truncate_str(&title, 22)
+                    };
+                    ("Audio".to_string(), label, false)
                 } else {
                     let title = entries
                         .get("title")
@@ -656,6 +768,7 @@ pub struct ArenaBuilder<'a> {
     pub local_identities: &'a [String],
     pub author_names: &'a HashMap<String, String>,
     pub intro_statuses: &'a HashMap<String, String>,
+    pub relation_counts: &'a HashMap<String, (u32, u32)>,
     pub shallow_drilldown: bool,
     pub is_tos_slot: bool,
     pub subverse_ns: Option<&'a [u8]>,
@@ -730,26 +843,116 @@ impl<'a> ArenaBuilder<'a> {
         }
     }
 
+    fn extract_responds_to_ref(
+        &mut self,
+        entries: &BTreeMap<String, Item>,
+    ) -> Option<UiItemRef> {
+        let raw_ref = entries
+            .get("responds_to")
+            .or_else(|| entries.get("reply_to"))
+            .cloned()
+            .or_else(|| {
+                let t = entries.get("type").and_then(item_as_str)?;
+                if t.eq_ignore_ascii_case("message") || t.eq_ignore_ascii_case("chatmessage") {
+                    entries
+                        .get("content")
+                        .or_else(|| entries.get("payload"))
+                        .and_then(extract_assoc_entries)
+                        .and_then(|ce| ce.get("responds_to").or_else(|| ce.get("reply_to")).cloned())
+                } else {
+                    None
+                }
+            })?;
+
+        let re = extract_assoc_entries(&raw_ref)?;
+        let target_id = re
+            .get("target_id")
+            .or_else(|| re.get("id"))
+            .and_then(item_as_str)
+            .filter(|s| !s.is_empty())?;
+        let stream_id = re
+            .get("stream_id")
+            .and_then(resolve_stream_id_field)
+            .filter(|s| !s.is_empty());
+        let author_id = re
+            .get("author_id")
+            .or_else(|| re.get("author"))
+            .and_then(item_as_str)
+            .filter(|s| !s.is_empty());
+        let author_name = author_id
+            .as_deref()
+            .and_then(|aid| {
+                self.author_names
+                    .get(aid)
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+            })
+            .or_else(|| re.get("author_name").and_then(item_as_str))
+            .or_else(|| author_id.as_deref().map(|aid| truncate_str(aid, 12)))
+            .unwrap_or_default();
+        let target_type = re
+            .get("target_type")
+            .and_then(item_as_str)
+            .unwrap_or_else(|| "Item".to_string());
+        let title = re
+            .get("title")
+            .or_else(|| re.get("excerpt"))
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| truncate_str(&target_id, 24));
+        let item_handle = lookup_item_in_store(self.db_path, &target_id).map(|target_item| {
+            let h = format!("h_{}", *self.next_handle_seq);
+            *self.next_handle_seq += 1;
+            self.handle_registry.insert(h.clone(), target_item);
+            h
+        });
+        Some(UiItemRef {
+            target_id,
+            stream_id,
+            author_id,
+            author_name,
+            target_type,
+            title,
+            item_handle,
+        })
+    }
+
     fn alloc(&mut self, kind: UiKind, raw_item: Option<&Item>) -> u32 {
         let id = self.nodes.len() as u32;
         // Never clone local/ephemeral pipes (especially `Item::Task`) into `handle_registry`,
         // so dropping a Task pill off the stack drops its sole `Arc` and halts it immediately!
         let safe_raw = raw_item.filter(|it| !is_non_stream_pipe(it));
-        let (handle, on_stack, sealed_in_tos) = if let Some(it) = safe_raw {
-            let h = format!("h_{}", *self.next_handle_seq);
-            *self.next_handle_seq += 1;
-            self.handle_registry.insert(h.clone(), it.clone());
-            let on_st = self.is_item_on_stack(it);
-            let sealed = self.is_sealed_in_tos_stream(it);
-            (Some(h), on_st, sealed)
-        } else {
-            (None, false, false)
-        };
+        let (handle, on_stack, sealed_in_tos, item_id, responds_to, response_count, cited_by_count) =
+            if let Some(it) = safe_raw {
+                let h = format!("h_{}", *self.next_handle_seq);
+                *self.next_handle_seq += 1;
+                self.handle_registry.insert(h.clone(), it.clone());
+                let on_st = self.is_item_on_stack(it);
+                let sealed = self.is_sealed_in_tos_stream(it);
+                let (item_id, responds_to) = if let Some(entries) = extract_assoc_entries(it) {
+                    let cid = canonical_target_id_for_entries(&entries);
+                    let rto = self.extract_responds_to_ref(&entries);
+                    (cid, rto)
+                } else {
+                    (None, None)
+                };
+                let (rc, cc) = item_id
+                    .as_deref()
+                    .and_then(|cid| self.relation_counts.get(cid).copied())
+                    .unwrap_or((0, 0));
+                (Some(h), on_st, sealed, item_id, responds_to, rc, cc)
+            } else {
+                (None, false, false, None, None, 0, 0)
+            };
 
         self.nodes.push(UiNode {
             id,
             kind,
             item_handle: handle,
+            item_id,
+            responds_to,
+            response_count,
+            cited_by_count,
             on_stack,
             sealed_in_tos_stream: sealed_in_tos,
         });
@@ -1586,27 +1789,79 @@ impl<'a> ArenaBuilder<'a> {
                     Some(raw_item),
                 );
             }
-            "audio" | "voice" => {
-                let sid = entries
-                    .get("stream_id")
-                    .and_then(resolve_stream_id_field)
+            "audio" | "voice" | "voicenote" => {
+                let audio_id = entries
+                    .get("id")
+                    .or_else(|| entries.get("audio_id"))
+                    .and_then(item_as_str)
                     .unwrap_or_default();
+                let sid = entries
+                    .get("blob_stream_id")
+                    .or_else(|| entries.get("stream_id"))
+                    .and_then(resolve_stream_id_field)
+                    .unwrap_or_else(|| audio_id.clone());
                 let title = entries
                     .get("title")
+                    .or_else(|| entries.get("name"))
                     .and_then(item_as_str)
+                    .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "Voice Note".to_string());
-                let dur = entries
-                    .get("duration_secs")
+                let duration_ms = entries
+                    .get("duration_ms")
                     .and_then(item_as_i64)
-                    .map(|n| n as u32);
+                    .map(|n| n.max(0) as u64)
+                    .or_else(|| {
+                        entries
+                            .get("duration_secs")
+                            .and_then(item_as_i64)
+                            .map(|n| (n.max(0) as u64) * 1000)
+                    })
+                    .unwrap_or(0);
+                let waveform: Vec<u8> = match entries.get("waveform") {
+                    Some(Item::List(l)) if !l.is_empty() => l
+                        .iter()
+                        .filter_map(|it| item_as_i64(it).map(|n| n.clamp(4, 100) as u8))
+                        .collect(),
+                    _ => vec![28; 48],
+                };
+                let size_bytes = entries
+                    .get("byte_size")
+                    .or_else(|| entries.get("size_bytes"))
+                    .and_then(item_as_i64)
+                    .map(|n| n.max(0) as u64);
+                let author = entries
+                    .get("author")
+                    .or_else(|| entries.get("author_id"))
+                    .and_then(item_as_str)
+                    .map(|a| {
+                        self.author_names
+                            .get(&a)
+                            .filter(|n| !n.trim().is_empty())
+                            .cloned()
+                            .unwrap_or(a)
+                    });
+                let reshare_allowed = entries
+                    .get("reshare?")
+                    .map(item_as_bool)
+                    .unwrap_or(true);
+                let blob_ready = resolve_blob_bytes(self.db_path, entries).is_some();
                 return self.alloc(
                     UiKind::Audio {
+                        audio_id,
                         stream_id: sid,
                         title,
-                        duration_secs: dur,
+                        duration_ms,
+                        waveform,
+                        size_bytes,
+                        author,
+                        reshare_allowed,
+                        blob_ready,
                     },
                     Some(raw_item),
                 );
+            }
+            "document" | "article" | "blogpost" => {
+                return self.build_document_node(raw_item, entries, depth);
             }
             "video" => {
                 let sid = entries
@@ -1926,6 +2181,11 @@ impl<'a> ArenaBuilder<'a> {
                     | "contact_stream_id"
                     | "contact_key"
                     | "contact_pubkey"
+                    | "doc_stream_id"
+                    | "doc_key"
+                    | "doc_pubkey"
+                    | "responds_to"
+                    | "reply_to"
             ) {
                 continue;
             }
@@ -2005,6 +2265,283 @@ impl<'a> ArenaBuilder<'a> {
                 media_node,
                 description,
                 fields,
+            },
+            Some(raw_item),
+        )
+    }
+
+    fn resolve_embedded_or_cited_item(
+        &self,
+        ref_id: &str,
+        attachments: &[Item],
+        citations: &[Item],
+        hero_opt: Option<&Item>,
+    ) -> Option<Item> {
+        let matches_id = |it: &Item| -> bool {
+            let Some(e) = extract_assoc_entries(it) else {
+                return false;
+            };
+            let id_match = e
+                .get("id")
+                .or_else(|| e.get("doc_id"))
+                .or_else(|| e.get("audio_id"))
+                .and_then(item_as_str)
+                .is_some_and(|s| s == ref_id);
+            let sid_match = e
+                .get("blob_stream_id")
+                .or_else(|| e.get("doc_stream_id"))
+                .or_else(|| e.get("stream_id"))
+                .and_then(resolve_stream_id_field)
+                .is_some_and(|s| s == ref_id);
+            id_match || sid_match
+        };
+
+        for list in [attachments, citations, self.stack_items] {
+            if let Some(found) = list.iter().find(|it| matches_id(it)) {
+                return Some(found.clone());
+            }
+        }
+        if let Some(h) = hero_opt {
+            if matches_id(h) {
+                return Some(h.clone());
+            }
+        }
+        lookup_item_in_store(self.db_path, ref_id)
+    }
+
+    fn build_document_node(
+        &mut self,
+        raw_item: &Item,
+        entries: &BTreeMap<String, Item>,
+        depth: usize,
+    ) -> u32 {
+        let doc_id = entries
+            .get("id")
+            .or_else(|| entries.get("doc_id"))
+            .and_then(item_as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+        let doc_stream_id = entries
+            .get("doc_stream_id")
+            .or_else(|| entries.get("stream_id"))
+            .and_then(resolve_stream_id_field)
+            .filter(|s| !s.is_empty());
+
+        let mut title = entries
+            .get("title")
+            .or_else(|| entries.get("name"))
+            .and_then(item_as_str)
+            .unwrap_or_default();
+        let mut summary = entries
+            .get("summary")
+            .or_else(|| entries.get("description"))
+            .and_then(item_as_str)
+            .unwrap_or_default();
+        let mut raw_markdown = entries
+            .get("body")
+            .or_else(|| entries.get("markdown"))
+            .or_else(|| entries.get("content"))
+            .and_then(item_as_str)
+            .unwrap_or_default();
+
+        let extract_item_vec = |map: &BTreeMap<String, Item>, key: &str| -> Vec<Item> {
+            match map.get(key) {
+                Some(Item::List(l)) => l.iter().cloned().collect(),
+                _ => Vec::new(),
+            }
+        };
+        let mut attachments = extract_item_vec(entries, "attachments");
+        let mut citations = extract_item_vec(entries, "citations");
+        let mut hero_opt = entries.get("hero_image").cloned();
+        let mut reading_time_mins = entries
+            .get("reading_time_mins")
+            .and_then(item_as_i64)
+            .map(|n| n.max(1) as u32);
+
+        if let Some(ref doc_sid) = doc_stream_id {
+            let sub_items = read_stream_items_at_db(self.db_path, doc_sid);
+            for sub in sub_items.iter().rev() {
+                let Some(se) = extract_assoc_entries(sub) else {
+                    continue;
+                };
+                let st = se
+                    .get("type")
+                    .and_then(item_as_str)
+                    .unwrap_or_default()
+                    .to_lowercase();
+                if matches!(st.as_str(), "document" | "article" | "blogpost") {
+                    if raw_markdown.is_empty() {
+                        raw_markdown = se
+                            .get("body")
+                            .or_else(|| se.get("markdown"))
+                            .or_else(|| se.get("content"))
+                            .and_then(item_as_str)
+                            .unwrap_or_default();
+                    }
+                    if title.is_empty() {
+                        title = se
+                            .get("title")
+                            .or_else(|| se.get("name"))
+                            .and_then(item_as_str)
+                            .unwrap_or_default();
+                    }
+                    if summary.is_empty() {
+                        summary = se
+                            .get("summary")
+                            .or_else(|| se.get("description"))
+                            .and_then(item_as_str)
+                            .unwrap_or_default();
+                    }
+                    if attachments.is_empty() {
+                        attachments = extract_item_vec(&se, "attachments");
+                    }
+                    if citations.is_empty() {
+                        citations = extract_item_vec(&se, "citations");
+                    }
+                    if hero_opt.is_none() {
+                        hero_opt = se.get("hero_image").cloned();
+                    }
+                    if reading_time_mins.is_none() {
+                        reading_time_mins = se
+                            .get("reading_time_mins")
+                            .and_then(item_as_i64)
+                            .map(|n| n.max(1) as u32);
+                    }
+                    break;
+                }
+            }
+        }
+
+        if title.is_empty() {
+            title = "Untitled Document".to_string();
+        }
+        let body_loaded = !raw_markdown.is_empty() || doc_stream_id.is_none();
+        if summary.is_empty() && !raw_markdown.is_empty() {
+            summary = markdown_doc::summarize_markdown_excerpt(&raw_markdown, 180);
+        }
+        let reading_time_mins = reading_time_mins.unwrap_or_else(|| {
+            if raw_markdown.is_empty() {
+                1
+            } else {
+                markdown_doc::estimate_reading_time_mins(&raw_markdown)
+            }
+        });
+
+        let author_id = entries
+            .get("author_id")
+            .or_else(|| entries.get("author"))
+            .and_then(item_as_str)
+            .unwrap_or_default();
+        let author_name = if author_id.is_empty() {
+            entries
+                .get("author")
+                .or_else(|| entries.get("author_name"))
+                .and_then(item_as_str)
+                .unwrap_or_else(|| "Author".to_string())
+        } else if let Some(resolved) = self
+            .author_names
+            .get(&author_id)
+            .filter(|s| !s.trim().is_empty())
+        {
+            resolved.clone()
+        } else {
+            entries
+                .get("author")
+                .or_else(|| entries.get("author_name"))
+                .and_then(item_as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| truncate_str(&author_id, 12))
+        };
+
+        let published_at_ms = entries
+            .get("published_at")
+            .or_else(|| entries.get("sent_at"))
+            .or_else(|| entries.get("timestamp"))
+            .and_then(item_as_i64);
+        let published_at_display = published_at_ms.map(format_epoch_ms).unwrap_or_default();
+
+        let mut hero_media_node = hero_opt
+            .as_ref()
+            .map(|h_item| self.build_node_at_depth(h_item, true, depth + 1, None));
+
+        let mut parsed = markdown_doc::parse_markdown_raw(&raw_markdown);
+        for block in &mut parsed.blocks {
+            match block {
+                MdBlock::EmbeddedMedia {
+                    ref_id,
+                    media_node,
+                    ..
+                } => {
+                    if let Some(m_item) = self.resolve_embedded_or_cited_item(
+                        ref_id,
+                        &attachments,
+                        &citations,
+                        hero_opt.as_ref(),
+                    ) {
+                        let cid = self.build_node_at_depth(&m_item, true, depth + 1, None);
+                        if hero_media_node.is_none()
+                            && matches!(
+                                self.nodes.get(cid as usize).map(|n| &n.kind),
+                                Some(UiKind::Image { .. })
+                            )
+                        {
+                            hero_media_node = Some(cid);
+                        }
+                        *media_node = Some(cid);
+                    }
+                }
+                MdBlock::Heading { spans, .. }
+                | MdBlock::Paragraph { spans }
+                | MdBlock::Quote { lines: spans }
+                | MdBlock::ListItem { spans, .. } => {
+                    for span in spans {
+                        if let Some(MdLink::SubverseCitation {
+                            target_id,
+                            stream_id,
+                            item_handle,
+                        }) = &mut span.link
+                        {
+                            if let Some(c_item) = self.resolve_embedded_or_cited_item(
+                                target_id,
+                                &attachments,
+                                &citations,
+                                None,
+                            ) {
+                                if stream_id.is_none() {
+                                    *stream_id = extract_assoc_entries(&c_item).and_then(|ce| {
+                                        ce.get("doc_stream_id")
+                                            .or_else(|| ce.get("stream_id"))
+                                            .or_else(|| ce.get("blob_stream_id"))
+                                            .and_then(resolve_stream_id_field)
+                                    });
+                                }
+                                let h = format!("h_{}", *self.next_handle_seq);
+                                *self.next_handle_seq += 1;
+                                self.handle_registry.insert(h.clone(), c_item);
+                                *item_handle = Some(h);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.alloc(
+            UiKind::Document {
+                doc_id,
+                stream_id: doc_stream_id,
+                title,
+                summary,
+                author_id,
+                author_name,
+                published_at_ms,
+                published_at_display,
+                reading_time_mins,
+                hero_media_node,
+                blocks: parsed.blocks,
+                raw_markdown,
+                body_loaded,
             },
             Some(raw_item),
         )

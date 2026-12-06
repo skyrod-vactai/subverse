@@ -112,6 +112,73 @@ pub struct UiKeyValueRow {
     pub preview_hint: Option<String>,
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct UiItemRef {
+    pub target_id: String,
+    pub stream_id: Option<String>,
+    pub author_id: Option<String>,
+    pub author_name: String,
+    pub target_type: String,
+    pub title: String,
+    pub item_handle: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ResponseTargetOption {
+    pub kind: String,
+    pub target_id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ItemRelationsView {
+    pub target_id: String,
+    pub target_title: String,
+    pub responses: Vec<WeaveItem>,
+    pub cited_by: Vec<WeaveItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum MdLink {
+    SubverseCitation {
+        target_id: String,
+        stream_id: Option<String>,
+        item_handle: Option<String>,
+    },
+    ExternalCopyOnly {
+        url: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MdSpan {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub monospace: bool,
+    pub strikethrough: bool,
+    pub link: Option<MdLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum MdBlock {
+    Heading { level: u8, spans: Vec<MdSpan> },
+    Paragraph { spans: Vec<MdSpan> },
+    CodeBlock { lang: Option<String>, code: String },
+    Quote { lines: Vec<MdSpan> },
+    ListItem { bullet: String, spans: Vec<MdSpan> },
+    EmbeddedMedia {
+        ref_id: String,
+        caption: String,
+        media_node: Option<u32>,
+    },
+    ExternalImageBlocked {
+        alt: String,
+        url: String,
+    },
+    Rule,
+}
+
 /// Fixed native leaf primitives + smart structural containers (`AssociationCard` & `CollectionView`).
 /// Child references are arena indices into `UiTree.nodes` so arbitrary nesting crosses FFI cleanly.
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -144,9 +211,15 @@ pub enum UiKind {
         preview_bytes: Option<Vec<u8>>,
     },
     Audio {
+        audio_id: String,
         stream_id: String,
         title: String,
-        duration_secs: Option<u32>,
+        duration_ms: u64,
+        waveform: Vec<u8>,
+        size_bytes: Option<u64>,
+        author: Option<String>,
+        reshare_allowed: bool,
+        blob_ready: bool,
     },
     Video {
         stream_id: String,
@@ -157,6 +230,21 @@ pub enum UiKind {
         lat: Option<f64>,
         lon: Option<f64>,
         address: String,
+    },
+    Document {
+        doc_id: String,
+        stream_id: Option<String>,
+        title: String,
+        summary: String,
+        author_id: String,
+        author_name: String,
+        published_at_ms: Option<i64>,
+        published_at_display: String,
+        reading_time_mins: u32,
+        hero_media_node: Option<u32>,
+        blocks: Vec<MdBlock>,
+        raw_markdown: String,
+        body_loaded: bool,
     },
     Invoice {
         invoice_id: String,
@@ -239,6 +327,10 @@ pub struct UiNode {
     pub kind: UiKind,
     /// Handle into `SubverseNode`'s raw `kcats::Item` registry so pressing `+` pushes raw domain data.
     pub item_handle: Option<String>,
+    pub item_id: Option<String>,
+    pub responds_to: Option<UiItemRef>,
+    pub response_count: u32,
+    pub cited_by_count: u32,
     pub on_stack: bool,
     pub sealed_in_tos_stream: bool,
 }

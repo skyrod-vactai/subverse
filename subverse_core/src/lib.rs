@@ -1,5 +1,7 @@
+pub mod audio;
 pub mod intro;
 pub mod mapper;
+pub mod markdown_doc;
 pub mod seed;
 pub mod ui_model;
 pub mod vcard;
@@ -1336,6 +1338,268 @@ fn load_subverse_identity_names(db_path: &Path) -> HashMap<String, String> {
     best.into_iter().map(|(k, (_, _, v))| (k, v)).collect()
 }
 
+/// Loads live `(response_count, cited_by_count)` per target entity ID from `GraphStore` `current_edges`.
+/// Must NOT be called while holding `self.inner`.
+fn load_relation_counts(db_path: &Path) -> HashMap<String, (u32, u32)> {
+    let mut counts: HashMap<String, (u32, u32)> = HashMap::new();
+    let Ok(shared) = kcats_db::open_shared_store(db_path) else {
+        return counts;
+    };
+    let Ok(store) = shared.lock() else {
+        return counts;
+    };
+    let Ok(mut stmt) = store.connection().prepare(
+        "SELECT relation, target_id, COUNT(DISTINCT source_id) \
+         FROM current_edges \
+         WHERE relation IN ('responds_to', 'replies_to', 'cites') \
+         GROUP BY relation, target_id",
+    ) else {
+        return counts;
+    };
+    if let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, u32>(2)?,
+        ))
+    }) {
+        for r in rows.flatten() {
+            let entry = counts.entry(r.1).or_insert((0, 0));
+            if r.0 == "cites" {
+                entry.1 = entry.1.saturating_add(r.2);
+            } else {
+                entry.0 = entry.0.saturating_add(r.2);
+            }
+        }
+    }
+    counts
+}
+
+/// Builds a canonical `ItemRef` association targeting `target_item` (`responds_to`).
+fn build_item_ref_from_item(target_item: &Item, default_author_id: &str) -> Result<Item, String> {
+    let entries = extract_assoc_entries(target_item)
+        .ok_or_else(|| "Target item must be an association with an identity.".to_string())?;
+    let target_id = mapper::canonical_target_id_for_entries(&entries)
+        .ok_or_else(|| "Target item does not have a canonical ID.".to_string())?;
+
+    let mut inner_entries = entries.clone();
+    let mut outer_author = entries
+        .get("author_id")
+        .or_else(|| entries.get("author"))
+        .and_then(item_as_str);
+    let t_outer = entries
+        .get("type")
+        .and_then(item_as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    if matches!(t_outer.as_str(), "message" | "chatmessage") {
+        if let Some(c) = entries
+            .get("content")
+            .or_else(|| entries.get("payload"))
+            .or_else(|| entries.get("text"))
+        {
+            if let Some(ce) = extract_assoc_entries(c) {
+                if ce.contains_key("id") || ce.contains_key("doc_id") || ce.contains_key("audio_id") {
+                    inner_entries = ce;
+                }
+            }
+        }
+    }
+
+    let target_type = inner_entries
+        .get("type")
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Item".to_string());
+    let stream_id = inner_entries
+        .get("doc_stream_id")
+        .or_else(|| inner_entries.get("blob_stream_id"))
+        .or_else(|| inner_entries.get("stream_id"))
+        .and_then(mapper::resolve_stream_id_field);
+    let author_id = inner_entries
+        .get("author_id")
+        .or_else(|| inner_entries.get("author"))
+        .and_then(item_as_str)
+        .or(outer_author.take())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_author_id.to_string());
+    let title = inner_entries
+        .get("title")
+        .or_else(|| inner_entries.get("caption"))
+        .or_else(|| inner_entries.get("name"))
+        .or_else(|| inner_entries.get("summary"))
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            entries
+                .get("content")
+                .or_else(|| entries.get("text"))
+                .and_then(item_as_str)
+                .map(|s| s.chars().take(72).collect())
+        })
+        .unwrap_or_else(|| format!("{target_type} {target_id}"));
+    let excerpt: String = title.chars().take(72).collect();
+
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("type"), fit!("ItemRef")),
+        (fit!("target_id"), target_id.fit()),
+        (fit!("target_type"), target_type.fit()),
+        (fit!("author_id"), author_id.fit()),
+        (fit!("title"), title.fit()),
+        (fit!("excerpt"), excerpt.fit()),
+    ];
+    if let Some(sid) = stream_id {
+        pairs.push((fit!("stream_id"), sid.fit()));
+    }
+    Ok(assoc::Association::derive_iter(pairs).fit())
+}
+
+/// Extracts `responds_to` and `cites` edge associations from any domain or `Message` item so they
+/// travel inside the sender's Merkle stream into `current_edges`.
+fn extract_relation_edges_from_item(item: &Item) -> Vec<Item> {
+    let mut out = Vec::new();
+    let Some(entries) = extract_assoc_entries(item) else {
+        return out;
+    };
+    let Some(canon_src) = mapper::canonical_target_id_for_entries(&entries) else {
+        return out;
+    };
+    let outer_id = entries.get("id").and_then(item_as_str).unwrap_or_else(|| canon_src.clone());
+
+    let mut push_edge = |src_id: &str, rel: &str, dst_id: &str| {
+        if src_id.is_empty() || dst_id.is_empty() || src_id == dst_id {
+            return;
+        }
+        let eid = format!("{rel}:{src_id}:{dst_id}");
+        let edge_item = assoc::Association::derive_iter([
+            (fit!("edge_id"), eid.fit()),
+            (fit!("source"), src_id.to_string().fit()),
+            (fit!("relation"), rel.to_string().fit()),
+            (fit!("target"), dst_id.to_string().fit()),
+        ])
+        .fit();
+        out.push(edge_item);
+    };
+
+    if let Some(r_item) = entries.get("responds_to").or_else(|| entries.get("reply_to")) {
+        if let Some(re) = extract_assoc_entries(r_item) {
+            if let Some(tid) = re
+                .get("target_id")
+                .or_else(|| re.get("id"))
+                .and_then(item_as_str)
+            {
+                push_edge(&outer_id, "responds_to", &tid);
+            }
+        }
+    }
+
+    let collect_citations = |e: &BTreeMap<String, Item>, src: &str, push: &mut dyn FnMut(&str, &str, &str)| {
+        if let Some(Item::List(cites)) = e.get("citations") {
+            for c in cites.iter() {
+                if let Some(tid) = item_as_str(c).or_else(|| {
+                    extract_assoc_entries(c).and_then(|ce| {
+                        ce.get("target_id")
+                            .or_else(|| ce.get("id"))
+                            .and_then(item_as_str)
+                    })
+                }) {
+                    push(src, "cites", &tid);
+                }
+            }
+        }
+    };
+    collect_citations(&entries, &canon_src, &mut push_edge);
+
+    if let Some(inner) = entries.get("content").or_else(|| entries.get("payload")) {
+        if let Some(ie) = extract_assoc_entries(inner) {
+            if entries.get("responds_to").or_else(|| entries.get("reply_to")).is_none() {
+                if let Some(r_item) = ie.get("responds_to").or_else(|| ie.get("reply_to")) {
+                    if let Some(re) = extract_assoc_entries(r_item) {
+                        if let Some(tid) = re
+                            .get("target_id")
+                            .or_else(|| re.get("id"))
+                            .and_then(item_as_str)
+                        {
+                            push_edge(&outer_id, "responds_to", &tid);
+                        }
+                    }
+                }
+            }
+            collect_citations(&ie, &canon_src, &mut push_edge);
+        }
+    }
+    out
+}
+
+fn with_relation_edges(msg_item: Item) -> Vec<Item> {
+    let edges = extract_relation_edges_from_item(&msg_item);
+    let mut items = Vec::with_capacity(1 + edges.len());
+    items.push(msg_item);
+    items.extend(edges);
+    items
+}
+
+/// Queries `current_edges` (plus loaded weave items as fallback) for all items responding to
+/// (`responds_to`/`replies_to`) or citing (`cites`) `target_id`.
+fn query_item_relations(
+    db_path: &Path,
+    target_id: &str,
+    fallback_weaves: &HashMap<String, WeaveInstance>,
+) -> (Vec<Item>, Vec<Item>) {
+    let mut response_ids: Vec<String> = Vec::new();
+    let mut cite_ids: Vec<String> = Vec::new();
+
+    if let Ok(shared) = kcats_db::open_shared_store(db_path) {
+        if let Ok(store) = shared.lock() {
+            if let Ok(mut stmt) = store.connection().prepare(
+                "SELECT relation, source_id FROM current_edges \
+                 WHERE target_id = ?1 AND relation IN ('responds_to', 'replies_to', 'cites') \
+                 ORDER BY timestamp ASC, id ASC",
+            ) {
+                if let Ok(rows) = stmt.query_map([target_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                }) {
+                    for (rel, src) in rows.flatten() {
+                        if rel == "cites" {
+                            if !cite_ids.contains(&src) {
+                                cite_ids.push(src);
+                            }
+                        } else if !response_ids.contains(&src) {
+                            response_ids.push(src);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let resolve_source = |src_id: &str| -> Option<Item> {
+        if let Some(found) = mapper::lookup_item_in_store(db_path, src_id) {
+            return Some(found);
+        }
+        for w in fallback_weaves.values() {
+            for rec in &w.items {
+                if rec.id == src_id
+                    || mapper::canonical_target_id_for_item(&rec.item).as_deref() == Some(src_id)
+                {
+                    return Some(rec.item.clone());
+                }
+            }
+        }
+        None
+    };
+
+    let responses: Vec<Item> = response_ids
+        .iter()
+        .filter_map(|sid| resolve_source(sid))
+        .collect();
+    let cited_by: Vec<Item> = cite_ids
+        .iter()
+        .filter_map(|sid| resolve_source(sid))
+        .collect();
+    (responses, cited_by)
+}
+
 /// Builds the authoritative local `author_id -> display_name` map:
 /// synced `SubverseIdentity` profiles -> `"anon"` -> local contacts (petname) -> own persona.
 fn build_known_author_names(
@@ -1598,7 +1862,7 @@ fn build_notify_dictionary(base_env: &Environment) -> Dictionary {
         stream-sync stream-unlock stream-watch timer vault \
         local-peer new-stream new-weave view-stream weave-pipe join-room \
         introduce link-identity send-to bg jobs stop notify-when reset-notify \
-        notify-policy notify-default";
+        notify-policy notify-default respond-to cite responses cited-by";
     let prog = format!(
         "dictionary [words] [[{revoked}] [resolve 🎁 unassign] 🪜 ▶️] update \
          \"{escaped}\" encode inscribe 🔀 🎁 [1️⃣ 🔗] 🎒 [modules] 🔀 update"
@@ -2271,14 +2535,15 @@ fn make_gradient_png(w: u32, h: u32, r0: u8, g0: u8, b0: u8) -> Vec<u8> {
 
 /// Creates a granular encrypted stream on `peer_assoc`, puts `items` into it, and returns
 /// `(stream_pipe, stream_id_str, pubkey_bytes_32, key_bytes_32_opt)`.
-fn create_populated_stream(
+fn create_populated_substream(
     peer_assoc: &Item,
-    share_dht: bool,
+    share_p2p: bool,
+    provide_dht: bool,
     items: &[Item],
 ) -> Result<(Item, String, Vec<u8>, Option<Vec<u8>>), String> {
     let opts = assoc::Association::derive_iter([
-        (fit!("share"), share_dht.fit()),
-        (fit!("provide"), share_dht.fit()),
+        (fit!("share"), share_p2p.fit()),
+        (fit!("provide"), provide_dht.fit()),
     ])
     .fit();
 
@@ -2313,6 +2578,15 @@ fn create_populated_stream(
     Ok((pipe_item, sid, pubkey, key))
 }
 
+/// Creates a granular encrypted stream on `peer_assoc` (with DHT provider enabled when `share_dht` is true).
+fn create_populated_stream(
+    peer_assoc: &Item,
+    share_dht: bool,
+    items: &[Item],
+) -> Result<(Item, String, Vec<u8>, Option<Vec<u8>>), String> {
+    create_populated_substream(peer_assoc, share_dht, share_dht, items)
+}
+
 fn build_image_and_blob_stream(
     peer_assoc: &Item,
     local_index_pipe: Option<&Item>,
@@ -2341,7 +2615,7 @@ fn build_image_and_blob_stream(
     .fit();
 
     let (_blob_pipe, blob_sid, blob_pk, blob_key_opt) =
-        create_populated_stream(peer_assoc, true, &[blob_record])?;
+        create_populated_substream(peer_assoc, true, false, &[blob_record])?;
 
     let fmt_str = mime_type
         .split('/')
@@ -2383,10 +2657,99 @@ fn build_image_and_blob_stream(
     Ok(img_item)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_audio_and_blob_stream(
+    peer_assoc: &Item,
+    local_index_pipe: Option<&Item>,
+    title: &str,
+    author: &str,
+    author_id: &str,
+    mime_type: &str,
+    duration_ms: u64,
+    waveform: &[u8],
+    reshare: bool,
+    audio_bytes: Vec<u8>,
+) -> Result<Item, String> {
+    let sha_hex = hex::encode(Sha256::digest(&audio_bytes));
+    let short_sha = &sha_hex[..12];
+    let byte_len = audio_bytes.len() as i64;
+
+    let blob_record = assoc::Association::derive_iter([
+        (fit!("type"), fit!("Blob")),
+        (fit!("id"), format!("blob_{short_sha}").fit()),
+        (fit!("sha256"), sha_hex.clone().fit()),
+        (fit!("mime_type"), mime_type.to_string().fit()),
+        (fit!("byte_size"), Item::Int(byte_len)),
+        (fit!("data"), audio_bytes.fit()),
+    ])
+    .fit();
+
+    let (_blob_pipe, blob_sid, blob_pk, blob_key_opt) =
+        create_populated_substream(peer_assoc, true, false, &[blob_record])?;
+
+    let wf_items: Vec<Item> = waveform
+        .iter()
+        .map(|&v| Item::Int(v as i64))
+        .collect();
+
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("type"), fit!("Audio")),
+        (fit!("id"), format!("audio_{short_sha}").fit()),
+        (fit!("title"), title.to_string().fit()),
+        (fit!("mime_type"), mime_type.to_string().fit()),
+        (fit!("duration_ms"), Item::Int(duration_ms as i64)),
+        (fit!("duration_secs"), Item::Int((duration_ms / 1000) as i64)),
+        (fit!("waveform"), List::derive_iter(wf_items).fit()),
+        (fit!("byte_size"), Item::Int(byte_len)),
+        (fit!("sha256"), sha_hex.fit()),
+        (fit!("author"), author.to_string().fit()),
+        (fit!("author_id"), author_id.to_string().fit()),
+        (fit!("blob_stream_id"), blob_sid.fit()),
+        (fit!("blob_pubkey"), blob_pk.fit()),
+        (fit!("reshare?"), reshare.fit()),
+    ];
+    if reshare {
+        if let Some(k) = blob_key_opt {
+            pairs.push((fit!("blob_key"), k.fit()));
+        }
+    }
+
+    let audio_item: Item = assoc::Association::derive_iter(pairs).fit();
+
+    if let Some(Item::StreamIn(idx_pipe)) = local_index_pipe {
+        let _ = block_on_tokio(idx_pipe.put(audio_item.clone()).into_future());
+    }
+
+    Ok(audio_item)
+}
+
+fn strip_private_keys_if_no_reshare(item: &Item) -> Item {
+    let Some(entries) = extract_assoc_entries(item) else {
+        return item.clone();
+    };
+    let allow = entries.get("reshare?").map(mapper::item_as_bool).unwrap_or(true);
+    if allow {
+        return normalize_wire_item(item.clone());
+    }
+    let pairs: Vec<(assoc::KeyItem, Item)> = entries
+        .into_iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "blob_key" | "doc_key" | "contact_key" | "key"))
+        .map(|(k, v)| (key_item_from_str(&k), v))
+        .collect();
+    normalize_wire_item(assoc::Association::derive_iter(pairs).fit())
+}
+
 fn is_crypto_bytes_key(k: &str) -> bool {
     matches!(
         k,
-        "blob_pubkey" | "blob_key" | "contact_pubkey" | "contact_key" | "pubkey" | "key"
+        "blob_pubkey"
+            | "blob_key"
+            | "doc_pubkey"
+            | "doc_key"
+            | "contact_pubkey"
+            | "contact_key"
+            | "pubkey"
+            | "key"
     )
 }
 
@@ -5881,6 +6244,961 @@ impl SubverseNode {
         }
     }
 
+    /// Desktop/Mobile rich viewer: creates a Markdown `Document` sealed inside a per-document sub-stream
+    /// (`share: true, provide: false`) + indexes its `cites` edges in `GraphStore`, and pushes the lightweight
+    /// `Document` capability association onto `ToS`.
+    pub fn create_document_to_stack(
+        &self,
+        title: String,
+        summary: String,
+        markdown_body: String,
+    ) -> EvalOutcome {
+        let clean_title = title.trim().to_string();
+        if clean_title.is_empty() {
+            let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("Document title cannot be empty.".to_string()),
+                stack_depth: depth,
+            };
+        }
+        let body = markdown_body.trim_end().to_string();
+        let (media_refs, citation_refs) = markdown_doc::extract_subverse_refs_from_markdown(&body);
+        let auto_summary = if summary.trim().is_empty() {
+            markdown_doc::summarize_markdown_excerpt(&body, 180)
+        } else {
+            summary.trim().to_string()
+        };
+        let read_mins = markdown_doc::estimate_reading_time_mins(&body) as i64;
+        let published_at_ms = now_epoch_ms();
+
+        let keys = self.keys_snapshot();
+        let (peer_assoc, media_pipe, author_id, author_label, attachments, citations, hero_image, vault_writes) = {
+            let mut guard = self.inner.lock().unwrap();
+            let mut vault_writes = Vec::new();
+            if keys.provisioned && !guard.recorded_vault_roles.contains("media") {
+                if let Some(mcap) = guard.role_caps.get("media").cloned() {
+                    guard.recorded_vault_roles.insert("media".to_string());
+                    vault_writes.push((
+                        keys.vault_cap.clone(),
+                        vec![build_vault_stream_item("media", &mcap)],
+                    ));
+                }
+            }
+            let author_id = keys.root_address.clone();
+            let author_label = if !guard.public_identity.display_name.trim().is_empty()
+                && guard.public_identity.display_name != guard.device_name
+            {
+                guard.public_identity.display_name.clone()
+            } else if !author_id.is_empty() {
+                author_id.clone()
+            } else {
+                guard.public_identity.display_name.clone()
+            };
+
+            let stack_vec = stack_to_vec(&guard.env);
+            let resolve_ref = |target_ref: &str| -> Option<Item> {
+                let matches = |it: &Item| -> bool {
+                    let Some(e) = extract_assoc_entries(it) else {
+                        return false;
+                    };
+                    let id_ok = e
+                        .get("id")
+                        .or_else(|| e.get("doc_id"))
+                        .or_else(|| e.get("audio_id"))
+                        .and_then(item_as_str)
+                        .is_some_and(|s| s == target_ref);
+                    let sid_ok = e
+                        .get("blob_stream_id")
+                        .or_else(|| e.get("doc_stream_id"))
+                        .or_else(|| e.get("stream_id"))
+                        .and_then(mapper::resolve_stream_id_field)
+                        .is_some_and(|s| s == target_ref);
+                    id_ok || sid_ok
+                };
+                if let Some(found) = stack_vec.iter().find(|it| matches(it)) {
+                    return Some(strip_private_keys_if_no_reshare(found));
+                }
+                if let Some(found) = guard.handles.values().find(|it| matches(it)) {
+                    return Some(strip_private_keys_if_no_reshare(found));
+                }
+                mapper::lookup_item_in_store(&self.db_path, target_ref)
+                    .map(|it| strip_private_keys_if_no_reshare(&it))
+            };
+
+            let mut attachments = Vec::new();
+            let mut hero_image = None;
+            for r in &media_refs {
+                if let Some(item) = resolve_ref(r) {
+                    if hero_image.is_none()
+                        && extract_assoc_entries(&item)
+                            .and_then(|e| e.get("type").and_then(item_as_str))
+                            .is_some_and(|t| {
+                                t.eq_ignore_ascii_case("image") || t.eq_ignore_ascii_case("photo")
+                            })
+                    {
+                        hero_image = Some(item.clone());
+                    }
+                    attachments.push(item);
+                }
+            }
+
+            let mut citations: Vec<Item> = Vec::new();
+            for c in &citation_refs {
+                if let Some(item) = resolve_ref(c) {
+                    if let Ok(ref_item) = build_item_ref_from_item(&item, &author_id) {
+                        citations.push(ref_item);
+                    } else {
+                        citations.push(c.clone().fit());
+                    }
+                } else {
+                    let fallback_ref = assoc::Association::derive_iter([
+                        (fit!("type"), fit!("ItemRef")),
+                        (fit!("target_id"), c.clone().fit()),
+                        (fit!("title"), c.clone().fit()),
+                    ])
+                    .fit();
+                    citations.push(fallback_ref);
+                }
+            }
+
+            (
+                guard.peer_assoc.clone(),
+                guard.media_index_pipe.clone(),
+                author_id,
+                author_label,
+                attachments,
+                citations,
+                hero_image,
+                vault_writes,
+            )
+        };
+        flush_pending_writes_sync(&peer_assoc, vault_writes);
+
+        let doc_hash = hex::encode(Sha256::digest(
+            format!("{author_id}:{published_at_ms}:{clean_title}:{body}").as_bytes(),
+        ));
+        let doc_id = format!("doc_{}", &doc_hash[..16]);
+
+        let stream_meta = assoc::Association::derive_iter([
+            (fit!("type"), fit!("StreamMeta")),
+            (fit!("kind"), fit!("document")),
+            (fit!("id"), doc_id.clone().fit()),
+            (fit!("title"), clean_title.clone().fit()),
+            (fit!("author_id"), author_id.clone().fit()),
+        ])
+        .fit();
+
+        let mut inner_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("type"), fit!("Document")),
+            (fit!("id"), doc_id.clone().fit()),
+            (fit!("title"), clean_title.clone().fit()),
+            (fit!("summary"), auto_summary.clone().fit()),
+            (fit!("format"), fit!("markdown")),
+            (fit!("body"), body.fit()),
+            (fit!("author_id"), author_id.clone().fit()),
+            (fit!("author"), author_label.clone().fit()),
+            (fit!("published_at"), Item::Int(published_at_ms)),
+            (fit!("reading_time_mins"), Item::Int(read_mins)),
+            (fit!("attachments"), List::derive_iter(attachments.clone()).fit()),
+            (fit!("citations"), List::derive_iter(citations.clone()).fit()),
+        ];
+        if let Some(ref hero) = hero_image {
+            inner_pairs.push((fit!("hero_image"), hero.clone()));
+        }
+        let inner_doc = assoc::Association::derive_iter(inner_pairs).fit();
+
+        let mut cites_edges: Vec<Item> = Vec::with_capacity(citation_refs.len());
+        for c in &citation_refs {
+            if c.is_empty() || c == &doc_id {
+                continue;
+            }
+            cites_edges.push(
+                assoc::Association::derive_iter([
+                    (fit!("edge_id"), format!("cites:{doc_id}:{c}").fit()),
+                    (fit!("source"), doc_id.clone().fit()),
+                    (fit!("relation"), fit!("cites")),
+                    (fit!("target"), c.clone().fit()),
+                ])
+                .fit(),
+            );
+        }
+
+        let mut substream_events = Vec::with_capacity(2 + cites_edges.len());
+        substream_events.push(stream_meta);
+        substream_events.push(inner_doc);
+        substream_events.extend(cites_edges.clone());
+
+        let (_doc_pipe, doc_sid, doc_pk, doc_key_opt) =
+            match create_populated_substream(&peer_assoc, true, false, &substream_events) {
+                Ok(ok) => ok,
+                Err(msg) => {
+                    let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(msg),
+                        stack_depth: depth,
+                    };
+                }
+            };
+
+        let mut outer_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("type"), fit!("Document")),
+            (fit!("id"), doc_id.fit()),
+            (fit!("title"), clean_title.clone().fit()),
+            (fit!("summary"), auto_summary.fit()),
+            (fit!("format"), fit!("markdown")),
+            (fit!("author_id"), author_id.fit()),
+            (fit!("author"), author_label.fit()),
+            (fit!("published_at"), Item::Int(published_at_ms)),
+            (fit!("reading_time_mins"), Item::Int(read_mins)),
+            (fit!("doc_stream_id"), doc_sid.fit()),
+            (fit!("doc_pubkey"), doc_pk.fit()),
+            (fit!("reshare?"), true.fit()),
+            (fit!("citations"), List::derive_iter(citations).fit()),
+        ];
+        if let Some(k) = doc_key_opt {
+            outer_pairs.push((fit!("doc_key"), k.fit()));
+        }
+        if let Some(hero) = hero_image {
+            outer_pairs.push((fit!("hero_image"), hero));
+        }
+        let outer_doc: Item = assoc::Association::derive_iter(outer_pairs).fit();
+
+        if let Some(Item::StreamIn(idx_pipe)) = media_pipe {
+            let _ = block_on_tokio(async {
+                let _ = idx_pipe.put(outer_doc.clone()).into_future().await;
+                for edge in &cites_edges {
+                    let _ = idx_pipe.put(edge.clone()).into_future().await;
+                }
+            });
+        }
+
+        let depth = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.env.stack.push_front(outer_doc);
+            guard.history.push(HistoryEntry {
+                action_label: format!("Created Document '{clean_title}' -> Stack"),
+                kcats_source: format!(";; Document \"{clean_title}\""),
+            });
+            guard.env.stack.len() as u32
+        };
+        self.host.on_event(NodeEvent::StackChanged { depth });
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    /// Lazily syncs a per-document sub-stream (and its embedded media sub-streams) into local `GraphStore`
+    /// when a user opens a remote `Document` card.
+    pub fn ensure_document_synced(&self, doc_handle_or_stream_id: String) -> bool {
+        let (peer_assoc, raw_opt) = {
+            let guard = self.inner.lock().unwrap();
+            (
+                guard.peer_assoc.clone(),
+                guard.handles.get(&doc_handle_or_stream_id).cloned(),
+            )
+        };
+        let target_item = raw_opt
+            .or_else(|| mapper::lookup_item_in_store(&self.db_path, &doc_handle_or_stream_id));
+        let Some(item) = target_item else {
+            return false;
+        };
+        let Some(entries) = extract_assoc_entries(&item) else {
+            return false;
+        };
+        let Some(doc_sid) = entries
+            .get("doc_stream_id")
+            .or_else(|| entries.get("stream_id"))
+            .and_then(mapper::resolve_stream_id_field)
+        else {
+            return true;
+        };
+        let Some(doc_pk) = entries
+            .get("doc_pubkey")
+            .or_else(|| entries.get("pubkey"))
+            .and_then(mapper::resolve_bytes_32_field)
+        else {
+            return read_stream_with_frontier(&self.db_path, &doc_sid).1 > 0;
+        };
+        let doc_key = entries
+            .get("doc_key")
+            .or_else(|| entries.get("key"))
+            .and_then(mapper::resolve_bytes_32_field);
+
+        let db_path = self.db_path.clone();
+        block_on_tokio(async move {
+            sync_capability_with_retry(&peer_assoc, &db_path, doc_sid.clone(), doc_pk, None, doc_key, true)
+                .await;
+            let items = if let Ok(shared) = kcats_db::open_shared_store(&db_path) {
+                shared
+                    .lock()
+                    .map(|g| kcats_db::read_stream_items_from_store(&g, &doc_sid))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            for sub in items {
+                sync_referenced_streams_recursively(&peer_assoc, &db_path, &sub, 0).await;
+            }
+            read_stream_with_frontier(&db_path, &doc_sid).1 > 0
+        })
+    }
+
+    /// Encodes captured mono `i16` PCM audio into pure-Rust FLAC (`16 kHz mono`) and ingests it
+    /// as an encrypted `Audio` sub-stream straight onto `ToS`.
+    pub fn ingest_voice_note_pcm(
+        &self,
+        title: String,
+        sample_rate: u32,
+        samples_i16: Vec<i16>,
+    ) -> EvalOutcome {
+        let clean_title = if title.trim().is_empty() {
+            "Voice Note".to_string()
+        } else {
+            title.trim().to_string()
+        };
+        match audio::encode_mono_i16_to_flac(&samples_i16, sample_rate) {
+            Ok((flac_bytes, waveform, duration_ms)) => self.ingest_audio_blob(
+                clean_title,
+                "audio/flac".to_string(),
+                duration_ms,
+                waveform,
+                flac_bytes,
+            ),
+            Err(msg) => {
+                let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                }
+            }
+        }
+    }
+
+    /// Seals encoded audio bytes into a granular `Blob` sub-stream (`share: true, provide: false`)
+    /// and pushes the compact `Audio` capability association onto `ToS`.
+    pub fn ingest_audio_blob(
+        &self,
+        title: String,
+        mime_type: String,
+        duration_ms: u64,
+        waveform: Vec<u8>,
+        audio_bytes: Vec<u8>,
+    ) -> EvalOutcome {
+        let clean_title = if title.trim().is_empty() {
+            "Voice Note".to_string()
+        } else {
+            title.trim().to_string()
+        };
+        let keys = self.keys_snapshot();
+        let (peer_assoc, media_pipe, author_label, author_id, vault_writes) = {
+            let mut guard = self.inner.lock().unwrap();
+            let mut vault_writes = Vec::new();
+            if keys.provisioned && !guard.recorded_vault_roles.contains("media") {
+                if let Some(mcap) = guard.role_caps.get("media").cloned() {
+                    guard.recorded_vault_roles.insert("media".to_string());
+                    vault_writes.push((
+                        keys.vault_cap.clone(),
+                        vec![build_vault_stream_item("media", &mcap)],
+                    ));
+                }
+            }
+            let author_id = keys.root_address.clone();
+            let author_label = if !guard.public_identity.display_name.trim().is_empty()
+                && guard.public_identity.display_name != guard.device_name
+            {
+                guard.public_identity.display_name.clone()
+            } else if !author_id.is_empty() {
+                author_id.clone()
+            } else {
+                guard.public_identity.display_name.clone()
+            };
+            (
+                guard.peer_assoc.clone(),
+                guard.media_index_pipe.clone(),
+                author_label,
+                author_id,
+                vault_writes,
+            )
+        };
+        flush_pending_writes_sync(&peer_assoc, vault_writes);
+
+        match build_audio_and_blob_stream(
+            &peer_assoc,
+            media_pipe.as_ref(),
+            &clean_title,
+            &author_label,
+            &author_id,
+            &mime_type,
+            duration_ms,
+            &waveform,
+            true,
+            audio_bytes,
+        ) {
+            Ok(audio_item) => {
+                let depth = {
+                    let mut guard = self.inner.lock().unwrap();
+                    guard.env.stack.push_front(audio_item);
+                    guard.history.push(HistoryEntry {
+                        action_label: format!("Recorded Voice Note '{clean_title}' -> Stack"),
+                        kcats_source: format!(";; Voice Note ({clean_title})"),
+                    });
+                    guard.env.stack.len() as u32
+                };
+                self.host.on_event(NodeEvent::StackChanged { depth });
+                EvalOutcome {
+                    ok: true,
+                    error_message: None,
+                    stack_depth: depth,
+                }
+            }
+            Err(msg) => {
+                let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                }
+            }
+        }
+    }
+
+    /// Reads raw decrypted audio bytes on demand from local `GraphStore` (syncing missing `blob_stream_id`
+    /// if a capability key is available).
+    pub fn read_audio_bytes(&self, item_handle: String) -> Option<Vec<u8>> {
+        let (peer_assoc, raw_opt) = {
+            let guard = self.inner.lock().unwrap();
+            (guard.peer_assoc.clone(), guard.handles.get(&item_handle).cloned())
+        };
+        let target = raw_opt
+            .or_else(|| mapper::lookup_item_in_store(&self.db_path, &item_handle))?;
+        let entries = extract_assoc_entries(&target)?;
+        if let Some(bytes) = mapper::resolve_blob_bytes(&self.db_path, &entries) {
+            return Some(bytes);
+        }
+        if let (Some(blob_sid), Some(blob_pk)) = (
+            entries
+                .get("blob_stream_id")
+                .or_else(|| entries.get("stream_id"))
+                .and_then(mapper::resolve_stream_id_field),
+            entries
+                .get("blob_pubkey")
+                .and_then(mapper::resolve_bytes_32_field),
+        ) {
+            let blob_key = entries
+                .get("blob_key")
+                .and_then(mapper::resolve_bytes_32_field);
+            let db_path = self.db_path.clone();
+            block_on_tokio(sync_capability_with_retry(
+                &peer_assoc,
+                &db_path,
+                blob_sid,
+                blob_pk,
+                None,
+                blob_key,
+                true,
+            ));
+            return mapper::resolve_blob_bytes(&self.db_path, &entries);
+        }
+        None
+    }
+
+    /// Computes ranked destination choices when responding (`responds_to`) to an item card or stack slot.
+    pub fn response_targets_for_handle(
+        &self,
+        item_handle: String,
+        active_weave_id: Option<String>,
+    ) -> Vec<ResponseTargetOption> {
+        let db_names = load_subverse_identity_names(&self.db_path);
+        let guard = self.inner.lock().unwrap();
+        let keys = self.keys_snapshot();
+        let author_names = build_known_author_names(db_names, &guard);
+        let mut opts: Vec<ResponseTargetOption> = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut push_opt = |kind: &str, target_id: String, label: String| {
+            if seen.insert((kind.to_string(), target_id.clone())) {
+                opts.push(ResponseTargetOption {
+                    kind: kind.to_string(),
+                    target_id,
+                    label,
+                });
+            }
+        };
+
+        // 1. Active writable weave (not workspace)
+        if let Some(ref wid) = active_weave_id {
+            if wid != "workspace" {
+                if let Some(w) = guard.weaves.get(wid) {
+                    if w.summary.has_local_input {
+                        push_opt("weave", wid.clone(), format!("Current Weave · {}", w.summary.title));
+                    }
+                }
+            }
+        }
+
+        // Inspect target item to find optional attached `discussion_room` and `author_id`
+        let target_entries = guard
+            .handles
+            .get(&item_handle)
+            .and_then(extract_assoc_entries)
+            .or_else(|| {
+                mapper::lookup_item_in_store(&self.db_path, &item_handle)
+                    .and_then(|it| extract_assoc_entries(&it))
+            });
+
+        if let Some(ref te) = target_entries {
+            if let Some(sid) = te
+                .get("doc_stream_id")
+                .or_else(|| te.get("stream_id"))
+                .and_then(mapper::resolve_stream_id_field)
+            {
+                if let Some(room) = kcats_db::open_shared_store(&self.db_path)
+                    .ok()
+                    .and_then(|s| {
+                        s.lock()
+                            .ok()
+                            .and_then(|g| kcats_db::read_first_stream_item(&g, &sid))
+                    })
+                    .and_then(|meta| extract_assoc_entries(&meta))
+                    .and_then(|me| me.get("discussion_room").and_then(item_as_str))
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    push_opt("room", room.clone(), format!("Discussion Room · #{room}"));
+                }
+            }
+
+            if let Some(author_id) = te
+                .get("author_id")
+                .or_else(|| te.get("author"))
+                .and_then(item_as_str)
+                .filter(|s| !s.is_empty() && s != "anon" && *s != keys.root_address)
+            {
+                if guard.contacts.contains_key(&author_id)
+                    || guard
+                        .weaves
+                        .values()
+                        .any(|w| w.peer_root.as_deref() == Some(author_id.as_str()))
+                {
+                    let name = author_names
+                        .get(&author_id)
+                        .cloned()
+                        .unwrap_or_else(|| author_id[..author_id.len().min(12)].to_string());
+                    push_opt("dm", author_id, format!("DM Author · {name}"));
+                }
+            }
+        }
+
+        // 4. Writable StreamIn pipes currently on the Stack
+        for (idx, it) in stack_to_vec(&guard.env).iter().enumerate() {
+            if let Item::StreamIn(_) = it {
+                let pill = mapper::summarize_stack_item(&self.db_path, idx as u32, it, &guard.handoff_labels);
+                push_opt(
+                    "stack_stream",
+                    idx.to_string(),
+                    format!("Stack #{} · Stream ({})", idx, pill.summary),
+                );
+            }
+        }
+
+        // 5. Other writable weaves
+        for wid in &guard.weave_order {
+            if wid == "workspace" {
+                continue;
+            }
+            if let Some(w) = guard.weaves.get(wid) {
+                if w.summary.has_local_input {
+                    push_opt("weave", wid.clone(), format!("Weave · {}", w.summary.title));
+                }
+            }
+        }
+
+        // 6. Push to Personal Stack (ToS)
+        push_opt("stack", "workspace".to_string(), "Push onto Stack (ToS)".to_string());
+        opts
+    }
+
+    /// Publishes a text or stack-slot (`Audio`/`Document`/etc.) response carrying `responds_to`
+    /// to the chosen destination (`weave`, `room`, `dm`, `stack_stream`, or `stack`).
+    pub fn send_response(
+        &self,
+        target_handle: String,
+        dest_kind: String,
+        dest_id: String,
+        text: String,
+        stack_slot: Option<u32>,
+    ) -> EvalOutcome {
+        let keys = self.keys_snapshot();
+        enum RespDelivery {
+            None,
+            DirectToCustomWeave(flume::Sender<Item>, Item),
+            StreamWrite(Item, StreamWriteCap, Vec<Item>),
+            PutToStreamPipe(Item, Vec<Item>),
+            LocalOnly(String),
+        }
+
+        let mut delivery = RespDelivery::None;
+        let (ok, error_message, depth, touched_wid) = {
+            let mut guard = self.inner.lock().unwrap();
+            let peer_assoc = guard.peer_assoc.clone();
+            let target_item_opt = guard
+                .handles
+                .get(&target_handle)
+                .cloned()
+                .or_else(|| mapper::lookup_item_in_store(&self.db_path, &target_handle));
+            let Some(target_item) = target_item_opt else {
+                let d = guard.env.stack.len() as u32;
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some("Target item is no longer available.".to_string()),
+                    stack_depth: d,
+                };
+            };
+            let item_ref = match build_item_ref_from_item(&target_item, &keys.root_address) {
+                Ok(r) => r,
+                Err(e) => {
+                    let d = guard.env.stack.len() as u32;
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(e),
+                        stack_depth: d,
+                    };
+                }
+            };
+
+            let for_weave = matches!(dest_kind.as_str(), "weave" | "room" | "dm");
+            let author_id = keys.root_address.clone();
+            let author_label = guard.public_identity.display_name.clone();
+            let now_ms = now_epoch_ms();
+
+            let payload_res: Result<(Item, Option<usize>), String> = if let Some(slot) = stack_slot {
+                let idx = slot as usize;
+                let vec = stack_to_vec(&guard.env);
+                if idx >= vec.len() {
+                    Err("Selected response stack slot is invalid.".to_string())
+                } else {
+                    let raw = vec[idx].clone();
+                    match serialize_for_conversation(raw) {
+                        Err(e) => Err(e),
+                        Ok(wire) if !axiom::is_truthy(&wire) => {
+                            Err("Empty stack value cannot be sent as a response.".to_string())
+                        }
+                        Ok(wire) => {
+                            let with_ref = match extract_assoc_entries(&wire) {
+                                Some(entries) => {
+                                    let mut pairs: Vec<(assoc::KeyItem, Item)> = entries
+                                        .into_iter()
+                                        .filter(|(k, _)| k != "responds_to" && k != "reply_to")
+                                        .map(|(k, v)| (key_item_from_str(&k), v))
+                                        .collect();
+                                    pairs.push((fit!("responds_to"), item_ref.clone()));
+                                    assoc::Association::derive_iter(pairs).fit()
+                                }
+                                None => {
+                                    let mut rand_id = [0u8; 8];
+                                    let _ = getrandom::getrandom(&mut rand_id);
+                                    let cid = format!("resp_{}", hex::encode(rand_id));
+                                    assoc::Association::derive_iter([
+                                        (fit!("type"), fit!("Comment")),
+                                        (fit!("id"), cid.fit()),
+                                        (fit!("author_id"), author_id.clone().fit()),
+                                        (fit!("author"), author_label.clone().fit()),
+                                        (fit!("sent_at"), Item::Int(now_ms)),
+                                        (fit!("content"), wire),
+                                        (fit!("responds_to"), item_ref.clone()),
+                                    ])
+                                    .fit()
+                                }
+                            };
+                            Ok((with_ref, Some(idx)))
+                        }
+                    }
+                }
+            } else {
+                let clean = text.trim().to_string();
+                if clean.is_empty() {
+                    Err("Enter a response message or attach a stack item.".to_string())
+                } else if for_weave {
+                    Ok((
+                        assoc::Association::derive_iter([
+                            (fit!("type"), fit!("ReplyText")),
+                            (fit!("text"), clean.fit()),
+                            (fit!("responds_to"), item_ref.clone()),
+                        ])
+                        .fit(),
+                        None,
+                    ))
+                } else {
+                    let mut rand_id = [0u8; 8];
+                    let _ = getrandom::getrandom(&mut rand_id);
+                    let cid = format!("resp_{}", hex::encode(rand_id));
+                    Ok((
+                        assoc::Association::derive_iter([
+                            (fit!("type"), fit!("Comment")),
+                            (fit!("id"), cid.fit()),
+                            (fit!("author_id"), author_id.clone().fit()),
+                            (fit!("author"), author_label.clone().fit()),
+                            (fit!("sent_at"), Item::Int(now_ms)),
+                            (fit!("text"), clean.fit()),
+                            (fit!("responds_to"), item_ref.clone()),
+                        ])
+                        .fit(),
+                        None,
+                    ))
+                }
+            };
+
+            match payload_res {
+                Err(e) => (false, Some(e), guard.env.stack.len() as u32, None),
+                Ok((resp_item, consumed_slot)) => {
+                    let remove_slot_if_any = |g: &mut SessionInner| {
+                        if let Some(idx) = consumed_slot {
+                            let mut v = stack_to_vec(&g.env);
+                            if idx < v.len() {
+                                v.remove(idx);
+                                set_stack_from_vec(&mut g.env, v);
+                            }
+                        }
+                    };
+                    match dest_kind.as_str() {
+                        "stack" => {
+                            remove_slot_if_any(&mut guard);
+                            guard.env.stack.push_front(resp_item);
+                            guard.history.push(HistoryEntry {
+                                action_label: "Prepared response onto Stack".to_string(),
+                                kcats_source: "respond-to".to_string(),
+                            });
+                            (true, None, guard.env.stack.len() as u32, None)
+                        }
+                        "stack_stream" => {
+                            let s_slot = dest_id.parse::<usize>().ok();
+                            let vec = stack_to_vec(&guard.env);
+                            if let Some(stream_pipe @ Item::StreamIn(_)) =
+                                s_slot.and_then(|i| vec.get(i).cloned())
+                            {
+                                let edges = extract_relation_edges_from_item(&resp_item);
+                                let mut to_put = vec![resp_item];
+                                to_put.extend(edges);
+                                remove_slot_if_any(&mut guard);
+                                delivery = RespDelivery::PutToStreamPipe(stream_pipe, to_put);
+                                (true, None, guard.env.stack.len() as u32, None)
+                            } else {
+                                (
+                                    false,
+                                    Some("Target stream pipe is no longer in that stack slot.".to_string()),
+                                    guard.env.stack.len() as u32,
+                                    None,
+                                )
+                            }
+                        }
+                        "room" => {
+                            let mut writes = Vec::new();
+                            let (wid, _pipe, _created, _added, _w) = ensure_group_weave_locked(
+                                &self.db_path,
+                                &keys,
+                                &mut guard,
+                                &dest_id,
+                                None,
+                                &mut writes,
+                            );
+                            remove_slot_if_any(&mut guard);
+                            if let Some((out_cap, msg_item)) =
+                                append_outbound_item_to_weave(&self.db_path, &mut guard, &wid, resp_item)
+                            {
+                                let items = with_relation_edges(msg_item);
+                                delivery = RespDelivery::StreamWrite(peer_assoc, out_cap, items);
+                            } else {
+                                delivery = RespDelivery::LocalOnly(wid.clone());
+                            }
+                            (true, None, guard.env.stack.len() as u32, Some(wid))
+                        }
+                        "dm" => {
+                            let target_wid = guard
+                                .weaves
+                                .values()
+                                .find(|w| {
+                                    w.kind == WeaveKind::Peer
+                                        && (w.summary.weave_id == dest_id
+                                            || w.peer_root.as_deref() == Some(dest_id.as_str()))
+                                })
+                                .map(|w| w.summary.weave_id.clone());
+                            if let Some(wid) = target_wid {
+                                remove_slot_if_any(&mut guard);
+                                if let Some((out_cap, msg_item)) = append_outbound_item_to_weave(
+                                    &self.db_path,
+                                    &mut guard,
+                                    &wid,
+                                    resp_item,
+                                ) {
+                                    let items = with_relation_edges(msg_item);
+                                    delivery = RespDelivery::StreamWrite(peer_assoc, out_cap, items);
+                                } else {
+                                    delivery = RespDelivery::LocalOnly(wid.clone());
+                                }
+                                (true, None, guard.env.stack.len() as u32, Some(wid))
+                            } else {
+                                (
+                                    false,
+                                    Some("No 1:1 DM weave open with this author yet.".to_string()),
+                                    guard.env.stack.len() as u32,
+                                    None,
+                                )
+                            }
+                        }
+                        _ => {
+                            let wid = dest_id.clone();
+                            let custom_tx = guard
+                                .weaves
+                                .get(&wid)
+                                .filter(|w| w.kind == WeaveKind::Custom && w.summary.has_local_input)
+                                .and_then(|w| w.local_input_pipe.as_ref().and_then(|p| p.sender.clone()));
+                            let writable = guard
+                                .weaves
+                                .get(&wid)
+                                .is_some_and(|w| w.summary.has_local_input);
+                            if !writable {
+                                (
+                                    false,
+                                    Some("Selected weave does not accept local input.".to_string()),
+                                    guard.env.stack.len() as u32,
+                                    None,
+                                )
+                            } else if let Some(tx) = custom_tx {
+                                remove_slot_if_any(&mut guard);
+                                delivery = RespDelivery::DirectToCustomWeave(tx, resp_item);
+                                (true, None, guard.env.stack.len() as u32, Some(wid))
+                            } else {
+                                remove_slot_if_any(&mut guard);
+                                if let Some((out_cap, msg_item)) = append_outbound_item_to_weave(
+                                    &self.db_path,
+                                    &mut guard,
+                                    &wid,
+                                    resp_item,
+                                ) {
+                                    let items = with_relation_edges(msg_item);
+                                    delivery = RespDelivery::StreamWrite(peer_assoc, out_cap, items);
+                                } else {
+                                    delivery = RespDelivery::LocalOnly(wid.clone());
+                                }
+                                (true, None, guard.env.stack.len() as u32, Some(wid))
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match delivery {
+            RespDelivery::None => {}
+            RespDelivery::DirectToCustomWeave(tx, item) => {
+                let _ = tx.send(item);
+            }
+            RespDelivery::StreamWrite(peer_assoc, out_cap, items) => {
+                flush_pending_writes_sync(&peer_assoc, vec![(out_cap, items)]);
+            }
+            RespDelivery::PutToStreamPipe(Item::StreamIn(pipe), items) => {
+                block_on_tokio(async move {
+                    for it in items {
+                        let _ = pipe.put(it).into_future().await;
+                    }
+                });
+            }
+            RespDelivery::PutToStreamPipe(_, _) => {}
+            RespDelivery::LocalOnly(wid) => {
+                self.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+            }
+        }
+
+        if ok {
+            self.host.on_event(NodeEvent::StackChanged { depth });
+            if let Some(wid) = touched_wid {
+                self.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+            }
+        }
+        EvalOutcome {
+            ok,
+            error_message,
+            stack_depth: depth,
+        }
+    }
+
+    /// Loads all trusted `responds_to` responses and `cites` backlinks for `target_id`.
+    pub fn inspect_item_relations(&self, target_id: String) -> ItemRelationsView {
+        let db_names = load_subverse_identity_names(&self.db_path);
+        let rel_counts = load_relation_counts(&self.db_path);
+        let mut guard = self.inner.lock().unwrap();
+        let stack_snapshot = stack_to_vec(&guard.env);
+        let local_ids = local_identity_list(&guard);
+        let author_names = build_known_author_names(db_names, &guard);
+
+        let target_title = mapper::lookup_item_in_store(&self.db_path, &target_id)
+            .and_then(|it| extract_assoc_entries(&it))
+            .and_then(|e| {
+                e.get("title")
+                    .or_else(|| e.get("caption"))
+                    .or_else(|| e.get("name"))
+                    .or_else(|| e.get("summary"))
+                    .and_then(item_as_str)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| target_id.clone());
+
+        let (resp_items, cite_items) =
+            query_item_relations(&self.db_path, &target_id, &guard.weaves);
+
+        let db_path = &self.db_path;
+        let map_vec = |items: Vec<Item>, prefix: &str, g: &mut SessionInner| -> Vec<WeaveItem> {
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(idx, it)| {
+                    let SessionInner {
+                        ref mut handles,
+                        ref mut next_handle_seq,
+                        ref handoff_labels,
+                        ref intro_statuses,
+                        ref subverse_module_ns,
+                        ..
+                    } = *g;
+                    let mut builder = ArenaBuilder {
+                        db_path,
+                        nodes: Vec::new(),
+                        handle_registry: handles,
+                        next_handle_seq,
+                        stack_items: &stack_snapshot,
+                        handoff_labels,
+                        local_identities: &local_ids,
+                        author_names: &author_names,
+                        intro_statuses,
+                        relation_counts: &rel_counts,
+                        shallow_drilldown: false,
+                        is_tos_slot: false,
+                        subverse_ns: subverse_module_ns.as_deref(),
+                    };
+                    let rid = mapper::canonical_target_id_for_item(&it)
+                        .unwrap_or_else(|| format!("{prefix}_{idx}"));
+                    WeaveItem {
+                        id: rid,
+                        content: builder.build_tree(&it, true),
+                    }
+                })
+                .collect()
+        };
+
+        let responses = map_vec(resp_items, "resp", &mut guard);
+        let cited_by = map_vec(cite_items, "cite", &mut guard);
+
+        ItemRelationsView {
+            target_id,
+            target_title,
+            responses,
+            cited_by,
+        }
+    }
+
     /// Android Share Target (`text/plain`): pushes shared text/URL onto `ToS`.
     pub fn ingest_shared_text(&self, text: String) -> EvalOutcome {
         let clean = text.trim().to_string();
@@ -6189,6 +7507,7 @@ impl SubverseNode {
 
     pub fn weave_items(&self, weave_id: String) -> Vec<WeaveItem> {
         let db_names = load_subverse_identity_names(&self.db_path);
+        let rel_counts = load_relation_counts(&self.db_path);
         let mut guard = self.inner.lock().unwrap();
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
@@ -6221,6 +7540,7 @@ impl SubverseNode {
                     local_identities: &local_ids,
                     author_names: &author_names,
                     intro_statuses,
+                    relation_counts: &rel_counts,
                     shallow_drilldown: false,
                     is_tos_slot: false,
                     subverse_ns: subverse_module_ns.as_deref(),
@@ -6249,6 +7569,7 @@ impl SubverseNode {
     /// Projects stack slot `index` into a semantic `UiTree` for the expandable Stack Detail Canvas.
     pub fn inspect_slot(&self, index: u32) -> Option<UiTree> {
         let db_names = load_subverse_identity_names(&self.db_path);
+        let rel_counts = load_relation_counts(&self.db_path);
         let mut guard = self.inner.lock().unwrap();
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
@@ -6272,11 +7593,280 @@ impl SubverseNode {
             local_identities: &local_ids,
             author_names: &author_names,
             intro_statuses,
+            relation_counts: &rel_counts,
             shallow_drilldown: true,
             is_tos_slot: index == 0,
             subverse_ns: subverse_module_ns.as_deref(),
         };
         Some(builder.build_tree(&target, true))
+    }
+
+    /// Inspects any handle (`h_...`) or canonical `GraphStore` id (`doc_...`, `aud_...`, `msg_...`),
+    /// unwrapping `Message.content` when pointing at an embedded `Document` or matching inner item id.
+    pub fn inspect_item_by_handle_or_id(&self, handle_or_id: String) -> Option<UiTree> {
+        let db_names = load_subverse_identity_names(&self.db_path);
+        let rel_counts = load_relation_counts(&self.db_path);
+        let mut guard = self.inner.lock().unwrap();
+        let stack_snapshot = stack_to_vec(&guard.env);
+        let local_ids = local_identity_list(&guard);
+        let author_names = build_known_author_names(db_names, &guard);
+
+        let raw = guard
+            .handles
+            .get(&handle_or_id)
+            .cloned()
+            .or_else(|| mapper::lookup_item_in_store(&self.db_path, &handle_or_id))?;
+
+        let target = if let Some(entries) = extract_assoc_entries(&raw) {
+            let outer_type = entries
+                .get("type")
+                .and_then(item_as_str)
+                .unwrap_or_default()
+                .to_lowercase();
+            let outer_id = entries.get("id").and_then(item_as_str).unwrap_or_default();
+            if matches!(outer_type.as_str(), "message" | "chatmessage") {
+                if let Some(content) = entries
+                    .get("content")
+                    .or_else(|| entries.get("payload"))
+                    .or_else(|| entries.get("text"))
+                {
+                    if let Some(inner_entries) = extract_assoc_entries(content) {
+                        let inner_type = inner_entries
+                            .get("type")
+                            .and_then(item_as_str)
+                            .unwrap_or_default()
+                            .to_lowercase();
+                        let inner_matches =
+                            mapper::canonical_target_id_for_entries(&inner_entries)
+                                .is_some_and(|cid| cid == handle_or_id);
+                        if inner_type == "document" || inner_type == "article" || inner_type == "blogpost"
+                            || (inner_matches && outer_id != handle_or_id)
+                        {
+                            content.clone()
+                        } else {
+                            raw
+                        }
+                    } else {
+                        raw
+                    }
+                } else {
+                    raw
+                }
+            } else {
+                raw
+            }
+        } else {
+            raw
+        };
+
+        let SessionInner {
+            ref mut handles,
+            ref mut next_handle_seq,
+            ref handoff_labels,
+            ref intro_statuses,
+            ref subverse_module_ns,
+            ..
+        } = *guard;
+        let mut builder = ArenaBuilder {
+            db_path: &self.db_path,
+            nodes: Vec::new(),
+            handle_registry: handles,
+            next_handle_seq,
+            stack_items: &stack_snapshot,
+            handoff_labels,
+            local_identities: &local_ids,
+            author_names: &author_names,
+            intro_statuses,
+            relation_counts: &rel_counts,
+            shallow_drilldown: false,
+            is_tos_slot: false,
+            subverse_ns: subverse_module_ns.as_deref(),
+        };
+        Some(builder.build_tree(&target, true))
+    }
+
+    /// Formats a Stack slot as a Markdown `![caption](subverse:<id>)` embed or
+    /// `[title](subverse:<id>)` citation snippet for the Markdown Document Composer.
+    pub fn stack_slot_markdown_snippet(&self, index: u32) -> Option<String> {
+        let guard = self.inner.lock().unwrap();
+        let stack_vec = stack_to_vec(&guard.env);
+        let item = stack_vec.get(index as usize)?;
+        let entries = extract_assoc_entries(item)?;
+        let id = mapper::canonical_target_id_for_entries(&entries)
+            .or_else(|| {
+                entries
+                    .get("doc_stream_id")
+                    .or_else(|| entries.get("blob_stream_id"))
+                    .or_else(|| entries.get("stream_id"))
+                    .and_then(mapper::resolve_stream_id_field)
+            })
+            .filter(|s| !s.trim().is_empty())?;
+        let type_name = entries
+            .get("type")
+            .and_then(item_as_str)
+            .unwrap_or_else(|| "Item".to_string());
+        let raw_label = entries
+            .get("title")
+            .or_else(|| entries.get("caption"))
+            .or_else(|| entries.get("alt"))
+            .or_else(|| entries.get("name"))
+            .or_else(|| entries.get("file_name"))
+            .or_else(|| entries.get("summary"))
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| type_name.clone());
+        let clean_label: String = raw_label
+            .chars()
+            .filter(|&c| c != '[' && c != ']' && c != '\n' && c != '\r')
+            .collect();
+        let label = if clean_label.trim().is_empty() {
+            "item"
+        } else {
+            clean_label.trim()
+        };
+        let lower = type_name.to_lowercase();
+        if matches!(lower.as_str(), "image" | "photo" | "audio" | "voicenote" | "voice") {
+            Some(format!("![{label}](subverse:{id})"))
+        } else {
+            Some(format!("[{label}](subverse:{id})"))
+        }
+    }
+
+    /// Renders a transient Markdown document draft (`UiTree`) for the composer's live split preview,
+    /// resolving any referenced `subverse:<id>` media/citations from the current Stack or GraphStore.
+    pub fn preview_markdown_draft(
+        &self,
+        title: String,
+        summary: String,
+        markdown_body: String,
+    ) -> UiTree {
+        let db_names = load_subverse_identity_names(&self.db_path);
+        let rel_counts = load_relation_counts(&self.db_path);
+        let keys = self.keys_snapshot();
+        let (media_refs, citation_refs) =
+            markdown_doc::extract_subverse_refs_from_markdown(&markdown_body);
+
+        let mut guard = self.inner.lock().unwrap();
+        let stack_snapshot = stack_to_vec(&guard.env);
+        let local_ids = local_identity_list(&guard);
+        let author_names = build_known_author_names(db_names, &guard);
+        let author_id = keys.root_address.clone();
+        let author_label = if !guard.public_identity.display_name.trim().is_empty()
+            && guard.public_identity.display_name != guard.device_name
+        {
+            guard.public_identity.display_name.clone()
+        } else if !author_id.is_empty() {
+            author_id.clone()
+        } else {
+            "You".to_string()
+        };
+
+        let resolve_ref = |target_ref: &str| -> Option<Item> {
+            let matches = |it: &Item| -> bool {
+                let Some(e) = extract_assoc_entries(it) else {
+                    return false;
+                };
+                let id_ok = e
+                    .get("id")
+                    .or_else(|| e.get("doc_id"))
+                    .or_else(|| e.get("audio_id"))
+                    .and_then(item_as_str)
+                    .is_some_and(|s| s == target_ref);
+                let sid_ok = e
+                    .get("blob_stream_id")
+                    .or_else(|| e.get("doc_stream_id"))
+                    .or_else(|| e.get("stream_id"))
+                    .and_then(mapper::resolve_stream_id_field)
+                    .is_some_and(|s| s == target_ref);
+                id_ok || sid_ok
+            };
+            stack_snapshot
+                .iter()
+                .find(|it| matches(it))
+                .cloned()
+                .or_else(|| guard.handles.values().find(|it| matches(it)).cloned())
+                .or_else(|| mapper::lookup_item_in_store(&self.db_path, target_ref))
+        };
+
+        let mut attachments = Vec::new();
+        let mut hero_image = None;
+        for r in &media_refs {
+            if let Some(it) = resolve_ref(r) {
+                if hero_image.is_none()
+                    && extract_assoc_entries(&it)
+                        .and_then(|e| e.get("type").and_then(item_as_str))
+                        .is_some_and(|t| {
+                            t.eq_ignore_ascii_case("image") || t.eq_ignore_ascii_case("photo")
+                        })
+                {
+                    hero_image = Some(it.clone());
+                }
+                attachments.push(it);
+            }
+        }
+        let mut citations = Vec::new();
+        for c in &citation_refs {
+            if let Some(it) = resolve_ref(c) {
+                if let Ok(ref_item) = build_item_ref_from_item(&it, &author_id) {
+                    citations.push(ref_item);
+                }
+            }
+        }
+
+        let clean_title = if title.trim().is_empty() {
+            "Untitled Document".to_string()
+        } else {
+            title.trim().to_string()
+        };
+        let auto_summary = if summary.trim().is_empty() {
+            markdown_doc::summarize_markdown_excerpt(&markdown_body, 180)
+        } else {
+            summary.trim().to_string()
+        };
+        let read_mins = markdown_doc::estimate_reading_time_mins(&markdown_body) as i64;
+        let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("type"), fit!("Document")),
+            (fit!("id"), fit!("draft_preview")),
+            (fit!("title"), clean_title.fit()),
+            (fit!("summary"), auto_summary.fit()),
+            (fit!("format"), fit!("markdown")),
+            (fit!("body"), markdown_body.fit()),
+            (fit!("author_id"), author_id.fit()),
+            (fit!("author"), author_label.fit()),
+            (fit!("published_at"), Item::Int(now_epoch_ms())),
+            (fit!("reading_time_mins"), Item::Int(read_mins)),
+            (fit!("attachments"), List::derive_iter(attachments).fit()),
+            (fit!("citations"), List::derive_iter(citations).fit()),
+        ];
+        if let Some(hero) = hero_image {
+            pairs.push((fit!("hero_image"), hero));
+        }
+        let draft_item: Item = assoc::Association::derive_iter(pairs).fit();
+
+        let SessionInner {
+            ref mut handles,
+            ref mut next_handle_seq,
+            ref handoff_labels,
+            ref intro_statuses,
+            ref subverse_module_ns,
+            ..
+        } = *guard;
+        let mut builder = ArenaBuilder {
+            db_path: &self.db_path,
+            nodes: Vec::new(),
+            handle_registry: handles,
+            next_handle_seq,
+            stack_items: &stack_snapshot,
+            handoff_labels,
+            local_identities: &local_ids,
+            author_names: &author_names,
+            intro_statuses,
+            relation_counts: &rel_counts,
+            shallow_drilldown: false,
+            is_tos_slot: false,
+            subverse_ns: subverse_module_ns.as_deref(),
+        };
+        builder.build_tree(&draft_item, false)
     }
 
     pub fn suggested_words(&self, weave_id: String) -> Vec<SuggestedWord> {
@@ -6495,7 +8085,7 @@ impl SubverseNode {
                 let _ = tx.send(item);
             }
             Delivery::StreamPublish(peer_assoc, out_cap, msg_item) => {
-                flush_pending_writes_sync(&peer_assoc, vec![(out_cap, vec![msg_item])]);
+                flush_pending_writes_sync(&peer_assoc, vec![(out_cap, with_relation_edges(msg_item))]);
             }
             Delivery::LocalOnly => {
                 self.host
@@ -6580,7 +8170,7 @@ impl SubverseNode {
                 let _ = tx.send(item);
             }
             SlotDelivery::StreamPublish(peer_assoc, out_cap, msg_item) => {
-                flush_pending_writes_sync(&peer_assoc, vec![(out_cap, vec![msg_item])]);
+                flush_pending_writes_sync(&peer_assoc, vec![(out_cap, with_relation_edges(msg_item))]);
             }
             SlotDelivery::LocalOnly => {
                 self.host.on_event(NodeEvent::WeaveUpdated { weave_id });
@@ -6756,6 +8346,14 @@ impl SubverseNode {
                 }
             }
             Ok(_) => {
+                let pending_edges = {
+                    let guard = self.inner.lock().unwrap();
+                    let stack_vec = stack_to_vec(&guard.env);
+                    match (stack_vec.first(), stack_vec.get(1)) {
+                        (Some(v), Some(Item::StreamIn(_))) => extract_relation_edges_from_item(v),
+                        _ => Vec::new(),
+                    }
+                };
                 let outcome = self.eval_kcats("workspace".to_string(), "📮".to_string());
                 if !outcome.ok {
                     if let Some(pre_stack) = pre_stack_opt {
@@ -6770,6 +8368,15 @@ impl SubverseNode {
                             error_message: outcome.error_message,
                             stack_depth: depth,
                         };
+                    }
+                } else if !pending_edges.is_empty() {
+                    let target_pipe = self.inner.lock().unwrap().env.stack.front().cloned();
+                    if let Some(Item::StreamIn(pipe)) = target_pipe {
+                        block_on_tokio(async move {
+                            for edge in pending_edges {
+                                let _ = pipe.put(edge).into_future().await;
+                            }
+                        });
                     }
                 }
                 outcome
@@ -9791,6 +11398,26 @@ fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
                         .and_then(item_as_str)
                         .unwrap_or_else(|| "Image".to_string());
                     format!("🖼️ {label}")
+                } else if raw_t.eq_ignore_ascii_case("document")
+                    || raw_t.eq_ignore_ascii_case("article")
+                    || raw_t.eq_ignore_ascii_case("blogpost")
+                {
+                    let label = entries
+                        .get("title")
+                        .or_else(|| entries.get("name"))
+                        .and_then(item_as_str)
+                        .unwrap_or_else(|| "Document".to_string());
+                    format!("📄 {label}")
+                } else if raw_t.eq_ignore_ascii_case("audio")
+                    || raw_t.eq_ignore_ascii_case("voice")
+                    || raw_t.eq_ignore_ascii_case("voicenote")
+                {
+                    let label = entries
+                        .get("title")
+                        .or_else(|| entries.get("name"))
+                        .and_then(item_as_str)
+                        .unwrap_or_else(|| "Voice Note".to_string());
+                    format!("🎙️ {label}")
                 } else if raw_t.eq_ignore_ascii_case("message")
                     || raw_t.eq_ignore_ascii_case("chatmessage")
                 {
@@ -9855,6 +11482,20 @@ fn append_outbound_item_to_weave(
         guard.public_identity.address.clone()
     };
 
+    // Unpack optional `[type ReplyText]` wrapper and hoist `[responds_to ...]` onto Message envelope
+    let (content_item, responds_to_opt) = if let Some(ie) = extract_assoc_entries(&item) {
+        let itype = ie.get("type").and_then(item_as_str).unwrap_or_default();
+        let rto = ie.get("responds_to").or_else(|| ie.get("reply_to")).cloned();
+        if itype.eq_ignore_ascii_case("replytext") {
+            let txt = ie.get("text").cloned().unwrap_or_else(|| item.clone());
+            (txt, rto)
+        } else {
+            (item, rto)
+        }
+    } else {
+        (item, None)
+    };
+
     if let Some(out_cap) = out_cap_opt {
         let mut rand_id = [0u8; 16];
         if getrandom::getrandom(&mut rand_id).is_err() {
@@ -9864,23 +11505,37 @@ fn append_outbound_item_to_weave(
             rand_id.copy_from_slice(&fb[..16]);
         }
         let msg_id = format!("msg_{}", hex::encode(rand_id));
-        let msg_item: Item = assoc::Association::derive_iter([
+        let mut msg_pairs = vec![
             (fit!("type"), fit!("Message")),
             (fit!("id"), msg_id.fit()),
             (fit!("author_id"), author_id.fit()),
             (fit!("sent_at"), Item::Int(sent_at_ms)),
-            (fit!("content"), item),
-        ])
-        .fit();
+            (fit!("content"), content_item),
+        ];
+        if let Some(rto) = responds_to_opt {
+            msg_pairs.push((fit!("responds_to"), rto));
+        }
+        let msg_item: Item = assoc::Association::derive_iter(msg_pairs).fit();
         return Some((out_cap, msg_item));
     }
 
     // Local-only weaves without a backing output stream
+    let mut local_msg = make_message_item(&author_id, "You", sent_at_ms, content_item);
+    if let Some(rto) = responds_to_opt {
+        if let Some(me) = extract_assoc_entries(&local_msg) {
+            let mut pairs: Vec<(assoc::KeyItem, Item)> = me
+                .into_iter()
+                .map(|(k, v)| (key_item_from_str(&k), v))
+                .collect();
+            pairs.push((fit!("responds_to"), rto));
+            local_msg = assoc::Association::derive_iter(pairs).fit();
+        }
+    }
     if let Some(weave) = guard.weaves.get_mut(weave_id) {
         weave.items.push(WeaveRecord {
             id: format!("m_{seq_num}"),
             sent_at: sent_at_ms,
-            item: make_message_item(&author_id, "You", sent_at_ms, item),
+            item: local_msg,
         });
     }
     None
@@ -9906,7 +11561,7 @@ fn drain_weave_receivers(
         if let Some((out_cap, msg_item)) =
             append_outbound_item_to_weave(db_path, guard, &wid, wire_item)
         {
-            stream_writes.push((out_cap, vec![msg_item]));
+            stream_writes.push((out_cap, with_relation_edges(msg_item)));
         } else if !touched.contains(&wid) {
             touched.push(wid);
         }
@@ -10271,7 +11926,7 @@ fn spawn_weave_local_input_pumps(node: &Arc<SubverseNode>) {
                     (g.peer_assoc.clone(), out)
                 };
                 if let Some((out_cap, msg_item)) = outbound {
-                    flush_pending_writes_async(&peer_assoc, vec![(out_cap, vec![msg_item])]).await;
+                    flush_pending_writes_async(&peer_assoc, vec![(out_cap, with_relation_edges(msg_item))]).await;
                 } else {
                     node_live.host.on_event(NodeEvent::WeaveUpdated {
                         weave_id: wid_task.clone(),
@@ -12834,6 +14489,15 @@ fn restore_sentinel_inputs(
             push_key("other_address");
             push_key("other_dh_secret");
         }
+        "respond-to" => {
+            push_key("target");
+            push_key("payload");
+        }
+        "cite" => {
+            push_key("doc");
+            push_key("target");
+        }
+        "responses" | "cited-by" => push_key("target"),
         "vault" | "jobs" => {}
         _ => {}
     }
@@ -13377,6 +15041,70 @@ fn run_single_workspace_sentinel(
                 }
                 *prefs_dirty = true;
                 new_stack_oldest_first.push(true.fit());
+            }
+            "respond-to" => {
+                let target = entries.get("target").cloned().unwrap_or(Item::Nothing);
+                let payload = entries.get("payload").cloned().unwrap_or(Item::Nothing);
+                let item_ref = build_item_ref_from_item(&target, &keys.root_address)?;
+                let wire = serialize_for_conversation(payload)?;
+                let author_id = keys.root_address.clone();
+                let author_name = guard.public_identity.display_name.clone();
+                let now_ms = now_epoch_ms();
+                let attached = match extract_assoc_entries(&wire) {
+                    Some(pe) => {
+                        let mut pairs: Vec<(assoc::KeyItem, Item)> = pe
+                            .into_iter()
+                            .filter(|(k, _)| k != "responds_to" && k != "reply_to")
+                            .map(|(k, v)| (key_item_from_str(&k), v))
+                            .collect();
+                        pairs.push((fit!("responds_to"), item_ref));
+                        assoc::Association::derive_iter(pairs).fit()
+                    }
+                    None => {
+                        let mut rand_id = [0u8; 8];
+                        let _ = getrandom::getrandom(&mut rand_id);
+                        assoc::Association::derive_iter([
+                            (fit!("type"), fit!("Comment")),
+                            (fit!("id"), format!("resp_{}", hex::encode(rand_id)).fit()),
+                            (fit!("author_id"), author_id.fit()),
+                            (fit!("author"), author_name.fit()),
+                            (fit!("sent_at"), Item::Int(now_ms)),
+                            (fit!("text"), wire),
+                            (fit!("responds_to"), item_ref),
+                        ])
+                        .fit()
+                    }
+                };
+                new_stack_oldest_first.push(attached);
+            }
+            "cite" => {
+                let target = entries.get("target").cloned().unwrap_or(Item::Nothing);
+                let doc = entries.get("doc").cloned().unwrap_or(Item::Nothing);
+                let item_ref = build_item_ref_from_item(&target, &keys.root_address)?;
+                let Some(doc_entries) = extract_assoc_entries(&doc) else {
+                    return Err("cite expects a Document or association on NoS.".to_string());
+                };
+                let mut existing: Vec<Item> = match doc_entries.get("citations") {
+                    Some(Item::List(l)) => l.iter().cloned().collect(),
+                    _ => Vec::new(),
+                };
+                existing.push(item_ref);
+                let mut pairs: Vec<(assoc::KeyItem, Item)> = doc_entries
+                    .into_iter()
+                    .filter(|(k, _)| k != "citations")
+                    .map(|(k, v)| (key_item_from_str(&k), v))
+                    .collect();
+                pairs.push((fit!("citations"), List::derive_iter(existing).fit()));
+                new_stack_oldest_first.push(assoc::Association::derive_iter(pairs).fit());
+            }
+            "responses" | "cited-by" => {
+                let target = entries.get("target").cloned().unwrap_or(Item::Nothing);
+                let target_id = mapper::canonical_target_id_for_item(&target).ok_or_else(|| {
+                    "Expected an item with a canonical ID or stream_id.".to_string()
+                })?;
+                let (responses, cited_by) = query_item_relations(db_path, &target_id, &guard.weaves);
+                let list = if op == "responses" { responses } else { cited_by };
+                new_stack_oldest_first.push(List::derive_iter(list).fit());
             }
         _ => {}
     }
@@ -17336,6 +19064,7 @@ END:VCARD\r\n";
                 local_identities: &local_ids,
                 author_names: &author_names,
                 intro_statuses,
+                relation_counts: &HashMap::new(),
                 shallow_drilldown: false,
                 is_tos_slot: false,
                 subverse_ns: None,
@@ -18670,5 +20399,268 @@ END:VCARD\r\n";
             "\"hello\" ".to_string(),
         );
         assert!(photos_comp.iter().any(|c| c.word == "photos"));
+    }
+
+    #[test]
+    fn document_substream_markdown_embeds_citations_and_privacy_rules() {
+        let node = boot_ide_test_node("doc_substream");
+
+        // 1. Ingest a synthetic PNG image onto ToS and capture its canonical ID + markdown snippet
+        let png = make_gradient_png(16, 16, 40, 140, 220);
+        let img_out = node.ingest_shared_image(
+            "hero.png".to_string(),
+            "image/png".to_string(),
+            16,
+            16,
+            png,
+        );
+        assert!(img_out.ok, "ingest_shared_image failed: {:?}", img_out.error_message);
+        let img_tree = node.inspect_slot(0).expect("image tree on ToS");
+        let img_id = img_tree.nodes[img_tree.root as usize]
+            .item_id
+            .clone()
+            .expect("image item_id");
+        let img_snip = node
+            .stack_slot_markdown_snippet(0)
+            .expect("markdown snippet for Image");
+        assert!(img_snip.starts_with("![") && img_snip.contains(&format!("subverse:{img_id}")));
+
+        // 2. Create Document 1 ("Part 1") -> ToS
+        let d1 = node.create_document_to_stack(
+            "Part 1".to_string(),
+            "Foundational notes".to_string(),
+            "# Part 1\n\nFoundational concepts in Subverse.".to_string(),
+        );
+        assert!(d1.ok, "Part 1 create failed: {:?}", d1.error_message);
+        let doc1_tree = node.inspect_slot(0).expect("Part 1 on ToS");
+        let doc1_id = match &doc1_tree.nodes[doc1_tree.root as usize].kind {
+            UiKind::Document { doc_id, .. } => doc_id.clone(),
+            other => panic!("expected Document, got {other:?}"),
+        };
+
+        // 3. Create Document 2 ("Part 2") embedding hero image, citing Part 1, external copy link & blocked remote image
+        let md_body = format!(
+            "# Part 2\n\n![Hero](subverse:{img_id})\n\nSee [Part 1](subverse:{doc1_id}) and [Example](https://example.com/post).\n\n![Pixel](https://evil.example/pixel.png)"
+        );
+        let d2 = node.create_document_to_stack("Part 2".to_string(), String::new(), md_body);
+        assert!(d2.ok, "Part 2 create failed: {:?}", d2.error_message);
+        let doc2_tree = node.inspect_slot(0).expect("Part 2 on ToS");
+        let (doc2_blocks, doc2_hero, doc2_loaded) =
+            match &doc2_tree.nodes[doc2_tree.root as usize].kind {
+                UiKind::Document {
+                    blocks,
+                    hero_media_node,
+                    body_loaded,
+                    ..
+                } => (blocks, *hero_media_node, *body_loaded),
+                other => panic!("expected Document for Part 2, got {other:?}"),
+            };
+        assert!(doc2_loaded, "local created document sub-stream must load immediately");
+        assert!(doc2_hero.is_some(), "embedded hero image must resolve hero_media_node");
+        assert!(
+            doc2_blocks.iter().any(|b| matches!(
+                b,
+                MdBlock::EmbeddedMedia { ref_id, media_node: Some(_), .. } if ref_id == &img_id
+            )),
+            "expected resolved EmbeddedMedia block in Part 2: {doc2_blocks:?}"
+        );
+        assert!(
+            doc2_blocks.iter().any(|b| matches!(
+                b,
+                MdBlock::ExternalImageBlocked { url, .. } if url == "https://evil.example/pixel.png"
+            )),
+            "expected remote image blocked notice in Part 2: {doc2_blocks:?}"
+        );
+
+        let all_links: Vec<&MdLink> = doc2_blocks
+            .iter()
+            .filter_map(|b| match b {
+                MdBlock::Heading { spans, .. }
+                | MdBlock::Paragraph { spans }
+                | MdBlock::Quote { lines: spans }
+                | MdBlock::ListItem { spans, .. } => Some(spans),
+                _ => None,
+            })
+            .flat_map(|spans| spans.iter())
+            .filter_map(|s| s.link.as_ref())
+            .collect();
+        assert!(
+            all_links.iter().any(|l| matches!(
+                l,
+                MdLink::SubverseCitation { target_id, .. } if target_id == &doc1_id
+            )),
+            "expected SubverseCitation link to Part 1, got {all_links:?}"
+        );
+        assert!(
+            all_links.iter().any(|l| matches!(
+                l,
+                MdLink::ExternalCopyOnly { url } if url == "https://example.com/post"
+            )),
+            "expected copy-only external link, got {all_links:?}"
+        );
+
+        // 4. Put Part 2 into a Blog stream & run view-stream: cites backlink indexes & raw edges are filtered out!
+        let st_out = node.eval_kcats(
+            "workspace".to_string(),
+            "\"My Blog\" new-stream 👥 view-stream".to_string(),
+        );
+        assert!(st_out.ok, "new-stream/view-stream failed: {:?}", st_out.error_message);
+        node.drop_slot(0);
+        // Stack: ToS #0 = Blog StreamIn, #1 = Part 2, #2 = Part 1, #3 = hero.png. Move Part 2 (#1) to #0 and put into Blog (#1).
+        node.reorder_stack(1, 0);
+        let put_out = node.put_into(0, 1);
+        assert!(put_out.ok, "put Part 2 into blog stream failed: {:?}", put_out.error_message);
+
+        // Verify GraphStore recorded the `cites` edge cleanly and backlinks show on Part 1
+        let doc1_reloaded = node
+            .inspect_item_by_handle_or_id(doc1_id.clone())
+            .expect("Part 1 reloaded");
+        assert_eq!(doc1_reloaded.nodes[doc1_reloaded.root as usize].cited_by_count, 1);
+        let doc1_rels = node.inspect_item_relations(doc1_id);
+        assert_eq!(doc1_rels.cited_by.len(), 1);
+
+        let blog_wid = node
+            .weaves()
+            .into_iter()
+            .find(|w| w.title == "My Blog")
+            .expect("My Blog weave")
+            .weave_id;
+        let mut blog_items = Vec::new();
+        for _ in 0..30 {
+            blog_items = node.weave_items(blog_wid.clone());
+            if !blog_items.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+        assert_eq!(
+            blog_items.len(),
+            1,
+            "view-stream must emit only the Document (skipping StreamMeta and raw `cites` edge), got {} items",
+            blog_items.len()
+        );
+        assert!(matches!(
+            blog_items[0].content.nodes[blog_items[0].content.root as usize].kind,
+            UiKind::Document { .. }
+        ));
+    }
+
+    #[test]
+    fn voice_note_flac_encode_ingest_to_stack_and_responds_to_threading() {
+        let node = boot_ide_test_node("voice_responds");
+
+        // 1. Create a blog stream and target Document
+        assert!(
+            node.create_document_to_stack(
+                "Target Essay".to_string(),
+                "Discussion starter".to_string(),
+                "# Target Essay\n\nPlease leave voice responses below.".to_string(),
+            )
+            .ok
+        );
+        let doc_tree = node.inspect_slot(0).expect("Target Essay tree");
+        let target_doc_id = match &doc_tree.nodes[doc_tree.root as usize].kind {
+            UiKind::Document { doc_id, .. } => doc_id.clone(),
+            other => panic!("expected Document, got {other:?}"),
+        };
+        let target_handle = doc_tree.nodes[doc_tree.root as usize]
+            .item_handle
+            .clone()
+            .expect("target doc handle");
+
+        assert!(
+            node.eval_kcats(
+                "workspace".to_string(),
+                "\"Voice Blog\" new-stream 👥 view-stream".to_string()
+            )
+            .ok
+        );
+        node.drop_slot(0);
+        // Move Target Essay (#1) -> #0 and put into Voice Blog (#1), leaving Blog StreamIn at #0
+        node.reorder_stack(1, 0);
+        assert!(node.put_into(0, 1).ok);
+
+        // 2. Synthesize 0.5s 16 kHz mono 440 Hz sine PCM -> ingest_voice_note_pcm straight to ToS
+        let pcm: Vec<i16> = (0..8_000)
+            .map(|i| {
+                ((i as f32 * 440.0 * std::f32::consts::TAU / 16_000.0).sin() * 12_000.0) as i16
+            })
+            .collect();
+        let rec_out = node.ingest_voice_note_pcm("Morning Note".to_string(), 16_000, pcm);
+        assert!(rec_out.ok, "ingest_voice_note_pcm failed: {:?}", rec_out.error_message);
+
+        // Slot 0 = Audio, Slot 1 = Voice Blog StreamIn
+        let audio_tree = node.inspect_slot(0).expect("Audio on ToS");
+        let audio_root = &audio_tree.nodes[audio_tree.root as usize];
+        let audio_handle = audio_root.item_handle.clone().expect("audio item_handle");
+        match &audio_root.kind {
+            UiKind::Audio {
+                duration_ms,
+                waveform,
+                blob_ready,
+                ..
+            } => {
+                assert!(*blob_ready, "local voice note blob must be immediately ready");
+                assert_eq!(*duration_ms, 500);
+                assert_eq!(waveform.len(), 48, "expected 48 waveform bars");
+            }
+            other => panic!("expected UiKind::Audio, got {other:?}"),
+        }
+        let raw_flac = node
+            .read_audio_bytes(audio_handle)
+            .expect("read_audio_bytes must decode local FLAC stream");
+        assert_eq!(&raw_flac[..4], b"fLaC", "voice note must be pure-Rust FLAC encoded");
+
+        // 3. Respond to Target Essay using ToS (#0 Audio) routed to the Blog StreamIn pipe at stack #1
+        let targets = node.response_targets_for_handle(target_handle.clone(), None);
+        assert!(
+            targets.iter().any(|t| t.kind == "stack_stream" && t.target_id == "1"),
+            "expected stack #1 StreamIn option in targets: {targets:?}"
+        );
+        let resp_out = node.send_response(
+            target_handle,
+            "stack_stream".to_string(),
+            "1".to_string(),
+            String::new(),
+            Some(0),
+        );
+        assert!(resp_out.ok, "send_response failed: {:?}", resp_out.error_message);
+
+        // 4. Verify responds_to edge & relation counts on Target Essay
+        let reloaded = node
+            .inspect_item_by_handle_or_id(target_doc_id.clone())
+            .expect("reloaded target document");
+        assert_eq!(reloaded.nodes[reloaded.root as usize].response_count, 1);
+
+        let rels = node.inspect_item_relations(target_doc_id);
+        assert_eq!(rels.responses.len(), 1);
+        let resp_root = &rels.responses[0].content.nodes[rels.responses[0].content.root as usize];
+        assert!(resp_root.responds_to.is_some(), "response must carry responds_to parent ref");
+        assert!(
+            matches!(resp_root.kind, UiKind::Audio { blob_ready: true, .. }),
+            "expected playable UiKind::Audio in responses, got {:?}",
+            resp_root.kind
+        );
+
+        let blog_wid = node
+            .weaves()
+            .into_iter()
+            .find(|w| w.title == "Voice Blog")
+            .expect("Voice Blog weave")
+            .weave_id;
+        let mut blog_items = Vec::new();
+        for _ in 0..30 {
+            blog_items = node.weave_items(blog_wid.clone());
+            if blog_items.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+        assert_eq!(
+            blog_items.len(),
+            2,
+            "expected Document + Audio response in Voice Blog weave, got {} items",
+            blog_items.len()
+        );
     }
 }

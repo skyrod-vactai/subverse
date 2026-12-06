@@ -1,8 +1,10 @@
+mod audio_io;
 mod onboarding;
 mod platform;
 mod theme;
 mod ui_tree;
 
+use audio_io::{AudioPlayer, VoiceRecorder};
 use iced::advanced::text::highlighter;
 use iced::futures::stream;
 use iced::keyboard;
@@ -25,21 +27,22 @@ use platform::{
     default_device_name, resolve_desktop_data_dir, resolve_kcats_cache_dir, resolve_schemas_dir,
     DesktopPlatformHost,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use subverse_core::{
     AvatarUpload, CollectionMode, ContactProvenance, DeviceDelegationInfo, HistoryEntry,
-    HostNetworkState, NodeEvent, OnboardingStage, PairDeviceStage, PeerMeshStatus, PlatformHost,
-    ProfileFieldItem, ProfileFieldKind, PublicIdentity, SchemaSummary, StackPill, SubverseNode,
-    SuggestedWord, UiTree, WeaveItem, WeaveSummary, WordCompletion, WordModuleCount,
+    HostNetworkState, ItemRelationsView, NodeEvent, OnboardingStage, PairDeviceStage,
+    PeerMeshStatus, PlatformHost, ProfileFieldItem, ProfileFieldKind, PublicIdentity,
+    ResponseTargetOption, SchemaSummary, StackPill, SubverseNode, SuggestedWord, UiKind, UiTree,
+    WeaveItem, WeaveSummary, WordCompletion, WordModuleCount,
 };
 use theme::{
     card_box, chip_box, configure_emoji_fonts, drop_target_box, hue_to_color, panel_box,
     primary_button, subtle_button, txt as text, with_rich_tooltip, with_tooltip,
     KcatsEmojiHighlighter, Palette, EMOJI_FONT,
 };
-use ui_tree::{render_ui_tree, UiAction};
+use ui_tree::{render_ui_tree, UiAction, UiRenderCtx};
 
 fn clamp_char_boundary(s: &str, byte_idx: usize) -> usize {
     let mut i = byte_idx.min(s.len());
@@ -366,6 +369,26 @@ enum Message {
     RefreshMesh,
     UiTreeAction(UiAction),
     CloseLightbox,
+    OpenDocComposer,
+    CloseDocComposer,
+    DocComposerTitleChanged(String),
+    DocComposerSummaryChanged(String),
+    DocComposerEditorAction(text_editor::Action),
+    DocComposerInsertSnippet(String),
+    DocComposerTogglePreview,
+    SaveDocumentToStack,
+    CloseDocReader,
+    CloseRelationsModal,
+    SelectResponseTarget(usize),
+    ResponseDraftChanged(String),
+    SubmitTextResponse,
+    SubmitStackTosResponse,
+    CancelResponseDraft,
+    ToggleWeaveDocExpand(String),
+    StartVoiceRecording,
+    StopVoiceRecording,
+    CancelVoiceRecording,
+    AudioTick,
     PickImageFile { send_to_weave: Option<String> },
     ImageFilePicked {
         path: Option<PathBuf>,
@@ -401,6 +424,36 @@ struct LightboxState {
     title: String,
     handle: iced_image::Handle,
     dimensions: (u32, u32),
+}
+
+struct DocComposerState {
+    title: String,
+    summary: String,
+    body: text_editor::Content,
+    split_preview: bool,
+    preview_tree: Option<UiTree>,
+    error: Option<String>,
+}
+
+struct DocReaderState {
+    doc_id: String,
+    item_handle: Option<String>,
+    tree: UiTree,
+    relations: ItemRelationsView,
+}
+
+struct RelationsModalState {
+    view: ItemRelationsView,
+    target_tree: Option<UiTree>,
+}
+
+struct ResponseDraftState {
+    target_handle: String,
+    target_summary: String,
+    targets: Vec<ResponseTargetOption>,
+    selected_idx: usize,
+    text: String,
+    error: Option<String>,
 }
 
 struct SubverseDesktop {
@@ -449,7 +502,14 @@ struct SubverseDesktop {
     last_error: Option<String>,
     status_note: Option<String>,
     collection_modes: HashMap<u32, CollectionMode>,
+    expanded_doc_weaves: HashSet<String>,
     lightbox: Option<LightboxState>,
+    audio_player: AudioPlayer,
+    voice_recorder: Option<VoiceRecorder>,
+    doc_composer: Option<DocComposerState>,
+    doc_reader: Option<DocReaderState>,
+    relations_modal: Option<RelationsModalState>,
+    response_draft: Option<ResponseDraftState>,
     onboarding: OnboardingUiState,
     delegation_info: DeviceDelegationInfo,
     active_provenance: Option<ContactProvenance>,
@@ -561,7 +621,14 @@ impl SubverseDesktop {
             last_error: None,
             status_note: None,
             collection_modes: HashMap::new(),
+            expanded_doc_weaves: HashSet::new(),
             lightbox: None,
+            audio_player: AudioPlayer::new(),
+            voice_recorder: None,
+            doc_composer: None,
+            doc_reader: None,
+            relations_modal: None,
+            response_draft: None,
             onboarding: onboarding_ui,
             delegation_info,
             active_provenance: None,
@@ -721,6 +788,7 @@ impl SubverseDesktop {
         }
         self.refresh_draft_help();
         self.history = self.node.command_history();
+        self.refresh_doc_composer_preview();
     }
 
     fn refresh_draft_help(&mut self) {
@@ -794,6 +862,95 @@ impl SubverseDesktop {
             self.active_provenance = self.node.contact_provenance(wid.clone());
         } else {
             self.active_provenance = None;
+        }
+        self.refresh_open_modals_relations();
+    }
+
+    fn refresh_doc_composer_preview(&mut self) {
+        if let Some(ref mut comp) = self.doc_composer {
+            if comp.split_preview {
+                comp.preview_tree = Some(self.node.preview_markdown_draft(
+                    comp.title.clone(),
+                    comp.summary.clone(),
+                    comp.body.text(),
+                ));
+            } else {
+                comp.preview_tree = None;
+            }
+        }
+    }
+
+    fn open_document_reader(&mut self, item_handle: Option<String>, doc_id: String) {
+        let lookup = item_handle.clone().unwrap_or_else(|| doc_id.clone());
+        let _ = self.node.ensure_document_synced(lookup.clone());
+        let tree_opt = self
+            .node
+            .inspect_item_by_handle_or_id(lookup)
+            .or_else(|| self.node.inspect_item_by_handle_or_id(doc_id.clone()));
+        if let Some(tree) = tree_opt {
+            let eff_id = match tree.nodes.get(tree.root as usize).map(|n| &n.kind) {
+                Some(UiKind::Document { doc_id: ref d, .. }) if !d.is_empty() => d.clone(),
+                _ => tree
+                    .nodes
+                    .get(tree.root as usize)
+                    .and_then(|n| n.item_id.clone())
+                    .unwrap_or_else(|| doc_id.clone()),
+            };
+            let relations = self.node.inspect_item_relations(eff_id.clone());
+            self.doc_reader = Some(DocReaderState {
+                doc_id: eff_id,
+                item_handle,
+                tree,
+                relations,
+            });
+        } else {
+            self.last_error = Some(format!("Could not open document '{doc_id}'."));
+        }
+    }
+
+    fn refresh_open_modals_relations(&mut self) {
+        if let Some(ref mut dr) = self.doc_reader {
+            let lookup = dr.item_handle.clone().unwrap_or_else(|| dr.doc_id.clone());
+            if let Some(tree) = self
+                .node
+                .inspect_item_by_handle_or_id(lookup)
+                .or_else(|| self.node.inspect_item_by_handle_or_id(dr.doc_id.clone()))
+            {
+                dr.tree = tree;
+            }
+            dr.relations = self.node.inspect_item_relations(dr.doc_id.clone());
+        }
+        if let Some(ref mut rm) = self.relations_modal {
+            let tid = rm.view.target_id.clone();
+            rm.target_tree = self.node.inspect_item_by_handle_or_id(tid.clone());
+            rm.view = self.node.inspect_item_relations(tid);
+        }
+    }
+
+    fn submit_response_draft(&mut self, stack_slot: Option<u32>) {
+        let Some(ref mut draft) = self.response_draft else {
+            return;
+        };
+        let Some(opt) = draft.targets.get(draft.selected_idx).cloned() else {
+            draft.error = Some("No destination selected.".to_string());
+            return;
+        };
+        let out = self.node.send_response(
+            draft.target_handle.clone(),
+            opt.kind.clone(),
+            opt.target_id.clone(),
+            draft.text.clone(),
+            stack_slot,
+        );
+        if out.ok {
+            let label = opt.label;
+            self.response_draft = None;
+            self.last_error = None;
+            self.status_note = Some(format!("Published response -> {label}"));
+            self.refresh_stack_and_suggestions();
+            self.refresh_weaves();
+        } else if let Some(ref mut d) = self.response_draft {
+            d.error = out.error_message;
         }
     }
 
@@ -902,6 +1059,12 @@ impl SubverseDesktop {
         }
         if self.stack_drag.is_some() {
             subs.push(iced::event::listen_with(Self::map_drag_event));
+        }
+        if self.voice_recorder.is_some() || self.audio_player.is_active() {
+            subs.push(
+                iced::time::every(std::time::Duration::from_millis(80))
+                    .map(|_| Message::AudioTick),
+            );
         }
         Subscription::batch(subs)
     }
@@ -1529,14 +1692,323 @@ impl SubverseDesktop {
                     }
                     self.refresh_weaves();
                 }
+                UiAction::OpenDocumentReader {
+                    item_handle,
+                    doc_id,
+                } => {
+                    self.open_document_reader(item_handle, doc_id);
+                }
+                UiAction::OpenCitation {
+                    target_id,
+                    item_handle,
+                } => {
+                    let key = item_handle.clone().unwrap_or_else(|| target_id.clone());
+                    let _ = self.node.ensure_document_synced(key.clone());
+                    let tree_opt = self
+                        .node
+                        .inspect_item_by_handle_or_id(key)
+                        .or_else(|| self.node.inspect_item_by_handle_or_id(target_id.clone()));
+                    if let Some(ref tree) = tree_opt {
+                        if matches!(
+                            tree.nodes.get(tree.root as usize).map(|n| &n.kind),
+                            Some(UiKind::Document { .. })
+                        ) {
+                            self.open_document_reader(item_handle, target_id);
+                            return Task::none();
+                        }
+                    }
+                    let view = self.node.inspect_item_relations(target_id);
+                    self.relations_modal = Some(RelationsModalState {
+                        view,
+                        target_tree: tree_opt,
+                    });
+                }
+                UiAction::OpenRelationsModal {
+                    target_id,
+                    target_title,
+                } => {
+                    let target_tree = self.node.inspect_item_by_handle_or_id(target_id.clone());
+                    let mut view = self.node.inspect_item_relations(target_id.clone());
+                    if view.target_title == target_id && !target_title.trim().is_empty() {
+                        view.target_title = target_title;
+                    }
+                    self.relations_modal = Some(RelationsModalState { view, target_tree });
+                }
+                UiAction::StartRespond {
+                    item_handle,
+                    summary,
+                } => {
+                    let targets = self
+                        .node
+                        .response_targets_for_handle(item_handle.clone(), self.active_weave_id.clone());
+                    self.response_draft = Some(ResponseDraftState {
+                        target_handle: item_handle,
+                        target_summary: summary,
+                        targets,
+                        selected_idx: 0,
+                        text: String::new(),
+                        error: None,
+                    });
+                }
+                UiAction::ToggleAudioPlay {
+                    audio_id,
+                    item_handle,
+                    duration_ms,
+                } => {
+                    if let Some(rec) = self.voice_recorder.take() {
+                        let _ = rec.stop();
+                    }
+                    let active_same = self
+                        .audio_player
+                        .active_view()
+                        .is_some_and(|a| a.audio_id == audio_id);
+                    let bytes = if active_same {
+                        Vec::new()
+                    } else {
+                        let lookup = item_handle.unwrap_or_else(|| audio_id.clone());
+                        match self.node.read_audio_bytes(lookup) {
+                            Some(b) => b,
+                            None => {
+                                self.last_error = Some(
+                                    "Audio stream is not synced locally yet (or key is withheld)."
+                                        .to_string(),
+                                );
+                                return Task::none();
+                            }
+                        }
+                    };
+                    if let Err(e) = self.audio_player.play_or_toggle(audio_id, bytes, duration_ms) {
+                        self.last_error = Some(e);
+                    } else {
+                        self.last_error = None;
+                    }
+                }
+                UiAction::SeekAudio {
+                    audio_id,
+                    item_handle,
+                    duration_ms,
+                    fraction,
+                } => {
+                    if let Some(rec) = self.voice_recorder.take() {
+                        let _ = rec.stop();
+                    }
+                    let active_same = self
+                        .audio_player
+                        .active_view()
+                        .is_some_and(|a| a.audio_id == audio_id);
+                    let bytes_opt = if active_same {
+                        None
+                    } else {
+                        self.node
+                            .read_audio_bytes(item_handle.unwrap_or_else(|| audio_id.clone()))
+                    };
+                    if let Err(e) = self
+                        .audio_player
+                        .seek_fraction(audio_id, bytes_opt, duration_ms, fraction)
+                    {
+                        self.last_error = Some(e);
+                    } else {
+                        self.last_error = None;
+                    }
+                }
+                UiAction::CycleAudioSpeed { audio_id } => {
+                    self.audio_player.cycle_speed(&audio_id);
+                }
+                UiAction::CopyExternalUrl(url) => {
+                    self.status_note = Some(format!(
+                        "Copied external link to clipboard (browser never opened): {url}"
+                    ));
+                    return iced::clipboard::write(url);
+                }
+                UiAction::CopyCodeBlock(code) => {
+                    self.status_note = Some("Copied code block to clipboard".to_string());
+                    return iced::clipboard::write(code);
+                }
             },
 
             Message::CloseLightbox => {
-                self.lightbox = None;
-                self.onboarding.qr_modal_open = false;
-                self.onboarding.online_accept = None;
-                self.stack_drag = None;
-                self.weave_drop_target = None;
+                if self.lightbox.is_some() {
+                    self.lightbox = None;
+                } else if self.response_draft.is_some() {
+                    self.response_draft = None;
+                } else if self.relations_modal.is_some() {
+                    self.relations_modal = None;
+                } else if self.doc_reader.is_some() {
+                    self.doc_reader = None;
+                } else {
+                    self.onboarding.qr_modal_open = false;
+                    self.onboarding.online_accept = None;
+                    self.stack_drag = None;
+                    self.weave_drop_target = None;
+                }
+            }
+
+            Message::OpenDocComposer => {
+                self.doc_composer = Some(DocComposerState {
+                    title: String::new(),
+                    summary: String::new(),
+                    body: text_editor::Content::new(),
+                    split_preview: true,
+                    preview_tree: Some(self.node.preview_markdown_draft(
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                    )),
+                    error: None,
+                });
+            }
+
+            Message::CloseDocComposer => {
+                self.doc_composer = None;
+            }
+
+            Message::DocComposerTitleChanged(v) => {
+                if let Some(ref mut comp) = self.doc_composer {
+                    comp.title = v;
+                    comp.error = None;
+                }
+                self.refresh_doc_composer_preview();
+            }
+
+            Message::DocComposerSummaryChanged(v) => {
+                if let Some(ref mut comp) = self.doc_composer {
+                    comp.summary = v;
+                }
+                self.refresh_doc_composer_preview();
+            }
+
+            Message::DocComposerEditorAction(action) => {
+                if let Some(ref mut comp) = self.doc_composer {
+                    comp.body.perform(action);
+                    comp.error = None;
+                }
+                self.refresh_doc_composer_preview();
+            }
+
+            Message::DocComposerInsertSnippet(snippet) => {
+                if let Some(ref mut comp) = self.doc_composer {
+                    comp.body
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                            Arc::new(snippet),
+                        )));
+                    comp.error = None;
+                }
+                self.refresh_doc_composer_preview();
+            }
+
+            Message::DocComposerTogglePreview => {
+                if let Some(ref mut comp) = self.doc_composer {
+                    comp.split_preview = !comp.split_preview;
+                }
+                self.refresh_doc_composer_preview();
+            }
+
+            Message::SaveDocumentToStack => {
+                let draft_opt = self
+                    .doc_composer
+                    .as_ref()
+                    .map(|c| (c.title.clone(), c.summary.clone(), c.body.text()));
+                if let Some((title, summary, body)) = draft_opt {
+                    let out = self.node.create_document_to_stack(title.clone(), summary, body);
+                    if out.ok {
+                        self.doc_composer = None;
+                        self.last_error = None;
+                        self.selected_slot = 0;
+                        self.status_note = Some(format!("Saved Document '{}' onto Stack (ToS)", title.trim()));
+                        self.refresh_stack_and_suggestions();
+                        self.refresh_weaves();
+                    } else if let Some(ref mut c) = self.doc_composer {
+                        c.error = out.error_message;
+                    }
+                }
+            }
+
+            Message::CloseDocReader => {
+                self.doc_reader = None;
+            }
+
+            Message::CloseRelationsModal => {
+                self.relations_modal = None;
+            }
+
+            Message::SelectResponseTarget(idx) => {
+                if let Some(ref mut d) = self.response_draft {
+                    if idx < d.targets.len() {
+                        d.selected_idx = idx;
+                        d.error = None;
+                    }
+                }
+            }
+
+            Message::ResponseDraftChanged(v) => {
+                if let Some(ref mut d) = self.response_draft {
+                    d.text = v;
+                    d.error = None;
+                }
+            }
+
+            Message::SubmitTextResponse => {
+                self.submit_response_draft(None);
+            }
+
+            Message::SubmitStackTosResponse => {
+                self.submit_response_draft(Some(0));
+            }
+
+            Message::CancelResponseDraft => {
+                self.response_draft = None;
+            }
+
+            Message::ToggleWeaveDocExpand(wid) => {
+                if !self.expanded_doc_weaves.remove(&wid) {
+                    self.expanded_doc_weaves.insert(wid);
+                }
+            }
+
+            Message::StartVoiceRecording => {
+                // Single-player lockout: stop any playing clip before capturing microphone input.
+                self.audio_player.stop();
+                match VoiceRecorder::start() {
+                    Ok(rec) => {
+                        self.voice_recorder = Some(rec);
+                        self.last_error = None;
+                        self.status_note = Some("Recording voice note…".to_string());
+                    }
+                    Err(e) => {
+                        self.last_error = Some(e);
+                    }
+                }
+            }
+
+            Message::StopVoiceRecording => {
+                if let Some(rec) = self.voice_recorder.take() {
+                    let (sample_rate, pcm) = rec.stop();
+                    let out = self.node.ingest_voice_note_pcm(
+                        "Voice Note".to_string(),
+                        sample_rate,
+                        pcm,
+                    );
+                    if out.ok {
+                        self.last_error = None;
+                        self.selected_slot = 0;
+                        self.status_note = Some("Saved Voice Note onto Stack (ToS)".to_string());
+                    } else {
+                        self.last_error = out.error_message;
+                    }
+                    self.refresh_stack_and_suggestions();
+                    self.refresh_weaves();
+                }
+            }
+
+            Message::CancelVoiceRecording => {
+                if let Some(rec) = self.voice_recorder.take() {
+                    let _ = rec.stop();
+                    self.status_note = Some("Canceled voice recording".to_string());
+                }
+            }
+
+            Message::AudioTick => {
+                self.audio_player.tick();
             }
 
             Message::PickImageFile { send_to_weave } => {
@@ -2251,20 +2723,26 @@ impl SubverseDesktop {
             .height(Length::Fill)
             .style(card_box(dark, true, 12.0));
 
-            let backdrop = container(modal_card)
-                .padding(28)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(move |_theme| container::Style {
-                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.78))),
-                    ..Default::default()
-                });
+            return modal_backdrop(base_root, modal_card, 28);
+        }
 
-            stack![base_root, opaque(backdrop)]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        } else if let Some(drag) = self.stack_drag.as_ref().filter(|d| d.active) {
+        if let Some(ref draft) = self.response_draft {
+            return modal_backdrop(base_root, self.view_response_modal(draft), 48);
+        }
+
+        if let Some(ref rm) = self.relations_modal {
+            return modal_backdrop(base_root, self.view_relations_modal(rm), 36);
+        }
+
+        if let Some(ref dr) = self.doc_reader {
+            return modal_backdrop(base_root, self.view_doc_reader_modal(dr), 28);
+        }
+
+        if let Some(ref comp) = self.doc_composer {
+            return modal_backdrop(base_root, self.view_doc_composer_modal(comp), 28);
+        }
+
+        if let Some(drag) = self.stack_drag.as_ref().filter(|d| d.active) {
             if let (Some(pos), Some(pill)) = (drag.current, self.stack.get(drag.slot as usize)) {
                 let type_color = hue_to_color(pill.type_hue, dark);
                 let (badge_hint, hint_color) = if let Some(dst_pill) = self
@@ -2330,6 +2808,485 @@ impl SubverseDesktop {
         } else {
             base_root
         }
+    }
+
+    fn ui_render_ctx<'a>(&'a self, expand_documents_inline: bool) -> UiRenderCtx<'a> {
+        UiRenderCtx {
+            mode_overrides: &self.collection_modes,
+            active_audio: self.audio_player.active_view(),
+            expand_documents_inline,
+            dark: self.dark_mode,
+        }
+    }
+
+    fn view_recording_banner<'a>(&self, rec: &VoiceRecorder) -> Element<'a, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+        let secs = rec.elapsed_ms() / 1000;
+        let bars = rec.live_bars();
+
+        let mut meter_row = row![
+            text("🔴").size(13).font(EMOJI_FONT),
+            text(format!("Recording {:02}:{:02}", secs / 60, secs % 60))
+                .size(12)
+                .font(Font::MONOSPACE)
+                .color(p.danger),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let mut bars_row = row![].spacing(2).align_y(Alignment::Center);
+        for level in bars {
+            let h = (((level as f32) / 100.0) * 18.0).clamp(3.0, 18.0);
+            let accent = p.accent;
+            bars_row = bars_row.push(
+                container(Space::new(3.0, h))
+                    .style(move |_theme| container::Style {
+                        background: Some(Background::Color(accent)),
+                        border: iced::Border {
+                            radius: 1.5.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+            );
+        }
+
+        meter_row = meter_row.push(bars_row);
+        meter_row = meter_row.push(horizontal_space());
+        meter_row = meter_row.push(
+            button(text("Cancel").size(11))
+                .padding([3, 9])
+                .style(subtle_button(dark, false, 6.0))
+                .on_press(Message::CancelVoiceRecording),
+        );
+        meter_row = meter_row.push(
+            button(text("⏹ Stop -> Stack").size(11))
+                .padding([4, 10])
+                .style(primary_button(dark, 6.0))
+                .on_press(Message::StopVoiceRecording),
+        );
+
+        container(meter_row)
+            .padding([5, 10])
+            .width(Length::Fill)
+            .style(chip_box(dark, 8.0))
+            .into()
+    }
+
+    fn view_doc_composer_modal<'a>(&'a self, comp: &'a DocComposerState) -> Element<'a, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+
+        let header = row![
+            text("📝").size(16).font(EMOJI_FONT),
+            text("Markdown Document Composer").size(15).color(p.text_primary),
+            horizontal_space(),
+            button(
+                text(if comp.split_preview {
+                    "Split Preview ✓"
+                } else {
+                    "Split Preview"
+                })
+                .size(12),
+            )
+            .padding([4, 10])
+            .style(subtle_button(dark, comp.split_preview, 6.0))
+            .on_press(Message::DocComposerTogglePreview),
+            button(text("Cancel").size(12))
+                .padding([4, 10])
+                .style(subtle_button(dark, false, 6.0))
+                .on_press(Message::CloseDocComposer),
+            button(text("Save -> Stack (ToS)").size(12))
+                .padding([5, 12])
+                .style(primary_button(dark, 7.0))
+                .on_press(Message::SaveDocumentToStack),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let mut col = column![header, horizontal_rule(1)].spacing(8);
+
+        if let Some(ref err) = comp.error {
+            col = col.push(
+                container(text(err.as_str()).size(12).color(p.danger))
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(chip_box(dark, 6.0)),
+            );
+        }
+
+        col = col.push(
+            row![
+                text_input("Document title…", &comp.title)
+                    .size(14)
+                    .on_input(Message::DocComposerTitleChanged)
+                    .width(Length::FillPortion(2)),
+                text_input("Optional summary / excerpt…", &comp.summary)
+                    .size(13)
+                    .on_input(Message::DocComposerSummaryChanged)
+                    .width(Length::FillPortion(3)),
+            ]
+            .spacing(8),
+        );
+
+        let toolbar_snippets = [
+            ("# H1", "# "),
+            ("## H2", "## "),
+            ("**B**", "**bold**"),
+            ("*I*", "*italic*"),
+            ("`Code`", "`code`"),
+            ("> Quote", "> "),
+            ("- List", "- "),
+            ("--- Rule", "\n---\n"),
+        ];
+        let mut toolbar = row![text("Format:")
+            .size(11)
+            .font(Font::MONOSPACE)
+            .color(p.text_muted)]
+        .spacing(5)
+        .align_y(Alignment::Center);
+        for (lbl, snip) in toolbar_snippets {
+            toolbar = toolbar.push(
+                button(text(lbl).size(11).font(Font::MONOSPACE))
+                    .padding([3, 7])
+                    .style(subtle_button(dark, false, 5.0))
+                    .on_press(Message::DocComposerInsertSnippet(snip.to_string())),
+            );
+        }
+        col = col.push(toolbar);
+
+        let mut stack_inserts = row![text("Insert from Stack:")
+            .size(11)
+            .font(Font::MONOSPACE)
+            .color(p.text_muted)]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        let mut any_insert = false;
+        for pill in &self.stack {
+            if let Some(snippet) = self.node.stack_slot_markdown_snippet(pill.index) {
+                any_insert = true;
+                stack_inserts = stack_inserts.push(
+                    button(
+                        text(format!("+ #{} {}: {}", pill.index, pill.type_name, pill.summary))
+                            .size(11),
+                    )
+                    .padding([3, 8])
+                    .style(subtle_button(dark, false, 5.0))
+                    .on_press(Message::DocComposerInsertSnippet(format!("\n{snippet}\n"))),
+                );
+            }
+        }
+        if any_insert {
+            col = col.push(
+                scrollable(stack_inserts)
+                    .direction(scrollable::Direction::Horizontal(slim_scrollbar()))
+                    .width(Length::Fill),
+            );
+        }
+
+        let editor_pane: Element<'a, Message> = container(
+            text_editor(&comp.body)
+                .placeholder(
+                    "Write Markdown here… Use ![Caption](subverse:<id>) for embeds and [Title](subverse:<id>) for citations.",
+                )
+                .font(Font::MONOSPACE)
+                .size(14)
+                .height(Length::Fill)
+                .on_action(Message::DocComposerEditorAction),
+        )
+        .padding(8)
+        .width(Length::FillPortion(1))
+        .height(Length::Fill)
+        .style(chip_box(dark, 8.0))
+        .into();
+
+        let body_area: Element<'a, Message> = if comp.split_preview {
+            let preview_el: Element<'a, Message> = if let Some(ref ptree) = comp.preview_tree {
+                let ctx = self.ui_render_ctx(true);
+                render_ui_tree(ptree, &ctx).map(Message::UiTreeAction)
+            } else {
+                text("Start typing Markdown to see live preview…")
+                    .size(12)
+                    .color(p.text_muted)
+                    .into()
+            };
+            let preview_pane = container(
+                scrollable(container(preview_el).padding(8).width(Length::Fill))
+                    .height(Length::Fill),
+            )
+            .padding(6)
+            .width(Length::FillPortion(1))
+            .height(Length::Fill)
+            .style(chip_box(dark, 8.0));
+
+            row![editor_pane, preview_pane]
+                .spacing(10)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            editor_pane
+        };
+
+        col = col.push(body_area);
+
+        container(col.width(Length::Fill).height(Length::Fill))
+            .padding(14)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(card_box(dark, true, 12.0))
+            .into()
+    }
+
+    fn view_doc_reader_modal<'a>(&'a self, dr: &'a DocReaderState) -> Element<'a, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+
+        let mut header = row![
+            text("📖").size(16).font(EMOJI_FONT),
+            text(dr.relations.target_title.as_str())
+                .size(15)
+                .color(p.text_primary),
+            horizontal_space(),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let respond_handle = dr
+            .item_handle
+            .clone()
+            .or_else(|| {
+                dr.tree
+                    .nodes
+                    .get(dr.tree.root as usize)
+                    .and_then(|n| n.item_handle.clone())
+            })
+            .unwrap_or_else(|| dr.doc_id.clone());
+        header = header.push(
+            button(text("↩ Respond").size(12))
+                .padding([4, 10])
+                .style(subtle_button(dark, false, 6.0))
+                .on_press(Message::UiTreeAction(UiAction::StartRespond {
+                    item_handle: respond_handle,
+                    summary: dr.relations.target_title.clone(),
+                })),
+        );
+        header = header.push(
+            button(text("✕ Close (Esc)").size(12))
+                .padding([4, 10])
+                .style(subtle_button(dark, false, 6.0))
+                .on_press(Message::CloseDocReader),
+        );
+
+        let expanded_ctx = self.ui_render_ctx(true);
+        let compact_ctx = self.ui_render_ctx(false);
+        let mut body = column![render_ui_tree(&dr.tree, &expanded_ctx).map(Message::UiTreeAction)]
+            .spacing(12)
+            .width(Length::Fill);
+
+        body = body.push(horizontal_rule(1));
+        body = body.push(
+            text(format!("💬 Responses ({})", dr.relations.responses.len()))
+                .size(14)
+                .color(p.text_primary),
+        );
+        if dr.relations.responses.is_empty() {
+            body = body.push(
+                text("No responses yet — click ↩ Respond to reply with text, voice note, or document.")
+                    .size(12)
+                    .color(p.text_muted),
+            );
+        } else {
+            for r in &dr.relations.responses {
+                body = body.push(render_ui_tree(&r.content, &compact_ctx).map(Message::UiTreeAction));
+            }
+        }
+
+        if !dr.relations.cited_by.is_empty() {
+            body = body.push(horizontal_rule(1));
+            body = body.push(
+                text(format!("🔗 Cited by ({})", dr.relations.cited_by.len()))
+                    .size(14)
+                    .color(p.text_primary),
+            );
+            for c in &dr.relations.cited_by {
+                body = body.push(render_ui_tree(&c.content, &compact_ctx).map(Message::UiTreeAction));
+            }
+        }
+
+        container(
+            column![
+                header,
+                horizontal_rule(1),
+                scrollable(container(body).padding([4, 12]).width(Length::Fill))
+                    .height(Length::Fill),
+            ]
+            .spacing(10)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(card_box(dark, true, 12.0))
+        .into()
+    }
+
+    fn view_relations_modal<'a>(&'a self, rm: &'a RelationsModalState) -> Element<'a, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+        let compact_ctx = self.ui_render_ctx(false);
+
+        let header = row![
+            text("💬").size(16).font(EMOJI_FONT),
+            text(format!(
+                "Thread & Citations — {}",
+                rm.view.target_title
+            ))
+            .size(15)
+            .color(p.text_primary),
+            horizontal_space(),
+            button(text("✕ Close (Esc)").size(12))
+                .padding([4, 10])
+                .style(subtle_button(dark, false, 6.0))
+                .on_press(Message::CloseRelationsModal),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let mut body = column![].spacing(10).width(Length::Fill);
+        if let Some(ref target_tree) = rm.target_tree {
+            body = body.push(render_ui_tree(target_tree, &compact_ctx).map(Message::UiTreeAction));
+            body = body.push(horizontal_rule(1));
+        }
+
+        body = body.push(
+            text(format!("💬 Responses ({})", rm.view.responses.len()))
+                .size(13)
+                .color(p.text_primary),
+        );
+        if rm.view.responses.is_empty() {
+            body = body.push(text("No responses recorded yet.").size(12).color(p.text_muted));
+        } else {
+            for r in &rm.view.responses {
+                body = body.push(render_ui_tree(&r.content, &compact_ctx).map(Message::UiTreeAction));
+            }
+        }
+
+        if !rm.view.cited_by.is_empty() {
+            body = body.push(horizontal_rule(1));
+            body = body.push(
+                text(format!("🔗 Cited by ({})", rm.view.cited_by.len()))
+                    .size(13)
+                    .color(p.text_primary),
+            );
+            for c in &rm.view.cited_by {
+                body = body.push(render_ui_tree(&c.content, &compact_ctx).map(Message::UiTreeAction));
+            }
+        }
+
+        container(
+            column![
+                header,
+                horizontal_rule(1),
+                scrollable(container(body).padding([4, 8]).width(Length::Fill))
+                    .height(Length::Fill),
+            ]
+            .spacing(10)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .padding(14)
+        .max_width(820.0)
+        .max_height(640.0)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(card_box(dark, true, 12.0))
+        .into()
+    }
+
+    fn view_response_modal<'a>(&self, draft: &'a ResponseDraftState) -> Element<'a, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+
+        let header = row![
+            text(format!("↩ Respond to: {}", draft.target_summary))
+                .size(15)
+                .color(p.text_primary),
+            horizontal_space(),
+            button(text("✕ Cancel").size(12))
+                .padding([4, 10])
+                .style(subtle_button(dark, false, 6.0))
+                .on_press(Message::CancelResponseDraft),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let dest_chips: Vec<Element<'a, Message>> = draft
+            .targets
+            .iter()
+            .enumerate()
+            .map(|(idx, opt)| {
+                let selected = idx == draft.selected_idx;
+                button(text(opt.label.as_str()).size(12))
+                    .padding([4, 10])
+                    .style(subtle_button(dark, selected, 6.0))
+                    .on_press(Message::SelectResponseTarget(idx))
+                    .into()
+            })
+            .collect();
+        let dest_row = Row::with_children(dest_chips)
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .wrap();
+
+        let mut col = column![
+            header,
+            horizontal_rule(1),
+            text("Publish destination:").size(12).color(p.text_muted),
+            dest_row,
+            row![
+                text_input("Write a text response…", &draft.text)
+                    .size(13)
+                    .on_input(Message::ResponseDraftChanged)
+                    .on_submit(Message::SubmitTextResponse)
+                    .width(Length::Fill),
+                button(text("Send Text Response").size(12))
+                    .padding([6, 12])
+                    .style(primary_button(dark, 7.0))
+                    .on_press(Message::SubmitTextResponse),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10);
+
+        if let Some(tos) = self.stack.first().filter(|sp| sp.can_send_to_weave) {
+            col = col.push(
+                button(
+                    text(format!(
+                        "Attach & Send Stack #0 ({}: {}) as Response",
+                        tos.type_name, tos.summary
+                    ))
+                    .size(12),
+                )
+                .padding([6, 12])
+                .style(subtle_button(dark, true, 7.0))
+                .on_press(Message::SubmitStackTosResponse),
+            );
+        }
+
+        if let Some(ref err) = draft.error {
+            col = col.push(text(err.as_str()).size(12).color(p.danger));
+        }
+
+        container(col)
+            .padding(16)
+            .max_width(700.0)
+            .width(Length::Fill)
+            .style(card_box(dark, true, 12.0))
+            .into()
     }
 
     fn view_top_bar(&self) -> Element<'_, Message> {
@@ -2930,6 +3887,43 @@ impl SubverseDesktop {
                             .on_press(Message::RunWord("platform".to_string())),
                         button(
                             row![
+                                text("📝").size(14).font(EMOJI_FONT),
+                                text("New Doc").size(12),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 12])
+                        .style(subtle_button(dark, false, 7.0))
+                        .on_press(Message::OpenDocComposer),
+                        button(
+                            row![
+                                text(if self.voice_recorder.is_some() {
+                                    "⏹"
+                                } else {
+                                    "🎙️"
+                                })
+                                .size(14)
+                                .font(EMOJI_FONT),
+                                text(if self.voice_recorder.is_some() {
+                                    "Stop Voice"
+                                } else {
+                                    "Voice Note"
+                                })
+                                .size(12),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 12])
+                        .style(subtle_button(dark, self.voice_recorder.is_some(), 7.0))
+                        .on_press(if self.voice_recorder.is_some() {
+                            Message::StopVoiceRecording
+                        } else {
+                            Message::StartVoiceRecording
+                        }),
+                        button(
+                            row![
                                 text("🖼️").size(14).font(EMOJI_FONT),
                                 text("Import Image").size(12),
                             ]
@@ -2942,7 +3936,8 @@ impl SubverseDesktop {
                             send_to_weave: None
                         }),
                     ]
-                    .spacing(8),
+                    .spacing(8)
+                    .wrap(),
                 ]
                 .spacing(12),
             )
@@ -3015,7 +4010,8 @@ impl SubverseDesktop {
         ]
         .align_y(Alignment::Center);
 
-        let rendered = render_ui_tree(tree, &self.collection_modes, dark).map(Message::UiTreeAction);
+        let ctx = self.ui_render_ctx(true);
+        let rendered = render_ui_tree(tree, &ctx).map(Message::UiTreeAction);
 
         let is_container_slot = slot_pill.is_some_and(|sp| sp.is_container);
         let active_drag_pill = self
@@ -3167,6 +4163,22 @@ impl SubverseDesktop {
                     .on_press(Message::PushWeavePipe),
             );
         }
+        let docs_expanded = self.expanded_doc_weaves.contains(wid);
+        header_actions = header_actions.push(with_tooltip(
+            button(
+                text(if docs_expanded {
+                    "🗂️ Cards"
+                } else {
+                    "📖 Full Posts"
+                })
+                .size(11),
+            )
+            .padding([4, 9])
+            .style(subtle_button(dark, docs_expanded, 6.0))
+            .on_press(Message::ToggleWeaveDocExpand(wid.to_string())),
+            "Toggle compact article cards vs. inline full Markdown blog posts",
+            dark,
+        ));
         if wid != "workspace" {
             if let Some(w) = summary_opt {
                 let (badge_glyph, badge_txt) = if w.is_muted {
@@ -3197,6 +4209,8 @@ impl SubverseDesktop {
         let weave_header = row![title_el, horizontal_space(), header_actions]
             .align_y(Alignment::Center);
 
+        let docs_expanded = self.expanded_doc_weaves.contains(wid);
+        let weave_ctx = self.ui_render_ctx(docs_expanded);
         let items_body: Element<'_, Message> = if self.weave_items.is_empty() {
             container(
                 text(if has_local_input {
@@ -3215,8 +4229,7 @@ impl SubverseDesktop {
             let mut items_col = column![].spacing(10).width(Length::Fill);
             for item in &self.weave_items {
                 items_col = items_col.push(
-                    render_ui_tree(&item.content, &self.collection_modes, dark)
-                        .map(Message::UiTreeAction),
+                    render_ui_tree(&item.content, &weave_ctx).map(Message::UiTreeAction),
                 );
             }
             scrollable(
@@ -3287,18 +4300,35 @@ impl SubverseDesktop {
         if has_local_input {
             let input_dock = row![
                 with_tooltip(
-                    container(
-                        row![
-                            text("Aa Text").size(11).color(p.accent),
-                            text("·").size(10).color(p.text_muted),
-                            text("🎤 📍").size(13).font(EMOJI_FONT),
-                        ]
-                        .spacing(4)
-                        .align_y(Alignment::Center),
+                    button(text("📝").size(15).font(EMOJI_FONT))
+                        .padding([4, 8])
+                        .style(subtle_button(dark, false, 6.0))
+                        .on_press(Message::OpenDocComposer),
+                    "Compose Markdown document -> Stack (ToS)",
+                    dark,
+                ),
+                with_tooltip(
+                    button(
+                        text(if self.voice_recorder.is_some() {
+                            "⏹"
+                        } else {
+                            "🎙️"
+                        })
+                        .size(15)
+                        .font(EMOJI_FONT),
                     )
-                    .padding([5, 8])
-                    .style(chip_box(dark, 6.0)),
-                    "Text input active · Voice and location helpers",
+                    .padding([4, 8])
+                    .style(subtle_button(dark, self.voice_recorder.is_some(), 6.0))
+                    .on_press(if self.voice_recorder.is_some() {
+                        Message::StopVoiceRecording
+                    } else {
+                        Message::StartVoiceRecording
+                    }),
+                    if self.voice_recorder.is_some() {
+                        "Stop voice recording -> Stack (ToS)"
+                    } else {
+                        "Record voice note -> Stack (ToS)"
+                    },
                     dark,
                 ),
                 with_tooltip(
@@ -3359,6 +4389,43 @@ impl SubverseDesktop {
                 .size(12)
                 .font(Font::MONOSPACE)
                 .color(p.text_muted),
+            with_tooltip(
+                button(text("📝 New Doc").size(11))
+                    .padding([3, 8])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(Message::OpenDocComposer),
+                "Compose Markdown document -> Stack (ToS)",
+                dark,
+            ),
+            with_tooltip(
+                button(
+                    text(if self.voice_recorder.is_some() {
+                        "⏹ Stop Rec"
+                    } else {
+                        "🎙️ Record"
+                    })
+                    .size(11),
+                )
+                .padding([3, 8])
+                .style(subtle_button(dark, self.voice_recorder.is_some(), 6.0))
+                .on_press(if self.voice_recorder.is_some() {
+                    Message::StopVoiceRecording
+                } else {
+                    Message::StartVoiceRecording
+                }),
+                "Record voice note straight onto Stack (ToS)",
+                dark,
+            ),
+            with_tooltip(
+                button(text("🖼️ Image").size(11))
+                    .padding([3, 8])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(Message::PickImageFile {
+                        send_to_weave: None
+                    }),
+                "Import image file onto Stack (ToS)",
+                dark,
+            ),
             horizontal_space(),
         ]
         .align_y(Alignment::Center)
@@ -3600,7 +4667,15 @@ impl SubverseDesktop {
         };
 
         // 2. Spec-driven Suggested Words strip + Expandable Module Browser + Pinned Inspector + REPL controls
-        let header_slot: Element<'_, Message> = container(stack_header)
+        let header_content: Element<'_, Message> = if let Some(ref rec) = self.voice_recorder {
+            column![stack_header, self.view_recording_banner(rec)]
+                .spacing(6)
+                .width(Length::Fill)
+                .into()
+        } else {
+            stack_header.into()
+        };
+        let header_slot: Element<'_, Message> = container(header_content)
             .padding(Padding {
                 top: 0.0,
                 right: 0.0,
@@ -4102,6 +5177,27 @@ impl SubverseDesktop {
             .height(Length::Fill)
             .into()
     }
+}
+
+fn modal_backdrop<'a>(
+    base: Element<'a, Message>,
+    card: impl Into<Element<'a, Message>>,
+    pad: u16,
+) -> Element<'a, Message> {
+    let backdrop = container(card)
+        .padding(pad)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.78))),
+            ..Default::default()
+        });
+    stack![base, opaque(backdrop)]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 fn main() -> iced::Result {
@@ -5000,6 +6096,189 @@ mod tests {
             );
             assert_eq!(status, iced::event::Status::Captured);
             assert!(matches!(msgs.as_slice(), [Message::ToggleWordsExpanded]));
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn audio_player_single_lockout_speed_seek_and_no_auto_advance() {
+        let mut player = AudioPlayer::new_simulated_for_test();
+        assert!(!player.is_active());
+        assert!(player.active_view().is_none());
+
+        // Start clip A
+        player
+            .play_or_toggle("clip_a".to_string(), vec![1, 2, 3], 4_000)
+            .unwrap();
+        assert!(player.is_active());
+        assert_eq!(
+            player.active_view().as_ref().map(|v| v.audio_id.as_str()),
+            Some("clip_a")
+        );
+
+        // Starting clip B enforces strict single-player lockout (stops clip A)
+        player
+            .play_or_toggle("clip_b".to_string(), vec![4, 5, 6], 6_000)
+            .unwrap();
+        let view_b = player.active_view().expect("clip_b active");
+        assert_eq!(view_b.audio_id, "clip_b");
+        assert!(view_b.playing);
+        assert!((view_b.speed - 1.0).abs() < 0.01);
+
+        // Speed cycles 1x -> 1.5x -> 2x -> 1x
+        player.cycle_speed("clip_b");
+        assert!((player.active_view().unwrap().speed - 1.5).abs() < 0.05);
+        player.cycle_speed("clip_b");
+        assert!((player.active_view().unwrap().speed - 2.0).abs() < 0.05);
+        player.cycle_speed("clip_b");
+        assert!((player.active_view().unwrap().speed - 1.0).abs() < 0.05);
+
+        // Seek to 50% (3_000 ms)
+        player
+            .seek_fraction("clip_b".to_string(), None, 6_000, 0.5)
+            .unwrap();
+        let after_seek = player.active_view().unwrap();
+        assert_eq!(after_seek.position_ms, 3_000);
+        assert!((after_seek.progress - 0.5).abs() < 0.02);
+
+        // Advancing past EOF stops cleanly without auto-advancing to another clip
+        player.advance_for_test(std::time::Duration::from_millis(4_000));
+        assert!(!player.is_active());
+        assert!(player.active_view().is_none());
+
+        // Starting and explicit stop
+        player
+            .play_or_toggle("clip_a".to_string(), vec![1, 2], 2_000)
+            .unwrap();
+        assert!(player.is_active());
+        player.stop();
+        assert!(!player.is_active());
+        assert!(player.active_view().is_none());
+    }
+
+    #[test]
+    fn desktop_document_composer_reader_voice_note_stack_and_responds_to_flow() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_rich_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+
+            // 1. Open Document Composer, test live Split Preview & save Document -> Stack (ToS)
+            let _ = app.update(Message::OpenDocComposer);
+            assert!(app.doc_composer.is_some());
+            let _ = app.update(Message::DocComposerTitleChanged("Field Notes".to_string()));
+            let _ = app.update(Message::DocComposerInsertSnippet(
+                "# Field Notes\n\nCopy link [Site](https://example.org) and ![Track](https://evil.example/a.png)"
+                    .to_string(),
+            ));
+            let _ = app.view();
+
+            let _ = app.update(Message::SaveDocumentToStack);
+            assert!(app.doc_composer.is_none());
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.stack.len(), 1);
+            assert_eq!(app.stack[0].type_name, "Document");
+
+            // 2. Create "My Blog" stream + view-stream weave, drop Document into it, toggle Full Posts
+            let _ = app.update(Message::RunWord(
+                r#""My Blog" new-stream 👥 view-stream"#.to_string(),
+            ));
+            assert_eq!(app.last_error, None);
+            let _ = app.update(Message::DropStackSlot(0));
+            assert_eq!(app.stack.len(), 2);
+            let _ = app.update(Message::MoveStackSlot { from: 1, to: 0 });
+            let _ = app.update(Message::PutTosInto(1));
+            assert_eq!(app.last_error, None);
+
+            let blog_wid = app
+                .weaves
+                .iter()
+                .find(|w| w.title == "My Blog")
+                .expect("My Blog weave")
+                .weave_id
+                .clone();
+            for _ in 0..30 {
+                if !app.node.weave_items(blog_wid.clone()).is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            }
+            let _ = app.update(Message::SelectWeave(blog_wid.clone()));
+            assert_eq!(app.weave_items.len(), 1);
+            let _ = app.view();
+
+            let _ = app.update(Message::ToggleWeaveDocExpand(blog_wid.clone()));
+            assert!(app.expanded_doc_weaves.contains(&blog_wid));
+            let _ = app.view();
+
+            // 3. Open Document Reader modal & test copy-only external link action
+            let doc_root = &app.weave_items[0].content.nodes[app.weave_items[0].content.root as usize];
+            let (doc_id, doc_handle) = match &doc_root.kind {
+                UiKind::Document { doc_id, .. } => (doc_id.clone(), doc_root.item_handle.clone()),
+                other => panic!("expected Document in blog weave, got {other:?}"),
+            };
+            let _ = app.update(Message::UiTreeAction(UiAction::OpenDocumentReader {
+                item_handle: doc_handle.clone(),
+                doc_id: doc_id.clone(),
+            }));
+            assert!(app.doc_reader.is_some());
+            let _ = app.view();
+
+            let _ = app.update(Message::UiTreeAction(UiAction::CopyExternalUrl(
+                "https://example.org".to_string(),
+            )));
+            assert!(app
+                .status_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("clipboard"));
+
+            // 4. Ingest synthetic voice note straight to ToS & send Stack #0 as response to Document
+            let pcm: Vec<i16> = (0..4_000)
+                .map(|i| ((i as f32 * 0.1).sin() * 8_000.0) as i16)
+                .collect();
+            assert!(app
+                .node
+                .ingest_voice_note_pcm("Reply Audio".to_string(), 16_000, pcm)
+                .ok);
+            app.refresh_stack_and_suggestions();
+            assert_eq!(app.stack[0].type_name, "Audio");
+
+            let _ = app.update(Message::UiTreeAction(UiAction::StartRespond {
+                item_handle: doc_handle.expect("doc handle"),
+                summary: "Field Notes".to_string(),
+            }));
+            assert!(app.response_draft.is_some());
+            let stream_idx = app
+                .response_draft
+                .as_ref()
+                .unwrap()
+                .targets
+                .iter()
+                .position(|t| t.kind == "stack_stream")
+                .expect("stack_stream response target");
+            let _ = app.update(Message::SelectResponseTarget(stream_idx));
+            let _ = app.view();
+            let _ = app.update(Message::SubmitStackTosResponse);
+            assert!(app.response_draft.is_none());
+            assert_eq!(app.last_error, None);
+
+            // 5. Open Relations modal and render cleanly
+            let _ = app.update(Message::UiTreeAction(UiAction::OpenRelationsModal {
+                target_id: doc_id,
+                target_title: "Field Notes".to_string(),
+            }));
+            assert!(app.relations_modal.is_some());
+            assert_eq!(app.relations_modal.as_ref().unwrap().view.responses.len(), 1);
+            let _ = app.view();
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

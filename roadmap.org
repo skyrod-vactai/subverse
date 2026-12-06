@@ -273,3 +273,13 @@ Takeaways:
 + Submit tax information with supporting calculations
 + Request official records with identity verification
 + Register for benefits with eligibility determination
+** TODO Rich viewers and publishing follow-ups
+*** TODO Swarmed geohash/regional map tiles and live location viewer
+- Ingest OpenStreetMap / regional vector map tiles (e.g. =.pmtiles= or geohash-sharded tile sub-streams) via publisher services so peers swarm map tiles over =libp2p= without leaking viewport queries to external tile servers.
+- Add a pure-Rust map canvas renderer for =Location= / region items and live location-sharing sub-stream updates.
+*** TODO Per-document sub-stream versioning and revision history UX
+- Append revised =Document= snapshots to the document's child sub-stream while preserving stable =doc_stream_id= / =cites= / =responds_to= targets and offering diff/revision inspection in the Reader.
+*** TODO Topic-aligned response routing and multi-stream promotion
+- Support filtering =responds_to= threads across topic weaves and curating or promoting selected responses into public discussion or blog index streams.
+*** TODO Android Jetpack Compose parity for rich viewers and UniFFI regeneration
+- Regenerate UniFFI Kotlin bindings via =scripts/sync_android.sh= and implement Jetpack Compose viewers/composers for Markdown =Document= cards, FLAC voice note recording/waveform playback, and =responds_to= / =cites= threads.

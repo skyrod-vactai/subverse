@@ -2,12 +2,18 @@ use crate::theme::{
     card_box, chip_box, hue_to_color, message_bubble_box, primary_button, subtle_button,
     txt as text, with_tooltip, Palette, EMOJI_FONT,
 };
-use iced::widget::{button, column, container, horizontal_space, image, row, scrollable};
-use iced::{Alignment, ContentFit, Element, Font, Length};
+use iced::font::{Style as FontStyle, Weight as FontWeight};
+use iced::mouse;
+use iced::widget::{
+    button, canvas, column, container, horizontal_rule, horizontal_space, image, rich_text, row,
+    scrollable, span, Canvas,
+};
+use iced::{Alignment, Color, ContentFit, Element, Font, Length, Point, Rectangle, Size};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock};
-use subverse_core::{CollectionMode, UiKind, UiNode, UiTree};
+use subverse_core::{CollectionMode, MdBlock, MdLink, MdSpan, UiItemRef, UiKind, UiNode, UiTree};
 
 #[derive(Clone)]
 struct CachedImage {
@@ -53,6 +59,23 @@ pub fn cached_image_for_bytes(bytes: &[u8]) -> Option<(image::Handle, (u32, u32)
     decoded.map(|c| (c.handle, c.dimensions))
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveAudioView {
+    pub audio_id: String,
+    pub playing: bool,
+    pub progress: f32,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub speed: f32,
+}
+
+pub struct UiRenderCtx<'a> {
+    pub mode_overrides: &'a HashMap<u32, CollectionMode>,
+    pub active_audio: Option<ActiveAudioView>,
+    pub expand_documents_inline: bool,
+    pub dark: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum UiAction {
     TapHandle(String),
@@ -62,8 +85,14 @@ pub enum UiAction {
     },
     LoadSnippet(String),
     PayInvoice(String),
-    SetCollectionMode { node_id: u32, mode: CollectionMode },
-    OpenImage { title: String, bytes: Vec<u8> },
+    SetCollectionMode {
+        node_id: u32,
+        mode: CollectionMode,
+    },
+    OpenImage {
+        title: String,
+        bytes: Vec<u8>,
+    },
     OpenIntroAcceptModal {
         invite_id: String,
         introducer_name: String,
@@ -71,16 +100,44 @@ pub enum UiAction {
         subject_display_name: String,
     },
     IgnoreIntro(String),
+    OpenDocumentReader {
+        item_handle: Option<String>,
+        doc_id: String,
+    },
+    OpenCitation {
+        target_id: String,
+        item_handle: Option<String>,
+    },
+    OpenRelationsModal {
+        target_id: String,
+        target_title: String,
+    },
+    StartRespond {
+        item_handle: String,
+        summary: String,
+    },
+    ToggleAudioPlay {
+        audio_id: String,
+        item_handle: Option<String>,
+        duration_ms: u64,
+    },
+    SeekAudio {
+        audio_id: String,
+        item_handle: Option<String>,
+        duration_ms: u64,
+        fraction: f32,
+    },
+    CycleAudioSpeed {
+        audio_id: String,
+    },
+    CopyExternalUrl(String),
+    CopyCodeBlock(String),
 }
 
-pub fn render_ui_tree<'a>(
-    tree: &'a UiTree,
-    mode_overrides: &'a HashMap<u32, CollectionMode>,
-    dark: bool,
-) -> Element<'a, UiAction> {
+pub fn render_ui_tree<'a>(tree: &'a UiTree, ctx: &UiRenderCtx<'a>) -> Element<'a, UiAction> {
     let root_idx = tree.root as usize;
     if let Some(root_node) = tree.nodes.get(root_idx) {
-        render_ui_node(tree, root_node, mode_overrides, dark, false)
+        render_ui_node(tree, root_node, ctx, false, true)
     } else {
         text("Empty value").size(13).into()
     }
@@ -89,10 +146,11 @@ pub fn render_ui_tree<'a>(
 fn render_ui_node<'a>(
     tree: &'a UiTree,
     node: &'a UiNode,
-    mode_overrides: &'a HashMap<u32, CollectionMode>,
-    dark: bool,
+    ctx: &UiRenderCtx<'a>,
     in_grid: bool,
+    show_actions: bool,
 ) -> Element<'a, UiAction> {
+    let dark = ctx.dark;
     let p = Palette::for_theme(dark);
     let highlighted = node.on_stack || node.sealed_in_tos_stream;
 
@@ -148,25 +206,171 @@ fn render_ui_node<'a>(
         .into(),
 
         UiKind::Audio {
+            audio_id,
+            stream_id: _,
             title,
-            duration_secs,
-            ..
+            duration_ms,
+            waveform,
+            size_bytes,
+            author,
+            reshare_allowed,
+            blob_ready,
         } => {
-            let dur = duration_secs
-                .map(|s| format!(" · {:02}:{:02}", s / 60, s % 60))
-                .unwrap_or_default();
-            container(
-                row![
-                    text("🎵").size(16).font(EMOJI_FONT),
-                    text(format!("{title}{dur}")).size(13).color(p.text_primary),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .padding([8, 12])
+            let active = ctx
+                .active_audio
+                .as_ref()
+                .filter(|a| &a.audio_id == audio_id);
+            let is_playing = active.is_some_and(|a| a.playing);
+            let progress = active.map(|a| a.progress.clamp(0.0, 1.0)).unwrap_or(0.0);
+            let pos_ms = active.map(|a| a.position_ms).unwrap_or(0);
+            let eff_dur_ms = if *duration_ms > 0 {
+                *duration_ms
+            } else {
+                active.map(|a| a.duration_ms).unwrap_or(0)
+            };
+            let speed = active.map(|a| a.speed).unwrap_or(1.0);
+
+            let mut card_col = column![].spacing(8).width(Length::Fill);
+            if show_actions {
+                if let Some(ref parent) = node.responds_to {
+                    card_col = card_col.push(responds_to_chip(parent, dark));
+                }
+            }
+
+            let play_glyph = if is_playing { "⏸" } else { "▶" };
+            let can_attempt_play = *blob_ready || *reshare_allowed;
+            let play_btn: Element<'a, UiAction> = if can_attempt_play {
+                with_tooltip(
+                    button(
+                        text(play_glyph)
+                            .size(14)
+                            .font(EMOJI_FONT),
+                    )
+                    .padding([6, 11])
+                    .style(subtle_button(dark, is_playing, 8.0))
+                    .on_press(UiAction::ToggleAudioPlay {
+                        audio_id: audio_id.clone(),
+                        item_handle: node.item_handle.clone(),
+                        duration_ms: eff_dur_ms,
+                    }),
+                    if is_playing {
+                        "Pause voice note"
+                    } else if *blob_ready {
+                        "Play voice note"
+                    } else {
+                        "Sync & play voice note"
+                    },
+                    dark,
+                )
+            } else {
+                container(text("🔒").size(14).font(EMOJI_FONT))
+                    .padding([6, 10])
+                    .style(chip_box(dark, 8.0))
+                    .into()
+            };
+
+            let wave_canvas = Canvas::new(WaveformCanvas {
+                audio_id: audio_id.clone(),
+                item_handle: node.item_handle.clone(),
+                duration_ms: eff_dur_ms,
+                waveform: waveform.clone(),
+                progress,
+                dark,
+            })
             .width(Length::Fill)
-            .style(card_box(dark, false, 10.0))
-            .into()
+            .height(Length::Fixed(34.0));
+
+            let mut controls_row = row![play_btn, wave_canvas]
+                .spacing(10)
+                .align_y(Alignment::Center);
+
+            if active.is_some() {
+                controls_row = controls_row.push(with_tooltip(
+                    button(
+                        text(format_speed(speed))
+                            .size(11)
+                            .font(Font::MONOSPACE),
+                    )
+                    .padding([4, 8])
+                    .style(subtle_button(dark, (speed - 1.0).abs() > 0.05, 6.0))
+                    .on_press(UiAction::CycleAudioSpeed {
+                        audio_id: audio_id.clone(),
+                    }),
+                    "Cycle playback speed (1× / 1.5× / 2×)",
+                    dark,
+                ));
+            }
+            card_col = card_col.push(controls_row);
+
+            let mut meta_parts: Vec<String> = Vec::new();
+            if eff_dur_ms > 0 || pos_ms > 0 {
+                meta_parts.push(format!(
+                    "{} / {}",
+                    format_duration_ms(pos_ms, false),
+                    format_duration_ms(eff_dur_ms, true)
+                ));
+            }
+            if let Some(a) = author {
+                if !a.is_empty() {
+                    meta_parts.push(a.clone());
+                }
+            }
+            if let Some(sz) = size_bytes {
+                meta_parts.push(format_bytes(*sz));
+            }
+            if !blob_ready {
+                meta_parts.push(if *reshare_allowed {
+                    "⏳ Syncing audio…".to_string()
+                } else {
+                    "🔒 Eyes-only (key withheld)".to_string()
+                });
+            } else if !reshare_allowed {
+                meta_parts.push("🔒 Eyes-only".to_string());
+            }
+
+            let mut info_row = row![
+                text("🎙️").size(15).font(EMOJI_FONT),
+                column![
+                    text(title.as_str()).size(13).color(p.text_primary),
+                    text(meta_parts.join(" · "))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_muted),
+                ]
+                .spacing(1),
+                horizontal_space(),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if let Some(ref h) = node.item_handle {
+                info_row = info_row.push(plus_stack_button(
+                    h,
+                    node.on_stack,
+                    node.sealed_in_tos_stream,
+                    dark,
+                ));
+            }
+            card_col = card_col.push(info_row);
+
+            if show_actions {
+                if let Some(rel_bar) = relations_footer_row(
+                    node.item_handle.as_ref(),
+                    node.item_id.as_ref(),
+                    node.response_count,
+                    node.cited_by_count,
+                    title.clone(),
+                    dark,
+                ) {
+                    card_col = card_col.push(rel_bar);
+                }
+            }
+
+            container(card_col)
+                .padding(10)
+                .width(Length::Fill)
+                .style(card_box(dark, highlighted, 10.0))
+                .into()
         }
 
         UiKind::Video {
@@ -191,6 +395,158 @@ fn render_ui_node<'a>(
             .into()
         }
 
+        UiKind::Document {
+            doc_id,
+            stream_id: _,
+            title,
+            summary,
+            author_id: _,
+            author_name,
+            published_at_ms: _,
+            published_at_display,
+            reading_time_mins,
+            hero_media_node,
+            blocks,
+            raw_markdown: _,
+            body_loaded,
+        } => {
+            let mut card_col = column![].spacing(8).width(Length::Fill);
+            if show_actions {
+                if let Some(ref parent) = node.responds_to {
+                    card_col = card_col.push(responds_to_chip(parent, dark));
+                }
+            }
+
+            let mut meta_parts = Vec::new();
+            if !author_name.is_empty() {
+                meta_parts.push(author_name.clone());
+            }
+            if !published_at_display.is_empty() {
+                meta_parts.push(published_at_display.clone());
+            }
+            meta_parts.push(format!("{} min read", (*reading_time_mins).max(1)));
+            let meta_line = meta_parts.join(" · ");
+
+            let mut top_bar = row![
+                container(
+                    row![
+                        text("📄").size(12).font(EMOJI_FONT),
+                        text("Document").size(11).font(Font::MONOSPACE).color(p.accent),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([2, 7])
+                .style(chip_box(dark, 6.0)),
+                text(meta_line).size(11).color(p.text_muted),
+                horizontal_space(),
+                button(text(if ctx.expand_documents_inline { "📖 Reader" } else { "📖 Read" }).size(11))
+                    .padding([3, 9])
+                    .style(subtle_button(dark, !ctx.expand_documents_inline, 6.0))
+                    .on_press(UiAction::OpenDocumentReader {
+                        item_handle: node.item_handle.clone(),
+                        doc_id: doc_id.clone(),
+                    }),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if let Some(ref h) = node.item_handle {
+                top_bar = top_bar.push(plus_stack_button(
+                    h,
+                    node.on_stack,
+                    node.sealed_in_tos_stream,
+                    dark,
+                ));
+            }
+            card_col = card_col.push(top_bar);
+
+            let title_size = if ctx.expand_documents_inline { 19 } else { 16 };
+            card_col = card_col.push(
+                text(title.as_str())
+                    .size(title_size)
+                    .font(Font {
+                        weight: FontWeight::Bold,
+                        ..Font::DEFAULT
+                    })
+                    .color(p.text_primary),
+            );
+
+            if !ctx.expand_documents_inline {
+                let mut preview_row = row![].spacing(10).align_y(Alignment::Center);
+                if let Some(hero_idx) = hero_media_node {
+                    if let Some(hero_node) = tree.nodes.get(*hero_idx as usize) {
+                        if let UiKind::Image {
+                            preview_bytes: Some(ref bytes),
+                            ref alt,
+                            ..
+                        } = hero_node.kind
+                        {
+                            if let Some(thumb) = clickable_thumbnail(
+                                bytes,
+                                if alt.is_empty() { title.clone() } else { alt.clone() },
+                                68.0,
+                                dark,
+                            ) {
+                                preview_row = preview_row.push(thumb);
+                            }
+                        }
+                    }
+                }
+                if !summary.is_empty() {
+                    preview_row = preview_row.push(
+                        text(summary.as_str())
+                            .size(13)
+                            .color(p.text_muted)
+                            .width(Length::Fill),
+                    );
+                }
+                if hero_media_node.is_some() || !summary.is_empty() {
+                    card_col = card_col.push(preview_row);
+                }
+            } else {
+                card_col = card_col.push(horizontal_rule(1));
+                if !*body_loaded && blocks.is_empty() {
+                    card_col = card_col.push(
+                        container(
+                            row![
+                                text("⏳").size(14).font(EMOJI_FONT),
+                                text("Syncing document sub-stream…")
+                                    .size(12)
+                                    .color(p.text_muted),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([8, 10])
+                        .width(Length::Fill)
+                        .style(chip_box(dark, 8.0)),
+                    );
+                } else {
+                    card_col = card_col.push(render_md_blocks(tree, blocks, ctx));
+                }
+            }
+
+            if show_actions {
+                if let Some(rel_bar) = relations_footer_row(
+                    node.item_handle.as_ref(),
+                    node.item_id.as_ref(),
+                    node.response_count,
+                    node.cited_by_count,
+                    title.clone(),
+                    dark,
+                ) {
+                    card_col = card_col.push(rel_bar);
+                }
+            }
+
+            container(card_col)
+                .padding(12)
+                .width(Length::Fill)
+                .style(card_box(dark, highlighted, 12.0))
+                .into()
+        }
+
         UiKind::Image {
             alt,
             size_bytes,
@@ -200,6 +556,11 @@ fn render_ui_node<'a>(
             ..
         } => {
             let mut body = column![].spacing(8);
+            if show_actions {
+                if let Some(ref parent) = node.responds_to {
+                    body = body.push(responds_to_chip(parent, dark));
+                }
+            }
             let mut meta_parts: Vec<String> = Vec::new();
             if let Some(a) = author {
                 if !a.is_empty() {
@@ -294,6 +655,18 @@ fn render_ui_node<'a>(
             }
 
             body = body.push(footer);
+            if show_actions {
+                if let Some(rel_bar) = relations_footer_row(
+                    node.item_handle.as_ref(),
+                    node.item_id.as_ref(),
+                    node.response_count,
+                    node.cited_by_count,
+                    alt.clone(),
+                    dark,
+                ) {
+                    body = body.push(rel_bar);
+                }
+            }
             container(body)
                 .padding(10)
                 .width(Length::Fill)
@@ -343,25 +716,65 @@ fn render_ui_node<'a>(
             content_node,
             ..
         } => {
-            let inner = tree
-                .nodes
-                .get(*content_node as usize)
-                .map(|n| render_ui_node(tree, n, mode_overrides, dark, false))
+            let inner_node_opt = tree.nodes.get(*content_node as usize);
+            let inner = inner_node_opt
+                .map(|n| render_ui_node(tree, n, ctx, false, false))
                 .unwrap_or_else(|| text("").into());
 
-            let bubble = container(inner)
+            let parent_ref = node
+                .responds_to
+                .as_ref()
+                .or_else(|| inner_node_opt.and_then(|n| n.responds_to.as_ref()));
+            let resp_cnt = node
+                .response_count
+                .max(inner_node_opt.map(|n| n.response_count).unwrap_or(0));
+            let cite_cnt = node
+                .cited_by_count
+                .max(inner_node_opt.map(|n| n.cited_by_count).unwrap_or(0));
+            let eff_handle = node
+                .item_handle
+                .as_ref()
+                .or_else(|| inner_node_opt.and_then(|n| n.item_handle.as_ref()));
+            let eff_id = node
+                .item_id
+                .as_ref()
+                .or_else(|| inner_node_opt.and_then(|n| n.item_id.as_ref()));
+            let summary_hint = inner_node_opt
+                .map(|n| node_summary_hint(tree, n))
+                .unwrap_or_else(|| "Message".to_string());
+
+            let mut bubble_col = column![].spacing(6);
+            if show_actions {
+                if let Some(parent) = parent_ref {
+                    bubble_col = bubble_col.push(responds_to_chip(parent, dark));
+                }
+            }
+            bubble_col = bubble_col.push(inner);
+
+            let bubble = container(bubble_col)
                 .padding([8, 12])
                 .width(Length::Shrink)
-                .max_width(520.0)
+                .max_width(580.0)
                 .style(message_bubble_box(dark, *is_own));
+
+            let rel_footer = if show_actions {
+                relations_footer_row(eff_handle, eff_id, resp_cnt, cite_cnt, summary_hint, dark)
+            } else {
+                None
+            };
 
             if *is_own {
                 let mut msg_col = column![bubble].spacing(3).align_x(Alignment::End);
-                if !sent_at_display.is_empty() {
-                    msg_col = msg_col.push(
-                        container(text(sent_at_display.as_str()).size(10).color(p.text_muted))
-                            .padding([0, 4]),
-                    );
+                if !sent_at_display.is_empty() || rel_footer.is_some() {
+                    let mut bottom_row = row![].spacing(8).align_y(Alignment::Center);
+                    if let Some(rf) = rel_footer {
+                        bottom_row = bottom_row.push(rf);
+                    }
+                    if !sent_at_display.is_empty() {
+                        bottom_row = bottom_row
+                            .push(text(sent_at_display.as_str()).size(10).color(p.text_muted));
+                    }
+                    msg_col = msg_col.push(container(bottom_row).padding([0, 4]));
                 }
                 container(msg_col)
                     .width(Length::Fill)
@@ -382,6 +795,9 @@ fn render_ui_node<'a>(
                     msg_col = msg_col.push(container(meta_row).padding([0, 4]));
                 }
                 msg_col = msg_col.push(bubble);
+                if let Some(rf) = rel_footer {
+                    msg_col = msg_col.push(container(rf).padding([0, 4]));
+                }
                 container(msg_col)
                     .width(Length::Fill)
                     .align_x(Alignment::Start)
@@ -648,7 +1064,7 @@ fn render_ui_node<'a>(
 
             let mut top_right = row![].spacing(8).align_y(Alignment::Center);
             if let Some(metric) = metric_or_media_node(*metric_node, tree) {
-                top_right = top_right.push(render_ui_node(tree, metric, mode_overrides, dark, false));
+                top_right = top_right.push(render_ui_node(tree, metric, ctx, false, false));
             }
             if let Some(ref h) = node.item_handle {
                 top_right = top_right.push(plus_stack_button(
@@ -659,10 +1075,17 @@ fn render_ui_node<'a>(
                 ));
             }
 
-            let mut card_col = column![row![top_left, horizontal_space(), top_right]
-                .spacing(8)
-                .align_y(Alignment::Center)]
-            .spacing(8);
+            let mut card_col = column![].spacing(8);
+            if show_actions {
+                if let Some(ref parent) = node.responds_to {
+                    card_col = card_col.push(responds_to_chip(parent, dark));
+                }
+            }
+            card_col = card_col.push(
+                row![top_left, horizontal_space(), top_right]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+            );
 
             if !fields.is_empty() {
                 let mut field_rows = column![].spacing(4);
@@ -678,7 +1101,7 @@ fn render_ui_node<'a>(
                                         .size(11)
                                         .font(Font::MONOSPACE)
                                         .color(p.text_muted),
-                                    render_ui_node(tree, val_node, mode_overrides, dark, false),
+                                    render_ui_node(tree, val_node, ctx, false, false),
                                 ]
                                 .spacing(3),
                             );
@@ -711,6 +1134,19 @@ fn render_ui_node<'a>(
                 card_col = card_col.push(field_rows);
             }
 
+            if show_actions {
+                if let Some(rel_bar) = relations_footer_row(
+                    node.item_handle.as_ref(),
+                    node.item_id.as_ref(),
+                    node.response_count,
+                    node.cited_by_count,
+                    heading.to_string(),
+                    dark,
+                ) {
+                    card_col = card_col.push(rel_bar);
+                }
+            }
+
             container(card_col)
                 .padding(10)
                 .width(Length::Fill)
@@ -731,16 +1167,14 @@ fn render_ui_node<'a>(
             } else {
                 hue_to_color(*type_hue, dark)
             };
-            let mut header_left = row![
-                container(
-                    text(type_label)
-                        .size(11)
-                        .font(Font::MONOSPACE)
-                        .color(badge_color),
-                )
-                .padding([2, 8])
-                .style(chip_box(dark, 6.0)),
-            ]
+            let mut header_left = row![container(
+                text(type_label)
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(badge_color),
+            )
+            .padding([2, 8])
+            .style(chip_box(dark, 6.0)),]
             .spacing(8)
             .align_y(Alignment::Center);
 
@@ -781,7 +1215,7 @@ fn render_ui_node<'a>(
                     .color(p.text_muted);
                 let key_cell = container(key_text).width(Length::Fixed(116.0));
 
-                let val_el = render_ui_node(tree, val_node, mode_overrides, dark, false);
+                let val_el = render_ui_node(tree, val_node, ctx, false, false);
                 let is_compact_val = matches!(
                     val_node.kind,
                     UiKind::DrilldownRef { .. }
@@ -909,7 +1343,8 @@ fn render_ui_node<'a>(
             is_set,
             truncated_count,
         } => {
-            let active_mode = mode_overrides
+            let active_mode = ctx
+                .mode_overrides
                 .get(&node.id)
                 .copied()
                 .unwrap_or(*default_mode);
@@ -999,14 +1434,8 @@ fn render_ui_node<'a>(
                         for child_id in pair {
                             if let Some(child_node) = tree.nodes.get(*child_id as usize) {
                                 r = r.push(
-                                    container(render_ui_node(
-                                        tree,
-                                        child_node,
-                                        mode_overrides,
-                                        dark,
-                                        true,
-                                    ))
-                                    .width(Length::FillPortion(1)),
+                                    container(render_ui_node(tree, child_node, ctx, true, true))
+                                        .width(Length::FillPortion(1)),
                                 );
                             }
                         }
@@ -1033,13 +1462,7 @@ fn render_ui_node<'a>(
                         let mut list_col = column![].spacing(6);
                         for (idx, child_id) in items.iter().enumerate() {
                             if let Some(child_node) = tree.nodes.get(*child_id as usize) {
-                                let child_el = render_ui_node(
-                                    tree,
-                                    child_node,
-                                    mode_overrides,
-                                    dark,
-                                    false,
-                                );
+                                let child_el = render_ui_node(tree, child_node, ctx, false, true);
                                 if *is_set {
                                     list_col = list_col.push(child_el);
                                 } else {
@@ -1077,6 +1500,486 @@ fn render_ui_node<'a>(
     }
 }
 
+/// Renders structured Markdown blocks (`Document` body and Document Reader content),
+/// strictly keeping external `https://` links copy-only and external images blocked.
+pub fn render_md_blocks<'a>(
+    tree: &'a UiTree,
+    blocks: &'a [MdBlock],
+    ctx: &UiRenderCtx<'a>,
+) -> Element<'a, UiAction> {
+    let dark = ctx.dark;
+    let p = Palette::for_theme(dark);
+    let mut col = column![].spacing(8).width(Length::Fill);
+
+    for block in blocks {
+        match block {
+            MdBlock::Heading { level, spans } => {
+                let sz = match level {
+                    1 => 22.0,
+                    2 => 18.0,
+                    3 => 16.0,
+                    _ => 15.0,
+                };
+                col = col.push(render_md_spans(spans, sz, true, false, &p));
+                if *level <= 2 {
+                    col = col.push(horizontal_rule(1));
+                }
+            }
+            MdBlock::Paragraph { spans } => {
+                col = col.push(render_md_spans(spans, 14.0, false, false, &p));
+            }
+            MdBlock::Quote { lines } => {
+                col = col.push(
+                    container(render_md_spans(lines, 13.5, false, true, &p))
+                        .padding([6, 12])
+                        .width(Length::Fill)
+                        .style(chip_box(dark, 6.0)),
+                );
+            }
+            MdBlock::ListItem { bullet, spans } => {
+                col = col.push(
+                    row![
+                        text(bullet.as_str())
+                            .size(13)
+                            .font(Font::MONOSPACE)
+                            .color(p.accent),
+                        render_md_spans(spans, 14.0, false, false, &p),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Start)
+                    .width(Length::Fill),
+                );
+            }
+            MdBlock::CodeBlock { lang, code } => {
+                let lang_lbl = lang.as_deref().filter(|s| !s.is_empty()).unwrap_or("code");
+                let code_header = row![
+                    text(lang_lbl)
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_muted),
+                    horizontal_space(),
+                    button(text("📋 Copy").size(11))
+                        .padding([2, 8])
+                        .style(subtle_button(dark, false, 5.0))
+                        .on_press(UiAction::CopyCodeBlock(code.clone())),
+                ]
+                .align_y(Alignment::Center);
+                col = col.push(
+                    container(
+                        column![
+                            code_header,
+                            text(code.as_str())
+                                .size(12.5)
+                                .font(Font::MONOSPACE)
+                                .color(p.text_primary),
+                        ]
+                        .spacing(6)
+                        .width(Length::Fill),
+                    )
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(chip_box(dark, 8.0)),
+                );
+            }
+            MdBlock::EmbeddedMedia {
+                ref_id,
+                caption,
+                media_node,
+            } => {
+                let mut embed_col = column![].spacing(4).width(Length::Fill);
+                if let Some(m_node) = media_node.and_then(|idx| tree.nodes.get(idx as usize)) {
+                    embed_col = embed_col.push(render_ui_node(tree, m_node, ctx, false, false));
+                } else {
+                    embed_col = embed_col.push(
+                        container(
+                            row![
+                                text("⏳").size(14).font(EMOJI_FONT),
+                                text(format!("Syncing embedded media (subverse:{ref_id})…"))
+                                    .size(12)
+                                    .color(p.text_muted),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([8, 12])
+                        .width(Length::Fill)
+                        .style(chip_box(dark, 8.0)),
+                    );
+                }
+                if !caption.trim().is_empty() {
+                    embed_col = embed_col.push(text(caption.as_str()).size(11).color(p.text_muted));
+                }
+                col = col.push(embed_col);
+            }
+            MdBlock::ExternalImageBlocked { alt, url } => {
+                let desc = if alt.trim().is_empty() {
+                    "External image blocked (no remote HTTP fetch)".to_string()
+                } else {
+                    format!("External image blocked (no remote HTTP fetch): {alt}")
+                };
+                col = col.push(
+                    container(
+                        row![
+                            text("🛡️").size(14).font(EMOJI_FONT),
+                            text(desc).size(12).color(p.warn).width(Length::Fill),
+                            button(text("📋 Copy URL").size(11))
+                                .padding([2, 8])
+                                .style(subtle_button(dark, false, 5.0))
+                                .on_press(UiAction::CopyExternalUrl(url.clone())),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .style(chip_box(dark, 8.0)),
+                );
+            }
+            MdBlock::Rule => {
+                col = col.push(horizontal_rule(1));
+            }
+        }
+    }
+
+    col.into()
+}
+
+fn md_span_to_iced<'a>(
+    s: &'a MdSpan,
+    p: &Palette,
+    size_px: f32,
+    force_bold: bool,
+    force_italic: bool,
+) -> iced::widget::text::Span<'a, MdLink, Font> {
+    let is_bold = s.bold || force_bold;
+    let is_italic = s.italic || force_italic;
+    let font = if s.monospace {
+        Font {
+            weight: if is_bold {
+                FontWeight::Bold
+            } else {
+                FontWeight::Normal
+            },
+            style: if is_italic {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            },
+            ..Font::MONOSPACE
+        }
+    } else if is_bold || is_italic {
+        Font {
+            weight: if is_bold {
+                FontWeight::Bold
+            } else {
+                FontWeight::Normal
+            },
+            style: if is_italic {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            },
+            ..Font::DEFAULT
+        }
+    } else {
+        Font::DEFAULT
+    };
+
+    let (display_text, color, underline) = match &s.link {
+        Some(MdLink::SubverseCitation { .. }) => {
+            (Cow::Borrowed(s.text.as_str()), Some(p.accent), true)
+        }
+        Some(MdLink::ExternalCopyOnly { .. }) => {
+            (Cow::Owned(format!("{} 📋", s.text)), Some(p.warn), true)
+        }
+        None => (
+            Cow::Borrowed(s.text.as_str()),
+            if s.monospace { Some(p.accent) } else { None },
+            false,
+        ),
+    };
+
+    let mut sp = span::<MdLink, Font>(display_text).font(font).size(size_px);
+    if let Some(c) = color {
+        sp = sp.color(c);
+    }
+    if underline {
+        sp = sp.underline(true);
+    }
+    if s.strikethrough {
+        sp = sp.strikethrough(true);
+    }
+    if s.monospace {
+        sp = sp.background(p.bg_chip).padding([1, 4]);
+    }
+    if let Some(ref lnk) = s.link {
+        sp = sp.link(lnk.clone());
+    }
+    sp
+}
+
+fn render_md_spans<'a>(
+    spans: &'a [MdSpan],
+    size_px: f32,
+    force_bold: bool,
+    force_italic: bool,
+    p: &Palette,
+) -> Element<'a, UiAction> {
+    if spans.is_empty() {
+        return text("").size(size_px).into();
+    }
+    let iced_spans: Vec<iced::widget::text::Span<'a, MdLink, Font>> = spans
+        .iter()
+        .map(|s| md_span_to_iced(s, p, size_px, force_bold, force_italic))
+        .collect();
+    let rich_el: Element<'a, MdLink> = rich_text(iced_spans)
+        .size(size_px)
+        .color(p.text_primary)
+        .width(Length::Fill)
+        .into();
+    rich_el.map(|lnk| match lnk {
+        MdLink::SubverseCitation {
+            target_id,
+            item_handle,
+            ..
+        } => UiAction::OpenCitation {
+            target_id,
+            item_handle,
+        },
+        MdLink::ExternalCopyOnly { url } => UiAction::CopyExternalUrl(url),
+    })
+}
+
+struct WaveformCanvas {
+    audio_id: String,
+    item_handle: Option<String>,
+    duration_ms: u64,
+    waveform: Vec<u8>,
+    progress: f32,
+    dark: bool,
+}
+
+impl canvas::Program<UiAction> for WaveformCanvas {
+    type State = ();
+
+    fn update(
+        &self,
+        _state: &mut Self::State,
+        event: canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> (canvas::event::Status, Option<UiAction>) {
+        if let canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
+            if let Some(pt) = cursor.position_in(bounds) {
+                let fraction = (pt.x / bounds.width.max(1.0)).clamp(0.0, 1.0);
+                return (
+                    canvas::event::Status::Captured,
+                    Some(UiAction::SeekAudio {
+                        audio_id: self.audio_id.clone(),
+                        item_handle: self.item_handle.clone(),
+                        duration_ms: self.duration_ms,
+                        fraction,
+                    }),
+                );
+            }
+        }
+        (canvas::event::Status::Ignored, None)
+    }
+
+    fn mouse_interaction(
+        &self,
+        _state: &Self::State,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if cursor.is_over(bounds) {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let p = Palette::for_theme(self.dark);
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let fallback = [35u8; 48];
+        let bars: &[u8] = if self.waveform.is_empty() {
+            &fallback
+        } else {
+            self.waveform.as_slice()
+        };
+        let n = bars.len().max(1);
+        let slot_w = bounds.width / (n as f32);
+        let bar_w = (slot_w * 0.64).clamp(2.0, 6.0);
+        let max_h = (bounds.height - 6.0).max(6.0);
+        let mid_y = bounds.height * 0.5;
+
+        for (i, &amp) in bars.iter().enumerate() {
+            let frac = (i as f32 + 0.5) / (n as f32);
+            let amp_norm = (amp.clamp(8, 100) as f32) / 100.0;
+            let h = (amp_norm * max_h).max(4.0);
+            let x = (i as f32) * slot_w + (slot_w - bar_w) * 0.5;
+            let y = mid_y - h * 0.5;
+            let color = if frac <= self.progress {
+                p.accent
+            } else {
+                Color {
+                    a: if self.dark { 0.40 } else { 0.35 },
+                    ..p.text_muted
+                }
+            };
+            frame.fill_rectangle(Point::new(x, y), Size::new(bar_w, h), color);
+        }
+
+        if self.progress > 0.0 && self.progress < 1.0 {
+            let px = (self.progress * bounds.width).clamp(1.0, bounds.width - 1.5);
+            frame.fill_rectangle(
+                Point::new(px, 2.0),
+                Size::new(1.5, (bounds.height - 4.0).max(4.0)),
+                p.text_primary,
+            );
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+fn responds_to_chip<'a>(parent: &'a UiItemRef, dark: bool) -> Element<'a, UiAction> {
+    let p = Palette::for_theme(dark);
+    let label = if !parent.author_name.trim().is_empty() && !parent.title.trim().is_empty() {
+        format!("↩ Responds to {}: {}", parent.author_name, parent.title)
+    } else if !parent.title.trim().is_empty() {
+        format!("↩ Responds to {}", parent.title)
+    } else {
+        format!("↩ Responds to {}", parent.target_id)
+    };
+    button(
+        text(label)
+            .size(11)
+            .color(p.accent),
+    )
+    .padding([2, 8])
+    .style(subtle_button(dark, false, 6.0))
+    .on_press(UiAction::OpenCitation {
+        target_id: parent.target_id.clone(),
+        item_handle: parent.item_handle.clone(),
+    })
+    .into()
+}
+
+fn relations_footer_row<'a>(
+    item_handle: Option<&String>,
+    item_id: Option<&String>,
+    response_count: u32,
+    cited_by_count: u32,
+    summary_hint: String,
+    dark: bool,
+) -> Option<Element<'a, UiAction>> {
+    if item_handle.is_none()
+        && (item_id.is_none() || (response_count == 0 && cited_by_count == 0))
+    {
+        return None;
+    }
+    let mut r = row![].spacing(6).align_y(Alignment::Center);
+    if let Some(h) = item_handle {
+        r = r.push(
+            button(text("↩ Respond").size(11))
+                .padding([2, 8])
+                .style(subtle_button(dark, false, 6.0))
+                .on_press(UiAction::StartRespond {
+                    item_handle: h.clone(),
+                    summary: summary_hint.clone(),
+                }),
+        );
+    }
+    if let Some(tid) = item_id {
+        if response_count > 0 {
+            r = r.push(
+                button(text(format!("💬 {response_count}")).size(11))
+                    .padding([2, 8])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(UiAction::OpenRelationsModal {
+                        target_id: tid.clone(),
+                        target_title: summary_hint.clone(),
+                    }),
+            );
+        }
+        if cited_by_count > 0 {
+            r = r.push(
+                button(text(format!("🔗 {cited_by_count}")).size(11))
+                    .padding([2, 8])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(UiAction::OpenRelationsModal {
+                        target_id: tid.clone(),
+                        target_title: summary_hint,
+                    }),
+            );
+        }
+    }
+    Some(r.into())
+}
+
+fn node_summary_hint(tree: &UiTree, node: &UiNode) -> String {
+    let raw = match &node.kind {
+        UiKind::Document { title, .. } => title.clone(),
+        UiKind::Audio { title, .. } => title.clone(),
+        UiKind::Image { alt, .. } => alt.clone(),
+        UiKind::Text { value, .. } => value.clone(),
+        UiKind::AssociationCard {
+            title,
+            description,
+            type_label,
+            ..
+        } => title
+            .as_deref()
+            .or(description.as_deref())
+            .or(type_label.as_deref())
+            .unwrap_or("Item")
+            .to_string(),
+        UiKind::Message { content_node, .. } => tree
+            .nodes
+            .get(*content_node as usize)
+            .map(|n| node_summary_hint(tree, n))
+            .unwrap_or_else(|| "Message".to_string()),
+        _ => "Item".to_string(),
+    };
+    let mut chars = raw.chars();
+    let head: String = chars.by_ref().take(48).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn format_duration_ms(ms: u64, round_up_subsecond: bool) -> String {
+    let total_secs = if ms == 0 {
+        0
+    } else if round_up_subsecond && ms < 1000 {
+        1
+    } else {
+        ms / 1000
+    };
+    format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
+}
+
+fn format_speed(speed: f32) -> String {
+    if (speed - 1.5).abs() < 0.05 {
+        "1.5×".to_string()
+    } else if (speed - 2.0).abs() < 0.05 {
+        "2×".to_string()
+    } else {
+        "1×".to_string()
+    }
+}
+
 fn render_comparison_table<'a>(
     tree: &'a UiTree,
     table_columns: &'a [String],
@@ -1086,7 +1989,6 @@ fn render_comparison_table<'a>(
     let p = Palette::for_theme(dark);
     let mut table_rows = column![].spacing(6);
 
-    // Header row: Item title + columns
     let mut header = row![container(
         text("Item")
             .size(12)
