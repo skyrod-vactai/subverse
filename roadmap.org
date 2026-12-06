@@ -142,16 +142,15 @@ simple mechanism to combine them and display them in some ordering
 Often these are just glorified messengers with a bit of
 activity-specific logic. For example, sports apps have builtin
 concepts of teams.
-** TODO External dataset republication & author proxies ([[file:republishing.org][republishing.org]])
-*** TODO Republication schema (=republishing.json=) & =ProxySunset= handoff support
-*** TODO Generic republication engine & =kcats= / Rust adapter harness (=subverse-republish=)
+** TODO External dataset republication ([[file:republishing.org][republishing.org]])
+*** TODO Minimal =Blob= / =has_blob= schema extension in =filesystem_and_media.json=
+*** TODO =kcats= =parse=-based stream diffing, fileset materialization, and on-demand weave helpers
 *** TODO Wave 1 starter adapters
 + OpenStreetMap regional =.pmtiles= vector tiles + POI/address graph shards
-+ RSS / Podcast / Markdown self-republisher & Project Gutenberg catalog + EPUB blobs
++ RSS / Podcast / Markdown publisher & Project Gutenberg catalog + EPUB blobs
 + MusicBrainz metadata graph + local FLAC/Opus & Creative Commons audio catalogs
 + On-demand PeerTube / Creative Commons video pull-through weave with FTS transcripts
 + Wikidata entity/concordance graph & range-sliced Wikipedia =.zim= shards
-*** TODO Multi-participant conversion worker pool (=delegated= HRW sharding & =threshold= co-signing)
 ** TODO more detailed app design
 We need to solidify exactly how the app design and underlying
 framework will be. Yes, there's immutable authenticated streams, and
