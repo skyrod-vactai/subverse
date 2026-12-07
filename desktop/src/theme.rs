@@ -84,6 +84,69 @@ pub(crate) fn is_unrenderable_colrv1_face(data: &[u8], face_index: u32) -> bool 
     false
 }
 
+fn family_has_styles(
+    db: &cosmic_text::fontdb::Database,
+    fam: &str,
+    require_italic: bool,
+) -> bool {
+    let mut has_reg = false;
+    let mut has_bold = false;
+    let mut has_italic = false;
+    let mut has_bold_italic = false;
+    for f in db.faces() {
+        if !f.families.iter().any(|(name, _)| name == fam) {
+            continue;
+        }
+        let w = f.weight.0;
+        let is_normal_w = (350..=450).contains(&w);
+        let is_bold_w = (650..=750).contains(&w);
+        match f.style {
+            cosmic_text::fontdb::Style::Normal => {
+                if is_normal_w {
+                    has_reg = true;
+                }
+                if is_bold_w {
+                    has_bold = true;
+                }
+            }
+            cosmic_text::fontdb::Style::Italic | cosmic_text::fontdb::Style::Oblique => {
+                if is_normal_w {
+                    has_italic = true;
+                }
+                if is_bold_w {
+                    has_bold_italic = true;
+                }
+            }
+        }
+    }
+    has_reg && has_bold && (!require_italic || (has_italic && has_bold_italic))
+}
+
+fn pick_clean_family(
+    db: &cosmic_text::fontdb::Database,
+    candidates: &[&'static str],
+    exclude: &[&str],
+) -> Option<&'static str> {
+    candidates
+        .iter()
+        .copied()
+        .find(|target| !exclude.contains(target) && family_has_styles(db, target, true))
+        .or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .find(|target| !exclude.contains(target) && family_has_styles(db, target, false))
+        })
+        .or_else(|| {
+            candidates.iter().copied().find(|target| {
+                !exclude.contains(target)
+                    && db
+                        .faces()
+                        .any(|f| f.families.iter().any(|(name, _)| name == target))
+            })
+        })
+}
+
 fn has_noto_color_emoji(db: &cosmic_text::fontdb::Database) -> bool {
     db.faces().any(|f| {
         f.families
@@ -211,6 +274,40 @@ pub fn configure_emoji_fonts() {
             }
         }
 
+        const MONOCHROME_EMOJI_STEALERS: &[&str] = &[
+            "DejaVu Sans",
+            "DejaVu Sans Condensed",
+            "DejaVu Sans Light",
+            "DejaVu Sans Mono",
+            "FreeSans",
+            "FreeMono",
+            "Noto Emoji",
+            "Symbola",
+            "Noto Sans Symbols",
+            "Noto Sans Symbols 2",
+            "Noto Sans Symbols2",
+        ];
+        const CLEAN_SANS: &[&str] = &[
+            "Open Sans",
+            "Inter",
+            "Roboto",
+            "Carlito",
+            "Liberation Sans",
+            "Ubuntu",
+            "Cantarell",
+            "Adwaita Sans",
+            "Noto Sans",
+        ];
+        const CLEAN_MONO: &[&str] = &[
+            "Adwaita Mono",
+            "JetBrains Mono",
+            "Source Code Pro",
+            "Liberation Mono",
+            "Ubuntu Mono",
+            "Noto Sans Mono",
+        ];
+
+        let mut pruned_stealers = false;
         // `cosmic-text`'s Linux `common_fallback()` tries `DejaVu Sans`, `FreeSans`,
         // `DejaVu Sans Mono`, `FreeMono`, and `Noto Sans Symbols*` BEFORE `Noto Color Emoji`.
         // Those fonts ship monochrome outline glyphs for emoticons (😀..😱) and BMP emoji
@@ -218,52 +315,10 @@ pub fn configure_emoji_fonts() {
         // When we have a real color emoji font AND clean replacement Sans/Mono families,
         // prune those monochrome emoji-stealing families so fallback reaches `Noto Color Emoji`.
         if has_noto_color_emoji(db) {
-            let clean_sans = [
-                "Noto Sans",
-                "Adwaita Sans",
-                "Cantarell",
-                "Liberation Sans",
-                "Inter",
-                "Roboto",
-                "Ubuntu",
-            ]
-            .iter()
-            .copied()
-            .find(|target| {
-                db.faces()
-                    .any(|f| f.families.iter().any(|(name, _)| name == target))
-            });
+            let clean_sans = pick_clean_family(db, CLEAN_SANS, MONOCHROME_EMOJI_STEALERS);
+            let clean_mono = pick_clean_family(db, CLEAN_MONO, MONOCHROME_EMOJI_STEALERS);
 
-            let clean_mono = [
-                "Noto Sans Mono",
-                "Adwaita Mono",
-                "Liberation Mono",
-                "JetBrains Mono",
-                "Source Code Pro",
-                "Ubuntu Mono",
-            ]
-            .iter()
-            .copied()
-            .find(|target| {
-                db.faces()
-                    .any(|f| f.families.iter().any(|(name, _)| name == target))
-            });
-
-            if let (Some(sans_fam), Some(mono_fam)) = (clean_sans, clean_mono) {
-                const MONOCHROME_EMOJI_STEALERS: &[&str] = &[
-                    "DejaVu Sans",
-                    "DejaVu Sans Condensed",
-                    "DejaVu Sans Light",
-                    "DejaVu Sans Mono",
-                    "FreeSans",
-                    "FreeMono",
-                    "Noto Emoji",
-                    "Symbola",
-                    "Noto Sans Symbols",
-                    "Noto Sans Symbols 2",
-                    "Noto Sans Symbols2",
-                ];
-
+            if clean_sans.is_some() && clean_mono.is_some() {
                 let to_remove: Vec<cosmic_text::fontdb::ID> = db
                     .faces()
                     .filter(|f| {
@@ -282,15 +337,38 @@ pub fn configure_emoji_fonts() {
                 for id in to_remove {
                     db.remove_face(id);
                 }
+                pruned_stealers = true;
+            }
+        }
 
-                let cur_sans = db.family_name(&cosmic_text::Family::SansSerif);
-                if MONOCHROME_EMOJI_STEALERS.contains(&cur_sans) {
-                    db.set_sans_serif_family(sans_fam);
-                }
-                let cur_mono = db.family_name(&cosmic_text::Family::Monospace);
-                if MONOCHROME_EMOJI_STEALERS.contains(&cur_mono) {
-                    db.set_monospace_family(mono_fam);
-                }
+        let stealers_exclude: &[&str] = if pruned_stealers {
+            MONOCHROME_EMOJI_STEALERS
+        } else {
+            &[]
+        };
+
+        // Ensure default SansSerif/Monospace resolve to families that ship complete static
+        // Regular/Bold/Italic faces in `fontdb`, preventing variable-only fonts (whose Bold
+        // faces `fontdb 0.16` registers only at weight 400) from falling back to unrelated
+        // weight-700 system fonts like `Comfortaa` or `Source Code Pro`.
+        let needs_sans = {
+            let cur_sans = db.family_name(&cosmic_text::Family::SansSerif);
+            MONOCHROME_EMOJI_STEALERS.contains(&cur_sans) || !family_has_styles(db, cur_sans, true)
+        };
+        if needs_sans {
+            if let Some(sans_fam) = pick_clean_family(db, CLEAN_SANS, stealers_exclude) {
+                db.set_sans_serif_family(sans_fam);
+            }
+        }
+
+        let needs_mono = {
+            let cur_mono = db.family_name(&cosmic_text::Family::Monospace);
+            MONOCHROME_EMOJI_STEALERS.contains(&cur_mono)
+                || !family_has_styles(db, cur_mono, false)
+        };
+        if needs_mono {
+            if let Some(mono_fam) = pick_clean_family(db, CLEAN_MONO, stealers_exclude) {
+                db.set_monospace_family(mono_fam);
             }
         }
     });
