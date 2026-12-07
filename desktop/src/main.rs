@@ -35,8 +35,8 @@ use subverse_core::{
     AvatarUpload, CollectionMode, ContactProvenance, DeviceDelegationInfo, HistoryEntry,
     HostNetworkState, ItemRelationsView, NodeEvent, OnboardingStage, PairDeviceStage,
     PeerMeshStatus, PlatformHost, ProfileFieldItem, ProfileFieldKind, PublicIdentity,
-    ResponseTargetOption, SchemaSummary, StackPill, SubverseNode, SuggestedWord, UiKind, UiTree,
-    WeaveItem, WeaveSummary, WordCompletion, WordModuleCount,
+    ResponseTargetOption, SchemaSummary, StackPill, StarterWeaveInfo, SubverseNode, SuggestedWord,
+    UiKind, UiTree, WeaveItem, WeaveSummary, WordCompletion, WordModuleCount,
 };
 use theme::{
     card_box, chip_box, configure_emoji_fonts, drop_target_box, hue_to_color, panel_box,
@@ -395,6 +395,14 @@ enum Message {
     PushWeavePipe,
     InspectWeaveProgram,
     EditWeaveNotifyPolicy,
+    ToggleStarterWeaves,
+    EnableBatteryWeave(String),
+    ToggleHiddenWeaves,
+    SetWeaveHidden(String, bool),
+    RequestDeleteWeave(String),
+    CancelDeleteWeave,
+    ConfirmDeleteWeave(String),
+    ResumeWeave(String),
     StackPillPressed(u32),
     StackDragMoved(Point),
     StackDragReleased,
@@ -540,6 +548,10 @@ struct SubverseDesktop {
     mesh: PeerMeshStatus,
     schemas: Vec<SchemaSummary>,
     weaves: Vec<WeaveSummary>,
+    starter_weaves: Vec<StarterWeaveInfo>,
+    show_starter_weaves: bool,
+    show_hidden_weaves: bool,
+    confirm_delete_weave: Option<String>,
     active_weave_id: Option<String>,
     weave_items: Vec<WeaveItem>,
     stack: Vec<StackPill>,
@@ -620,6 +632,7 @@ impl SubverseDesktop {
         let mesh = node.peer_mesh_status();
         let schemas = node.loaded_schemas();
         let weaves = node.weaves();
+        let starter_weaves = node.starter_weaves();
         let stack = node.stack_strip();
         let inspected_tree = if !stack.is_empty() {
             node.inspect_slot(0)
@@ -661,6 +674,10 @@ impl SubverseDesktop {
             mesh,
             schemas,
             weaves,
+            starter_weaves,
+            show_starter_weaves: false,
+            show_hidden_weaves: false,
+            confirm_delete_weave: None,
             active_weave_id: None,
             weave_items: Vec::new(),
             stack,
@@ -925,9 +942,18 @@ impl SubverseDesktop {
 
     fn refresh_weaves(&mut self) {
         self.weaves = self.node.weaves();
+        self.starter_weaves = self.node.starter_weaves();
         if let Some(ref wid) = self.active_weave_id {
-            self.weave_items = self.node.weave_items(wid.clone());
-            self.active_provenance = self.node.contact_provenance(wid.clone());
+            if !self.weaves.iter().any(|w| &w.weave_id == wid) {
+                self.active_weave_id = None;
+                self.weave_items.clear();
+                self.active_provenance = None;
+                self.confirm_delete_weave = None;
+                self.node.set_active_foreground_weave(None);
+            } else {
+                self.weave_items = self.node.weave_items(wid.clone());
+                self.active_provenance = self.node.contact_provenance(wid.clone());
+            }
         } else {
             self.active_provenance = None;
         }
@@ -1213,12 +1239,14 @@ impl SubverseDesktop {
             Message::FocusWorkbench => {
                 self.active_weave_id = None;
                 self.active_provenance = None;
+                self.confirm_delete_weave = None;
                 self.node.set_active_foreground_weave(None);
                 self.weave_items.clear();
                 self.refresh_draft_help();
             }
 
             Message::SelectWeave(wid) => {
+                self.confirm_delete_weave = None;
                 self.active_weave_id = Some(wid.clone());
                 self.active_provenance = self.node.contact_provenance(wid.clone());
                 self.node.set_active_foreground_weave(Some(wid));
@@ -1269,6 +1297,82 @@ impl SubverseDesktop {
                     let cmd = format!("\"{}\" {} notify-when", w.weave_id, w.notify_predicate);
                     self.editor = text_editor::Content::with_text(&cmd);
                 }
+            }
+
+            Message::ToggleStarterWeaves => {
+                self.show_starter_weaves = !self.show_starter_weaves;
+                self.starter_weaves = self.node.starter_weaves();
+            }
+
+            Message::EnableBatteryWeave(bid) => {
+                let out = self.node.enable_battery_weave(bid.clone());
+                if !out.ok {
+                    self.last_error = out.error_message;
+                } else {
+                    self.last_error = None;
+                }
+                self.refresh_weaves();
+                if out.ok {
+                    let target_wid = self
+                        .starter_weaves
+                        .iter()
+                        .find(|s| s.battery_id == bid)
+                        .map(|s| s.weave_id.clone());
+                    if let Some(wid) = target_wid
+                        .filter(|wid| self.weaves.iter().any(|w| &w.weave_id == wid))
+                    {
+                        self.confirm_delete_weave = None;
+                        self.active_weave_id = Some(wid.clone());
+                        self.active_provenance = self.node.contact_provenance(wid.clone());
+                        self.node.set_active_foreground_weave(Some(wid.clone()));
+                        self.weave_items = self.node.weave_items(wid);
+                        self.refresh_draft_help();
+                    }
+                }
+            }
+
+            Message::ToggleHiddenWeaves => {
+                self.show_hidden_weaves = !self.show_hidden_weaves;
+            }
+
+            Message::SetWeaveHidden(wid, hidden) => {
+                let out = self.node.set_weave_hidden(wid, hidden);
+                if !out.ok {
+                    self.last_error = out.error_message;
+                } else {
+                    self.last_error = None;
+                }
+                self.refresh_weaves();
+            }
+
+            Message::RequestDeleteWeave(wid) => {
+                self.confirm_delete_weave = Some(wid);
+            }
+
+            Message::CancelDeleteWeave => {
+                self.confirm_delete_weave = None;
+            }
+
+            Message::ConfirmDeleteWeave(wid) => {
+                self.confirm_delete_weave = None;
+                let out = self.node.delete_weave(wid);
+                if !out.ok {
+                    self.last_error = out.error_message;
+                } else {
+                    self.last_error = None;
+                }
+                self.refresh_weaves();
+                self.refresh_draft_help();
+            }
+
+            Message::ResumeWeave(wid) => {
+                let out = self.node.resume_weave(wid);
+                if !out.ok {
+                    self.last_error = out.error_message;
+                } else {
+                    self.last_error = None;
+                }
+                self.refresh_weaves();
             }
 
             Message::StackPillPressed(idx) => {
@@ -3733,9 +3837,14 @@ impl SubverseDesktop {
         .style(subtle_button(dark, wb_active, 8.0))
         .on_press(Message::FocusWorkbench);
 
+        let visible_weaves: Vec<&WeaveSummary> =
+            self.weaves.iter().filter(|w| !w.is_hidden).collect();
+        let hidden_weaves: Vec<&WeaveSummary> =
+            self.weaves.iter().filter(|w| w.is_hidden).collect();
+
         let tabs = row![
             button(
-                text(format!("Weaves ({})", self.weaves.len()))
+                text(format!("Weaves ({})", visible_weaves.len()))
                     .size(12)
                     .width(Length::Fill)
             )
@@ -3778,29 +3887,90 @@ impl SubverseDesktop {
 
         let body: Element<'_, Message> = match self.sidebar_tab {
             SidebarTab::Weaves => {
-                if self.weaves.is_empty() {
-                    container(
-                        column![
-                            text("No weaves yet").size(14).color(p.text_primary),
-                            text(
-                                "Weaves start empty with zero mockups. Connect a Subverse peer over LAN (mDNS) or a Relay Hub, or run `new-weave` in the Workbench."
-                            )
-                            .size(12)
-                            .color(p.text_muted),
-                            button(text("⇄ Configure Relay / Dial Peer").size(12))
-                                .padding([6, 10])
-                                .style(subtle_button(dark, false, 6.0))
-                                .on_press(Message::ToggleDrawer(TopDrawer::Mesh)),
-                        ]
-                        .spacing(10),
-                    )
-                    .padding(12)
-                    .width(Length::Fill)
-                    .style(card_box(dark, false, 10.0))
-                    .into()
+                let mut list = column![].spacing(6);
+                let starter_lbl = if self.show_starter_weaves {
+                    "− Starter Weaves"
                 } else {
-                    let mut list = column![].spacing(6);
-                    for w in &self.weaves {
+                    "+ Starter Weaves"
+                };
+                list = list.push(
+                    button(
+                        row![
+                            text(starter_lbl).size(12).color(p.text_primary),
+                            horizontal_space(),
+                            text(format!("{}", self.starter_weaves.len()))
+                                .size(11)
+                                .font(Font::MONOSPACE)
+                                .color(p.text_muted),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(subtle_button(dark, self.show_starter_weaves, 7.0))
+                    .on_press(Message::ToggleStarterWeaves),
+                );
+
+                if self.show_starter_weaves {
+                    let mut catalog_col = column![].spacing(6);
+                    for s in &self.starter_weaves {
+                        let action_btn = if s.installed {
+                            button(text("Open").size(11))
+                                .padding([3, 8])
+                                .style(subtle_button(dark, true, 5.0))
+                                .on_press(Message::SelectWeave(s.weave_id.clone()))
+                        } else {
+                            button(text("+ Add").size(11))
+                                .padding([3, 8])
+                                .style(primary_button(dark, 5.0))
+                                .on_press(Message::EnableBatteryWeave(s.battery_id.clone()))
+                        };
+                        catalog_col = catalog_col.push(
+                            container(
+                                column![
+                                    row![
+                                        text(s.icon.as_str()).size(14).font(EMOJI_FONT),
+                                        text(s.title.as_str()).size(12).color(p.text_primary),
+                                        horizontal_space(),
+                                        action_btn,
+                                    ]
+                                    .spacing(6)
+                                    .align_y(Alignment::Center),
+                                    text(s.description.as_str()).size(11).color(p.text_muted),
+                                ]
+                                .spacing(4),
+                            )
+                            .padding(8)
+                            .width(Length::Fill)
+                            .style(card_box(dark, s.installed, 8.0)),
+                        );
+                    }
+                    list = list.push(catalog_col);
+                }
+
+                if visible_weaves.is_empty() && hidden_weaves.is_empty() {
+                    list = list.push(
+                        container(
+                            column![
+                                text("No weaves yet").size(14).color(p.text_primary),
+                                text(
+                                    "Weaves start empty with zero mockups. Connect a Subverse peer over LAN (mDNS) or a Relay Hub, add a Starter Weave above, or run `new-weave` in the Workbench."
+                                )
+                                .size(12)
+                                .color(p.text_muted),
+                                button(text("⇄ Configure Relay / Dial Peer").size(12))
+                                    .padding([6, 10])
+                                    .style(subtle_button(dark, false, 6.0))
+                                    .on_press(Message::ToggleDrawer(TopDrawer::Mesh)),
+                            ]
+                            .spacing(10),
+                        )
+                        .padding(12)
+                        .width(Length::Fill)
+                        .style(card_box(dark, false, 10.0)),
+                    );
+                } else {
+                    for w in visible_weaves {
                         let selected = self.active_weave_id.as_ref() == Some(&w.weave_id);
                         let mut title_row = row![
                             text(w.avatar_glyph.as_str()).size(16).font(EMOJI_FONT),
@@ -3808,6 +3978,9 @@ impl SubverseDesktop {
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center);
+                        if !w.is_running {
+                            title_row = title_row.push(text("⏸").size(12).font(EMOJI_FONT));
+                        }
                         if w.is_muted {
                             title_row = title_row.push(text("🔕").size(12).font(EMOJI_FONT));
                         } else if !w.notify_inherited {
@@ -3837,8 +4010,54 @@ impl SubverseDesktop {
                         };
                         list = list.push(item_el);
                     }
-                    scrollable(list).height(Length::Fill).into()
+                    if !hidden_weaves.is_empty() {
+                        let hidden_lbl = format!(
+                            "{} 👁 Hidden ({})",
+                            if self.show_hidden_weaves { "▾" } else { "▸" },
+                            hidden_weaves.len()
+                        );
+                        list = list.push(
+                            button(text(hidden_lbl).size(12).color(p.text_muted))
+                                .padding([6, 10])
+                                .width(Length::Fill)
+                                .style(subtle_button(dark, self.show_hidden_weaves, 7.0))
+                                .on_press(Message::ToggleHiddenWeaves),
+                        );
+                        if self.show_hidden_weaves {
+                            for hw in hidden_weaves {
+                                let selected = self.active_weave_id.as_ref() == Some(&hw.weave_id);
+                                let mut htitle = row![
+                                    text(hw.avatar_glyph.as_str()).size(14).font(EMOJI_FONT),
+                                    text(hw.title.as_str()).size(12).color(p.text_primary),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center);
+                                if !hw.is_running {
+                                    htitle = htitle.push(text("⏸").size(11).font(EMOJI_FONT));
+                                }
+                                list = list.push(
+                                    row![
+                                        button(htitle)
+                                            .padding([6, 8])
+                                            .width(Length::Fill)
+                                            .style(subtle_button(dark, selected, 6.0))
+                                            .on_press(Message::SelectWeave(hw.weave_id.clone())),
+                                        button(text("Show").size(11))
+                                            .padding([5, 8])
+                                            .style(subtle_button(dark, false, 6.0))
+                                            .on_press(Message::SetWeaveHidden(
+                                                hw.weave_id.clone(),
+                                                false,
+                                            )),
+                                    ]
+                                    .spacing(4)
+                                    .align_y(Alignment::Center),
+                                );
+                            }
+                        }
+                    }
                 }
+                scrollable(list).height(Length::Fill).into()
             }
 
             SidebarTab::Schemas => {
@@ -4309,6 +4528,56 @@ impl SubverseDesktop {
                     "Load weave notification predicate into Workbench editor",
                     dark,
                 ));
+            }
+        }
+        if let Some(w) = summary_opt {
+            if w.is_deletable {
+                if !w.is_running {
+                    let stopped_lbl = if w.is_paused {
+                        "⏸ Paused"
+                    } else {
+                        "⏸ Stopped"
+                    };
+                    header_actions = header_actions.push(
+                        container(text(stopped_lbl).size(11).color(p.warn))
+                            .padding([3, 7])
+                            .style(chip_box(dark, 6.0)),
+                    );
+                    header_actions = header_actions.push(
+                        button(text("▶ Restart").size(11).color(p.ok))
+                            .padding([4, 9])
+                            .style(subtle_button(dark, false, 6.0))
+                            .on_press(Message::ResumeWeave(w.weave_id.clone())),
+                    );
+                }
+                let hide_lbl = if w.is_hidden { "👁 Unhide" } else { "👁 Hide" };
+                header_actions = header_actions.push(
+                    button(text(hide_lbl).size(11))
+                        .padding([4, 9])
+                        .style(subtle_button(dark, w.is_hidden, 6.0))
+                        .on_press(Message::SetWeaveHidden(w.weave_id.clone(), !w.is_hidden)),
+                );
+                if self.confirm_delete_weave.as_deref() == Some(w.weave_id.as_str()) {
+                    header_actions = header_actions.push(
+                        button(text("Confirm Delete").size(11).color(p.danger))
+                            .padding([4, 9])
+                            .style(subtle_button(dark, true, 6.0))
+                            .on_press(Message::ConfirmDeleteWeave(w.weave_id.clone())),
+                    );
+                    header_actions = header_actions.push(
+                        button(text("Cancel").size(11))
+                            .padding([4, 9])
+                            .style(subtle_button(dark, false, 6.0))
+                            .on_press(Message::CancelDeleteWeave),
+                    );
+                } else {
+                    header_actions = header_actions.push(
+                        button(text("🗑 Delete").size(11).color(p.danger))
+                            .padding([4, 9])
+                            .style(subtle_button(dark, false, 6.0))
+                            .on_press(Message::RequestDeleteWeave(w.weave_id.clone())),
+                    );
+                }
             }
         }
 
@@ -6626,6 +6895,126 @@ mod tests {
             let _ = app.update(Message::UiTreeAction(UiAction::TapHandle(handle)));
             assert_eq!(app.stack.len(), 1);
             assert_eq!(app.stack[0].type_name, "Stream");
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn starter_weaves_and_lifecycle_ui_flow() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_lifecycle_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+
+            assert!(app.weaves.is_empty());
+            assert!(!app.starter_weaves.is_empty());
+            assert!(!app.show_starter_weaves);
+
+            // Toggle Starter Weaves catalog open and install Blog Posts.
+            let _ = app.update(Message::ToggleStarterWeaves);
+            assert!(app.show_starter_weaves);
+            let _ = app.view();
+
+            let _ = app.update(Message::EnableBatteryWeave("blog_posts".to_string()));
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.active_weave_id.as_deref(), Some("battery_blog_posts"));
+            let w = app
+                .weaves
+                .iter()
+                .find(|w| w.weave_id == "battery_blog_posts")
+                .expect("battery_blog_posts added");
+            assert!(w.is_running);
+            assert!(w.is_deletable);
+            assert!(!w.is_hidden);
+            assert!(app
+                .starter_weaves
+                .iter()
+                .any(|s| s.battery_id == "blog_posts" && s.installed));
+            let _ = app.view();
+
+            // Hide weave: moves to hidden section while keeping it running.
+            let _ = app.update(Message::SetWeaveHidden(
+                "battery_blog_posts".to_string(),
+                true,
+            ));
+            assert_eq!(app.last_error, None);
+            let w_hidden = app
+                .weaves
+                .iter()
+                .find(|w| w.weave_id == "battery_blog_posts")
+                .unwrap();
+            assert!(w_hidden.is_hidden);
+            assert!(w_hidden.is_running);
+            let _ = app.update(Message::ToggleHiddenWeaves);
+            assert!(app.show_hidden_weaves);
+            let _ = app.view();
+
+            let _ = app.update(Message::SetWeaveHidden(
+                "battery_blog_posts".to_string(),
+                false,
+            ));
+            assert!(!app
+                .weaves
+                .iter()
+                .find(|w| w.weave_id == "battery_blog_posts")
+                .unwrap()
+                .is_hidden);
+
+            // Halt via REPL `weave-task halt` -> `!is_running`, then restart via UI `ResumeWeave`.
+            let _ = app.update(Message::RunWord(
+                r#""battery_blog_posts" weave-task halt"#.to_string(),
+            ));
+            assert_eq!(app.last_error, None);
+            let _ = app.update(Message::DropStackSlot(0));
+            assert!(!app
+                .weaves
+                .iter()
+                .find(|w| w.weave_id == "battery_blog_posts")
+                .unwrap()
+                .is_running);
+            let _ = app.view();
+
+            let _ = app.update(Message::ResumeWeave("battery_blog_posts".to_string()));
+            assert_eq!(app.last_error, None);
+            assert!(
+                app.weaves
+                    .iter()
+                    .find(|w| w.weave_id == "battery_blog_posts")
+                    .unwrap()
+                    .is_running
+            );
+
+            // Two-step Delete confirmation: request -> cancel preserves; request -> confirm deletes.
+            let _ = app.update(Message::RequestDeleteWeave("battery_blog_posts".to_string()));
+            assert_eq!(
+                app.confirm_delete_weave.as_deref(),
+                Some("battery_blog_posts")
+            );
+            let _ = app.view();
+            let _ = app.update(Message::CancelDeleteWeave);
+            assert_eq!(app.confirm_delete_weave, None);
+            assert!(app
+                .weaves
+                .iter()
+                .any(|w| w.weave_id == "battery_blog_posts"));
+
+            let _ = app.update(Message::RequestDeleteWeave("battery_blog_posts".to_string()));
+            let _ = app.update(Message::ConfirmDeleteWeave("battery_blog_posts".to_string()));
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.confirm_delete_weave, None);
+            assert_eq!(app.active_weave_id, None);
+            assert!(!app
+                .weaves
+                .iter()
+                .any(|w| w.weave_id == "battery_blog_posts"));
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
