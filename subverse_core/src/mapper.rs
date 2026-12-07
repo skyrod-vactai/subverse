@@ -257,7 +257,11 @@ pub fn lookup_item_in_store(db_path: &Path, target_id: &str) -> Option<Item> {
     let guard = shared.lock().ok()?;
     let sql = "SELECT properties FROM current_nodes \
                WHERE id = ?1 \
-               ORDER BY CASE WHEN LOWER(type) IN ('message', 'chatmessage') THEN 1 ELSE 0 END, \
+               ORDER BY CASE \
+                            WHEN LOWER(type) = 'documentsummary' THEN 0 \
+                            WHEN LOWER(type) IN ('message', 'chatmessage') THEN 2 \
+                            ELSE 1 \
+                        END, \
                         row_id DESC \
                LIMIT 1";
     let props_json: String = guard
@@ -408,95 +412,299 @@ fn is_metadata_header(item: &Item) -> bool {
     t.eq_ignore_ascii_case("streammeta") || t.eq_ignore_ascii_case("metadata")
 }
 
-/// Fetches a stream's metadata (item #1) and sealed content items from `db_path` (or pipe handle).
+pub const MAX_STREAM_PREVIEW_ITEMS: usize = 5;
+
+fn is_raw_relation_edge(item: &Item) -> bool {
+    let Some(entries) = extract_assoc_entries(item) else {
+        return false;
+    };
+    entries.contains_key("relation")
+        && (entries.contains_key("source") || entries.contains_key("source_id"))
+        && (entries.contains_key("target") || entries.contains_key("target_id"))
+}
+
+fn item_to_substream_entry(db_path: &Path, it: &Item) -> (u64, SubstreamEntry) {
+    if let Some(se) = extract_assoc_entries(it) {
+        let sid = se
+            .get("blob_stream_id")
+            .or_else(|| se.get("doc_stream_id"))
+            .or_else(|| se.get("stream_id"))
+            .or_else(|| se.get("id"))
+            .and_then(resolve_stream_id_field)
+            .unwrap_or_default();
+        let item_title = se
+            .get("caption")
+            .or_else(|| se.get("title"))
+            .or_else(|| se.get("name").filter(|v| item_as_str(v).as_deref() != Some("")))
+            .or_else(|| se.get("filename"))
+            .and_then(item_as_str)
+            .unwrap_or_else(|| it.emit());
+        let author = se
+            .get("author")
+            .and_then(item_as_str)
+            .unwrap_or_else(|| "You".to_string());
+        let sz = se
+            .get("byte_size")
+            .or_else(|| se.get("size_bytes"))
+            .and_then(item_as_i64)
+            .map(|n| n.max(0) as u64)
+            .unwrap_or_else(|| it.emit().len() as u64);
+        let reshare = se.get("reshare?").map(item_as_bool).unwrap_or(true);
+        let inc_key = se.get("include_key?").map(item_as_bool).unwrap_or(reshare);
+        let preview_bytes = resolve_blob_bytes(db_path, &se);
+        let entry = SubstreamEntry {
+            stream_id: sid,
+            title: item_title,
+            author,
+            size_bytes: sz,
+            reshare_allowed: reshare,
+            include_key: inc_key,
+            preview_bytes,
+        };
+        (sz, entry)
+    } else {
+        let emitted = it.emit();
+        let sz = emitted.len() as u64;
+        let entry = SubstreamEntry {
+            stream_id: String::new(),
+            title: emitted,
+            author: "You".to_string(),
+            size_bytes: sz,
+            reshare_allowed: true,
+            include_key: true,
+            preview_bytes: None,
+        };
+        (sz, entry)
+    }
+}
+
+/// Fetches a stream's metadata (item #1) and a bounded preview of content items from `db_path` (or explicit items).
 pub fn inspect_stream_contents(
     db_path: &Path,
     stream_id: &str,
     cached_meta: Option<Item>,
     explicit_items: Option<Vec<Item>>,
-) -> (String, u64, Vec<SubstreamEntry>) {
-    let items = explicit_items.unwrap_or_else(|| read_stream_items_at_db(db_path, stream_id));
-
+) -> (String, u64, Vec<SubstreamEntry>, u32) {
     let short_fallback = format!("Stream {}", truncate_str(stream_id, 10));
-
-    let (title, start_idx) = if let Some(first) = items.first() {
-        if is_metadata_header(first) {
-            let t = extract_meta_title(first).unwrap_or_else(|| short_fallback.clone());
-            (t, 1usize)
-        } else {
-            let t = cached_meta
-                .as_ref()
-                .filter(|m| is_metadata_header(m))
-                .and_then(extract_meta_title)
-                .unwrap_or_else(|| short_fallback.clone());
-            (t, 0usize)
-        }
-    } else {
-        let t = cached_meta
+    let title_from_cached = || {
+        cached_meta
             .as_ref()
+            .filter(|m| is_metadata_header(m))
             .and_then(extract_meta_title)
-            .unwrap_or(short_fallback);
-        (t, 0usize)
+            .or_else(|| cached_meta.as_ref().and_then(extract_meta_title))
+            .unwrap_or_else(|| short_fallback.clone())
     };
 
-    let mut total_bytes = 0u64;
-    let mut subs = Vec::new();
+    if let Some(items) = explicit_items {
+        let (title, start_idx) = if let Some(first) = items.first() {
+            if is_metadata_header(first) {
+                let t = extract_meta_title(first).unwrap_or_else(|| short_fallback.clone());
+                (t, 1usize)
+            } else {
+                (title_from_cached(), 0usize)
+            }
+        } else {
+            (title_from_cached(), 0usize)
+        };
 
-    for it in items.iter().skip(start_idx) {
-        if let Some(se) = extract_assoc_entries(it) {
-            let sid = se
-                .get("blob_stream_id")
-                .or_else(|| se.get("stream_id"))
-                .or_else(|| se.get("id"))
-                .and_then(resolve_stream_id_field)
-                .unwrap_or_default();
-            let item_title = se
-                .get("caption")
-                .or_else(|| se.get("title"))
-                .or_else(|| se.get("name").filter(|v| item_as_str(v).as_deref() != Some("")))
-                .or_else(|| se.get("filename"))
-                .and_then(item_as_str)
-                .unwrap_or_else(|| it.emit());
-            let author = se
-                .get("author")
-                .and_then(item_as_str)
-                .unwrap_or_else(|| "You".to_string());
-            let sz = se
-                .get("byte_size")
-                .or_else(|| se.get("size_bytes"))
-                .and_then(item_as_i64)
-                .map(|n| n.max(0) as u64)
+        let filtered: Vec<&Item> = items
+            .iter()
+            .skip(start_idx)
+            .filter(|it| !is_metadata_header(it) && !is_raw_relation_edge(it))
+            .collect();
+
+        let mut total_bytes = 0u64;
+        for it in &filtered {
+            let sz = extract_assoc_entries(it)
+                .and_then(|se| {
+                    se.get("byte_size")
+                        .or_else(|| se.get("size_bytes"))
+                        .and_then(item_as_i64)
+                        .map(|n| n.max(0) as u64)
+                })
                 .unwrap_or_else(|| it.emit().len() as u64);
             total_bytes += sz;
-            let reshare = se.get("reshare?").map(item_as_bool).unwrap_or(true);
-            let inc_key = se.get("include_key?").map(item_as_bool).unwrap_or(reshare);
-            let preview_bytes = resolve_blob_bytes(db_path, &se);
-            subs.push(SubstreamEntry {
-                stream_id: sid,
-                title: item_title,
-                author,
-                size_bytes: sz,
-                reshare_allowed: reshare,
-                include_key: inc_key,
-                preview_bytes,
-            });
-        } else {
-            let emitted = it.emit();
-            let sz = emitted.len() as u64;
-            total_bytes += sz;
-            subs.push(SubstreamEntry {
-                stream_id: String::new(),
-                title: emitted,
-                author: "You".to_string(),
-                size_bytes: sz,
-                reshare_allowed: true,
-                include_key: true,
-                preview_bytes: None,
-            });
         }
+
+        let preview_start = filtered.len().saturating_sub(MAX_STREAM_PREVIEW_ITEMS);
+        let subs: Vec<SubstreamEntry> = filtered[preview_start..]
+            .iter()
+            .map(|it| item_to_substream_entry(db_path, it))
+            .map(|(_, entry)| entry)
+            .collect();
+        let truncated_count = filtered.len().saturating_sub(subs.len()) as u32;
+        return (title, total_bytes, subs, truncated_count);
     }
 
-    (title, total_bytes, subs)
+    let (title, total_items, total_bytes, raw_props) = {
+        let Ok(shared) = kcats_db::open_shared_store(db_path) else {
+            return (title_from_cached(), 0, Vec::new(), 0);
+        };
+        let Ok(guard) = shared.lock() else {
+            return (title_from_cached(), 0, Vec::new(), 0);
+        };
+        let Ok(ident_id) = guard.connection().query_row(
+            "SELECT id FROM identities WHERE identifier = ?1 LIMIT 1",
+            [stream_id],
+            |r| r.get::<_, i64>(0),
+        ) else {
+            return (title_from_cached(), 0, Vec::new(), 0);
+        };
+        let frontier = guard.contiguous_readable_seq(stream_id).unwrap_or(0);
+        if frontier == 0 {
+            return (title_from_cached(), 0, Vec::new(), 0);
+        }
+
+        let first_node_item = guard
+            .connection()
+            .query_row(
+                "SELECT properties FROM nodes WHERE identity_id = ?1 AND seq = 0 AND op = 'upsert' LIMIT 1",
+                [ident_id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .as_deref()
+            .and_then(item_from_properties_json);
+
+        let (title, start_seq) = match first_node_item {
+            Some(ref first) if is_metadata_header(first) => (
+                extract_meta_title(first).unwrap_or_else(|| short_fallback.clone()),
+                1u64,
+            ),
+            _ => (title_from_cached(), 0u64),
+        };
+
+        if start_seq >= frontier {
+            return (title, 0, Vec::new(), 0);
+        }
+
+        let (total_items, total_bytes): (usize, u64) = guard
+            .connection()
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(COALESCE(
+                    CAST(json_extract(properties, '$.byte_size') AS INTEGER),
+                    CAST(json_extract(properties, '$.size_bytes') AS INTEGER),
+                    LENGTH(COALESCE(json_extract(properties, '$._kcats'), properties))
+                )), 0)
+                 FROM nodes
+                 WHERE identity_id = ?1 AND seq >= ?2 AND seq < ?3 AND op = 'upsert'",
+                (ident_id, start_seq as i64, frontier as i64),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?.max(0) as usize,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                    ))
+                },
+            )
+            .unwrap_or((0, 0));
+
+        if total_items == 0 {
+            return (title, total_bytes, Vec::new(), 0);
+        }
+
+        let direct_cursor: Option<u64> = guard
+            .connection()
+            .query_row(
+                "SELECT MAX(next_seq) FROM stream_cursors WHERE stream_id = ?1 AND consumer_id <> 'subverse_notify_v1'",
+                [stream_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten()
+            .and_then(|n| if n > 0 { Some(n as u64) } else { None });
+
+        let watch_commit_cursor: Option<u64> = guard
+            .connection()
+            .query_row(
+                "SELECT next_seq FROM stream_cursors WHERE consumer_id = ?1 AND stream_id = '__graph_watch__'",
+                [stream_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+            .and_then(|n| if n > 0 { Some(n as u64) } else { None });
+
+        let watch_seq_cursor: Option<u64> = watch_commit_cursor.map(|c| {
+            guard
+                .connection()
+                .query_row(
+                    "SELECT MIN(seq) FROM nodes
+                     WHERE identity_id = ?1 AND seq >= ?2 AND seq < ?3 AND op = 'upsert' AND commit_seq > ?4",
+                    (ident_id, start_seq as i64, frontier as i64, c as i64),
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .ok()
+                .flatten()
+                .map(|s| s.max(0) as u64)
+                .unwrap_or(frontier)
+        });
+
+        let cursor_seq_opt = match (direct_cursor, watch_seq_cursor) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+
+        let mut raw_props: Vec<String> = Vec::new();
+        if let Some(cseq) = cursor_seq_opt {
+            let eff_start = cseq.max(start_seq);
+            if eff_start < frontier {
+                if let Ok(mut stmt) = guard.connection().prepare(
+                    "SELECT properties FROM nodes
+                     WHERE identity_id = ?1 AND seq >= ?2 AND seq < ?3 AND op = 'upsert'
+                     ORDER BY seq ASC LIMIT ?4",
+                ) {
+                    if let Ok(rows) = stmt.query_map(
+                        (
+                            ident_id,
+                            eff_start as i64,
+                            frontier as i64,
+                            MAX_STREAM_PREVIEW_ITEMS as i64,
+                        ),
+                        |r| r.get::<_, String>(0),
+                    ) {
+                        for props in rows.flatten() {
+                            raw_props.push(props);
+                        }
+                    }
+                }
+            }
+        }
+        if raw_props.is_empty() {
+            if let Ok(mut stmt) = guard.connection().prepare(
+                "SELECT properties FROM (
+                     SELECT seq, properties FROM nodes
+                     WHERE identity_id = ?1 AND seq >= ?2 AND seq < ?3 AND op = 'upsert'
+                     ORDER BY seq DESC LIMIT ?4
+                 ) AS sub ORDER BY seq ASC",
+            ) {
+                if let Ok(rows) = stmt.query_map(
+                    (
+                        ident_id,
+                        start_seq as i64,
+                        frontier as i64,
+                        MAX_STREAM_PREVIEW_ITEMS as i64,
+                    ),
+                    |r| r.get::<_, String>(0),
+                ) {
+                    for props in rows.flatten() {
+                        raw_props.push(props);
+                    }
+                }
+            }
+        }
+
+        (title, total_items, total_bytes, raw_props)
+    };
+
+    // Mutex guard from `open_shared_store` is dropped here so `resolve_blob_bytes` cannot deadlock.
+    let mut subs = Vec::with_capacity(raw_props.len());
+    for props_json in raw_props {
+        if let Some(it) = item_from_properties_json(&props_json) {
+            let (_, entry) = item_to_substream_entry(db_path, &it);
+            subs.push(entry);
+        }
+    }
+    let truncated_count = total_items.saturating_sub(subs.len()) as u32;
+    (title, total_bytes, subs, truncated_count)
 }
 
 /// Returns `true` when `item` is a serialized read-only `Stream` capability association
@@ -640,7 +848,7 @@ pub fn summarize_stack_item(
                         .get("id")
                         .and_then(resolve_stream_id_field)
                         .unwrap_or_default();
-                    let (resolved_title, _, _) =
+                    let (resolved_title, _, _, _) =
                         inspect_stream_contents(db_path, &sid, None, None);
                     (
                         "Stream".to_string(),
@@ -674,6 +882,7 @@ pub fn summarize_stack_item(
                         false,
                     )
                 } else if raw_t.eq_ignore_ascii_case("document")
+                    || raw_t.eq_ignore_ascii_case("documentsummary")
                     || raw_t.eq_ignore_ascii_case("article")
                     || raw_t.eq_ignore_ascii_case("blogpost")
                 {
@@ -1202,11 +1411,25 @@ impl<'a> ArenaBuilder<'a> {
                 self.alloc(UiKind::Program { code }, raw_opt)
             }
             Item::StreamIn(s) => {
-                let (title, total_bytes, substreams) = inspect_stream_contents(
+                let has_local = kcats_db::open_shared_store(self.db_path)
+                    .ok()
+                    .and_then(|shared| {
+                        shared
+                            .lock()
+                            .ok()
+                            .map(|g| g.stream_info(&s.stream_id).is_ok())
+                    })
+                    .unwrap_or(false);
+                let explicit = if has_local {
+                    None
+                } else {
+                    Some(s.read_items())
+                };
+                let (title, total_bytes, substreams, truncated_count) = inspect_stream_contents(
                     self.db_path,
                     &s.stream_id,
                     s.metadata(),
-                    Some(s.read_items()),
+                    explicit,
                 );
                 self.alloc(
                     UiKind::StreamView {
@@ -1214,6 +1437,7 @@ impl<'a> ArenaBuilder<'a> {
                         title,
                         total_bytes,
                         substreams,
+                        truncated_count,
                     },
                     raw_opt,
                 )
@@ -1846,7 +2070,7 @@ impl<'a> ArenaBuilder<'a> {
                     Some(raw_item),
                 );
             }
-            "document" | "article" | "blogpost" => {
+            "document" | "documentsummary" | "article" | "blogpost" => {
                 return self.build_document_node(raw_item, entries, depth);
             }
             "video" => {
@@ -1977,12 +2201,12 @@ impl<'a> ArenaBuilder<'a> {
             }
             "stream" => {
                 // Serialized stream reference (`[[type Stream] [id <32-byte Bytes>]]`):
-                // Fetch metadata (item #1) and items dynamically from local `GraphStore`!
+                // Fetch metadata (item #1) and bounded items dynamically from local `GraphStore`!
                 let sid = entries
                     .get("id")
                     .and_then(resolve_stream_id_field)
                     .unwrap_or_default();
-                let (title, total_bytes, substreams) =
+                let (title, total_bytes, substreams, truncated_count) =
                     inspect_stream_contents(self.db_path, &sid, None, None);
                 return self.alloc(
                     UiKind::StreamView {
@@ -1990,6 +2214,7 @@ impl<'a> ArenaBuilder<'a> {
                         title,
                         total_bytes,
                         substreams,
+                        truncated_count,
                     },
                     Some(raw_item),
                 );
@@ -2355,7 +2580,10 @@ impl<'a> ArenaBuilder<'a> {
                     .and_then(item_as_str)
                     .unwrap_or_default()
                     .to_lowercase();
-                if matches!(st.as_str(), "document" | "article" | "blogpost") {
+                if matches!(
+                    st.as_str(),
+                    "document" | "documentsummary" | "article" | "blogpost"
+                ) {
                     if raw_markdown.is_empty() {
                         raw_markdown = se
                             .get("body")

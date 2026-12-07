@@ -278,6 +278,7 @@ pub enum UiKind {
         title: String,
         total_bytes: u64,
         substreams: Vec<SubstreamEntry>,
+        truncated_count: u32,
     },
     PipeView {
         label: String,

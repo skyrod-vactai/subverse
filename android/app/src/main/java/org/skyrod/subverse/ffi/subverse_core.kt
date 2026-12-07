@@ -4447,6 +4447,38 @@ public object FfiConverterTypeLinkedIdentityView: FfiConverterRustBuffer<LinkedI
 
 
 
+data class MdAnchor (
+    var `id`: kotlin.String, 
+    var `blockIndex`: kotlin.UInt
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMdAnchor: FfiConverterRustBuffer<MdAnchor> {
+    override fun read(buf: ByteBuffer): MdAnchor {
+        return MdAnchor(
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MdAnchor) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterUInt.allocationSize(value.`blockIndex`)
+    )
+
+    override fun write(value: MdAnchor, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterUInt.write(value.`blockIndex`, buf)
+    }
+}
+
+
+
 data class MdSpan (
     var `text`: kotlin.String, 
     var `bold`: kotlin.Boolean, 
@@ -5982,6 +6014,11 @@ sealed class MdLink {
         companion object
     }
     
+    data class InternalAnchor(
+        val `anchor`: kotlin.String) : MdLink() {
+        companion object
+    }
+    
     data class ExternalCopyOnly(
         val `url`: kotlin.String) : MdLink() {
         companion object
@@ -6003,7 +6040,10 @@ public object FfiConverterTypeMdLink : FfiConverterRustBuffer<MdLink>{
                 FfiConverterOptionalString.read(buf),
                 FfiConverterOptionalString.read(buf),
                 )
-            2 -> MdLink.ExternalCopyOnly(
+            2 -> MdLink.InternalAnchor(
+                FfiConverterString.read(buf),
+                )
+            3 -> MdLink.ExternalCopyOnly(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -6018,6 +6058,13 @@ public object FfiConverterTypeMdLink : FfiConverterRustBuffer<MdLink>{
                 + FfiConverterString.allocationSize(value.`targetId`)
                 + FfiConverterOptionalString.allocationSize(value.`streamId`)
                 + FfiConverterOptionalString.allocationSize(value.`itemHandle`)
+            )
+        }
+        is MdLink.InternalAnchor -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`anchor`)
             )
         }
         is MdLink.ExternalCopyOnly -> {
@@ -6038,8 +6085,13 @@ public object FfiConverterTypeMdLink : FfiConverterRustBuffer<MdLink>{
                 FfiConverterOptionalString.write(value.`itemHandle`, buf)
                 Unit
             }
-            is MdLink.ExternalCopyOnly -> {
+            is MdLink.InternalAnchor -> {
                 buf.putInt(2)
+                FfiConverterString.write(value.`anchor`, buf)
+                Unit
+            }
+            is MdLink.ExternalCopyOnly -> {
+                buf.putInt(3)
                 FfiConverterString.write(value.`url`, buf)
                 Unit
             }
@@ -6773,6 +6825,7 @@ sealed class UiKind {
         val `readingTimeMins`: kotlin.UInt, 
         val `heroMediaNode`: kotlin.UInt?, 
         val `blocks`: List<MdBlock>, 
+        val `anchors`: List<MdAnchor>, 
         val `rawMarkdown`: kotlin.String, 
         val `bodyLoaded`: kotlin.Boolean) : UiKind() {
         companion object
@@ -6803,7 +6856,8 @@ sealed class UiKind {
         val `streamId`: kotlin.String, 
         val `title`: kotlin.String, 
         val `totalBytes`: kotlin.ULong, 
-        val `substreams`: List<SubstreamEntry>) : UiKind() {
+        val `substreams`: List<SubstreamEntry>, 
+        val `truncatedCount`: kotlin.UInt) : UiKind() {
         companion object
     }
     
@@ -6944,6 +6998,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterUInt.read(buf),
                 FfiConverterOptionalUInt.read(buf),
                 FfiConverterSequenceTypeMdBlock.read(buf),
+                FfiConverterSequenceTypeMdAnchor.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterBoolean.read(buf),
                 )
@@ -6969,6 +7024,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterString.read(buf),
                 FfiConverterULong.read(buf),
                 FfiConverterSequenceTypeSubstreamEntry.read(buf),
+                FfiConverterUInt.read(buf),
                 )
             14 -> UiKind.PipeView(
                 FfiConverterString.read(buf),
@@ -7124,6 +7180,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 + FfiConverterUInt.allocationSize(value.`readingTimeMins`)
                 + FfiConverterOptionalUInt.allocationSize(value.`heroMediaNode`)
                 + FfiConverterSequenceTypeMdBlock.allocationSize(value.`blocks`)
+                + FfiConverterSequenceTypeMdAnchor.allocationSize(value.`anchors`)
                 + FfiConverterString.allocationSize(value.`rawMarkdown`)
                 + FfiConverterBoolean.allocationSize(value.`bodyLoaded`)
             )
@@ -7161,6 +7218,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 + FfiConverterString.allocationSize(value.`title`)
                 + FfiConverterULong.allocationSize(value.`totalBytes`)
                 + FfiConverterSequenceTypeSubstreamEntry.allocationSize(value.`substreams`)
+                + FfiConverterUInt.allocationSize(value.`truncatedCount`)
             )
         }
         is UiKind.PipeView -> {
@@ -7328,6 +7386,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterUInt.write(value.`readingTimeMins`, buf)
                 FfiConverterOptionalUInt.write(value.`heroMediaNode`, buf)
                 FfiConverterSequenceTypeMdBlock.write(value.`blocks`, buf)
+                FfiConverterSequenceTypeMdAnchor.write(value.`anchors`, buf)
                 FfiConverterString.write(value.`rawMarkdown`, buf)
                 FfiConverterBoolean.write(value.`bodyLoaded`, buf)
                 Unit
@@ -7359,6 +7418,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterString.write(value.`title`, buf)
                 FfiConverterULong.write(value.`totalBytes`, buf)
                 FfiConverterSequenceTypeSubstreamEntry.write(value.`substreams`, buf)
+                FfiConverterUInt.write(value.`truncatedCount`, buf)
                 Unit
             }
             is UiKind.PipeView -> {
@@ -7955,6 +8015,34 @@ public object FfiConverterSequenceTypeLinkedIdentityView: FfiConverterRustBuffer
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeLinkedIdentityView.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeMdAnchor: FfiConverterRustBuffer<List<MdAnchor>> {
+    override fun read(buf: ByteBuffer): List<MdAnchor> {
+        val len = buf.getInt()
+        return List<MdAnchor>(len) {
+            FfiConverterTypeMdAnchor.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<MdAnchor>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeMdAnchor.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<MdAnchor>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeMdAnchor.write(it, buf)
         }
     }
 }

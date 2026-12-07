@@ -892,12 +892,14 @@ fn render_ui_node<'a>(
             title,
             total_bytes,
             substreams,
+            truncated_count,
         } => {
             let short_id = if stream_id.len() > 14 {
                 format!("{}…", &stream_id[..14])
             } else {
                 stream_id.clone()
             };
+            let total_items = substreams.len() as u32 + *truncated_count;
             let mut header = row![
                 column![
                     text(format!("🌊 {title}")).size(14).color(p.text_primary),
@@ -910,7 +912,7 @@ fn render_ui_node<'a>(
                 horizontal_space(),
                 text(format!(
                     "Append-only · {} items · {}",
-                    substreams.len(),
+                    total_items,
                     format_bytes(*total_bytes)
                 ))
                 .size(12)
@@ -956,6 +958,14 @@ fn render_ui_node<'a>(
                         .padding([6, 10])
                         .width(Length::Fill)
                         .style(chip_box(dark, 8.0)),
+                );
+            }
+            if *truncated_count > 0 {
+                col = col.push(
+                    text(format!("… +{truncated_count} more items"))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_muted),
                 );
             }
 

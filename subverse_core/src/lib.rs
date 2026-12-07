@@ -6510,7 +6510,7 @@ impl SubverseNode {
             };
 
         let mut outer_pairs: Vec<(assoc::KeyItem, Item)> = vec![
-            (fit!("type"), fit!("Document")),
+            (fit!("type"), fit!("DocumentSummary")),
             (fit!("id"), doc_id.fit()),
             (fit!("title"), clean_title.clone().fit()),
             (fit!("summary"), auto_summary.fit()),
@@ -7706,8 +7706,10 @@ impl SubverseNode {
                         let inner_matches =
                             mapper::canonical_target_id_for_entries(&inner_entries)
                                 .is_some_and(|cid| cid == handle_or_id);
-                        if inner_type == "document" || inner_type == "article" || inner_type == "blogpost"
-                            || (inner_matches && outer_id != handle_or_id)
+                        if matches!(
+                            inner_type.as_str(),
+                            "document" | "documentsummary" | "article" | "blogpost"
+                        ) || (inner_matches && outer_id != handle_or_id)
                         {
                             content.clone()
                         } else {
@@ -11463,7 +11465,8 @@ fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
                         .get("id")
                         .and_then(mapper::resolve_stream_id_field)
                         .unwrap_or_default();
-                    let (title, _, _) = mapper::inspect_stream_contents(db_path, &sid, None, None);
+                    let (title, _, _, _) =
+                        mapper::inspect_stream_contents(db_path, &sid, None, None);
                     format!("Shared stream: {title}")
                 } else if raw_t.eq_ignore_ascii_case("image") || raw_t.eq_ignore_ascii_case("photo")
                 {
@@ -11480,6 +11483,7 @@ fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
                         .unwrap_or_else(|| "Image".to_string());
                     format!("🖼️ {label}")
                 } else if raw_t.eq_ignore_ascii_case("document")
+                    || raw_t.eq_ignore_ascii_case("documentsummary")
                     || raw_t.eq_ignore_ascii_case("article")
                     || raw_t.eq_ignore_ascii_case("blogpost")
                 {
@@ -20866,17 +20870,17 @@ END:VCARD\r\n";
             .expect("Node B should have Blog Author DM weave")
             .weave_id;
 
-        // 1. Bob launches a graph-watch weave over Documents BEFORE following Alice's blog stream!
+        // 1. Bob launches a graph-watch weave over DocumentSummary nodes BEFORE following Alice's blog stream!
         let gw_res = node_b.eval_kcats(
             "workspace".to_string(),
-            "[[d? Document]] [[doc d?]] graph-watch view-stream".to_string(),
+            "[[d? DocumentSummary]] [[doc d?]] graph-watch view-stream".to_string(),
         );
         assert!(gw_res.ok, "Bob graph-watch view-stream failed: {:?}", gw_res.error_message);
         node_b.drop_slot(0);
         let b_weaves = node_b.weaves();
         let bob_blogs_wid = b_weaves
             .iter()
-            .find(|w| w.title.starts_with("MATCH (d:Document)"))
+            .find(|w| w.title.starts_with("MATCH (d:DocumentSummary"))
             .unwrap_or_else(|| {
                 let titles: Vec<_> = b_weaves.iter().map(|w| (&w.title, &w.weave_id)).collect();
                 panic!("Bob should have graph-watch Subscribed Blogs weave; got weaves={titles:?}");
@@ -20940,7 +20944,7 @@ END:VCARD\r\n";
         }
         if first_title.is_none() {
             let b_items = node_b.weave_items(bob_blogs_wid.clone());
-            let q_res = node_b.eval_kcats("workspace".to_string(), "[[d? Document]] [[doc d?]] graph-query".to_string());
+            let q_res = node_b.eval_kcats("workspace".to_string(), "[[d? DocumentSummary]] [[doc d?]] graph-query".to_string());
             let b_stack = node_b.stack_strip();
             panic!(
                 "Expected Hello Subverse in weave {}; items={:?}; q_res={:?}; b_stack={:?}",
@@ -20964,22 +20968,140 @@ END:VCARD\r\n";
         );
         assert!(node_a.put_into(0, 1).ok);
 
-        let mut second_title: Option<String> = None;
+        let mut second_doc_meta: Option<(String, String, Option<String>)> = None;
         for _ in 0..50 {
             let items = node_b.weave_items(bob_blogs_wid.clone());
             if items.len() >= 2 {
-                if let UiKind::Document { ref title, .. } = items[1].content.nodes[items[1].content.root as usize].kind {
-                    second_title = Some(title.clone());
+                let root_node = &items[1].content.nodes[items[1].content.root as usize];
+                if let UiKind::Document {
+                    ref title,
+                    ref doc_id,
+                    ..
+                } = root_node.kind
+                {
+                    second_doc_meta =
+                        Some((title.clone(), doc_id.clone(), root_node.item_handle.clone()));
                     break;
                 }
             }
             std::thread::sleep(Duration::from_millis(150));
         }
-        assert_eq!(second_title.as_deref(), Some("Live Follow-Up"));
+        let (second_title, post2_doc_id, post2_handle_opt) =
+            second_doc_meta.expect("expected Live Follow-Up post in Bob weave");
+        assert_eq!(second_title, "Live Follow-Up");
+
+        // 6. Clicking Read (`ensure_document_synced`) syncs Post #2's full `Document` substream
+        // WITHOUT duplicating a 3rd card into Bob's `DocumentSummary` graph-watch weave,
+        // and `inspect_item_by_handle_or_id` still returns the hydrated `Document`!
+        let post2_handle = post2_handle_opt.expect("post #2 must carry item_handle");
+        assert!(
+            node_b.ensure_document_synced(post2_handle),
+            "ensure_document_synced must sync Post #2 substream"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+        let post_read_items = node_b.weave_items(bob_blogs_wid.clone());
+        assert_eq!(
+            post_read_items.len(),
+            2,
+            "syncing Post #2 body must not duplicate card in DocumentSummary weave (got {} items)",
+            post_read_items.len()
+        );
+        let inspected = node_b
+            .inspect_item_by_handle_or_id(post2_doc_id)
+            .expect("inspect_item_by_handle_or_id must find Post #2");
+        match &inspected.nodes[inspected.root as usize].kind {
+            UiKind::Document {
+                body_loaded,
+                stream_id,
+                raw_markdown,
+                ..
+            } => {
+                assert!(*body_loaded, "Post #2 body must be hydrated after Read");
+                assert!(
+                    stream_id.is_some(),
+                    "lookup_item_in_store must keep DocumentSummary doc_stream_id"
+                );
+                assert!(
+                    raw_markdown.contains("Pushed live."),
+                    "expected hydrated Post #2 markdown, got {raw_markdown:?}"
+                );
+            }
+            other => panic!("expected UiKind::Document on inspect, got {other:?}"),
+        }
 
         let _ = TOKIO_RT.block_on(kcats_p2p::peer_stop(hub_peer).into_future());
         for p in [&hub_db, &db_a, &db_b] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    #[test]
+    fn stream_view_limits_preview_and_advances_from_cursor() {
+        let node = boot_ide_test_node("stream_view_cursor_limit");
+
+        let mk = node.eval_kcats("workspace".to_string(), "\"Busy Feed\" new-stream".to_string());
+        assert!(mk.ok, "new-stream failed: {:?}", mk.error_message);
+        for i in 1..=8 {
+            let put = node.eval_kcats(
+                "workspace".to_string(),
+                format!("[[type Note] [title \"Post {i}\"]] association 📮"),
+            );
+            assert!(put.ok, "append Post {i} failed: {:?}", put.error_message);
+        }
+
+        let inspect_titles = || -> (String, u64, Vec<String>, u32) {
+            let tree = node.inspect_slot(0).expect("StreamView on slot 0");
+            match &tree.nodes[tree.root as usize].kind {
+                UiKind::StreamView {
+                    stream_id,
+                    total_bytes,
+                    substreams,
+                    truncated_count,
+                    ..
+                } => (
+                    stream_id.clone(),
+                    *total_bytes,
+                    substreams.iter().map(|s| s.title.clone()).collect(),
+                    *truncated_count,
+                ),
+                other => panic!("expected UiKind::StreamView, got {other:?}"),
+            }
+        };
+
+        // 1. Without cursor, shows latest 5 posts (`Post 4..Post 8`) and `truncated_count == 3`.
+        let (sid, bytes_no_cursor, titles_no_cursor, trunc_no_cursor) = inspect_titles();
+        assert!(bytes_no_cursor > 0);
+        assert_eq!(trunc_no_cursor, 3);
+        assert_eq!(
+            titles_no_cursor,
+            vec!["Post 4", "Post 5", "Post 6", "Post 7", "Post 8"]
+        );
+
+        // 2. With cursor at `seq = 3` (`StreamMeta` at 0, `Post 1` at 1, `Post 2` at 2),
+        // shows the next 5 items starting from the cursor (`Post 3..Post 7`).
+        {
+            let shared = kcats_db::open_shared_store(&node.db_path).expect("open store");
+            let guard = shared.lock().unwrap();
+            guard.set_cursor("reader", &sid, 3).expect("set cursor 3");
+        }
+        let (_, _, titles_at_3, trunc_at_3) = inspect_titles();
+        assert_eq!(trunc_at_3, 3);
+        assert_eq!(
+            titles_at_3,
+            vec!["Post 3", "Post 4", "Post 5", "Post 6", "Post 7"]
+        );
+
+        // 3. Once cursor catches up to the frontier (`seq = 9`), falls back cleanly to latest 5.
+        {
+            let shared = kcats_db::open_shared_store(&node.db_path).expect("open store");
+            let guard = shared.lock().unwrap();
+            guard.set_cursor("reader", &sid, 9).expect("set cursor 9");
+        }
+        let (_, _, titles_at_end, trunc_at_end) = inspect_titles();
+        assert_eq!(trunc_at_end, 3);
+        assert_eq!(
+            titles_at_end,
+            vec!["Post 4", "Post 5", "Post 6", "Post 7", "Post 8"]
+        );
     }
 }

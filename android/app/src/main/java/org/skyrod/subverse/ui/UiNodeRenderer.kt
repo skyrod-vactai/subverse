@@ -455,8 +455,9 @@ fun UiNodeView(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             val mb = String.format("%.1f MB", k.totalBytes.toDouble() / 1_000_000.0)
+                            val totalItems = k.substreams.size.toUInt() + k.truncatedCount
                             Text(
-                                text = "Append-only · ${k.substreams.size} items · $mb",
+                                text = "Append-only · $totalItems items · $mb",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -539,6 +540,14 @@ fun UiNodeView(
                                 }
                             }
                         }
+                    }
+                    if (k.truncatedCount > 0u) {
+                        Text(
+                            text = "… +${k.truncatedCount} more items",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
