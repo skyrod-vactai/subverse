@@ -293,6 +293,13 @@ fun UiNodeView(
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.weight(1f)
                     )
+                    node.itemHandle?.let { handle ->
+                        PlusStackButton(
+                            onStack = node.onStack,
+                            sealedInStream = node.sealedInTosStream,
+                            onClick = { onTapHandle(handle) }
+                        )
+                    }
                 }
             }
         }
@@ -443,12 +450,24 @@ fun UiNodeView(
                                 )
                             }
                         }
-                        val mb = String.format("%.1f MB", k.totalBytes.toDouble() / 1_000_000.0)
-                        Text(
-                            text = "Append-only · ${k.substreams.size} items · $mb",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val mb = String.format("%.1f MB", k.totalBytes.toDouble() / 1_000_000.0)
+                            Text(
+                                text = "Append-only · ${k.substreams.size} items · $mb",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            node.itemHandle?.let { handle ->
+                                PlusStackButton(
+                                    onStack = node.onStack,
+                                    sealedInStream = node.sealedInTosStream,
+                                    onClick = { onTapHandle(handle) }
+                                )
+                            }
+                        }
                     }
 
                     k.substreams.forEach { sub ->
@@ -546,17 +565,29 @@ fun UiNodeView(
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )
-                        Surface(
-                            shape = CircleShape,
-                            color = if (k.paid) MaterialTheme.colorScheme.surfaceVariant else accentColor.copy(alpha = 0.15f)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = if (k.paid) "Paid" else "Unpaid",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (k.paid) MaterialTheme.colorScheme.onSurfaceVariant else accentColor,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
+                            Surface(
+                                shape = CircleShape,
+                                color = if (k.paid) MaterialTheme.colorScheme.surfaceVariant else accentColor.copy(alpha = 0.15f)
+                            ) {
+                                Text(
+                                    text = if (k.paid) "Paid" else "Unpaid",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (k.paid) MaterialTheme.colorScheme.onSurfaceVariant else accentColor,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                            node.itemHandle?.let { handle ->
+                                PlusStackButton(
+                                    onStack = node.onStack,
+                                    sealedInStream = node.sealedInTosStream,
+                                    onClick = { onTapHandle(handle) }
+                                )
+                            }
                         }
                     }
 

@@ -6575,4 +6575,59 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn shared_stream_capability_renders_plus_stack_and_taps_to_stack() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_stream_tap_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+
+            let _ = app.update(Message::RunWord(r#""party" join-room"#.to_string()));
+            assert_eq!(app.last_error, None);
+            let _ = app.update(Message::DropStackSlot(0));
+            let _ = app.update(Message::RunWord(r#""Alice Blog" new-stream"#.to_string()));
+            assert_eq!(app.last_error, None);
+            let send_res = app.node.send_stack_slot_to_weave(0, "party".to_string());
+            assert!(
+                send_res.ok,
+                "send_stack_slot_to_weave failed: {:?}",
+                send_res.error_message
+            );
+            app.refresh_stack_and_suggestions();
+            assert!(app.stack.is_empty());
+
+            let mut cap_handle: Option<String> = None;
+            for _ in 0..30 {
+                let items = app.node.weave_items("party".to_string());
+                if let Some(last) = items.last() {
+                    let t = &last.content;
+                    if let UiKind::Message { content_node, .. } = &t.nodes[t.root as usize].kind {
+                        let inner = &t.nodes[*content_node as usize];
+                        if matches!(inner.kind, UiKind::StreamView { .. }) {
+                            cap_handle = inner.item_handle.clone();
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            }
+            let handle = cap_handle.expect("StreamView node must carry item_handle");
+            let _ = app.update(Message::SelectWeave("party".to_string()));
+            let _ = app.view();
+
+            let _ = app.update(Message::UiTreeAction(UiAction::TapHandle(handle)));
+            assert_eq!(app.stack.len(), 1);
+            assert_eq!(app.stack[0].type_name, "Stream");
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

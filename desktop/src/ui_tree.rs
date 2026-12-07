@@ -236,18 +236,28 @@ fn render_ui_node<'a>(
             text(display.as_str()).size(12).color(p.text_muted).into()
         }
 
-        UiKind::Location { address, .. } => container(
-            row![
+        UiKind::Location { address, .. } => {
+            let mut r = row![
                 text("📍").size(16).font(EMOJI_FONT),
-                text(address.as_str()).size(13).color(p.text_primary)
+                text(address.as_str()).size(13).color(p.text_primary),
             ]
             .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .padding([8, 12])
-        .width(Length::Fill)
-        .style(card_box(dark, false, 10.0))
-        .into(),
+            .align_y(Alignment::Center);
+            if let Some(ref h) = node.item_handle {
+                r = r.push(horizontal_space());
+                r = r.push(plus_stack_button(
+                    h,
+                    node.on_stack,
+                    node.sealed_in_tos_stream,
+                    dark,
+                ));
+            }
+            container(r)
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(card_box(dark, false, 10.0))
+                .into()
+        }
 
         UiKind::Audio {
             audio_id,
@@ -423,18 +433,26 @@ fn render_ui_node<'a>(
             let dur = duration_secs
                 .map(|s| format!(" · {:02}:{:02}", s / 60, s % 60))
                 .unwrap_or_default();
-            container(
-                row![
-                    text("🎬").size(16).font(EMOJI_FONT),
-                    text(format!("{title}{dur}")).size(13).color(p.text_primary),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .padding([8, 12])
-            .width(Length::Fill)
-            .style(card_box(dark, false, 10.0))
-            .into()
+            let mut r = row![
+                text("🎬").size(16).font(EMOJI_FONT),
+                text(format!("{title}{dur}")).size(13).color(p.text_primary),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if let Some(ref h) = node.item_handle {
+                r = r.push(horizontal_space());
+                r = r.push(plus_stack_button(
+                    h,
+                    node.on_stack,
+                    node.sealed_in_tos_stream,
+                    dark,
+                ));
+            }
+            container(r)
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(card_box(dark, false, 10.0))
+                .into()
         }
 
         UiKind::Document {
@@ -880,7 +898,7 @@ fn render_ui_node<'a>(
             } else {
                 stream_id.clone()
             };
-            let header = row![
+            let mut header = row![
                 column![
                     text(format!("🌊 {title}")).size(14).color(p.text_primary),
                     text(format!("id: {short_id}"))
@@ -898,7 +916,17 @@ fn render_ui_node<'a>(
                 .size(12)
                 .color(p.text_muted),
             ]
+            .spacing(8)
             .align_y(Alignment::Center);
+
+            if let Some(ref h) = node.item_handle {
+                header = header.push(plus_stack_button(
+                    h,
+                    node.on_stack,
+                    node.sealed_in_tos_stream,
+                    dark,
+                ));
+            }
 
             let mut col = column![header].spacing(8);
             for sub in substreams {
@@ -948,15 +976,25 @@ fn render_ui_node<'a>(
             ..
         } => {
             let status_txt = if *paid { "✓ Paid" } else { "Unpaid" };
+            let mut header_row = row![
+                text("⚡ Lightning Invoice").size(14).color(p.text_primary),
+                horizontal_space(),
+                text(status_txt)
+                    .size(12)
+                    .color(if *paid { p.ok } else { p.warn }),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if let Some(ref h) = node.item_handle {
+                header_row = header_row.push(plus_stack_button(
+                    h,
+                    node.on_stack,
+                    node.sealed_in_tos_stream,
+                    dark,
+                ));
+            }
             let mut col = column![
-                row![
-                    text("⚡ Lightning Invoice").size(14).color(p.text_primary),
-                    horizontal_space(),
-                    text(status_txt)
-                        .size(12)
-                        .color(if *paid { p.ok } else { p.warn }),
-                ]
-                .align_y(Alignment::Center),
+                header_row,
                 row![
                     text("Total").size(13).color(p.text_muted),
                     horizontal_space(),
