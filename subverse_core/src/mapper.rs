@@ -89,6 +89,7 @@ pub fn is_non_stream_pipe(item: &Item) -> bool {
             | Item::Time
             | Item::Timer(_)
             | Item::Watch(_)
+            | Item::GraphWatch(_)
             | Item::Task(_)
             | Item::Error(_)
     )
@@ -545,13 +546,11 @@ pub fn summarize_stack_item(
                 .unwrap_or_else(|| truncate_str(&s.stream_id, 14));
             ("Stream".to_string(), truncate_str(&label, 22), true)
         }
-        Item::StreamOut(s) => {
-            let label = s
-                .metadata()
-                .and_then(|m| extract_meta_title(&m))
-                .unwrap_or_else(|| truncate_str(&s.stream_id, 14));
-            ("Stream".to_string(), truncate_str(&label, 22), true)
-        }
+        Item::GraphWatch(g) => (
+            "Query".to_string(),
+            truncate_str(&g.cypher.replace('\n', " "), 24),
+            true,
+        ),
         Item::Handoff(h) => {
             let target = handoff_labels
                 .get(&h.id)
@@ -1004,7 +1003,6 @@ impl<'a> ArenaBuilder<'a> {
         };
         let sealed_items = match tos {
             Item::StreamIn(s) => s.read_items(),
-            Item::StreamOut(s) => s.read_items(),
             _ => return false,
         };
         sealed_items
@@ -1103,12 +1101,9 @@ impl<'a> ArenaBuilder<'a> {
                     .map(|t| truncate_str(&t, 24))
                     .unwrap_or_else(|| truncate_str(&s.stream_id, 14)),
             )),
-            Item::StreamOut(s) => Some((
-                "Stream".to_string(),
-                s.metadata()
-                    .and_then(|m| extract_meta_title(&m))
-                    .map(|t| truncate_str(&t, 24))
-                    .unwrap_or_else(|| truncate_str(&s.stream_id, 14)),
+            Item::GraphWatch(g) => Some((
+                "Query".to_string(),
+                truncate_str(&g.cypher.replace('\n', " "), 24),
             )),
             Item::Bytes(b) if b.len() > 32 => {
                 Some(("Bytes".to_string(), format!("{} B", b.len())))
@@ -1223,23 +1218,14 @@ impl<'a> ArenaBuilder<'a> {
                     raw_opt,
                 )
             }
-            Item::StreamOut(s) => {
-                let (title, total_bytes, substreams) = inspect_stream_contents(
-                    self.db_path,
-                    &s.stream_id,
-                    s.metadata(),
-                    Some(s.read_items()),
-                );
-                self.alloc(
-                    UiKind::StreamView {
-                        stream_id: s.stream_id.clone(),
-                        title,
-                        total_bytes,
-                        substreams,
-                    },
-                    raw_opt,
-                )
-            }
+            Item::GraphWatch(g) => self.alloc(
+                UiKind::PipeView {
+                    label: format!("graph-watch #{}", g.id),
+                    direction: "in".to_string(),
+                    hint: truncate_str(&g.cypher.replace('\n', " "), 80),
+                },
+                None,
+            ),
             Item::Watch(w) => self.alloc(
                 UiKind::PipeView {
                     label: format!("platform/{}", w.topic),

@@ -115,7 +115,7 @@ fn concrete_type_label(item: &Item) -> String {
         Item::Env(_) => "environment".to_string(),
         Item::Error(_) => "error".to_string(),
         Item::Task(_) => "task".to_string(),
-        Item::StreamIn(_) | Item::StreamOut(_) => "stream".to_string(),
+        Item::StreamIn(_) => "stream".to_string(),
         Item::Standard
         | Item::Handoff(_)
         | Item::Socket(_)
@@ -123,7 +123,8 @@ fn concrete_type_label(item: &Item) -> String {
         | Item::StaticFile(_)
         | Item::Time
         | Item::Timer(_)
-        | Item::Watch(_) => "pipe".to_string(),
+        | Item::Watch(_)
+        | Item::GraphWatch(_) => "pipe".to_string(),
         Item::Builtin(_) => "builtin".to_string(),
     }
 }
@@ -1098,9 +1099,9 @@ fn try_pure_tos_conversions(slot: &ProjectedSlot) -> Vec<(&'static str, &'static
                         && entries.contains_key("id");
                     if is_stream_cap {
                         out.push((
-                            "local-peer 🔀 stream-watch",
-                            "Watch stream capability as live pipe",
-                            vec![ProjectedSlot::Abstract("stream".to_string())],
+                            "local-peer over stream-follow 🗑️ stream-query graph-watch",
+                            "Follow stream capability and watch its nodes via graph-watch",
+                            vec![ProjectedSlot::Abstract("pipe".to_string())],
                         ));
                     }
                 }

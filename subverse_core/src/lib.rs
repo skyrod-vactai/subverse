@@ -1761,7 +1761,10 @@ where
 fn eval_with_scoped_db(db_path: &Path, env: Environment) -> Environment {
     let _g = DB_EVAL_LOCK.lock().unwrap();
     std::env::set_var("KCATS_DB", db_path);
-    block_on_tokio(axiom::eval(env))
+    block_on_tokio(kcats_db::with_scoped_db_path(
+        db_path.to_path_buf(),
+        axiom::eval(env),
+    ))
 }
 
 #[cfg(test)]
@@ -1859,7 +1862,8 @@ fn build_notify_dictionary(base_env: &Environment) -> Dictionary {
         receiver root-assign root-create root-revoke root-revoke-self sender \
         serversocket socket standard stream-chunk stream-create stream-freeze \
         stream-info stream-ingest stream-open stream-seal stream-share \
-        stream-sync stream-unlock stream-watch timer vault \
+        cursor-get cursor-set graph-frontier graph-watch \
+        stream-follow stream-sync stream-unfollow stream-unlock timer vault \
         local-peer new-stream new-weave view-stream weave-pipe join-room \
         introduce link-identity send-to bg jobs stop notify-when reset-notify \
         notify-policy notify-default respond-to cite responses cited-by";
@@ -2820,7 +2824,6 @@ fn serialize_for_conversation(item: Item) -> Result<Item, String> {
     }
     match item {
         Item::StreamIn(ref s) => serialize_stream_capability(&item, &s.stream_id, s.id_bytes_32()),
-        Item::StreamOut(ref s) => serialize_stream_capability(&item, &s.stream_id, s.id_bytes_32()),
         other => Ok(normalize_wire_item(other)),
     }
 }
@@ -4454,6 +4457,55 @@ fn open_and_hydrate_root_identity(
     (pub_ident, root_frontier)
 }
 
+fn build_stream_nodes_constraints(stream_id: &str, from_seq: u64) -> Result<Item, String> {
+    let sid_escaped = serde_json::to_string(stream_id)
+        .unwrap_or_else(|_| format!("\"{}\"", stream_id.replace('"', "")));
+    let src = if from_seq > 0 {
+        format!("[[n? [[_stream_id {sid_escaped}] [_seq [{from_seq} >=]]]]]")
+    } else {
+        format!("[[n? [[_stream_id {sid_escaped}]]]]")
+    };
+    let mut list = serialize::parse(src)
+        .map_err(|e| format!("parse stream constraints failed: {e:?}"))?;
+    list.pop_front()
+        .ok_or_else(|| "empty stream constraints".to_string())
+}
+
+fn watch_stream_nodes_at(
+    db_path: &Path,
+    stream_id: &str,
+    from_seq: u64,
+    unwrap_single: bool,
+) -> Result<Arc<kcats_db::GraphWatchOut>, String> {
+    let constraints = build_stream_nodes_constraints(stream_id, from_seq)?;
+    let ret_src = if unwrap_single {
+        "[n?]"
+    } else {
+        "[[item n?] [seq n?._seq]]"
+    };
+    let mut ret_list = serialize::parse(ret_src.to_string())
+        .map_err(|e| format!("parse stream returns failed: {e:?}"))?;
+    let returns = ret_list
+        .pop_front()
+        .ok_or_else(|| "empty stream returns".to_string())?;
+    kcats_db::graph_watch_at(db_path, constraints, returns, unwrap_single)
+        .map_err(|e| format!("graph_watch_at({stream_id}) failed: {e:?}"))
+}
+
+async fn follow_and_watch_stream_nodes(
+    db_path: &Path,
+    peer_assoc: Item,
+    spec: Item,
+    stream_id: &str,
+    from_seq: u64,
+) -> Result<Arc<kcats_db::GraphWatchOut>, String> {
+    kcats_p2p::stream_follow(peer_assoc, spec)
+        .into_future()
+        .await
+        .map_err(|e| format!("stream_follow({stream_id}) failed: {e:?}"))?;
+    watch_stream_nodes_at(db_path, stream_id, from_seq, true)
+}
+
 fn launch_custom_weave_instance(
     db_path: &Path,
     peer_assoc: &Item,
@@ -4519,46 +4571,61 @@ fn launch_custom_weave_instance(
     let mut input_caps: Vec<StreamReadCap> = Vec::new();
     for inp in extract_spec_list(spec.get("inputs")) {
         match inp {
-            Item::StreamOut(ref s_out) => {
-                if let Some(cap) = extract_read_cap_from_pipe(db_path, &inp, &s_out.stream_id) {
-                    input_caps.push(cap);
-                }
-                resolved_inputs.push(inp);
-            }
-            Item::Handoff(_) | Item::Watch(_) | Item::Time | Item::Timer(_) => {
+            Item::Handoff(_)
+            | Item::Watch(_)
+            | Item::Time
+            | Item::Timer(_)
+            | Item::GraphWatch(_) => {
                 resolved_inputs.push(inp);
             }
             Item::StreamIn(ref s_in) => {
                 if let Some(cap) = extract_read_cap_from_pipe(db_path, &inp, &s_in.stream_id) {
                     input_caps.push(cap);
                 }
-                let watched = block_on_tokio(
-                    kcats_p2p::stream_watch(peer_assoc.clone(), s_in.stream_id.clone().fit())
-                        .into_future(),
-                )
-                .map_err(|e| format!("new-weave input stream-watch failed: {e:?}"))?;
-                resolved_inputs.push(watched);
+                let watched = block_on_tokio(follow_and_watch_stream_nodes(
+                    db_path,
+                    peer_assoc.clone(),
+                    s_in.stream_id.clone().fit(),
+                    &s_in.stream_id,
+                    0,
+                ))
+                .map_err(|e| format!("new-weave input follow/watch failed: {e}"))?;
+                resolved_inputs.push(Item::GraphWatch(watched));
             }
             other => {
                 if let Some(cap) = StreamReadCap::from_item(&other) {
+                    let sid = cap.stream_id.clone();
                     let _ = register_read_cap_in_store(db_path, &cap);
                     let watch_spec = cap.to_watch_spec(0, true);
                     input_caps.push(cap);
-                    let watched = block_on_tokio(
-                        kcats_p2p::stream_watch(peer_assoc.clone(), watch_spec).into_future(),
-                    )
-                    .map_err(|e| format!("new-weave input stream-watch failed: {e:?}"))?;
-                    resolved_inputs.push(watched);
+                    let watched = block_on_tokio(follow_and_watch_stream_nodes(
+                        db_path,
+                        peer_assoc.clone(),
+                        watch_spec,
+                        &sid,
+                        0,
+                    ))
+                    .map_err(|e| format!("new-weave input follow/watch failed: {e}"))?;
+                    resolved_inputs.push(Item::GraphWatch(watched));
                 } else {
                     let norm = normalize_pairlist_spec(other);
                     if let Some(cap) = resolve_read_cap_from_spec(db_path, &norm) {
                         input_caps.push(cap);
                     }
-                    let watched = block_on_tokio(
-                        kcats_p2p::stream_watch(peer_assoc.clone(), norm).into_future(),
+                    block_on_tokio(
+                        kcats_p2p::stream_follow(peer_assoc.clone(), norm.clone()).into_future(),
                     )
-                    .map_err(|e| format!("new-weave input stream-watch failed: {e:?}"))?;
-                    resolved_inputs.push(watched);
+                    .map_err(|e| format!("new-weave input stream-follow failed: {e:?}"))?;
+                    let constraints =
+                        kcats::types::container::pipe::structural_query::stream_clauses(norm)
+                            .map_err(|e| format!("new-weave input stream-clauses failed: {e:?}"))?;
+                    let returns = serialize::parse("[n?]".to_string())
+                        .ok()
+                        .and_then(|mut l| l.pop_front())
+                        .ok_or_else(|| "failed parsing [n?]".to_string())?;
+                    let watched = kcats_db::graph_watch_at(db_path, constraints, returns, true)
+                        .map_err(|e| format!("new-weave input graph-watch failed: {e:?}"))?;
+                    resolved_inputs.push(Item::GraphWatch(watched));
                 }
             }
         }
@@ -8309,7 +8376,7 @@ impl SubverseNode {
                     )
                 } else {
                     let val_res = if matches!(container, Item::StreamIn(_))
-                        && matches!(val, Item::StreamIn(_) | Item::StreamOut(_))
+                        && matches!(val, Item::StreamIn(_))
                     {
                         serialize_for_conversation(val)
                     } else {
@@ -10494,10 +10561,14 @@ fn spawn_pair_new_device_watcher(
             secret: Some(rv_auth.stream_secret),
         };
         let _ = register_read_cap_in_store(&db_path, &auth_cap);
-        let Ok(Item::StreamOut(stream_out)) =
-            kcats_p2p::stream_watch(peer_assoc.clone(), auth_cap.to_watch_spec(0, true))
-                .into_future()
-                .await
+        let Ok(stream_out) = follow_and_watch_stream_nodes(
+            &db_path,
+            peer_assoc.clone(),
+            auth_cap.to_watch_spec(0, true),
+            &auth_cap.stream_id,
+            0,
+        )
+        .await
         else {
             return;
         };
@@ -10925,8 +10996,14 @@ fn spawn_qr_presenter_watcher(
         };
         let _ = register_read_cap_in_store(&db_path, &claim_cap);
         let spec = claim_cap.to_watch_spec(0, true);
-        let Ok(Item::StreamOut(stream_out)) =
-            kcats_p2p::stream_watch(peer_assoc.clone(), spec).into_future().await
+        let Ok(stream_out) = follow_and_watch_stream_nodes(
+            &db_path,
+            peer_assoc.clone(),
+            spec,
+            &claim_cap.stream_id,
+            0,
+        )
+        .await
         else {
             return;
         };
@@ -11192,10 +11269,14 @@ fn spawn_qr_scanner_handshake(
             secret: Some(rv_ack.stream_secret),
         };
         let _ = register_read_cap_in_store(&db_path, &ack_read_cap);
-        let ack_watch_res =
-            kcats_p2p::stream_watch(peer_assoc.clone(), ack_read_cap.to_watch_spec(0, true))
-                .into_future()
-                .await;
+        let ack_watch_res = follow_and_watch_stream_nodes(
+            &db_path,
+            peer_assoc.clone(),
+            ack_read_cap.to_watch_spec(0, true),
+            &ack_read_cap.stream_id,
+            0,
+        )
+        .await;
 
         let rv_claim =
             intro::derive_qr_rendezvous_channel(&decoded.secret_k, b"scanner-to-presenter");
@@ -11218,7 +11299,7 @@ fn spawn_qr_scanner_handshake(
             return;
         }
 
-        let Ok(Item::StreamOut(ack_out)) = ack_watch_res else {
+        let Ok(ack_out) = ack_watch_res else {
             return;
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -11594,10 +11675,14 @@ fn spawn_weave_input_watchers(
         let join = TOKIO_RT.spawn(async move {
             let _ = register_read_cap_in_store(&db_path, &cap);
             let spec = cap.to_watch_spec(from_seq, true);
-            let Ok(Item::StreamOut(stream_out)) =
-                kcats_p2p::stream_watch(peer_assoc.clone(), spec)
-                    .into_future()
-                    .await
+            if kcats_p2p::stream_follow(peer_assoc.clone(), spec)
+                .into_future()
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let Ok(stream_out) = watch_stream_nodes_at(&db_path, &sid_task, from_seq, false)
             else {
                 return;
             };
@@ -11611,10 +11696,19 @@ fn spawn_weave_input_watchers(
                 })
                 .unwrap_or(0);
             let mut local_seq = from_seq;
-            while let Ok(ev_item) = stream_out.receiver.recv_async().await {
-                let seq_idx = local_seq as usize;
-                let cur_seq_u64 = local_seq;
-                local_seq = local_seq.saturating_add(1);
+            while let Ok(row_item) = stream_out.receiver.recv_async().await {
+                let Some(row_entries) = extract_assoc_entries(&row_item) else {
+                    continue;
+                };
+                let Some(ev_item) = row_entries.get("item").cloned() else {
+                    continue;
+                };
+                let cur_seq_u64 = match row_entries.get("seq") {
+                    Some(Item::Int(n)) if *n >= 0 => *n as u64,
+                    _ => local_seq,
+                };
+                let seq_idx = cur_seq_u64 as usize;
+                local_seq = cur_seq_u64.saturating_add(1);
                 let Some(node_live) = weak_w.upgrade() else {
                     return;
                 };
@@ -12005,6 +12099,8 @@ fn spawn_own_profile_slot_watcher(node: &Arc<SubverseNode>, slot_hex: &str) {
     let weak_node = Arc::downgrade(node);
     let root_id_bytes = keys.root_id_bytes;
     let sid_key = prof_sid.clone();
+    let stream_id = prof_sid.clone();
+    let db_path = node.db_path.clone();
     let join = TOKIO_RT.spawn(async move {
         let spec = assoc::Association::derive_iter([
             (fit!("id"), prof_sid.clone().fit()),
@@ -12016,8 +12112,9 @@ fn spawn_own_profile_slot_watcher(node: &Arc<SubverseNode>, slot_hex: &str) {
             (fit!("share"), true.fit()),
         ])
         .fit();
-        let Ok(Item::StreamOut(stream_out)) =
-            kcats_p2p::stream_watch(peer_assoc.clone(), spec).into_future().await
+        let Ok(stream_out) =
+            follow_and_watch_stream_nodes(&db_path, peer_assoc.clone(), spec, &stream_id, from_seq)
+                .await
         else {
             return;
         };
@@ -12116,10 +12213,17 @@ fn spawn_sibling_vault_watcher(node: &Arc<SubverseNode>, v_cap: StreamReadCap, f
     }
     let weak_v = Arc::downgrade(node);
     let pa = node.inner.lock().unwrap().peer_assoc.clone();
+    let db_path = node.db_path.clone();
     let join = TOKIO_RT.spawn(async move {
         let spec = v_cap.to_watch_spec(from_seq, true);
-        let Ok(Item::StreamOut(stream_out)) =
-            kcats_p2p::stream_watch(pa.clone(), spec).into_future().await
+        let Ok(stream_out) = follow_and_watch_stream_nodes(
+            &db_path,
+            pa.clone(),
+            spec,
+            &v_cap.stream_id,
+            from_seq,
+        )
+        .await
         else {
             return;
         };
@@ -12552,6 +12656,8 @@ fn spawn_public_profile_slot_watcher(
     let weak_node = Arc::downgrade(node);
     let _peer_root_owned = peer_root.to_string();
     let sid_key = prof_sid.clone();
+    let stream_id = prof_sid.clone();
+    let db_path = node.db_path.clone();
     let join = TOKIO_RT.spawn(async move {
         let spec = assoc::Association::derive_iter([
             (fit!("id"), prof_sid.fit()),
@@ -12563,8 +12669,9 @@ fn spawn_public_profile_slot_watcher(
             (fit!("share"), true.fit()),
         ])
         .fit();
-        let Ok(Item::StreamOut(stream_out)) =
-            kcats_p2p::stream_watch(peer_assoc.clone(), spec).into_future().await
+        let Ok(stream_out) =
+            follow_and_watch_stream_nodes(&db_path, peer_assoc.clone(), spec, &stream_id, from_seq)
+                .await
         else {
             return;
         };
@@ -12827,6 +12934,8 @@ fn spawn_system_stream_watchers(
         let weak_r = Weak::clone(&weak_node);
         let pa = peer_assoc.clone();
         let rsid_key = root_sid.clone();
+        let stream_id = root_sid.clone();
+        let db_path = node.db_path.clone();
         let join = TOKIO_RT.spawn(async move {
             let spec = assoc::Association::derive_iter([
                 (fit!("id"), root_sid.fit()),
@@ -12838,8 +12947,14 @@ fn spawn_system_stream_watchers(
                 (fit!("share"), true.fit()),
             ])
             .fit();
-            let Ok(Item::StreamOut(stream_out)) =
-                kcats_p2p::stream_watch(pa.clone(), spec).into_future().await
+            let Ok(stream_out) = follow_and_watch_stream_nodes(
+                &db_path,
+                pa.clone(),
+                spec,
+                &stream_id,
+                root_frontier,
+            )
+            .await
             else {
                 return;
             };
@@ -12870,10 +12985,17 @@ fn spawn_system_stream_watchers(
         let v_sid_key = v_cap.stream_id.clone();
         let weak_v = Weak::clone(&weak_node);
         let pa = peer_assoc.clone();
+        let db_path = node.db_path.clone();
         let join = TOKIO_RT.spawn(async move {
             let spec = v_cap.to_watch_spec(vault_frontier, true);
-            let Ok(Item::StreamOut(stream_out)) =
-                kcats_p2p::stream_watch(pa.clone(), spec).into_future().await
+            let Ok(stream_out) = follow_and_watch_stream_nodes(
+                &db_path,
+                pa.clone(),
+                spec,
+                &v_cap.stream_id,
+                vault_frontier,
+            )
+            .await
             else {
                 return;
             };
@@ -12965,11 +13087,18 @@ fn spawn_role_stream_watcher(
     let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
     let role_name = role.to_string();
     let sid_key = read_cap.stream_id.clone();
+    let db_path = node.db_path.clone();
 
     let join = TOKIO_RT.spawn(async move {
         let spec = read_cap.to_watch_spec(from_seq, true);
-        let Ok(Item::StreamOut(stream_out)) =
-            kcats_p2p::stream_watch(peer_assoc.clone(), spec).into_future().await
+        let Ok(stream_out) = follow_and_watch_stream_nodes(
+            &db_path,
+            peer_assoc.clone(),
+            spec,
+            &read_cap.stream_id,
+            from_seq,
+        )
+        .await
         else {
             return;
         };
@@ -13214,6 +13343,7 @@ fn spawn_public_profile_watcher(node: &Arc<SubverseNode>, peer_root: &str) {
     let weak_node = Arc::downgrade(node);
     let root_str = clean_root.to_string();
     let root_key = clean_root.to_string();
+    let db_path = node.db_path.clone();
 
     let join = TOKIO_RT.spawn(async move {
         // Also check DHT `subverse-profile-slots-v1` immediately so contact device profile edits sync ASAP.
@@ -13248,8 +13378,14 @@ fn spawn_public_profile_watcher(node: &Arc<SubverseNode>, peer_root: &str) {
             (fit!("share"), true.fit()),
         ])
         .fit();
-        let Ok(Item::StreamOut(stream_out)) =
-            kcats_p2p::stream_watch(peer_assoc.clone(), spec).into_future().await
+        let Ok(stream_out) = follow_and_watch_stream_nodes(
+            &db_path,
+            peer_assoc.clone(),
+            spec,
+            &root_str,
+            from_seq,
+        )
+        .await
         else {
             return;
         };
@@ -16375,8 +16511,8 @@ END:VCARD\r\n";
             view_comp
                 .bridges
                 .iter()
-                .any(|b| b.code.contains("stream-watch")),
-            "expected stream-watch bridge on Stream capability, got {:?}",
+                .any(|b| b.code.contains("graph-watch")),
+            "expected graph-watch bridge on Stream capability, got {:?}",
             view_comp.bridges
         );
     }
@@ -20662,5 +20798,188 @@ END:VCARD\r\n";
             "expected Document + Audio response in Voice Blog weave, got {} items",
             blog_items.len()
         );
+    }
+
+    #[test]
+    fn subscribed_blogs_graph_watch_weave_receives_shared_stream_documents_live() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_blogs_hub_{unique_ns}.db"));
+        let db_a = std::env::temp_dir().join(format!("subverse_blogs_a_{unique_ns}.db"));
+        let db_b = std::env::temp_dir().join(format!("subverse_blogs_b_{unique_ns}.db"));
+
+        let node_a = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_a.to_string_lossy().to_string(),
+            "Blog Author".to_string(),
+            Arc::new(MockHost),
+        );
+        let node_b = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_b.to_string_lossy().to_string(),
+            "Blog Reader".to_string(),
+            Arc::new(MockHost),
+        );
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = TOKIO_RT
+            .block_on(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+
+        assert!(node_a.connect_relay(hub_addr.clone()).ok);
+        assert!(node_b.connect_relay(hub_addr).ok);
+
+        introduce_via_qr(&node_a, &node_b, "Blog Reader", "Blog Author", true);
+        let dm_b_on_a = node_a
+            .weaves()
+            .into_iter()
+            .find(|w| w.title == "Blog Reader")
+            .expect("Node A should have Blog Reader DM weave")
+            .weave_id;
+        let dm_a_on_b = node_b
+            .weaves()
+            .into_iter()
+            .find(|w| w.title == "Blog Author")
+            .expect("Node B should have Blog Author DM weave")
+            .weave_id;
+
+        // 1. Bob launches a graph-watch weave over Documents BEFORE following Alice's blog stream!
+        let gw_res = node_b.eval_kcats(
+            "workspace".to_string(),
+            "[[d? Document]] [[doc d?]] graph-watch view-stream".to_string(),
+        );
+        assert!(gw_res.ok, "Bob graph-watch view-stream failed: {:?}", gw_res.error_message);
+        node_b.drop_slot(0);
+        let b_weaves = node_b.weaves();
+        let bob_blogs_wid = b_weaves
+            .iter()
+            .find(|w| w.title.starts_with("MATCH (d:Document)"))
+            .unwrap_or_else(|| {
+                let titles: Vec<_> = b_weaves.iter().map(|w| (&w.title, &w.weave_id)).collect();
+                panic!("Bob should have graph-watch Subscribed Blogs weave; got weaves={titles:?}");
+            })
+            .weave_id
+            .clone();
+
+        // 2. Alice creates her blog stream, publishes post #1, and shares the stream capability in DM to Bob.
+        assert!(
+            node_a
+                .eval_kcats("workspace".to_string(), "\"Alice Blog\" new-stream".to_string())
+                .ok
+        );
+        assert!(
+            node_a
+                .create_document_to_stack(
+                    "Hello Subverse".to_string(),
+                    "First post".to_string(),
+                    "# Welcome\n\nLive via graph-watch.".to_string(),
+                )
+                .ok
+        );
+        assert!(node_a.put_into(0, 1).ok);
+        assert!(node_a.eval_kcats("workspace".to_string(), "👥".to_string()).ok);
+        assert!(node_a.send_stack_slot_to_weave(0, dm_b_on_a).ok);
+
+        // 3. Bob receives the shared Stream capability in DM, taps it onto stack, and follows it via `stream-follow`.
+        let mut cap_handle: Option<String> = None;
+        for _ in 0..40 {
+            let items = node_b.weave_items(dm_a_on_b.clone());
+            if let Some(last) = items.last() {
+                let t = &last.content;
+                if let UiKind::Message { content_node, .. } = &t.nodes[t.root as usize].kind {
+                    if let Some(ref h) = t.nodes[*content_node as usize].item_handle {
+                        cap_handle = Some(h.clone());
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let stream_cap_handle = cap_handle.expect("Bob must receive shared Stream capability in DM");
+        node_b.tap_item_handle(stream_cap_handle);
+        let follow_res = node_b.eval_kcats(
+            "workspace".to_string(),
+            "local-peer 🔀 stream-follow 🗑️".to_string(),
+        );
+        assert!(follow_res.ok, "Bob stream-follow failed: {:?}", follow_res.error_message);
+
+        // 4. Bob's graph-watch weave displays "Hello Subverse" live as soon as the stream syncs!
+        let mut first_title: Option<String> = None;
+        for _ in 0..50 {
+            let items = node_b.weave_items(bob_blogs_wid.clone());
+            if let Some(item) = items.first() {
+                if let UiKind::Document { ref title, .. } = item.content.nodes[item.content.root as usize].kind {
+                    first_title = Some(title.clone());
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        if first_title.is_none() {
+            let b_items = node_b.weave_items(bob_blogs_wid.clone());
+            let q_res = node_b.eval_kcats("workspace".to_string(), "[[d? Document]] [[doc d?]] graph-query".to_string());
+            let b_stack = node_b.stack_strip();
+            panic!(
+                "Expected Hello Subverse in weave {}; items={:?}; q_res={:?}; b_stack={:?}",
+                bob_blogs_wid,
+                b_items.len(),
+                q_res,
+                b_stack
+            );
+        }
+        assert_eq!(first_title.as_deref(), Some("Hello Subverse"));
+
+        // 5. Alice publishes post #2 into the same stream; Bob's weave receives it live without restart.
+        assert!(
+            node_a
+                .create_document_to_stack(
+                    "Live Follow-Up".to_string(),
+                    "Second post".to_string(),
+                    "# Post 2\n\nPushed live.".to_string(),
+                )
+                .ok
+        );
+        assert!(node_a.put_into(0, 1).ok);
+
+        let mut second_title: Option<String> = None;
+        for _ in 0..50 {
+            let items = node_b.weave_items(bob_blogs_wid.clone());
+            if items.len() >= 2 {
+                if let UiKind::Document { ref title, .. } = items[1].content.nodes[items[1].content.root as usize].kind {
+                    second_title = Some(title.clone());
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert_eq!(second_title.as_deref(), Some("Live Follow-Up"));
+
+        let _ = TOKIO_RT.block_on(kcats_p2p::peer_stop(hub_peer).into_future());
+        for p in [&hub_db, &db_a, &db_b] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }

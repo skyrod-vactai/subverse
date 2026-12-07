@@ -24,13 +24,16 @@
                               [[[metadata] 🔍 [string?] 🛡️ [🗑️] [🗑️ 🔳] ⚖️ ▶️] []]
                               [[[topic] 🔍] [string]]
                               [[[id] 🔍 [string?] 🛡️ [🗑️] [🗑️ 🔳] ⚖️ ▶️] [[📏 16 >] 🛡️ [🗑️ 0 12 slice "…" 🔗] when ▶️ "Stream " 🔀 🔗]]
+                              [[[cypher] 🔍 [string?] 🛡️ [🗑️] [🗑️ 🔳] ⚖️ ▶️] [[📏 28 >] 🛡️ [🗑️ 0 24 slice "…" 🔗] when ▶️]]
                               [[✅] [🗑️ "Stream View"]]]
                              decide •🗑️
                              [[title 1️⃣]
                               [icon "🌊"]
                               [inputs [2️⃣]]
                               [program [👥 [display] 🔍 🔀 [inputs] 🔍 first
-                                        [📤]
+                                        [[pipe-info [columns] 🔍] [🔳] 🩹 ▶️] 🛡️ ▶️
+                                        [list?] 🛡️ [🗑️ [📏 1 =] 🛡️ [🗑️ first] [🗑️ 🔳] ⚖️ ▶️] [🗑️ 🔳] ⚖️ ▶️
+                                        [🎁 [📤] 🔀 📮 [🔍] 🔗] [[📤]] ↔️
                                         [👥 [[type] 🔍] [🗑️ 🗑️ 🔳] 🩹 ▶️ [StreamMeta "StreamMeta"] 🔀 contains?
                                          [🗑️ ✅]
                                          [👥 [[relation] 🔍] [🗑️ 🗑️ 🔳] 🩹 ▶️]
