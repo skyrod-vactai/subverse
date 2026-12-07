@@ -19,3 +19,9 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# UniFFI + JNA bindings require reflection over Structure/Callback/Library types
+-keep class com.sun.jna.** { *; }
+-keep class * implements com.sun.jna.** { *; }
+-keep class org.skyrod.subverse.ffi.** { *; }
+-dontwarn java.awt.**

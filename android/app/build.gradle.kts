@@ -17,8 +17,16 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
+        val syncedAbis = (project.findProperty("abis") as String?)
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?: listOf("arm64-v8a", "x86_64").filter {
+                file("src/main/jniLibs/$it/libsubverse_core.so").exists()
+            }.ifEmpty { listOf("arm64-v8a") }
+
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += syncedAbis
         }
     }
 
@@ -54,7 +62,9 @@ dependencies {
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
-    implementation("androidx.compose.material:material-icons-extended")
+    // Core Material icons (~40 icons); the 10 extra filled icons live in SubverseExtendedIcons.kt
+    // to avoid pulling ~53 MiB of unused icon DEX into every debug APK.
+    implementation("androidx.compose.material:material-icons-core")
 
     // Required by UniFFI-generated Kotlin JNA bindings
     implementation("net.java.dev.jna:jna:5.14.0@aar")
