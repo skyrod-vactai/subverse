@@ -928,6 +928,32 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -988,6 +1014,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_command_history(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_complete_kcats_token(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`prefix`: RustBuffer.ByValue,`draftBeforeCursor`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_complete_profile_setup(`ptr`: Pointer,`displayName`: RustBuffer.ByValue,`bio`: RustBuffer.ByValue,`checkedFields`: RustBuffer.ByValue,`avatar`: RustBuffer.ByValue,`privateShippingAddress`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_confirm_device_pairing(`ptr`: Pointer,`sessionId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1002,23 +1030,35 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_contact_provenance(`ptr`: Pointer,`peerAddress`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_create_document_to_stack(`ptr`: Pointer,`title`: RustBuffer.ByValue,`summary`: RustBuffer.ByValue,`markdownBody`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_device_delegation_info(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_device_pair_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_drop_slot(`ptr`: Pointer,`index`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_subverse_core_fn_method_subversenode_ensure_document_synced(`ptr`: Pointer,`docHandleOrStreamId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     fun uniffi_subverse_core_fn_method_subversenode_eval_kcats(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_generate_onboarding_seed(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_ignore_introduction(`ptr`: Pointer,`inviteId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_ingest_audio_blob(`ptr`: Pointer,`title`: RustBuffer.ByValue,`mimeType`: RustBuffer.ByValue,`durationMs`: Long,`waveform`: RustBuffer.ByValue,`audioBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_ingest_shared_image(`ptr`: Pointer,`filename`: RustBuffer.ByValue,`mimeType`: RustBuffer.ByValue,`width`: Int,`height`: Int,`imageBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_ingest_shared_text(`ptr`: Pointer,`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_ingest_shared_vcard(`ptr`: Pointer,`vcfText`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_ingest_voice_note_pcm(`ptr`: Pointer,`title`: RustBuffer.ByValue,`sampleRate`: Int,`samplesI16`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_inspect_item_by_handle_or_id(`ptr`: Pointer,`handleOrId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_inspect_item_relations(`ptr`: Pointer,`targetId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_inspect_slot(`ptr`: Pointer,`index`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1044,23 +1084,31 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_pending_introductions(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_preview_markdown_draft(`ptr`: Pointer,`title`: RustBuffer.ByValue,`summary`: RustBuffer.ByValue,`markdownBody`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_public_identity(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_push_weave_pipe(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_put_into(`ptr`: Pointer,`valueIdx`: Int,`containerIdx`: Int,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_qr_intro_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_read_audio_bytes(`ptr`: Pointer,`itemHandle`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_record_user_entropy(`ptr`: Pointer,`eventBytes`: RustBuffer.ByValue,`timestampNanos`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_reorder_stack(`ptr`: Pointer,`fromIdx`: Int,`toIdx`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_subverse_core_fn_method_subversenode_response_targets_for_handle(`ptr`: Pointer,`itemHandle`: RustBuffer.ByValue,`activeWeaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_restore_from_mnemonic(`ptr`: Pointer,`phrase`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_revoke_device_with_mnemonic(`ptr`: Pointer,`phrase`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,`targetChildHashB64`: RustBuffer.ByValue,`reason`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_send_identity_link(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`otherRootAddress`: RustBuffer.ByValue,`otherDhSecret`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_send_response(`ptr`: Pointer,`targetHandle`: RustBuffer.ByValue,`destKind`: RustBuffer.ByValue,`destId`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,`stackSlot`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_send_stack_slot_to_weave(`ptr`: Pointer,`slotIdx`: Int,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1080,6 +1128,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_skip_seed_backup_accepting_risk(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_stack_slot_markdown_snippet(`ptr`: Pointer,`index`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_stack_strip(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_start_pair_new_device(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1091,6 +1141,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_method_subversenode_submit_scanned_qr(`ptr`: Pointer,`qrPayload`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_suggest_mnemonic_words(`ptr`: Pointer,`prefix`: RustBuffer.ByValue,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_suggest_words_for_draft(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`draftBeforeCursor`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_suggested_words(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1244,6 +1296,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_command_history(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_complete_kcats_token(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_complete_profile_setup(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_confirm_device_pairing(
@@ -1258,11 +1312,15 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_contact_provenance(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_create_document_to_stack(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_device_delegation_info(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_device_pair_status(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_drop_slot(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_ensure_document_synced(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_eval_kcats(
     ): Short
@@ -1270,11 +1328,19 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_ignore_introduction(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_ingest_audio_blob(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_ingest_shared_image(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_ingest_shared_text(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_ingest_shared_vcard(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_ingest_voice_note_pcm(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_inspect_item_by_handle_or_id(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_inspect_item_relations(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_inspect_slot(
     ): Short
@@ -1300,6 +1366,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_pending_introductions(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_preview_markdown_draft(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_public_identity(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_push_weave_pipe(
@@ -1308,15 +1376,21 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_qr_intro_status(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_read_audio_bytes(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_record_user_entropy(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_reorder_stack(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_response_targets_for_handle(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_restore_from_mnemonic(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_revoke_device_with_mnemonic(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_send_identity_link(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_send_response(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_send_stack_slot_to_weave(
     ): Short
@@ -1336,6 +1410,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_skip_seed_backup_accepting_risk(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_stack_slot_markdown_snippet(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_stack_strip(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_start_pair_new_device(
@@ -1347,6 +1423,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_submit_scanned_qr(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_suggest_mnemonic_words(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_suggest_words_for_draft(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_suggested_words(
     ): Short
@@ -1423,6 +1501,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_command_history() != 17348.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_complete_kcats_token() != 36634.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_complete_profile_setup() != 1943.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1444,6 +1525,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_contact_provenance() != 50931.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_create_document_to_stack() != 18175.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_device_delegation_info() != 31633.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1451,6 +1535,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_drop_slot() != 21612.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_ensure_document_synced() != 5637.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_eval_kcats() != 46991.toShort()) {
@@ -1462,6 +1549,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_ignore_introduction() != 42870.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_ingest_audio_blob() != 43282.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_ingest_shared_image() != 27072.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1469,6 +1559,15 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_ingest_shared_vcard() != 1594.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_ingest_voice_note_pcm() != 64703.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_inspect_item_by_handle_or_id() != 22230.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_inspect_item_relations() != 62563.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_inspect_slot() != 59337.toShort()) {
@@ -1507,22 +1606,31 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_pending_introductions() != 22492.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_preview_markdown_draft() != 39961.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_public_identity() != 46045.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_push_weave_pipe() != 9679.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_subverse_core_checksum_method_subversenode_put_into() != 5739.toShort()) {
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_put_into() != 3610.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_qr_intro_status() != 50898.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_read_audio_bytes() != 43011.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_record_user_entropy() != 33606.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_reorder_stack() != 44646.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_response_targets_for_handle() != 8775.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_restore_from_mnemonic() != 42388.toShort()) {
@@ -1532,6 +1640,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_send_identity_link() != 32878.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_send_response() != 7056.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_send_stack_slot_to_weave() != 48745.toShort()) {
@@ -1561,6 +1672,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_skip_seed_backup_accepting_risk() != 4695.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_stack_slot_markdown_snippet() != 2319.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_stack_strip() != 61934.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1577,6 +1691,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_suggest_mnemonic_words() != 49061.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_suggest_words_for_draft() != 2163.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_suggested_words() != 62813.toShort()) {
@@ -1662,6 +1779,29 @@ object NoPointer
 /**
  * @suppress
  */
+public object FfiConverterUByte: FfiConverter<UByte, Byte> {
+    override fun lift(value: Byte): UByte {
+        return value.toUByte()
+    }
+
+    override fun read(buf: ByteBuffer): UByte {
+        return lift(buf.get())
+    }
+
+    override fun lower(value: UByte): Byte {
+        return value.toByte()
+    }
+
+    override fun allocationSize(value: UByte) = 1UL
+
+    override fun write(value: UByte, buf: ByteBuffer) {
+        buf.put(value.toByte())
+    }
+}
+
+/**
+ * @suppress
+ */
 public object FfiConverterUShort: FfiConverter<UShort, Short> {
     override fun lift(value: Short): UShort {
         return value.toUShort()
@@ -1685,6 +1825,29 @@ public object FfiConverterUShort: FfiConverter<UShort, Short> {
 /**
  * @suppress
  */
+public object FfiConverterShort: FfiConverter<Short, Short> {
+    override fun lift(value: Short): Short {
+        return value
+    }
+
+    override fun read(buf: ByteBuffer): Short {
+        return buf.getShort()
+    }
+
+    override fun lower(value: Short): Short {
+        return value
+    }
+
+    override fun allocationSize(value: Short) = 2UL
+
+    override fun write(value: Short, buf: ByteBuffer) {
+        buf.putShort(value)
+    }
+}
+
+/**
+ * @suppress
+ */
 public object FfiConverterUInt: FfiConverter<UInt, Int> {
     override fun lift(value: Int): UInt {
         return value.toUInt()
@@ -1702,6 +1865,29 @@ public object FfiConverterUInt: FfiConverter<UInt, Int> {
 
     override fun write(value: UInt, buf: ByteBuffer) {
         buf.putInt(value.toInt())
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterInt: FfiConverter<Int, Int> {
+    override fun lift(value: Int): Int {
+        return value
+    }
+
+    override fun read(buf: ByteBuffer): Int {
+        return buf.getInt()
+    }
+
+    override fun lower(value: Int): Int {
+        return value
+    }
+
+    override fun allocationSize(value: Int) = 4UL
+
+    override fun write(value: Int, buf: ByteBuffer) {
+        buf.putInt(value)
     }
 }
 
@@ -2538,6 +2724,8 @@ public interface SubverseNodeInterface {
     
     fun `commandHistory`(): List<HistoryEntry>
     
+    fun `completeKcatsToken`(`weaveId`: kotlin.String, `prefix`: kotlin.String, `draftBeforeCursor`: kotlin.String): List<WordCompletion>
+    
     fun `completeProfileSetup`(`displayName`: kotlin.String, `bio`: kotlin.String, `checkedFields`: List<ProfileFieldItem>, `avatar`: AvatarUpload?, `privateShippingAddress`: kotlin.String?): EvalOutcome
     
     fun `confirmDevicePairing`(`sessionId`: kotlin.String): EvalOutcome
@@ -2552,17 +2740,36 @@ public interface SubverseNodeInterface {
     
     fun `contactProvenance`(`peerAddress`: kotlin.String): ContactProvenance?
     
+    /**
+     * Desktop/Mobile rich viewer: creates a Markdown `Document` sealed inside a per-document sub-stream
+     * (`share: true, provide: false`) + indexes its `cites` edges in `GraphStore`, and pushes the lightweight
+     * `Document` capability association onto `ToS`.
+     */
+    fun `createDocumentToStack`(`title`: kotlin.String, `summary`: kotlin.String, `markdownBody`: kotlin.String): EvalOutcome
+    
     fun `deviceDelegationInfo`(): DeviceDelegationInfo
     
     fun `devicePairStatus`(): PairDeviceStage
     
     fun `dropSlot`(`index`: kotlin.UInt)
     
+    /**
+     * Lazily syncs a per-document sub-stream (and its embedded media sub-streams) into local `GraphStore`
+     * when a user opens a remote `Document` card.
+     */
+    fun `ensureDocumentSynced`(`docHandleOrStreamId`: kotlin.String): kotlin.Boolean
+    
     fun `evalKcats`(`weaveId`: kotlin.String, `code`: kotlin.String): EvalOutcome
     
     fun `generateOnboardingSeed`(): EvalOutcome
     
     fun `ignoreIntroduction`(`inviteId`: kotlin.String): EvalOutcome
+    
+    /**
+     * Seals encoded audio bytes into a granular `Blob` sub-stream (`share: true, provide: false`)
+     * and pushes the compact `Audio` capability association onto `ToS`.
+     */
+    fun `ingestAudioBlob`(`title`: kotlin.String, `mimeType`: kotlin.String, `durationMs`: kotlin.ULong, `waveform`: kotlin.ByteArray, `audioBytes`: kotlin.ByteArray): EvalOutcome
     
     /**
      * Android Share Target (image MIME types): writes binary bytes into an encrypted `Blob` stream,
@@ -2580,6 +2787,23 @@ public interface SubverseNodeInterface {
      * `PhoneNumber`, `EmailAddress`, `PostalAddress` nodes & edges in `subverse.db`, and pushes `Person` onto `ToS`!
      */
     fun `ingestSharedVcard`(`vcfText`: kotlin.String): EvalOutcome
+    
+    /**
+     * Encodes captured mono `i16` PCM audio into pure-Rust FLAC (`16 kHz mono`) and ingests it
+     * as an encrypted `Audio` sub-stream straight onto `ToS`.
+     */
+    fun `ingestVoiceNotePcm`(`title`: kotlin.String, `sampleRate`: kotlin.UInt, `samplesI16`: List<kotlin.Short>): EvalOutcome
+    
+    /**
+     * Inspects any handle (`h_...`) or canonical `GraphStore` id (`doc_...`, `aud_...`, `msg_...`),
+     * unwrapping `Message.content` when pointing at an embedded `Document` or matching inner item id.
+     */
+    fun `inspectItemByHandleOrId`(`handleOrId`: kotlin.String): UiTree?
+    
+    /**
+     * Loads all trusted `responds_to` responses and `cites` backlinks for `target_id`.
+     */
+    fun `inspectItemRelations`(`targetId`: kotlin.String): ItemRelationsView
     
     /**
      * Projects stack slot `index` into a semantic `UiTree` for the expandable Stack Detail Canvas.
@@ -2608,23 +2832,46 @@ public interface SubverseNodeInterface {
     
     fun `pendingIntroductions`(): List<PendingIntroView>
     
+    /**
+     * Renders a transient Markdown document draft (`UiTree`) for the composer's live split preview,
+     * resolving any referenced `subverse:<id>` media/citations from the current Stack or GraphStore.
+     */
+    fun `previewMarkdownDraft`(`title`: kotlin.String, `summary`: kotlin.String, `markdownBody`: kotlin.String): UiTree
+    
     fun `publicIdentity`(): PublicIdentity
     
     fun `pushWeavePipe`(`weaveId`: kotlin.String)
     
-    fun `putInto`(`valueIdx`: kotlin.UInt, `containerIdx`: kotlin.UInt)
+    fun `putInto`(`valueIdx`: kotlin.UInt, `containerIdx`: kotlin.UInt): EvalOutcome
     
     fun `qrIntroStatus`(): QrIntroStage
+    
+    /**
+     * Reads raw decrypted audio bytes on demand from local `GraphStore` (syncing missing `blob_stream_id`
+     * if a capability key is available).
+     */
+    fun `readAudioBytes`(`itemHandle`: kotlin.String): kotlin.ByteArray?
     
     fun `recordUserEntropy`(`eventBytes`: kotlin.ByteArray, `timestampNanos`: kotlin.ULong): OnboardingStatus
     
     fun `reorderStack`(`fromIdx`: kotlin.UInt, `toIdx`: kotlin.UInt)
+    
+    /**
+     * Computes ranked destination choices when responding (`responds_to`) to an item card or stack slot.
+     */
+    fun `responseTargetsForHandle`(`itemHandle`: kotlin.String, `activeWeaveId`: kotlin.String?): List<ResponseTargetOption>
     
     fun `restoreFromMnemonic`(`phrase`: kotlin.String, `passphrase`: kotlin.String): EvalOutcome
     
     fun `revokeDeviceWithMnemonic`(`phrase`: kotlin.String, `passphrase`: kotlin.String, `targetChildHashB64`: kotlin.String, `reason`: kotlin.String?): EvalOutcome
     
     fun `sendIdentityLink`(`weaveId`: kotlin.String, `otherRootAddress`: kotlin.String, `otherDhSecret`: kotlin.ByteArray): EvalOutcome
+    
+    /**
+     * Publishes a text or stack-slot (`Audio`/`Document`/etc.) response carrying `responds_to`
+     * to the chosen destination (`weave`, `room`, `dm`, `stack_stream`, or `stack`).
+     */
+    fun `sendResponse`(`targetHandle`: kotlin.String, `destKind`: kotlin.String, `destId`: kotlin.String, `text`: kotlin.String, `stackSlot`: kotlin.UInt?): EvalOutcome
     
     /**
      * Sends stack slot `slot_idx` into `weave_id` (used when dragging a stack pill into a weave).
@@ -2649,6 +2896,12 @@ public interface SubverseNodeInterface {
     fun `skipSeedBackupAcceptingRisk`(): EvalOutcome
     
     /**
+     * Formats a Stack slot as a Markdown `![caption](subverse:<id>)` embed or
+     * `[title](subverse:<id>)` citation snippet for the Markdown Document Composer.
+     */
+    fun `stackSlotMarkdownSnippet`(`index`: kotlin.UInt): kotlin.String?
+    
+    /**
      * Returns the horizontal Stack Strip ordered ToS-first (`index = 0` on the left).
      */
     fun `stackStrip`(): List<StackPill>
@@ -2662,6 +2915,8 @@ public interface SubverseNodeInterface {
     fun `submitScannedQr`(`qrPayload`: kotlin.String): EvalOutcome
     
     fun `suggestMnemonicWords`(`prefix`: kotlin.String, `limit`: kotlin.UInt): List<kotlin.String>
+    
+    fun `suggestWordsForDraft`(`weaveId`: kotlin.String, `draftBeforeCursor`: kotlin.String): WordSuggestionsResult
     
     fun `suggestedWords`(`weaveId`: kotlin.String): List<SuggestedWord>
     
@@ -2819,6 +3074,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    override fun `completeKcatsToken`(`weaveId`: kotlin.String, `prefix`: kotlin.String, `draftBeforeCursor`: kotlin.String): List<WordCompletion> {
+            return FfiConverterSequenceTypeWordCompletion.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_complete_kcats_token(
+        it, FfiConverterString.lower(`weaveId`),FfiConverterString.lower(`prefix`),FfiConverterString.lower(`draftBeforeCursor`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `completeProfileSetup`(`displayName`: kotlin.String, `bio`: kotlin.String, `checkedFields`: List<ProfileFieldItem>, `avatar`: AvatarUpload?, `privateShippingAddress`: kotlin.String?): EvalOutcome {
             return FfiConverterTypeEvalOutcome.lift(
     callWithPointer {
@@ -2903,6 +3170,23 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    
+    /**
+     * Desktop/Mobile rich viewer: creates a Markdown `Document` sealed inside a per-document sub-stream
+     * (`share: true, provide: false`) + indexes its `cites` edges in `GraphStore`, and pushes the lightweight
+     * `Document` capability association onto `ToS`.
+     */override fun `createDocumentToStack`(`title`: kotlin.String, `summary`: kotlin.String, `markdownBody`: kotlin.String): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_create_document_to_stack(
+        it, FfiConverterString.lower(`title`),FfiConverterString.lower(`summary`),FfiConverterString.lower(`markdownBody`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `deviceDelegationInfo`(): DeviceDelegationInfo {
             return FfiConverterTypeDeviceDelegationInfo.lift(
     callWithPointer {
@@ -2938,6 +3222,22 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     
     
 
+    
+    /**
+     * Lazily syncs a per-document sub-stream (and its embedded media sub-streams) into local `GraphStore`
+     * when a user opens a remote `Document` card.
+     */override fun `ensureDocumentSynced`(`docHandleOrStreamId`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_ensure_document_synced(
+        it, FfiConverterString.lower(`docHandleOrStreamId`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `evalKcats`(`weaveId`: kotlin.String, `code`: kotlin.String): EvalOutcome {
             return FfiConverterTypeEvalOutcome.lift(
     callWithPointer {
@@ -2968,6 +3268,22 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_ignore_introduction(
         it, FfiConverterString.lower(`inviteId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Seals encoded audio bytes into a granular `Blob` sub-stream (`share: true, provide: false`)
+     * and pushes the compact `Audio` capability association onto `ToS`.
+     */override fun `ingestAudioBlob`(`title`: kotlin.String, `mimeType`: kotlin.String, `durationMs`: kotlin.ULong, `waveform`: kotlin.ByteArray, `audioBytes`: kotlin.ByteArray): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_ingest_audio_blob(
+        it, FfiConverterString.lower(`title`),FfiConverterString.lower(`mimeType`),FfiConverterULong.lower(`durationMs`),FfiConverterByteArray.lower(`waveform`),FfiConverterByteArray.lower(`audioBytes`),_status)
 }
     }
     )
@@ -3015,6 +3331,53 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_ingest_shared_vcard(
         it, FfiConverterString.lower(`vcfText`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Encodes captured mono `i16` PCM audio into pure-Rust FLAC (`16 kHz mono`) and ingests it
+     * as an encrypted `Audio` sub-stream straight onto `ToS`.
+     */override fun `ingestVoiceNotePcm`(`title`: kotlin.String, `sampleRate`: kotlin.UInt, `samplesI16`: List<kotlin.Short>): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_ingest_voice_note_pcm(
+        it, FfiConverterString.lower(`title`),FfiConverterUInt.lower(`sampleRate`),FfiConverterSequenceShort.lower(`samplesI16`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Inspects any handle (`h_...`) or canonical `GraphStore` id (`doc_...`, `aud_...`, `msg_...`),
+     * unwrapping `Message.content` when pointing at an embedded `Document` or matching inner item id.
+     */override fun `inspectItemByHandleOrId`(`handleOrId`: kotlin.String): UiTree? {
+            return FfiConverterOptionalTypeUiTree.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_inspect_item_by_handle_or_id(
+        it, FfiConverterString.lower(`handleOrId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Loads all trusted `responds_to` responses and `cites` backlinks for `target_id`.
+     */override fun `inspectItemRelations`(`targetId`: kotlin.String): ItemRelationsView {
+            return FfiConverterTypeItemRelationsView.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_inspect_item_relations(
+        it, FfiConverterString.lower(`targetId`),_status)
 }
     }
     )
@@ -3166,6 +3529,22 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    
+    /**
+     * Renders a transient Markdown document draft (`UiTree`) for the composer's live split preview,
+     * resolving any referenced `subverse:<id>` media/citations from the current Stack or GraphStore.
+     */override fun `previewMarkdownDraft`(`title`: kotlin.String, `summary`: kotlin.String, `markdownBody`: kotlin.String): UiTree {
+            return FfiConverterTypeUiTree.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_preview_markdown_draft(
+        it, FfiConverterString.lower(`title`),FfiConverterString.lower(`summary`),FfiConverterString.lower(`markdownBody`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `publicIdentity`(): PublicIdentity {
             return FfiConverterTypePublicIdentity.lift(
     callWithPointer {
@@ -3189,15 +3568,16 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     
     
 
-    override fun `putInto`(`valueIdx`: kotlin.UInt, `containerIdx`: kotlin.UInt)
-        = 
+    override fun `putInto`(`valueIdx`: kotlin.UInt, `containerIdx`: kotlin.UInt): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
     callWithPointer {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_put_into(
         it, FfiConverterUInt.lower(`valueIdx`),FfiConverterUInt.lower(`containerIdx`),_status)
 }
     }
-    
+    )
+    }
     
 
     override fun `qrIntroStatus`(): QrIntroStage {
@@ -3206,6 +3586,22 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_qr_intro_status(
         it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Reads raw decrypted audio bytes on demand from local `GraphStore` (syncing missing `blob_stream_id`
+     * if a capability key is available).
+     */override fun `readAudioBytes`(`itemHandle`: kotlin.String): kotlin.ByteArray? {
+            return FfiConverterOptionalByteArray.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_read_audio_bytes(
+        it, FfiConverterString.lower(`itemHandle`),_status)
 }
     }
     )
@@ -3233,6 +3629,21 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
 }
     }
     
+    
+
+    
+    /**
+     * Computes ranked destination choices when responding (`responds_to`) to an item card or stack slot.
+     */override fun `responseTargetsForHandle`(`itemHandle`: kotlin.String, `activeWeaveId`: kotlin.String?): List<ResponseTargetOption> {
+            return FfiConverterSequenceTypeResponseTargetOption.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_response_targets_for_handle(
+        it, FfiConverterString.lower(`itemHandle`),FfiConverterOptionalString.lower(`activeWeaveId`),_status)
+}
+    }
+    )
+    }
     
 
     override fun `restoreFromMnemonic`(`phrase`: kotlin.String, `passphrase`: kotlin.String): EvalOutcome {
@@ -3265,6 +3676,22 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_send_identity_link(
         it, FfiConverterString.lower(`weaveId`),FfiConverterString.lower(`otherRootAddress`),FfiConverterByteArray.lower(`otherDhSecret`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Publishes a text or stack-slot (`Audio`/`Document`/etc.) response carrying `responds_to`
+     * to the chosen destination (`weave`, `room`, `dm`, `stack_stream`, or `stack`).
+     */override fun `sendResponse`(`targetHandle`: kotlin.String, `destKind`: kotlin.String, `destId`: kotlin.String, `text`: kotlin.String, `stackSlot`: kotlin.UInt?): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_send_response(
+        it, FfiConverterString.lower(`targetHandle`),FfiConverterString.lower(`destKind`),FfiConverterString.lower(`destId`),FfiConverterString.lower(`text`),FfiConverterOptionalUInt.lower(`stackSlot`),_status)
 }
     }
     )
@@ -3380,6 +3807,22 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
 
     
     /**
+     * Formats a Stack slot as a Markdown `![caption](subverse:<id>)` embed or
+     * `[title](subverse:<id>)` citation snippet for the Markdown Document Composer.
+     */override fun `stackSlotMarkdownSnippet`(`index`: kotlin.UInt): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_stack_slot_markdown_snippet(
+        it, FfiConverterUInt.lower(`index`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Returns the horizontal Stack Strip ordered ToS-first (`index = 0` on the left).
      */override fun `stackStrip`(): List<StackPill> {
             return FfiConverterSequenceTypeStackPill.lift(
@@ -3447,6 +3890,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_suggest_mnemonic_words(
         it, FfiConverterString.lower(`prefix`),FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `suggestWordsForDraft`(`weaveId`: kotlin.String, `draftBeforeCursor`: kotlin.String): WordSuggestionsResult {
+            return FfiConverterTypeWordSuggestionsResult.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_suggest_words_for_draft(
+        it, FfiConverterString.lower(`weaveId`),FfiConverterString.lower(`draftBeforeCursor`),_status)
 }
     }
     )
@@ -3916,6 +4371,46 @@ public object FfiConverterTypeHostPowerState: FfiConverterRustBuffer<HostPowerSt
 
 
 
+data class ItemRelationsView (
+    var `targetId`: kotlin.String, 
+    var `targetTitle`: kotlin.String, 
+    var `responses`: List<WeaveItem>, 
+    var `citedBy`: List<WeaveItem>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeItemRelationsView: FfiConverterRustBuffer<ItemRelationsView> {
+    override fun read(buf: ByteBuffer): ItemRelationsView {
+        return ItemRelationsView(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeWeaveItem.read(buf),
+            FfiConverterSequenceTypeWeaveItem.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ItemRelationsView) = (
+            FfiConverterString.allocationSize(value.`targetId`) +
+            FfiConverterString.allocationSize(value.`targetTitle`) +
+            FfiConverterSequenceTypeWeaveItem.allocationSize(value.`responses`) +
+            FfiConverterSequenceTypeWeaveItem.allocationSize(value.`citedBy`)
+    )
+
+    override fun write(value: ItemRelationsView, buf: ByteBuffer) {
+            FfiConverterString.write(value.`targetId`, buf)
+            FfiConverterString.write(value.`targetTitle`, buf)
+            FfiConverterSequenceTypeWeaveItem.write(value.`responses`, buf)
+            FfiConverterSequenceTypeWeaveItem.write(value.`citedBy`, buf)
+    }
+}
+
+
+
 data class LinkedIdentityView (
     var `sourceAddress`: kotlin.String, 
     var `targetAddress`: kotlin.String, 
@@ -3947,6 +4442,54 @@ public object FfiConverterTypeLinkedIdentityView: FfiConverterRustBuffer<LinkedI
             FfiConverterString.write(value.`sourceAddress`, buf)
             FfiConverterString.write(value.`targetAddress`, buf)
             FfiConverterLong.write(value.`verifiedAtMs`, buf)
+    }
+}
+
+
+
+data class MdSpan (
+    var `text`: kotlin.String, 
+    var `bold`: kotlin.Boolean, 
+    var `italic`: kotlin.Boolean, 
+    var `monospace`: kotlin.Boolean, 
+    var `strikethrough`: kotlin.Boolean, 
+    var `link`: MdLink?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMdSpan: FfiConverterRustBuffer<MdSpan> {
+    override fun read(buf: ByteBuffer): MdSpan {
+        return MdSpan(
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalTypeMdLink.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MdSpan) = (
+            FfiConverterString.allocationSize(value.`text`) +
+            FfiConverterBoolean.allocationSize(value.`bold`) +
+            FfiConverterBoolean.allocationSize(value.`italic`) +
+            FfiConverterBoolean.allocationSize(value.`monospace`) +
+            FfiConverterBoolean.allocationSize(value.`strikethrough`) +
+            FfiConverterOptionalTypeMdLink.allocationSize(value.`link`)
+    )
+
+    override fun write(value: MdSpan, buf: ByteBuffer) {
+            FfiConverterString.write(value.`text`, buf)
+            FfiConverterBoolean.write(value.`bold`, buf)
+            FfiConverterBoolean.write(value.`italic`, buf)
+            FfiConverterBoolean.write(value.`monospace`, buf)
+            FfiConverterBoolean.write(value.`strikethrough`, buf)
+            FfiConverterOptionalTypeMdLink.write(value.`link`, buf)
     }
 }
 
@@ -4328,6 +4871,42 @@ public object FfiConverterTypePublicIdentity: FfiConverterRustBuffer<PublicIdent
 
 
 
+data class ResponseTargetOption (
+    var `kind`: kotlin.String, 
+    var `targetId`: kotlin.String, 
+    var `label`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeResponseTargetOption: FfiConverterRustBuffer<ResponseTargetOption> {
+    override fun read(buf: ByteBuffer): ResponseTargetOption {
+        return ResponseTargetOption(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ResponseTargetOption) = (
+            FfiConverterString.allocationSize(value.`kind`) +
+            FfiConverterString.allocationSize(value.`targetId`) +
+            FfiConverterString.allocationSize(value.`label`)
+    )
+
+    override fun write(value: ResponseTargetOption, buf: ByteBuffer) {
+            FfiConverterString.write(value.`kind`, buf)
+            FfiConverterString.write(value.`targetId`, buf)
+            FfiConverterString.write(value.`label`, buf)
+    }
+}
+
+
+
 data class SchemaSummary (
     var `name`: kotlin.String, 
     var `description`: kotlin.String, 
@@ -4359,6 +4938,82 @@ public object FfiConverterTypeSchemaSummary: FfiConverterRustBuffer<SchemaSummar
             FfiConverterString.write(value.`name`, buf)
             FfiConverterString.write(value.`description`, buf)
             FfiConverterString.write(value.`streamId`, buf)
+    }
+}
+
+
+
+data class SpecSlotCheck (
+    var `slotIndex`: kotlin.UInt, 
+    var `expectedType`: kotlin.String, 
+    var `paramName`: kotlin.String?, 
+    var `actualType`: kotlin.String?, 
+    var `matches`: kotlin.Boolean
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeSpecSlotCheck: FfiConverterRustBuffer<SpecSlotCheck> {
+    override fun read(buf: ByteBuffer): SpecSlotCheck {
+        return SpecSlotCheck(
+            FfiConverterUInt.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: SpecSlotCheck) = (
+            FfiConverterUInt.allocationSize(value.`slotIndex`) +
+            FfiConverterString.allocationSize(value.`expectedType`) +
+            FfiConverterOptionalString.allocationSize(value.`paramName`) +
+            FfiConverterOptionalString.allocationSize(value.`actualType`) +
+            FfiConverterBoolean.allocationSize(value.`matches`)
+    )
+
+    override fun write(value: SpecSlotCheck, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`slotIndex`, buf)
+            FfiConverterString.write(value.`expectedType`, buf)
+            FfiConverterOptionalString.write(value.`paramName`, buf)
+            FfiConverterOptionalString.write(value.`actualType`, buf)
+            FfiConverterBoolean.write(value.`matches`, buf)
+    }
+}
+
+
+
+data class StackBridge (
+    var `code`: kotlin.String, 
+    var `explanation`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeStackBridge: FfiConverterRustBuffer<StackBridge> {
+    override fun read(buf: ByteBuffer): StackBridge {
+        return StackBridge(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: StackBridge) = (
+            FfiConverterString.allocationSize(value.`code`) +
+            FfiConverterString.allocationSize(value.`explanation`)
+    )
+
+    override fun write(value: StackBridge, buf: ByteBuffer) {
+            FfiConverterString.write(value.`code`, buf)
+            FfiConverterString.write(value.`explanation`, buf)
     }
 }
 
@@ -4473,7 +5128,12 @@ data class SuggestedWord (
     var `label`: kotlin.String, 
     var `doc`: kotlin.String?, 
     var `isPrimary`: kotlin.Boolean, 
-    var `isPeerWord`: kotlin.Boolean
+    var `isPeerWord`: kotlin.Boolean, 
+    var `module`: kotlin.String, 
+    var `specSummary`: kotlin.String, 
+    var `slotChecks`: List<SpecSlotCheck>, 
+    var `examples`: List<WordExample>, 
+    var `score`: kotlin.Int
 ) {
     
     companion object
@@ -4490,6 +5150,11 @@ public object FfiConverterTypeSuggestedWord: FfiConverterRustBuffer<SuggestedWor
             FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeSpecSlotCheck.read(buf),
+            FfiConverterSequenceTypeWordExample.read(buf),
+            FfiConverterInt.read(buf),
         )
     }
 
@@ -4498,7 +5163,12 @@ public object FfiConverterTypeSuggestedWord: FfiConverterRustBuffer<SuggestedWor
             FfiConverterString.allocationSize(value.`label`) +
             FfiConverterOptionalString.allocationSize(value.`doc`) +
             FfiConverterBoolean.allocationSize(value.`isPrimary`) +
-            FfiConverterBoolean.allocationSize(value.`isPeerWord`)
+            FfiConverterBoolean.allocationSize(value.`isPeerWord`) +
+            FfiConverterString.allocationSize(value.`module`) +
+            FfiConverterString.allocationSize(value.`specSummary`) +
+            FfiConverterSequenceTypeSpecSlotCheck.allocationSize(value.`slotChecks`) +
+            FfiConverterSequenceTypeWordExample.allocationSize(value.`examples`) +
+            FfiConverterInt.allocationSize(value.`score`)
     )
 
     override fun write(value: SuggestedWord, buf: ByteBuffer) {
@@ -4507,6 +5177,11 @@ public object FfiConverterTypeSuggestedWord: FfiConverterRustBuffer<SuggestedWor
             FfiConverterOptionalString.write(value.`doc`, buf)
             FfiConverterBoolean.write(value.`isPrimary`, buf)
             FfiConverterBoolean.write(value.`isPeerWord`, buf)
+            FfiConverterString.write(value.`module`, buf)
+            FfiConverterString.write(value.`specSummary`, buf)
+            FfiConverterSequenceTypeSpecSlotCheck.write(value.`slotChecks`, buf)
+            FfiConverterSequenceTypeWordExample.write(value.`examples`, buf)
+            FfiConverterInt.write(value.`score`, buf)
     }
 }
 
@@ -4544,6 +5219,94 @@ public object FfiConverterTypeUiField: FfiConverterRustBuffer<UiField> {
 
 
 
+data class UiItemRef (
+    var `targetId`: kotlin.String, 
+    var `streamId`: kotlin.String?, 
+    var `authorId`: kotlin.String?, 
+    var `authorName`: kotlin.String, 
+    var `targetType`: kotlin.String, 
+    var `title`: kotlin.String, 
+    var `itemHandle`: kotlin.String?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeUiItemRef: FfiConverterRustBuffer<UiItemRef> {
+    override fun read(buf: ByteBuffer): UiItemRef {
+        return UiItemRef(
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: UiItemRef) = (
+            FfiConverterString.allocationSize(value.`targetId`) +
+            FfiConverterOptionalString.allocationSize(value.`streamId`) +
+            FfiConverterOptionalString.allocationSize(value.`authorId`) +
+            FfiConverterString.allocationSize(value.`authorName`) +
+            FfiConverterString.allocationSize(value.`targetType`) +
+            FfiConverterString.allocationSize(value.`title`) +
+            FfiConverterOptionalString.allocationSize(value.`itemHandle`)
+    )
+
+    override fun write(value: UiItemRef, buf: ByteBuffer) {
+            FfiConverterString.write(value.`targetId`, buf)
+            FfiConverterOptionalString.write(value.`streamId`, buf)
+            FfiConverterOptionalString.write(value.`authorId`, buf)
+            FfiConverterString.write(value.`authorName`, buf)
+            FfiConverterString.write(value.`targetType`, buf)
+            FfiConverterString.write(value.`title`, buf)
+            FfiConverterOptionalString.write(value.`itemHandle`, buf)
+    }
+}
+
+
+
+data class UiKeyValueRow (
+    var `key`: kotlin.String, 
+    var `valueNode`: kotlin.UInt, 
+    var `previewHint`: kotlin.String?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeUiKeyValueRow: FfiConverterRustBuffer<UiKeyValueRow> {
+    override fun read(buf: ByteBuffer): UiKeyValueRow {
+        return UiKeyValueRow(
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: UiKeyValueRow) = (
+            FfiConverterString.allocationSize(value.`key`) +
+            FfiConverterUInt.allocationSize(value.`valueNode`) +
+            FfiConverterOptionalString.allocationSize(value.`previewHint`)
+    )
+
+    override fun write(value: UiKeyValueRow, buf: ByteBuffer) {
+            FfiConverterString.write(value.`key`, buf)
+            FfiConverterUInt.write(value.`valueNode`, buf)
+            FfiConverterOptionalString.write(value.`previewHint`, buf)
+    }
+}
+
+
+
 data class UiNode (
     var `id`: kotlin.UInt, 
     var `kind`: UiKind, 
@@ -4551,6 +5314,10 @@ data class UiNode (
      * Handle into `SubverseNode`'s raw `kcats::Item` registry so pressing `+` pushes raw domain data.
      */
     var `itemHandle`: kotlin.String?, 
+    var `itemId`: kotlin.String?, 
+    var `respondsTo`: UiItemRef?, 
+    var `responseCount`: kotlin.UInt, 
+    var `citedByCount`: kotlin.UInt, 
     var `onStack`: kotlin.Boolean, 
     var `sealedInTosStream`: kotlin.Boolean
 ) {
@@ -4567,6 +5334,10 @@ public object FfiConverterTypeUiNode: FfiConverterRustBuffer<UiNode> {
             FfiConverterUInt.read(buf),
             FfiConverterTypeUiKind.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalTypeUiItemRef.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
         )
@@ -4576,6 +5347,10 @@ public object FfiConverterTypeUiNode: FfiConverterRustBuffer<UiNode> {
             FfiConverterUInt.allocationSize(value.`id`) +
             FfiConverterTypeUiKind.allocationSize(value.`kind`) +
             FfiConverterOptionalString.allocationSize(value.`itemHandle`) +
+            FfiConverterOptionalString.allocationSize(value.`itemId`) +
+            FfiConverterOptionalTypeUiItemRef.allocationSize(value.`respondsTo`) +
+            FfiConverterUInt.allocationSize(value.`responseCount`) +
+            FfiConverterUInt.allocationSize(value.`citedByCount`) +
             FfiConverterBoolean.allocationSize(value.`onStack`) +
             FfiConverterBoolean.allocationSize(value.`sealedInTosStream`)
     )
@@ -4584,6 +5359,10 @@ public object FfiConverterTypeUiNode: FfiConverterRustBuffer<UiNode> {
             FfiConverterUInt.write(value.`id`, buf)
             FfiConverterTypeUiKind.write(value.`kind`, buf)
             FfiConverterOptionalString.write(value.`itemHandle`, buf)
+            FfiConverterOptionalString.write(value.`itemId`, buf)
+            FfiConverterOptionalTypeUiItemRef.write(value.`respondsTo`, buf)
+            FfiConverterUInt.write(value.`responseCount`, buf)
+            FfiConverterUInt.write(value.`citedByCount`, buf)
             FfiConverterBoolean.write(value.`onStack`, buf)
             FfiConverterBoolean.write(value.`sealedInTosStream`, buf)
     }
@@ -4791,6 +5570,170 @@ public object FfiConverterTypeWeaveSummary: FfiConverterRustBuffer<WeaveSummary>
 
 
 
+data class WordCompletion (
+    var `word`: kotlin.String, 
+    var `matchedAlias`: kotlin.String?, 
+    var `module`: kotlin.String, 
+    var `specSummary`: kotlin.String, 
+    var `fitsStack`: kotlin.Boolean, 
+    var `doc`: kotlin.String?, 
+    var `slotChecks`: List<SpecSlotCheck>, 
+    var `examples`: List<WordExample>, 
+    var `bridges`: List<StackBridge>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeWordCompletion: FfiConverterRustBuffer<WordCompletion> {
+    override fun read(buf: ByteBuffer): WordCompletion {
+        return WordCompletion(
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceTypeSpecSlotCheck.read(buf),
+            FfiConverterSequenceTypeWordExample.read(buf),
+            FfiConverterSequenceTypeStackBridge.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: WordCompletion) = (
+            FfiConverterString.allocationSize(value.`word`) +
+            FfiConverterOptionalString.allocationSize(value.`matchedAlias`) +
+            FfiConverterString.allocationSize(value.`module`) +
+            FfiConverterString.allocationSize(value.`specSummary`) +
+            FfiConverterBoolean.allocationSize(value.`fitsStack`) +
+            FfiConverterOptionalString.allocationSize(value.`doc`) +
+            FfiConverterSequenceTypeSpecSlotCheck.allocationSize(value.`slotChecks`) +
+            FfiConverterSequenceTypeWordExample.allocationSize(value.`examples`) +
+            FfiConverterSequenceTypeStackBridge.allocationSize(value.`bridges`)
+    )
+
+    override fun write(value: WordCompletion, buf: ByteBuffer) {
+            FfiConverterString.write(value.`word`, buf)
+            FfiConverterOptionalString.write(value.`matchedAlias`, buf)
+            FfiConverterString.write(value.`module`, buf)
+            FfiConverterString.write(value.`specSummary`, buf)
+            FfiConverterBoolean.write(value.`fitsStack`, buf)
+            FfiConverterOptionalString.write(value.`doc`, buf)
+            FfiConverterSequenceTypeSpecSlotCheck.write(value.`slotChecks`, buf)
+            FfiConverterSequenceTypeWordExample.write(value.`examples`, buf)
+            FfiConverterSequenceTypeStackBridge.write(value.`bridges`, buf)
+    }
+}
+
+
+
+data class WordExample (
+    var `code`: kotlin.String, 
+    var `expected`: kotlin.String, 
+    var `description`: kotlin.String?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeWordExample: FfiConverterRustBuffer<WordExample> {
+    override fun read(buf: ByteBuffer): WordExample {
+        return WordExample(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: WordExample) = (
+            FfiConverterString.allocationSize(value.`code`) +
+            FfiConverterString.allocationSize(value.`expected`) +
+            FfiConverterOptionalString.allocationSize(value.`description`)
+    )
+
+    override fun write(value: WordExample, buf: ByteBuffer) {
+            FfiConverterString.write(value.`code`, buf)
+            FfiConverterString.write(value.`expected`, buf)
+            FfiConverterOptionalString.write(value.`description`, buf)
+    }
+}
+
+
+
+data class WordModuleCount (
+    var `module`: kotlin.String, 
+    var `count`: kotlin.UInt
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeWordModuleCount: FfiConverterRustBuffer<WordModuleCount> {
+    override fun read(buf: ByteBuffer): WordModuleCount {
+        return WordModuleCount(
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: WordModuleCount) = (
+            FfiConverterString.allocationSize(value.`module`) +
+            FfiConverterUInt.allocationSize(value.`count`)
+    )
+
+    override fun write(value: WordModuleCount, buf: ByteBuffer) {
+            FfiConverterString.write(value.`module`, buf)
+            FfiConverterUInt.write(value.`count`, buf)
+    }
+}
+
+
+
+data class WordSuggestionsResult (
+    var `words`: List<SuggestedWord>, 
+    var `modules`: List<WordModuleCount>, 
+    var `draftProjectedTypes`: List<kotlin.String>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeWordSuggestionsResult: FfiConverterRustBuffer<WordSuggestionsResult> {
+    override fun read(buf: ByteBuffer): WordSuggestionsResult {
+        return WordSuggestionsResult(
+            FfiConverterSequenceTypeSuggestedWord.read(buf),
+            FfiConverterSequenceTypeWordModuleCount.read(buf),
+            FfiConverterSequenceString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: WordSuggestionsResult) = (
+            FfiConverterSequenceTypeSuggestedWord.allocationSize(value.`words`) +
+            FfiConverterSequenceTypeWordModuleCount.allocationSize(value.`modules`) +
+            FfiConverterSequenceString.allocationSize(value.`draftProjectedTypes`)
+    )
+
+    override fun write(value: WordSuggestionsResult, buf: ByteBuffer) {
+            FfiConverterSequenceTypeSuggestedWord.write(value.`words`, buf)
+            FfiConverterSequenceTypeWordModuleCount.write(value.`modules`, buf)
+            FfiConverterSequenceString.write(value.`draftProjectedTypes`, buf)
+    }
+}
+
+
+
 
 enum class CollectionMode {
     
@@ -4815,6 +5758,292 @@ public object FfiConverterTypeCollectionMode: FfiConverterRustBuffer<CollectionM
 
     override fun write(value: CollectionMode, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+sealed class MdBlock {
+    
+    data class Heading(
+        val `level`: kotlin.UByte, 
+        val `spans`: List<MdSpan>) : MdBlock() {
+        companion object
+    }
+    
+    data class Paragraph(
+        val `spans`: List<MdSpan>) : MdBlock() {
+        companion object
+    }
+    
+    data class CodeBlock(
+        val `lang`: kotlin.String?, 
+        val `code`: kotlin.String) : MdBlock() {
+        companion object
+    }
+    
+    data class Quote(
+        val `lines`: List<MdSpan>) : MdBlock() {
+        companion object
+    }
+    
+    data class ListItem(
+        val `bullet`: kotlin.String, 
+        val `spans`: List<MdSpan>) : MdBlock() {
+        companion object
+    }
+    
+    data class EmbeddedMedia(
+        val `refId`: kotlin.String, 
+        val `caption`: kotlin.String, 
+        val `mediaNode`: kotlin.UInt?) : MdBlock() {
+        companion object
+    }
+    
+    data class ExternalImageBlocked(
+        val `alt`: kotlin.String, 
+        val `url`: kotlin.String) : MdBlock() {
+        companion object
+    }
+    
+    object Rule : MdBlock()
+    
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMdBlock : FfiConverterRustBuffer<MdBlock>{
+    override fun read(buf: ByteBuffer): MdBlock {
+        return when(buf.getInt()) {
+            1 -> MdBlock.Heading(
+                FfiConverterUByte.read(buf),
+                FfiConverterSequenceTypeMdSpan.read(buf),
+                )
+            2 -> MdBlock.Paragraph(
+                FfiConverterSequenceTypeMdSpan.read(buf),
+                )
+            3 -> MdBlock.CodeBlock(
+                FfiConverterOptionalString.read(buf),
+                FfiConverterString.read(buf),
+                )
+            4 -> MdBlock.Quote(
+                FfiConverterSequenceTypeMdSpan.read(buf),
+                )
+            5 -> MdBlock.ListItem(
+                FfiConverterString.read(buf),
+                FfiConverterSequenceTypeMdSpan.read(buf),
+                )
+            6 -> MdBlock.EmbeddedMedia(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterOptionalUInt.read(buf),
+                )
+            7 -> MdBlock.ExternalImageBlocked(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                )
+            8 -> MdBlock.Rule
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: MdBlock) = when(value) {
+        is MdBlock.Heading -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterUByte.allocationSize(value.`level`)
+                + FfiConverterSequenceTypeMdSpan.allocationSize(value.`spans`)
+            )
+        }
+        is MdBlock.Paragraph -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterSequenceTypeMdSpan.allocationSize(value.`spans`)
+            )
+        }
+        is MdBlock.CodeBlock -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterOptionalString.allocationSize(value.`lang`)
+                + FfiConverterString.allocationSize(value.`code`)
+            )
+        }
+        is MdBlock.Quote -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterSequenceTypeMdSpan.allocationSize(value.`lines`)
+            )
+        }
+        is MdBlock.ListItem -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`bullet`)
+                + FfiConverterSequenceTypeMdSpan.allocationSize(value.`spans`)
+            )
+        }
+        is MdBlock.EmbeddedMedia -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`refId`)
+                + FfiConverterString.allocationSize(value.`caption`)
+                + FfiConverterOptionalUInt.allocationSize(value.`mediaNode`)
+            )
+        }
+        is MdBlock.ExternalImageBlocked -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`alt`)
+                + FfiConverterString.allocationSize(value.`url`)
+            )
+        }
+        is MdBlock.Rule -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+    }
+
+    override fun write(value: MdBlock, buf: ByteBuffer) {
+        when(value) {
+            is MdBlock.Heading -> {
+                buf.putInt(1)
+                FfiConverterUByte.write(value.`level`, buf)
+                FfiConverterSequenceTypeMdSpan.write(value.`spans`, buf)
+                Unit
+            }
+            is MdBlock.Paragraph -> {
+                buf.putInt(2)
+                FfiConverterSequenceTypeMdSpan.write(value.`spans`, buf)
+                Unit
+            }
+            is MdBlock.CodeBlock -> {
+                buf.putInt(3)
+                FfiConverterOptionalString.write(value.`lang`, buf)
+                FfiConverterString.write(value.`code`, buf)
+                Unit
+            }
+            is MdBlock.Quote -> {
+                buf.putInt(4)
+                FfiConverterSequenceTypeMdSpan.write(value.`lines`, buf)
+                Unit
+            }
+            is MdBlock.ListItem -> {
+                buf.putInt(5)
+                FfiConverterString.write(value.`bullet`, buf)
+                FfiConverterSequenceTypeMdSpan.write(value.`spans`, buf)
+                Unit
+            }
+            is MdBlock.EmbeddedMedia -> {
+                buf.putInt(6)
+                FfiConverterString.write(value.`refId`, buf)
+                FfiConverterString.write(value.`caption`, buf)
+                FfiConverterOptionalUInt.write(value.`mediaNode`, buf)
+                Unit
+            }
+            is MdBlock.ExternalImageBlocked -> {
+                buf.putInt(7)
+                FfiConverterString.write(value.`alt`, buf)
+                FfiConverterString.write(value.`url`, buf)
+                Unit
+            }
+            is MdBlock.Rule -> {
+                buf.putInt(8)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
+sealed class MdLink {
+    
+    data class SubverseCitation(
+        val `targetId`: kotlin.String, 
+        val `streamId`: kotlin.String?, 
+        val `itemHandle`: kotlin.String?) : MdLink() {
+        companion object
+    }
+    
+    data class ExternalCopyOnly(
+        val `url`: kotlin.String) : MdLink() {
+        companion object
+    }
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMdLink : FfiConverterRustBuffer<MdLink>{
+    override fun read(buf: ByteBuffer): MdLink {
+        return when(buf.getInt()) {
+            1 -> MdLink.SubverseCitation(
+                FfiConverterString.read(buf),
+                FfiConverterOptionalString.read(buf),
+                FfiConverterOptionalString.read(buf),
+                )
+            2 -> MdLink.ExternalCopyOnly(
+                FfiConverterString.read(buf),
+                )
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: MdLink) = when(value) {
+        is MdLink.SubverseCitation -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`targetId`)
+                + FfiConverterOptionalString.allocationSize(value.`streamId`)
+                + FfiConverterOptionalString.allocationSize(value.`itemHandle`)
+            )
+        }
+        is MdLink.ExternalCopyOnly -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`url`)
+            )
+        }
+    }
+
+    override fun write(value: MdLink, buf: ByteBuffer) {
+        when(value) {
+            is MdLink.SubverseCitation -> {
+                buf.putInt(1)
+                FfiConverterString.write(value.`targetId`, buf)
+                FfiConverterOptionalString.write(value.`streamId`, buf)
+                FfiConverterOptionalString.write(value.`itemHandle`, buf)
+                Unit
+            }
+            is MdLink.ExternalCopyOnly -> {
+                buf.putInt(2)
+                FfiConverterString.write(value.`url`, buf)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
     }
 }
 
@@ -5506,9 +6735,15 @@ sealed class UiKind {
     }
     
     data class Audio(
+        val `audioId`: kotlin.String, 
         val `streamId`: kotlin.String, 
         val `title`: kotlin.String, 
-        val `durationSecs`: kotlin.UInt?) : UiKind() {
+        val `durationMs`: kotlin.ULong, 
+        val `waveform`: kotlin.ByteArray, 
+        val `sizeBytes`: kotlin.ULong?, 
+        val `author`: kotlin.String?, 
+        val `reshareAllowed`: kotlin.Boolean, 
+        val `blobReady`: kotlin.Boolean) : UiKind() {
         companion object
     }
     
@@ -5523,6 +6758,23 @@ sealed class UiKind {
         val `lat`: kotlin.Double?, 
         val `lon`: kotlin.Double?, 
         val `address`: kotlin.String) : UiKind() {
+        companion object
+    }
+    
+    data class Document(
+        val `docId`: kotlin.String, 
+        val `streamId`: kotlin.String?, 
+        val `title`: kotlin.String, 
+        val `summary`: kotlin.String, 
+        val `authorId`: kotlin.String, 
+        val `authorName`: kotlin.String, 
+        val `publishedAtMs`: kotlin.Long?, 
+        val `publishedAtDisplay`: kotlin.String, 
+        val `readingTimeMins`: kotlin.UInt, 
+        val `heroMediaNode`: kotlin.UInt?, 
+        val `blocks`: List<MdBlock>, 
+        val `rawMarkdown`: kotlin.String, 
+        val `bodyLoaded`: kotlin.Boolean) : UiKind() {
         companion object
     }
     
@@ -5591,7 +6843,33 @@ sealed class UiKind {
         val `defaultMode`: CollectionMode, 
         val `supportsTable`: kotlin.Boolean, 
         val `tableColumns`: List<kotlin.String>, 
-        val `items`: List<kotlin.UInt>) : UiKind() {
+        val `items`: List<kotlin.UInt>, 
+        val `isSet`: kotlin.Boolean, 
+        val `truncatedCount`: kotlin.UInt) : UiKind() {
+        companion object
+    }
+    
+    data class DrilldownRef(
+        val `typeName`: kotlin.String, 
+        val `typeHue`: kotlin.UShort, 
+        val `summary`: kotlin.String, 
+        val `drillKcats`: kotlin.String?) : UiKind() {
+        companion object
+    }
+    
+    data class KeyValueCard(
+        val `typeLabel`: kotlin.String, 
+        val `typeHue`: kotlin.UShort, 
+        val `subtitle`: kotlin.String?, 
+        val `isError`: kotlin.Boolean, 
+        val `rows`: List<UiKeyValueRow>, 
+        val `truncatedCount`: kotlin.UInt) : UiKind() {
+        companion object
+    }
+    
+    data class BytesView(
+        val `byteLen`: kotlin.ULong, 
+        val `preview`: kotlin.String) : UiKind() {
         companion object
     }
     
@@ -5636,7 +6914,13 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
             7 -> UiKind.Audio(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
-                FfiConverterOptionalUInt.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterULong.read(buf),
+                FfiConverterByteArray.read(buf),
+                FfiConverterOptionalULong.read(buf),
+                FfiConverterOptionalString.read(buf),
+                FfiConverterBoolean.read(buf),
+                FfiConverterBoolean.read(buf),
                 )
             8 -> UiKind.Video(
                 FfiConverterString.read(buf),
@@ -5648,7 +6932,22 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterOptionalDouble.read(buf),
                 FfiConverterString.read(buf),
                 )
-            10 -> UiKind.Invoice(
+            10 -> UiKind.Document(
+                FfiConverterString.read(buf),
+                FfiConverterOptionalString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterOptionalLong.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterUInt.read(buf),
+                FfiConverterOptionalUInt.read(buf),
+                FfiConverterSequenceTypeMdBlock.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterBoolean.read(buf),
+                )
+            11 -> UiKind.Invoice(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
@@ -5657,7 +6956,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterOptionalString.read(buf),
                 FfiConverterBoolean.read(buf),
                 )
-            11 -> UiKind.IntroInvite(
+            12 -> UiKind.IntroInvite(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
@@ -5665,21 +6964,21 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            12 -> UiKind.StreamView(
+            13 -> UiKind.StreamView(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterULong.read(buf),
                 FfiConverterSequenceTypeSubstreamEntry.read(buf),
                 )
-            13 -> UiKind.PipeView(
+            14 -> UiKind.PipeView(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            14 -> UiKind.Program(
+            15 -> UiKind.Program(
                 FfiConverterString.read(buf),
                 )
-            15 -> UiKind.Message(
+            16 -> UiKind.Message(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterBoolean.read(buf),
@@ -5687,7 +6986,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterString.read(buf),
                 FfiConverterUInt.read(buf),
                 )
-            16 -> UiKind.AssociationCard(
+            17 -> UiKind.AssociationCard(
                 FfiConverterOptionalString.read(buf),
                 FfiConverterOptionalString.read(buf),
                 FfiConverterOptionalUInt.read(buf),
@@ -5695,11 +6994,31 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterOptionalString.read(buf),
                 FfiConverterSequenceTypeUiField.read(buf),
                 )
-            17 -> UiKind.CollectionView(
+            18 -> UiKind.CollectionView(
                 FfiConverterTypeCollectionMode.read(buf),
                 FfiConverterBoolean.read(buf),
                 FfiConverterSequenceString.read(buf),
                 FfiConverterSequenceUInt.read(buf),
+                FfiConverterBoolean.read(buf),
+                FfiConverterUInt.read(buf),
+                )
+            19 -> UiKind.DrilldownRef(
+                FfiConverterString.read(buf),
+                FfiConverterUShort.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterOptionalString.read(buf),
+                )
+            20 -> UiKind.KeyValueCard(
+                FfiConverterString.read(buf),
+                FfiConverterUShort.read(buf),
+                FfiConverterOptionalString.read(buf),
+                FfiConverterBoolean.read(buf),
+                FfiConverterSequenceTypeUiKeyValueRow.read(buf),
+                FfiConverterUInt.read(buf),
+                )
+            21 -> UiKind.BytesView(
+                FfiConverterULong.read(buf),
+                FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
@@ -5761,9 +7080,15 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
                 4UL
+                + FfiConverterString.allocationSize(value.`audioId`)
                 + FfiConverterString.allocationSize(value.`streamId`)
                 + FfiConverterString.allocationSize(value.`title`)
-                + FfiConverterOptionalUInt.allocationSize(value.`durationSecs`)
+                + FfiConverterULong.allocationSize(value.`durationMs`)
+                + FfiConverterByteArray.allocationSize(value.`waveform`)
+                + FfiConverterOptionalULong.allocationSize(value.`sizeBytes`)
+                + FfiConverterOptionalString.allocationSize(value.`author`)
+                + FfiConverterBoolean.allocationSize(value.`reshareAllowed`)
+                + FfiConverterBoolean.allocationSize(value.`blobReady`)
             )
         }
         is UiKind.Video -> {
@@ -5782,6 +7107,25 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 + FfiConverterOptionalDouble.allocationSize(value.`lat`)
                 + FfiConverterOptionalDouble.allocationSize(value.`lon`)
                 + FfiConverterString.allocationSize(value.`address`)
+            )
+        }
+        is UiKind.Document -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`docId`)
+                + FfiConverterOptionalString.allocationSize(value.`streamId`)
+                + FfiConverterString.allocationSize(value.`title`)
+                + FfiConverterString.allocationSize(value.`summary`)
+                + FfiConverterString.allocationSize(value.`authorId`)
+                + FfiConverterString.allocationSize(value.`authorName`)
+                + FfiConverterOptionalLong.allocationSize(value.`publishedAtMs`)
+                + FfiConverterString.allocationSize(value.`publishedAtDisplay`)
+                + FfiConverterUInt.allocationSize(value.`readingTimeMins`)
+                + FfiConverterOptionalUInt.allocationSize(value.`heroMediaNode`)
+                + FfiConverterSequenceTypeMdBlock.allocationSize(value.`blocks`)
+                + FfiConverterString.allocationSize(value.`rawMarkdown`)
+                + FfiConverterBoolean.allocationSize(value.`bodyLoaded`)
             )
         }
         is UiKind.Invoice -> {
@@ -5867,6 +7211,38 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 + FfiConverterBoolean.allocationSize(value.`supportsTable`)
                 + FfiConverterSequenceString.allocationSize(value.`tableColumns`)
                 + FfiConverterSequenceUInt.allocationSize(value.`items`)
+                + FfiConverterBoolean.allocationSize(value.`isSet`)
+                + FfiConverterUInt.allocationSize(value.`truncatedCount`)
+            )
+        }
+        is UiKind.DrilldownRef -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`typeName`)
+                + FfiConverterUShort.allocationSize(value.`typeHue`)
+                + FfiConverterString.allocationSize(value.`summary`)
+                + FfiConverterOptionalString.allocationSize(value.`drillKcats`)
+            )
+        }
+        is UiKind.KeyValueCard -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`typeLabel`)
+                + FfiConverterUShort.allocationSize(value.`typeHue`)
+                + FfiConverterOptionalString.allocationSize(value.`subtitle`)
+                + FfiConverterBoolean.allocationSize(value.`isError`)
+                + FfiConverterSequenceTypeUiKeyValueRow.allocationSize(value.`rows`)
+                + FfiConverterUInt.allocationSize(value.`truncatedCount`)
+            )
+        }
+        is UiKind.BytesView -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterULong.allocationSize(value.`byteLen`)
+                + FfiConverterString.allocationSize(value.`preview`)
             )
         }
     }
@@ -5914,9 +7290,15 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
             }
             is UiKind.Audio -> {
                 buf.putInt(7)
+                FfiConverterString.write(value.`audioId`, buf)
                 FfiConverterString.write(value.`streamId`, buf)
                 FfiConverterString.write(value.`title`, buf)
-                FfiConverterOptionalUInt.write(value.`durationSecs`, buf)
+                FfiConverterULong.write(value.`durationMs`, buf)
+                FfiConverterByteArray.write(value.`waveform`, buf)
+                FfiConverterOptionalULong.write(value.`sizeBytes`, buf)
+                FfiConverterOptionalString.write(value.`author`, buf)
+                FfiConverterBoolean.write(value.`reshareAllowed`, buf)
+                FfiConverterBoolean.write(value.`blobReady`, buf)
                 Unit
             }
             is UiKind.Video -> {
@@ -5933,8 +7315,25 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterString.write(value.`address`, buf)
                 Unit
             }
-            is UiKind.Invoice -> {
+            is UiKind.Document -> {
                 buf.putInt(10)
+                FfiConverterString.write(value.`docId`, buf)
+                FfiConverterOptionalString.write(value.`streamId`, buf)
+                FfiConverterString.write(value.`title`, buf)
+                FfiConverterString.write(value.`summary`, buf)
+                FfiConverterString.write(value.`authorId`, buf)
+                FfiConverterString.write(value.`authorName`, buf)
+                FfiConverterOptionalLong.write(value.`publishedAtMs`, buf)
+                FfiConverterString.write(value.`publishedAtDisplay`, buf)
+                FfiConverterUInt.write(value.`readingTimeMins`, buf)
+                FfiConverterOptionalUInt.write(value.`heroMediaNode`, buf)
+                FfiConverterSequenceTypeMdBlock.write(value.`blocks`, buf)
+                FfiConverterString.write(value.`rawMarkdown`, buf)
+                FfiConverterBoolean.write(value.`bodyLoaded`, buf)
+                Unit
+            }
+            is UiKind.Invoice -> {
+                buf.putInt(11)
                 FfiConverterString.write(value.`invoiceId`, buf)
                 FfiConverterString.write(value.`bolt11`, buf)
                 FfiConverterString.write(value.`fiatDisplay`, buf)
@@ -5945,7 +7344,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.IntroInvite -> {
-                buf.putInt(11)
+                buf.putInt(12)
                 FfiConverterString.write(value.`inviteId`, buf)
                 FfiConverterString.write(value.`introducerAddress`, buf)
                 FfiConverterString.write(value.`introducerName`, buf)
@@ -5955,7 +7354,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.StreamView -> {
-                buf.putInt(12)
+                buf.putInt(13)
                 FfiConverterString.write(value.`streamId`, buf)
                 FfiConverterString.write(value.`title`, buf)
                 FfiConverterULong.write(value.`totalBytes`, buf)
@@ -5963,19 +7362,19 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.PipeView -> {
-                buf.putInt(13)
+                buf.putInt(14)
                 FfiConverterString.write(value.`label`, buf)
                 FfiConverterString.write(value.`direction`, buf)
                 FfiConverterString.write(value.`hint`, buf)
                 Unit
             }
             is UiKind.Program -> {
-                buf.putInt(14)
+                buf.putInt(15)
                 FfiConverterString.write(value.`code`, buf)
                 Unit
             }
             is UiKind.Message -> {
-                buf.putInt(15)
+                buf.putInt(16)
                 FfiConverterString.write(value.`authorId`, buf)
                 FfiConverterString.write(value.`authorName`, buf)
                 FfiConverterBoolean.write(value.`isOwn`, buf)
@@ -5985,7 +7384,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.AssociationCard -> {
-                buf.putInt(16)
+                buf.putInt(17)
                 FfiConverterOptionalString.write(value.`typeLabel`, buf)
                 FfiConverterOptionalString.write(value.`title`, buf)
                 FfiConverterOptionalUInt.write(value.`metricNode`, buf)
@@ -5995,11 +7394,37 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.CollectionView -> {
-                buf.putInt(17)
+                buf.putInt(18)
                 FfiConverterTypeCollectionMode.write(value.`defaultMode`, buf)
                 FfiConverterBoolean.write(value.`supportsTable`, buf)
                 FfiConverterSequenceString.write(value.`tableColumns`, buf)
                 FfiConverterSequenceUInt.write(value.`items`, buf)
+                FfiConverterBoolean.write(value.`isSet`, buf)
+                FfiConverterUInt.write(value.`truncatedCount`, buf)
+                Unit
+            }
+            is UiKind.DrilldownRef -> {
+                buf.putInt(19)
+                FfiConverterString.write(value.`typeName`, buf)
+                FfiConverterUShort.write(value.`typeHue`, buf)
+                FfiConverterString.write(value.`summary`, buf)
+                FfiConverterOptionalString.write(value.`drillKcats`, buf)
+                Unit
+            }
+            is UiKind.KeyValueCard -> {
+                buf.putInt(20)
+                FfiConverterString.write(value.`typeLabel`, buf)
+                FfiConverterUShort.write(value.`typeHue`, buf)
+                FfiConverterOptionalString.write(value.`subtitle`, buf)
+                FfiConverterBoolean.write(value.`isError`, buf)
+                FfiConverterSequenceTypeUiKeyValueRow.write(value.`rows`, buf)
+                FfiConverterUInt.write(value.`truncatedCount`, buf)
+                Unit
+            }
+            is UiKind.BytesView -> {
+                buf.putInt(21)
+                FfiConverterULong.write(value.`byteLen`, buf)
+                FfiConverterString.write(value.`preview`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
@@ -6304,6 +7729,38 @@ public object FfiConverterOptionalTypeContactProvenance: FfiConverterRustBuffer<
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeUiItemRef: FfiConverterRustBuffer<UiItemRef?> {
+    override fun read(buf: ByteBuffer): UiItemRef? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeUiItemRef.read(buf)
+    }
+
+    override fun allocationSize(value: UiItemRef?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeUiItemRef.allocationSize(value)
+        }
+    }
+
+    override fun write(value: UiItemRef?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeUiItemRef.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeUiTree: FfiConverterRustBuffer<UiTree?> {
     override fun read(buf: ByteBuffer): UiTree? {
         if (buf.get().toInt() == 0) {
@@ -6326,6 +7783,66 @@ public object FfiConverterOptionalTypeUiTree: FfiConverterRustBuffer<UiTree?> {
         } else {
             buf.put(1)
             FfiConverterTypeUiTree.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeMdLink: FfiConverterRustBuffer<MdLink?> {
+    override fun read(buf: ByteBuffer): MdLink? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeMdLink.read(buf)
+    }
+
+    override fun allocationSize(value: MdLink?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeMdLink.allocationSize(value)
+        }
+    }
+
+    override fun write(value: MdLink?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeMdLink.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceShort: FfiConverterRustBuffer<List<kotlin.Short>> {
+    override fun read(buf: ByteBuffer): List<kotlin.Short> {
+        val len = buf.getInt()
+        return List<kotlin.Short>(len) {
+            FfiConverterShort.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<kotlin.Short>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterShort.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<kotlin.Short>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterShort.write(it, buf)
         }
     }
 }
@@ -6448,6 +7965,34 @@ public object FfiConverterSequenceTypeLinkedIdentityView: FfiConverterRustBuffer
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeMdSpan: FfiConverterRustBuffer<List<MdSpan>> {
+    override fun read(buf: ByteBuffer): List<MdSpan> {
+        val len = buf.getInt()
+        return List<MdSpan>(len) {
+            FfiConverterTypeMdSpan.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<MdSpan>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeMdSpan.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<MdSpan>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeMdSpan.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypePendingIntroView: FfiConverterRustBuffer<List<PendingIntroView>> {
     override fun read(buf: ByteBuffer): List<PendingIntroView> {
         val len = buf.getInt()
@@ -6504,6 +8049,34 @@ public object FfiConverterSequenceTypeProfileFieldItem: FfiConverterRustBuffer<L
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeResponseTargetOption: FfiConverterRustBuffer<List<ResponseTargetOption>> {
+    override fun read(buf: ByteBuffer): List<ResponseTargetOption> {
+        val len = buf.getInt()
+        return List<ResponseTargetOption>(len) {
+            FfiConverterTypeResponseTargetOption.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<ResponseTargetOption>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeResponseTargetOption.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<ResponseTargetOption>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeResponseTargetOption.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeSchemaSummary: FfiConverterRustBuffer<List<SchemaSummary>> {
     override fun read(buf: ByteBuffer): List<SchemaSummary> {
         val len = buf.getInt()
@@ -6522,6 +8095,62 @@ public object FfiConverterSequenceTypeSchemaSummary: FfiConverterRustBuffer<List
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeSchemaSummary.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeSpecSlotCheck: FfiConverterRustBuffer<List<SpecSlotCheck>> {
+    override fun read(buf: ByteBuffer): List<SpecSlotCheck> {
+        val len = buf.getInt()
+        return List<SpecSlotCheck>(len) {
+            FfiConverterTypeSpecSlotCheck.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<SpecSlotCheck>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeSpecSlotCheck.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<SpecSlotCheck>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeSpecSlotCheck.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeStackBridge: FfiConverterRustBuffer<List<StackBridge>> {
+    override fun read(buf: ByteBuffer): List<StackBridge> {
+        val len = buf.getInt()
+        return List<StackBridge>(len) {
+            FfiConverterTypeStackBridge.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<StackBridge>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeStackBridge.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<StackBridge>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeStackBridge.write(it, buf)
         }
     }
 }
@@ -6644,6 +8273,34 @@ public object FfiConverterSequenceTypeUiField: FfiConverterRustBuffer<List<UiFie
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeUiKeyValueRow: FfiConverterRustBuffer<List<UiKeyValueRow>> {
+    override fun read(buf: ByteBuffer): List<UiKeyValueRow> {
+        val len = buf.getInt()
+        return List<UiKeyValueRow>(len) {
+            FfiConverterTypeUiKeyValueRow.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<UiKeyValueRow>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeUiKeyValueRow.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<UiKeyValueRow>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeUiKeyValueRow.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeUiNode: FfiConverterRustBuffer<List<UiNode>> {
     override fun read(buf: ByteBuffer): List<UiNode> {
         val len = buf.getInt()
@@ -6746,6 +8403,118 @@ public object FfiConverterSequenceTypeWeaveSummary: FfiConverterRustBuffer<List<
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeWeaveSummary.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeWordCompletion: FfiConverterRustBuffer<List<WordCompletion>> {
+    override fun read(buf: ByteBuffer): List<WordCompletion> {
+        val len = buf.getInt()
+        return List<WordCompletion>(len) {
+            FfiConverterTypeWordCompletion.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<WordCompletion>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeWordCompletion.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<WordCompletion>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeWordCompletion.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeWordExample: FfiConverterRustBuffer<List<WordExample>> {
+    override fun read(buf: ByteBuffer): List<WordExample> {
+        val len = buf.getInt()
+        return List<WordExample>(len) {
+            FfiConverterTypeWordExample.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<WordExample>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeWordExample.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<WordExample>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeWordExample.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeWordModuleCount: FfiConverterRustBuffer<List<WordModuleCount>> {
+    override fun read(buf: ByteBuffer): List<WordModuleCount> {
+        val len = buf.getInt()
+        return List<WordModuleCount>(len) {
+            FfiConverterTypeWordModuleCount.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<WordModuleCount>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeWordModuleCount.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<WordModuleCount>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeWordModuleCount.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeMdBlock: FfiConverterRustBuffer<List<MdBlock>> {
+    override fun read(buf: ByteBuffer): List<MdBlock> {
+        val len = buf.getInt()
+        return List<MdBlock>(len) {
+            FfiConverterTypeMdBlock.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<MdBlock>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeMdBlock.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<MdBlock>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeMdBlock.write(it, buf)
         }
     }
 }

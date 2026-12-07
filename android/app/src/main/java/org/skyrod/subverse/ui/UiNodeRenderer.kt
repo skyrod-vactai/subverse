@@ -880,6 +880,217 @@ fun UiNodeView(
                 }
             }
         }
+
+        is UiKind.Document -> {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (node.onStack || node.sealedInTosStream) accentColor else MaterialTheme.colorScheme.outlineVariant
+                ),
+                color = MaterialTheme.colorScheme.surface,
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = k.title.ifBlank { "Untitled Document" },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val meta = listOfNotNull(
+                                k.authorName.takeIf { it.isNotBlank() },
+                                k.publishedAtDisplay.takeIf { it.isNotBlank() },
+                                "${k.readingTimeMins} min read".takeIf { k.readingTimeMins > 0u }
+                            ).joinToString(" • ")
+                            if (meta.isNotEmpty()) {
+                                Text(
+                                    text = meta,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        node.itemHandle?.let { handle ->
+                            Spacer(modifier = Modifier.width(8.dp))
+                            PlusStackButton(
+                                onStack = node.onStack,
+                                sealedInStream = node.sealedInTosStream,
+                                onClick = { onTapHandle(handle) }
+                            )
+                        }
+                    }
+                    val previewText = k.summary.ifBlank { k.rawMarkdown.trim() }
+                    if (previewText.isNotBlank()) {
+                        Text(
+                            text = previewText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 6,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
+        is UiKind.KeyValueCard -> {
+            val borderColor = when {
+                k.isError -> MaterialTheme.colorScheme.error
+                node.onStack || node.sealedInTosStream -> accentColor
+                else -> MaterialTheme.colorScheme.outlineVariant
+            }
+            val bgColor = if (k.isError) {
+                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            }
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, borderColor),
+                color = bgColor,
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = k.typeLabel.ifBlank { "Record" },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (k.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                            )
+                            if (!k.subtitle.isNullOrBlank()) {
+                                Text(
+                                    text = k.subtitle!!,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        node.itemHandle?.let { handle ->
+                            Spacer(modifier = Modifier.width(8.dp))
+                            PlusStackButton(
+                                onStack = node.onStack,
+                                sealedInStream = node.sealedInTosStream,
+                                onClick = { onTapHandle(handle) }
+                            )
+                        }
+                    }
+                    if (k.rows.isNotEmpty()) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            k.rows.forEach { row ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    Text(
+                                        text = row.key,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(end = 12.dp)
+                                    )
+                                    val vIdx = row.valueNode.toInt()
+                                    if (vIdx in tree.nodes.indices) {
+                                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.TopEnd) {
+                                            UiNodeView(
+                                                tree = tree,
+                                                node = tree.nodes[vIdx],
+                                                onTapHandle = onTapHandle,
+                                                onPayInvoice = onPayInvoice,
+                                                onAcceptIntro = onAcceptIntro,
+                                                onIgnoreIntro = onIgnoreIntro
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (k.truncatedCount > 0u) {
+                        Text(
+                            text = "+${k.truncatedCount} more…",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
+        is UiKind.DrilldownRef -> {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                modifier = modifier
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = k.typeName,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = accentColor
+                    )
+                    Text(
+                        text = k.summary,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    node.itemHandle?.let { handle ->
+                        PlusStackButton(
+                            onStack = node.onStack,
+                            sealedInStream = node.sealedInTosStream,
+                            onClick = { onTapHandle(handle) }
+                        )
+                    }
+                }
+            }
+        }
+
+        is UiKind.BytesView -> {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                modifier = modifier
+            ) {
+                Text(
+                    text = "${formatBytes(k.byteLen.toLong())} • ${k.preview}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
+        }
     }
 }
 
