@@ -795,6 +795,9 @@ pub fn suggest_words_for_draft(
 
     for (w, entry) in env.dictionary.lingo.iter() {
         let w_str = w.data.as_str();
+        if w_str.starts_with('_') {
+            continue;
+        }
         let is_zero_arity = entry.spec.as_ref().is_some_and(|(in_s, _)| in_s.is_empty());
         if is_zero_arity && !proj_stack.is_empty() {
             continue;
@@ -1241,6 +1244,9 @@ pub fn complete_token(
 
     for (w, entry) in env.dictionary.lingo.iter() {
         let w_str = w.data.as_str();
+        if w_str.starts_with('_') {
+            continue;
+        }
         let w_lower = w_str.to_lowercase();
 
         let (tier, matched_alias): (u8, Option<String>) = if w_lower == q_lower {

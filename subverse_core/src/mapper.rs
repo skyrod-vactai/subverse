@@ -95,6 +95,21 @@ pub fn is_non_stream_pipe(item: &Item) -> bool {
     )
 }
 
+/// Returns `true` if `item` is or recursively contains a local/ephemeral non-stream pipe.
+pub fn contains_non_stream_pipe(item: &Item) -> bool {
+    if is_non_stream_pipe(item) {
+        return true;
+    }
+    match item {
+        Item::List(l) => l.iter().any(contains_non_stream_pipe),
+        Item::Program(p) => kcats::types::container::List::derive((**p).clone())
+            .iter()
+            .any(contains_non_stream_pipe),
+        Item::Assoc(a) => a.iter().any(|(_, v)| contains_non_stream_pipe(v)),
+        _ => false,
+    }
+}
+
 /// Extracts ordered `(key, value)` pairs from either an `Item::Assoc` or an association-shaped
 /// pair-list `[[k1 v1] [k2 v2] ...]`.
 pub fn extract_assoc_entries(item: &Item) -> Option<BTreeMap<String, Item>> {
@@ -737,7 +752,7 @@ pub fn summarize_stack_item(
     item: &Item,
     handoff_labels: &HashMap<usize, String>,
 ) -> StackPill {
-    let can_send_to_weave = !is_non_stream_pipe(item);
+    let can_send_to_weave = !contains_non_stream_pipe(item);
     let is_container = is_put_target(item);
 
     let (type_name, summary, is_append_only) = match item {
@@ -1129,7 +1144,7 @@ impl<'a> ArenaBuilder<'a> {
         let id = self.nodes.len() as u32;
         // Never clone local/ephemeral pipes (especially `Item::Task`) into `handle_registry`,
         // so dropping a Task pill off the stack drops its sole `Arc` and halts it immediately!
-        let safe_raw = raw_item.filter(|it| !is_non_stream_pipe(it));
+        let safe_raw = raw_item.filter(|it| !contains_non_stream_pipe(it));
         let (handle, on_stack, sealed_in_tos, item_id, responds_to, response_count, cited_by_count) =
             if let Some(it) = safe_raw {
                 let h = format!("h_{}", *self.next_handle_seq);

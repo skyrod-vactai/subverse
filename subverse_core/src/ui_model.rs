@@ -432,11 +432,27 @@ pub struct WeaveSummary {
     pub source_count: u32,
     pub output_count: u32,
     pub is_running: bool,
+    pub is_paused: bool,
+    pub is_hidden: bool,
+    pub is_deletable: bool,
+    pub battery_id: Option<String>,
     pub category: WeaveCategory,
     pub notify_predicate: String,
     pub notify_inherited: bool,
     pub is_muted: bool,
     pub last_notify_error: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct StarterWeaveInfo {
+    pub battery_id: String,
+    pub weave_id: String,
+    pub title: String,
+    pub icon: String,
+    pub description: String,
+    pub default_enabled: bool,
+    pub installed: bool,
+    pub program_source: String,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
