@@ -20,3 +20,15 @@ getrandom = "0.2"
 qrcode = { version = "0.14", default-features = false }
 rodio = { version = "0.19", default-features = false, features = ["flac", "wav", "vorbis"] }
 cpal = "0.15.3"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.subverse_core]
+debug = true
+
+[profile.dev.package.kcats]
+debug = true
+
+[profile.dev.package.graph_store]
+debug = true

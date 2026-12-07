@@ -9,15 +9,6 @@ name = "subverse_core"
 crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 
-[[bin]]
-name = "uniffi-bindgen"
-path = "src/bin/uniffi-bindgen.rs"
-required-features = ["bindgen-cli"]
-
-[features]
-default = []
-bindgen-cli = ["uniffi/cli"]
-
 [dependencies]
 kcats = { path = "/home/v/workspace/kcats" }
 cache = { path = "/home/v/workspace/kcats/cache" }
@@ -40,3 +31,12 @@ flacenc = { version = "0.5.1", default-features = false }
 
 [dev-dependencies]
 directories = "5"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.kcats]
+debug = true
+
+[profile.dev.package.graph_store]
+debug = true

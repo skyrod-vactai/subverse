@@ -7,10 +7,12 @@ Run the one-command sync script from anywhere in the =subverse= repository:
   ./scripts/sync_android.sh
 #+end_src
 
+By default this builds =arm64-v8a= only (for physical ARM64 phones such as the Pixel 10 XL). Pass =--emulator= (or =-e=) to build both =arm64-v8a= and =x86_64=, or =--emulator-only= to build =x86_64= only.
+
 This script:
-1. Builds =subverse_core= on the host and runs =uniffi-bindgen= to emit Kotlin bindings (=org.skyrod.subverse.ffi=) into =android/app/src/main/java/=.
-2. Cross-compiles =libsubverse_core.so= (linking =kcats= + =graph_store= + =libp2p= as an =rlib=) for =aarch64-linux-android= (=arm64-v8a=) and =x86_64-linux-android= (=x86_64=) using Android NDK =28.0.12433566=.
-3. Copies the compiled =.so= binaries into =android/app/src/main/jniLibs/=, syncs the =kcats= stdlib blob cache (=~/.local/share/kcats/cache/*=) into =android/app/src/main/assets/cache/=, and syncs the core =graph_node= JSON schemas (=/home/jweiss/workspace/graph_node/schemas/*.json=) into =android/app/src/main/assets/schemas/=.
+1. Cross-compiles =libsubverse_core.so= (linking =kcats= + =graph_store= + =libp2p= as an =rlib=) for =aarch64-linux-android= (=arm64-v8a=) by default—and optionally =x86_64-linux-android= (=x86_64=)—using Android NDK =28.0.12433566=.
+2. Runs standalone =tools/uniffi_bindgen= directly on the compiled Android =.so= to emit Kotlin bindings (=org.skyrod.subverse.ffi=) into =android/app/src/main/java/=.
+3. Strips (=llvm-strip --strip-unneeded=) and copies the built =.so= binaries into =android/app/src/main/jniLibs/=, syncs the =kcats= stdlib blob cache (=~/.local/share/kcats/cache/*=) into =android/app/src/main/assets/cache/=, and syncs the core =graph_node= JSON schemas (=/home/jweiss/workspace/graph_node/schemas/*.json=) into =android/app/src/main/assets/schemas/=.
 
 ** 2. Build the Android APK
 From =/home/v/workspace/subverse/android= (configured via =gradle.properties= to use Android Studio's JBR at =/home/v/android-studio/jbr=):
