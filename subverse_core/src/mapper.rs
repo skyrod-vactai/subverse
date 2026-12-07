@@ -2526,6 +2526,7 @@ impl<'a> ArenaBuilder<'a> {
                 reading_time_mins,
                 hero_media_node,
                 blocks: parsed.blocks,
+                anchors: parsed.anchors,
                 raw_markdown,
                 body_loaded,
             },

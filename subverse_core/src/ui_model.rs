@@ -145,9 +145,18 @@ pub enum MdLink {
         stream_id: Option<String>,
         item_handle: Option<String>,
     },
+    InternalAnchor {
+        anchor: String,
+    },
     ExternalCopyOnly {
         url: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MdAnchor {
+    pub id: String,
+    pub block_index: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -243,6 +252,7 @@ pub enum UiKind {
         reading_time_mins: u32,
         hero_media_node: Option<u32>,
         blocks: Vec<MdBlock>,
+        anchors: Vec<MdAnchor>,
         raw_markdown: String,
         body_loaded: bool,
     },

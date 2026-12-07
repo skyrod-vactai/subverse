@@ -6,6 +6,7 @@ mod ui_tree;
 
 use audio_io::{AudioPlayer, VoiceRecorder};
 use iced::advanced::text::highlighter;
+use iced::advanced::widget::{operation, Id as WidgetId, Operation};
 use iced::futures::stream;
 use iced::keyboard;
 use iced::mouse;
@@ -15,8 +16,8 @@ use iced::widget::{
     Column, Row, Space,
 };
 use iced::{
-    Alignment, Background, Color, ContentFit, Element, Font, Length, Padding, Point, Subscription,
-    Task, Theme,
+    Alignment, Background, Color, ContentFit, Element, Font, Length, Padding, Point, Rectangle,
+    Subscription, Task, Theme,
 };
 use onboarding::{
     view_link_device_modal, view_onboarding_overlay, view_online_accept_modal, view_qr_intro_modal,
@@ -42,7 +43,74 @@ use theme::{
     primary_button, subtle_button, txt as text, with_rich_tooltip, with_tooltip,
     KcatsEmojiHighlighter, Palette, EMOJI_FONT,
 };
-use ui_tree::{render_ui_tree, UiAction, UiRenderCtx};
+use ui_tree::{md_anchor_container_id, render_ui_tree, DocScope, UiAction, UiRenderCtx};
+
+struct FindDocAnchorOffset {
+    scroll_widget_id: WidgetId,
+    target_widget_id: WidgetId,
+    pending_scroll: Option<(Rectangle, Rectangle)>,
+    active_scroll: Option<(Rectangle, Rectangle)>,
+    found_offset_y: Option<f32>,
+}
+
+impl FindDocAnchorOffset {
+    fn new(scroll_widget_id: WidgetId, target_widget_id: WidgetId) -> Self {
+        Self {
+            scroll_widget_id,
+            target_widget_id,
+            pending_scroll: None,
+            active_scroll: None,
+            found_offset_y: None,
+        }
+    }
+}
+
+impl Operation<Option<f32>> for FindDocAnchorOffset {
+    fn scrollable(
+        &mut self,
+        _state: &mut dyn operation::Scrollable,
+        id: Option<&WidgetId>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        _translation: iced::Vector,
+    ) {
+        if id == Some(&self.scroll_widget_id) {
+            self.pending_scroll = Some((bounds, content_bounds));
+        }
+    }
+
+    fn container(
+        &mut self,
+        id: Option<&WidgetId>,
+        bounds: Rectangle,
+        operate_on_children: &mut dyn FnMut(&mut dyn Operation<Option<f32>>),
+    ) {
+        let entered_scroll = id == Some(&self.scroll_widget_id) && self.pending_scroll.is_some();
+        let prev_scroll = if entered_scroll {
+            std::mem::replace(&mut self.active_scroll, self.pending_scroll.take())
+        } else {
+            None
+        };
+
+        if id == Some(&self.target_widget_id) {
+            if let Some((s_bounds, s_content_bounds)) = self.active_scroll {
+                let max_scroll = (s_content_bounds.height - s_bounds.height).max(0.0);
+                self.found_offset_y =
+                    Some((bounds.y - s_content_bounds.y - 8.0).clamp(0.0, max_scroll));
+            }
+        }
+
+        operate_on_children(self);
+
+        if entered_scroll {
+            self.active_scroll = prev_scroll;
+        }
+    }
+
+    fn finish(&self) -> operation::Outcome<Option<f32>> {
+        operation::Outcome::Some(self.found_offset_y)
+    }
+}
 
 fn clamp_char_boundary(s: &str, byte_idx: usize) -> usize {
     let mut i = byte_idx.min(s.len());
@@ -1811,8 +1879,37 @@ impl SubverseDesktop {
                         self.last_error = None;
                     }
                 }
-                UiAction::CycleAudioSpeed { audio_id } => {
-                    self.audio_player.cycle_speed(&audio_id);
+                UiAction::CycleAudioSpeed => {
+                    self.audio_player.cycle_speed();
+                }
+                UiAction::JumpToDocAnchor {
+                    scope,
+                    doc_id,
+                    anchor,
+                    target_block_idx,
+                } => {
+                    if let Some(block_idx) = target_block_idx {
+                        let scroll_id = scope.scrollable_id();
+                        let target_id = md_anchor_container_id(scope, &doc_id, block_idx);
+                        self.status_note = None;
+                        return iced::advanced::widget::operate(FindDocAnchorOffset::new(
+                            scroll_id.clone().into(),
+                            target_id.into(),
+                        ))
+                        .then(move |offset_opt| {
+                            if let Some(y) = offset_opt {
+                                scrollable::scroll_to(
+                                    scroll_id.clone(),
+                                    scrollable::AbsoluteOffset { x: 0.0, y },
+                                )
+                            } else {
+                                Task::none()
+                            }
+                        });
+                    } else {
+                        self.status_note =
+                            Some(format!("Section #{anchor} not found in document"));
+                    }
                 }
                 UiAction::CopyExternalUrl(url) => {
                     self.status_note = Some(format!(
@@ -2810,10 +2907,16 @@ impl SubverseDesktop {
         }
     }
 
-    fn ui_render_ctx<'a>(&'a self, expand_documents_inline: bool) -> UiRenderCtx<'a> {
+    fn ui_render_ctx<'a>(
+        &'a self,
+        expand_documents_inline: bool,
+        doc_scope: DocScope,
+    ) -> UiRenderCtx<'a> {
         UiRenderCtx {
             mode_overrides: &self.collection_modes,
             active_audio: self.audio_player.active_view(),
+            audio_speed: self.audio_player.playback_speed(),
+            doc_scope,
             expand_documents_inline,
             dark: self.dark_mode,
         }
@@ -3003,7 +3106,7 @@ impl SubverseDesktop {
 
         let body_area: Element<'a, Message> = if comp.split_preview {
             let preview_el: Element<'a, Message> = if let Some(ref ptree) = comp.preview_tree {
-                let ctx = self.ui_render_ctx(true);
+                let ctx = self.ui_render_ctx(true, DocScope::ComposerPreview);
                 render_ui_tree(ptree, &ctx).map(Message::UiTreeAction)
             } else {
                 text("Start typing Markdown to see live preview…")
@@ -3013,6 +3116,7 @@ impl SubverseDesktop {
             };
             let preview_pane = container(
                 scrollable(container(preview_el).padding(8).width(Length::Fill))
+                    .id(DocScope::ComposerPreview.scrollable_id())
                     .height(Length::Fill),
             )
             .padding(6)
@@ -3079,8 +3183,8 @@ impl SubverseDesktop {
                 .on_press(Message::CloseDocReader),
         );
 
-        let expanded_ctx = self.ui_render_ctx(true);
-        let compact_ctx = self.ui_render_ctx(false);
+        let expanded_ctx = self.ui_render_ctx(true, DocScope::Reader);
+        let compact_ctx = self.ui_render_ctx(false, DocScope::Reader);
         let mut body = column![render_ui_tree(&dr.tree, &expanded_ctx).map(Message::UiTreeAction)]
             .spacing(12)
             .width(Length::Fill);
@@ -3120,6 +3224,7 @@ impl SubverseDesktop {
                 header,
                 horizontal_rule(1),
                 scrollable(container(body).padding([4, 12]).width(Length::Fill))
+                    .id(DocScope::Reader.scrollable_id())
                     .height(Length::Fill),
             ]
             .spacing(10)
@@ -3136,7 +3241,7 @@ impl SubverseDesktop {
     fn view_relations_modal<'a>(&'a self, rm: &'a RelationsModalState) -> Element<'a, Message> {
         let dark = self.dark_mode;
         let p = Palette::for_theme(dark);
-        let compact_ctx = self.ui_render_ctx(false);
+        let compact_ctx = self.ui_render_ctx(false, DocScope::WeaveFeed);
 
         let header = row![
             text("💬").size(16).font(EMOJI_FONT),
@@ -4010,7 +4115,7 @@ impl SubverseDesktop {
         ]
         .align_y(Alignment::Center);
 
-        let ctx = self.ui_render_ctx(true);
+        let ctx = self.ui_render_ctx(true, DocScope::Inspector);
         let rendered = render_ui_tree(tree, &ctx).map(Message::UiTreeAction);
 
         let is_container_slot = slot_pill.is_some_and(|sp| sp.is_container);
@@ -4065,6 +4170,7 @@ impl SubverseDesktop {
 
         inspector_col = inspector_col.push(
             scrollable(container(rendered).padding([4, 6]).width(Length::Fill))
+                .id(DocScope::Inspector.scrollable_id())
                 .height(Length::Fill),
         );
 
@@ -4210,7 +4316,7 @@ impl SubverseDesktop {
             .align_y(Alignment::Center);
 
         let docs_expanded = self.expanded_doc_weaves.contains(wid);
-        let weave_ctx = self.ui_render_ctx(docs_expanded);
+        let weave_ctx = self.ui_render_ctx(docs_expanded, DocScope::WeaveFeed);
         let items_body: Element<'_, Message> = if self.weave_items.is_empty() {
             container(
                 text(if has_local_input {
@@ -4242,6 +4348,7 @@ impl SubverseDesktop {
                     })
                     .width(Length::Fill),
             )
+            .id(DocScope::WeaveFeed.scrollable_id())
             .height(Length::Fill)
             .into()
         };
@@ -5510,6 +5617,85 @@ mod tests {
                 "UI symbol {sym:?} failed to rasterize under Family::SansSerif"
             );
         }
+
+        let resolve_family_name = |raw_fs: &mut cosmic_text::FontSystem, attrs: cosmic_text::Attrs<'_>| -> String {
+            let mut buf =
+                cosmic_text::Buffer::new(raw_fs, cosmic_text::Metrics::new(14.0, 18.0));
+            buf.set_size(raw_fs, Some(400.0), Some(60.0));
+            buf.set_text(
+                raw_fs,
+                "Frequent bouts of forgetfulness",
+                attrs,
+                cosmic_text::Shaping::Advanced,
+            );
+            buf.shape_until_scroll(raw_fs, false);
+            let font_id = buf
+                .layout_runs()
+                .flat_map(|r| r.glyphs.iter())
+                .map(|g| g.font_id)
+                .next()
+                .expect("shaped glyphs");
+            raw_fs
+                .db()
+                .face(font_id)
+                .and_then(|f| f.families.first())
+                .map(|(n, _)| n.clone())
+                .unwrap_or_default()
+        };
+
+        let sans_reg = resolve_family_name(
+            raw,
+            cosmic_text::Attrs::new().family(cosmic_text::Family::SansSerif),
+        );
+        let sans_bold = resolve_family_name(
+            raw,
+            cosmic_text::Attrs::new()
+                .family(cosmic_text::Family::SansSerif)
+                .weight(cosmic_text::Weight::BOLD),
+        );
+        let sans_ital = resolve_family_name(
+            raw,
+            cosmic_text::Attrs::new()
+                .family(cosmic_text::Family::SansSerif)
+                .style(cosmic_text::Style::Italic),
+        );
+        let sans_bold_ital = resolve_family_name(
+            raw,
+            cosmic_text::Attrs::new()
+                .family(cosmic_text::Family::SansSerif)
+                .weight(cosmic_text::Weight::BOLD)
+                .style(cosmic_text::Style::Italic),
+        );
+        assert_eq!(
+            sans_reg, sans_bold,
+            "SansSerif Bold drifted to fallback {sans_bold}"
+        );
+        assert_eq!(
+            sans_reg, sans_ital,
+            "SansSerif Italic drifted to fallback {sans_ital}"
+        );
+        assert_eq!(
+            sans_reg, sans_bold_ital,
+            "SansSerif Bold+Italic drifted to fallback {sans_bold_ital}"
+        );
+        for bad in ["Comfortaa", "Source Code Pro", "DejaVu Sans", "FreeSans"] {
+            assert_ne!(sans_reg, bad, "SansSerif must not resolve to {bad}");
+        }
+
+        let mono_reg = resolve_family_name(
+            raw,
+            cosmic_text::Attrs::new().family(cosmic_text::Family::Monospace),
+        );
+        let mono_bold = resolve_family_name(
+            raw,
+            cosmic_text::Attrs::new()
+                .family(cosmic_text::Family::Monospace)
+                .weight(cosmic_text::Weight::BOLD),
+        );
+        assert_eq!(
+            mono_reg, mono_bold,
+            "Monospace Bold drifted to fallback {mono_bold}"
+        );
     }
 
     #[test]
@@ -6106,55 +6292,161 @@ mod tests {
         let mut player = AudioPlayer::new_simulated_for_test();
         assert!(!player.is_active());
         assert!(player.active_view().is_none());
+        assert!((player.playback_speed() - 1.0).abs() < 0.01);
 
-        // Start clip A
+        // Speed can be cycled even while idle and sticks across subsequent clips
+        player.cycle_speed();
+        assert!((player.playback_speed() - 1.5).abs() < 0.05);
+        player.cycle_speed();
+        assert!((player.playback_speed() - 2.0).abs() < 0.05);
+
+        // Start clip A -> inherits sticky 2.0x speed
         player
             .play_or_toggle("clip_a".to_string(), vec![1, 2, 3], 4_000)
             .unwrap();
         assert!(player.is_active());
-        assert_eq!(
-            player.active_view().as_ref().map(|v| v.audio_id.as_str()),
-            Some("clip_a")
-        );
+        let view_a = player.active_view().expect("clip_a active");
+        assert_eq!(view_a.audio_id, "clip_a");
+        assert!((view_a.speed - 2.0).abs() < 0.05);
 
-        // Starting clip B enforces strict single-player lockout (stops clip A)
+        // Starting clip B enforces strict single-player lockout and keeps sticky 2.0x speed
         player
             .play_or_toggle("clip_b".to_string(), vec![4, 5, 6], 6_000)
             .unwrap();
         let view_b = player.active_view().expect("clip_b active");
         assert_eq!(view_b.audio_id, "clip_b");
         assert!(view_b.playing);
-        assert!((view_b.speed - 1.0).abs() < 0.01);
+        assert!((view_b.speed - 2.0).abs() < 0.05);
 
-        // Speed cycles 1x -> 1.5x -> 2x -> 1x
-        player.cycle_speed("clip_b");
-        assert!((player.active_view().unwrap().speed - 1.5).abs() < 0.05);
-        player.cycle_speed("clip_b");
-        assert!((player.active_view().unwrap().speed - 2.0).abs() < 0.05);
-        player.cycle_speed("clip_b");
+        // Speed cycles live mid-playback 2x -> 1x -> 1.5x
+        player.cycle_speed();
+        assert!((player.playback_speed() - 1.0).abs() < 0.05);
         assert!((player.active_view().unwrap().speed - 1.0).abs() < 0.05);
+        player.cycle_speed();
+        assert!((player.playback_speed() - 1.5).abs() < 0.05);
+        assert!((player.active_view().unwrap().speed - 1.5).abs() < 0.05);
 
-        // Seek to 50% (3_000 ms)
+        // Seek to 50% (3_000 ms) preserves sticky speed
         player
             .seek_fraction("clip_b".to_string(), None, 6_000, 0.5)
             .unwrap();
         let after_seek = player.active_view().unwrap();
         assert_eq!(after_seek.position_ms, 3_000);
         assert!((after_seek.progress - 0.5).abs() < 0.02);
+        assert!((after_seek.speed - 1.5).abs() < 0.05);
 
-        // Advancing past EOF stops cleanly without auto-advancing to another clip
+        // Advancing past EOF stops cleanly without auto-advancing, keeping sticky speed
         player.advance_for_test(std::time::Duration::from_millis(4_000));
         assert!(!player.is_active());
         assert!(player.active_view().is_none());
+        assert!((player.playback_speed() - 1.5).abs() < 0.05);
 
-        // Starting and explicit stop
+        // Seeking into unloaded clip C inherits sticky 1.5x speed
         player
-            .play_or_toggle("clip_a".to_string(), vec![1, 2], 2_000)
+            .seek_fraction("clip_c".to_string(), Some(vec![7, 8, 9]), 2_000, 0.25)
             .unwrap();
-        assert!(player.is_active());
+        let view_c = player.active_view().expect("clip_c active");
+        assert_eq!(view_c.audio_id, "clip_c");
+        assert_eq!(view_c.position_ms, 500);
+        assert!((view_c.speed - 1.5).abs() < 0.05);
+
+        // Explicit stop preserves sticky speed
         player.stop();
         assert!(!player.is_active());
         assert!(player.active_view().is_none());
+        assert!((player.playback_speed() - 1.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn doc_anchor_jump_finds_offset_through_modal_opaque_and_scrollable() {
+        use iced::advanced::layout::Limits;
+        use iced::advanced::widget::tree::Tree;
+        use iced::Size;
+
+        let scroll_id = DocScope::Reader.scrollable_id();
+        let target_id = md_anchor_container_id(DocScope::Reader, "doc_anchor_test", 7);
+
+        let el: iced::advanced::graphics::core::Element<'_, Message, Theme, ()> = stack![
+            Space::new(400.0, 300.0),
+            opaque(
+                scrollable(
+                    self::column![
+                        Space::new(300.0, 600.0),
+                        container(Space::new(300.0, 40.0)).id(target_id.clone()),
+                        Space::new(300.0, 400.0),
+                    ]
+                    .width(Length::Fill),
+                )
+                .id(scroll_id.clone())
+                .height(Length::Fixed(300.0)),
+            ),
+        ]
+        .into();
+
+        let mut tree = Tree::new(&el);
+        let limits = Limits::new(Size::ZERO, Size::new(400.0, 300.0));
+        let layout_node = el.as_widget().layout(&mut tree, &(), &limits);
+
+        let mut op = FindDocAnchorOffset::new(scroll_id.clone().into(), target_id.into());
+        el.as_widget().operate(
+            &mut tree,
+            iced::advanced::Layout::new(&layout_node),
+            &(),
+            &mut operation::black_box(&mut op),
+        );
+
+        let offset_y = match op.finish() {
+            operation::Outcome::Some(Some(y)) => y,
+            other => panic!("expected Some(Some(y)) anchor offset, got {:?}", other),
+        };
+        assert!(
+            (offset_y - 592.0).abs() < 1.0,
+            "expected anchor offset ~592.0 (600 - 8 margin), got {offset_y}"
+        );
+
+        let mut scroll_op = operation::scrollable::scroll_to::<()>(
+            scroll_id.into(),
+            scrollable::AbsoluteOffset { x: 0.0, y: offset_y },
+        );
+        el.as_widget().operate(
+            &mut tree,
+            iced::advanced::Layout::new(&layout_node),
+            &(),
+            &mut operation::black_box(&mut scroll_op),
+        );
+
+        // Exercise JumpToDocAnchor in SubverseDesktop::update for found & missing anchors
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_anchor_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let _task_found = app.update(Message::UiTreeAction(UiAction::JumpToDocAnchor {
+                scope: DocScope::Reader,
+                doc_id: "doc_anchor_test".to_string(),
+                anchor: "org74a729c".to_string(),
+                target_block_idx: Some(7),
+            }));
+            assert_eq!(app.status_note, None);
+
+            let _task_missing = app.update(Message::UiTreeAction(UiAction::JumpToDocAnchor {
+                scope: DocScope::Reader,
+                doc_id: "doc_anchor_test".to_string(),
+                anchor: "missing-sec".to_string(),
+                target_block_idx: None,
+            }));
+            assert!(app
+                .status_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("missing-sec"));
+        });
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]

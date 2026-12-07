@@ -4,16 +4,19 @@ use crate::theme::{
 };
 use iced::font::{Style as FontStyle, Weight as FontWeight};
 use iced::mouse;
+use iced::widget::text::LineHeight;
 use iced::widget::{
     button, canvas, column, container, horizontal_rule, horizontal_space, image, rich_text, row,
     scrollable, span, Canvas,
 };
-use iced::{Alignment, Color, ContentFit, Element, Font, Length, Point, Rectangle, Size};
+use iced::{Alignment, Color, ContentFit, Element, Font, Length, Padding, Point, Rectangle, Size};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock};
-use subverse_core::{CollectionMode, MdBlock, MdLink, MdSpan, UiItemRef, UiKind, UiNode, UiTree};
+use subverse_core::{
+    CollectionMode, MdAnchor, MdBlock, MdLink, MdSpan, UiItemRef, UiKind, UiNode, UiTree,
+};
 
 #[derive(Clone)]
 struct CachedImage {
@@ -69,9 +72,46 @@ pub struct ActiveAudioView {
     pub speed: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DocScope {
+    Reader,
+    ComposerPreview,
+    Inspector,
+    WeaveFeed,
+}
+
+impl DocScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reader => "reader",
+            Self::ComposerPreview => "preview",
+            Self::Inspector => "inspector",
+            Self::WeaveFeed => "weave",
+        }
+    }
+
+    pub fn scrollable_id(self) -> scrollable::Id {
+        match self {
+            Self::Reader => scrollable::Id::new("subverse-doc-reader-scroll"),
+            Self::ComposerPreview => scrollable::Id::new("subverse-doc-preview-scroll"),
+            Self::Inspector => scrollable::Id::new("subverse-inspector-scroll"),
+            Self::WeaveFeed => scrollable::Id::new("subverse-weave-feed-scroll"),
+        }
+    }
+}
+
+pub fn md_anchor_container_id(scope: DocScope, doc_id: &str, block_idx: u32) -> container::Id {
+    container::Id::new(format!(
+        "md-anchor:{}:{doc_id}:{block_idx}",
+        scope.as_str()
+    ))
+}
+
 pub struct UiRenderCtx<'a> {
     pub mode_overrides: &'a HashMap<u32, CollectionMode>,
     pub active_audio: Option<ActiveAudioView>,
+    pub audio_speed: f32,
+    pub doc_scope: DocScope,
     pub expand_documents_inline: bool,
     pub dark: bool,
 }
@@ -127,8 +167,12 @@ pub enum UiAction {
         duration_ms: u64,
         fraction: f32,
     },
-    CycleAudioSpeed {
-        audio_id: String,
+    CycleAudioSpeed,
+    JumpToDocAnchor {
+        scope: DocScope,
+        doc_id: String,
+        anchor: String,
+        target_block_idx: Option<u32>,
     },
     CopyExternalUrl(String),
     CopyCodeBlock(String),
@@ -228,7 +272,7 @@ fn render_ui_node<'a>(
             } else {
                 active.map(|a| a.duration_ms).unwrap_or(0)
             };
-            let speed = active.map(|a| a.speed).unwrap_or(1.0);
+            let speed = active.map(|a| a.speed).unwrap_or(ctx.audio_speed);
 
             let mut card_col = column![].spacing(8).width(Length::Fill);
             if show_actions {
@@ -284,7 +328,7 @@ fn render_ui_node<'a>(
                 .spacing(10)
                 .align_y(Alignment::Center);
 
-            if active.is_some() {
+            if can_attempt_play || active.is_some() {
                 controls_row = controls_row.push(with_tooltip(
                     button(
                         text(format_speed(speed))
@@ -293,9 +337,7 @@ fn render_ui_node<'a>(
                     )
                     .padding([4, 8])
                     .style(subtle_button(dark, (speed - 1.0).abs() > 0.05, 6.0))
-                    .on_press(UiAction::CycleAudioSpeed {
-                        audio_id: audio_id.clone(),
-                    }),
+                    .on_press(UiAction::CycleAudioSpeed),
                     "Cycle playback speed (1× / 1.5× / 2×)",
                     dark,
                 ));
@@ -407,6 +449,7 @@ fn render_ui_node<'a>(
             reading_time_mins,
             hero_media_node,
             blocks,
+            anchors,
             raw_markdown: _,
             body_loaded,
         } => {
@@ -523,7 +566,7 @@ fn render_ui_node<'a>(
                         .style(chip_box(dark, 8.0)),
                     );
                 } else {
-                    card_col = card_col.push(render_md_blocks(tree, blocks, ctx));
+                    card_col = card_col.push(render_md_blocks(tree, doc_id, blocks, anchors, ctx));
                 }
             }
 
@@ -1501,55 +1544,101 @@ fn render_ui_node<'a>(
 }
 
 /// Renders structured Markdown blocks (`Document` body and Document Reader content),
-/// strictly keeping external `https://` links copy-only and external images blocked.
+/// strictly keeping external `https://` links copy-only, external images blocked,
+/// and `#anchor` links scrolling smoothly within the enclosing document container.
 pub fn render_md_blocks<'a>(
     tree: &'a UiTree,
+    doc_id: &'a str,
     blocks: &'a [MdBlock],
+    anchors: &'a [MdAnchor],
     ctx: &UiRenderCtx<'a>,
 ) -> Element<'a, UiAction> {
     let dark = ctx.dark;
     let p = Palette::for_theme(dark);
+    let anchored_indices: HashSet<usize> = anchors.iter().map(|a| a.block_index as usize).collect();
     let mut col = column![].spacing(8).width(Length::Fill);
 
-    for block in blocks {
-        match block {
+    for (block_idx, block) in blocks.iter().enumerate() {
+        let block_el: Element<'a, UiAction> = match block {
             MdBlock::Heading { level, spans } => {
                 let sz = match level {
                     1 => 22.0,
-                    2 => 18.0,
+                    2 => 18.5,
                     3 => 16.0,
                     _ => 15.0,
                 };
-                col = col.push(render_md_spans(spans, sz, true, false, &p));
+                let heading_txt = render_md_spans(
+                    spans,
+                    sz,
+                    LineHeight::Relative(1.3),
+                    true,
+                    false,
+                    &p,
+                    ctx.doc_scope,
+                    doc_id,
+                    anchors,
+                );
+                let mut h_col = column![heading_txt].spacing(4).width(Length::Fill);
                 if *level <= 2 {
-                    col = col.push(horizontal_rule(1));
+                    h_col = h_col.push(horizontal_rule(1));
                 }
+                container(h_col)
+                    .padding(Padding {
+                        top: if block_idx > 0 { 8.0 } else { 0.0 },
+                        right: 0.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill)
+                    .into()
             }
-            MdBlock::Paragraph { spans } => {
-                col = col.push(render_md_spans(spans, 14.0, false, false, &p));
-            }
-            MdBlock::Quote { lines } => {
-                col = col.push(
-                    container(render_md_spans(lines, 13.5, false, true, &p))
-                        .padding([6, 12])
-                        .width(Length::Fill)
-                        .style(chip_box(dark, 6.0)),
-                );
-            }
-            MdBlock::ListItem { bullet, spans } => {
-                col = col.push(
-                    row![
-                        text(bullet.as_str())
-                            .size(13)
-                            .font(Font::MONOSPACE)
-                            .color(p.accent),
-                        render_md_spans(spans, 14.0, false, false, &p),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Start)
-                    .width(Length::Fill),
-                );
-            }
+            MdBlock::Paragraph { spans } => render_md_spans(
+                spans,
+                14.0,
+                LineHeight::Relative(1.5),
+                false,
+                false,
+                &p,
+                ctx.doc_scope,
+                doc_id,
+                anchors,
+            ),
+            MdBlock::Quote { lines } => container(render_md_spans(
+                lines,
+                13.5,
+                LineHeight::Relative(1.5),
+                false,
+                true,
+                &p,
+                ctx.doc_scope,
+                doc_id,
+                anchors,
+            ))
+            .padding([6, 12])
+            .width(Length::Fill)
+            .style(chip_box(dark, 6.0))
+            .into(),
+            MdBlock::ListItem { bullet, spans } => row![
+                text(bullet.as_str())
+                    .size(13)
+                    .font(Font::MONOSPACE)
+                    .color(p.accent),
+                render_md_spans(
+                    spans,
+                    14.0,
+                    LineHeight::Relative(1.5),
+                    false,
+                    false,
+                    &p,
+                    ctx.doc_scope,
+                    doc_id,
+                    anchors,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Start)
+            .width(Length::Fill)
+            .into(),
             MdBlock::CodeBlock { lang, code } => {
                 let lang_lbl = lang.as_deref().filter(|s| !s.is_empty()).unwrap_or("code");
                 let code_header = row![
@@ -1564,22 +1653,21 @@ pub fn render_md_blocks<'a>(
                         .on_press(UiAction::CopyCodeBlock(code.clone())),
                 ]
                 .align_y(Alignment::Center);
-                col = col.push(
-                    container(
-                        column![
-                            code_header,
-                            text(code.as_str())
-                                .size(12.5)
-                                .font(Font::MONOSPACE)
-                                .color(p.text_primary),
-                        ]
-                        .spacing(6)
-                        .width(Length::Fill),
-                    )
-                    .padding(10)
-                    .width(Length::Fill)
-                    .style(chip_box(dark, 8.0)),
-                );
+                container(
+                    column![
+                        code_header,
+                        text(code.as_str())
+                            .size(12.5)
+                            .font(Font::MONOSPACE)
+                            .color(p.text_primary),
+                    ]
+                    .spacing(6)
+                    .width(Length::Fill),
+                )
+                .padding(10)
+                .width(Length::Fill)
+                .style(chip_box(dark, 8.0))
+                .into()
             }
             MdBlock::EmbeddedMedia {
                 ref_id,
@@ -1609,7 +1697,7 @@ pub fn render_md_blocks<'a>(
                 if !caption.trim().is_empty() {
                     embed_col = embed_col.push(text(caption.as_str()).size(11).color(p.text_muted));
                 }
-                col = col.push(embed_col);
+                embed_col.into()
             }
             MdBlock::ExternalImageBlocked { alt, url } => {
                 let desc = if alt.trim().is_empty() {
@@ -1617,28 +1705,39 @@ pub fn render_md_blocks<'a>(
                 } else {
                     format!("External image blocked (no remote HTTP fetch): {alt}")
                 };
-                col = col.push(
-                    container(
-                        row![
-                            text("🛡️").size(14).font(EMOJI_FONT),
-                            text(desc).size(12).color(p.warn).width(Length::Fill),
-                            button(text("📋 Copy URL").size(11))
-                                .padding([2, 8])
-                                .style(subtle_button(dark, false, 5.0))
-                                .on_press(UiAction::CopyExternalUrl(url.clone())),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([8, 10])
-                    .width(Length::Fill)
-                    .style(chip_box(dark, 8.0)),
-                );
+                container(
+                    row![
+                        text("🛡️").size(14).font(EMOJI_FONT),
+                        text(desc).size(12).color(p.warn).width(Length::Fill),
+                        button(text("📋 Copy URL").size(11))
+                            .padding([2, 8])
+                            .style(subtle_button(dark, false, 5.0))
+                            .on_press(UiAction::CopyExternalUrl(url.clone())),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 10])
+                .width(Length::Fill)
+                .style(chip_box(dark, 8.0))
+                .into()
             }
-            MdBlock::Rule => {
-                col = col.push(horizontal_rule(1));
-            }
-        }
+            MdBlock::Rule => horizontal_rule(1).into(),
+        };
+
+        let wrapped = if anchored_indices.contains(&block_idx) {
+            container(block_el)
+                .id(md_anchor_container_id(
+                    ctx.doc_scope,
+                    doc_id,
+                    block_idx as u32,
+                ))
+                .width(Length::Fill)
+                .into()
+        } else {
+            block_el
+        };
+        col = col.push(wrapped);
     }
 
     col.into()
@@ -1686,7 +1785,7 @@ fn md_span_to_iced<'a>(
     };
 
     let (display_text, color, underline) = match &s.link {
-        Some(MdLink::SubverseCitation { .. }) => {
+        Some(MdLink::SubverseCitation { .. }) | Some(MdLink::InternalAnchor { .. }) => {
             (Cow::Borrowed(s.text.as_str()), Some(p.accent), true)
         }
         Some(MdLink::ExternalCopyOnly { .. }) => {
@@ -1718,12 +1817,17 @@ fn md_span_to_iced<'a>(
     sp
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_md_spans<'a>(
     spans: &'a [MdSpan],
     size_px: f32,
+    line_height: LineHeight,
     force_bold: bool,
     force_italic: bool,
     p: &Palette,
+    scope: DocScope,
+    doc_id: &'a str,
+    anchors: &'a [MdAnchor],
 ) -> Element<'a, UiAction> {
     if spans.is_empty() {
         return text("").size(size_px).into();
@@ -1734,10 +1838,11 @@ fn render_md_spans<'a>(
         .collect();
     let rich_el: Element<'a, MdLink> = rich_text(iced_spans)
         .size(size_px)
+        .line_height(line_height)
         .color(p.text_primary)
         .width(Length::Fill)
         .into();
-    rich_el.map(|lnk| match lnk {
+    rich_el.map(move |lnk| match lnk {
         MdLink::SubverseCitation {
             target_id,
             item_handle,
@@ -1745,6 +1850,12 @@ fn render_md_spans<'a>(
         } => UiAction::OpenCitation {
             target_id,
             item_handle,
+        },
+        MdLink::InternalAnchor { anchor } => UiAction::JumpToDocAnchor {
+            scope,
+            doc_id: doc_id.to_string(),
+            target_block_idx: subverse_core::markdown_doc::resolve_md_anchor(anchors, &anchor),
+            anchor,
         },
         MdLink::ExternalCopyOnly { url } => UiAction::CopyExternalUrl(url),
     })
