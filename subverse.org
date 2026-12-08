@@ -52,6 +52,9 @@ level, it creates a foundation for genuine, efficient, and trustworthy
 online interaction.
 
 Subverse is communication software that serves you.
+** Documentation & Usage
++ [[file:USAGE.md][USAGE.md]] :: Practical CLI, Desktop, =kcats= workspace words, dataset republishing, and server deployment guide.
++ [[file:republishing.org][republishing.org]] :: Architecture and design for republishing external datasets and =BlobStore=.
 * Overview
 ** Goals
 + Users communicate with privacy and trust

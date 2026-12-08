@@ -1,0 +1,336 @@
+# Subverse Usage Guide
+
+Practical guide to building and running the Subverse headless CLI (`subverse`), using Subverse `kcats` workspace and `BlobStore` words, republishing and consuming external datasets (`Wikidata`, `Project Gutenberg`), using Desktop card actions, and deploying to `jweiss@server`.
+
+For protocol architecture and dataset design notes, see [republishing.org](republishing.org).
+
+---
+
+## 1. Prerequisites & Building Locally
+
+### Companion Checkouts & Assets
+`subverse_core/Cargo.toml` and `connectors/Cargo.toml` expect the following local paths (relative paths resolve cleanly across machines):
+
+| Component | Local Path | Notes |
+| --- | --- | --- |
+| `kcats` & `cache` crates | `../../kcats` (`/home/v/workspace/kcats`) | `blob-store-and-parse-diffs` branch |
+| `graph_store` crate | `/home/jweiss/workspace/graph_node/graph_store` | On `jweiss@server` (`server` branch), rewritten to `../../kcats/vendor/graph_store` |
+| Core JSON schemas | `/home/jweiss/workspace/graph_node/schemas` | Falls back to `android/app/src/main/assets/schemas` or `$SUBVERSE_SCHEMAS_DIR` |
+| Compiled `kcats` stdlib cache | `~/.local/share/kcats/cache` | Built/updated by `kcats`'s `build.rs`; override via `KCATS_CACHE` |
+
+### Local Rust Toolchain
+On this workstation, the system `rustc` is older than the crate toolchain under `/home/v/.cargo/bin`. Prefix local `cargo` commands with:
+
+```bash
+export RUSTUP_HOME="/home/v/.rustup" CARGO_HOME="/home/v/.cargo" PATH="/home/v/.cargo/bin:${PATH}"
+```
+
+### Build Commands
+- **Build headless `subverse` CLI (with `connectors` enabled by default):**
+  ```bash
+  cargo build --manifest-path headless/Cargo.toml
+  # Release binary:
+  cargo build --release --manifest-path headless/Cargo.toml
+  ```
+- **Run Desktop GUI:**
+  ```bash
+  ./scripts/run_desktop.sh
+  ```
+- **Run local libp2p Relay v2 + Kademlia Hub (defaults to port `41017`):**
+  ```bash
+  ./scripts/run_relay_hub.sh
+  ```
+
+---
+
+## 2. Headless `subverse` CLI (`headless/`)
+
+`headless/src/main.rs` compiles to the general-purpose `subverse` binary. It boots a persistent `SubverseNode` with `subverse_core` workspace axioms and optional `subverse_connectors` registered, then executes arbitrary `kcats` programs or keeps P2P replication running as a daemon.
+
+### CLI Flags
+```text
+subverse [OPTIONS] [SCRIPT]
+```
+
+| Flag | Value | Description |
+| --- | --- | --- |
+| `--data-dir` | `<PATH>` | Directory for `subverse.db`, `keystore.json`, `subverse.lock`, and `blobs/` |
+| `--schemas-dir` | `<PATH>` | Directory containing `graph_node` core JSON schemas |
+| `--cache-dir` | `<PATH>` | Directory containing compiled `kcats` stdlib cache |
+| `--name` | `<NAME>` | Human-readable device name published in local identity metadata |
+| `--listen` | `<MULTIADDR>` | `libp2p` listen multiaddr (repeatable, e.g. `/ip4/0.0.0.0/tcp/0`) |
+| `--relay` | `<MULTIADDR>` | `libp2p` circuit relay multiaddr (repeatable) |
+| `--no-default-relay` | — | Disable built-in default community relay (`/dns6/home.jweiss.com/tcp/41017`) |
+| `--no-mdns` | — | Disable local mDNS peer discovery |
+| `--daemon` | — | Stay alive after startup `-p`/`-f`/invite printing until `SIGINT` or `SIGTERM` |
+| `--print-invite` | — | Print `Root Address`, `Peer ID`, `Listen` addrs, and `QR Invite` payload (writes to `stderr` when paired with `-p`, `-f`, `-i`, or piped stdin so `stdout` stays clean EDN) |
+| `--auto-accept-invites` | — | Automatically confirm scanned QR introductions and incoming peer introductions |
+| `-p`, `--program` | `<CODE>` | Evaluate inline `kcats` program and print stack items |
+| `-f`, `--file` | `<PATH>` | Evaluate a `.kcats` script file and print stack items (same as positional `[SCRIPT]`) |
+| `-r`, `--repl` | — | Start interactive line-oriented REPL (`subverse> `) |
+| `-i`, `--interactive` | — | Length-prefixed framing mode (`<len>\n<utf8>`) compatible with `kcats -i` |
+
+### Environment Variables
+
+| Variable | Default / Effect |
+| --- | --- |
+| `SUBVERSE_DATA_DIR` | Fallback `--data-dir` (before OS local data dir `org.skyrod.subverse` and `.subverse`) |
+| `SUBVERSE_SCHEMAS_DIR` / `SUBVERSE_SCHEMAS` | Override schema JSON directory lookup |
+| `KCATS_CACHE` | Override compiled `kcats` stdlib cache directory (`~/.local/share/kcats/cache`) |
+| `SUBVERSE_DEVICE_NAME` | Fallback device name (`<hostname> (Headless)`) |
+| `SUBVERSE_NO_DEFAULT_RELAY` | Disable built-in `/dns6/home.jweiss.com/tcp/41017` relay inside `subverse_core` when set |
+| `SUBVERSE_NO_SPAWN` | Prevent `book-open` / `[📖 Open]` from launching the OS external viewer (still exports and returns the file path) |
+
+### Data Directory & Process Locking
+On startup, `subverse` opens `<data_dir>/subverse.lock` with a non-blocking exclusive `flock(LOCK_EX | LOCK_NB)`. A second concurrent process pointing at the same `--data-dir` fails immediately with exit code `1`:
+```text
+Another subverse process is already running on /tmp/pub (/tmp/pub/subverse.lock is locked)
+```
+Keys are stored in `<data_dir>/keystore.json` with `0600` permissions on Unix and automatically reused across restarts.
+
+### CLI Examples
+
+#### One-shot `-p` evaluation
+```bash
+subverse --data-dir /tmp/subverse_demo --no-mdns --no-default-relay -p '1 2 +'
+```
+Output:
+```text
+3
+```
+
+Check persisted identity & address:
+```bash
+subverse --data-dir /tmp/subverse_demo -p 'identity first [address name] 🔍'
+```
+Output (example):
+```text
+[[address "<ROOT_ADDRESS>"] [name "blinky (Headless)"]]
+```
+
+#### Stdin / File Script Execution
+```bash
+printf '10 20 +' | subverse --data-dir /tmp/subverse_demo --no-mdns --no-default-relay
+# Output: 30
+
+subverse --data-dir /tmp/subverse_demo script.kcats
+```
+
+#### Length-Prefixed Interactive Mode (`-i`)
+Each request and response uses `<byte_length>\n<utf8_payload>`:
+```bash
+python3 -c '
+import subprocess
+p = subprocess.Popen(
+    ["subverse", "--data-dir", "/tmp/subverse_demo", "--no-mdns", "--no-default-relay", "-i"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE
+)
+req = b"\"hello\" 📏"
+p.stdin.write(f"{len(req)}\n".encode() + req)
+p.stdin.flush()
+n = int(p.stdout.readline().decode().strip())
+print("Reply:", p.stdout.read(n).decode())
+p.stdin.close(); p.wait()
+'
+```
+Output:
+```text
+Reply: 5
+```
+
+#### Persistent Bot / Publisher Daemon
+```bash
+subverse \
+  --data-dir ~/.local/share/subverse_pub \
+  --name "My Publisher" \
+  --listen /ip4/0.0.0.0/tcp/0 \
+  --listen /ip6/::/tcp/0 \
+  --print-invite \
+  --auto-accept-invites \
+  --daemon \
+  -f /path/to/startup.kcats
+```
+> **Timing note (`sleep`)**: `kcats`'s `sleep` word expects **milliseconds**, not seconds (e.g., `2500 sleep` waits 2.5 seconds; `25 sleep` is 25 ms). Always wrap headless test commands in `timeout`.
+
+---
+
+## 3. Subverse `kcats` Workspace & `BlobStore` Words
+
+All stacks below follow `kcats` ToS-first `[spec [[in1 in2 ...] [out1 ...]]]` ordering (`in1` is Top-of-Stack). Full definitions live in [subverse.kcats](subverse_core/src/subverse.kcats) and [lib.rs](subverse_core/src/lib.rs).
+
+### Workspace, Identity, Stream & Weave Words
+
+| Word | Stack Effect | Description |
+| --- | --- | --- |
+| `local-peer` | `( -- peer )` | Returns this node's active `libp2p` `Peer` association |
+| `peers` | `( -- list )` | Lists connected `PeerId` strings |
+| `identity` / `identities` | `( -- list )` | Queries own or trusted `SubverseIdentity` nodes |
+| `contacts` / `photos` / `schemas` | `( -- list )` | Queries trusted `Person`, `Image`, or `NodeType` records |
+| `trusted` | `( -- list )` | Pushes `[trusted-scope ...]` constraint for `graph-query` |
+| `ensure-stream` | `( spec -- pipe )` | Idempotently opens/resumes a keyed stream (`role` string or `[[key ...] [encrypted ...] [batch-size ...] [skip-unchanged ...] [share ✅] [title "..."]]`) |
+| `public-stream` | `( -- pipe )` | Opens/resumes this device's unencrypted public profile stream and publishes its slot key to DHT |
+| `new-stream` | `( meta -- pipe )` | Opens an append-only stream with `meta` string or `[type StreamMeta]` item #1 |
+| `stream-cap` | `( stream -- assoc )` | Extracts a shareable `[type Stream]` read capability from a pipe or stream ID (strips `[secret]`, and strips `[key]` if unencrypted) |
+| `follow` | `( target -- assoc )` | Follows a root address (or `[type Stream]` capability), records trust, and syncs root & public profile streams |
+| `weaves-db` | `( -- list )` | Lists persisted `[type Weave]` specs from trusted streams |
+| `new-weave` | `( spec -- wid )` | Registers and launches a live `[type Weave]` worker |
+| `view-stream` | `( pipe -- wid )` | Creates a live Weave displaying non-metadata items from a stream/pipe |
+| `send-to` | `( payload target -- )` | Sends payload to a target weave ID/title or group room |
+| `weave-items` | `( wid -- list )` | Returns display items currently emitted by a running weave |
+| `weave-pipe` | `( wid -- pipe )` | Returns the interactive `local-input` pipe for a weave |
+| `book-open` (`open-book`, `open-external`) | `( target -- path )` | Syncs the CAS `Blob` for a `Book`/`File`/`Blob` or node ID, hardlinks/exports a read-only file, opens the OS viewer (unless `SUBVERSE_NO_SPAWN` is set), and returns its path |
+| `bg` / `jobs` / `stop` | `( item name -- )` / `( -- list )` / `( name -- bool )` | Launches, inspects, and stops background `kcats` tasks |
+| `notify-when` / `reset-notify` / `notify-policy` | `( prog wid -- bool )` / ... | Configures per-weave `kcats` notification predicates |
+
+### `BlobStore` & Diff/Materialization Words (`kcats`)
+- **Blobs**:
+  - `blob-put` `( opts source -- blob )`: chunks bytes or a file path into CAS (`[encrypted 🔳]` for public blobs, `[chunk_size 65536]` or `262144`)
+  - `blob-info` `( blob -- status )`: returns `present_chunks`, `chunk_count`, `complete`, `has_key`
+  - `blob-share` `( blob peer -- bool )`: announces `merkle_root` on Kademlia DHT
+  - `blob-sync` `( blob peer -- status )` / `blob-get` `( blob peer -- bytes )`: downloads and RFC-6962-verifies all chunks
+  - `blob-slice` `( len offset blob peer -- bytes )`: range-verified partial read (fetches only overlapping chunks)
+  - `blob-file` `( blob peer -- path )`: syncs & exports read-only file path (zero-copy hardlink when unencrypted)
+- **Diffs / Materialization** (`src/kcats/stdlib/generators.kcats`): `diff-assoc`, `diff-step`, `diff-stream`, `materialize-step`.
+
+### Sandboxed `[type Weave]` Execution
+Published/shared `[type Weave]` records remain inert data until explicitly launched by `new-weave` (or **`[▶ Run Weave]`** in Desktop). Once launched, their `program` evaluates under `weave_dict` ([lib.rs](subverse_core/src/lib.rs)), which permits read queries (`graph-query`, `cypher`, `graph-fts`), `graph-watch`, `stream-sync`/`stream-follow` on shard handles, `blob-slice`/`blob-get`/`blob-sync`, and `local-peer`, while stripping `file-in`, `file-out`, `socket`, `book-open`, `my-dh`, `vault`, `dht-put`/`dht-get`, `graph-node`/`cypher-write`, `new-weave`, and `follow`.
+
+---
+
+## 4. Republishing & Consuming External Datasets (`connectors/`)
+
+`connectors/src/connectors.kcats` combines bounded streaming Rust reader pipes (`wikidata-records`, `gutenberg-records`) with pure-`kcats` 4-worker parallel shard ingestion (`ingest-dataset-records`), catalog sealing (`seal-dataset-catalog`), and self-contained interactive `[type Weave]` definitions (`wikidata-weave`, `gutenberg-weave`). Publishers do **not** run any special connector service; consumers do **not** even need `connectors/` compiled in.
+
+### Publishing Wikidata (`publish-wikidata`)
+Options association accepted by `publish-wikidata` (and `wikidata-records`):
+- `[path "<dump>"]` (**required**): `.json.bz2` (multi-stream supported via `MultiBzDecoder`), `.json.gz`, or `.json` Wikidata entity dump (filters to items with an `enwiki` sitelink and emits `Q`-buckets + `EntityIndex` 2-char SHA-256 prefix shards).
+- `[abstracts-path "<xml.gz>"]` (optional): English Wikipedia `enwiki-*-abstract.xml.gz` leads attached as `abstract_text`.
+- `[entity-buckets N]` (optional, default `1024`) and `[prefix-shards N]` (optional, default `256`).
+- `[limit N]` (optional, max entities in `wikidata-records` / `gutenberg-records`), plus optional weave overrides `[id "..."]`, `[title "..."]`, `[icon "..."]`.
+
+### Publishing Project Gutenberg (`publish-gutenberg`)
+Options association accepted by `publish-gutenberg` (and `gutenberg-records`):
+- `[path "<rdf>"]` (**required**): path to `rdf-files.tar.bz2` or an extracted RDF directory.
+- `[epubs-dir "<dir>"]` (optional): local EPUB mirror directory. `resolve_epub_path` searches `<dir>/pg{id}.epub`, `<dir>/{id}/pg{id}.epub`, `<dir>/cache/epub/{id}/pg{id}.epub`, `<dir>/1/3/4/1342/pg1342.epub` (nested Gutenberg digit tree for multi-digit IDs), and `-images.epub` variants, chunking matching EPUBs via `blob-put` (`262144` bytes, `[encrypted 🔳]`), `has_blob` edges, and `blob-share`.
+- `[book-buckets N]` (optional, default `64`) and `[prefix-shards N]` (optional, default `64`).
+
+All publisher streams use `[batch-size 256] [skip-unchanged ✅]`, so re-running `publish-wikidata` or `publish-gutenberg` on the same dump skips unchanged records without duplicating chunks.
+
+### Publisher Script Example (`publish.kcats`)
+```kcats
+;; Wait 2.5s so relay reservation & peer mesh stabilize before DHT announcements
+2500 sleep
+[[path "/data/wikidata-latest-all.json.bz2"]
+ [abstracts-path "/data/enwiki-latest-abstract.xml.gz"]
+ [entity-buckets 1024]
+ [prefix-shards 256]] publish-wikidata 🗑️
+[[path "/data/rdf-files.tar.bz2"]
+ [epubs-dir "/data/gutenberg_epubs"]
+ [book-buckets 64]
+ [prefix-shards 64]] publish-gutenberg 🗑️
+1500 sleep
+local-peer peer-peers 📏 string "SERVER_PUBLISH_READY peers=" 🔀 🔗
+```
+Run as a continuous daemon:
+```bash
+subverse \
+  --data-dir ~/.local/share/subverse_pub \
+  --name "Dataset Publisher" \
+  --listen /ip4/0.0.0.0/tcp/0 \
+  --listen /ip6/::/tcp/0 \
+  --print-invite \
+  --daemon \
+  -f publish.kcats
+```
+Expected stdout/stderr output:
+```text
+Root Address: <PUBLISHER_ROOT_ADDRESS>
+Peer ID: <PEER_ID>
+Listen: ...
+"SERVER_PUBLISH_READY peers=4"
+```
+Record `<PUBLISHER_ROOT_ADDRESS>` for consumers.
+
+### Consuming Datasets
+
+#### A. Desktop UI Workflow
+1. Launch Desktop: `./scripts/run_desktop.sh`.
+2. In the workspace evaluator, run `"<PUBLISHER_ROOT_ADDRESS>" follow`.
+3. Inspect the synced Weaves card list (`weaves-db`):
+   - Cards carrying an inert `[type Weave]` display **`[▶ Run Weave]`** (`UiAction::RunWeaveHandle`). Clicking it validates and launches the Weave under `weave_dict`, switching the button to **`[Open Weave]`** (`UiAction::OpenRunningWeave`).
+   - Open the Wikidata or Project Gutenberg Weave and enter a query (e.g., `"Douglas Adams"`, `"Q170583"`, or `"Pride and Prejudice"`). The Weave syncs **only** the single matched prefix/bucket shard on demand.
+   - Any card backed by a `Blob` or `Book` attachment renders **`[📖 Open]`** (`UiAction::OpenExternalHandle`), which runs `book-open` to download verified chunks, export a read-only hardlink under `<data_dir>/blobs/exports/`, and open the OS viewer.
+
+#### B. Headless CLI Consumer Workflow (`consume.kcats`)
+```kcats
+2500 sleep
+"<PUBLISHER_ROOT_ADDRESS>" follow 🗑️
+1500 sleep
+weaves-db [new-weave] 🚜 ▶️ 🗑️
+1000 sleep
+"weave_wikidata" "Douglas Adams" send-to
+"weave_wikidata" "Q170583" send-to
+"weave_gutenberg" "Pride and Prejudice" send-to
+10000 sleep
+"weave_wikidata" weave-items
+local-peer "weave_gutenberg" weave-items first 300000 4096 blob-slice 📏
+"weave_gutenberg" weave-items first book-open
+```
+Run locally:
+```bash
+SUBVERSE_NO_SPAWN=1 timeout 60s ./headless/target/debug/subverse \
+  --data-dir /tmp/subverse_consumer \
+  -f consume.kcats
+```
+Expected stack output (ToS first):
+```text
+"/tmp/subverse_consumer/blobs/exports/<hash>.epub" 4096 [[[abstract_text "Douglas Noel Adams was an English author..."] ... [id "wikidata:Q42"] [name "Douglas Adams"] ...] [[description "1813 novel by Jane Austen"] [gutenberg_ebook_id "1342"] [id "wikidata:Q170583"] ... [same_entity_as ["pg:ebook:1342"]] ...]]
+```
+Notice unqueried Wikidata buckets (e.g. `Q4361`) stay unsynced (`0` rows in `subverse.db`), and `blob-slice` downloads only the single 256 KiB Merkle chunk covering offset `300000..304096` before `book-open` fetches the remaining chunks and exports the verified EPUB.
+
+---
+
+## 5. Helper Scripts & Server Deployment (`jweiss@server`)
+
+### Local Scripts (`scripts/`)
+- [`scripts/run_desktop.sh`](scripts/run_desktop.sh): exports `/home/v/.rustup` + `/home/v/.cargo/bin` if present and runs `cargo run "$@"` in `desktop/` (supports `--build-only`).
+- [`scripts/run_relay_hub.sh`](scripts/run_relay_hub.sh): starts a local `kcats` libp2p Relay v2 + Kademlia server on port `41017` (`SUBVERSE_RELAY_PORT`, `SUBVERSE_HUB_DB`) and auto-configures `adb reverse tcp:41017` for USB-connected Android devices.
+- [`scripts/sync_android.sh`](scripts/sync_android.sh): builds Kotlin UniFFI bindings, Android native libraries, `kcats` stdlib cache, and JSON schemas into `android/app`.
+
+### Deploying Updates to `jweiss@server`
+On `jweiss@server` (`home.jweiss.com`, Fedora 43, system `rustc`), `~/workspace/kcats` and `~/workspace/subverse` track local `server` branches tailored for the server's directory layout (`./vendor/graph_store` / `../../kcats/vendor/graph_store`, `.cargo/config.toml` removed so system `gcc`/`cc` is used instead of workstation `clang`+`lld`), and systemd user unit `subverse-relay.service` runs `/home/jweiss/workspace/kcats/target/release/kcats` on port `41017`.
+
+1. **Sync `graph_store` and push `kcats` (`blob-store-and-parse-diffs`):**
+   ```bash
+   rsync -av --delete --exclude target /home/jweiss/workspace/graph_node/graph_store/ jweiss@server:/home/jweiss/workspace/kcats/vendor/graph_store/
+   git -C /home/v/workspace/kcats push server blob-store-and-parse-diffs
+   ```
+2. **Push `subverse` (`dataset-republishing`) & sync JSON schemas:**
+   ```bash
+   git -C /home/v/workspace/subverse_republish push server dataset-republishing
+   rsync -av --delete --exclude '.~' /home/jweiss/workspace/graph_node/schemas/ jweiss@server:/home/jweiss/workspace/subverse/android/app/src/main/assets/schemas/
+   ```
+3. **Rebuild on `jweiss@server` and restart `subverse-relay.service`:**
+   ```bash
+   ssh jweiss@server '
+     set -euo pipefail
+     cd ~/workspace/kcats
+     git checkout -f -B server blob-store-and-parse-diffs
+     sed -i '\''s|path = "/home/jweiss/workspace/graph_node/graph_store"|path = "./vendor/graph_store"|'\'' Cargo.toml
+     git commit -am "server: point graph_store path to ./vendor/graph_store"
+     cargo build --release
+     systemctl --user restart subverse-relay.service
+     systemctl --user is-active subverse-relay.service
+
+     cd ~/workspace/subverse
+     git checkout -f -B server dataset-republishing
+     git rm -f .cargo/config.toml
+     sed -i '\''s|path = "/home/jweiss/workspace/graph_node/graph_store"|path = "../../kcats/vendor/graph_store"|'\'' subverse_core/Cargo.toml connectors/Cargo.toml
+     git commit -am "server: point graph_store path to ../../kcats/vendor/graph_store and use default system linker"
+     cargo build --release --manifest-path headless/Cargo.toml
+   '
+   ```
+4. **Verify tests on `jweiss@server`:**
+   ```bash
+   ssh jweiss@server 'cd ~/workspace/subverse && cargo test --manifest-path headless/Cargo.toml && cargo test --manifest-path connectors/Cargo.toml'
+   ```
