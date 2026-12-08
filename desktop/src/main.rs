@@ -4230,8 +4230,14 @@ impl SubverseDesktop {
                 } else {
                     for w in visible_weaves {
                         let selected = self.active_weave_id.as_ref() == Some(&w.weave_id);
+                        let avatar_el: Element<'_, Message> =
+                            if let Some(ref peer_root) = w.peer_root_address {
+                                visual_hash::visual_hash_avatar(peer_root, 20.0)
+                            } else {
+                                text(w.avatar_glyph.as_str()).size(16).font(EMOJI_FONT).into()
+                            };
                         let mut title_row = row![
-                            text(w.avatar_glyph.as_str()).size(16).font(EMOJI_FONT),
+                            avatar_el,
                             text(w.title.as_str()).size(13),
                         ]
                         .spacing(6)
@@ -4284,8 +4290,17 @@ impl SubverseDesktop {
                         if self.show_hidden_weaves {
                             for hw in hidden_weaves {
                                 let selected = self.active_weave_id.as_ref() == Some(&hw.weave_id);
+                                let h_avatar_el: Element<'_, Message> =
+                                    if let Some(ref peer_root) = hw.peer_root_address {
+                                        visual_hash::visual_hash_avatar(peer_root, 18.0)
+                                    } else {
+                                        text(hw.avatar_glyph.as_str())
+                                            .size(14)
+                                            .font(EMOJI_FONT)
+                                            .into()
+                                    };
                                 let mut htitle = row![
-                                    text(hw.avatar_glyph.as_str()).size(14).font(EMOJI_FONT),
+                                    h_avatar_el,
                                     text(hw.title.as_str()).size(12).color(p.text_primary),
                                 ]
                                 .spacing(6)
@@ -4680,11 +4695,23 @@ impl SubverseDesktop {
 
         let summary_opt = self.weaves.iter().find(|w| w.weave_id == wid);
         let title_el: Element<'_, Message> = if let Some(w) = summary_opt {
+            let header_avatar: Element<'_, Message> =
+                if let Some(ref peer_root) = w.peer_root_address {
+                    visual_hash::visual_hash_badge(
+                        peer_root,
+                        &format!("{} Root ID", w.title),
+                        26.0,
+                        dark,
+                        Message::IdBadge,
+                    )
+                } else {
+                    text(w.avatar_glyph.as_str()).size(17).font(EMOJI_FONT).into()
+                };
             row![
-                text(w.avatar_glyph.as_str()).size(17).font(EMOJI_FONT),
+                header_avatar,
                 text(w.title.as_str()).size(15).color(p.text_primary),
             ]
-            .spacing(6)
+            .spacing(8)
             .align_y(Alignment::Center)
             .into()
         } else {

@@ -364,13 +364,28 @@ fun UiNodeView(
                         modifier = Modifier.padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        if (!k.isOwn && k.authorName.isNotBlank()) {
-                            Text(
-                                text = k.authorName,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                        val hasAuthorBadge = !k.isOwn && k.authorId.isNotBlank() && k.authorId != "anon"
+                        if (hasAuthorBadge || (!k.isOwn && k.authorName.isNotBlank())) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (hasAuthorBadge) {
+                                    VisualHashBadge(
+                                        rootId = k.authorId,
+                                        label = "${k.authorName.ifBlank { "Author" }} Root ID",
+                                        size = 18.dp
+                                    )
+                                }
+                                if (k.authorName.isNotBlank()) {
+                                    Text(
+                                        text = k.authorName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
                         }
                         val contentIdx = k.contentNode.toInt()
                         if (contentIdx in tree.nodes.indices) {
@@ -950,12 +965,27 @@ fun UiNodeView(
                                 k.publishedAtDisplay.takeIf { it.isNotBlank() },
                                 "${k.readingTimeMins} min read".takeIf { k.readingTimeMins > 0u }
                             ).joinToString(" • ")
-                            if (meta.isNotEmpty()) {
-                                Text(
-                                    text = meta,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                            val hasAuthorBadge = k.authorId.isNotBlank() && k.authorId != "anon"
+                            if (hasAuthorBadge || meta.isNotEmpty()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (hasAuthorBadge) {
+                                        VisualHashBadge(
+                                            rootId = k.authorId,
+                                            label = "${k.authorName.ifBlank { "Author" }} Root ID",
+                                            size = 18.dp
+                                        )
+                                    }
+                                    if (meta.isNotEmpty()) {
+                                        Text(
+                                            text = meta,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
                             }
                         }
                         node.itemHandle?.let { handle ->

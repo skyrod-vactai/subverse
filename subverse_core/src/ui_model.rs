@@ -425,6 +425,7 @@ pub struct WeaveSummary {
     pub weave_id: String,
     pub title: String,
     pub avatar_glyph: String,
+    pub peer_root_address: Option<String>,
     pub has_local_input: bool,
     pub is_anonymous: bool,
     pub provenance: String,

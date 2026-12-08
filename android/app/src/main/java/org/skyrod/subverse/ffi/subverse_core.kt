@@ -5799,6 +5799,7 @@ data class WeaveSummary (
     var `weaveId`: kotlin.String, 
     var `title`: kotlin.String, 
     var `avatarGlyph`: kotlin.String, 
+    var `peerRootAddress`: kotlin.String?, 
     var `hasLocalInput`: kotlin.Boolean, 
     var `isAnonymous`: kotlin.Boolean, 
     var `provenance`: kotlin.String, 
@@ -5829,6 +5830,7 @@ public object FfiConverterTypeWeaveSummary: FfiConverterRustBuffer<WeaveSummary>
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterString.read(buf),
@@ -5852,6 +5854,7 @@ public object FfiConverterTypeWeaveSummary: FfiConverterRustBuffer<WeaveSummary>
             FfiConverterString.allocationSize(value.`weaveId`) +
             FfiConverterString.allocationSize(value.`title`) +
             FfiConverterString.allocationSize(value.`avatarGlyph`) +
+            FfiConverterOptionalString.allocationSize(value.`peerRootAddress`) +
             FfiConverterBoolean.allocationSize(value.`hasLocalInput`) +
             FfiConverterBoolean.allocationSize(value.`isAnonymous`) +
             FfiConverterString.allocationSize(value.`provenance`) +
@@ -5874,6 +5877,7 @@ public object FfiConverterTypeWeaveSummary: FfiConverterRustBuffer<WeaveSummary>
             FfiConverterString.write(value.`weaveId`, buf)
             FfiConverterString.write(value.`title`, buf)
             FfiConverterString.write(value.`avatarGlyph`, buf)
+            FfiConverterOptionalString.write(value.`peerRootAddress`, buf)
             FfiConverterBoolean.write(value.`hasLocalInput`, buf)
             FfiConverterBoolean.write(value.`isAnonymous`, buf)
             FfiConverterString.write(value.`provenance`, buf)

@@ -518,7 +518,8 @@ fun VisualHashBadge(
     rootId: String,
     label: String,
     size: Dp,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onClickOverride: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -530,7 +531,13 @@ fun VisualHashBadge(
         modifier = modifier
             .clip(CircleShape)
             .combinedClickable(
-                onClick = { copyIdToClipboard(context, label, rootId) },
+                onClick = {
+                    if (onClickOverride != null) {
+                        onClickOverride()
+                    } else {
+                        copyIdToClipboard(context, label, rootId)
+                    }
+                },
                 onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     showPeek = true

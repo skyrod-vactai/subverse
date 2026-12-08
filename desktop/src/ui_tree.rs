@@ -462,7 +462,7 @@ fn render_ui_node<'a>(
             stream_id: _,
             title,
             summary,
-            author_id: _,
+            author_id,
             author_name,
             published_at_ms: _,
             published_at_display,
@@ -501,18 +501,45 @@ fn render_ui_node<'a>(
                 )
                 .padding([2, 7])
                 .style(chip_box(dark, 6.0)),
-                text(meta_line).size(11).color(p.text_muted),
-                horizontal_space(),
-                button(text(if ctx.expand_documents_inline { "📖 Reader" } else { "📖 Read" }).size(11))
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if !author_id.is_empty() && author_id != "anon" {
+                let lbl = format!(
+                    "{} Root ID",
+                    if author_name.is_empty() {
+                        "Author"
+                    } else {
+                        author_name.as_str()
+                    }
+                );
+                top_bar = top_bar.push(visual_hash_badge(
+                    author_id,
+                    &lbl,
+                    18.0,
+                    dark,
+                    UiAction::IdBadge,
+                ));
+            }
+            top_bar = top_bar
+                .push(text(meta_line).size(11).color(p.text_muted))
+                .push(horizontal_space())
+                .push(
+                    button(
+                        text(if ctx.expand_documents_inline {
+                            "📖 Reader"
+                        } else {
+                            "📖 Read"
+                        })
+                        .size(11),
+                    )
                     .padding([3, 9])
                     .style(subtle_button(dark, !ctx.expand_documents_inline, 6.0))
                     .on_press(UiAction::OpenDocumentReader {
                         item_handle: node.item_handle.clone(),
                         doc_id: doc_id.clone(),
                     }),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
+                );
 
             if let Some(ref h) = node.item_handle {
                 top_bar = top_bar.push(plus_stack_button(
@@ -773,11 +800,12 @@ fn render_ui_node<'a>(
         }
 
         UiKind::Message {
+            author_id,
             author_name,
             is_own,
+            sent_at_ms: _,
             sent_at_display,
             content_node,
-            ..
         } => {
             let inner_node_opt = tree.nodes.get(*content_node as usize);
             let inner = inner_node_opt
@@ -844,9 +872,27 @@ fn render_ui_node<'a>(
                     .align_x(Alignment::End)
                     .into()
             } else {
+                let has_author_badge = !author_id.is_empty() && author_id != "anon";
                 let mut msg_col = column![].spacing(3).align_x(Alignment::Start);
-                if !author_name.is_empty() || !sent_at_display.is_empty() {
+                if has_author_badge || !author_name.is_empty() || !sent_at_display.is_empty() {
                     let mut meta_row = row![].spacing(6).align_y(Alignment::Center);
+                    if has_author_badge {
+                        let lbl = format!(
+                            "{} Root ID",
+                            if author_name.is_empty() {
+                                "Author"
+                            } else {
+                                author_name.as_str()
+                            }
+                        );
+                        meta_row = meta_row.push(visual_hash_badge(
+                            author_id,
+                            &lbl,
+                            18.0,
+                            dark,
+                            UiAction::IdBadge,
+                        ));
+                    }
                     if !author_name.is_empty() {
                         meta_row =
                             meta_row.push(text(author_name.as_str()).size(11).color(p.accent));

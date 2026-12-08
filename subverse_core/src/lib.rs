@@ -2430,6 +2430,10 @@ fn build_weave_summary(
     category_defaults: &HashMap<WeaveCategory, String>,
 ) -> WeaveSummary {
     let mut s = w.summary.clone();
+    s.peer_root_address = w.peer_root.clone();
+    if w.kind == WeaveKind::Peer && s.provenance.starts_with("E2EE P2P Peer · ") {
+        s.provenance = "E2EE P2P Peer".to_string();
+    }
     let eff = effective_notify_predicate_for_weave(w, category_defaults);
     s.category = w.category;
     s.notify_inherited =
@@ -4679,6 +4683,7 @@ fn ensure_workspace_weave(guard: &mut SessionInner) {
             weave_id: "workspace".to_string(),
             title: "Personal Workspace".to_string(),
             avatar_glyph: "🗂️".to_string(),
+            peer_root_address: None,
             has_local_input: false,
             is_anonymous: false,
             provenance: "Private kcats REPL over local subverse.db (schemas loaded)".to_string(),
@@ -5164,6 +5169,7 @@ fn build_paused_custom_weave_instance(
             weave_id: meta.weave_id,
             title: meta.title,
             avatar_glyph: meta.icon,
+            peer_root_address: None,
             has_local_input: meta.has_local_input,
             is_anonymous: meta.is_anonymous,
             provenance,
@@ -5393,6 +5399,7 @@ fn launch_custom_weave_instance(
             weave_id,
             title,
             avatar_glyph: icon,
+            peer_root_address: None,
             has_local_input,
             is_anonymous,
             provenance,
@@ -5624,7 +5631,19 @@ fn apply_persisted_weave_item(
         .and_then(item_as_str)
         .unwrap_or_else(|| "Subverse Stream Weave".to_string());
     let room_id = entries.get("room_id").and_then(item_as_str);
-    let peer_root = entries.get("peer_root").and_then(item_as_str);
+    let mut peer_root = entries
+        .get("peer_root")
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty());
+    if peer_root.is_none() && kind == WeaveKind::Peer {
+        if let Some(prefix) = wid.strip_prefix("peer:") {
+            peer_root = guard
+                .contacts
+                .keys()
+                .find(|addr| addr.starts_with(prefix))
+                .cloned();
+        }
+    }
     let peer_dh_pub = entries.get("peer_dh_pub").and_then(extract_bytes_32);
     let peer_author_pk = entries.get("peer_author_pk").and_then(extract_bytes_32);
 
@@ -5838,7 +5857,9 @@ fn apply_persisted_weave_item(
                 existing.explicit_notify_policy = Some(p);
             }
             existing.room_id = room_id;
-            existing.peer_root = peer_root;
+            if peer_root.is_some() {
+                existing.peer_root = peer_root.clone();
+            }
             existing.peer_dh_pub = peer_dh_pub;
             existing.peer_author_pk = peer_author_pk;
             for cap in input_caps {
@@ -5886,6 +5907,7 @@ fn apply_persisted_weave_item(
             weave_id: wid.clone(),
             title,
             avatar_glyph: icon,
+            peer_root_address: peer_root.clone(),
             has_local_input,
             is_anonymous,
             provenance,
@@ -8650,10 +8672,19 @@ impl SubverseNode {
             .weave_order
             .iter()
             .filter_map(|id| {
-                guard
-                    .weaves
-                    .get(id)
-                    .map(|w| build_weave_summary(w, &guard.category_defaults))
+                guard.weaves.get(id).map(|w| {
+                    let mut s = build_weave_summary(w, &guard.category_defaults);
+                    if s.peer_root_address.is_none() && w.kind == WeaveKind::Peer {
+                        if let Some(prefix) = w.summary.weave_id.strip_prefix("peer:") {
+                            s.peer_root_address = guard
+                                .contacts
+                                .keys()
+                                .find(|addr| addr.starts_with(prefix))
+                                .cloned();
+                        }
+                    }
+                    s
+                })
             })
             .collect()
     }
@@ -15247,12 +15278,7 @@ fn ensure_peer_weave_locked(
     let display_name = remote_name.to_string();
     let provenance = explicit_provenance
         .map(str::to_string)
-        .unwrap_or_else(|| {
-            format!(
-                "E2EE P2P Peer · {}",
-                &remote_root_addr[..12.min(remote_root_addr.len())]
-            )
-        });
+        .unwrap_or_else(|| "E2EE P2P Peer".to_string());
     let my_out_cap = keys.derive_my_dm_out_cap(remote_root_addr, remote_dh_pk);
     let legacy_peer_in_cap =
         keys.derive_peer_in_cap_for_slot(remote_root_addr, remote_dh_pk, remote_author_pk, None);
@@ -15292,6 +15318,11 @@ fn ensure_peer_weave_locked(
             }
             if explicit_provenance.is_some() && existing.summary.provenance != provenance {
                 existing.summary.provenance = provenance.clone();
+                ch = true;
+            }
+            if existing.peer_root.as_deref() != Some(remote_root_addr) {
+                existing.peer_root = Some(remote_root_addr.to_string());
+                existing.summary.peer_root_address = Some(remote_root_addr.to_string());
                 ch = true;
             }
             if existing.peer_dh_pub.as_ref() != Some(remote_dh_pk)
@@ -15410,6 +15441,7 @@ fn ensure_peer_weave_locked(
             weave_id: weave_id.clone(),
             title: display_name,
             avatar_glyph: "📱".to_string(),
+            peer_root_address: Some(remote_root_addr.to_string()),
             has_local_input: true,
             is_anonymous: false,
             provenance,
@@ -15575,6 +15607,7 @@ fn ensure_group_weave_locked(
             weave_id: weave_id.clone(),
             title,
             avatar_glyph: glyph,
+            peer_root_address: None,
             has_local_input: true,
             is_anonymous: false,
             provenance: "Live Mesh Group Room · Explicit capability group weave".to_string(),
@@ -22957,5 +22990,59 @@ END:VCARD\r\n";
         assert_eq!(restored_count, 2);
 
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn test_build_weave_summary_exposes_peer_root_and_sanitizes_provenance() {
+        let peer_root = "sv_root_k9XmP2qR7vL4nW8yB3jT6cF1dH5zA0eN".to_string();
+        let inst = WeaveInstance {
+            summary: WeaveSummary {
+                weave_id: format!("peer:{}", &peer_root[..16]),
+                title: "Bob".to_string(),
+                avatar_glyph: "📱".to_string(),
+                peer_root_address: None,
+                has_local_input: true,
+                is_anonymous: false,
+                provenance: "E2EE P2P Peer · sv_root_k9Xm".to_string(),
+                preview: "Ready".to_string(),
+                source_count: 1,
+                output_count: 1,
+                is_running: true,
+                is_paused: false,
+                is_hidden: false,
+                is_deletable: true,
+                battery_id: None,
+                category: WeaveCategory::Dm,
+                notify_predicate: "[all]".to_string(),
+                notify_inherited: true,
+                is_muted: false,
+                last_notify_error: None,
+            },
+            kind: WeaveKind::Peer,
+            category: WeaveCategory::Dm,
+            is_paused: false,
+            is_hidden: false,
+            battery_id: None,
+            explicit_notify_policy: None,
+            last_notify_error: None,
+            room_id: None,
+            peer_root: Some(peer_root.clone()),
+            peer_dh_pub: None,
+            peer_author_pk: None,
+            input_caps: Vec::new(),
+            output_caps: Vec::new(),
+            watched_inputs: HashMap::new(),
+            seen_msg_ids: HashSet::new(),
+            program_item: None,
+            program_source: None,
+            items: Vec::new(),
+            local_input_pipe: None,
+            local_input_rx: None,
+            task_handle: None,
+        };
+
+        let summary = build_weave_summary(&inst, &default_category_defaults_map());
+        assert_eq!(summary.peer_root_address.as_deref(), Some(peer_root.as_str()));
+        assert_eq!(summary.provenance, "E2EE P2P Peer");
     }
 }

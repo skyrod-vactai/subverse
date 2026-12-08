@@ -436,10 +436,19 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
                                 IconButton(onClick = { activeWeaveId = null }) {
                                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Weaves")
+                                }
+                                val peerRoot = currentSummary?.peerRootAddress?.takeIf { it.isNotBlank() }
+                                if (peerRoot != null) {
+                                    VisualHashBadge(
+                                        rootId = peerRoot,
+                                        label = "${currentSummary?.title ?: "Contact"} Root ID",
+                                        size = 34.dp
+                                    )
                                 }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -449,13 +458,15 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         .clickable { showContactInfo = !showContactInfo }
                                         .padding(horizontal = 6.dp, vertical = 4.dp)
                                 ) {
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.secondaryContainer,
-                                        modifier = Modifier.size(32.dp)
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Text(text = currentSummary?.avatarGlyph ?: "💬")
+                                    if (peerRoot == null) {
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = MaterialTheme.colorScheme.secondaryContainer,
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Text(text = currentSummary?.avatarGlyph ?: "💬")
+                                            }
                                         }
                                     }
                                     Text(
@@ -544,16 +555,33 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         .padding(horizontal = 16.dp, vertical = 10.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
+                                    val contactRoot = summary?.peerRootAddress?.takeIf { it.isNotBlank() }
+                                        ?: activeProvenance?.address?.takeIf { it.isNotBlank() }
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(
-                                            text = summary?.provenance ?: "",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            modifier = Modifier.weight(1f)
-                                        )
+                                        if (contactRoot != null) {
+                                            VisualHashBadge(
+                                                rootId = contactRoot,
+                                                label = "${summary?.title ?: "Contact"} Root ID",
+                                                size = 40.dp
+                                            )
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = summary?.provenance ?: "",
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                            if (contactRoot != null) {
+                                                Text(
+                                                    text = "Tap badge to copy · Long-press to inspect ID",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
                                         TextButton(onClick = { showContactInfo = false }) {
                                             Text("Close")
                                         }
@@ -1549,13 +1577,23 @@ private fun WeavesScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        modifier = Modifier.size(44.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(w.avatarGlyph, style = MaterialTheme.typography.titleMedium)
+                    val peerRoot = w.peerRootAddress?.takeIf { it.isNotBlank() }
+                    if (peerRoot != null) {
+                        VisualHashBadge(
+                            rootId = peerRoot,
+                            label = "${w.title} Root ID",
+                            size = 44.dp,
+                            onClickOverride = { onOpenWeave(w.weaveId) }
+                        )
+                    } else {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(w.avatarGlyph, style = MaterialTheme.typography.titleMedium)
+                            }
                         }
                     }
                     Column(modifier = Modifier.weight(1f)) {
