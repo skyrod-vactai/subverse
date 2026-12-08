@@ -114,6 +114,7 @@ import org.skyrod.subverse.ffi.UiKind
 import org.skyrod.subverse.ffi.UiTree
 import org.skyrod.subverse.ffi.WeaveItem
 import org.skyrod.subverse.ffi.WeaveSummary
+import org.skyrod.subverse.ui.CopyIdChip
 import org.skyrod.subverse.ui.GettingStartedScreen
 import org.skyrod.subverse.ui.LinkNewDeviceSheet
 import org.skyrod.subverse.ui.OnlineIntroConfirmDialog
@@ -123,6 +124,7 @@ import org.skyrod.subverse.ui.ReceptionBarsButton
 import org.skyrod.subverse.ui.StackWorkbenchDock
 import org.skyrod.subverse.ui.TypeIconBadge
 import org.skyrod.subverse.ui.UiTreeView
+import org.skyrod.subverse.ui.VisualHashBadge
 import org.skyrod.subverse.ui.UpgradeDelegationDialog
 import org.skyrod.subverse.ui.rememberDecodedBitmap
 
@@ -1105,11 +1107,30 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         }
                     }
                     HorizontalDivider()
-                    Text(
-                        text = "Local PeerId: ${peerMesh.peerId.ifBlank { "initializing…" }}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Local Mesh Peer",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (peerMesh.peerId.isBlank()) {
+                            Text(
+                                text = "initializing…",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        } else {
+                            CopyIdChip(
+                                rawId = peerMesh.peerId,
+                                label = "Local PeerId",
+                                chipText = "📋 Copy PeerId"
+                            )
+                        }
+                    }
                     Text(
                         text = "Role: ${peerMesh.relayRole} · NAT: ${peerMesh.natStatus} · Known: ${peerMesh.knownPeerCount}",
                         style = MaterialTheme.typography.labelSmall,
@@ -1231,34 +1252,37 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             .size(64.dp)
                             .clip(CircleShape)
                     )
-                } else {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(64.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(
-                                text = publicIdentity.initials.ifBlank { "SV" },
-                                color = MaterialTheme.colorScheme.onPrimary,
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
+                        VisualHashBadge(
+                            rootId = publicIdentity.address,
+                            label = "Subverse Root ID",
+                            size = 32.dp
+                        )
+                        Text(
+                            text = publicIdentity.displayName,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
+                } else {
+                    VisualHashBadge(
+                        rootId = publicIdentity.address,
+                        label = "Subverse Root ID",
+                        size = 64.dp
+                    )
+                    Text(
+                        text = publicIdentity.displayName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
                 Text(
-                    text = publicIdentity.displayName,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = publicIdentity.address,
+                    text = "Tap badge to copy · Long-press to inspect ID",
                     style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 if (delegationInfo.canUpgradeToDirect) {
                     OutlinedButton(

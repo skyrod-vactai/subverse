@@ -3,6 +3,7 @@ mod onboarding;
 mod platform;
 mod theme;
 mod ui_tree;
+mod visual_hash;
 
 use audio_io::{AudioPlayer, VoiceRecorder};
 use iced::advanced::text::highlighter;
@@ -486,6 +487,19 @@ enum Message {
     },
     PaneResized(pane_grid::ResizeEvent),
     PaneDragged(pane_grid::DragEvent),
+    IdBadge(visual_hash::IdBadgeAction),
+    IdBadgeLongPressFired(u64),
+    CopyPeekId,
+    ClosePeekId,
+    ClearCopyToast(u64),
+    NoOp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PeekIdState {
+    label: String,
+    raw_id: String,
+    show_portrait: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -593,6 +607,11 @@ struct SubverseDesktop {
     onboarding: OnboardingUiState,
     delegation_info: DeviceDelegationInfo,
     active_provenance: Option<ContactProvenance>,
+    peek_id: Option<PeekIdState>,
+    active_id_press: Option<(u64, PeekIdState)>,
+    id_press_seq: u64,
+    copy_toast: Option<(u64, String)>,
+    copy_toast_seq: u64,
 }
 
 impl SubverseDesktop {
@@ -717,6 +736,11 @@ impl SubverseDesktop {
             onboarding: onboarding_ui,
             delegation_info,
             active_provenance: None,
+            peek_id: None,
+            active_id_press: None,
+            id_press_seq: 0,
+            copy_toast: None,
+            copy_toast_seq: 0,
         };
 
         (app, Task::none())
@@ -2025,10 +2049,15 @@ impl SubverseDesktop {
                     self.status_note = Some("Copied code block to clipboard".to_string());
                     return iced::clipboard::write(code);
                 }
+                UiAction::IdBadge(action) => {
+                    return self.handle_id_badge_action(action);
+                }
             },
 
             Message::CloseLightbox => {
-                if self.lightbox.is_some() {
+                if self.peek_id.is_some() {
+                    self.peek_id = None;
+                } else if self.lightbox.is_some() {
                     self.lightbox = None;
                 } else if self.response_draft.is_some() {
                     self.response_draft = None;
@@ -2780,7 +2809,46 @@ impl SubverseDesktop {
                         self.onboarding.upgrade_error = out.error_message;
                     }
                 }
+                OnboardingAction::IdBadge(action) => {
+                    return self.handle_id_badge_action(action);
+                }
             },
+
+            Message::IdBadge(action) => {
+                return self.handle_id_badge_action(action);
+            }
+
+            Message::IdBadgeLongPressFired(seq) => {
+                if let Some((active_seq, _)) = self.active_id_press {
+                    if active_seq == seq {
+                        if let Some((_, item)) = self.active_id_press.take() {
+                            self.peek_id = Some(item);
+                        }
+                    }
+                }
+            }
+
+            Message::CopyPeekId => {
+                if let Some(ref peek) = self.peek_id {
+                    let label = peek.label.clone();
+                    let raw_id = peek.raw_id.clone();
+                    return self.trigger_copy_id(&label, raw_id);
+                }
+            }
+
+            Message::ClosePeekId => {
+                self.peek_id = None;
+            }
+
+            Message::ClearCopyToast(seq) => {
+                if let Some((active_seq, _)) = self.copy_toast {
+                    if active_seq == seq {
+                        self.copy_toast = None;
+                    }
+                }
+            }
+
+            Message::NoOp => {}
 
             Message::PaneResized(pane_grid::ResizeEvent { split, ratio }) => {
                 self.panes.resize(split, ratio);
@@ -2794,6 +2862,129 @@ impl SubverseDesktop {
         }
 
         Task::none()
+    }
+
+    fn trigger_copy_id(&mut self, label: &str, raw_id: String) -> Task<Message> {
+        let msg = format!("✓ Copied {label}");
+        self.copy_toast_seq = self.copy_toast_seq.wrapping_add(1);
+        let toast_seq = self.copy_toast_seq;
+        self.copy_toast = Some((toast_seq, msg.clone()));
+        self.status_note = Some(msg);
+        Task::batch([
+            iced::clipboard::write(raw_id),
+            Task::perform(
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    toast_seq
+                },
+                Message::ClearCopyToast,
+            ),
+        ])
+    }
+
+    fn handle_id_badge_action(&mut self, action: visual_hash::IdBadgeAction) -> Task<Message> {
+        match action {
+            visual_hash::IdBadgeAction::PressStart {
+                label,
+                raw_id,
+                show_portrait,
+            } => {
+                self.id_press_seq = self.id_press_seq.wrapping_add(1);
+                let seq = self.id_press_seq;
+                self.active_id_press = Some((
+                    seq,
+                    PeekIdState {
+                        label,
+                        raw_id,
+                        show_portrait,
+                    },
+                ));
+                Task::perform(
+                    async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                        seq
+                    },
+                    Message::IdBadgeLongPressFired,
+                )
+            }
+            visual_hash::IdBadgeAction::PressRelease => {
+                if let Some((_, item)) = self.active_id_press.take() {
+                    return self.trigger_copy_id(&item.label, item.raw_id);
+                }
+                Task::none()
+            }
+            visual_hash::IdBadgeAction::PressCancel => {
+                self.active_id_press = None;
+                Task::none()
+            }
+            visual_hash::IdBadgeAction::RightClick {
+                label,
+                raw_id,
+                show_portrait,
+            } => {
+                self.active_id_press = None;
+                self.peek_id = Some(PeekIdState {
+                    label,
+                    raw_id,
+                    show_portrait,
+                });
+                Task::none()
+            }
+        }
+    }
+
+    fn view_peek_id_modal<'a>(&'a self, peek: &'a PeekIdState) -> Element<'a, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+        let mut col = column![
+            row![
+                text(peek.label.as_str()).size(15).color(p.text_primary),
+                horizontal_space(),
+                button(text("✕ Close").size(12))
+                    .padding([4, 9])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(Message::ClosePeekId),
+            ]
+            .align_y(Alignment::Center),
+            horizontal_rule(1),
+        ]
+        .spacing(10);
+
+        if peek.show_portrait {
+            col = col.push(
+                container(visual_hash::visual_hash_avatar(&peek.raw_id, 72.0))
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+            );
+        }
+
+        col = col.push(
+            text_input("", &peek.raw_id)
+                .font(Font::MONOSPACE)
+                .size(12)
+                .on_input(|_| Message::NoOp),
+        );
+        col = col.push(
+            row![
+                text("Select text above to copy, or use the button")
+                    .size(11)
+                    .color(p.text_muted),
+                horizontal_space(),
+                button(text("📋 Copy Full ID").size(12))
+                    .padding([6, 12])
+                    .style(primary_button(dark, 7.0))
+                    .on_press(Message::CopyPeekId),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+
+        container(col)
+            .padding(18)
+            .max_width(480.0)
+            .width(Length::Fill)
+            .style(card_box(dark, true, 12.0))
+            .into()
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -2842,49 +3033,41 @@ impl SubverseDesktop {
             })
             .into();
 
-        if self.onboarding.status.stage != OnboardingStage::Ready {
+        let mut active_layer: Element<'_, Message> = if self.onboarding.status.stage
+            != OnboardingStage::Ready
+        {
             let overlay = view_onboarding_overlay(&self.onboarding, dark).map(Message::Onboarding);
-            return stack![base_root, opaque(overlay)]
+            stack![base_root, opaque(overlay)]
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .into();
-        }
-
-        if self.onboarding.qr_modal_open {
+                .into()
+        } else if self.onboarding.qr_modal_open {
             let overlay = view_qr_intro_modal(&self.onboarding, dark).map(Message::Onboarding);
-            return stack![base_root, opaque(overlay)]
+            stack![base_root, opaque(overlay)]
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .into();
-        }
-
-        if self.onboarding.pair_modal_open {
+                .into()
+        } else if self.onboarding.pair_modal_open {
             let overlay = view_link_device_modal(&self.onboarding, dark).map(Message::Onboarding);
-            return stack![base_root, opaque(overlay)]
+            stack![base_root, opaque(overlay)]
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .into();
-        }
-
-        if self.onboarding.upgrade_modal_open {
+                .into()
+        } else if self.onboarding.upgrade_modal_open {
             let overlay =
                 view_upgrade_delegation_modal(&self.onboarding, &self.delegation_info, dark)
                     .map(Message::Onboarding);
-            return stack![base_root, opaque(overlay)]
+            stack![base_root, opaque(overlay)]
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .into();
-        }
-
-        if let Some(ref pending) = self.onboarding.online_accept {
+                .into()
+        } else if let Some(ref pending) = self.onboarding.online_accept {
             let overlay = view_online_accept_modal(pending, dark).map(Message::Onboarding);
-            return stack![base_root, opaque(overlay)]
+            stack![base_root, opaque(overlay)]
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .into();
-        }
-
-        if let Some(ref lb) = self.lightbox {
+                .into()
+        } else if let Some(ref lb) = self.lightbox {
             let (w, h) = lb.dimensions;
             let modal_header = row![
                 text("🖼️").size(16).font(EMOJI_FONT),
@@ -2924,26 +3107,16 @@ impl SubverseDesktop {
             .height(Length::Fill)
             .style(card_box(dark, true, 12.0));
 
-            return modal_backdrop(base_root, modal_card, 28);
-        }
-
-        if let Some(ref draft) = self.response_draft {
-            return modal_backdrop(base_root, self.view_response_modal(draft), 48);
-        }
-
-        if let Some(ref rm) = self.relations_modal {
-            return modal_backdrop(base_root, self.view_relations_modal(rm), 36);
-        }
-
-        if let Some(ref dr) = self.doc_reader {
-            return modal_backdrop(base_root, self.view_doc_reader_modal(dr), 28);
-        }
-
-        if let Some(ref comp) = self.doc_composer {
-            return modal_backdrop(base_root, self.view_doc_composer_modal(comp), 28);
-        }
-
-        if let Some(drag) = self.stack_drag.as_ref().filter(|d| d.active) {
+            modal_backdrop(base_root, modal_card, 28)
+        } else if let Some(ref draft) = self.response_draft {
+            modal_backdrop(base_root, self.view_response_modal(draft), 48)
+        } else if let Some(ref rm) = self.relations_modal {
+            modal_backdrop(base_root, self.view_relations_modal(rm), 36)
+        } else if let Some(ref dr) = self.doc_reader {
+            modal_backdrop(base_root, self.view_doc_reader_modal(dr), 28)
+        } else if let Some(ref comp) = self.doc_composer {
+            modal_backdrop(base_root, self.view_doc_composer_modal(comp), 28)
+        } else if let Some(drag) = self.stack_drag.as_ref().filter(|d| d.active) {
             if let (Some(pos), Some(pill)) = (drag.current, self.stack.get(drag.slot as usize)) {
                 let type_color = hue_to_color(pill.type_hue, dark);
                 let (badge_hint, hint_color) = if let Some(dst_pill) = self
@@ -3008,7 +3181,52 @@ impl SubverseDesktop {
             }
         } else {
             base_root
+        };
+
+        if let Some(ref peek) = self.peek_id {
+            active_layer = modal_backdrop(active_layer, self.view_peek_id_modal(peek), 24);
         }
+
+        if let Some((_, ref msg)) = self.copy_toast {
+            let toast_pill = container(
+                text(msg.as_str())
+                    .size(12)
+                    .color(if dark {
+                        Color::from_rgb8(232, 238, 246)
+                    } else {
+                        Color::WHITE
+                    }),
+            )
+            .padding([6, 14])
+            .style(move |_theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.08, 0.11, 0.16, 0.92))),
+                border: iced::Border {
+                    color: p.accent,
+                    width: 1.0,
+                    radius: 14.0.into(),
+                },
+                ..Default::default()
+            });
+
+            let toast_overlay = container(toast_pill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 20.0,
+                    left: 0.0,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::End);
+
+            active_layer = stack![active_layer, toast_overlay]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        active_layer
     }
 
     fn ui_render_ctx<'a>(
@@ -3550,23 +3768,37 @@ impl SubverseDesktop {
             .map(|w| w.is_anonymous)
             .unwrap_or(false);
 
-        let short_addr = if self.identity.address.len() > 10 {
-            format!("{}…", &self.identity.address[..10])
+        let identity_content: Element<'_, Message> = if active_weave_anon {
+            text("🕶️ Anon Persona").size(12).into()
         } else {
-            self.identity.address.clone()
+            let avatar: Element<'_, Message> = self
+                .identity
+                .avatar_bytes
+                .as_ref()
+                .and_then(|b| ui_tree::cached_image_for_bytes(b))
+                .map(|(handle, _)| {
+                    iced_image(handle)
+                        .width(Length::Fixed(22.0))
+                        .height(Length::Fixed(22.0))
+                        .content_fit(ContentFit::Cover)
+                        .into()
+                })
+                .unwrap_or_else(|| visual_hash::visual_hash_avatar(&self.identity.address, 22.0));
+
+            let display = if self.identity.display_name.trim().is_empty() {
+                "Profile"
+            } else {
+                self.identity.display_name.as_str()
+            };
+
+            row![avatar, text(display).size(12)]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into()
         };
 
-        let ident_label = if active_weave_anon {
-            "🕶️ Anon Persona".to_string()
-        } else {
-            format!(
-                "{} · {} ({short_addr})",
-                self.identity.initials, self.identity.display_name
-            )
-        };
-
-        let identity_btn = button(text(ident_label).size(12))
-            .padding([5, 12])
+        let identity_btn = button(identity_content)
+            .padding([4, 10])
             .style(subtle_button(
                 dark,
                 self.open_drawer == Some(TopDrawer::Identity),
@@ -3649,10 +3881,22 @@ impl SubverseDesktop {
                             .on_press(Message::RefreshMesh),
                     ]
                     .align_y(Alignment::Center),
-                    text(format!("Local PeerId: {}", self.mesh.peer_id))
-                        .size(12)
-                        .font(Font::MONOSPACE)
-                        .color(p.accent),
+                    row![
+                        text("Local Mesh Peer").size(12).color(p.text_muted),
+                        if self.mesh.peer_id.is_empty() {
+                            text("initializing…").size(11).color(p.text_muted).into()
+                        } else {
+                            visual_hash::copy_id_chip(
+                                &self.mesh.peer_id,
+                                "Local PeerId",
+                                "📋 Copy PeerId",
+                                dark,
+                                Message::IdBadge,
+                            )
+                        },
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
                     text(format!(
                         "Role: {}  ·  NAT: {}  ·  Known Peers: {}",
                         self.mesh.relay_role, self.mesh.nat_status, self.mesh.known_peer_count
@@ -3745,23 +3989,41 @@ impl SubverseDesktop {
                 }
 
                 let mut profile_head = row![].spacing(10).align_y(Alignment::Center);
-                if let Some(ref av_bytes) = self.identity.avatar_bytes {
-                    if let Some((av_handle, _)) = ui_tree::cached_image_for_bytes(av_bytes) {
-                        profile_head = profile_head.push(
-                            iced_image(av_handle)
-                                .width(Length::Fixed(36.0))
-                                .height(Length::Fixed(36.0))
-                                .content_fit(ContentFit::Cover),
-                        );
-                    }
+                let photo_handle = self
+                    .identity
+                    .avatar_bytes
+                    .as_ref()
+                    .and_then(|b| ui_tree::cached_image_for_bytes(b))
+                    .map(|(h, _)| h);
+                let has_photo = photo_handle.is_some();
+                if let Some(av_handle) = photo_handle {
+                    profile_head = profile_head.push(
+                        iced_image(av_handle)
+                            .width(Length::Fixed(36.0))
+                            .height(Length::Fixed(36.0))
+                            .content_fit(ContentFit::Cover),
+                    );
                 }
+                profile_head = profile_head.push(visual_hash::visual_hash_badge(
+                    &self.identity.address,
+                    "Subverse Root ID",
+                    if has_photo { 28.0 } else { 38.0 },
+                    dark,
+                    Message::IdBadge,
+                ));
                 profile_head = profile_head.push(
-                    text(format!(
-                        "{}  ({})",
-                        self.identity.display_name, self.identity.handle
-                    ))
-                    .size(14)
-                    .color(p.text_primary),
+                    column![
+                        text(format!(
+                            "{}  ({})",
+                            self.identity.display_name, self.identity.handle
+                        ))
+                        .size(14)
+                        .color(p.text_primary),
+                        text("Click badge to copy Root ID · Hold or right-click to inspect")
+                            .size(11)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(1),
                 );
                 profile_head = profile_head.push(horizontal_space());
                 if self.delegation_info.can_upgrade_to_direct {
@@ -3793,10 +4055,6 @@ impl SubverseDesktop {
 
                 column![
                     profile_head,
-                    text(format!("Subverse Root Address: {}", self.identity.address))
-                        .size(12)
-                        .font(Font::MONOSPACE)
-                        .color(p.accent),
                     text(self.identity.bio.as_str())
                         .size(12)
                         .color(p.text_muted),
@@ -7015,6 +7273,114 @@ mod tests {
                 .weaves
                 .iter()
                 .any(|w| w.weave_id == "battery_blog_posts"));
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn id_badge_click_long_press_cancel_and_right_click_behave_cleanly() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_id_badge_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let sample_id = "sv_root_k9XmP2qR7vL4nW8yB3jT6cF1dH5zA0eN".to_string();
+
+            // 1. Short click copies without opening peek modal
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressStart {
+                label: "Subverse Root ID".to_string(),
+                raw_id: sample_id.clone(),
+                show_portrait: true,
+            }));
+            assert!(app.active_id_press.is_some());
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressRelease));
+            assert!(app.active_id_press.is_none());
+            assert_eq!(app.peek_id, None);
+            assert_eq!(
+                app.status_note.as_deref(),
+                Some("✓ Copied Subverse Root ID")
+            );
+            assert_eq!(
+                app.copy_toast.as_ref().map(|(_, s)| s.as_str()),
+                Some("✓ Copied Subverse Root ID")
+            );
+            let _ = app.view();
+
+            let toast_seq = app.copy_toast.as_ref().unwrap().0;
+            let _ = app.update(Message::ClearCopyToast(toast_seq));
+            assert_eq!(app.copy_toast, None);
+
+            // 2. Long press opens peek modal, subsequent PressRelease does not dismiss or overwrite
+            app.status_note = None;
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressStart {
+                label: "Subverse Root ID".to_string(),
+                raw_id: sample_id.clone(),
+                show_portrait: true,
+            }));
+            let press_seq = app.id_press_seq;
+            let _ = app.update(Message::IdBadgeLongPressFired(press_seq));
+            assert!(app.active_id_press.is_none());
+            assert_eq!(
+                app.peek_id,
+                Some(PeekIdState {
+                    label: "Subverse Root ID".to_string(),
+                    raw_id: sample_id.clone(),
+                    show_portrait: true,
+                })
+            );
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressRelease));
+            assert!(app.peek_id.is_some());
+            assert_eq!(app.status_note, None);
+            let _ = app.view();
+
+            // Copy from peek modal and close via Esc (CloseLightbox)
+            let _ = app.update(Message::CopyPeekId);
+            assert_eq!(
+                app.status_note.as_deref(),
+                Some("✓ Copied Subverse Root ID")
+            );
+            let _ = app.update(Message::CloseLightbox);
+            assert_eq!(app.peek_id, None);
+
+            // 3. Drag-off cancel suppresses both copy and long press
+            app.status_note = None;
+            app.copy_toast = None;
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressStart {
+                label: "Stream ID".to_string(),
+                raw_id: "stream_abc123".to_string(),
+                show_portrait: false,
+            }));
+            let canceled_seq = app.id_press_seq;
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressCancel));
+            assert!(app.active_id_press.is_none());
+            let _ = app.update(Message::IdBadgeLongPressFired(canceled_seq));
+            assert_eq!(app.peek_id, None);
+            assert_eq!(app.status_note, None);
+
+            // 4. Right-click opens peek modal immediately and ClosePeekId dismisses it
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::RightClick {
+                label: "Local PeerId".to_string(),
+                raw_id: "12D3KooWR8qM4nP7xT2vL".to_string(),
+                show_portrait: false,
+            }));
+            assert_eq!(
+                app.peek_id,
+                Some(PeekIdState {
+                    label: "Local PeerId".to_string(),
+                    raw_id: "12D3KooWR8qM4nP7xT2vL".to_string(),
+                    show_portrait: false,
+                })
+            );
+            let _ = app.view();
+            let _ = app.update(Message::ClosePeekId);
+            assert_eq!(app.peek_id, None);
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

@@ -2,6 +2,7 @@ use crate::theme::{
     card_box, chip_box, hue_to_color, message_bubble_box, primary_button, subtle_button,
     txt as text, with_tooltip, Palette, EMOJI_FONT,
 };
+use crate::visual_hash::{copy_id_chip, visual_hash_badge, IdBadgeAction};
 use iced::font::{Style as FontStyle, Weight as FontWeight};
 use iced::mouse;
 use iced::widget::text::LineHeight;
@@ -176,6 +177,7 @@ pub enum UiAction {
     },
     CopyExternalUrl(String),
     CopyCodeBlock(String),
+    IdBadge(IdBadgeAction),
 }
 
 pub fn render_ui_tree<'a>(tree: &'a UiTree, ctx: &UiRenderCtx<'a>) -> Element<'a, UiAction> {
@@ -894,21 +896,9 @@ fn render_ui_node<'a>(
             substreams,
             truncated_count,
         } => {
-            let short_id = if stream_id.len() > 14 {
-                format!("{}…", &stream_id[..14])
-            } else {
-                stream_id.clone()
-            };
             let total_items = substreams.len() as u32 + *truncated_count;
             let mut header = row![
-                column![
-                    text(format!("🌊 {title}")).size(14).color(p.text_primary),
-                    text(format!("id: {short_id}"))
-                        .size(11)
-                        .font(Font::MONOSPACE)
-                        .color(p.text_muted),
-                ]
-                .spacing(2),
+                text(format!("🌊 {title}")).size(14).color(p.text_primary),
                 horizontal_space(),
                 text(format!(
                     "Append-only · {} items · {}",
@@ -920,6 +910,16 @@ fn render_ui_node<'a>(
             ]
             .spacing(8)
             .align_y(Alignment::Center);
+
+            if !stream_id.is_empty() {
+                header = header.push(copy_id_chip(
+                    stream_id,
+                    "Stream ID",
+                    "📋 ID",
+                    dark,
+                    UiAction::IdBadge,
+                ));
+            }
 
             if let Some(ref h) = node.item_handle {
                 header = header.push(plus_stack_button(
@@ -1048,11 +1048,6 @@ fn render_ui_node<'a>(
             status,
             ..
         } => {
-            let short_subj = if subject_address.len() > 14 {
-                format!("{}…", &subject_address[..14])
-            } else {
-                subject_address.clone()
-            };
             let is_pending = status == "pending";
             let status_badge = match status.as_str() {
                 "accepted" => ("✓ Accepted", p.ok),
@@ -1061,6 +1056,13 @@ fn render_ui_node<'a>(
             };
             let mut col = column![
                 row![
+                    visual_hash_badge(
+                        subject_address,
+                        "Subject Root ID",
+                        34.0,
+                        dark,
+                        UiAction::IdBadge
+                    ),
                     text(format!(
                         "🔗 {} wants to introduce you to {}",
                         introducer_name, subject_display_name
@@ -1070,11 +1072,8 @@ fn render_ui_node<'a>(
                     horizontal_space(),
                     text(status_badge.0).size(12).color(status_badge.1),
                 ]
+                .spacing(10)
                 .align_y(Alignment::Center),
-                text(format!("Subverse ID: {short_subj}"))
-                    .size(11)
-                    .font(Font::MONOSPACE)
-                    .color(p.text_muted),
             ]
             .spacing(6);
 

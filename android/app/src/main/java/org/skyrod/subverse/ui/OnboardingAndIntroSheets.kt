@@ -871,12 +871,21 @@ fun GettingStartedScreen(
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold
                     )
-                    Text(
-                        text = "Root ID: ${st.rootAddress.take(22)}…",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        VisualHashBadge(
+                            rootId = st.rootAddress,
+                            label = "Root Identity",
+                            size = 40.dp
+                        )
+                        Text(
+                            text = "Your Identity Badge · Tap to copy, hold to inspect",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Text(
                         text = "Uncheck any contact fields you do NOT want published on your public profile stream.",
                         style = MaterialTheme.typography.bodySmall,
@@ -1246,6 +1255,22 @@ fun QrIntroduceSheet(
                             )
                         }
                     }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        VisualHashBadge(
+                            rootId = qrStage.peerAddress,
+                            label = "Peer Root ID",
+                            size = 40.dp
+                        )
+                        Text(
+                            text = "Peer Identity · Tap to copy, hold to inspect",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     OutlinedTextField(
                         value = localName,
                         onValueChange = { localName = it },
@@ -1330,11 +1355,21 @@ fun OnlineIntroConfirmDialog(
         title = { Text("Accept Introduction from ${invite.introducerName}") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "ID: ${invite.subjectAddress.take(22)}…",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    VisualHashBadge(
+                        rootId = invite.subjectAddress,
+                        label = "Subject Root ID",
+                        size = 36.dp
+                    )
+                    Text(
+                        text = "Subject Identity · Tap to copy, hold to inspect",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 OutlinedTextField(
                     value = localName,
                     onValueChange = { localName = it },

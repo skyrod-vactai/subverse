@@ -435,21 +435,12 @@ fun UiNodeView(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = k.title,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-                            if (k.streamId.isNotBlank()) {
-                                Text(
-                                    text = "id: ${k.streamId.take(12)}…",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
+                        Text(
+                            text = k.title,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -461,6 +452,13 @@ fun UiNodeView(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            if (k.streamId.isNotBlank()) {
+                                CopyIdChip(
+                                    rawId = k.streamId,
+                                    label = "Stream ID",
+                                    chipText = "📋 ID"
+                                )
+                            }
                             node.itemHandle?.let { handle ->
                                 PlusStackButton(
                                     onStack = node.onStack,
@@ -652,14 +650,19 @@ fun UiNodeView(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        VisualHashBadge(
+                            rootId = k.subjectAddress,
+                            label = "Subject Root ID",
+                            size = 36.dp
+                        )
                         Text(
                             text = "🔗 ${k.introducerName} wants to introduce you to ${k.subjectDisplayName}",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
-                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                            modifier = Modifier.weight(1f)
                         )
                         val badgeText = when (k.status) {
                             "accepted" -> "Accepted"
@@ -679,12 +682,6 @@ fun UiNodeView(
                             )
                         }
                     }
-                    Text(
-                        text = "ID: ${k.subjectAddress.take(18)}…",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                     if (isPending && (onAcceptIntro != null || onIgnoreIntro != null)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (onAcceptIntro != null) {

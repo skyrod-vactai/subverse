@@ -1,6 +1,7 @@
 use crate::theme::{
     card_box, chip_box, panel_box, primary_button, subtle_button, txt as text, Palette, EMOJI_FONT,
 };
+use crate::visual_hash::{visual_hash_badge, IdBadgeAction};
 use iced::widget::{
     button, checkbox, column, container, horizontal_rule, horizontal_space, image as iced_image,
     mouse_area, row, scrollable, text_input,
@@ -308,6 +309,9 @@ pub enum OnboardingAction {
     UpgradePhraseChanged(String),
     UpgradePassphraseChanged(String),
     SubmitUpgradeDelegation,
+
+    // Visual hash / ID badge interactions
+    IdBadge(IdBadgeAction),
 }
 
 pub fn view_onboarding_overlay<'a>(
@@ -833,10 +837,24 @@ pub fn view_onboarding_overlay<'a>(
                 text("Step 3 of 3 · Public Profile Stream")
                     .size(20)
                     .color(p.text_primary),
-                text(format!("Root Identity: {root_address}"))
-                    .size(11)
-                    .font(Font::MONOSPACE)
-                    .color(p.accent),
+                row![
+                    visual_hash_badge(
+                        root_address,
+                        "Root Identity",
+                        36.0,
+                        dark,
+                        OnboardingAction::IdBadge
+                    ),
+                    column![
+                        text("Your Identity Badge").size(12).color(p.text_primary),
+                        text("Click to copy Root ID · Hold or right-click to inspect")
+                            .size(11)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(1),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
                 text(
                     "Choose what goes into your public profile stream. Sensitive contact fields \
                      default to unchecked so they stay off your public stream unless you opt in."
@@ -1037,10 +1055,24 @@ pub fn view_qr_intro_modal<'a>(
             .padding([10, 16])
             .width(Length::Fill)
             .style(chip_box(dark, 8.0)),
-            text(format!("Peer Root ID: {peer_address}"))
-                .size(11)
-                .font(Font::MONOSPACE)
-                .color(p.text_muted),
+            row![
+                visual_hash_badge(
+                    peer_address,
+                    "Peer Root ID",
+                    38.0,
+                    dark,
+                    OnboardingAction::IdBadge
+                ),
+                column![
+                    text("Peer Identity").size(12).color(p.text_primary),
+                    text("Click to copy · Hold or right-click to inspect ID")
+                        .size(11)
+                        .color(p.text_muted),
+                ]
+                .spacing(1),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
             text_input("Local Name for Contact", &ui.qr_confirm_name)
                 .size(13)
                 .on_input(OnboardingAction::QrConfirmNameChanged),
@@ -1118,10 +1150,26 @@ pub fn view_online_accept_modal<'a>(
             ]
             .align_y(Alignment::Center),
             horizontal_rule(1),
-            text(format!("Subject Root ID: {}", pending.subject_address))
-                .size(11)
-                .font(Font::MONOSPACE)
-                .color(p.text_muted),
+            row![
+                visual_hash_badge(
+                    &pending.subject_address,
+                    "Subject Root ID",
+                    38.0,
+                    dark,
+                    OnboardingAction::IdBadge
+                ),
+                column![
+                    text(pending.local_name.as_str())
+                        .size(13)
+                        .color(p.text_primary),
+                    text("Click to copy · Hold or right-click to inspect ID")
+                        .size(11)
+                        .color(p.text_muted),
+                ]
+                .spacing(1),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
             text_input("Local Name for Contact", &pending.local_name)
                 .size(13)
                 .on_input(OnboardingAction::OnlineLocalNameChanged),
