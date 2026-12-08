@@ -6,6 +6,100 @@ For protocol architecture and dataset design notes, see [republishing.org](repub
 
 ---
 
+## Quick Start: Publish on `jweiss@server`, Consume on Your Laptop
+
+`~/workspace/subverse/headless/target/release/subverse` and `subverse-relay.service` (port `41017`) are already built and running on `jweiss@server`, so you can test cross-machine publishing and consuming in under a minute without downloading any large dumps.
+
+### Step 1 — Start a Test Publisher on `jweiss@server`
+
+On `jweiss@server`, create a tiny sample dataset (`wikidata.json` + Gutenberg RDF + sample EPUB) and start the publisher daemon:
+
+```bash
+ssh jweiss@server
+```
+
+```bash
+rm -rf /tmp/subverse_quickstart
+mkdir -p /tmp/subverse_quickstart/rdf /tmp/subverse_quickstart/epubs
+
+cat >/tmp/subverse_quickstart/wikidata.json <<'JSON'
+[
+{"type":"item","id":"Q42","labels":{"en":{"language":"en","value":"Douglas Adams"}},"descriptions":{"en":{"language":"en","value":"English science fiction writer and humorist"}},"aliases":{"en":[{"language":"en","value":"Douglas Noel Adams"}]},"claims":{"P31":[{"mainsnak":{"snaktype":"value","datavalue":{"value":{"id":"Q5"}}}}]},"sitelinks":{"enwiki":{"site":"enwiki","title":"Douglas Adams"}}},
+{"type":"item","id":"Q170583","labels":{"en":{"language":"en","value":"Pride and Prejudice"}},"descriptions":{"en":{"language":"en","value":"1813 novel by Jane Austen"}},"claims":{"P31":[{"mainsnak":{"snaktype":"value","datavalue":{"value":{"id":"Q7725634"}}}}],"P2034":[{"mainsnak":{"snaktype":"value","datavalue":{"value":"1342"}}}]},"sitelinks":{"enwiki":{"site":"enwiki","title":"Pride and Prejudice"}}}
+]
+JSON
+
+cat >/tmp/subverse_quickstart/rdf/pg1342.rdf <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:dcterms="http://purl.org/dc/terms/"
+         xmlns:pgterms="http://www.gutenberg.org/2009/pgterms/">
+  <pgterms:ebook rdf:about="ebooks/1342">
+    <dcterms:title>Pride and Prejudice</dcterms:title>
+    <dcterms:creator><pgterms:agent rdf:about="2009/agents/68"><pgterms:name>Austen, Jane</pgterms:name></pgterms:agent></dcterms:creator>
+    <dcterms:subject><rdf:Description><rdf:value>Love stories</rdf:value></rdf:Description></dcterms:subject>
+  </pgterms:ebook>
+</rdf:RDF>
+XML
+
+# Fetch real Pride and Prejudice EPUB (~700 KB), or fall back to a dummy test file if offline
+curl -fsSL "https://www.gutenberg.org/ebooks/1342.epub.images" -o /tmp/subverse_quickstart/epubs/pg1342.epub \
+  || python3 -c 'open("/tmp/subverse_quickstart/epubs/pg1342.epub","wb").write(b"PK\x03\x04" + b"subverse-test-epub"*20000)'
+
+~/workspace/subverse/headless/target/release/subverse \
+  --data-dir /tmp/subverse_quickstart/pub_data \
+  --name "Quickstart Publisher" \
+  --listen /ip4/0.0.0.0/tcp/0 \
+  --listen /ip6/::/tcp/0 \
+  --print-invite \
+  --daemon \
+  -p '2500 sleep "/tmp/subverse_quickstart/wikidata.json" publish-wikidata 🗑️ [[path "/tmp/subverse_quickstart/rdf"] [epubs-dir "/tmp/subverse_quickstart/epubs"]] publish-gutenberg 🗑️ "READY"'
+```
+
+Wait a few seconds for `"READY"` and copy the **`Root Address:`** line printed at startup (leave this terminal running while you test Step 2).
+
+### Step 2 — Consume on Your Laptop (Desktop GUI *or* CLI)
+
+#### Option A — Desktop GUI
+1. From this repo on your laptop, start the Desktop app:
+   ```bash
+   ./scripts/run_desktop.sh
+   ```
+   *(If starting with a fresh profile, complete the initial onboarding first.)*
+2. In the `kcats` input bar at the bottom, follow your server publisher and list discovered weaves:
+   ```kcats
+   "<PUBLISHER_ROOT_ADDRESS>" follow
+   ```
+   Then evaluate:
+   ```kcats
+   weaves-db
+   ```
+3. On the **Wikidata** card, click **`[▶ Run Weave]`** (it changes to **`[Open Weave]`**), open it, and send `"Douglas Adams"` or `"Q170583"`.
+4. On the **Project Gutenberg** card, click **`[▶ Run Weave]`** / **`[Open Weave]`**, send `"Pride and Prejudice"`, and click **`[📖 Open]`** on the returned `Book` card to download the Merkle-verified EPUB from `jweiss@server` and open it locally.
+
+#### Option B — Headless CLI (one command)
+From `/home/v/workspace/subverse_republish` on your laptop (build first if needed: `export RUSTUP_HOME="/home/v/.rustup" CARGO_HOME="/home/v/.cargo" PATH="/home/v/.cargo/bin:${PATH}"; cargo build --manifest-path headless/Cargo.toml`):
+
+```bash
+./headless/target/debug/subverse \
+  --data-dir /tmp/subverse_laptop_test \
+  -p '2500 sleep "<PUBLISHER_ROOT_ADDRESS>" follow 🗑️ 1500 sleep weaves-db [new-weave] 🚜 ▶️ 🗑️ 1000 sleep "weave_wikidata" "Douglas Adams" send-to "weave_gutenberg" "Pride and Prejudice" send-to 8000 sleep "weave_wikidata" weave-items "weave_gutenberg" weave-items first book-open'
+```
+
+Expect two items printed (ToS first): the exported local `.epub` file path (and it launches your OS reader unless `SUBVERSE_NO_SPAWN=1` is set) followed by the synced `wikidata:Q42` entity record for Douglas Adams.
+
+### Step 3 — Clean Up Test Directories
+When finished testing, press `Ctrl-C` in the `jweiss@server` terminal and clean up the temporary directories:
+
+```bash
+ssh jweiss@server 'rm -rf /tmp/subverse_quickstart'
+rm -rf /tmp/subverse_laptop_test
+```
+
+When you are ready to run a permanent server publisher against real `.bz2` / `.tar.bz2` archives under `~/.local/share/subverse_pub`, see [Section 4](#4-republishing--consuming-external-datasets-connectors).
+
+---
+
 ## 1. Prerequisites & Building Locally
 
 ### Companion Checkouts & Assets
