@@ -39,30 +39,34 @@ Wave 1 focuses on five representative adapters spanning categories 1, 2, and 4 (
 ** Stream Materialization and Diffing Are Duals
 When consuming any append-only stream—not just external dataset bridges—events often represent incremental changes (file writes, catalog edits, state transitions) that a subscriber needs to *materialize* into a usable local snapshot such as a fileset, configuration map, or lookup table. Conversely, when a publisher syncs an external directory, feed, or snapshot into a stream, it needs to *diff* the new snapshot against prior state so unchanged records do not get re-emitted.
 
-Rather than building a bespoke imperative diff/materialization engine, =kcats= already provides the exact streaming transducer required: =parse= (defined in =src/kcats/stdlib/generators.kcats=):
+Rather than building a bespoke imperative diff/materialization engine, =kcats= provides both the streaming transducer =parse= and reusable stdlib diff/materialization helpers (=diff-assoc=, =diff-step=, =diff-stream=, and =materialize-step=, defined in =src/kcats/stdlib/generators.kcats=):
 
 #+begin_example kcats
-  [parse [[spec [[[item input-container] [program partial-parser]]
-                 [[program parsed-item-generator]]]] ...]
+  [parse           [[spec [[[item input-container] [program partial-parser]]
+                           [[program parsed-item-generator]]]] ...]
+  [diff-assoc      [[spec [[[association new-state] [association old-state]]
+                           [[list diff-ops] [association next-state]]]] ...]
+  [diff-step       [[spec [[[list current-output] [association snap] [association prev-state]]
+                           [[list updated-output] [association next-state]]]] ...]
+  [diff-stream     [[spec [[[program snapshot-generator]] [[program diff-generator]]]] ...]
+  [materialize-step [[spec [[[list current-output] [item event] [association state]]
+                           [[list updated-output] [association next-state]]]] ...]
 #+end_example
 
 In =parse=:
-+ =input-container= holds the running accumulator state (an unparsed byte/string buffer when decoding wire streams, a =(id -> hash)= map when emitting diffs, or a materialized fileset =association= when applying diffs).
-+ =partial-parser= receives =( state event output_queue )= on the stack and returns =( new_state new_output_queue )=: updating =state=, optionally pushing emitted items onto =output_queue= for incremental/live consumption, and automatically flushing a non-empty final =state= once a finite stream ends (when =parse= passes =🔳= as the EOF marker).
++ =input-container= holds the running accumulator state (an unparsed byte/string buffer when decoding wire streams, a snapshot =association= in =diff-stream=, or a materialized state =association= in =materialize-step=).
++ =partial-parser= receives =( state event output_queue )= on the stack and returns =( new_state new_output_queue )=: updating =state=, pushing emitted items onto =output_queue= for live incremental consumption, and flushing a non-empty final =state= once a finite upstream stream ends.
 
 This unifies all three streaming stages under one mechanism:
 
-1. *Materializing Event Streams (=Events -> State / Fileset=)*: Diff events (=upsert=, =tombstone=) stream into =parse=, folding cleanly into a live fileset =association= (or writing through to a local directory):
+1. *Materializing Event Streams (=Events -> State=)*: Diff events (=upsert=, =tombstone=, optional =[checkpoint]=) stream into =[materialize-step] 🔳 association parse=, folding cleanly into an in-memory materialized =association= (and emitting intermediate snapshots whenever =[checkpoint]= arrives):
 
 #+begin_src kcats
   [[upsert "README.md" "v1"]
    [upsert "app.kcats" "1 2 +"]
    [upsert "README.md" "v2"]
    [tombstone "app.kcats"]]
-  [[apply-diff [[[[[upsert 1️⃣ 2️⃣] [[🎁] 🪄 assign]]
-                  [[tombstone 1️⃣] [🎁 unassign]]] 🧤 ▶️] 🪄]]]
-  [[[apply-diff] 🔳 association parse ▶️] assemble]
-  let ▶️
+  [[materialize-step] 🔳 association parse ▶️] assemble
 #+end_src
 
 #+RESULTS:
@@ -70,20 +74,21 @@ This unifies all three streaming stages under one mechanism:
 [["README.md" "v2"]]
 #+end_src
 
-2. *Generating Diffs (=Snapshots -> Diff Events=)*: Holding the prior =(id -> content_hash)= map lets a publisher filter candidate records so only newly added or modified records emit =graph-node= / =graph-edge= upserts (and missing IDs emit =graph-tombstone=):
+2. *Generating Diffs (=Snapshots -> Diff Events=)*: Consecutive snapshots fold through =diff-stream= (=diff-assoc= / =diff-step=) to emit minimal =[upsert k v]= and =[tombstone k]= delta events:
 
 #+begin_src kcats
-  [[changed-items [[hash] 🛡️ [[[id] 🔍 🎁 •👥 🔍] 🪄 = ☯️] 🔗 🧲 ▶️ •🗑️]]
-   [pride [[[id "pg:1342"] [title "Pride and Prejudice"]]]]
-   [frank [[[id "pg:84"] [title "Frankenstein"]]]]]
-  [pride hash [[["pg:1342" 1️⃣]]] 🎒 first pride frank pair changed-items]
-  let ▶️
+  [["README.md" "v1"] ["app.kcats" "1 2 +"]] association
+  [["README.md" "v2"]] association
+  pair
+  [diff-stream collect] assemble
 #+end_src
 
 #+RESULTS:
 #+begin_src kcats
-[[[id "pg:84"]
-  [title "Frankenstein"]]]
+[[upsert "app.kcats" "1 2 +"]
+ [upsert "README.md" "v1"]
+ [upsert "README.md" "v2"]
+ [tombstone "app.kcats"]]
 #+end_src
 
 3. *Streaming Format Parsing (=Raw Chunks -> Items=)*: Upstream wire decoding (=file-out liberator [parse-utf8] #b64 "" parse [parse-edn] "" parse=) and custom chunk parsers compose directly in the very same generator pipeline before diffing or materialization.
@@ -123,8 +128,12 @@ No dedicated republication ontology is needed. The only schema extension require
 #+end_src
 
 ** Merkle-Chunked Binary Blobs (=BlobStore=)
-*** Fixed Chunks and RFC 6962 Range Proofs
-Binary blobs are partitioned into fixed-size leaf blocks:
+*** Hybrid Storage Layout, Fixed Chunks, and RFC 6962 Range Proofs
+Binary blobs use a *hybrid `BlobStore`* in =graph_store=:
++ *Compact SQLite Metadata*: =blob_manifests= and =blob_chunk_proofs= sit outside =nodes= / =nodes_fts= so binary files never bloat property-graph indexes.
++ *Flat Sparse CAS Files*: Chunk payloads live directly on disk in one sparse content-addressed file per =merkle_root= under =<blob_dir>/<aa>/<bb>/<hex>.blob= (or =.encblob= when encrypted), allowing zero-copy read-only hardlink handoff (=blob-file= / =book-open=) to external OS viewers once complete.
+
+Blobs are partitioned into fixed-size leaf blocks:
 + =65536= bytes (64 KiB) for random-access archives (=.pmtiles= map archives, =.zim= encyclopedia slices) where small byte-range reads dominate.
 + =262144= bytes (256 KiB) for sequential streaming assets (Opus/FLAC audio, AV1/WebM video, EPUB documents).
 
@@ -138,21 +147,24 @@ Because any leaf chunk $i$ carries a logarithmic $O(\log_2 N)$ Merkle inclusion 
 *** Encryption Policy and Future-Proof Content Addressing
 Blob encryption follows dataset visibility cleanly without premature deduplication complexity:
 + *Public Open Datasets (=encrypted = 🔳= / =false=)*: Public datasets (OSM tiles, Project Gutenberg, Wikipedia ZIMs, Creative Commons media) do not need encryption in Subverse. Wire chunks store raw plaintext bytes directly, skipping AEAD overhead while preserving full RFC 6962 integrity against =merkle_root=.
-+ *Private or Access-Controlled Datasets (=encrypted = ✅= / =true=)*: Personal media libraries, private backups, or capability-gated releases derive a random 32-byte =BlobKey= (or inherit from =StreamKey=) and encrypt each chunk via ChaCha20-Poly1305 with deterministic per-chunk HKDF-SHA256 subkeys/nonces—preserving blind =opaque_chunks= caching on untrusted durability relays.
++ *Private or Access-Controlled Datasets (=encrypted = ✅= / =true=)*: Personal media libraries, private backups, or capability-gated releases derive a random 32-byte =BlobKey= (or inherit from =StreamKey=) and encrypt each chunk via ChaCha20-Poly1305 with deterministic per-chunk HKDF-SHA256 subkeys/nonces—preserving blind caching on untrusted durability relays without holding the decryption key.
 + *Future-Proof Addressing Invariant (No Dedup Implemented Now)*: Cross-publisher chunk deduplication and convergent encryption are intentionally out of scope for now. To ensure nothing makes dedup harder to add later:
-  1. Key the local =blob_chunks= storage table and =libp2p= chunk-fetch protocol strictly by =(merkle_root, chunk_index)=—never coupled to =stream_id= or =identity_id=.
+  1. Key the local =blob_chunk_proofs= table, CAS files, and =libp2p= chunk-fetch protocol (=/subverse/stream/1.0.0=) strictly by =(merkle_root, chunk_index)=—never coupled to =stream_id= or =identity_id=.
   2. Always record =chunk_size= (using the canonical 64 KiB / 256 KiB defaults) and optional plaintext =sha256= on =Blob= nodes.
   Because unencrypted public blobs chunked at the same canonical =chunk_size= yield identical =(merkle_root, chunk_index)= keys across independent publishers, cross-publisher deduplication will drop in later as a pure storage/fetcher optimization with zero schema or wire changes.
 
-*** Proposed =BlobStore= Words in =kcats= (Phase 1 Target)
-Following =kcats= ToS-first =[spec [[in1 in2 ...] [out1 ...]]]= conventions:
+*** Implemented =BlobStore= Words in =kcats= and =subverse_core=
+Following =kcats= ToS-first =[spec [[in1 in2 ...] [out1 ...]]]= conventions (all 7 core I/O/network words are revoked in =functional=):
 
 #+begin_example kcats
-  [blob-put   [[spec [[[sized opts] [item bytes-or-path]] [association]]]]] ;; chunks file/bytes -> Blob ref
-  [blob-get   [[spec [[[association blob-ref] [association peer]] [bytes]]]]] ;; fetches & verifies whole blob
-  [blob-slice [[spec [[[integer len] [integer offset] [association blob-ref] [association peer]] [bytes]]]]] ;; range-verified partial read
-  [blob-share [[spec [[[association blob-ref] [association peer]] [boolean]]]]] ;; announces merkle_root providers on DHT
-  [blob-sync  [[spec [[[association blob-ref] [association peer]] [association]]]]] ;; syncs missing chunks into local BlobStore
+  [blob-put   [[spec [[[sized opts] [item source]] [association]]]]]        ;; chunks bytes or file path -> Blob descriptor
+  [blob-info  [[spec [[[item blob]] [sized]]]]]                              ;; returns BlobStatus (present_chunks, chunk_count, complete, has_key)
+  [blob-share [[spec [[[item blob] [association peer]] [boolean]]]]]         ;; announces merkle_root providers on Kademlia DHT
+  [blob-sync  [[spec [[[item blob] [association peer]] [association]]]]]     ;; downloads & verifies missing chunks (supports blind relay sync)
+  [blob-get   [[spec [[[item blob] [association peer]] [bytes]]]]]           ;; syncs missing chunks & returns verified plaintext bytes
+  [blob-slice [[spec [[[integer len] [integer offset] [item blob] [association peer]] [bytes]]]]] ;; range-verified partial read
+  [blob-file  [[spec [[[item blob] [association peer]] [string]]]]]          ;; syncs & exports read-only file path (zero-copy hardlink when unencrypted)
+  [book-open  [[spec [[[item target]] [string]]]]]                           ;; syncs attached CAS Blob for a Book/Blob/node ID, opens OS viewer, returns path
 #+end_example
 
 Standard P2P swarm seeding (=stream-share= / =blob-share= and =opaque_chunks= backup relays) automatically distributes read bandwidth across subscribers without requiring multi-worker conversion coordination.
@@ -210,9 +222,9 @@ These five Wave 1 datasets exercise all three publication patterns (=eager=, =sh
 + *Self-Publishing Flow (Blogs, Newsletters, Podcasts, Markdown Folders)*:
   + Import a local Hugo/Jekyll/Obsidian Markdown folder or existing RSS/Atom/Podcast feed into a sovereign stream (=Article=, =PodcastEpisode=, =Audio= =Blob=, =Image= cover art).
   + Incremental =parse=-based diffing appends only new posts or modified entries, realizing the RSS replacement goal in [[file:roadmap.org][roadmap.org]].
-+ *Project Gutenberg (~75,000 Public-Domain Books)*:
-  + Entire catalog metadata (=Book=, =Person= authors, =Subject=, =Language=, =has_blob= -> EPUB/HTML/plaintext =Blob=) compresses to ~40 MB as one =eager= index stream—small enough to replicate across peers and search instantaneously offline via =nodes_fts=.
-  + Individual EPUBs (~300 KB average) live as unencrypted =Blob=s (=chunk_size: 262144=) fetched via =blob-sync= only when a user opens a book, then automatically re-seeded by readers.
++ *Project Gutenberg (~75,000 Public-Domain Books — Implemented via =subverse-connect gutenberg=)*:
+  + Standalone streaming reader parses =rdf-files.tar.bz2= (via =MultiBzDecoder=) or extracted RDF trees into =bucket_00=..=bucket_63= streams (=Book= =pg:ebook:<id>=, =Person= =pg:author:<id>=, =Concept= =pg:subject:<slug>=) annotated with =_content_hash= for zero-mutation incremental re-runs.
+  + Optional =--epub-mirror= ingests EPUB files directly into the hybrid CAS =BlobStore= (=chunk_size: 262144=, =encrypted: false=), linking =(:Book)-[:has_blob]->(:Blob)= so =book-open= syncs an EPUB on demand and exports a zero-copy read-only hardlink for the OS reader.
 
 ** 3. Music Catalogs & Audio Folders (MusicBrainz + FLAC/Opus)
 + *Pattern*: =eager= / prefix-=sharded= catalog + =BlobStore=.
@@ -232,21 +244,24 @@ These five Wave 1 datasets exercise all three publication patterns (=eager=, =sh
   + Wraps PeerTube APIs and =yt-dlp --dump-json= / stream extraction inside the Converter Weave.
   + Video payloads use fragmented MP4 / WebM with cue tables upfront and =chunk_size: 262144=, allowing =blob-slice= range requests to start playback quickly and seek cleanly, cached by DHT lookup key across peers.
 
-** 5. Wikidata Entity Graph & Wikipedia ZIM Shards
+** 5. Wikidata Entity Graph (Implemented via =subverse-connect wikidata=) & Wikipedia ZIM Shards
 + *Pattern*: =sharded= + range-verified =BlobStore=.
-+ *Wikidata Entity & Concordance Graph*:
-  + Filters Wikidata JSON/RDF dumps into topic- or prefix-sharded =graph_store= streams (=wikidata:Q42=, =Entity=, =Place=, =Person=, =Organization=, =Concept=).
-  + Emits cross-dataset concordance edges and external identifiers bridging Wikidata $\leftrightarrow$ OpenStreetMap (=wikidata= tag) $\leftrightarrow$ MusicBrainz $\leftrightarrow$ Project Gutenberg, directly powering Subverse's cross-domain "Universal Address Book" ([[file:design-notes.org][design-notes.org]]).
++ *Wikidata Entity & Concordance Graph (Implemented)*:
+  + Streams multi-stream =.json.bz2= dumps in $O(1)$ memory via =MultiBzDecoder= alongside optional =enwiki-abstract.xml.gz= leads (indexed in a scratch SQLite DB), filtering strictly to items carrying an English Wikipedia sitelink (=sitelinks.enwiki=).
+  + Uses *uniform sharding* (a =Root Catalog= of =DatasetShard= pointers + 1,024 =Q_num mod 1024= entity buckets + 256 FNV-1a 2-char normalized ASCII prefix index shards carrying =EntityIndex= nodes), with no special-cased vital subset.
+  + Maps common =P31= classes (=Person=, =City=, =StateProvince=, =Country=, =Organization=, =Book=, =Place=, =Entity=) and structural edges, and joins Wikidata $\leftrightarrow$ Project Gutenberg via =P2034= / =P1938= (=same_entity_as=).
+  + =subverse_core='s =wiki-lookup= word resolves Q-IDs directly from =bucket_{q_num % 1024}= or searches the single matched 2-char prefix shard on demand over =libp2p= without downloading unrelated buckets.
 + *Range-Sliced Wikipedia =.zim= Archives*:
   + Kiwix =.zim= files (split by language and topic: e.g., =wikipedia_en_medicine=, =wikipedia_en_all_nopic=, =wiktionary=) are published as unencrypted =Blob=s (=chunk_size: 65536=) alongside a compact title/redirect =graph_store= index stream.
   + Reading any article uses =blob-slice= to fetch just the ZIM directory pointer and compressed cluster chunk from peers with RFC 6962 proof verification—providing private, censorship-resistant encyclopedia access on mobile devices without downloading 100 GB upfront.
 
-* Implementation Phases
+* Implementation Status
 
-+ *Phase 1 — =BlobStore= & =Blob= Schema*:
-  + Implement content-addressed =(merkle_root, chunk_index)= =BlobStore= tables, RFC 6962 range proofs, and =libp2p= chunk exchange in =graph_store= and =kcats= (=blob-put=, =blob-get=, =blob-slice=, =blob-share=, =blob-sync=), completing [[file:roadmap.org][roadmap.org]]'s binary-blob milestone.
-  + Add =Blob= and =has_blob= to =schemas/filesystem_and_media.json=.
-+ *Phase 2 — =kcats= =parse= Diff / Materialization Modules & On-Demand Weave*:
-  + Package reusable =kcats= words for snapshot-to-diff emission, diff-to-fileset materialization (both onto in-memory associations and local directories), and the DHT-backed on-demand pull-through weave template.
-+ *Phase 3 — Wave 1 Starter Adapters*:
-  + Deliver end-to-end adapters for all five Wave 1 datasets (OSM =.pmtiles= + POI graph, RSS/Podcast/Markdown + Project Gutenberg, MusicBrainz + FLAC/Opus folders, PeerTube/CC-YouTube on-demand bridge, and Wikidata + =.zim= shards).
++ *Phase 1 — Hybrid =BlobStore= & =Blob= Schema (DONE)*:
+  + Implemented content-addressed =(merkle_root, chunk_index)= =BlobStore= tables (=blob_manifests=, =blob_chunk_proofs=) + flat sparse CAS =.blob= / =.encblob= files, RFC 6962 range proofs, zero-copy hardlink file export (=blob-file=), and =libp2p= chunk exchange in =graph_store= and =kcats= (=blob-put=, =blob-info=, =blob-share=, =blob-sync=, =blob-get=, =blob-slice=, =blob-file=).
+  + Added =Blob= and =has_blob= to =schemas/filesystem_and_media.json= and upgraded =subverse_core= (=resolve_blob_bytes=, =book-open=, =wiki-lookup=).
++ *Phase 2 — =kcats= =parse= Diff / Materialization Modules (DONE)*:
+  + Packaged reusable =diff-assoc=, =diff-step=, =diff-stream=, and =materialize-step= words in =src/kcats/stdlib/generators.kcats= (verified lint-clean and roundtrip-tested).
++ *Phase 3 — Starter Connectors (=connectors/= Crate)*:
+  + *DONE*: Standalone =subverse_connectors= crate (=subverse-connect=) implementing incremental =wikidata= and =gutenberg= (+ EPUB =BlobStore=) adapters, verified end-to-end across two =libp2p= peers in =e2e_wikidata_and_gutenberg_p2p_selective_sync_partial_slice_and_book_open=.
+  + *Next*: OpenStreetMap regional =.pmtiles= + POI graph (once map viewer UI lands), MusicBrainz / FLAC-Opus catalogs, and on-demand PeerTube/video pull-through weaves (once video player / external delegation UX is finalized).

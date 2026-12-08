@@ -45,9 +45,10 @@ Implemented in =graph_store= and exposed to =kcats= (=stream-seal=, =stream-chun
 + Chunks are deterministically encrypted with ChaCha20-Poly1305 using per-chunk keys and nonces derived via HKDF-SHA256 from the 32-byte =StreamKey=.
 + Wire chunks are committed into an RFC 6962 append-only Merkle tree. Signing a =StreamHead= (=stream_id=, =tree_size=, =seq_end=, =root_hash=, =timestamp=) with Ed25519 authenticates all prior chunks and fixes ordering without per-item signatures; inclusion proofs allow out-of-order chunk swarming and consistency proofs (=stream_heads=) detect forks and equivocation.
 + Untrusted durability/backup peers without the =StreamKey= verify Merkle proofs and store/serve encrypted =opaque_chunks= without reading plaintext.
-*** TODO Binary and large-blob attachment streams
-Content-addressed / chunked transport for media files (images, audio, documents, map tiles, archives) referenced by graph nodes:
-+ Content-addressed =(merkle_root, chunk_index)= =BlobStore= outside =nodes_fts= with RFC 6962 inclusion proofs, range-verified partial reads (=blob-slice= for =.pmtiles=, =.zim=, and media seeking), and =encrypted: false | true= support (see [[file:republishing.org][republishing.org]]).
+*** DONE Binary and large-blob attachment streams
+Implemented content-addressed / chunked transport in =graph_store='s hybrid =BlobStore= (=blob_manifests= + =blob_chunk_proofs= in SQLite outside =nodes_fts=, paired with flat sparse CAS =.blob= / =.encblob= files on disk) and exposed to =kcats= / =subverse_core=:
++ Fixed-size chunking (=65536= for random-access archives, =262144= for streaming assets) with RFC 6962 Merkle inclusion proofs, enabling partial range-verified fetches (=blob-slice=) and full verification (=blob-sync=, =blob-get=, =blob-share=).
++ Supports =encrypted: false= public open datasets (zero-copy read-only hardlink file export via =blob-file= / =book-open=) and =encrypted: true= private ChaCha20-Poly1305 blobs with blind relay syncing (=has_key: 🔳=). See [[file:republishing.org][republishing.org]].
 ** TODO p2p protocol (libp2p)
 *** TODO Messages for exchanging identities, signed and encrypted content
 *** TODO Distributed Hash Table for network locations, stream seeding peers etc
@@ -142,15 +143,16 @@ simple mechanism to combine them and display them in some ordering
 Often these are just glorified messengers with a bit of
 activity-specific logic. For example, sports apps have builtin
 concepts of teams.
-** TODO External dataset republication ([[file:republishing.org][republishing.org]])
-*** TODO Minimal =Blob= / =has_blob= schema extension in =filesystem_and_media.json=
-*** TODO =kcats= =parse=-based stream diffing, fileset materialization, and on-demand weave helpers
-*** TODO Wave 1 starter adapters
+** INPROGRESS External dataset republication ([[file:republishing.org][republishing.org]])
+*** DONE Minimal =Blob= / =has_blob= schema extension in =filesystem_and_media.json=
+*** DONE =kcats= =parse=-based stream diffing and materialization helpers (=diff-assoc=, =diff-step=, =diff-stream=, =materialize-step=)
+*** DONE Starter connectors: Wikidata & Project Gutenberg (=connectors/= crate, =subverse-connect=)
++ =wikidata=: $O(1)$-memory streaming =.json.bz2= (=MultiBzDecoder=) + =enwiki-abstract.xml.gz= reader; uniform =Root Catalog= + 1,024 =Q_num mod 1024= buckets + 256 FNV-1a 2-char prefix shards; =P31= schema mapping; =P2034= / =P1938= =same_entity_as= Gutenberg joins; =wiki-lookup= on-demand client word.
++ =gutenberg=: Streaming =.tar.bz2= RDF parser (=Book=, =Person=, =Concept=) + 256 KiB EPUB =BlobStore= ingestion (=has_blob=); =book-open= OS viewer handoff via zero-copy =blob-file=.
+*** TODO Remaining Wave 1 starter adapters (deferred until viewer UI settles)
 + OpenStreetMap regional =.pmtiles= vector tiles + POI/address graph shards
-+ RSS / Podcast / Markdown publisher & Project Gutenberg catalog + EPUB blobs
-+ MusicBrainz metadata graph + local FLAC/Opus & Creative Commons audio catalogs
-+ On-demand PeerTube / Creative Commons video pull-through weave with FTS transcripts
-+ Wikidata entity/concordance graph & range-sliced Wikipedia =.zim= shards
++ RSS / Podcast / Markdown publisher & MusicBrainz + FLAC/Opus audio catalogs
++ On-demand PeerTube / Creative Commons video pull-through weave with FTS transcripts & Wikipedia =.zim= shards
 ** TODO more detailed app design
 We need to solidify exactly how the app design and underlying
 framework will be. Yes, there's immutable authenticated streams, and
