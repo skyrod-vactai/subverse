@@ -323,11 +323,75 @@ fn extract_blob_data_from_properties(props_json: &str) -> Option<Vec<u8>> {
     entries.get("data").and_then(resolve_bytes_field)
 }
 
-/// Reads the binary `data` payload from a granular `Blob` stream in `db_path`, if available,
-/// falling back to content-addressed `Blob` lookup by `sha256` / `blob_<hash>` in `nodes`.
+fn extract_merkle_and_key(
+    entries: &BTreeMap<String, Item>,
+    depth: u8,
+) -> Option<([u8; 32], Option<[u8; 32]>)> {
+    if depth > 2 {
+        return None;
+    }
+    if let Some(root) = entries
+        .get("merkle_root")
+        .or_else(|| entries.get("merkle-root"))
+        .and_then(resolve_bytes_32_field)
+    {
+        let key_opt = entries
+            .get("key")
+            .or_else(|| entries.get("blob_key"))
+            .and_then(resolve_bytes_32_field);
+        return Some((root, key_opt));
+    }
+    if let Some(nested_blob) = entries.get("blob").and_then(extract_assoc_entries) {
+        return extract_merkle_and_key(&nested_blob, depth + 1);
+    }
+    None
+}
+
+/// Reads the binary `data` payload from the hybrid CAS `BlobStore` (`merkle_root` or
+/// `has_blob` edge), falling back to legacy granular `Blob` streams and `nodes` JSON blobs.
 pub fn resolve_blob_bytes(db_path: &Path, entries: &BTreeMap<String, Item>) -> Option<Vec<u8>> {
     if let Some(bytes) = entries.get("data").and_then(resolve_bytes_field) {
         return Some(bytes);
+    }
+    if let Some((merkle_root, key_opt)) = extract_merkle_and_key(entries, 0) {
+        if let Ok(shared) = kcats_db::open_shared_store(db_path) {
+            if let Ok(guard) = shared.lock() {
+                if let Ok(bytes) = guard.read_blob_all(&merkle_root, key_opt.as_ref()) {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    if let Some(node_id) = entries.get("id").and_then(item_as_str) {
+        let trimmed = node_id.trim();
+        if !trimmed.is_empty() {
+            if let Ok(shared) = kcats_db::open_shared_store(db_path) {
+                if let Ok(guard) = shared.lock() {
+                    if let Ok(props_json) = guard.connection().query_row(
+                        "SELECT b.properties
+                         FROM current_edges e
+                         JOIN current_nodes b ON b.id = e.target_id
+                         WHERE e.source_id = ?1 AND e.relation = 'has_blob' AND b.type = 'Blob'
+                         ORDER BY b.row_id DESC LIMIT 1",
+                        [trimmed],
+                        |row| row.get::<_, String>(0),
+                    ) {
+                        if let Some(blob_item) = item_from_properties_json(&props_json) {
+                            if let Some(be) = extract_assoc_entries(&blob_item) {
+                                if let Some((merkle_root, key_opt)) = extract_merkle_and_key(&be, 0)
+                                {
+                                    if let Ok(bytes) =
+                                        guard.read_blob_all(&merkle_root, key_opt.as_ref())
+                                    {
+                                        return Some(bytes);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     if let Some(blob_sid) = entries
         .get("blob_stream_id")

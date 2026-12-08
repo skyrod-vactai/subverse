@@ -94,6 +94,44 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Folds common Latin diacritics and splits text into ASCII lowercase alphanumeric tokens
+/// of length >= 2 for uniform 256-way Wikidata prefix sharding and query matching.
+pub fn normalize_wikidata_tokens(text: &str) -> Vec<String> {
+    let mut clean = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => {
+                clean.push('a');
+            }
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => clean.push('e'),
+            'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => clean.push('i'),
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' => {
+                clean.push('o');
+            }
+            'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => clean.push('u'),
+            'ñ' | 'Ñ' => clean.push('n'),
+            'ç' | 'Ç' => clean.push('c'),
+            'ý' | 'ÿ' | 'Ý' => clean.push('y'),
+            'ß' => clean.push_str("ss"),
+            c if c.is_ascii_alphanumeric() => clean.push(c.to_ascii_lowercase()),
+            _ => clean.push(' '),
+        }
+    }
+    clean
+        .split_whitespace()
+        .filter(|tok| tok.len() >= 2)
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Computes the uniform 256-way FNV-1a shard key `prefix_XXX` for a 2-char lowercase ASCII prefix.
+pub fn wikidata_prefix_shard_key(p2: &[u8; 2]) -> String {
+    let mut h: u32 = 2166136261;
+    h = (h ^ (p2[0] as u32)).wrapping_mul(16777619);
+    h = (h ^ (p2[1] as u32)).wrapping_mul(16777619);
+    format!("prefix_{:03}", h % 256)
+}
+
 fn make_message_item(author_id: &str, author_name: &str, sent_at_ms: i64, content: Item) -> Item {
     assoc::Association::derive_iter([
         (fit!("type"), fit!("Message")),
@@ -1866,7 +1904,9 @@ fn build_notify_dictionary(base_env: &Environment) -> Dictionary {
         stream-follow stream-sync stream-unfollow stream-unlock timer vault \
         local-peer new-stream new-weave view-stream weave-pipe join-room \
         introduce link-identity send-to bg jobs stop notify-when reset-notify \
-        notify-policy notify-default respond-to cite responses cited-by";
+        notify-policy notify-default respond-to cite responses cited-by \
+        blob-put blob-info blob-share blob-sync blob-get blob-slice blob-file \
+        book-open open-book open-external wiki-lookup wikidata wiki";
     let prog = format!(
         "dictionary [words] [[{revoked}] [resolve 🎁 unassign] 🪜 ▶️] update \
          \"{escaped}\" encode inscribe 🔀 🎁 [1️⃣ 🔗] 🎒 [modules] 🔀 update"
@@ -2882,13 +2922,15 @@ async fn sync_stream_spec_with_retry(
     }
 }
 
-async fn sync_capability_with_retry(
+#[allow(clippy::too_many_arguments)]
+async fn sync_capability_with_retry_opts(
     peer_assoc: &Item,
     db_path: &Path,
     sid: String,
     pk_bytes: [u8; 32],
     script_hash_opt: Option<[u8; 32]>,
     key_bytes_opt: Option<[u8; 32]>,
+    unencrypted_explicit: bool,
     skip_if_nonempty: bool,
 ) {
     let mut spec_pairs: Vec<(assoc::KeyItem, Item)> = vec![
@@ -2902,11 +2944,33 @@ async fn sync_capability_with_retry(
     }
     if let Some(k) = key_bytes_opt {
         spec_pairs.push((fit!("key"), k.to_vec().fit()));
-    } else if script_hash_opt.is_some() {
+    } else if script_hash_opt.is_some() || unencrypted_explicit {
         spec_pairs.push((fit!("encrypted"), false.fit()));
     }
     let spec = assoc::Association::derive_iter(spec_pairs).fit();
     sync_stream_spec_with_retry(peer_assoc, db_path, &sid, spec, skip_if_nonempty).await;
+}
+
+async fn sync_capability_with_retry(
+    peer_assoc: &Item,
+    db_path: &Path,
+    sid: String,
+    pk_bytes: [u8; 32],
+    script_hash_opt: Option<[u8; 32]>,
+    key_bytes_opt: Option<[u8; 32]>,
+    skip_if_nonempty: bool,
+) {
+    sync_capability_with_retry_opts(
+        peer_assoc,
+        db_path,
+        sid,
+        pk_bytes,
+        script_hash_opt,
+        key_bytes_opt,
+        false,
+        skip_if_nonempty,
+    )
+    .await;
 }
 
 /// Syncs any remote stream capabilities referenced inside `item` into this node's `GraphStore`!
@@ -2961,8 +3025,20 @@ async fn sync_referenced_streams_recursively(
                 .or(sh_opt),
         ) {
             let key_opt = entries.get("key").and_then(mapper::resolve_bytes_32_field);
-            sync_capability_with_retry(peer_assoc, db_path, sid.clone(), pk, sh_opt, key_opt, false)
-                .await;
+            let unencrypted_explicit = entries
+                .get("encrypted")
+                .is_some_and(|v| !mapper::item_as_bool(v));
+            sync_capability_with_retry_opts(
+                peer_assoc,
+                db_path,
+                sid.clone(),
+                pk,
+                sh_opt,
+                key_opt,
+                unencrypted_explicit,
+                false,
+            )
+            .await;
 
             // Recursively sync any blob_stream_id / contact_stream_id inside the newly synced stream items!
             let inner_items = if let Ok(shared) = kcats_db::open_shared_store(db_path) {
@@ -5240,9 +5316,10 @@ impl SubverseNode {
         }
 
         // 2. Start this node's libp2p peer actor bound explicitly to `db_path`
+        let mdns_enabled = !cfg!(test) && std::env::var_os("SUBVERSE_NO_MDNS").is_none();
         let peer_cfg = assoc::Association::derive_iter([
             (fit!("db"), db_path.clone().fit()),
-            (fit!("mdns"), (!cfg!(test)).fit()),
+            (fit!("mdns"), mdns_enabled.fit()),
         ])
         .fit();
         let peer_assoc = block_on_tokio(kcats_p2p::peer_start(peer_cfg).into_future())
@@ -14574,6 +14651,8 @@ fn is_workspace_sentinel_op(op: &str) -> bool {
             | "reset-notify"
             | "notify-policy"
             | "notify-default"
+            | "book-open"
+            | "wiki-lookup"
     )
 }
 
@@ -14638,9 +14717,261 @@ fn restore_sentinel_inputs(
             push_key("target");
         }
         "responses" | "cited-by" => push_key("target"),
+        "book-open" => push_key("target"),
+        "wiki-lookup" => push_key("query"),
         "vault" | "jobs" => {}
         _ => {}
     }
+}
+
+fn resolve_blob_ref_item_for_open(db_path: &Path, target: &Item) -> Result<Item, String> {
+    let has_merkle = |e: &BTreeMap<String, Item>| {
+        e.contains_key("merkle_root") || e.contains_key("merkle-root")
+    };
+
+    let lookup_id = match extract_assoc_entries(target) {
+        Some(entries) => {
+            if has_merkle(&entries) {
+                return Ok(target.clone());
+            }
+            if let Some(blob_sub) = entries.get("blob") {
+                if let Some(be) = extract_assoc_entries(blob_sub) {
+                    if has_merkle(&be) {
+                        return Ok(blob_sub.clone());
+                    }
+                }
+            }
+            entries
+                .get("id")
+                .and_then(item_as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        }
+        None => item_as_str(target)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    };
+
+    let Some(target_id) = lookup_id else {
+        return Err(
+            "book-open expects a Blob, Book/File association with [merkle_root], or node ID string."
+                .to_string(),
+        );
+    };
+
+    let shared = kcats_db::open_shared_store(db_path)
+        .map_err(|e| format!("failed opening GraphStore: {e:?}"))?;
+    let guard = shared
+        .lock()
+        .map_err(|_| "GraphStore lock poisoned".to_string())?;
+
+    if let Ok(root) = decode_digest_32(&target_id) {
+        if let Ok(Some(bref)) = guard.blob_ref(&root) {
+            return Ok(kcats_db::blob_ref_to_item(&bref));
+        }
+    }
+
+    if let Ok(props_json) = guard.connection().query_row(
+        "SELECT properties FROM current_nodes WHERE id = ?1 AND type = 'Blob' ORDER BY row_id DESC LIMIT 1",
+        [target_id.as_str()],
+        |r| r.get::<_, String>(0),
+    ) {
+        if let Some(item) = mapper::item_from_properties_json(&props_json) {
+            return Ok(item);
+        }
+    }
+
+    let edge_props: Option<String> = guard
+        .connection()
+        .query_row(
+            "SELECT b.properties
+             FROM current_edges e
+             JOIN current_nodes b ON b.id = e.target_id
+             WHERE e.source_id = ?1 AND e.relation = 'has_blob' AND b.type = 'Blob'
+             ORDER BY b.row_id DESC LIMIT 1",
+            [target_id.as_str()],
+            |r| r.get::<_, String>(0),
+        )
+        .ok();
+    drop(guard);
+
+    if let Some(props_json) = edge_props {
+        if let Some(item) = mapper::item_from_properties_json(&props_json) {
+            return Ok(item);
+        }
+    }
+
+    Err(format!("No CAS Blob found for target \"{target_id}\""))
+}
+
+fn spawn_os_external_viewer(path: &str) {
+    if cfg!(test) || std::env::var_os("SUBVERSE_NO_SPAWN").is_some() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(path);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", path]);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = cmd.spawn();
+}
+
+fn parse_wikidata_qnum(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let stripped = if trimmed.len() > 9 && trimmed[..9].eq_ignore_ascii_case("wikidata:") {
+        &trimmed[9..]
+    } else {
+        trimmed
+    };
+    let digits = stripped.strip_prefix('Q').or_else(|| stripped.strip_prefix('q'))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
+fn sync_wikidata_shard_on_demand(
+    peer_assoc: &Item,
+    db_path: &Path,
+    shard_key: &str,
+) -> Result<Option<String>, String> {
+    let shard_info: Option<(String, [u8; 32], bool)> = {
+        let shared = kcats_db::open_shared_store(db_path)
+            .map_err(|e| format!("failed opening GraphStore: {e:?}"))?;
+        let store = shared
+            .lock()
+            .map_err(|_| "GraphStore lock poisoned".to_string())?;
+        let props_opt: Option<String> = store
+            .connection()
+            .query_row(
+                "SELECT properties
+                 FROM current_nodes
+                 WHERE type = 'DatasetShard'
+                   AND json_extract(properties, '$.dataset') = 'wikidata'
+                   AND json_extract(properties, '$.shard_key') = ?1
+                 ORDER BY row_id DESC LIMIT 1",
+                [shard_key],
+                |r| r.get::<_, String>(0),
+            )
+            .ok();
+        if let Some(props_json) = props_opt {
+            let val: serde_json::Value = serde_json::from_str(&props_json)
+                .map_err(|e| format!("invalid DatasetShard properties: {e}"))?;
+            let sid = val
+                .get("target_stream_id")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .ok_or_else(|| "DatasetShard missing target_stream_id".to_string())?;
+            let pk_str = val
+                .get("target_pubkey")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "DatasetShard missing target_pubkey".to_string())?;
+            let pk_bytes = decode_digest_32(pk_str)
+                .map_err(|e| format!("invalid DatasetShard pubkey: {e:?}"))?;
+            let already = store.contiguous_readable_seq(&sid).unwrap_or(0) > 0;
+            Some((sid, pk_bytes, already))
+        } else {
+            None
+        }
+    };
+
+    let Some((target_sid, pk_bytes, already)) = shard_info else {
+        return Ok(None);
+    };
+
+    if !already {
+        block_on_tokio(kcats_db::with_scoped_db_path(
+            db_path.to_path_buf(),
+            sync_capability_with_retry_opts(
+                peer_assoc,
+                db_path,
+                target_sid.clone(),
+                pk_bytes,
+                None,
+                None,
+                true,
+                true,
+            ),
+        ));
+    }
+
+    Ok(Some(target_sid))
+}
+
+fn hydrate_wikidata_entity(db_path: &Path, entity_id: &str) -> Option<Item> {
+    let (props_json, raw_edges) = {
+        let shared = kcats_db::open_shared_store(db_path).ok()?;
+        let store = shared.lock().ok()?;
+        let props_json: String = store
+            .connection()
+            .query_row(
+                "SELECT properties
+                 FROM current_nodes
+                 WHERE id = ?1 AND type <> 'EntityIndex'
+                 ORDER BY row_id DESC LIMIT 1",
+                [entity_id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()?;
+        let mut edges_out: Vec<(String, String)> = Vec::new();
+        if let Ok(mut stmt) = store.connection().prepare(
+            "SELECT relation, target_id FROM current_edges WHERE source_id = ?1 ORDER BY id ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map([entity_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    edges_out.push(row);
+                }
+            }
+        }
+        (props_json, edges_out)
+    };
+
+    let base_item = mapper::item_from_properties_json(&props_json)?;
+    let Ok(mut assoc) = assoc::Associative::try_derive(base_item) else {
+        return mapper::item_from_properties_json(&props_json);
+    };
+
+    let mut edge_items: Vec<Item> = Vec::with_capacity(raw_edges.len());
+    let mut same_as_items: Vec<Item> = Vec::new();
+    for (rel, dst) in raw_edges {
+        if rel == "same_entity_as" {
+            same_as_items.push(dst.clone().fit());
+        }
+        edge_items.push(
+            assoc::Association::derive_iter([
+                (fit!("relation"), rel.fit()),
+                (fit!("target"), dst.fit()),
+            ])
+            .fit(),
+        );
+    }
+    assoc = assoc
+        .insert(fit!("edges"), List::derive_iter(edge_items).fit())
+        .0;
+    if !same_as_items.is_empty() {
+        assoc = assoc
+            .insert(fit!("same_entity_as"), List::derive_iter(same_as_items).fit())
+            .0;
+    }
+    Some(assoc.fit())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -15245,6 +15576,212 @@ fn run_single_workspace_sentinel(
                 let (responses, cited_by) = query_item_relations(db_path, &target_id, &guard.weaves);
                 let list = if op == "responses" { responses } else { cited_by };
                 new_stack_oldest_first.push(List::derive_iter(list).fit());
+            }
+            "book-open" => {
+                let target = entries.get("target").cloned().unwrap_or(Item::Nothing);
+                let blob_ref_item = resolve_blob_ref_item_for_open(db_path, &target)?;
+                let peer_assoc = guard.peer_assoc.clone();
+                let file_item = block_on_tokio(kcats_db::with_scoped_db_path(
+                    db_path.to_path_buf(),
+                    kcats_p2p::blob_file(peer_assoc, blob_ref_item).into_future(),
+                ))
+                .map_err(|e| format!("book-open failed: {e:?}"))?;
+                let path_str = item_as_str(&file_item)
+                    .ok_or_else(|| "blob-file did not return a filesystem path string".to_string())?;
+                spawn_os_external_viewer(&path_str);
+                new_stack_oldest_first.push(path_str.fit());
+            }
+            "wiki-lookup" => {
+                let raw_query = entries.get("query").cloned().unwrap_or(Item::Nothing);
+                let peer_assoc = guard.peer_assoc.clone();
+
+                let (catalog_opt, query_str) = match &raw_query {
+                    Item::List(l) if l.len() == 2 && extract_assoc_entries(&raw_query).is_none() => {
+                        let elems: Vec<Item> = l.iter().cloned().collect();
+                        let q = item_as_str(&elems[1]).ok_or_else(|| {
+                            "wiki-lookup [catalog query] expects a query string in position 2"
+                                .to_string()
+                        })?;
+                        (Some(elems[0].clone()), q)
+                    }
+                    Item::Program(p) => {
+                        let l = List::derive((**p).clone());
+                        if l.len() == 2 && extract_assoc_entries(&raw_query).is_none() {
+                            let elems: Vec<Item> = l.iter().cloned().collect();
+                            let q = item_as_str(&elems[1]).ok_or_else(|| {
+                                "wiki-lookup [catalog query] expects a query string in position 2"
+                                    .to_string()
+                            })?;
+                            (Some(elems[0].clone()), q)
+                        } else {
+                            return Err("wiki-lookup expects a Q-ID or search query string.".to_string());
+                        }
+                    }
+                    other => (
+                        None,
+                        item_as_str(other).ok_or_else(|| {
+                            "wiki-lookup expects a Q-ID, search string, or [catalog query] pair."
+                                .to_string()
+                        })?,
+                    ),
+                };
+
+                if let Some(cat_item) = catalog_opt {
+                    block_on_tokio(kcats_db::with_scoped_db_path(
+                        db_path.to_path_buf(),
+                        sync_referenced_streams_recursively(&peer_assoc, db_path, &cat_item, 0),
+                    ));
+                }
+
+                let mut hydrated: Vec<Item> = Vec::new();
+                if let Some(q_num) = parse_wikidata_qnum(&query_str) {
+                    let bucket_key = format!("bucket_{:04}", q_num % 1024);
+                    let _ = sync_wikidata_shard_on_demand(&peer_assoc, db_path, &bucket_key)?;
+                    let eid = format!("wikidata:Q{q_num}");
+                    if let Some(ent) = hydrate_wikidata_entity(db_path, &eid) {
+                        hydrated.push(ent);
+                    }
+                } else {
+                    let tokens = normalize_wikidata_tokens(&query_str);
+                    if !tokens.is_empty() {
+                        let first_bytes = tokens[0].as_bytes();
+                        let p2 = [first_bytes[0], first_bytes[1]];
+                        let prefix_key = wikidata_prefix_shard_key(&p2);
+                        let prefix_sid_opt =
+                            sync_wikidata_shard_on_demand(&peer_assoc, db_path, &prefix_key)?;
+
+                        #[derive(Clone)]
+                        struct IndexHit {
+                            exact_rank: u8,
+                            sitelink_count: i64,
+                            entity_id: String,
+                            q_num: u64,
+                        }
+
+                        let mut candidates: Vec<IndexHit> = Vec::new();
+                        {
+                            let shared = kcats_db::open_shared_store(db_path)
+                                .map_err(|e| format!("failed opening GraphStore: {e:?}"))?;
+                            let store = shared
+                                .lock()
+                                .map_err(|_| "GraphStore lock poisoned".to_string())?;
+                            let sql = if prefix_sid_opt.is_some() {
+                                "SELECT name, properties FROM current_nodes WHERE type = 'EntityIndex' AND _stream_id = ?1"
+                            } else {
+                                "SELECT name, properties FROM current_nodes WHERE type = 'EntityIndex'"
+                            };
+                            let mut stmt = store
+                                .connection()
+                                .prepare(sql)
+                                .map_err(|e| format!("failed preparing EntityIndex query: {e}"))?;
+                            let mut collect_row = |name: String, props_json: String| {
+                                let Ok(val) = serde_json::from_str::<serde_json::Value>(&props_json) else {
+                                    return;
+                                };
+                                let entity_id = val
+                                    .get("entity_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                let q_num_opt = val
+                                    .get("q_num")
+                                    .and_then(|v| v.as_u64())
+                                    .or_else(|| parse_wikidata_qnum(&entity_id));
+                                let Some(q_num) = q_num_opt else {
+                                    return;
+                                };
+                                let aliases_text = val
+                                    .get("aliases_text")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default();
+                                let desc = val
+                                    .get("description")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default();
+                                let sitelink_count = val
+                                    .get("sitelink_count")
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(0);
+                                let combined_tokens = normalize_wikidata_tokens(&format!(
+                                    "{name} {aliases_text} {desc}"
+                                ));
+                                let matches_all = tokens.iter().all(|qt| {
+                                    combined_tokens.iter().any(|ct| ct.contains(qt.as_str()))
+                                });
+                                if !matches_all {
+                                    return;
+                                }
+                                let exact_norm_name = normalize_wikidata_tokens(&name) == tokens;
+                                let exact_case = name.trim().eq_ignore_ascii_case(query_str.trim());
+                                let exact_rank = if exact_case {
+                                    2
+                                } else if exact_norm_name {
+                                    1
+                                } else {
+                                    0
+                                };
+                                candidates.push(IndexHit {
+                                    exact_rank,
+                                    sitelink_count,
+                                    entity_id,
+                                    q_num,
+                                });
+                            };
+
+                            if let Some(ref sid) = prefix_sid_opt {
+                                if let Ok(rows) = stmt.query_map([sid.as_str()], |r| {
+                                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                                }) {
+                                    for row in rows.flatten() {
+                                        collect_row(row.0, row.1);
+                                    }
+                                }
+                            } else if let Ok(rows) = stmt.query_map([], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                            }) {
+                                for row in rows.flatten() {
+                                    collect_row(row.0, row.1);
+                                }
+                            }
+                        }
+
+                        candidates.sort_by(|a, b| {
+                            b.exact_rank
+                                .cmp(&a.exact_rank)
+                                .then_with(|| b.sitelink_count.cmp(&a.sitelink_count))
+                                .then_with(|| a.q_num.cmp(&b.q_num))
+                        });
+
+                        let mut seen_eids: HashSet<String> = HashSet::new();
+                        let mut top_hits: Vec<(String, u64)> = Vec::new();
+                        for hit in candidates {
+                            if seen_eids.insert(hit.entity_id.clone()) {
+                                top_hits.push((hit.entity_id, hit.q_num));
+                                if top_hits.len() >= 10 {
+                                    break;
+                                }
+                            }
+                        }
+
+                        let mut synced_buckets: HashSet<u64> = HashSet::new();
+                        for (eid, q_num) in top_hits {
+                            let b = q_num % 1024;
+                            if synced_buckets.insert(b) {
+                                let bucket_key = format!("bucket_{b:04}");
+                                let _ = sync_wikidata_shard_on_demand(
+                                    &peer_assoc,
+                                    db_path,
+                                    &bucket_key,
+                                )?;
+                            }
+                            if let Some(ent) = hydrate_wikidata_entity(db_path, &eid) {
+                                hydrated.push(ent);
+                            }
+                        }
+                    }
+                }
+
+                new_stack_oldest_first.push(List::derive_iter(hydrated).fit());
             }
         _ => {}
     }
@@ -21103,5 +21640,118 @@ END:VCARD\r\n";
             titles_at_end,
             vec!["Post 4", "Post 5", "Post 6", "Post 7", "Post 8"]
         );
+    }
+
+    #[test]
+    fn cas_blob_store_resolve_blob_bytes_and_word_help() {
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("subverse_cas_blob_{unique_ns}.db"));
+
+        let payload = b"EPUB test payload across CAS BlobStore".to_vec();
+        let shared = kcats_db::open_shared_store(&db_path).expect("open shared store");
+        let blob_ref = {
+            let mut store = shared.lock().unwrap();
+            let blob_ref = store
+                .put_blob_bytes(
+                    &payload,
+                    graph_store::BlobPutOpts {
+                        chunk_size: 262_144,
+                        encrypted: false,
+                        key: None,
+                        mime_type: "application/epub+zip".to_string(),
+                        filename: "test.epub".to_string(),
+                    },
+                )
+                .expect("put_blob_bytes");
+
+            let merkle_b64 = encode_b64(&blob_ref.merkle_root);
+            let blob_node_id = format!("blob:{merkle_b64}");
+            let sid = "test_cas_stream";
+            let (_, pk) = signing_keypair_from_seed(&[9u8; 32]);
+            store
+                .ensure_stream_with_auth(sid, &pk, "data", false, "ed25519", None)
+                .unwrap();
+            store
+                .append_node_upsert(
+                    sid,
+                    &blob_node_id,
+                    "Blob",
+                    "test.epub",
+                    &serde_json::json!({
+                        "merkle_root": merkle_b64,
+                        "byte_size": blob_ref.byte_size,
+                        "chunk_size": blob_ref.chunk_size,
+                        "chunk_count": blob_ref.chunk_count,
+                        "encrypted": false,
+                        "mime_type": "application/epub+zip",
+                        "filename": "test.epub",
+                    }),
+                    1000,
+                )
+                .unwrap();
+            store
+                .append_node_upsert(
+                    sid,
+                    "pg:ebook:99999",
+                    "Book",
+                    "Sample Book",
+                    &serde_json::json!({ "title": "Sample Book" }),
+                    1001,
+                )
+                .unwrap();
+            store
+                .append_edge_upsert(
+                    sid,
+                    Some("e_has_blob_99999"),
+                    "pg:ebook:99999",
+                    "has_blob",
+                    &blob_node_id,
+                    &serde_json::json!({}),
+                    1002,
+                )
+                .unwrap();
+            blob_ref
+        };
+        drop(shared);
+
+        // 1. Resolve directly from [merkle_root ...] association
+        let mut direct_entries = BTreeMap::new();
+        direct_entries.insert(
+            "merkle_root".to_string(),
+            encode_b64(&blob_ref.merkle_root).fit(),
+        );
+        assert_eq!(
+            mapper::resolve_blob_bytes(&db_path, &direct_entries).as_deref(),
+            Some(payload.as_slice())
+        );
+
+        // 2. Resolve via (:Book)-[:has_blob]->(:Blob) edge
+        let mut book_entries = BTreeMap::new();
+        book_entries.insert("id".to_string(), "pg:ebook:99999".to_string().fit());
+        assert_eq!(
+            mapper::resolve_blob_bytes(&db_path, &book_entries).as_deref(),
+            Some(payload.as_slice())
+        );
+
+        // 3. word_help classifies `blob-*` under P2P & Streams, and Wikidata token normalization folds diacritics
+        let pipe_ns = kcats::stdlib_hashes::get_module_names()
+            .into_iter()
+            .find(|&(_, stem)| stem == "pipes-builtins")
+            .map(|(ns, _)| ns)
+            .expect("pipes-builtins module hash");
+        assert_eq!(
+            word_help::module_display_name(pipe_ns, Some("blob-slice"), None),
+            "P2P & Streams"
+        );
+        assert_eq!(
+            normalize_wikidata_tokens("Zürich, Jane Austen!"),
+            vec!["zurich", "jane", "austen"]
+        );
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_dir_all(db_path.with_extension("blobs"));
     }
 }

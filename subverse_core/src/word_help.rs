@@ -45,6 +45,7 @@ pub fn module_display_name(ns: &[u8], word: Option<&str>, subverse_ns: Option<&[
                 }
                 if w.starts_with("peer-")
                     || w.starts_with("stream-")
+                    || w.starts_with("blob-")
                     || w.starts_with("dht-")
                     || w.starts_with("root-")
                     || w == "default-peer"
