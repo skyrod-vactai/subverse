@@ -348,7 +348,17 @@ fn e2e_wikidata_and_gutenberg_pure_kcats_p2p_selective_sync_slice_and_sandbox() 
     let pub_db = dir.join("publisher.db");
     let client_db = dir.join("client.db");
     let cache_dir = resolve_cache_dir();
-    let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+    let schemas_dir = std::env::var("SUBVERSE_SCHEMAS_DIR")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .or_else(|| {
+            let p = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+            p.exists().then_some(p)
+        })
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../android/app/src/main/assets/schemas")
+        });
 
     let (wiki_dump, wiki_abs) = write_wikidata_fixtures(&dir);
     let (rdf_tar_bz2, epub_mirror, expected_epub) = write_gutenberg_fixtures(&dir);
