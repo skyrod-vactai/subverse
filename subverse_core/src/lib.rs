@@ -5,9 +5,11 @@ pub mod markdown_doc;
 pub mod seed;
 pub mod ui_model;
 pub mod vcard;
+pub mod visual_hash;
 pub mod word_help;
 
 pub use ui_model::*;
+pub use visual_hash::{visual_hash_portrait, VisualHashPortrait};
 
 use cache::cache::Cache;
 use graph_store::{
