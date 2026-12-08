@@ -1,0 +1,25 @@
+[package]
+name = "subverse_headless"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "subverse"
+path = "src/main.rs"
+
+[features]
+default = ["connectors"]
+connectors = ["dep:subverse_connectors"]
+
+[dependencies]
+subverse_core = { path = "../subverse_core" }
+subverse_connectors = { path = "../connectors", optional = true }
+clap = { version = "4.5", features = ["derive"] }
+directories = "5"
+flume = "=0.11.0"
+getrandom = "0.2"
+hex = "0.4"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "=1.38.1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }

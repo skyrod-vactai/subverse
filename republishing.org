@@ -222,9 +222,9 @@ These five Wave 1 datasets exercise all three publication patterns (=eager=, =sh
 + *Self-Publishing Flow (Blogs, Newsletters, Podcasts, Markdown Folders)*:
   + Import a local Hugo/Jekyll/Obsidian Markdown folder or existing RSS/Atom/Podcast feed into a sovereign stream (=Article=, =PodcastEpisode=, =Audio= =Blob=, =Image= cover art).
   + Incremental =parse=-based diffing appends only new posts or modified entries, realizing the RSS replacement goal in [[file:roadmap.org][roadmap.org]].
-+ *Project Gutenberg (~75,000 Public-Domain Books — Implemented via =subverse-connect gutenberg=)*:
-  + Standalone streaming reader parses =rdf-files.tar.bz2= (via =MultiBzDecoder=) or extracted RDF trees into =bucket_00=..=bucket_63= streams (=Book= =pg:ebook:<id>=, =Person= =pg:author:<id>=, =Concept= =pg:subject:<slug>=) annotated with =_content_hash= for zero-mutation incremental re-runs.
-  + Optional =--epub-mirror= ingests EPUB files directly into the hybrid CAS =BlobStore= (=chunk_size: 262144=, =encrypted: false=), linking =(:Book)-[:has_blob]->(:Blob)= so =book-open= syncs an EPUB on demand and exports a zero-copy read-only hardlink for the OS reader.
++ *Project Gutenberg (~75,000 Public-Domain Books — Published via =publish-gutenberg= in =connectors.kcats=)*:
+  + Bounded streaming reader axiom =gutenberg-records= parses =rdf-files.tar.bz2= (via =MultiBzDecoder=) or extracted RDF trees into a =Handoff= pipe of shard envelopes without writing directly to =SQLite= in Rust. Pure-=kcats= 4-worker pipelines (=ingest-dataset-records=, =seal-dataset-catalog=) open deterministic resumed streams (=ensure-stream= with =[batch-size 256] [skip-unchanged ✅]=) across =bucket_0=..=bucket_63= and 2-char SHA-256 prefix shards (=Book= =pg:ebook:<id>=, =Person= =pg:author:<id>=, =Concept= =pg:subject:<slug>=), ingest optional EPUB files via =blob-put= (=chunk_size: 262144=, =encrypted: 🔳=, =has_blob=), and publish a self-contained interactive =[type Weave]= (=gutenberg-weave=) to =public-stream=.
+  + On vanilla consumers (Desktop/Mobile/CLI, with zero =connectors= code needed), =follow= discovers the Weave in =weaves-db=, =new-weave= or Desktop `[▶ Run Weave]` launches its sandboxed on-demand query loop, and =book-open= / `[📖 Open]` syncs any EPUB blob and exports a zero-copy read-only hardlink for the OS reader.
 
 ** 3. Music Catalogs & Audio Folders (MusicBrainz + FLAC/Opus)
 + *Pattern*: =eager= / prefix-=sharded= catalog + =BlobStore=.
@@ -244,13 +244,12 @@ These five Wave 1 datasets exercise all three publication patterns (=eager=, =sh
   + Wraps PeerTube APIs and =yt-dlp --dump-json= / stream extraction inside the Converter Weave.
   + Video payloads use fragmented MP4 / WebM with cue tables upfront and =chunk_size: 262144=, allowing =blob-slice= range requests to start playback quickly and seek cleanly, cached by DHT lookup key across peers.
 
-** 5. Wikidata Entity Graph (Implemented via =subverse-connect wikidata=) & Wikipedia ZIM Shards
+** 5. Wikidata Entity Graph (Published via =publish-wikidata= in =connectors.kcats=) & Wikipedia ZIM Shards
 + *Pattern*: =sharded= + range-verified =BlobStore=.
 + *Wikidata Entity & Concordance Graph (Implemented)*:
-  + Streams multi-stream =.json.bz2= dumps in $O(1)$ memory via =MultiBzDecoder= alongside optional =enwiki-abstract.xml.gz= leads (indexed in a scratch SQLite DB), filtering strictly to items carrying an English Wikipedia sitelink (=sitelinks.enwiki=).
-  + Uses *uniform sharding* (a =Root Catalog= of =DatasetShard= pointers + 1,024 =Q_num mod 1024= entity buckets + 256 FNV-1a 2-char normalized ASCII prefix index shards carrying =EntityIndex= nodes), with no special-cased vital subset.
-  + Maps common =P31= classes (=Person=, =City=, =StateProvince=, =Country=, =Organization=, =Book=, =Place=, =Entity=) and structural edges, and joins Wikidata $\leftrightarrow$ Project Gutenberg via =P2034= / =P1938= (=same_entity_as=).
-  + =subverse_core='s =wiki-lookup= word resolves Q-IDs directly from =bucket_{q_num % 1024}= or searches the single matched 2-char prefix shard on demand over =libp2p= without downloading unrelated buckets.
+  + Bounded streaming reader axiom =wikidata-records= streams multi-stream =.json.bz2= dumps in $O(1)$ memory via =MultiBzDecoder= alongside optional =enwiki-abstract.xml.gz= leads (indexed in a scratch SQLite DB), filtering strictly to items carrying an English Wikipedia sitelink (=sitelinks.enwiki=).
+  + Pure-=kcats= 4-worker ingestion (=ingest-dataset-records=, =seal-dataset-catalog=) builds a =DatasetShard= catalog + 1,024 =Q_num mod 1024= entity buckets + 256 SHA-256 2-char normalized ASCII prefix index shards carrying =EntityIndex= nodes, mapping =P31= classes and =P2034= / =P1938= =same_entity_as= Gutenberg joins.
+  + =publish-wikidata= publishes a self-contained =[type Weave]= (=wikidata-weave=) onto =public-stream=. Any subscriber runs ="<publisher_root>" follow= and launches it under the restricted =weave_dict= sandbox: queries resolve Q-IDs directly from =bucket_{q_num % 1024}= or search the single matched 2-char prefix shard on demand over =libp2p= via =stream-sync= without downloading unrelated buckets.
 + *Range-Sliced Wikipedia =.zim= Archives*:
   + Kiwix =.zim= files (split by language and topic: e.g., =wikipedia_en_medicine=, =wikipedia_en_all_nopic=, =wiktionary=) are published as unencrypted =Blob=s (=chunk_size: 65536=) alongside a compact title/redirect =graph_store= index stream.
   + Reading any article uses =blob-slice= to fetch just the ZIM directory pointer and compressed cluster chunk from peers with RFC 6962 proof verification—providing private, censorship-resistant encyclopedia access on mobile devices without downloading 100 GB upfront.
@@ -259,9 +258,10 @@ These five Wave 1 datasets exercise all three publication patterns (=eager=, =sh
 
 + *Phase 1 — Hybrid =BlobStore= & =Blob= Schema (DONE)*:
   + Implemented content-addressed =(merkle_root, chunk_index)= =BlobStore= tables (=blob_manifests=, =blob_chunk_proofs=) + flat sparse CAS =.blob= / =.encblob= files, RFC 6962 range proofs, zero-copy hardlink file export (=blob-file=), and =libp2p= chunk exchange in =graph_store= and =kcats= (=blob-put=, =blob-info=, =blob-share=, =blob-sync=, =blob-get=, =blob-slice=, =blob-file=).
-  + Added =Blob= and =has_blob= to =schemas/filesystem_and_media.json= and upgraded =subverse_core= (=resolve_blob_bytes=, =book-open=, =wiki-lookup=).
+  + Added =Blob= and =has_blob= to =schemas/filesystem_and_media.json= and upgraded =subverse_core= (=resolve_blob_bytes=, =book-open= / =open-external=, and sandboxed =Weave= execution).
 + *Phase 2 — =kcats= =parse= Diff / Materialization Modules (DONE)*:
   + Packaged reusable =diff-assoc=, =diff-step=, =diff-stream=, and =materialize-step= words in =src/kcats/stdlib/generators.kcats= (verified lint-clean and roundtrip-tested).
-+ *Phase 3 — Starter Connectors (=connectors/= Crate)*:
-  + *DONE*: Standalone =subverse_connectors= crate (=subverse-connect=) implementing incremental =wikidata= and =gutenberg= (+ EPUB =BlobStore=) adapters, verified end-to-end across two =libp2p= peers in =e2e_wikidata_and_gutenberg_p2p_selective_sync_partial_slice_and_book_open=.
++ *Phase 3 — General-Purpose Headless Runtime, Starter Connectors & Self-Contained Weaves*:
+  + *DONE*: General-purpose =subverse= headless CLI (=headless/= crate) exposing all composable =subverse_core= =kcats= axioms (=new-weave=, =ensure-stream=, =public-stream=, =follow=, =weave-items=, =book-open=, etc.) with =subverse.lock= =flock= guard, file-backed =keystore.json=, =-p= / =-f= / =-r= / =-i= / =--daemon= / =--print-invite= / =--auto-accept-invites=.
+  + *DONE*: =subverse_connectors= (=connectors/= crate + =connectors/src/connectors.kcats=) combining thin Rust streaming reader pipes (=wikidata-records=, =gutenberg-records=) with pure-=kcats= 4-worker parallel shard ingestion and sandboxed self-contained =[type Weave]= discovery, plus 1-click `[▶ Run Weave]` and `[📖 Open]` actions in Desktop cards, verified end-to-end across two =libp2p= peers in =e2e_wikidata_and_gutenberg_pure_kcats_p2p_selective_sync_slice_and_sandbox= and =cli_modes=.
   + *Next*: OpenStreetMap regional =.pmtiles= + POI graph (once map viewer UI lands), MusicBrainz / FLAC-Opus catalogs, and on-demand PeerTube/video pull-through weaves (once video player / external delegation UX is finalized).

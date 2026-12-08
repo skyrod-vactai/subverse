@@ -3,26 +3,30 @@ use bzip2::Compression as BzCompression;
 use flate2::write::GzEncoder;
 use flate2::Compression as GzCompression;
 use kcats::derivation::*;
-use kcats::fit;
-use kcats::serialize::Emit;
-use kcats::types::container::associative::Association;
-use kcats::types::container::pipe::{db as kcats_db, p2p as kcats_p2p};
-use kcats::types::container::List;
+use kcats::types::container::pipe::db as kcats_db;
 use kcats::types::Item;
-use std::future::IntoFuture;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-use subverse_connectors::{
-    catalog_capability_item, ingest_gutenberg, ingest_wikidata, share_published_dataset,
-    GutenbergConfig, WikidataConfig,
-};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use subverse_connectors::register_connectors_module;
 use subverse_core::{
-    HostNetworkState, HostPowerState, NodeEvent, PlatformHost, SubverseNode, UiKind,
+    HeadlessNodeConfig, HostNetworkState, HostPowerState, NodeEvent, PlatformHost, SubverseNode,
+    UiKind,
 };
 
-struct TestHost;
+struct TestHost {
+    keystore: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+impl TestHost {
+    fn new() -> Self {
+        Self {
+            keystore: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
 
 impl PlatformHost for TestHost {
     fn network_state(&self) -> HostNetworkState {
@@ -53,11 +57,15 @@ impl PlatformHost for TestHost {
         out
     }
 
-    fn secure_get(&self, _key: String) -> Option<Vec<u8>> {
-        None
+    fn secure_get(&self, key: String) -> Option<Vec<u8>> {
+        self.keystore.lock().ok()?.get(&key).cloned()
     }
 
-    fn secure_set(&self, _key: String, _value: Vec<u8>) -> bool {
+    fn secure_set(&self, key: String, value: Vec<u8>) -> bool {
+        let Ok(mut g) = self.keystore.lock() else {
+            return false;
+        };
+        g.insert(key, value);
         true
     }
 
@@ -75,9 +83,29 @@ fn temp_test_dir(tag: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("subverse_conn_{tag}_{}_{}", std::process::id(), ns));
+    let dir =
+        std::env::temp_dir().join(format!("subverse_conn_{tag}_{}_{}", std::process::id(), ns));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn resolve_cache_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("KCATS_CACHE") {
+        let p = PathBuf::from(env_dir.trim());
+        if p.exists() {
+            return p;
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let std_path = PathBuf::from(home).join(".local/share/kcats/cache");
+        if std_path.exists() {
+            return std_path;
+        }
+    }
+    directories::ProjectDirs::from("org", "skyrod", "kcats")
+        .unwrap()
+        .data_dir()
+        .join("cache")
 }
 
 fn write_wikidata_fixtures(dir: &Path) -> (PathBuf, PathBuf) {
@@ -267,84 +295,117 @@ fn eval_text_on_tos(node: &SubverseNode, code: &str) -> String {
     let r = node.eval_kcats("workspace".to_string(), code.to_string());
     assert!(r.ok, "kcats `{code}` failed: {:?}", r.error_message);
     let tree = node.inspect_slot(0).expect("ToS inspect_slot(0)");
-    match &tree.nodes[tree.root as usize].kind {
+    let out = match &tree.nodes[tree.root as usize].kind {
         UiKind::Text { value, .. } => value.clone(),
         other => panic!("expected Text UiKind on ToS, got {other:?}"),
+    };
+    node.drop_slot(0);
+    out
+}
+
+fn eval_edn_tos(node: &SubverseNode, code: &str) -> String {
+    let r = node.eval_kcats("workspace".to_string(), code.to_string());
+    assert!(r.ok, "kcats `{code}` failed: {:?}", r.error_message);
+    let items = node.stack_items_edn();
+    assert!(!items.is_empty(), "expected non-empty stack after `{code}`");
+    let tos = items[0].clone();
+    node.drop_slot(0);
+    tos
+}
+
+fn wait_for_weave_items_len(node: &SubverseNode, weave_id: &str, min_len: usize) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let len_str = eval_text_on_tos(node, &format!("\"{weave_id}\" weave-items 📏 string"));
+        let len = len_str.parse::<usize>().unwrap_or(0);
+        if len >= min_len {
+            return (0..len)
+                .map(|i| {
+                    eval_text_on_tos(node, &format!("\"{weave_id}\" weave-items [{i}] 🔍 emit"))
+                })
+                .collect();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for weave `{weave_id}` to emit {min_len} item(s)"
+        );
+        std::thread::sleep(Duration::from_millis(80));
     }
 }
 
-#[test]
-fn e2e_wikidata_and_gutenberg_p2p_selective_sync_partial_slice_and_book_open() {
-    std::env::set_var("SUBVERSE_NO_SPAWN", "1");
-    std::env::set_var("SUBVERSE_NO_MDNS", "1");
+fn lookup_shard_stream_id(node: &SubverseNode, dataset: &str, shard_key: &str) -> String {
+    let code = format!(
+        "[[s? DatasetShard [[dataset \"{dataset}\"] [shard_key \"{shard_key}\"]]] [limit 1]] [s?] graph-query first [s shard_cap id] 🔍"
+    );
+    eval_text_on_tos(node, &code)
+}
 
-    let dir = temp_test_dir("e2e");
+#[test]
+fn e2e_wikidata_and_gutenberg_pure_kcats_p2p_selective_sync_slice_and_sandbox() {
+    std::env::set_var("SUBVERSE_NO_SPAWN", "1");
+
+    let dir = temp_test_dir("e2e_kcats");
     let pub_db = dir.join("publisher.db");
     let client_db = dir.join("client.db");
-    let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
-        .unwrap()
-        .data_dir()
-        .join("cache");
+    let cache_dir = resolve_cache_dir();
     let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
 
     let (wiki_dump, wiki_abs) = write_wikidata_fixtures(&dir);
     let (rdf_tar_bz2, epub_mirror, expected_epub) = write_gutenberg_fixtures(&dir);
 
-    // Initialize Client SubverseNode first (also sets PlatformConfig stdlib cache!)
-    let node_b = SubverseNode::new_clean(
-        cache_dir.to_string_lossy().to_string(),
-        schemas_dir.to_string_lossy().to_string(),
-        client_db.to_string_lossy().to_string(),
-        "Reader Peer B".to_string(),
-        Arc::new(TestHost),
+    // 1. Boot Headless Publisher Node A (with connectors registered) & Vanilla Consumer Node B (without connectors)
+    let node_a = SubverseNode::new_headless(
+        HeadlessNodeConfig {
+            cache_path: cache_dir.to_string_lossy().to_string(),
+            schemas_path: schemas_dir.to_string_lossy().to_string(),
+            db_path: pub_db.to_string_lossy().to_string(),
+            device_name: "Dataset Publisher A".to_string(),
+            listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+            relays: Vec::new(),
+            mdns: false,
+            use_default_relay: false,
+        },
+        Arc::new(TestHost::new()),
+    );
+    register_connectors_module(&node_a).expect("register connectors module on publisher");
+
+    let node_b = SubverseNode::new_headless(
+        HeadlessNodeConfig {
+            cache_path: cache_dir.to_string_lossy().to_string(),
+            schemas_path: schemas_dir.to_string_lossy().to_string(),
+            db_path: client_db.to_string_lossy().to_string(),
+            device_name: "Vanilla Reader B".to_string(),
+            listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+            relays: Vec::new(),
+            mdns: false,
+            use_default_relay: false,
+        },
+        Arc::new(TestHost::new()),
     );
 
-    // 1. Peer A (Publisher) ingests compressed Wikidata & Gutenberg fixtures
-    let seed_wiki = [0x11u8; 32];
-    let seed_pg = [0x22u8; 32];
-    let wiki_cfg = WikidataConfig {
-        db_path: pub_db.clone(),
-        dump_path: wiki_dump,
-        abstracts_path: Some(wiki_abs),
-        seed: seed_wiki,
-        limit: None,
-        full_snapshot: false,
-    };
-    let wiki_report = ingest_wikidata(&wiki_cfg).expect("wikidata ingest");
-    assert_eq!(wiki_report.blobs.len(), 0);
-    assert!(
-        wiki_report.shard_streams.contains_key("bucket_0482"), // 36322 % 1024
-        "Q36322 bucket missing"
+    // 2. Publisher runs pure .kcats pipelines (`publish-wikidata` & `publish-gutenberg`)
+    let pub_wiki_cmd = format!(
+        "[[path {:?}] [abstracts-path {:?}] [entity-buckets 16] [prefix-shards 16]] publish-wikidata 🗑️",
+        wiki_dump.to_string_lossy(),
+        wiki_abs.to_string_lossy()
     );
-    assert!(
-        wiki_report.shard_streams.contains_key("bucket_0599"), // 170583 % 1024
-        "Q170583 bucket missing"
-    );
-    assert!(
-        wiki_report.shard_streams.contains_key("bucket_0084"), // 84 % 1024
-        "Q84 bucket missing"
-    );
+    let rw1 = node_a.eval_kcats("workspace".to_string(), pub_wiki_cmd.clone());
+    assert!(rw1.ok, "publish-wikidata failed: {:?}", rw1.error_message);
 
-    let pg_cfg = GutenbergConfig {
-        db_path: pub_db.clone(),
-        rdf_path: rdf_tar_bz2,
-        epub_mirror: Some(epub_mirror),
-        seed: seed_pg,
-        limit: None,
-        full_snapshot: false,
-    };
-    let pg_report = ingest_gutenberg(&pg_cfg).expect("gutenberg ingest");
-    assert_eq!(pg_report.blobs.len(), 1);
-    assert_eq!(pg_report.blobs[0].chunk_count, 3);
-    assert_eq!(pg_report.blobs[0].byte_size, 650_000);
-    let expected_merkle_root = pg_report.blobs[0].merkle_root;
+    let pub_pg_cmd = format!(
+        "[[path {:?}] [epubs-dir {:?}] [book-buckets 16] [prefix-shards 16]] publish-gutenberg 🗑️",
+        rdf_tar_bz2.to_string_lossy(),
+        epub_mirror.to_string_lossy()
+    );
+    let rp1 = node_a.eval_kcats("workspace".to_string(), pub_pg_cmd.clone());
+    assert!(rp1.ok, "publish-gutenberg failed: {:?}", rp1.error_message);
 
-    // Verify German-only Q999999 was filtered out
-    {
+    // Verify German-only Q999999 was filtered out & inspect row counts before idempotent rerun
+    let (nodes_before, edges_before, pg_merkle_root) = {
         let pub_shared = kcats_db::open_shared_store(&pub_db).unwrap();
         let pub_store = pub_shared.lock().unwrap();
-        let q999_count: i64 = pub_store
-            .connection()
+        let conn = pub_store.connection();
+        let q999_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM current_nodes WHERE id = 'wikidata:Q999999'",
                 [],
@@ -352,144 +413,195 @@ fn e2e_wikidata_and_gutenberg_p2p_selective_sync_partial_slice_and_book_open() {
             )
             .unwrap();
         assert_eq!(q999_count, 0, "non-enwiki entity Q999999 must be filtered out");
+
+        let root_b64: String = conn
+            .query_row(
+                "SELECT json_extract(properties, '$.merkle_root') FROM current_nodes WHERE id = 'pg:ebook:1342'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let root_bytes = graph_store::decode_digest_32(&root_b64).expect("valid merkle_root");
+
+        let nc: i64 = conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0)).unwrap();
+        let ec: i64 = conn.query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0)).unwrap();
+        (nc, ec, root_bytes)
+    };
+
+    // Re-running on unchanged inputs must be a zero-mutation no-op (`[skip-unchanged ✅]`)
+    assert!(node_a.eval_kcats("workspace".to_string(), pub_wiki_cmd).ok);
+    assert!(node_a.eval_kcats("workspace".to_string(), pub_pg_cmd).ok);
+    {
+        let pub_shared = kcats_db::open_shared_store(&pub_db).unwrap();
+        let pub_store = pub_shared.lock().unwrap();
+        let conn = pub_store.connection();
+        let nc: i64 = conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0)).unwrap();
+        let ec: i64 = conn.query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0)).unwrap();
+        assert_eq!(nc, nodes_before, "idempotent rerun must not append duplicate nodes");
+        assert_eq!(ec, edges_before, "idempotent rerun must not append duplicate edges");
     }
 
-    // Re-running on unchanged inputs must be a zero-mutation no-op
-    let wiki_rerun = ingest_wikidata(&wiki_cfg).expect("wikidata rerun");
-    assert_eq!(wiki_rerun.nodes_upserted, 0);
-    assert_eq!(wiki_rerun.edges_upserted, 0);
-    assert_eq!(wiki_rerun.streams_sealed, 0);
+    // 3. Vanilla Consumer Node B connects to Publisher A and calls `follow` + discovers both Weaves
+    let mut mesh_a = node_a.peer_mesh_status();
+    let mesh_deadline = Instant::now() + Duration::from_secs(5);
+    while mesh_a.listen_addrs.is_empty() && Instant::now() < mesh_deadline {
+        std::thread::sleep(Duration::from_millis(25));
+        mesh_a = node_a.peer_mesh_status();
+    }
+    let raw_addr = mesh_a.listen_addrs.first().expect("publisher listen addr");
+    let pub_dial = if raw_addr.contains("/p2p/") {
+        raw_addr.clone()
+    } else {
+        format!("{raw_addr}/p2p/{}", mesh_a.peer_id)
+    };
+    let pub_root = node_a.public_identity().address;
 
-    let pg_rerun = ingest_gutenberg(&pg_cfg).expect("gutenberg rerun");
-    assert_eq!(pg_rerun.nodes_upserted, 0);
-    assert_eq!(pg_rerun.edges_upserted, 0);
-    assert_eq!(pg_rerun.streams_sealed, 0);
-
-    // 2. Start Publisher Peer A over libp2p and share both datasets
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let (peer_a, pub_addr) = rt.block_on(async {
-        let listen_list: List = vec!["/ip4/127.0.0.1/tcp/0".to_string().fit()]
-            .into_iter()
-            .collect();
-        let cfg: Item = Association::derive_iter([
-            (fit!("listen"), listen_list.fit()),
-            (fit!("db"), pub_db.to_string_lossy().to_string().fit()),
-            (fit!("mdns"), false.fit()),
-        ])
-        .fit();
-        let peer_a = kcats_p2p::peer_start(cfg)
-            .into_future()
-            .await
-            .expect("publisher peer_start");
-        share_published_dataset(&peer_a, &wiki_report)
-            .await
-            .expect("share wikidata");
-        share_published_dataset(&peer_a, &pg_report)
-            .await
-            .expect("share gutenberg");
-
-        let info = kcats_p2p::peer_runtime_info(peer_a.clone())
-            .into_future()
-            .await
-            .expect("publisher runtime info");
-        let pub_addr = info.listen_addrs[0].clone();
-        (peer_a, pub_addr)
-    });
-
-    // 3. Connect Reader Peer B to Publisher Peer A and sync ONLY:
-    //    - Wikidata Root Catalog
-    //    - Gutenberg Root Catalog + bucket_62 (1342 % 64)
     let conn_res = node_b.eval_kcats(
         "workspace".to_string(),
-        format!("local-peer \"{pub_addr}\" peer-connect 🗑️"),
+        format!("local-peer \"{pub_dial}\" peer-connect 🗑️"),
     );
     assert!(conn_res.ok, "peer-connect failed: {:?}", conn_res.error_message);
+    std::thread::sleep(Duration::from_millis(120));
 
-    let wiki_cat_cap = catalog_capability_item(&wiki_report);
-    let pg_cat_cap = catalog_capability_item(&pg_report);
-    let pg_b62 = pg_report.shard_streams.get("bucket_62").expect("bucket_62");
-    let pg_b62_cap: Item = Association::derive_iter([
-        (fit!("type"), fit!("Stream")),
-        (fit!("id"), pg_b62.pubkey.to_vec().fit()),
-        (fit!("pubkey"), pg_b62.pubkey.to_vec().fit()),
-        (fit!("encrypted"), false.fit()),
-    ])
-    .fit();
+    let follow_res = node_b.eval_kcats("workspace".to_string(), format!("\"{pub_root}\" follow 🗑️"));
+    assert!(follow_res.ok, "follow failed: {:?}", follow_res.error_message);
 
-    for (label, cap) in [
-        ("wiki_catalog", wiki_cat_cap),
-        ("pg_catalog", pg_cat_cap),
-        ("pg_bucket_62", pg_b62_cap),
-    ] {
-        let sync_res = node_b.eval_kcats(
-            "workspace".to_string(),
-            format!("local-peer {} stream-sync 🗑️", cap.emit()),
+    // Wait for both published `[type Weave]` items to appear in `weaves-db` on Consumer Node B
+    let weaves_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let cnt_str = eval_text_on_tos(&node_b, "weaves-db 📏 string");
+        if cnt_str.parse::<usize>().unwrap_or(0) >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < weaves_deadline,
+            "timed out waiting for 2 discovered Weaves in weaves-db (got {cnt_str})"
         );
-        assert!(sync_res.ok, "sync {label} failed: {:?}", sync_res.error_message);
+        std::thread::sleep(Duration::from_millis(100));
     }
 
-    // 4. Selective Prefix + Q-ID Bucket Sync via `wiki-lookup` ("Jane Austen")
-    let ja_lookup = node_b.eval_kcats("workspace".to_string(), "\"Jane Austen\" wiki-lookup".to_string());
-    assert!(ja_lookup.ok, "Jane Austen wiki-lookup failed: {:?}", ja_lookup.error_message);
-    let ja_edn = eval_text_on_tos(&node_b, "emit");
-    let _ = node_b.eval_kcats("workspace".to_string(), "🗑️".to_string());
+    // Verify `handle_is_weave` on an inert `[type Weave]` handle before and after launching
+    let first_handle_r = node_b.eval_kcats("workspace".to_string(), "weaves-db first".to_string());
+    assert!(first_handle_r.ok);
+    let tree0 = node_b.inspect_slot(0).expect("inspect_slot(0)");
+    let h0 = tree0.nodes[tree0.root as usize]
+        .item_handle
+        .clone()
+        .expect("root item_handle on Weave");
+    assert_eq!(node_b.handle_is_weave(&h0), Some(None));
+    node_b.drop_slot(0);
+
+    // Launch all discovered weaves via pure kcats `weaves-db [new-weave] 🚜 ▶️ 🗑️`
+    let launch_res = node_b.eval_kcats(
+        "workspace".to_string(),
+        "weaves-db [new-weave] 🚜 ▶️ 🗑️".to_string(),
+    );
+    assert!(launch_res.ok, "launching weaves failed: {:?}", launch_res.error_message);
+
+    // Verify `handle_is_weave` now reports running weave ID
+    let check_handle_r = node_b.eval_kcats("workspace".to_string(), "weaves-db first".to_string());
+    assert!(check_handle_r.ok);
+    let tree0_run = node_b.inspect_slot(0).expect("inspect_slot(0)");
+    let h0_run = tree0_run.nodes[tree0_run.root as usize]
+        .item_handle
+        .clone()
+        .expect("root item_handle on running Weave");
+    assert!(matches!(node_b.handle_is_weave(&h0_run), Some(Some(_))));
+    node_b.drop_slot(0);
+
+    // 4. Selective Prefix + Bucket Sync inside the self-contained Wikidata Weave ("Jane Austen")
     assert!(
-        ja_edn.contains("wikidata:Q36322")
-            && ja_edn.contains("Person")
-            && ja_edn.contains("six major novels")
-            && ja_edn.contains("pg:author:68"),
-        "expected Q36322 Person with abstract and pg:author:68 join, got: {ja_edn}"
+        node_b
+            .eval_kcats("workspace".to_string(), "\"weave_wikidata\" \"Jane Austen\" send-to".to_string())
+            .ok
+    );
+    let ja_items = wait_for_weave_items_len(&node_b, "weave_wikidata", 1);
+    assert!(
+        ja_items[0].contains("wikidata:Q36322")
+            && ja_items[0].contains("Person")
+            && ja_items[0].contains("six major novels")
+            && ja_items[0].contains("pg:author:68"),
+        "expected Q36322 Person with abstract and pg:author:68 join, got: {}",
+        ja_items[0]
     );
 
-    let sid_q36322 = &wiki_report.shard_streams["bucket_0482"].stream_id;
-    let sid_q170583 = &wiki_report.shard_streams["bucket_0599"].stream_id;
-    let sid_q84 = &wiki_report.shard_streams["bucket_0084"].stream_id;
+    let sid_q36322 = lookup_shard_stream_id(&node_b, "wikidata", "bucket_2"); // 36322 % 16
+    let sid_q170583 = lookup_shard_stream_id(&node_b, "wikidata", "bucket_7"); // 170583 % 16
+    let sid_q84 = lookup_shard_stream_id(&node_b, "wikidata", "bucket_4"); // 84 % 16
     {
         let c_shared = kcats_db::open_shared_store(&client_db).unwrap();
         let c_store = c_shared.lock().unwrap();
-        assert!(c_store.contiguous_readable_seq(sid_q36322).unwrap_or(0) > 0);
-        assert_eq!(c_store.contiguous_readable_seq(sid_q170583).unwrap_or(0), 0);
-        assert_eq!(c_store.contiguous_readable_seq(sid_q84).unwrap_or(0), 0);
+        assert!(c_store.contiguous_readable_seq(&sid_q36322).unwrap_or(0) > 0);
+        assert_eq!(c_store.contiguous_readable_seq(&sid_q170583).unwrap_or(0), 0);
+        assert_eq!(c_store.contiguous_readable_seq(&sid_q84).unwrap_or(0), 0);
     }
 
-    // 5. Direct Q-ID Bucket Sync + Cross-Dataset Join (`Q170583`)
-    let pp_lookup = node_b.eval_kcats("workspace".to_string(), "\"Q170583\" wiki-lookup".to_string());
-    assert!(pp_lookup.ok, "Q170583 wiki-lookup failed: {:?}", pp_lookup.error_message);
-    let pp_edn = eval_text_on_tos(&node_b, "emit");
-    let _ = node_b.eval_kcats("workspace".to_string(), "🗑️".to_string());
+    // 5. Direct Q-ID Bucket Sync (`Q170583`), leaving unrelated London `bucket_4` unsynced
     assert!(
-        pp_edn.contains("wikidata:Q170583")
-            && pp_edn.contains("Book")
-            && pp_edn.contains("pg:ebook:1342"),
-        "expected Q170583 Book with same_entity_as pg:ebook:1342, got: {pp_edn}"
+        node_b
+            .eval_kcats("workspace".to_string(), "\"weave_wikidata\" \"Q170583\" send-to".to_string())
+            .ok
+    );
+    let pp_items = wait_for_weave_items_len(&node_b, "weave_wikidata", 2);
+    assert!(
+        pp_items[1].contains("wikidata:Q170583")
+            && pp_items[1].contains("Book")
+            && pp_items[1].contains("pg:ebook:1342"),
+        "expected Q170583 Book with same_entity_as pg:ebook:1342, got: {}",
+        pp_items[1]
     );
     {
         let c_shared = kcats_db::open_shared_store(&client_db).unwrap();
         let c_store = c_shared.lock().unwrap();
-        assert!(c_store.contiguous_readable_seq(sid_q170583).unwrap_or(0) > 0);
+        assert!(c_store.contiguous_readable_seq(&sid_q170583).unwrap_or(0) > 0);
         assert_eq!(
-            c_store.contiguous_readable_seq(sid_q84).unwrap_or(0),
+            c_store.contiguous_readable_seq(&sid_q84).unwrap_or(0),
             0,
-            "London shard bucket_0084 must still remain unsynced"
+            "London shard bucket_4 must still remain unsynced"
         );
     }
 
-    // 6. Partial Range-Verified Blob Fetch (`blob-slice`: 1 of 3 chunks)
+    // 6. Self-contained Project Gutenberg Weave + Partial Range-Verified `blob-slice` + `book-open`
+    assert!(
+        node_b
+            .eval_kcats(
+                "workspace".to_string(),
+                "\"weave_gutenberg\" \"Pride and Prejudice\" send-to".to_string(),
+            )
+            .ok
+    );
+    let pg_items = wait_for_weave_items_len(&node_b, "weave_gutenberg", 1);
+    assert!(
+        pg_items[0].contains("pg:ebook:1342") && pg_items[0].contains("650000"),
+        "expected Book pg:ebook:1342 with 650000 byte_size, got: {}",
+        pg_items[0]
+    );
+    assert!(
+        node_b
+            .eval_kcats("workspace".to_string(), "\"weave_gutenberg\" weave-items first".to_string())
+            .ok
+    );
+    let book_tree = node_b.inspect_slot(0).expect("inspect_slot(0) Book");
+    let book_handle = book_tree.nodes[book_tree.root as usize]
+        .item_handle
+        .clone()
+        .expect("root item_handle on Book");
+    assert!(node_b.handle_has_blob(&book_handle));
+    node_b.drop_slot(0);
+
     let expected_slice_item: Item = expected_epub[300_000..304_096].to_vec().fit();
     let slice_code = format!(
-        "local-peer [[b? Book [[id \"pg:ebook:1342\"]]] [b? has_blob f?] [f? Blob]] [f?] graph-query first [f] 🔍 300000 4096 blob-slice {} =",
-        expected_slice_item.emit()
+        "local-peer \"weave_gutenberg\" weave-items first 300000 4096 blob-slice {} =",
+        kcats::serialize::Emit::emit(&expected_slice_item)
     );
-    let slice_ok = node_b.eval_kcats("workspace".to_string(), slice_code);
-    assert!(slice_ok.ok, "blob-slice check failed: {:?}", slice_ok.error_message);
-    assert_eq!(node_b.stack_strip()[0].summary, "true");
-    let _ = node_b.eval_kcats("workspace".to_string(), "🗑️".to_string());
+    let slice_res = eval_edn_tos(&node_b, &slice_code);
+    assert_eq!(slice_res, "✅", "partial range-verified blob-slice must match fixture slice");
 
     {
         let c_shared = kcats_db::open_shared_store(&client_db).unwrap();
         let c_store = c_shared.lock().unwrap();
         let st = c_store
-            .blob_status(&expected_merkle_root)
+            .blob_status(&pg_merkle_root)
             .unwrap()
             .expect("blob status must exist after slice");
         assert_eq!(st.present_chunks, 1, "only middle chunk 1 should be fetched");
@@ -497,10 +609,7 @@ fn e2e_wikidata_and_gutenberg_p2p_selective_sync_partial_slice_and_book_open() {
         assert!(!st.complete);
     }
 
-    // 7. Full Sync & Zero-Copy Read-Only File Export (`book-open`)
-    let exported_path_str = eval_text_on_tos(&node_b, "\"pg:ebook:1342\" book-open");
-    let _ = node_b.eval_kcats("workspace".to_string(), "🗑️".to_string());
-
+    let exported_path_str = eval_text_on_tos(&node_b, "\"weave_gutenberg\" weave-items first book-open");
     let exported_path = PathBuf::from(&exported_path_str);
     assert_eq!(
         std::fs::read(&exported_path).expect("exported epub must be readable"),
@@ -516,7 +625,7 @@ fn e2e_wikidata_and_gutenberg_p2p_selective_sync_partial_slice_and_book_open() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let hex_root = hex::encode(expected_merkle_root);
+        let hex_root = hex::encode(pg_merkle_root);
         let c_shared = kcats_db::open_shared_store(&client_db).unwrap();
         let cas_path = {
             let c_store = c_shared.lock().unwrap();
@@ -533,9 +642,35 @@ fn e2e_wikidata_and_gutenberg_p2p_selective_sync_partial_slice_and_book_open() {
         );
     }
 
-    rt.block_on(async {
-        let _ = kcats_p2p::peer_stop(peer_a).into_future().await;
-    });
+    // 7. Weave Sandbox Security Verification: revoked words fail with `"word is not defined"`
+    let sandbox_probe = r#"
+    [[id "weave_sandbox_probe"]
+     [title "Sandbox Probe"]
+     [program [[display] 🔍
+               [[["/tmp/subverse_probe.txt" file-out] [[reason] 🔍] 🩹 ▶️]
+                [[vault] [[reason] 🔍] 🩹 ▶️]
+                [[my-dh] [[reason] 🔍] 🩹 ▶️]
+                [["x" new-stream] [[reason] 🔍] 🩹 ▶️]
+                [["x" book-open] [[reason] 🔍] 🩹 ▶️]]
+               [▶️] 🚜 ▶️
+               📮 🗑️]]]
+    new-weave 🗑️
+    "#;
+    let probe_launch = node_b.eval_kcats("workspace".to_string(), sandbox_probe.to_string());
+    assert!(
+        probe_launch.ok,
+        "sandbox probe weave launch failed: {:?}",
+        probe_launch.error_message
+    );
+    let probe_items = wait_for_weave_items_len(&node_b, "weave_sandbox_probe", 1);
+    let reasons = &probe_items[0];
+    let match_count = reasons.matches("word is not defined").count();
+    assert_eq!(
+        match_count, 5,
+        "all 5 revoked words inside Weave sandbox must report `word is not defined`, got: {reasons}"
+    );
+
     drop(node_b);
+    drop(node_a);
     let _ = std::fs::remove_dir_all(&dir);
 }

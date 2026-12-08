@@ -1,0 +1,301 @@
+[[wikidata-records [[spec [[[item opts]] [pipe]]]
+                    [doc "Opens a bounded streaming reader pipe emitting [[shard ...] [record ...]] associations from a Wikidata .json.bz2 / .json.gz / .json dump (and optional enwiki abstracts XML)."]]]
+  [gutenberg-records [[spec [[[item opts]] [pipe]]]
+                     [doc "Opens a bounded streaming reader pipe emitting [[shard ...] [record ...] ...] associations from a Project Gutenberg RDF archive/directory (and optional EPUB mirror)."]]]
+  [open-shard-stream [[spec [[[string shard] [sized opts]] [pipe]]]
+                      [doc "Idempotently opens or resumes a single unencrypted batched shard stream for (opts, shard)."]
+                      [definition [[[title-prefix stream-prefix] [["dataset" or] 🪄 under or pair] 🤹 •🗑️ [1️⃣ 2️⃣] #️⃣⛏️] 🪄
+                                   👥 [pair "{} {}" format] 🪄
+                                   •🔀 pair "{}:{}" format 🔀
+                                   [[key 2️⃣] [title 1️⃣] [encrypted 🔳] [batch-size 256] [skip-unchanged ✅] [share ✅]] 🎒
+                                   ensure-stream]]]]
+  [ensure-shard-pipe [[spec [[[string shard] [association pipes] [sized opts]] [pipe association sized]]]
+                      [doc "Looks up or opens the StreamIn pipe for shard in pipes cache."]
+                      [definition [over over 🎁 🔍
+                                   [•🗑️]
+                                   [[over] 🪄 under open-shard-stream
+                                    ⚓ [over] 🪄 🔀 [🎁] 🪄 assign 🔀]
+                                   ↔️]]]]
+  [append-shard-envelope [[spec [[[sized env] [pipe stream]] [pipe]]]
+                          [doc "Appends a connector record envelope (and optional CAS EPUB blob + has_blob edge) into a shard stream."]
+                          [definition [👥 [epub_path] 🔍
+                                       [over [filename mime_type]
+                                        [["application/epub+zip" or] 🪄 "book.epub" or
+                                         [[encrypted 🔳] [mime_type 2️⃣] [filename 1️⃣]] 🎒]
+                                        🤹 •🗑️
+                                        blob-put
+                                        👥 local-peer 🔀 blob-share 🗑️
+                                        [[record] 🔍] 🪄
+                                        👥 [merkle_root] 🔍 "blob:" 🔀 🔗 [id] 🔀 assign
+                                        👥 [type] unassign [id] unassign
+                                        🛟 🔗
+                                        over [id] 🔍 over [id] 🔍
+                                        over over pair "edge:has_blob:{}:{}" format
+                                        [[edge_id 1️⃣] [source 2️⃣] [relation "has_blob"] [target 3️⃣]] 🎒 association
+                                        •🔀 triplet [📮] 🪜 ▶️]
+                                       [[record] 🔍 📮]
+                                       ↔️]]]]
+  [ingest-worker-step [[spec [[[sized env] [association pipes] [sized opts]] [association sized]]]
+                       [doc "Processes one shard record envelope inside a parallel ingest worker."]
+                       [definition [👥 [⚓] 🪄 [shard] 🔍 ensure-shard-pipe [🛟] 🪄 🔀 append-shard-envelope 🗑️]]]]
+  [ingest-worker-run [[spec [[[pipe rx] [sized opts]] [association]]]
+                      [doc "Drains a worker handoff receiver, writes records to shard streams, seals tails, and returns shard -> stream-cap association."]
+                      [definition [[🔳 association] 🪄
+                                   [📤] [[⚓] 🪄 ingest-worker-step 🛟] ⏳ ▶️
+                                   🗑️ •🗑️
+                                   [[2️⃣ 1️⃣] #️⃣⛏️ 🔳 📮 stream-cap pair] 🚜 ▶️ association]]]]
+  [ingest-dataset-records [[spec [[[sized opts] [pipe records]] [association]]]
+                           [doc "Dispatches a connector records pipe across 4 parallel shard workers and returns a shard_key -> stream-cap association."]
+                           [definition [0 4 1 range
+                                        [🗑️ handoff 👥 receiver [sender] 🪄
+                                         [over] 🪄 [2️⃣ 1️⃣ ingest-worker-run] 🎒 launch pair] 🚜 ▶️
+                                        •🗑️
+                                        👥 [[second] 🚜 ▶️] 🪄 [first] 🚜 ▶️ 🔀
+                                        [🔀
+                                         [📤]
+                                         [🔀 [👥 [shard] 🔍 encode hash [0] 🔍 4 mod 🎁 ••👥 •🔀 🔍 🔀 📮 🗑️] 🪄]
+                                         ⏳ ▶️
+                                         🗑️
+                                         [🔳 📮 🗑️] 🪜 ▶️] 🪄
+                                        [📤 •🗑️ [stack] 🔍 first] 🚜 ▶️
+                                        🔳 association 🔀 [🔗] 🪜 ▶️]]]]
+  [seal-dataset-catalog [[spec [[[item opts] [association shard-caps]] [association]]]
+                         [doc "Writes DatasetShard records for shard-caps into an unencrypted catalog stream, flushes it, and returns the catalog stream-cap."]
+                         [definition [[string?] 🛡️ [🗑️ [[dataset 1️⃣] [stream-prefix 1️⃣]] 🎒 association] when ▶️
+                                      [stream-prefix dataset] [or "dataset" or] 🤹
+                                      [[stream-prefix dataset catalog-key] [[or "dataset" or ":catalog" 🔗] 🪄 🔀 or] 🤹
+                                       [[stream-prefix dataset title-prefix catalog-title]
+                                        [[[or "dataset" or] 🪄 🔀 or " Catalog" 🔗] 🪄 🔀 or] 🤹 •🗑️] 🪄
+                                       [[key 1️⃣] [title 2️⃣] [encrypted 🔳] [batch-size 256] [skip-unchanged ✅] [share ✅]] 🎒
+                                       ensure-stream] 🪄
+                                      flip
+                                      [[over] 🪄
+                                       [2️⃣ 1️⃣] #️⃣⛏️
+                                       [over over pair "{}:shard:{}" format] 🪄
+                                       [[id 2️⃣] [type DatasetShard] [name 3️⃣] [dataset 4️⃣] [shard_key 3️⃣] [shard_cap 1️⃣]] 🎒 association
+                                       📮] 🪜 ▶️
+                                      •🗑️ 🔳 📮 stream-cap]]]]
+  [wikidata-weave
+   [[spec [[[item opts]] [association]]]
+    [doc "Builds a self-contained interactive Wikidata [type Weave] association from a catalog stream-cap or options association."]
+    [definition [[[pubkey] 🔍] 🛡️ [🗑️ [[catalog-cap 1️⃣]] 🎒 association] when ▶️
+                 [catalog-cap] [] 🤹
+                 [[stream-prefix dataset] [or "wikidata" or] 🤹] 🪄
+                 [[entity_buckets entity-buckets] [or 1024 or] 🤹] •🪄
+                 [[prefix_shards prefix-shards] [or 256 or] 🤹] ••🪄
+                 [[cat-cap [1️⃣ association]] [ds-name [2️⃣]] [num-buckets [3️⃣]] [num-prefixes [4️⃣]]] 🎒
+                 [[[norm-query
+                    [[string?] 🛡️
+                     [🗑️]
+                     [[[text content query] [or or "" or] 🤹 •🗑️] [🗑️ 🗑️ ""] 🩹 ▶️
+                      [string?] 🛡️ [🗑️] [🗑️ ""] ⚖️ ▶️]
+                     ⚖️ ▶️]]
+                   [ascii-lower
+                    ["" 🔀 [number [65 91 between?] 🛡️ [🗑️ 32 +] when ▶️ character 📮] 🪜 ▶️]]
+                   [tokenize
+                    [🔳 "" 🛟
+                     [number
+                      [[[65 91 between?] [🗑️ 32 + character 📮]]
+                       [[97 123 between?] [🗑️ character 📮]]
+                       [[48 58 between?] [🗑️ character 📮]]
+                       [[✅] [🗑️ 🗑️ [📏 2 >=] 🛡️ [🗑️ 📮 ""] [🗑️ ""] ⚖️ ▶️]]]
+                      decide]
+                     🪜 ▶️
+                     [📏 2 >=] 🛡️ [🗑️ 📮] [🗑️] ⚖️ ▶️]]
+                   [parse-digits
+                    [[📏 0 =] 🛡️
+                     [🗑️ 🗑️ 🔳]
+                     [0 🔀 [[👥 integer?] 🪄 🔀 [🗑️ number [48 58 between?] 🛡️ [🗑️ 48 - [10 *] 🪄 +] [🗑️ 🗑️ 🔳] ⚖️ ▶️] [🗑️] ↔️] 🪜 ▶️]
+                     ⚖️ ▶️]]
+                   [strip-q
+                    [[📏 1 >] 🛡️ [🗑️ 📤 \q = [🗑️] [🗑️ ""] ↔️] [🗑️ ""] ⚖️ ▶️]]
+                   [all-tokens-match?
+                    [[1️⃣ 🔀 contains?] 🎒 💯 ▶️]]
+                   [sync-cap
+                    [[[[id] 🔍 stream-info [readable-seq] 🔍 positive?] [🔳] 🩹 ▶️] 🛡️
+                     [🗑️ 🗑️]
+                     [[local-peer 🔀 stream-sync 🗑️] [🗑️ 🗑️] 🩹 ▶️]
+                     ⚖️ ▶️]]]
+                  [[[ensure-catalog
+                     [[ds-name [[s? DatasetShard [[dataset 1️⃣]]] [limit 1]] 🎒 [s?] graph-query 📏 zero?] 🛡️
+                      [🗑️ [local-peer cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️]
+                      when ▶️]]
+                    [lookup-shard-cap
+                     [ds-name 🔀 [[s? DatasetShard [[dataset 2️⃣] [shard_key 1️⃣]]] [limit 1]] 🎒 [s?] graph-query]]
+                    [parse-qid
+                     [[[[📏 1 =] [🗑️ first strip-q]]
+                       [[📏 2 =] [🗑️ [first "wikidata" =] 🛡️ [🗑️ second strip-q] [🗑️ ""] ⚖️ ▶️]]
+                       [[✅] [🗑️ ""]]]
+                      decide parse-digits]]]
+                   [[[sync-shard
+                      [👥 lookup-shard-cap
+                       [📏 zero?] 🛡️
+                       [🗑️ 🗑️ [local-peer cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️ lookup-shard-cap]
+                       [•🗑️]
+                       ⚖️ ▶️
+                       [📏 positive?] 🛡️
+                       [🗑️ first [s shard_cap] 🔍 sync-cap]
+                       [🗑️]
+                       ⚖️ ▶️]]]
+                    [[[fetch-qid-num
+                       [👥 num-buckets mod string "bucket_" 🔀 🔗 sync-shard
+                        string "wikidata:Q" 🔀 🔗
+                        [[n? [[id 1️⃣]]] [limit 1]] 🎒 [n?] graph-query [[n] 🔍] 🚜 ▶️]]]
+                     [[[search-wikidata
+                        [norm-query
+                         👥 ascii-lower [tokenize] 🪄 🔀
+                         [📏 zero?] 🛡️
+                         [🗑️ 🗑️ 🗑️ 🔳]
+                         [👥 parse-qid
+                          [•🗑️ •🗑️ fetch-qid-num]
+                          [👥 first 0 2 slice encode hash [0] 🔍 num-prefixes mod string "prefix_" 🔀 🔗
+                           👥 sync-shard
+                           "wikidata:idx:" 🔀 🔗 ":" 🔗
+                           [[idx? EntityIndex [[id [1️⃣ starts?]]]] [order-by [idx?.sitelink_count desc]] [limit 200]] 🎒
+                           [idx?] graph-query [[idx] 🔍] 🚜 ▶️
+                           🔀
+                           [[description aliases_text name]
+                            [["" or] 🪄 ["" or] •🪄 "" or triplet "{} {} {}" format ascii-lower]
+                            🤹 •🗑️
+                            1️⃣ 🔀 all-tokens-match?] 🎒 🧲 ▶️
+                           🔀
+                           [[name] 🔍 "" or ascii-lower 1️⃣ =] 🎒
+                           over over [🧲 ▶️] •🪄 🎭 🧲 ▶️ 🔗
+                           [📏 5 >] 🛡️ [🗑️ 0 5 slice] when ▶️
+                           [[q_num] 🔍 fetch-qid-num] 🚜🔗 ▶️]
+                          ↔️]
+                         ⚖️ ▶️]]]
+                      [ensure-catalog
+                       👥 [display] 🔍 🔀 [local-input] 🔍
+                       [📤] [search-wikidata 🔀 [[•👥 📮 🗑️] 🪜 ▶️] 🪄] ⏳ ▶️
+                       🗑️ 🗑️] let ▶️] let ▶️] let ▶️] let ▶️] let ▶️]
+                 pair [let ▶️] 🔗
+                 [[catalog-cap icon title id]
+                  [["weave_wikidata" or] 🪄 ["Wikidata" or] •🪄 ["🌐" or] ••🪄
+                   [[id 4️⃣] [type Weave] [name 3️⃣] [title 3️⃣] [icon 2️⃣] [local-input? ✅] [inputs [1️⃣]]] 🎒 association]
+                  🤹 •🗑️] 🪄
+                 [program] 🔀 assign]]]]
+  [gutenberg-weave
+   [[spec [[[item opts]] [association]]]
+    [doc "Builds a self-contained interactive Project Gutenberg [type Weave] association from a catalog stream-cap or options association."]
+    [definition [[[pubkey] 🔍] 🛡️ [🗑️ [[catalog-cap 1️⃣]] 🎒 association] when ▶️
+                 [catalog-cap] [] 🤹
+                 [[stream-prefix dataset] [or "gutenberg" or] 🤹] 🪄
+                 [[book_buckets book-buckets] [or 64 or] 🤹] •🪄
+                 [[prefix_shards prefix-shards] [or 64 or] 🤹] ••🪄
+                 [[cat-cap [1️⃣ association]] [ds-name [2️⃣]] [num-buckets [3️⃣]] [num-prefixes [4️⃣]]] 🎒
+                 [[[norm-query
+                    [[string?] 🛡️
+                     [🗑️]
+                     [[[text content query] [or or "" or] 🤹 •🗑️] [🗑️ 🗑️ ""] 🩹 ▶️
+                      [string?] 🛡️ [🗑️] [🗑️ ""] ⚖️ ▶️]
+                     ⚖️ ▶️]]
+                   [ascii-lower
+                    ["" 🔀 [number [65 91 between?] 🛡️ [🗑️ 32 +] when ▶️ character 📮] 🪜 ▶️]]
+                   [tokenize
+                    [🔳 "" 🛟
+                     [number
+                      [[[65 91 between?] [🗑️ 32 + character 📮]]
+                       [[97 123 between?] [🗑️ character 📮]]
+                       [[48 58 between?] [🗑️ character 📮]]
+                       [[✅] [🗑️ 🗑️ [📏 2 >=] 🛡️ [🗑️ 📮 ""] [🗑️ ""] ⚖️ ▶️]]]
+                      decide]
+                     🪜 ▶️
+                     [📏 2 >=] 🛡️ [🗑️ 📮] [🗑️] ⚖️ ▶️]]
+                   [parse-digits
+                    [[📏 0 =] 🛡️
+                     [🗑️ 🗑️ 🔳]
+                     [0 🔀 [[👥 integer?] 🪄 🔀 [🗑️ number [48 58 between?] 🛡️ [🗑️ 48 - [10 *] 🪄 +] [🗑️ 🗑️ 🔳] ⚖️ ▶️] [🗑️] ↔️] 🪜 ▶️]
+                     ⚖️ ▶️]]
+                   [strip-pg
+                    [[📏 2 >] 🛡️ [🗑️ 📤 \p = [🗑️ 📤 \g = [🗑️] [🗑️ ""] ↔️] [🗑️ ""] ↔️] [🗑️ ""] ⚖️ ▶️]]
+                   [all-tokens-match?
+                    [[1️⃣ 🔀 contains?] 🎒 💯 ▶️]]
+                   [sync-cap
+                    [[[[id] 🔍 stream-info [readable-seq] 🔍 positive?] [🔳] 🩹 ▶️] 🛡️
+                     [🗑️ 🗑️]
+                     [[local-peer 🔀 stream-sync 🗑️] [🗑️ 🗑️] 🩹 ▶️]
+                     ⚖️ ▶️]]]
+                  [[[ensure-catalog
+                     [[ds-name [[s? DatasetShard [[dataset 1️⃣]]] [limit 1]] 🎒 [s?] graph-query 📏 zero?] 🛡️
+                      [🗑️ [local-peer cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️]
+                      when ▶️]]
+                    [lookup-shard-cap
+                     [ds-name 🔀 [[s? DatasetShard [[dataset 2️⃣] [shard_key 1️⃣]]] [limit 1]] 🎒 [s?] graph-query]]
+                    [parse-pgid
+                     [[[[📏 1 =] [🗑️ first [parse-digits] 🛡️ ▶️ [•🗑️] [strip-pg parse-digits] ↔️]]
+                       [[📏 3 =] [🗑️ [0 2 slice ["pg" "ebook"] =] 🛡️ [🗑️ last parse-digits] [🗑️ 🔳] ⚖️ ▶️]]
+                       [[✅] [🗑️ 🔳]]]
+                      decide]]]
+                   [[[sync-shard
+                      [👥 lookup-shard-cap
+                       [📏 zero?] 🛡️
+                       [🗑️ 🗑️ [local-peer cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️ lookup-shard-cap]
+                       [•🗑️]
+                       ⚖️ ▶️
+                       [📏 positive?] 🛡️
+                       [🗑️ first [s shard_cap] 🔍 sync-cap]
+                       [🗑️]
+                       ⚖️ ▶️]]]
+                    [[[fetch-ebook-num
+                       [👥 num-buckets mod string "bucket_" 🔀 🔗 sync-shard
+                        string "pg:ebook:" 🔀 🔗
+                        [[b? Book [[id 1️⃣]]] [limit 1]] 🎒 [b?] graph-query [[b] 🔍] 🚜 ▶️]]]
+                     [[[search-gutenberg
+                        [norm-query
+                         👥 ascii-lower [tokenize] 🪄 🔀
+                         [📏 zero?] 🛡️
+                         [🗑️ 🗑️ 🗑️ 🔳]
+                         [👥 parse-pgid
+                          [•🗑️ •🗑️ fetch-ebook-num]
+                          [👥 first 0 2 slice encode hash [0] 🔍 num-prefixes mod string "prefix_" 🔀 🔗
+                           👥 sync-shard
+                           "pg:idx:" 🔀 🔗 ":" 🔗
+                           [[idx? BookIndex [[id [1️⃣ starts?]]]] [order-by [idx?.downloads desc]] [limit 200]] 🎒
+                           [idx?] graph-query [[idx] 🔍] 🚜 ▶️
+                           🔀
+                           [[subjects_text authors_text title]
+                            [["" or] 🪄 ["" or] •🪄 "" or triplet "{} {} {}" format ascii-lower]
+                            🤹 •🗑️
+                            1️⃣ 🔀 all-tokens-match?] 🎒 🧲 ▶️
+                           🔀
+                           [[title] 🔍 "" or ascii-lower 1️⃣ =] 🎒
+                           over over [🧲 ▶️] •🪄 🎭 🧲 ▶️ 🔗
+                           [📏 5 >] 🛡️ [🗑️ 0 5 slice] when ▶️
+                           [[ebook_id] 🔍 fetch-ebook-num] 🚜🔗 ▶️]
+                          ↔️]
+                         ⚖️ ▶️]]]
+                      [ensure-catalog
+                       👥 [display] 🔍 🔀 [local-input] 🔍
+                       [📤] [search-gutenberg 🔀 [[•👥 📮 🗑️] 🪜 ▶️] 🪄] ⏳ ▶️
+                       🗑️ 🗑️] let ▶️] let ▶️] let ▶️] let ▶️] let ▶️]
+                 pair [let ▶️] 🔗
+                 [[catalog-cap icon title id]
+                  [["weave_gutenberg" or] 🪄 ["Project Gutenberg" or] •🪄 ["📚" or] ••🪄
+                   [[id 4️⃣] [type Weave] [name 3️⃣] [title 3️⃣] [icon 2️⃣] [local-input? ✅] [inputs [1️⃣]]] 🎒 association]
+                  🤹 •🗑️] 🪄
+                 [program] 🔀 assign]]]]
+  [publish-wikidata
+   [[spec [[[item opts]] [association]]]
+    [doc "Streams a Wikidata dump into parallel shard streams, seals its catalog, builds the interactive Wikidata Weave, and appends it to public-stream."]
+    [definition [[string?] 🛡️ [🗑️ [[path 1️⃣]] 🎒 association] when ▶️
+                 [[dataset "wikidata"] [stream-prefix "wikidata"] [title-prefix "Wikidata"]
+                  [id "weave_wikidata"] [title "Wikidata"] [icon "🌐"]] association 🔀 🔗
+                 👥 wikidata-records 🔀
+                 👥 [ingest-dataset-records] 🪄
+                 👥 [seal-dataset-catalog] 🪄
+                 🔀 [catalog-cap] 🔀 assign
+                 wikidata-weave
+                 👥 public-stream 🔀 📮 🗑️]]]]
+  [publish-gutenberg
+   [[spec [[[item opts]] [association]]]
+    [doc "Streams a Project Gutenberg RDF catalog (+ optional EPUB blobs) into parallel shard streams, seals its catalog, builds the interactive Project Gutenberg Weave, and appends it to public-stream."]
+    [definition [[string?] 🛡️ [🗑️ [[path 1️⃣]] 🎒 association] when ▶️
+                 [[dataset "gutenberg"] [stream-prefix "gutenberg"] [title-prefix "Project Gutenberg"]
+                  [id "weave_gutenberg"] [title "Project Gutenberg"] [icon "📚"]] association 🔀 🔗
+                 👥 gutenberg-records 🔀
+                 👥 [ingest-dataset-records] 🪄
+                 👥 [seal-dataset-catalog] 🪄
+                 🔀 [catalog-cap] 🔀 assign
+                 gutenberg-weave
+                 👥 public-stream 🔀 📮 🗑️]]]]]

@@ -1698,6 +1698,40 @@ impl SubverseDesktop {
                     self.selected_slot = 0;
                     self.refresh_stack_and_suggestions();
                 }
+                UiAction::RunWeaveHandle(handle) => {
+                    match self.node.run_weave_from_handle(&handle) {
+                        Ok(wid) => {
+                            self.last_error = None;
+                            self.refresh_weaves();
+                            self.active_weave_id = Some(wid.clone());
+                            self.active_provenance = self.node.contact_provenance(wid.clone());
+                            self.node.set_active_foreground_weave(Some(wid.clone()));
+                            self.weave_items = self.node.weave_items(wid);
+                            self.refresh_draft_help();
+                        }
+                        Err(err) => {
+                            self.last_error = Some(err);
+                        }
+                    }
+                }
+                UiAction::OpenRunningWeave(wid) => {
+                    self.refresh_weaves();
+                    self.active_weave_id = Some(wid.clone());
+                    self.active_provenance = self.node.contact_provenance(wid.clone());
+                    self.node.set_active_foreground_weave(Some(wid.clone()));
+                    self.weave_items = self.node.weave_items(wid);
+                    self.refresh_draft_help();
+                }
+                UiAction::OpenExternalHandle(handle) => {
+                    match self.node.open_handle_external(&handle) {
+                        Ok(_) => {
+                            self.last_error = None;
+                        }
+                        Err(err) => {
+                            self.last_error = Some(err);
+                        }
+                    }
+                }
                 UiAction::DrillDown {
                     kcats_expr,
                     item_handle,
@@ -2913,6 +2947,7 @@ impl SubverseDesktop {
         doc_scope: DocScope,
     ) -> UiRenderCtx<'a> {
         UiRenderCtx {
+            node: &self.node,
             mode_overrides: &self.collection_modes,
             active_audio: self.audio_player.active_view(),
             audio_speed: self.audio_player.playback_speed(),

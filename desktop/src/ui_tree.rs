@@ -108,6 +108,7 @@ pub fn md_anchor_container_id(scope: DocScope, doc_id: &str, block_idx: u32) -> 
 }
 
 pub struct UiRenderCtx<'a> {
+    pub node: &'a subverse_core::SubverseNode,
     pub mode_overrides: &'a HashMap<u32, CollectionMode>,
     pub active_audio: Option<ActiveAudioView>,
     pub audio_speed: f32,
@@ -119,6 +120,9 @@ pub struct UiRenderCtx<'a> {
 #[derive(Debug, Clone)]
 pub enum UiAction {
     TapHandle(String),
+    RunWeaveHandle(String),
+    OpenRunningWeave(String),
+    OpenExternalHandle(String),
     DrillDown {
         kcats_expr: Option<String>,
         item_handle: Option<String>,
@@ -1157,6 +1161,7 @@ fn render_ui_node<'a>(
             if let Some(metric) = metric_or_media_node(*metric_node, tree) {
                 top_right = top_right.push(render_ui_node(tree, metric, ctx, false, false));
             }
+            top_right = push_card_capability_buttons(top_right, node.item_handle.as_ref(), ctx, dark);
             if let Some(ref h) = node.item_handle {
                 top_right = top_right.push(plus_stack_button(
                     h,
@@ -1280,6 +1285,7 @@ fn render_ui_node<'a>(
             let mut header = row![header_left, horizontal_space()]
                 .spacing(8)
                 .align_y(Alignment::Center);
+            header = push_card_capability_buttons(header, node.item_handle.as_ref(), ctx, dark);
             if let Some(ref h) = node.item_handle {
                 header = header.push(plus_stack_button(
                     h,
@@ -2273,6 +2279,59 @@ fn clickable_thumbnail<'a>(
         "Click to view full size (pan & zoom)",
         dark,
     ))
+}
+
+fn push_card_capability_buttons<'a>(
+    mut row_el: iced::widget::Row<'a, UiAction>,
+    handle_opt: Option<&String>,
+    ctx: &UiRenderCtx<'a>,
+    dark: bool,
+) -> iced::widget::Row<'a, UiAction> {
+    let Some(h) = handle_opt else {
+        return row_el;
+    };
+    match ctx.node.handle_is_weave(h) {
+        Some(Some(running_wid)) => {
+            row_el = row_el.push(
+                button(text("Open Weave").size(11))
+                    .padding([3, 9])
+                    .style(subtle_button(dark, true, 6.0))
+                    .on_press(UiAction::OpenRunningWeave(running_wid)),
+            );
+        }
+        Some(None) => {
+            row_el = row_el.push(
+                button(
+                    row![
+                        text("▶").size(11).font(EMOJI_FONT),
+                        text("Run Weave").size(11),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([3, 9])
+                .style(primary_button(dark, 6.0))
+                .on_press(UiAction::RunWeaveHandle(h.clone())),
+            );
+        }
+        None => {}
+    }
+    if ctx.node.handle_has_blob(h) {
+        row_el = row_el.push(
+            button(
+                row![
+                    text("📖").size(11).font(EMOJI_FONT),
+                    text("Open").size(11),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([3, 9])
+            .style(primary_button(dark, 6.0))
+            .on_press(UiAction::OpenExternalHandle(h.clone())),
+        );
+    }
+    row_el
 }
 
 fn plus_stack_button<'a>(

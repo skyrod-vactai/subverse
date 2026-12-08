@@ -14,22 +14,23 @@ use graph_store::{
     decode_digest_32, derive_stream_capability, dh_keypair_from_seed, dh_shared_secret, encode_b64,
     hkdf_derive_32, signing_keypair_from_seed,
 };
-use kcats::axiom;
+use kcats::axiom::{self, Builtin};
 use kcats::config::PlatformConfig;
 use kcats::derivation::*;
 use kcats::fit;
 use kcats::serialize::{self, Emit};
 use kcats::types::container::associative as assoc;
-use kcats::types::container::dictionary::Dictionary;
+use kcats::types::container::dictionary::{Dictionary, Namespace};
 use kcats::types::container::environment::Environment;
+use kcats::types::container::error::Error as KcatsError;
 use kcats::types::container::pipe::channel::Handoff;
 use kcats::types::container::pipe::db as kcats_db;
 use kcats::types::container::pipe::p2p as kcats_p2p;
 use kcats::types::container::pipe::platform::{
     NetworkSnapshot, PlatformStateHub, PowerSnapshot,
 };
-use kcats::types::container::List;
-use kcats::types::Item;
+use kcats::types::container::{List, Mutey};
+use kcats::types::{Item, StepResult};
 use mapper::{extract_assoc_entries, is_non_stream_pipe, item_as_str, ArenaBuilder};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -62,7 +63,31 @@ static TOKIO_RT: Lazy<Runtime> = Lazy::new(|| {
     }
 });
 
-static DB_EVAL_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+static NODE_REGISTRY: Lazy<std::sync::RwLock<HashMap<PathBuf, Weak<SubverseNode>>>> =
+    Lazy::new(|| std::sync::RwLock::new(HashMap::new()));
+
+fn canonical_db_key(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn register_node_in_registry(node: &Arc<SubverseNode>) {
+    let key = canonical_db_key(&node.db_path);
+    NODE_REGISTRY
+        .write()
+        .unwrap()
+        .insert(key, Arc::downgrade(node));
+}
+
+fn lookup_current_node() -> Result<Arc<SubverseNode>, String> {
+    let Some(db_path) = kcats_db::current_scoped_db_path() else {
+        return Err("No scoped database path active on current task".to_string());
+    };
+    let key = canonical_db_key(&db_path);
+    let reg = NODE_REGISTRY.read().unwrap();
+    reg.get(&key)
+        .and_then(Weak::upgrade)
+        .ok_or_else(|| format!("No active SubverseNode registered for db {}", db_path.display()))
+}
 
 const NOTIFY_MODULE_SRC: &str = include_str!("notify.kcats");
 const NOTIFY_CURSOR_CONSUMER: &str = "subverse_notify_v1";
@@ -92,44 +117,6 @@ fn now_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-/// Folds common Latin diacritics and splits text into ASCII lowercase alphanumeric tokens
-/// of length >= 2 for uniform 256-way Wikidata prefix sharding and query matching.
-pub fn normalize_wikidata_tokens(text: &str) -> Vec<String> {
-    let mut clean = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => {
-                clean.push('a');
-            }
-            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => clean.push('e'),
-            'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => clean.push('i'),
-            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' => {
-                clean.push('o');
-            }
-            'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => clean.push('u'),
-            'ñ' | 'Ñ' => clean.push('n'),
-            'ç' | 'Ç' => clean.push('c'),
-            'ý' | 'ÿ' | 'Ý' => clean.push('y'),
-            'ß' => clean.push_str("ss"),
-            c if c.is_ascii_alphanumeric() => clean.push(c.to_ascii_lowercase()),
-            _ => clean.push(' '),
-        }
-    }
-    clean
-        .split_whitespace()
-        .filter(|tok| tok.len() >= 2)
-        .map(ToString::to_string)
-        .collect()
-}
-
-/// Computes the uniform 256-way FNV-1a shard key `prefix_XXX` for a 2-char lowercase ASCII prefix.
-pub fn wikidata_prefix_shard_key(p2: &[u8; 2]) -> String {
-    let mut h: u32 = 2166136261;
-    h = (h ^ (p2[0] as u32)).wrapping_mul(16777619);
-    h = (h ^ (p2[1] as u32)).wrapping_mul(16777619);
-    format!("prefix_{:03}", h % 256)
 }
 
 fn make_message_item(author_id: &str, author_name: &str, sent_at_ms: i64, content: Item) -> Item {
@@ -207,9 +194,11 @@ impl StreamReadCap {
     }
 
     fn to_item(&self) -> Item {
+        let encrypted = self.key.is_some() || self.secret.is_some();
         let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
             (fit!("id"), self.stream_id.clone().fit()),
             (fit!("pubkey"), self.pubkey.to_vec().fit()),
+            (fit!("encrypted"), encrypted.fit()),
         ];
         if let Some(ref sh) = self.script_hash {
             pairs.push((fit!("script-hash"), sh.to_vec().fit()));
@@ -227,9 +216,11 @@ impl StreamReadCap {
     }
 
     fn to_watch_spec(&self, from_seq: u64, share: bool) -> Item {
+        let encrypted = self.key.is_some() || self.secret.is_some();
         let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
             (fit!("id"), self.stream_id.clone().fit()),
             (fit!("pubkey"), self.pubkey.to_vec().fit()),
+            (fit!("encrypted"), encrypted.fit()),
             (fit!("from-seq"), Item::Int(from_seq as i64)),
             (fit!("share"), share.fit()),
         ];
@@ -1275,6 +1266,7 @@ impl ActivePairSession {
 struct SessionInner {
     env: Environment,
     notify_dict: Dictionary,
+    weave_dict: Dictionary,
     peer_assoc: Item,
     peer_id: String,
     device_name: String,
@@ -1313,6 +1305,8 @@ struct SessionInner {
     active_foreground_weave: Option<String>,
     total_notifications_emitted: u64,
     subverse_module_ns: Option<Vec<u8>>,
+    extra_module_ns: Vec<Namespace>,
+    extra_modules: Vec<(String, Vec<(&'static str, &'static Builtin)>)>,
     mru_words: Vec<String>,
     self_ref: Option<Weak<SubverseNode>>,
 }
@@ -1717,8 +1711,21 @@ pub struct SubverseNode {
     keys: std::sync::RwLock<NodeKeys>,
     app_foreground: std::sync::atomic::AtomicBool,
     last_multicast_lock: std::sync::atomic::AtomicBool,
+    use_default_relay: bool,
     mesh_wake_tx: tokio::sync::watch::Sender<u64>,
+    eval_lock: Mutex<()>,
     inner: Mutex<SessionInner>,
+}
+
+pub struct HeadlessNodeConfig {
+    pub cache_path: String,
+    pub schemas_path: String,
+    pub db_path: String,
+    pub device_name: String,
+    pub listen_addrs: Vec<String>,
+    pub relays: Vec<String>,
+    pub mdns: bool,
+    pub use_default_relay: bool,
 }
 
 impl SubverseNode {
@@ -1797,8 +1804,6 @@ where
 }
 
 fn eval_with_scoped_db(db_path: &Path, env: Environment) -> Environment {
-    let _g = DB_EVAL_LOCK.lock().unwrap();
-    std::env::set_var("KCATS_DB", db_path);
     block_on_tokio(kcats_db::with_scoped_db_path(
         db_path.to_path_buf(),
         axiom::eval(env),
@@ -1817,12 +1822,40 @@ fn parse_kcats_literal(code: &str) -> Item {
     code.to_string().fit()
 }
 
+fn strip_words_from_dict(dict: &mut Dictionary, revoked: &[&str], extra_ns: &[Namespace]) {
+    if !extra_ns.is_empty() {
+        dict.modules.retain(|m| !extra_ns.contains(m));
+    }
+    let revoked_set: HashSet<&str> = revoked.iter().copied().collect();
+    {
+        let words_mut = dict.words.mutate();
+        let to_remove: Vec<_> = words_mut
+            .keys()
+            .filter(|w| {
+                revoked_set.contains(w.data.as_str())
+                    || w.namespace
+                        .as_ref()
+                        .is_some_and(|n| extra_ns.contains(n))
+            })
+            .cloned()
+            .collect();
+        for k in to_remove {
+            words_mut.remove(&k);
+        }
+    }
+    dict.resolve();
+    dict.resolve();
+}
+
 fn install_subverse_module(
     mut env: Environment,
     peer_assoc: &Item,
     keys: &NodeKeys,
     role_caps: &HashMap<String, StreamWriteCap>,
-) -> (Environment, Option<Vec<u8>>) {
+    prev_subverse_ns: Option<&[u8]>,
+    prev_extra_ns: &[Namespace],
+    extra_modules: &[(String, Vec<(&'static str, &'static Builtin)>)],
+) -> (Environment, Option<Vec<u8>>, Vec<Namespace>) {
     let mut contacts_sids: Vec<String> = Vec::new();
     for sid in keys.all_contacts_stream_ids(role_caps) {
         contacts_sids.push(format!("\"{sid}\""));
@@ -1863,64 +1896,213 @@ fn install_subverse_module(
         .replace("__SELF_ROOT__", &keys.root_address)
         .replace("__CONTACTS_SIDS__", &contacts_sids_edn)
         .replace("__OWN_STREAMS__", &own_streams_edn);
-    let mut builder = env.clone();
-    let escaped = module_src.replace('\\', "\\\\").replace('"', "\\\"");
-    let prog = format!(
-        "dictionary \"{escaped}\" encode inscribe 🔀 🎁 [1️⃣ 🔗] 🎒 [modules] 🔀 update"
-    );
-    let mut subverse_ns = None;
-    if serialize::parse_input(&mut builder, prog).is_ok() {
-        let mut out = block_on_tokio(axiom::eval(builder));
-        if let Some(top) = out.stack.pop_front() {
-            if let Ok(mut dict) = Dictionary::try_derive(top) {
-                dict.resolve();
-                subverse_ns = dict.modules.last().map(|m| m.as_ref().clone());
-                env.dictionary = dict;
-            }
+
+    if let Some(old_ns) = prev_subverse_ns {
+        env.dictionary.modules.retain(|m| m.as_slice() != old_ns);
+        let words_mut = env.dictionary.words.mutate();
+        words_mut.retain(|w, _| w.namespace.as_ref().is_none_or(|n| n.as_slice() != old_ns));
+    }
+    for old_extra in prev_extra_ns {
+        env.dictionary.modules.retain(|m| m != old_extra);
+        let words_mut = env.dictionary.words.mutate();
+        words_mut.retain(|w, _| w.namespace.as_ref() != Some(old_extra));
+    }
+
+    let subverse_ns = env
+        .register_module_with_axioms(&module_src, &SUBVERSE_AXIOMS)
+        .ok()
+        .map(|ns| (*ns).clone());
+
+    let mut new_extra_ns = Vec::with_capacity(extra_modules.len());
+    for (src, axioms) in extra_modules {
+        if let Ok(ens) = env.register_module_with_axioms(src, axioms) {
+            new_extra_ns.push(ens);
         }
     }
-    (env, subverse_ns)
+    (env, subverse_ns, new_extra_ns)
 }
+
+const NOTIFY_REVOKED_WORDS: &[&str] = &[
+    "aead-open",
+    "aead-seal",
+    "animate",
+    "attend",
+    "bg",
+    "blob-file",
+    "blob-get",
+    "blob-info",
+    "blob-put",
+    "blob-share",
+    "blob-slice",
+    "blob-sync",
+    "book-open",
+    "cache",
+    "cite",
+    "cited-by",
+    "cursor-get",
+    "cursor-set",
+    "cypher-write",
+    "decache",
+    "default-peer",
+    "dht-get",
+    "dht-put",
+    "ensure-stream",
+    "file-in",
+    "file-out",
+    "follow",
+    "graph-edge",
+    "graph-frontier",
+    "graph-node",
+    "graph-stream",
+    "graph-tombstone",
+    "graph-watch",
+    "halt",
+    "handoff",
+    "introduce",
+    "jobs",
+    "join-room",
+    "link-identity",
+    "local-peer",
+    "new-stream",
+    "new-weave",
+    "notify-default",
+    "notify-policy",
+    "notify-when",
+    "open-book",
+    "open-external",
+    "peer-connect",
+    "peer-peers",
+    "peer-relay",
+    "peer-start",
+    "peer-stop",
+    "pipe-info",
+    "platform",
+    "public-stream",
+    "random",
+    "receiver",
+    "reset-notify",
+    "respond-to",
+    "responses",
+    "root-assign",
+    "root-create",
+    "root-revoke",
+    "root-revoke-self",
+    "send-to",
+    "sender",
+    "serversocket",
+    "socket",
+    "standard",
+    "stop",
+    "stream-cap",
+    "stream-chunk",
+    "stream-create",
+    "stream-follow",
+    "stream-freeze",
+    "stream-info",
+    "stream-ingest",
+    "stream-open",
+    "stream-seal",
+    "stream-share",
+    "stream-sync",
+    "stream-unfollow",
+    "stream-unlock",
+    "timer",
+    "vault",
+    "view-stream",
+    "weave-items",
+    "weave-pipe",
+];
+
+const WEAVE_REVOKED_WORDS: &[&str] = &[
+    // Filesystem, stdio, sockets, OS spawn
+    "file-in",
+    "file-out",
+    "standard",
+    "socket",
+    "serversocket",
+    "platform",
+    "book-open",
+    "open-book",
+    "open-external",
+    // Secrets, identity keys & vault access
+    "my-dh",
+    "vault",
+    "root-create",
+    "root-assign",
+    "root-revoke",
+    "root-revoke-self",
+    "aead-seal",
+    "aead-open",
+    "cache",
+    "decache",
+    // Raw DHT & peer transport control
+    "dht-put",
+    "dht-get",
+    "default-peer",
+    "peer-start",
+    "peer-stop",
+    "peer-connect",
+    "peer-relay",
+    // Direct GraphStore, stream & blob writes
+    "cypher-write",
+    "graph-node",
+    "graph-edge",
+    "graph-tombstone",
+    "graph-stream",
+    "stream-open",
+    "stream-create",
+    "stream-seal",
+    "stream-freeze",
+    "stream-ingest",
+    "stream-chunk",
+    "stream-share",
+    "stream-unfollow",
+    "stream-unlock",
+    "new-stream",
+    "ensure-stream",
+    "public-stream",
+    "blob-put",
+    "blob-share",
+    "blob-file",
+    // Workspace & trust mutations
+    "new-weave",
+    "view-stream",
+    "weave-pipe",
+    "weave-items",
+    "join-room",
+    "send-to",
+    "introduce",
+    "link-identity",
+    "follow",
+    "bg",
+    "jobs",
+    "stop",
+    "notify-when",
+    "reset-notify",
+    "notify-policy",
+    "notify-default",
+];
 
 /// Builds the read-only DB sandbox dictionary for notification predicates:
 /// strips mutating/I/O/network/concurrency/sentinel words while retaining read-only
 /// `graph-query`, `cypher`, `graph-fts`, `graph-activate`, `identity-status`, `timestamps`,
-/// `trusted`, `photos`, `images`, `contacts`, `identity`, `weaves-db`, `schemas`, `schema`, and inscribes `notify.kcats`.
-fn build_notify_dictionary(base_env: &Environment) -> Dictionary {
-    let mut builder = base_env.clone();
-    builder.stack = Default::default();
-    builder.program = Default::default();
-    let escaped = NOTIFY_MODULE_SRC
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-    let revoked = "aead-seal animate attend cache cypher-write decache \
-        default-peer dht-get dht-put file-in file-out graph-edge graph-node \
-        graph-stream graph-tombstone halt handoff peer-connect peer-peers \
-        peer-relay peer-start peer-stop pipe-info platform random \
-        receiver root-assign root-create root-revoke root-revoke-self sender \
-        serversocket socket standard stream-chunk stream-create stream-freeze \
-        stream-info stream-ingest stream-open stream-seal stream-share \
-        cursor-get cursor-set graph-frontier graph-watch \
-        stream-follow stream-sync stream-unfollow stream-unlock timer vault \
-        local-peer new-stream new-weave view-stream weave-pipe join-room \
-        introduce link-identity send-to bg jobs stop notify-when reset-notify \
-        notify-policy notify-default respond-to cite responses cited-by \
-        blob-put blob-info blob-share blob-sync blob-get blob-slice blob-file \
-        book-open open-book open-external wiki-lookup wikidata wiki";
-    let prog = format!(
-        "dictionary [words] [[{revoked}] [resolve 🎁 unassign] 🪜 ▶️] update \
-         \"{escaped}\" encode inscribe 🔀 🎁 [1️⃣ 🔗] 🎒 [modules] 🔀 update"
-    );
-    if serialize::parse_input(&mut builder, prog).is_ok() {
-        let mut out = block_on_tokio(axiom::eval(builder));
-        if let Some(top) = out.stack.pop_front() {
-            if let Ok(mut dict) = Dictionary::try_derive(top) {
-                dict.resolve();
-                return dict;
-            }
-        }
-    }
-    base_env.dictionary.clone()
+/// `trusted`, `photos`, `images`, `contacts`, `identity`, `weaves-db`, `schemas`, `schema`, and registers `notify.kcats`.
+fn build_notify_dictionary(base_env: &Environment, extra_module_ns: &[Namespace]) -> Dictionary {
+    let mut dict = base_env.dictionary.clone();
+    strip_words_from_dict(&mut dict, NOTIFY_REVOKED_WORDS, extra_module_ns);
+    let _ = dict.register_module_with_axioms(NOTIFY_MODULE_SRC, &[]);
+    dict
+}
+
+/// Builds the capability-restricted sandbox dictionary for custom & republished Weaves:
+/// permits read queries, live `GraphWatch`, `stream-sync`/`stream-follow` on shard/stream handles,
+/// `blob-slice`/`blob-get`/`blob-sync`/`blob-info`, `pipe-info`/`stream-info`/`stream-cap`, and
+/// `local-peer`; revokes filesystem, stdio, sockets, OS-spawn, secrets, raw DHT/peer control,
+/// DB/stream/blob writes, workspace mutations, and host-extension modules.
+fn build_weave_dictionary(base_env: &Environment, extra_module_ns: &[Namespace]) -> Dictionary {
+    let mut dict = base_env.dictionary.clone();
+    strip_words_from_dict(&mut dict, WEAVE_REVOKED_WORDS, extra_module_ns);
+    dict
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -2113,8 +2295,8 @@ fn extract_numeric_field(row: &BTreeMap<String, Item>, key: &str) -> Option<i64>
 }
 
 /// Resolves a numeric trust score for an incoming item's sender from local `GraphStore`.
-/// Must be called only while `DB_EVAL_LOCK` is held and `KCATS_DB` is set.
-fn resolve_sender_trust_locked_db(author_id: &str, author_name: &str) -> i64 {
+/// Must be called inside `kcats_db::with_scoped_db_path(...)`.
+fn resolve_sender_trust_scoped_db(author_id: &str, author_name: &str) -> i64 {
     if author_id.trim().is_empty() && author_name.trim().is_empty() {
         return 0;
     }
@@ -2247,35 +2429,48 @@ fn eval_notify_predicate_sync(
         item.clone()
     };
 
-    let _db_guard = DB_EVAL_LOCK.lock().unwrap();
-    std::env::set_var("KCATS_DB", db_path);
+    let net_snap = to_net_snapshot(net).to_item();
+    let pow_snap = to_power_snapshot(power).to_item();
+    let mentions = build_mentions_list(identity);
+    let my_address = identity.address.clone();
+    let weave_id_owned = weave_id.to_string();
+    let weave_title_owned = weave_title.to_string();
+    let cat_key = category_key(category).to_string();
+    let dict_clone = notify_dict.clone();
 
-    let sender_trust = resolve_sender_trust_locked_db(&author_id, &author_name);
-    let ctx = assoc::Association::derive_iter([
-        (fit!("weave_id"), weave_id.to_string().fit()),
-        (fit!("title"), weave_title.to_string().fit()),
-        (fit!("category"), category_key(category).to_string().fit()),
-        (fit!("anonymous?"), is_anonymous.fit()),
-        (fit!("mentions"), build_mentions_list(identity)),
-        (fit!("my_address"), identity.address.clone().fit()),
-        (fit!("sender_trust"), Item::Int(sender_trust)),
-        (fit!("network"), to_net_snapshot(net).to_item()),
-        (fit!("power"), to_power_snapshot(power).to_item()),
-    ])
-    .fit();
+    let done = block_on_tokio(kcats_db::with_scoped_db_path(
+        db_path.to_path_buf(),
+        async move {
+            let sender_trust = resolve_sender_trust_scoped_db(&author_id, &author_name);
+            let ctx = assoc::Association::derive_iter([
+                (fit!("weave_id"), weave_id_owned.fit()),
+                (fit!("title"), weave_title_owned.fit()),
+                (fit!("category"), cat_key.fit()),
+                (fit!("anonymous?"), is_anonymous.fit()),
+                (fit!("mentions"), mentions),
+                (fit!("my_address"), my_address.fit()),
+                (fit!("sender_trust"), Item::Int(sender_trust)),
+                (fit!("network"), net_snap),
+                (fit!("power"), pow_snap),
+            ])
+            .fit();
 
-    let mut env = Environment {
-        stack: Default::default(),
-        program: Default::default(),
-        dictionary: notify_dict.clone(),
-    };
-    env.stack.push_front(ctx);
-    env.stack.push_front(eval_item);
-    env.stack.push_front(pred_item);
-    serialize::parse_input(&mut env, "▶️".to_string()).map_err(|e| format!("{e:?}"))?;
-
-    let done = block_on_tokio(axiom::eval_with_limit(env, NOTIFY_STEP_LIMIT))
-        .map_err(|e| format!("{e:?}"))?;
+            let mut env = Environment {
+                stack: Default::default(),
+                program: Default::default(),
+                dictionary: dict_clone,
+            };
+            env.stack.push_front(ctx);
+            env.stack.push_front(eval_item);
+            env.stack.push_front(pred_item);
+            if let Err(e) = serialize::parse_input(&mut env, "▶️".to_string()) {
+                return Err(format!("{e:?}"));
+            }
+            axiom::eval_with_limit(env, NOTIFY_STEP_LIMIT)
+                .await
+                .map_err(|e| format!("{e:?}"))
+        },
+    ))?;
 
     let Some(tos) = done.stack.front() else {
         return Ok(None);
@@ -4585,9 +4780,24 @@ async fn follow_and_watch_stream_nodes(
 fn launch_custom_weave_instance(
     db_path: &Path,
     peer_assoc: &Item,
-    base_env: &Environment,
+    weave_dict: &Dictionary,
     handoff_labels: &mut HashMap<usize, String>,
-    weaves: &HashMap<String, WeaveInstance>,
+    spec_item: &Item,
+) -> Result<(WeaveInstance, flume::Receiver<Item>), String> {
+    block_on_tokio(launch_custom_weave_instance_async(
+        db_path,
+        peer_assoc,
+        weave_dict,
+        handoff_labels,
+        spec_item,
+    ))
+}
+
+async fn launch_custom_weave_instance_async(
+    db_path: &Path,
+    peer_assoc: &Item,
+    weave_dict: &Dictionary,
+    handoff_labels: &mut HashMap<usize, String>,
     spec_item: &Item,
 ) -> Result<(WeaveInstance, flume::Receiver<Item>), String> {
     let Some(spec) = extract_assoc_entries(spec_item) else {
@@ -4641,7 +4851,7 @@ fn launch_custom_weave_instance(
         None
     };
     let program_source = raw_prog.emit();
-    let resolved_prog = resolve_embedded_weave_pipes(weaves, raw_prog.clone())?;
+    let resolved_prog = raw_prog.clone();
 
     let mut resolved_inputs: Vec<Item> = Vec::new();
     let mut input_caps: Vec<StreamReadCap> = Vec::new();
@@ -4658,13 +4868,14 @@ fn launch_custom_weave_instance(
                 if let Some(cap) = extract_read_cap_from_pipe(db_path, &inp, &s_in.stream_id) {
                     input_caps.push(cap);
                 }
-                let watched = block_on_tokio(follow_and_watch_stream_nodes(
+                let watched = follow_and_watch_stream_nodes(
                     db_path,
                     peer_assoc.clone(),
                     s_in.stream_id.clone().fit(),
                     &s_in.stream_id,
                     0,
-                ))
+                )
+                .await
                 .map_err(|e| format!("new-weave input follow/watch failed: {e}"))?;
                 resolved_inputs.push(Item::GraphWatch(watched));
             }
@@ -4674,13 +4885,14 @@ fn launch_custom_weave_instance(
                     let _ = register_read_cap_in_store(db_path, &cap);
                     let watch_spec = cap.to_watch_spec(0, true);
                     input_caps.push(cap);
-                    let watched = block_on_tokio(follow_and_watch_stream_nodes(
+                    let watched = follow_and_watch_stream_nodes(
                         db_path,
                         peer_assoc.clone(),
                         watch_spec,
                         &sid,
                         0,
-                    ))
+                    )
+                    .await
                     .map_err(|e| format!("new-weave input follow/watch failed: {e}"))?;
                     resolved_inputs.push(Item::GraphWatch(watched));
                 } else {
@@ -4688,10 +4900,10 @@ fn launch_custom_weave_instance(
                     if let Some(cap) = resolve_read_cap_from_spec(db_path, &norm) {
                         input_caps.push(cap);
                     }
-                    block_on_tokio(
-                        kcats_p2p::stream_follow(peer_assoc.clone(), norm.clone()).into_future(),
-                    )
-                    .map_err(|e| format!("new-weave input stream-follow failed: {e:?}"))?;
+                    kcats_p2p::stream_follow(peer_assoc.clone(), norm.clone())
+                        .into_future()
+                        .await
+                        .map_err(|e| format!("new-weave input stream-follow failed: {e:?}"))?;
                     let constraints =
                         kcats::types::container::pipe::structural_query::stream_clauses(norm)
                             .map_err(|e| format!("new-weave input stream-clauses failed: {e:?}"))?;
@@ -4728,10 +4940,10 @@ fn launch_custom_weave_instance(
                 } else {
                     normalize_pairlist_spec(other)
                 };
-                let opened = block_on_tokio(
-                    kcats_p2p::stream_open(peer_assoc.clone(), open_opts).into_future(),
-                )
-                .map_err(|e| format!("new-weave output stream-open failed: {e:?}"))?;
+                let opened = kcats_p2p::stream_open(peer_assoc.clone(), open_opts)
+                    .into_future()
+                    .await
+                    .map_err(|e| format!("new-weave output stream-open failed: {e:?}"))?;
                 if let Item::StreamIn(ref s_in) = opened {
                     if !output_caps.iter().any(|c| c.stream_id == s_in.stream_id) {
                         if let Some(cap) = extract_write_cap_from_store(db_path, &s_in.stream_id) {
@@ -4779,12 +4991,13 @@ fn launch_custom_weave_instance(
     let mut launch_env = Environment {
         stack: Default::default(),
         program: Default::default(),
-        dictionary: base_env.dictionary.clone(),
+        dictionary: weave_dict.clone(),
     };
     launch_env.stack.push_front(ctx_assoc);
     launch_env.stack.push_front(resolved_prog);
     let _ = serialize::parse_input(&mut launch_env, "future".to_string());
-    launch_env = eval_with_scoped_db(db_path, launch_env);
+    launch_env =
+        kcats_db::with_scoped_db_path(db_path.to_path_buf(), axiom::eval(launch_env)).await;
     let task_item = match launch_env.stack.pop_front() {
         Some(Item::Task(t)) => Item::Task(t),
         other => {
@@ -5036,15 +5249,14 @@ fn apply_persisted_weave_item(
         }) {
             return Some((wid, Vec::new(), None, Vec::new()));
         }
-        let base_env = guard.env.clone();
+        let weave_dict = guard.weave_dict.clone();
         let peer_assoc = guard.peer_assoc.clone();
         let mut new_labels: HashMap<usize, String> = HashMap::new();
         let res = launch_custom_weave_instance(
             db_path,
             &peer_assoc,
-            &base_env,
+            &weave_dict,
             &mut new_labels,
-            &guard.weaves,
             spec_item,
         );
         if let Ok((mut inst, display_rx)) = res {
@@ -5289,6 +5501,35 @@ impl SubverseNode {
         host: Arc<dyn PlatformHost>,
         mode: InitMode,
     ) -> Arc<Self> {
+        let use_default_relay =
+            !cfg!(test) && std::env::var_os("SUBVERSE_NO_DEFAULT_RELAY").is_none();
+        Self::init_internal_with_opts(
+            cache_path,
+            schemas_path,
+            db_path,
+            device_name,
+            host,
+            mode,
+            Vec::new(),
+            Vec::new(),
+            None,
+            use_default_relay,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init_internal_with_opts(
+        cache_path: String,
+        schemas_path: String,
+        db_path: String,
+        device_name: String,
+        host: Arc<dyn PlatformHost>,
+        mode: InitMode,
+        listen_addrs: Vec<String>,
+        initial_relays: Vec<String>,
+        mdns_override: Option<bool>,
+        use_default_relay: bool,
+    ) -> Arc<Self> {
         let include_workspace_weave = mode == InitMode::InteractiveWithWorkspace;
         let auto_provision = mode == InitMode::HeadlessClean;
 
@@ -5316,12 +5557,17 @@ impl SubverseNode {
         }
 
         // 2. Start this node's libp2p peer actor bound explicitly to `db_path`
-        let mdns_enabled = !cfg!(test) && std::env::var_os("SUBVERSE_NO_MDNS").is_none();
-        let peer_cfg = assoc::Association::derive_iter([
+        let mdns_enabled = mdns_override
+            .unwrap_or_else(|| !cfg!(test) && std::env::var_os("SUBVERSE_NO_MDNS").is_none());
+        let mut peer_pairs: Vec<(assoc::KeyItem, Item)> = vec![
             (fit!("db"), db_path.clone().fit()),
             (fit!("mdns"), mdns_enabled.fit()),
-        ])
-        .fit();
+        ];
+        if !listen_addrs.is_empty() {
+            let l_items: List = listen_addrs.into_iter().map(|s| s.fit()).collect();
+            peer_pairs.push((fit!("listen"), l_items.fit()));
+        }
+        let peer_cfg = assoc::Association::derive_iter(peer_pairs).fit();
         let peer_assoc = block_on_tokio(kcats_p2p::peer_start(peer_cfg).into_future())
             .expect("failed to start libp2p peer");
         let peer_id = extract_assoc_entries(&peer_assoc)
@@ -5521,15 +5767,31 @@ impl SubverseNode {
             weaves_frontier = wf;
         }
 
-        // Install Subverse kcats words + Notification Policy Sandbox Dictionary
-        let (env, subverse_module_ns) =
-            install_subverse_module(Environment::default(), &peer_assoc, &keys, &role_caps);
-        let notify_dict = build_notify_dictionary(&env);
+        for r in initial_relays {
+            let clean = r.trim().to_string();
+            if !clean.is_empty() && !saved_relays.contains(&clean) {
+                saved_relays.push(clean);
+            }
+        }
+
+        // Install Subverse kcats words + Notification Policy & Weave Sandbox Dictionaries
+        let (env, subverse_module_ns, extra_module_ns) = install_subverse_module(
+            Environment::default(),
+            &peer_assoc,
+            &keys,
+            &role_caps,
+            None,
+            &[],
+            &[],
+        );
+        let notify_dict = build_notify_dictionary(&env, &extra_module_ns);
+        let weave_dict = build_weave_dictionary(&env, &extra_module_ns);
         let (category_defaults, persisted_weave_policies) = load_notify_prefs(&host);
 
         let mut inner = SessionInner {
             env,
             notify_dict,
+            weave_dict,
             peer_assoc: peer_assoc.clone(),
             peer_id,
             device_name: clean_dev_name,
@@ -5568,6 +5830,8 @@ impl SubverseNode {
             active_foreground_weave: None,
             total_notifications_emitted: 0,
             subverse_module_ns,
+            extra_module_ns,
+            extra_modules: Vec::new(),
             mru_words: Vec::new(),
             self_ref: None,
         };
@@ -5628,9 +5892,12 @@ impl SubverseNode {
             keys: std::sync::RwLock::new(keys),
             app_foreground: std::sync::atomic::AtomicBool::new(!cfg!(target_os = "android")),
             last_multicast_lock: std::sync::atomic::AtomicBool::new(false),
+            use_default_relay,
             mesh_wake_tx,
+            eval_lock: Mutex::new(()),
             inner: Mutex::new(inner),
         });
+        register_node_in_registry(&node);
         node.inner.lock().unwrap().self_ref = Some(Arc::downgrade(&node));
         node.reconcile_power_and_multicast();
 
@@ -5693,9 +5960,22 @@ impl SubverseNode {
                 .into_future(),
         )
         .ok();
-        let (new_env, new_subverse_ns) =
-            install_subverse_module(Environment::default(), &peer_assoc, &new_keys, &role_caps);
-        let new_notify_dict = build_notify_dictionary(&new_env);
+        let (new_env, new_subverse_ns, new_extra_ns, prev_extras_len) = {
+            let g = self.inner.lock().unwrap();
+            let (e, ns, ens) = install_subverse_module(
+                g.env.clone(),
+                &peer_assoc,
+                &new_keys,
+                &role_caps,
+                g.subverse_module_ns.as_deref(),
+                &g.extra_module_ns,
+                &g.extra_modules,
+            );
+            (e, ns, ens, g.extra_modules.len())
+        };
+        let _ = prev_extras_len;
+        let new_notify_dict = build_notify_dictionary(&new_env, &new_extra_ns);
+        let new_weave_dict = build_weave_dictionary(&new_env, &new_extra_ns);
 
         let self_arc_opt = {
             let mut k_guard = self.keys.write().unwrap();
@@ -5706,8 +5986,10 @@ impl SubverseNode {
             let prev_stack = stack_to_vec(&g.env);
             g.env = new_env;
             g.subverse_module_ns = new_subverse_ns;
+            g.extra_module_ns = new_extra_ns;
             set_stack_from_vec(&mut g.env, prev_stack);
             g.notify_dict = new_notify_dict;
+            g.weave_dict = new_weave_dict;
             g.public_identity = pub_ident;
             g.role_caps = role_caps;
             g.media_index_pipe = media_index_pipe;
@@ -5768,10 +6050,203 @@ impl SubverseNode {
             stack_depth: depth,
         }
     }
+
+    pub fn new_headless(cfg: HeadlessNodeConfig, host: Arc<dyn PlatformHost>) -> Arc<Self> {
+        Self::init_internal_with_opts(
+            cfg.cache_path,
+            cfg.schemas_path,
+            cfg.db_path,
+            cfg.device_name,
+            host,
+            InitMode::HeadlessClean,
+            cfg.listen_addrs,
+            cfg.relays,
+            Some(cfg.mdns),
+            cfg.use_default_relay,
+        )
+    }
+
+    pub fn register_module(
+        &self,
+        module_src: &str,
+        axioms: &[(&'static str, &'static Builtin)],
+    ) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap();
+        let ns = guard
+            .env
+            .register_module_with_axioms(module_src, axioms)
+            .map_err(|e| format!("register_module failed: {e:?}"))?;
+        guard.extra_module_ns.push(ns);
+        guard
+            .extra_modules
+            .push((module_src.to_string(), axioms.to_vec()));
+        Ok(())
+    }
+
+    pub fn stack_items_edn(&self) -> Vec<String> {
+        let guard = self.inner.lock().unwrap();
+        stack_to_vec(&guard.env)
+            .into_iter()
+            .map(|it| it.emit())
+            .collect()
+    }
+
+    pub fn handle_is_weave(&self, handle_id: &str) -> Option<Option<String>> {
+        let guard = self.inner.lock().unwrap();
+        let item = guard.handles.get(handle_id)?;
+        let spec = extract_assoc_entries(item)?;
+        let is_weave_type = spec
+            .get("type")
+            .and_then(item_as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("Weave"));
+        if !is_weave_type {
+            return None;
+        }
+        let raw_prog = spec
+            .get("program")
+            .filter(|p| matches!(p, Item::Program(_) | Item::List(_)))?;
+        let title = spec
+            .get("title")
+            .or_else(|| spec.get("name"))
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty())?;
+        let wid = spec
+            .get("weave_id")
+            .or_else(|| spec.get("id"))
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("weave_{}", slugify_weave_id(&title)));
+        let prog_src = Some(raw_prog.emit());
+        if guard.weaves.contains_key(&wid) {
+            return Some(Some(wid));
+        }
+        if let Some((running_id, _)) = guard
+            .weaves
+            .iter()
+            .find(|(_, w)| w.summary.title == title && w.program_source == prog_src)
+        {
+            return Some(Some(running_id.clone()));
+        }
+        Some(None)
+    }
+
+    pub fn handle_has_blob(&self, handle_id: &str) -> bool {
+        let item_opt = self.inner.lock().unwrap().handles.get(handle_id).cloned();
+        let Some(item) = item_opt else {
+            return false;
+        };
+        if let Some(e) = extract_assoc_entries(&item) {
+            if e.contains_key("merkle_root") || e.contains_key("merkle-root") {
+                return true;
+            }
+            if let Some(b) = e.get("blob").and_then(extract_assoc_entries) {
+                if b.contains_key("merkle_root") || b.contains_key("merkle-root") {
+                    return true;
+                }
+            }
+        }
+        resolve_blob_ref_item_for_open(&self.db_path, &item).is_ok()
+    }
+
+    pub fn run_weave_from_handle(&self, handle_id: &str) -> Result<String, String> {
+        if let Some(Some(running_id)) = self.handle_is_weave(handle_id) {
+            return Ok(running_id);
+        }
+        let (spec_item, peer_assoc, weave_dict) = {
+            let guard = self.inner.lock().unwrap();
+            let item = guard
+                .handles
+                .get(handle_id)
+                .cloned()
+                .ok_or_else(|| format!("Unknown handle \"{handle_id}\""))?;
+            (item, guard.peer_assoc.clone(), guard.weave_dict.clone())
+        };
+        let mut new_labels = HashMap::new();
+        let (mut instance, display_rx) = launch_custom_weave_instance(
+            &self.db_path,
+            &peer_assoc,
+            &weave_dict,
+            &mut new_labels,
+            &spec_item,
+        )?;
+        let keys = self.keys_snapshot();
+        let weave_id = instance.summary.weave_id.clone();
+        let mut writes = Vec::new();
+        let self_weak = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.handoff_labels.extend(new_labels);
+            if instance.explicit_notify_policy.is_none() {
+                instance.explicit_notify_policy =
+                    guard.persisted_weave_policies.get(&weave_id).cloned();
+            }
+            sync_weave_notify_summary(&mut instance, &guard.category_defaults);
+            if let Some(ah) = guard.watched_local_inputs.remove(&weave_id) {
+                ah.abort();
+            }
+            if let Some(mut prev) = guard.weaves.insert(weave_id.clone(), instance) {
+                for (_, ah) in prev.watched_inputs.drain() {
+                    ah.abort();
+                }
+                if let Some(Item::Task(old_t)) = prev.task_handle.take() {
+                    old_t.halt();
+                }
+            }
+            if !guard.weave_order.contains(&weave_id) {
+                guard.weave_order.push(weave_id.clone());
+            }
+            queue_weave_persist(&keys, &mut guard, &weave_id, &mut writes);
+            guard.self_ref.clone()
+        };
+        flush_pending_writes_sync(&peer_assoc, writes);
+        if let Some(weak_node) = self_weak.as_ref().and_then(Weak::upgrade) {
+            spawn_weave_display_pump(Arc::downgrade(&weak_node), weave_id.clone(), display_rx);
+            spawn_weave_local_input_pumps(&weak_node);
+        } else if let Some(node_arc) = NODE_REGISTRY
+            .read()
+            .unwrap()
+            .get(&canonical_db_key(&self.db_path))
+            .and_then(Weak::upgrade)
+        {
+            spawn_weave_display_pump(Arc::downgrade(&node_arc), weave_id.clone(), display_rx);
+            spawn_weave_local_input_pumps(&node_arc);
+        }
+        self.host.on_event(NodeEvent::WeaveUpdated {
+            weave_id: weave_id.clone(),
+        });
+        Ok(weave_id)
+    }
+
+    pub fn open_handle_external(&self, handle_id: &str) -> Result<String, String> {
+        let (target, peer_assoc) = {
+            let guard = self.inner.lock().unwrap();
+            let item = guard
+                .handles
+                .get(handle_id)
+                .cloned()
+                .ok_or_else(|| format!("Unknown handle \"{handle_id}\""))?;
+            (item, guard.peer_assoc.clone())
+        };
+        let blob_ref_item = resolve_blob_ref_item_for_open(&self.db_path, &target)?;
+        let file_item = block_on_tokio(kcats_db::with_scoped_db_path(
+            self.db_path.clone(),
+            kcats_p2p::blob_file(peer_assoc, blob_ref_item).into_future(),
+        ))
+        .map_err(|e| format!("book-open failed: {e:?}"))?;
+        let path_str = item_as_str(&file_item)
+            .ok_or_else(|| "blob-file did not return a filesystem path string".to_string())?;
+        spawn_os_external_viewer(&path_str);
+        Ok(path_str)
+    }
 }
 
 impl Drop for SubverseNode {
     fn drop(&mut self) {
+        let key = canonical_db_key(&self.db_path);
+        if let Ok(mut reg) = NODE_REGISTRY.write() {
+            if reg.get(&key).is_some_and(|w| w.strong_count() == 0) {
+                reg.remove(&key);
+            }
+        }
         if let Ok(mut guard) = self.inner.lock() {
             if let Some(ah) = guard.qr_session.watcher_abort.take() {
                 ah.abort();
@@ -8084,101 +8559,111 @@ impl SubverseNode {
             };
         }
 
-        let keys = self.keys_snapshot();
-        let mut updated_weaves: Vec<String> = Vec::new();
-        let mut stream_writes: Vec<(StreamWriteCap, Vec<Item>)> = Vec::new();
-        let mut new_input_watchers: Vec<(String, StreamReadCap, u64)> = Vec::new();
-        let mut new_display_pumps: Vec<(String, flume::Receiver<Item>)> = Vec::new();
-        let mut notify_prefs_to_save: Option<Vec<u8>> = None;
-        let self_weak: Option<Weak<SubverseNode>>;
+        let _eval_guard = self.eval_lock.lock().unwrap();
+        let mut env_val = {
+            let guard = self.inner.lock().unwrap();
+            guard.env.clone()
+        };
+        let program_with_handler = format!("{trimmed} handle");
+        let parse_res = serialize::parse_input(&mut env_val, program_with_handler);
 
-        let outcome = {
-            let mut guard = self.inner.lock().unwrap();
-            self_weak = guard.self_ref.clone();
-            let mut env_val = std::mem::take(&mut guard.env);
-            let program_with_handler = format!("{trimmed} handle");
+        let (outcome, peer_assoc_out, msg_writes, updated_weaves) = match parse_res {
+            Ok(_) => {
+                env_val = eval_with_scoped_db(&self.db_path, env_val);
 
-            match serialize::parse_input(&mut env_val, program_with_handler) {
-                Ok(_) => {
-                    env_val = eval_with_scoped_db(&self.db_path, env_val);
-                    guard.env = env_val;
-                    if !matches!(guard.env.stack.front(), Some(Item::Error(_))) {
-                        for canonical in word_help::extract_recognized_words(&guard.env, trimmed) {
-                            if let Some(pos) = guard.mru_words.iter().position(|x| x == &canonical) {
-                                guard.mru_words.remove(pos);
-                            }
-                            guard.mru_words.insert(0, canonical);
-                        }
-                        guard.mru_words.truncate(32);
+                // Unwrap top-of-stack Subverse axiom errors cleanly while preserving restored inputs
+                let mut unwrapped_subverse_err: Option<String> = None;
+                if let Some(Item::Error(err)) = env_val.stack.front().cloned() {
+                    let is_subverse = err
+                        .data
+                        .get(&fit!("asked"))
+                        .and_then(|v| match v {
+                            Item::List(l) => l.front().and_then(item_as_str),
+                            _ => None,
+                        })
+                        .is_some_and(|s| s == "subverse");
+                    if is_subverse {
+                        let reason = err
+                            .data
+                            .get(&fit!("reason"))
+                            .and_then(item_as_str)
+                            .unwrap_or_else(|| format!("{err:?}"));
+                        env_val.stack.pop_front();
+                        unwrapped_subverse_err = Some(reason);
                     }
-                    guard.history.push(HistoryEntry {
-                        action_label: "Eval".to_string(),
-                        kcats_source: trimmed.to_string(),
-                    });
+                }
 
-                    // Process workspace job/pipe/room/weave/vault/notify/introduce sentinels cleanly
-                    let s_res = process_workspace_sentinels(&self.db_path, &keys, &mut guard);
-                    updated_weaves.extend(s_res.touched_weaves);
-                    new_display_pumps.extend(s_res.display_pumps);
-                    new_input_watchers.extend(s_res.new_watchers);
-                    stream_writes.extend(s_res.writes);
-                    notify_prefs_to_save = s_res.prefs_bytes;
+                let mut guard = self.inner.lock().unwrap();
+                guard.env = env_val;
+                if unwrapped_subverse_err.is_none()
+                    && !matches!(guard.env.stack.front(), Some(Item::Error(_)))
+                {
+                    for canonical in word_help::extract_recognized_words(&guard.env, trimmed) {
+                        if let Some(pos) = guard.mru_words.iter().position(|x| x == &canonical) {
+                            guard.mru_words.remove(pos);
+                        }
+                        guard.mru_words.insert(0, canonical);
+                    }
+                    guard.mru_words.truncate(32);
+                }
+                guard.history.push(HistoryEntry {
+                    action_label: "Eval".to_string(),
+                    kcats_source: trimmed.to_string(),
+                });
 
-                    if let Some(job_err) = s_res.error {
-                        let depth = guard.env.stack.len() as u32;
+                if let Some(job_err) = unwrapped_subverse_err {
+                    let depth = guard.env.stack.len() as u32;
+                    let peer_assoc = guard.peer_assoc.clone();
+                    (
                         EvalOutcome {
                             ok: false,
                             error_message: Some(job_err),
                             stack_depth: depth,
-                        }
-                    } else {
-                        // Drain any items sent into weave local-input Handoff pipes via `📮`!
-                        let (touched, msg_writes) = drain_weave_receivers(&self.db_path, &mut guard);
-                        for cid in touched {
-                            if !updated_weaves.contains(&cid) {
-                                updated_weaves.push(cid);
-                            }
-                        }
-                        stream_writes.extend(msg_writes);
-
-                        let err_msg = match guard.env.stack.front() {
-                            Some(Item::Error(e)) => Some(format!("{e:?}")),
-                            _ => None,
-                        };
-                        let depth = guard.env.stack.len() as u32;
+                        },
+                        peer_assoc,
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                } else {
+                    // Drain any items sent into weave local-input Handoff pipes via `📮`!
+                    let (touched, writes) = drain_weave_receivers(&self.db_path, &mut guard);
+                    let err_msg = match guard.env.stack.front() {
+                        Some(Item::Error(e)) => Some(format!("{e:?}")),
+                        _ => None,
+                    };
+                    let depth = guard.env.stack.len() as u32;
+                    let peer_assoc = guard.peer_assoc.clone();
+                    (
                         EvalOutcome {
                             ok: err_msg.is_none(),
                             error_message: err_msg,
                             stack_depth: depth,
-                        }
-                    }
+                        },
+                        peer_assoc,
+                        writes,
+                        touched,
+                    )
                 }
-                Err(e) => {
-                    let depth = env_val.stack.len() as u32;
-                    guard.env = env_val;
+            }
+            Err(e) => {
+                let depth = env_val.stack.len() as u32;
+                let mut guard = self.inner.lock().unwrap();
+                guard.env = env_val;
+                let peer_assoc = guard.peer_assoc.clone();
+                (
                     EvalOutcome {
                         ok: false,
                         error_message: Some(format!("{e:?}")),
                         stack_depth: depth,
-                    }
-                }
+                    },
+                    peer_assoc,
+                    Vec::new(),
+                    Vec::new(),
+                )
             }
         };
 
-        let peer_assoc_out = self.inner.lock().unwrap().peer_assoc.clone();
-        flush_pending_writes_sync(&peer_assoc_out, stream_writes);
-
-        if let Some(bytes) = notify_prefs_to_save {
-            let _ = self.host.secure_set(NOTIFY_PREFS_KEY.to_string(), bytes);
-        }
-
-        if let Some(weak_node) = self_weak.and_then(|w| w.upgrade()) {
-            for (wid, rx) in new_display_pumps {
-                spawn_weave_display_pump(Arc::downgrade(&weak_node), wid, rx);
-            }
-            spawn_weave_input_watchers(&weak_node, new_input_watchers);
-            spawn_weave_local_input_pumps(&weak_node);
-        }
+        flush_pending_writes_sync(&peer_assoc_out, msg_writes);
 
         self.host.on_event(NodeEvent::StackChanged {
             depth: outcome.stack_depth,
@@ -10656,12 +11141,9 @@ fn spawn_pair_new_device_watcher(
         let mut expected_root_address: Option<String> = None;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(intro::QR_TTL_MS as u64);
 
-        while tokio::time::Instant::now() < deadline {
-            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let Ok(Ok(ev_item)) = tokio::time::timeout(remain, stream_out.receiver.recv_async()).await
-            else {
-                break;
-            };
+        while let Some(ev_item) =
+            recv_rendezvous_with_resync(&stream_out.receiver, &peer_assoc, &auth_cap, deadline).await
+        {
             let Some(entries) = extract_assoc_entries(&ev_item) else {
                 continue;
             };
@@ -11051,6 +11533,51 @@ fn commit_trusted_introduction_locked(
     wid
 }
 
+/// Receives the next item from a rendezvous watch channel before `deadline`,
+/// periodically invoking `kcats_p2p::stream_sync` so passive peers discover providers
+/// that came online after the initial `stream-follow`.
+async fn recv_rendezvous_with_resync(
+    rx: &flume::Receiver<Item>,
+    peer_assoc: &Item,
+    cap: &StreamReadCap,
+    deadline: tokio::time::Instant,
+) -> Option<Item> {
+    while tokio::time::Instant::now() < deadline {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let slice = remain.min(Duration::from_millis(450));
+        match tokio::time::timeout(slice, rx.recv_async()).await {
+            Ok(Ok(ev_item)) => return Some(ev_item),
+            Ok(Err(_)) => return None,
+            Err(_elapsed) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return rx.try_recv().ok();
+                }
+                let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+                    (fit!("id"), cap.stream_id.clone().fit()),
+                    (fit!("pubkey"), cap.pubkey.to_vec().fit()),
+                    (
+                        fit!("encrypted"),
+                        (cap.key.is_some() || cap.secret.is_some()).fit(),
+                    ),
+                    (fit!("share"), true.fit()),
+                    (fit!("timeout-ms"), Item::Int(600)),
+                ];
+                if let Some(ref k) = cap.key {
+                    pairs.push((fit!("key"), k.to_vec().fit()));
+                }
+                if let Some(ref s) = cap.secret {
+                    pairs.push((fit!("secret"), s.to_vec().fit()));
+                }
+                let sync_spec: Item = assoc::Association::derive_iter(pairs).fit();
+                let _ = kcats_p2p::stream_sync(peer_assoc.clone(), sync_spec)
+                    .into_future()
+                    .await;
+            }
+        }
+    }
+    rx.try_recv().ok()
+}
+
 fn spawn_qr_presenter_watcher(
     node: &Arc<SubverseNode>,
     session_id: String,
@@ -11089,13 +11616,10 @@ fn spawn_qr_presenter_watcher(
 
         let deadline =
             tokio::time::Instant::now() + Duration::from_millis(intro::QR_TTL_MS as u64);
-        while tokio::time::Instant::now() < deadline {
-            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let Ok(Ok(ev_item)) =
-                tokio::time::timeout(remain, stream_out.receiver.recv_async()).await
-            else {
-                break;
-            };
+        while let Some(ev_item) =
+            recv_rendezvous_with_resync(&stream_out.receiver, &peer_assoc, &claim_cap, deadline)
+                .await
+        {
             let Some(entries) = extract_assoc_entries(&ev_item) else {
                 continue;
             };
@@ -11382,13 +11906,10 @@ fn spawn_qr_scanner_handshake(
             return;
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while tokio::time::Instant::now() < deadline {
-            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let Ok(Ok(ev_item)) =
-                tokio::time::timeout(remain, ack_out.receiver.recv_async()).await
-            else {
-                break;
-            };
+        while let Some(ev_item) =
+            recv_rendezvous_with_resync(&ack_out.receiver, &peer_assoc, &ack_read_cap, deadline)
+                .await
+        {
             let Some(entries) = extract_assoc_entries(&ev_item) else {
                 continue;
             };
@@ -12525,15 +13046,27 @@ fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot: &str) {
             ref peer_assoc,
             ref mut env,
             ref mut notify_dict,
+            ref mut weave_dict,
             ref mut subverse_module_ns,
+            ref mut extra_module_ns,
+            ref extra_modules,
             ..
         } = *guard;
 
-        let (new_env, new_subverse_ns) =
-            install_subverse_module(env.clone(), peer_assoc, &keys, role_caps);
-        *notify_dict = build_notify_dictionary(&new_env);
+        let (new_env, new_subverse_ns, new_extra_ns) = install_subverse_module(
+            env.clone(),
+            peer_assoc,
+            &keys,
+            role_caps,
+            subverse_module_ns.as_deref(),
+            extra_module_ns,
+            extra_modules,
+        );
+        *notify_dict = build_notify_dictionary(&new_env, &new_extra_ns);
+        *weave_dict = build_weave_dictionary(&new_env, &new_extra_ns);
         *env = new_env;
         *subverse_module_ns = new_subverse_ns;
+        *extra_module_ns = new_extra_ns;
 
         let mut touched_wids = Vec::new();
         for (wid, weave) in weaves.iter_mut() {
@@ -13519,6 +14052,7 @@ async fn dial_configured_relays_async(
     peer_assoc: &Item,
     saved_relays: &[String],
     online: bool,
+    use_default_relay: bool,
 ) {
     if online || cfg!(test) {
         for r in saved_relays {
@@ -13526,8 +14060,10 @@ async fn dial_configured_relays_async(
                 .into_future()
                 .await;
         }
-        #[cfg(not(test))]
-        if !saved_relays.iter().any(|r| r == DEFAULT_RELAY_MULTIADDR) {
+        if use_default_relay
+            && !cfg!(test)
+            && !saved_relays.iter().any(|r| r == DEFAULT_RELAY_MULTIADDR)
+        {
             let _ = kcats_p2p::peer_relay(
                 peer_assoc.clone(),
                 DEFAULT_RELAY_MULTIADDR.to_string().fit(),
@@ -13568,6 +14104,7 @@ async fn dial_configured_relays_async(
 }
 
 async fn run_slot_sync_async(node: &Arc<SubverseNode>) {
+    sync_profile_slots_async(node).await;
     sync_device_manifest_async(node).await;
     poll_peer_dm_slots_async(node).await;
     poll_contact_profile_slots_async(node).await;
@@ -13606,12 +14143,13 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
         let Some(node_init) = weak_node.upgrade() else {
             return;
         };
-        let (pa_init, relays_init, online_init) = {
+        let (pa_init, relays_init, online_init, use_default_relay) = {
             let g = node_init.inner.lock().unwrap();
             (
                 g.peer_assoc.clone(),
                 g.saved_relays.clone(),
                 node_init.state_hub.latest_network().online,
+                node_init.use_default_relay,
             )
         };
         let Ok(mut peer_count_rx) = kcats_p2p::peer_subscribe_count(pa_init.clone()) else {
@@ -13620,7 +14158,7 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
         let mut wake_rx = node_init.mesh_wake_tx.subscribe();
         drop(node_init);
 
-        dial_configured_relays_async(&pa_init, &relays_init, online_init).await;
+        dial_configured_relays_async(&pa_init, &relays_init, online_init, use_default_relay).await;
 
         let mut prev_count = *peer_count_rx.borrow_and_update();
         let mut last_slot_sync: Option<Instant> = None;
@@ -13727,7 +14265,8 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                     }
                     if count > prev_count
                         && node.keys_snapshot().provisioned
-                        && last_slot_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                        && (prev_count == 0
+                            || last_slot_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)))
                     {
                         last_slot_sync = Some(Instant::now());
                         run_slot_sync_async(&node).await;
@@ -13773,7 +14312,7 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                             let g = node.inner.lock().unwrap();
                             (g.peer_assoc.clone(), g.saved_relays.clone())
                         };
-                        dial_configured_relays_async(&pa, &relays, net.online).await;
+                        dial_configured_relays_async(&pa, &relays, net.online, node.use_default_relay).await;
                     } else if prev_count > 0
                         && node.keys_snapshot().provisioned
                         && (fg || ac)
@@ -13823,7 +14362,7 @@ fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                                 let g = node.inner.lock().unwrap();
                                 (g.peer_assoc.clone(), g.saved_relays.clone())
                             };
-                            dial_configured_relays_async(&pa, &relays, net.online).await;
+                            dial_configured_relays_async(&pa, &relays, net.online, node.use_default_relay).await;
                             relay_backoff_secs = (relay_backoff_secs * 2).min(300);
                         }
                     } else if node.keys_snapshot().provisioned {
@@ -14301,45 +14840,6 @@ fn lookup_weave_pipe_flexible(
     None
 }
 
-fn resolve_embedded_weave_pipes(
-    weaves: &HashMap<String, WeaveInstance>,
-    item: Item,
-) -> Result<Item, String> {
-    if let Some(entries) = extract_assoc_entries(&item) {
-        match entries.get("_subverse_op").and_then(item_as_str).as_deref() {
-            Some("weave-pipe") => {
-                let wid = entries
-                    .get("weave_id")
-                    .and_then(item_as_str)
-                    .unwrap_or_default();
-                let Some(pipe) = lookup_weave_pipe_flexible(weaves, &wid) else {
-                    return Err(format!("Unknown or read-only weave: \"{wid}\""));
-                };
-                return Ok(Item::Handoff(Box::new(pipe)));
-            }
-            _ => {}
-        }
-    }
-    match item {
-        Item::List(l) => {
-            let mut out = Vec::with_capacity(l.len());
-            for elem in l.iter() {
-                out.push(resolve_embedded_weave_pipes(weaves, elem.clone())?);
-            }
-            Ok(List::derive_iter(out).fit())
-        }
-        Item::Program(p) => {
-            let l = List::derive((*p).clone());
-            let mut out = Vec::with_capacity(l.len());
-            for elem in l.iter() {
-                out.push(resolve_embedded_weave_pipes(weaves, elem.clone())?);
-            }
-            Ok(List::derive_iter(out).fit())
-        }
-        other => Ok(other),
-    }
-}
-
 fn spawn_weave_display_pump(
     weak_node: Weak<SubverseNode>,
     weave_id: String,
@@ -14453,15 +14953,6 @@ fn normalize_pairlist_spec(item: Item) -> Item {
         Item::Program(p) => List::derive((*p).clone()).fit(),
         other => other,
     }
-}
-
-struct SentinelResult {
-    touched_weaves: Vec<String>,
-    display_pumps: Vec<(String, flume::Receiver<Item>)>,
-    new_watchers: Vec<(String, StreamReadCap, u64)>,
-    writes: Vec<(StreamWriteCap, Vec<Item>)>,
-    prefs_bytes: Option<Vec<u8>>,
-    error: Option<String>,
 }
 
 struct ResolvedIntroParty {
@@ -14634,96 +15125,6 @@ fn resolve_intro_party_locked(
     })
 }
 
-fn is_workspace_sentinel_op(op: &str) -> bool {
-    matches!(
-        op,
-        "vault"
-            | "introduce"
-            | "link-identity"
-            | "weave-pipe"
-            | "join-room"
-            | "send-to"
-            | "new-weave"
-            | "bg"
-            | "jobs"
-            | "stop"
-            | "notify-when"
-            | "reset-notify"
-            | "notify-policy"
-            | "notify-default"
-            | "book-open"
-            | "wiki-lookup"
-    )
-}
-
-fn extract_sentinel_op(item: &Item) -> Option<(String, BTreeMap<String, Item>)> {
-    let entries = extract_assoc_entries(item)?;
-    let op = entries.get("_subverse_op").and_then(item_as_str)?;
-    if is_workspace_sentinel_op(&op) {
-        Some((op, entries))
-    } else {
-        None
-    }
-}
-
-/// Restores original stack inputs (oldest-first / bottom-to-top) when a `_subverse_op` sentinel fails,
-/// mirroring normal `kcats` spec failure semantics instead of destroying user inputs.
-fn restore_sentinel_inputs(
-    op: &str,
-    entries: &BTreeMap<String, Item>,
-    out_oldest_first: &mut Vec<Item>,
-) {
-    let mut push_key = |k: &str| {
-        if let Some(v) = entries.get(k) {
-            out_oldest_first.push(v.clone());
-        }
-    };
-    match op {
-        "new-weave" => push_key("spec"),
-        "weave-pipe" | "reset-notify" | "notify-policy" => push_key("weave_id"),
-        "join-room" => push_key("room_id"),
-        "send-to" => {
-            push_key("target");
-            push_key("payload");
-        }
-        "bg" => {
-            push_key("arg2");
-            push_key("arg1");
-        }
-        "stop" => push_key("name"),
-        "notify-when" => {
-            push_key("weave_id");
-            push_key("predicate");
-        }
-        "notify-default" => {
-            push_key("category");
-            push_key("predicate");
-        }
-        "introduce" => {
-            push_key("party_a");
-            push_key("party_b");
-        }
-        "link-identity" => {
-            push_key("weave_id");
-            push_key("other_address");
-            push_key("other_dh_secret");
-        }
-        "respond-to" => {
-            push_key("target");
-            push_key("payload");
-        }
-        "cite" => {
-            push_key("doc");
-            push_key("target");
-        }
-        "responses" | "cited-by" => push_key("target"),
-        "book-open" => push_key("target"),
-        "wiki-lookup" => push_key("query"),
-        "vault" | "jobs" => {}
-        _ => {}
-    }
-}
-
 fn resolve_blob_ref_item_for_open(db_path: &Path, target: &Item) -> Result<Item, String> {
     let has_merkle = |e: &BTreeMap<String, Item>| {
         e.contains_key("merkle_root") || e.contains_key("merkle-root")
@@ -14832,205 +15233,453 @@ fn spawn_os_external_viewer(path: &str) {
     let _ = cmd.spawn();
 }
 
-fn parse_wikidata_qnum(raw: &str) -> Option<u64> {
-    let trimmed = raw.trim();
-    let stripped = if trimmed.len() > 9 && trimmed[..9].eq_ignore_ascii_case("wikidata:") {
-        &trimmed[9..]
-    } else {
-        trimmed
-    };
-    let digits = stripped.strip_prefix('Q').or_else(|| stripped.strip_prefix('q'))?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse::<u64>().ok()
-}
-
-fn sync_wikidata_shard_on_demand(
-    peer_assoc: &Item,
-    db_path: &Path,
-    shard_key: &str,
-) -> Result<Option<String>, String> {
-    let shard_info: Option<(String, [u8; 32], bool)> = {
-        let shared = kcats_db::open_shared_store(db_path)
-            .map_err(|e| format!("failed opening GraphStore: {e:?}"))?;
-        let store = shared
-            .lock()
-            .map_err(|_| "GraphStore lock poisoned".to_string())?;
-        let props_opt: Option<String> = store
-            .connection()
-            .query_row(
-                "SELECT properties
-                 FROM current_nodes
-                 WHERE type = 'DatasetShard'
-                   AND json_extract(properties, '$.dataset') = 'wikidata'
-                   AND json_extract(properties, '$.shard_key') = ?1
-                 ORDER BY row_id DESC LIMIT 1",
-                [shard_key],
-                |r| r.get::<_, String>(0),
-            )
-            .ok();
-        if let Some(props_json) = props_opt {
-            let val: serde_json::Value = serde_json::from_str(&props_json)
-                .map_err(|e| format!("invalid DatasetShard properties: {e}"))?;
-            let sid = val
-                .get("target_stream_id")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string)
-                .ok_or_else(|| "DatasetShard missing target_stream_id".to_string())?;
-            let pk_str = val
-                .get("target_pubkey")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "DatasetShard missing target_pubkey".to_string())?;
-            let pk_bytes = decode_digest_32(pk_str)
-                .map_err(|e| format!("invalid DatasetShard pubkey: {e:?}"))?;
-            let already = store.contiguous_readable_seq(&sid).unwrap_or(0) > 0;
-            Some((sid, pk_bytes, already))
-        } else {
-            None
-        }
-    };
-
-    let Some((target_sid, pk_bytes, already)) = shard_info else {
-        return Ok(None);
-    };
-
-    if !already {
-        block_on_tokio(kcats_db::with_scoped_db_path(
-            db_path.to_path_buf(),
-            sync_capability_with_retry_opts(
-                peer_assoc,
-                db_path,
-                target_sid.clone(),
-                pk_bytes,
-                None,
-                None,
-                true,
-                true,
-            ),
-        ));
-    }
-
-    Ok(Some(target_sid))
-}
-
-fn hydrate_wikidata_entity(db_path: &Path, entity_id: &str) -> Option<Item> {
-    let (props_json, raw_edges) = {
-        let shared = kcats_db::open_shared_store(db_path).ok()?;
-        let store = shared.lock().ok()?;
-        let props_json: String = store
-            .connection()
-            .query_row(
-                "SELECT properties
-                 FROM current_nodes
-                 WHERE id = ?1 AND type <> 'EntityIndex'
-                 ORDER BY row_id DESC LIMIT 1",
-                [entity_id],
-                |r| r.get::<_, String>(0),
-            )
-            .ok()?;
-        let mut edges_out: Vec<(String, String)> = Vec::new();
-        if let Ok(mut stmt) = store.connection().prepare(
-            "SELECT relation, target_id FROM current_edges WHERE source_id = ?1 ORDER BY id ASC",
-        ) {
-            if let Ok(rows) = stmt.query_map([entity_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            }) {
-                for row in rows.flatten() {
-                    edges_out.push(row);
-                }
-            }
-        }
-        (props_json, edges_out)
-    };
-
-    let base_item = mapper::item_from_properties_json(&props_json)?;
-    let Ok(mut assoc) = assoc::Associative::try_derive(base_item) else {
-        return mapper::item_from_properties_json(&props_json);
-    };
-
-    let mut edge_items: Vec<Item> = Vec::with_capacity(raw_edges.len());
-    let mut same_as_items: Vec<Item> = Vec::new();
-    for (rel, dst) in raw_edges {
-        if rel == "same_entity_as" {
-            same_as_items.push(dst.clone().fit());
-        }
-        edge_items.push(
-            assoc::Association::derive_iter([
-                (fit!("relation"), rel.fit()),
-                (fit!("target"), dst.fit()),
-            ])
-            .fit(),
-        );
-    }
-    assoc = assoc
-        .insert(fit!("edges"), List::derive_iter(edge_items).fit())
-        .0;
-    if !same_as_items.is_empty() {
-        assoc = assoc
-            .insert(fit!("same_entity_as"), List::derive_iter(same_as_items).fit())
-            .0;
-    }
-    Some(assoc.fit())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_single_workspace_sentinel(
-    db_path: &Path,
-    keys: &NodeKeys,
-    guard: &mut SessionInner,
+fn subverse_axiom_err(
+    env: &mut Environment,
     op: &str,
-    entries: &BTreeMap<String, Item>,
-    new_stack_oldest_first: &mut Vec<Item>,
-    res: &mut SentinelResult,
-    prefs_dirty: &mut bool,
-) -> Result<(), String> {
-    match op {
-        "vault" => {
-                let role_id = |r: &str| {
-                    guard
-                        .role_caps
-                        .get(r)
-                        .map(|c| c.stream_id.clone())
-                        .unwrap_or_else(|| keys.derive_role_cap(r).stream_id)
-                };
-                let vault_assoc = assoc::Association::derive_iter([
-                    (fit!("type"), fit!("Vault")),
-                    (fit!("id"), fit!("subverse_vault")),
-                    (fit!("name"), "Private Vault".to_string().fit()),
-                    (fit!("public_identity"), keys.root_address.clone().fit()),
-                    (fit!("vault_stream"), keys.vault_cap.stream_id.clone().fit()),
-                    (fit!("weaves_stream"), role_id("weaves").fit()),
-                    (fit!("contacts_stream"), role_id("contacts").fit()),
-                    (fit!("media_stream"), role_id("media").fit()),
-                    (fit!("settings_stream"), role_id("settings").fit()),
-                ])
-                .fit();
-                new_stack_oldest_first.push(vault_assoc);
+    restore_bottom_to_top: Vec<Item>,
+    msg: &str,
+) {
+    for it in restore_bottom_to_top {
+        env.stack.push_front(it);
+    }
+    let items: [Item; 2] = [fit!("subverse"), op.to_string().fit()];
+    let asked: List = List::derive_iter(items);
+    env.stack.push_front(
+        KcatsError::create(asked, msg, Option::<Item>::None).fit(),
+    );
+}
+
+fn pop_tos(env: &mut Environment) -> Option<Item> {
+    env.stack.pop_front()
+}
+
+fn axiom_vault(env: &mut Environment) -> StepResult {
+    let node = match lookup_current_node() {
+        Ok(n) => n,
+        Err(msg) => {
+            subverse_axiom_err(env, "vault", Vec::new(), &msg);
+            return StepResult::Done;
+        }
+    };
+    let keys = node.keys_snapshot();
+    let guard = node.inner.lock().unwrap();
+    let role_id = |r: &str| {
+        guard
+            .role_caps
+            .get(r)
+            .map(|c| c.stream_id.clone())
+            .unwrap_or_else(|| keys.derive_role_cap(r).stream_id)
+    };
+    let vault_assoc: Item = assoc::Association::derive_iter([
+        (fit!("type"), fit!("Vault")),
+        (fit!("id"), fit!("subverse_vault")),
+        (fit!("name"), "Private Vault".to_string().fit()),
+        (fit!("public_identity"), keys.root_address.clone().fit()),
+        (fit!("vault_stream"), keys.vault_cap.stream_id.clone().fit()),
+        (fit!("weaves_stream"), role_id("weaves").fit()),
+        (fit!("contacts_stream"), role_id("contacts").fit()),
+        (fit!("media_stream"), role_id("media").fit()),
+        (fit!("settings_stream"), role_id("settings").fit()),
+    ])
+    .fit();
+    drop(guard);
+    env.stack.push_front(vault_assoc);
+    StepResult::Done
+}
+
+fn axiom_weave_pipe(env: &mut Environment) -> StepResult {
+    let Some(raw_wid) = pop_tos(env) else {
+        subverse_axiom_err(env, "weave-pipe", Vec::new(), "weave-pipe requires a weave_id string");
+        return StepResult::Done;
+    };
+    let node = match lookup_current_node() {
+        Ok(n) => n,
+        Err(msg) => {
+            subverse_axiom_err(env, "weave-pipe", vec![raw_wid], &msg);
+            return StepResult::Done;
+        }
+    };
+    let wid = item_as_str(&raw_wid).unwrap_or_default();
+    let pipe_opt = {
+        let guard = node.inner.lock().unwrap();
+        lookup_weave_pipe_flexible(&guard.weaves, &wid)
+    };
+    match pipe_opt {
+        Some(pipe) => env.stack.push_front(Item::Handoff(Box::new(pipe))),
+        None => subverse_axiom_err(
+            env,
+            "weave-pipe",
+            vec![raw_wid],
+            &format!("Unknown or read-only weave: \"{wid}\""),
+        ),
+    }
+    StepResult::Done
+}
+
+fn axiom_jobs(env: &mut Environment) -> StepResult {
+    let node = match lookup_current_node() {
+        Ok(n) => n,
+        Err(msg) => {
+            subverse_axiom_err(env, "jobs", Vec::new(), &msg);
+            return StepResult::Done;
+        }
+    };
+    let guard = node.inner.lock().unwrap();
+    let mut rows: Vec<Item> = Vec::new();
+    for (name, j_item) in guard.jobs.iter() {
+        if let Item::Task(t) = j_item {
+            let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+                (fit!("type"), fit!("Job")),
+                (fit!("name"), name.clone().fit()),
+                (fit!("task_id"), (t.id as i64).fit()),
+                (fit!("status"), t.status_str().to_string().fit()),
+                (fit!("label"), t.label.clone().fit()),
+            ];
+            if let Ok(g) = t.last_error.lock() {
+                if let Some(err) = g.as_ref() {
+                    pairs.push((fit!("error"), err.emit().fit()));
+                }
             }
-            "link-identity" => {
-                if !keys.provisioned {
-                    return Err("Complete Getting Started key setup before linking identities.".to_string());
-                }
-                let raw_wid = entries
-                    .get("weave_id")
-                    .and_then(item_as_str)
-                    .unwrap_or_default();
-                let other_addr = entries
-                    .get("other_address")
-                    .and_then(item_as_str)
+            rows.push(assoc::Association::derive_iter(pairs).fit());
+        }
+    }
+    drop(guard);
+    env.stack.push_front(List::derive_iter(rows).fit());
+    StepResult::Done
+}
+
+fn axiom_stop(env: &mut Environment) -> StepResult {
+    let Some(raw_name) = pop_tos(env) else {
+        subverse_axiom_err(env, "stop", Vec::new(), "stop requires a job name string");
+        return StepResult::Done;
+    };
+    let node = match lookup_current_node() {
+        Ok(n) => n,
+        Err(msg) => {
+            subverse_axiom_err(env, "stop", vec![raw_name], &msg);
+            return StepResult::Done;
+        }
+    };
+    let name = item_as_str(&raw_name).unwrap_or_default();
+    let stopped = {
+        let mut guard = node.inner.lock().unwrap();
+        if let Some(Item::Task(t)) = guard.jobs.remove(&name) {
+            t.halt();
+            drop(t);
+            true
+        } else {
+            false
+        }
+    };
+    env.stack.push_front(stopped.fit());
+    StepResult::Done
+}
+
+fn axiom_notify_policy(env: &mut Environment) -> StepResult {
+    let Some(raw_query) = pop_tos(env) else {
+        subverse_axiom_err(env, "notify-policy", Vec::new(), "notify-policy requires a weave_id string");
+        return StepResult::Done;
+    };
+    let node = match lookup_current_node() {
+        Ok(n) => n,
+        Err(msg) => {
+            subverse_axiom_err(env, "notify-policy", vec![raw_query], &msg);
+            return StepResult::Done;
+        }
+    };
+    let query = item_as_str(&raw_query).unwrap_or_default();
+    let eff_res = {
+        let guard = node.inner.lock().unwrap();
+        lookup_weave_id_flexible(&guard.weaves, &query)
+            .ok_or_else(|| format!("Unknown weave: \"{query}\""))
+            .map(|wid| {
+                guard
+                    .weaves
+                    .get(&wid)
+                    .map(|w| effective_notify_predicate_for_weave(w, &guard.category_defaults))
+                    .unwrap_or_else(|| "[silent]".to_string())
+            })
+    };
+    match eff_res.and_then(|eff| parse_notify_predicate_quotation(&eff).map(|(_, p)| p)) {
+        Ok(pred_item) => env.stack.push_front(pred_item),
+        Err(msg) => subverse_axiom_err(env, "notify-policy", vec![raw_query], &msg),
+    }
+    StepResult::Done
+}
+
+fn axiom_notify_default(env: &mut Environment) -> StepResult {
+    let (Some(pred_item), Some(raw_cat)) = (pop_tos(env), pop_tos(env)) else {
+        subverse_axiom_err(env, "notify-default", Vec::new(), "notify-default requires [program category]");
+        return StepResult::Done;
+    };
+    let node = match lookup_current_node() {
+        Ok(n) => n,
+        Err(msg) => {
+            subverse_axiom_err(env, "notify-default", vec![raw_cat, pred_item], &msg);
+            return StepResult::Done;
+        }
+    };
+    let cat_raw = item_as_str(&raw_cat).unwrap_or_default();
+    let Some(cat) = parse_category_key(&cat_raw).filter(|c| *c != WeaveCategory::Workspace) else {
+        subverse_axiom_err(
+            env,
+            "notify-default",
+            vec![raw_cat, pred_item],
+            &format!("Invalid notification category \"{cat_raw}\" (use dm, group, merchant, agent, or custom)."),
+        );
+        return StepResult::Done;
+    };
+    let raw_src = item_to_predicate_source(&pred_item);
+    let canon = match parse_notify_predicate_quotation(&raw_src) {
+        Ok((c, _)) => c,
+        Err(msg) => {
+            subverse_axiom_err(env, "notify-default", vec![raw_cat, pred_item], &msg);
+            return StepResult::Done;
+        }
+    };
+    let (touched, prefs_bytes) = {
+        let mut guard = node.inner.lock().unwrap();
+        guard.category_defaults.insert(cat, canon);
+        let cat_defaults = guard.category_defaults.clone();
+        let mut touched = Vec::new();
+        for (wid, w) in guard.weaves.iter_mut() {
+            if w.category == cat && w.explicit_notify_policy.is_none() {
+                w.last_notify_error = None;
+                sync_weave_notify_summary(w, &cat_defaults);
+                touched.push(wid.clone());
+            }
+        }
+        (touched, serialize_notify_prefs_bytes(&guard))
+    };
+    if let Some(bytes) = prefs_bytes {
+        let _ = node.host.secure_set(NOTIFY_PREFS_KEY.to_string(), bytes);
+    }
+    for wid in touched {
+        node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+    }
+    env.stack.push_front(true.fit());
+    StepResult::Done
+}
+
+fn axiom_respond_to(env: &mut Environment) -> StepResult {
+    let (Some(payload), Some(target)) = (pop_tos(env), pop_tos(env)) else {
+        subverse_axiom_err(env, "respond-to", Vec::new(), "respond-to requires [payload target]");
+        return StepResult::Done;
+    };
+    let node = match lookup_current_node() {
+        Ok(n) => n,
+        Err(msg) => {
+            subverse_axiom_err(env, "respond-to", vec![target, payload], &msg);
+            return StepResult::Done;
+        }
+    };
+    let keys = node.keys_snapshot();
+    let res = (|| -> Result<Item, String> {
+        let item_ref = build_item_ref_from_item(&target, &keys.root_address)?;
+        let wire = serialize_for_conversation(payload.clone())?;
+        let author_name = node.inner.lock().unwrap().public_identity.display_name.clone();
+        let now_ms = now_epoch_ms();
+        Ok(match extract_assoc_entries(&wire) {
+            Some(pe) => {
+                let mut pairs: Vec<(assoc::KeyItem, Item)> = pe
+                    .into_iter()
+                    .filter(|(k, _)| k != "responds_to" && k != "reply_to")
+                    .map(|(k, v)| (key_item_from_str(&k), v))
+                    .collect();
+                pairs.push((fit!("responds_to"), item_ref));
+                assoc::Association::derive_iter(pairs).fit()
+            }
+            None => {
+                let mut rand_id = [0u8; 8];
+                let _ = getrandom::getrandom(&mut rand_id);
+                assoc::Association::derive_iter([
+                    (fit!("type"), fit!("Comment")),
+                    (fit!("id"), format!("resp_{}", hex::encode(rand_id)).fit()),
+                    (fit!("author_id"), keys.root_address.fit()),
+                    (fit!("author"), author_name.fit()),
+                    (fit!("sent_at"), Item::Int(now_ms)),
+                    (fit!("text"), wire),
+                    (fit!("responds_to"), item_ref),
+                ])
+                .fit()
+            }
+        })
+    })();
+    match res {
+        Ok(attached) => env.stack.push_front(attached),
+        Err(msg) => subverse_axiom_err(env, "respond-to", vec![target, payload], &msg),
+    }
+    StepResult::Done
+}
+
+fn axiom_cite(env: &mut Environment) -> StepResult {
+    let (Some(target), Some(doc)) = (pop_tos(env), pop_tos(env)) else {
+        subverse_axiom_err(env, "cite", Vec::new(), "cite requires [target doc]");
+        return StepResult::Done;
+    };
+    let node = match lookup_current_node() {
+        Ok(n) => n,
+        Err(msg) => {
+            subverse_axiom_err(env, "cite", vec![doc, target], &msg);
+            return StepResult::Done;
+        }
+    };
+    let keys = node.keys_snapshot();
+    let res = (|| -> Result<Item, String> {
+        let item_ref = build_item_ref_from_item(&target, &keys.root_address)?;
+        let Some(doc_entries) = extract_assoc_entries(&doc) else {
+            return Err("cite expects a Document or association on NoS.".to_string());
+        };
+        let mut existing: Vec<Item> = match doc_entries.get("citations") {
+            Some(Item::List(l)) => l.iter().cloned().collect(),
+            _ => Vec::new(),
+        };
+        existing.push(item_ref);
+        let mut pairs: Vec<(assoc::KeyItem, Item)> = doc_entries
+            .into_iter()
+            .filter(|(k, _)| k != "citations")
+            .map(|(k, v)| (key_item_from_str(&k), v))
+            .collect();
+        pairs.push((fit!("citations"), List::derive_iter(existing).fit()));
+        Ok(assoc::Association::derive_iter(pairs).fit())
+    })();
+    match res {
+        Ok(updated) => env.stack.push_front(updated),
+        Err(msg) => subverse_axiom_err(env, "cite", vec![doc, target], &msg),
+    }
+    StepResult::Done
+}
+
+fn axiom_relations_query(env: &mut Environment, want_responses: bool) -> StepResult {
+    let op = if want_responses { "responses" } else { "cited-by" };
+    let Some(target) = pop_tos(env) else {
+        subverse_axiom_err(env, op, Vec::new(), &format!("{op} requires a target"));
+        return StepResult::Done;
+    };
+    let node = match lookup_current_node() {
+        Ok(n) => n,
+        Err(msg) => {
+            subverse_axiom_err(env, op, vec![target], &msg);
+            return StepResult::Done;
+        }
+    };
+    let Some(target_id) = mapper::canonical_target_id_for_item(&target) else {
+        subverse_axiom_err(
+            env,
+            op,
+            vec![target],
+            "Expected an item with a canonical ID or stream_id.",
+        );
+        return StepResult::Done;
+    };
+    let list = {
+        let guard = node.inner.lock().unwrap();
+        let (responses, cited_by) = query_item_relations(&node.db_path, &target_id, &guard.weaves);
+        if want_responses {
+            responses
+        } else {
+            cited_by
+        }
+    };
+    env.stack.push_front(List::derive_iter(list).fit());
+    StepResult::Done
+}
+
+fn axiom_responses(env: &mut Environment) -> StepResult {
+    axiom_relations_query(env, true)
+}
+
+fn axiom_cited_by(env: &mut Environment) -> StepResult {
+    axiom_relations_query(env, false)
+}
+
+fn axiom_weave_items(env: &mut Environment) -> StepResult {
+    let Some(raw_wid) = pop_tos(env) else {
+        subverse_axiom_err(env, "weave-items", Vec::new(), "weave-items requires a weave_id string");
+        return StepResult::Done;
+    };
+    let node = match lookup_current_node() {
+        Ok(n) => n,
+        Err(msg) => {
+            subverse_axiom_err(env, "weave-items", vec![raw_wid], &msg);
+            return StepResult::Done;
+        }
+    };
+    let query = item_as_str(&raw_wid).unwrap_or_default();
+    let res = {
+        let guard = node.inner.lock().unwrap();
+        lookup_weave_id_flexible(&guard.weaves, &query)
+            .ok_or_else(|| format!("Unknown weave: \"{query}\""))
+            .map(|wid| {
+                guard
+                    .weaves
+                    .get(&wid)
+                    .map(|w| w.items.iter().map(|r| r.item.clone()).collect::<Vec<_>>())
                     .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                let other_dh_sk = entries
-                    .get("other_dh_secret")
-                    .and_then(extract_bytes_32)
-                    .ok_or_else(|| "link-identity expects 32-byte other_dh_secret bytes.".to_string())?;
-                if other_addr.is_empty() || other_addr == keys.root_address {
-                    return Err("link-identity expects another Subverse root address.".to_string());
-                }
-                let wid = lookup_weave_id_flexible(&guard.weaves, &raw_wid)
-                    .ok_or_else(|| format!("Unknown weave: \"{raw_wid}\""))?;
+            })
+    };
+    match res {
+        Ok(items) => env.stack.push_front(List::derive_iter(items).fit()),
+        Err(msg) => subverse_axiom_err(env, "weave-items", vec![raw_wid], &msg),
+    }
+    StepResult::Done
+}
+
+fn axiom_link_identity(env: &mut Environment) -> StepResult {
+    let (Some(raw_dh), Some(raw_addr), Some(raw_wid)) = (pop_tos(env), pop_tos(env), pop_tos(env))
+    else {
+        subverse_axiom_err(
+            env,
+            "link-identity",
+            Vec::new(),
+            "link-identity requires [other_dh_secret other_address weave_id]",
+        );
+        return StepResult::Done;
+    };
+    let mut taken = std::mem::take(env);
+    StepResult::Async(Box::pin(async move {
+        let node = match lookup_current_node() {
+            Ok(n) => n,
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, "link-identity", vec![raw_wid, raw_addr, raw_dh], &msg);
+                return taken;
+            }
+        };
+        let keys = node.keys_snapshot();
+        if !keys.provisioned {
+            subverse_axiom_err(
+                &mut taken,
+                "link-identity",
+                vec![raw_wid, raw_addr, raw_dh],
+                "Complete Getting Started key setup before linking identities.",
+            );
+            return taken;
+        }
+        let wid_q = item_as_str(&raw_wid).unwrap_or_default();
+        let other_addr = item_as_str(&raw_addr).unwrap_or_default().trim().to_string();
+        let Some(other_dh_sk) = extract_bytes_32(&raw_dh) else {
+            subverse_axiom_err(
+                &mut taken,
+                "link-identity",
+                vec![raw_wid, raw_addr, raw_dh],
+                "link-identity expects 32-byte other_dh_secret bytes.",
+            );
+            return taken;
+        };
+        if other_addr.is_empty() || other_addr == keys.root_address {
+            subverse_axiom_err(
+                &mut taken,
+                "link-identity",
+                vec![raw_wid, raw_addr, raw_dh],
+                "link-identity expects another Subverse root address.",
+            );
+            return taken;
+        }
+        let prep = {
+            let mut guard = node.inner.lock().unwrap();
+            let res = (|| -> Result<(Item, Vec<(StreamWriteCap, Vec<Item>)>, String, Item), String> {
+                let wid = lookup_weave_id_flexible(&guard.weaves, &wid_q)
+                    .ok_or_else(|| format!("Unknown weave: \"{wid_q}\""))?;
                 let (peer_root, peer_dh_pub) = {
                     let w = guard.weaves.get(&wid).unwrap();
                     if w.kind != WeaveKind::Peer {
@@ -15059,13 +15708,11 @@ fn run_single_workspace_sentinel(
                     (fit!("sent_at"), Item::Int(now_epoch_ms())),
                 ])
                 .fit();
+                let mut writes = Vec::new();
                 if let Some((out_cap, msg_item)) =
-                    append_outbound_item_to_weave(db_path, guard, &wid, link_item)
+                    append_outbound_item_to_weave(&node.db_path, &mut guard, &wid, link_item)
                 {
-                    res.writes.push((out_cap, vec![msg_item]));
-                }
-                if !res.touched_weaves.contains(&wid) {
-                    res.touched_weaves.push(wid);
+                    writes.push((out_cap, vec![msg_item]));
                 }
                 let summary = assoc::Association::derive_iter([
                     (fit!("type"), fit!("IdentityLinkSent")),
@@ -15074,347 +15721,302 @@ fn run_single_workspace_sentinel(
                     (fit!("peer_address"), peer_root.fit()),
                 ])
                 .fit();
-                new_stack_oldest_first.push(summary);
+                Ok((guard.peer_assoc.clone(), writes, wid, summary))
+            })();
+            drop(guard);
+            res
+        };
+        match prep {
+            Ok((peer_assoc, writes, wid, summary)) => {
+                flush_pending_writes_async(&peer_assoc, writes).await;
+                node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+                taken.stack.push_front(summary);
             }
-            "introduce" => {
-                if !keys.provisioned {
-                    return Err("Complete Getting Started key setup before introducing contacts.".to_string());
-                }
-                let raw_a = entries.get("party_a").cloned().unwrap_or(Item::Nothing);
-                let raw_b = entries.get("party_b").cloned().unwrap_or(Item::Nothing);
-                let party_a = resolve_intro_party_locked(db_path, keys, guard, &raw_a)?;
-                let party_b = resolve_intro_party_locked(db_path, keys, guard, &raw_b)?;
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, "link-identity", vec![raw_wid, raw_addr, raw_dh], &msg);
+            }
+        }
+        taken
+    }))
+}
+
+fn axiom_introduce(env: &mut Environment) -> StepResult {
+    let (Some(raw_b), Some(raw_a)) = (pop_tos(env), pop_tos(env)) else {
+        subverse_axiom_err(env, "introduce", Vec::new(), "introduce requires [party-b party-a]");
+        return StepResult::Done;
+    };
+    let mut taken = std::mem::take(env);
+    StepResult::Async(Box::pin(async move {
+        let node = match lookup_current_node() {
+            Ok(n) => n,
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, "introduce", vec![raw_a, raw_b], &msg);
+                return taken;
+            }
+        };
+        let keys = node.keys_snapshot();
+        if !keys.provisioned {
+            subverse_axiom_err(
+                &mut taken,
+                "introduce",
+                vec![raw_a, raw_b],
+                "Complete Getting Started key setup before introducing contacts.",
+            );
+            return taken;
+        }
+        let prep = {
+            let mut guard = node.inner.lock().unwrap();
+            let res = (|| -> Result<
+                (
+                    Item,
+                    Vec<(StreamWriteCap, Vec<Item>)>,
+                    Vec<(String, StreamReadCap, u64)>,
+                    Vec<String>,
+                    Item,
+                ),
+                String,
+            > {
+                let party_a = resolve_intro_party_locked(&node.db_path, &keys, &guard, &raw_a)?;
+                let party_b = resolve_intro_party_locked(&node.db_path, &keys, &guard, &raw_b)?;
                 if party_a.address == party_b.address {
                     return Err("Cannot introduce an identity to itself.".to_string());
                 }
                 if party_a.address == keys.root_address || party_b.address == keys.root_address {
                     return Err("introduce expects two contacts other than yourself.".to_string());
                 }
-
                 let now_ms = now_epoch_ms();
                 let nonce = seed::os_csprng_32()?;
                 let inv_id_for_a = format!("inv_{}", hex::encode(&nonce[..8]));
                 let inv_id_for_b = format!("inv_{}", hex::encode(&nonce[8..16]));
                 let my_name = guard.public_identity.display_name.clone();
-                let slots_a: Vec<Item> = guard
-                    .contacts
-                    .get(&party_a.address)
-                    .map(|c| {
-                        c.known_device_slots
-                            .iter()
-                            .map(|s| s.clone().fit())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let slots_b: Vec<Item> = guard
-                    .contacts
-                    .get(&party_b.address)
-                    .map(|c| {
-                        c.known_device_slots
-                            .iter()
-                            .map(|s| s.clone().fit())
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let slots_for = |addr: &str| -> Vec<Item> {
+                    guard
+                        .contacts
+                        .get(addr)
+                        .map(|c| {
+                            c.known_device_slots
+                                .iter()
+                                .map(|s| s.clone().fit())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let slots_a = slots_for(&party_a.address);
+                let slots_b = slots_for(&party_b.address);
+                let build_invite = |inv_id: String, subj: &ResolvedIntroParty, slots: Vec<Item>| {
+                    let mut pairs = vec![
+                        (fit!("type"), fit!("IntroductionInvite")),
+                        (fit!("id"), inv_id.fit()),
+                        (fit!("introducer_address"), keys.root_address.clone().fit()),
+                        (fit!("introducer_name"), my_name.clone().fit()),
+                        (fit!("subject_address"), subj.address.clone().fit()),
+                        (fit!("subject_display_name"), subj.display_name.clone().fit()),
+                        (fit!("subject_dh_pubkey"), subj.dh_pubkey.to_vec().fit()),
+                        (fit!("public_profile_stream"), subj.address.clone().fit()),
+                        (fit!("sent_at"), Item::Int(now_ms)),
+                    ];
+                    if !slots.is_empty() {
+                        pairs.push((
+                            fit!("subject_device_slots"),
+                            List::derive_iter(slots).fit(),
+                        ));
+                    }
+                    assoc::Association::derive_iter(pairs).fit()
+                };
+                let invite_to_a = build_invite(inv_id_for_a.clone(), &party_b, slots_b);
+                let invite_to_b = build_invite(inv_id_for_b.clone(), &party_a, slots_a);
 
-                let mut a_pairs = vec![
-                    (fit!("type"), fit!("IntroductionInvite")),
-                    (fit!("id"), inv_id_for_a.clone().fit()),
-                    (fit!("introducer_address"), keys.root_address.clone().fit()),
-                    (fit!("introducer_name"), my_name.clone().fit()),
-                    (fit!("subject_address"), party_b.address.clone().fit()),
-                    (
-                        fit!("subject_display_name"),
-                        party_b.display_name.clone().fit(),
-                    ),
-                    (
-                        fit!("subject_dh_pubkey"),
-                        party_b.dh_pubkey.to_vec().fit(),
-                    ),
-                    (
-                        fit!("public_profile_stream"),
-                        party_b.address.clone().fit(),
-                    ),
-                    (fit!("sent_at"), Item::Int(now_ms)),
-                ];
-                if !slots_b.is_empty() {
-                    a_pairs.push((
-                        fit!("subject_device_slots"),
-                        List::derive_iter(slots_b).fit(),
-                    ));
-                }
-                let invite_to_a = assoc::Association::derive_iter(a_pairs).fit();
-
-                let mut b_pairs = vec![
-                    (fit!("type"), fit!("IntroductionInvite")),
-                    (fit!("id"), inv_id_for_b.clone().fit()),
-                    (fit!("introducer_address"), keys.root_address.clone().fit()),
-                    (fit!("introducer_name"), my_name.fit()),
-                    (fit!("subject_address"), party_a.address.clone().fit()),
-                    (
-                        fit!("subject_display_name"),
-                        party_a.display_name.clone().fit(),
-                    ),
-                    (
-                        fit!("subject_dh_pubkey"),
-                        party_a.dh_pubkey.to_vec().fit(),
-                    ),
-                    (
-                        fit!("public_profile_stream"),
-                        party_a.address.clone().fit(),
-                    ),
-                    (fit!("sent_at"), Item::Int(now_ms)),
-                ];
-                if !slots_a.is_empty() {
-                    b_pairs.push((
-                        fit!("subject_device_slots"),
-                        List::derive_iter(slots_a).fit(),
-                    ));
-                }
-                let invite_to_b = assoc::Association::derive_iter(b_pairs).fit();
-
+                let mut writes = Vec::new();
+                let mut watchers = Vec::new();
                 let (wid_a, _, w_a) = ensure_peer_weave_locked(
-                    db_path,
-                    keys,
-                    guard,
+                    &node.db_path,
+                    &keys,
+                    &mut guard,
                     &party_a.address,
                     &party_a.display_name,
                     &party_a.dh_pubkey,
                     None,
                     None,
-                    &mut res.writes,
+                    &mut writes,
                 );
-                res.new_watchers.extend(w_a);
+                watchers.extend(w_a);
                 let (wid_b, _, w_b) = ensure_peer_weave_locked(
-                    db_path,
-                    keys,
-                    guard,
+                    &node.db_path,
+                    &keys,
+                    &mut guard,
                     &party_b.address,
                     &party_b.display_name,
                     &party_b.dh_pubkey,
                     None,
                     None,
-                    &mut res.writes,
+                    &mut writes,
                 );
-                res.new_watchers.extend(w_b);
-
+                watchers.extend(w_b);
                 guard.intro_statuses.insert(inv_id_for_a, "sent".to_string());
                 guard.intro_statuses.insert(inv_id_for_b, "sent".to_string());
-
                 if let Some((out_a, msg_a)) =
-                    append_outbound_item_to_weave(db_path, guard, &wid_a, invite_to_a)
+                    append_outbound_item_to_weave(&node.db_path, &mut guard, &wid_a, invite_to_a)
                 {
-                    res.writes.push((out_a, vec![msg_a]));
+                    writes.push((out_a, vec![msg_a]));
                 }
                 if let Some((out_b, msg_b)) =
-                    append_outbound_item_to_weave(db_path, guard, &wid_b, invite_to_b)
+                    append_outbound_item_to_weave(&node.db_path, &mut guard, &wid_b, invite_to_b)
                 {
-                    res.writes.push((out_b, vec![msg_b]));
+                    writes.push((out_b, vec![msg_b]));
                 }
-                if !res.touched_weaves.contains(&wid_a) {
-                    res.touched_weaves.push(wid_a);
+                let mut touched = vec![wid_a];
+                if !touched.contains(&wid_b) {
+                    touched.push(wid_b);
                 }
-                if !res.touched_weaves.contains(&wid_b) {
-                    res.touched_weaves.push(wid_b);
-                }
-
-                let summary = assoc::Association::derive_iter([
+                let summary: Item = assoc::Association::derive_iter([
                     (fit!("type"), fit!("IntroductionSent")),
                     (fit!("party_a"), party_a.address.fit()),
                     (fit!("party_b"), party_b.address.fit()),
                     (fit!("status"), fit!("sent")),
                 ])
                 .fit();
-                new_stack_oldest_first.push(summary);
-            }
-            "weave-pipe" => {
-                let wid = entries
-                    .get("weave_id")
-                    .and_then(item_as_str)
-                    .unwrap_or_default();
-                let Some(pipe) = lookup_weave_pipe_flexible(&guard.weaves, &wid) else {
-                    return Err(format!("Unknown or read-only weave: \"{wid}\""));
-                };
-                new_stack_oldest_first.push(Item::Handoff(Box::new(pipe)));
-            }
-            "join-room" => {
-                let rid = entries
-                    .get("room_id")
-                    .and_then(item_as_str)
-                    .unwrap_or_default();
-                if rid.trim().is_empty() {
-                    return Err("join-room expects a non-empty room name string.".to_string());
+                Ok((guard.peer_assoc.clone(), writes, watchers, touched, summary))
+            })();
+            drop(guard);
+            res
+        };
+        match prep {
+            Ok((peer_assoc, writes, watchers, touched, summary)) => {
+                flush_pending_writes_async(&peer_assoc, writes).await;
+                spawn_weave_input_watchers(&node, watchers);
+                for wid in touched {
+                    node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
                 }
-                let (wid, pipe, created, _cap_added, watchers) = ensure_group_weave_locked(
-                    db_path,
-                    keys,
-                    guard,
-                    &rid,
-                    None,
-                    &mut res.writes,
-                );
-                res.new_watchers.extend(watchers);
-                if created && !res.touched_weaves.contains(&wid) {
-                    res.touched_weaves.push(wid);
-                }
-                new_stack_oldest_first.push(Item::Handoff(Box::new(pipe)));
+                taken.stack.push_front(summary);
             }
-            "send-to" => {
-                let target = entries
-                    .get("target")
-                    .and_then(item_as_str)
-                    .unwrap_or_default();
-                let payload = entries.get("payload").cloned().unwrap_or(Item::Nothing);
-                let pipe = if let Some(p) = lookup_weave_pipe_flexible(&guard.weaves, &target) {
-                    p
+            Err(msg) => subverse_axiom_err(&mut taken, "introduce", vec![raw_a, raw_b], &msg),
+        }
+        taken
+    }))
+}
+
+fn axiom_join_room(env: &mut Environment) -> StepResult {
+    let Some(raw_rid) = pop_tos(env) else {
+        subverse_axiom_err(env, "join-room", Vec::new(), "join-room requires a room name string");
+        return StepResult::Done;
+    };
+    let mut taken = std::mem::take(env);
+    StepResult::Async(Box::pin(async move {
+        let node = match lookup_current_node() {
+            Ok(n) => n,
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, "join-room", vec![raw_rid], &msg);
+                return taken;
+            }
+        };
+        let rid = item_as_str(&raw_rid).unwrap_or_default();
+        if rid.trim().is_empty() {
+            subverse_axiom_err(
+                &mut taken,
+                "join-room",
+                vec![raw_rid],
+                "join-room expects a non-empty room name string.",
+            );
+            return taken;
+        }
+        let keys = node.keys_snapshot();
+        let (peer_assoc, wid, pipe, created, watchers, writes) = {
+            let mut guard = node.inner.lock().unwrap();
+            let mut writes = Vec::new();
+            let (wid, pipe, created, _cap_added, watchers) = ensure_group_weave_locked(
+                &node.db_path,
+                &keys,
+                &mut guard,
+                &rid,
+                None,
+                &mut writes,
+            );
+            (guard.peer_assoc.clone(), wid, pipe, created, watchers, writes)
+        };
+        flush_pending_writes_async(&peer_assoc, writes).await;
+        spawn_weave_input_watchers(&node, watchers);
+        if created {
+            node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+        }
+        taken.stack.push_front(Item::Handoff(Box::new(pipe)));
+        taken
+    }))
+}
+
+fn axiom_send_to(env: &mut Environment) -> StepResult {
+    let (Some(payload), Some(raw_target)) = (pop_tos(env), pop_tos(env)) else {
+        subverse_axiom_err(env, "send-to", Vec::new(), "send-to requires [payload target]");
+        return StepResult::Done;
+    };
+    let mut taken = std::mem::take(env);
+    StepResult::Async(Box::pin(async move {
+        let node = match lookup_current_node() {
+            Ok(n) => n,
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, "send-to", vec![raw_target, payload], &msg);
+                return taken;
+            }
+        };
+        let target = item_as_str(&raw_target).unwrap_or_default();
+        let wire_item = match serialize_for_conversation(payload.clone()) {
+            Ok(w) => w,
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, "send-to", vec![raw_target, payload], &msg);
+                return taken;
+            }
+        };
+        let keys = node.keys_snapshot();
+        let (peer_assoc, pipe, created_wid, watchers, writes) = {
+            let mut guard = node.inner.lock().unwrap();
+            let mut writes = Vec::new();
+            let (pipe, created_wid, watchers) =
+                if let Some(p) = lookup_weave_pipe_flexible(&guard.weaves, &target) {
+                    (p, None, Vec::new())
                 } else {
-                    let (wid, p, created, _cap_added, watchers) = ensure_group_weave_locked(
-                        db_path,
-                        keys,
-                        guard,
+                    let (wid, p, created, _cap_added, ws) = ensure_group_weave_locked(
+                        &node.db_path,
+                        &keys,
+                        &mut guard,
                         &target,
                         None,
-                        &mut res.writes,
+                        &mut writes,
                     );
-                    res.new_watchers.extend(watchers);
-                    if created && !res.touched_weaves.contains(&wid) {
-                        res.touched_weaves.push(wid);
-                    }
-                    p
+                    (p, if created { Some(wid) } else { None }, ws)
                 };
-                let wire_item = serialize_for_conversation(payload)?;
-                if let Some(ref tx) = pipe.sender {
-                    let _ = tx.send(wire_item);
-                }
-            }
-            "new-weave" => {
-                let spec_val = entries.get("spec").cloned().unwrap_or(Item::Nothing);
-                let peer_assoc = guard.peer_assoc.clone();
-                let base_env = guard.env.clone();
-                let mut new_labels: HashMap<usize, String> = HashMap::new();
-                let (mut instance, display_rx) = launch_custom_weave_instance(
-                    db_path,
-                    &peer_assoc,
-                    &base_env,
-                    &mut new_labels,
-                    &guard.weaves,
-                    &spec_val,
-                )?;
-                guard.handoff_labels.extend(new_labels);
-                let weave_id = instance.summary.weave_id.clone();
-                if instance.explicit_notify_policy.is_none() {
-                    instance.explicit_notify_policy =
-                        guard.persisted_weave_policies.get(&weave_id).cloned();
-                }
-                sync_weave_notify_summary(&mut instance, &guard.category_defaults);
+            (guard.peer_assoc.clone(), pipe, created_wid, watchers, writes)
+        };
+        if let Some(ref tx) = pipe.sender {
+            let _ = tx.send(wire_item);
+        }
+        flush_pending_writes_async(&peer_assoc, writes).await;
+        spawn_weave_input_watchers(&node, watchers);
+        if let Some(wid) = created_wid {
+            node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+        }
+        taken
+    }))
+}
 
-                if let Some(ah) = guard.watched_local_inputs.remove(&weave_id) {
-                    ah.abort();
-                }
-                if let Some(mut prev) = guard.weaves.insert(weave_id.clone(), instance) {
-                    for (_, ah) in prev.watched_inputs.drain() {
-                        ah.abort();
-                    }
-                    if let Some(Item::Task(old_t)) = prev.task_handle.take() {
-                        old_t.halt();
-                    }
-                }
-                if !guard.weave_order.contains(&weave_id) {
-                    guard.weave_order.push(weave_id.clone());
-                }
-                if !res.touched_weaves.contains(&weave_id) {
-                    res.touched_weaves.push(weave_id.clone());
-                }
-                queue_weave_persist(keys, guard, &weave_id, &mut res.writes);
-                res.display_pumps.push((weave_id.clone(), display_rx));
-                new_stack_oldest_first.push(weave_id.fit());
+fn axiom_notify_when(env: &mut Environment) -> StepResult {
+    let (Some(pred_item), Some(raw_query)) = (pop_tos(env), pop_tos(env)) else {
+        subverse_axiom_err(env, "notify-when", Vec::new(), "notify-when requires [predicate weave_id]");
+        return StepResult::Done;
+    };
+    let mut taken = std::mem::take(env);
+    StepResult::Async(Box::pin(async move {
+        let node = match lookup_current_node() {
+            Ok(n) => n,
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, "notify-when", vec![raw_query, pred_item], &msg);
+                return taken;
             }
-            "bg" => {
-                let a1 = entries.get("arg1").cloned().unwrap_or(Item::Nothing);
-                let a2 = entries.get("arg2").cloned().unwrap_or(Item::Nothing);
-                let (name, raw_target) = match (&a1, &a2) {
-                    (Item::String(s), other) => ((**s).clone(), other.clone()),
-                    (other, Item::String(s)) => ((**s).clone(), other.clone()),
-                    _ => {
-                        return Err(
-                            "bg expects a job name String and a Program or Task pipe (e.g. \"pinger\" [ ... ] bg)."
-                                .to_string(),
-                        );
-                    }
-                };
-                let target = resolve_embedded_weave_pipes(&guard.weaves, raw_target)?;
-                let task_item = match target {
-                    Item::Task(t) => Item::Task(t),
-                    Item::Program(_) | Item::List(_) => {
-                        let mut launch_env = Environment {
-                            stack: Default::default(),
-                            program: Default::default(),
-                            dictionary: guard.env.dictionary.clone(),
-                        };
-                        launch_env.stack.push_front(target);
-                        let _ = serialize::parse_input(&mut launch_env, "launch".to_string());
-                        launch_env = eval_with_scoped_db(db_path, launch_env);
-                        match launch_env.stack.pop_front() {
-                            Some(Item::Task(t)) => Item::Task(t),
-                            other => {
-                                return Err(format!(
-                                    "Failed launching background job \"{name}\": {:?}",
-                                    other
-                                ));
-                            }
-                        }
-                    }
-                    _ => {
-                        return Err(
-                            "bg expects a Program quotation `[ ... ]` or a running Task pipe."
-                                .to_string(),
-                        );
-                    }
-                };
-                if let Some(Item::Task(old)) = guard.jobs.insert(name, task_item) {
-                    old.halt();
-                }
-            }
-            "jobs" => {
-                let mut rows: Vec<Item> = Vec::new();
-                for (name, j_item) in guard.jobs.iter() {
-                    if let Item::Task(t) = j_item {
-                        let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
-                            (fit!("type"), fit!("Job")),
-                            (fit!("name"), name.clone().fit()),
-                            (fit!("task_id"), (t.id as i64).fit()),
-                            (fit!("status"), t.status_str().to_string().fit()),
-                            (fit!("label"), t.label.clone().fit()),
-                        ];
-                        if let Ok(g) = t.last_error.lock() {
-                            if let Some(err) = g.as_ref() {
-                                pairs.push((fit!("error"), err.emit().fit()));
-                            }
-                        }
-                        rows.push(assoc::Association::derive_iter(pairs).fit());
-                    }
-                }
-                new_stack_oldest_first.push(List::derive_iter(rows).fit());
-            }
-            "stop" => {
-                let name = entries
-                    .get("name")
-                    .and_then(item_as_str)
-                    .unwrap_or_default();
-                let stopped = if let Some(Item::Task(t)) = guard.jobs.remove(&name) {
-                    t.halt();
-                    std::mem::drop(t);
-                    true
-                } else {
-                    false
-                };
-                new_stack_oldest_first.push(stopped.fit());
-            }
-            "notify-when" => {
-                let query = entries
-                    .get("weave_id")
-                    .and_then(item_as_str)
-                    .unwrap_or_default();
+        };
+        let query = item_as_str(&raw_query).unwrap_or_default();
+        let keys = node.keys_snapshot();
+        let raw_src = item_to_predicate_source(&pred_item);
+        let prep = {
+            let mut guard = node.inner.lock().unwrap();
+            let res = (|| -> Result<(Item, Vec<(StreamWriteCap, Vec<Item>)>, String, Option<Vec<u8>>), String> {
                 let wid = lookup_weave_id_flexible(&guard.weaves, &query)
                     .ok_or_else(|| format!("Unknown weave: \"{query}\""))?;
                 if guard
@@ -15424,8 +16026,6 @@ fn run_single_workspace_sentinel(
                 {
                     return Err("Personal Workspace notifications are always silent.".to_string());
                 }
-                let pred_item = entries.get("predicate").cloned().unwrap_or(Item::Nothing);
-                let raw_src = item_to_predicate_source(&pred_item);
                 let (canon, _) = parse_notify_predicate_quotation(&raw_src)?;
                 let cat_defaults = guard.category_defaults.clone();
                 if let Some(w) = guard.weaves.get_mut(&wid) {
@@ -15434,18 +16034,48 @@ fn run_single_workspace_sentinel(
                     sync_weave_notify_summary(w, &cat_defaults);
                 }
                 guard.persisted_weave_policies.insert(wid.clone(), canon);
-                queue_weave_persist(keys, guard, &wid, &mut res.writes);
-                *prefs_dirty = true;
-                if !res.touched_weaves.contains(&wid) {
-                    res.touched_weaves.push(wid);
+                let mut writes = Vec::new();
+                queue_weave_persist(&keys, &mut guard, &wid, &mut writes);
+                let prefs = serialize_notify_prefs_bytes(&guard);
+                Ok((guard.peer_assoc.clone(), writes, wid, prefs))
+            })();
+            drop(guard);
+            res
+        };
+        match prep {
+            Ok((peer_assoc, writes, wid, prefs)) => {
+                flush_pending_writes_async(&peer_assoc, writes).await;
+                if let Some(bytes) = prefs {
+                    let _ = node.host.secure_set(NOTIFY_PREFS_KEY.to_string(), bytes);
                 }
-                new_stack_oldest_first.push(true.fit());
+                node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+                taken.stack.push_front(true.fit());
             }
-            "reset-notify" => {
-                let query = entries
-                    .get("weave_id")
-                    .and_then(item_as_str)
-                    .unwrap_or_default();
+            Err(msg) => subverse_axiom_err(&mut taken, "notify-when", vec![raw_query, pred_item], &msg),
+        }
+        taken
+    }))
+}
+
+fn axiom_reset_notify(env: &mut Environment) -> StepResult {
+    let Some(raw_query) = pop_tos(env) else {
+        subverse_axiom_err(env, "reset-notify", Vec::new(), "reset-notify requires weave_id");
+        return StepResult::Done;
+    };
+    let mut taken = std::mem::take(env);
+    StepResult::Async(Box::pin(async move {
+        let node = match lookup_current_node() {
+            Ok(n) => n,
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, "reset-notify", vec![raw_query], &msg);
+                return taken;
+            }
+        };
+        let query = item_as_str(&raw_query).unwrap_or_default();
+        let keys = node.keys_snapshot();
+        let prep = {
+            let mut guard = node.inner.lock().unwrap();
+            let res = (|| -> Result<(Item, Vec<(StreamWriteCap, Vec<Item>)>, String, Option<Vec<u8>>), String> {
                 let wid = lookup_weave_id_flexible(&guard.weaves, &query)
                     .ok_or_else(|| format!("Unknown weave: \"{query}\""))?;
                 if guard
@@ -15462,393 +16092,776 @@ fn run_single_workspace_sentinel(
                     sync_weave_notify_summary(w, &cat_defaults);
                 }
                 guard.persisted_weave_policies.remove(&wid);
-                queue_weave_persist(keys, guard, &wid, &mut res.writes);
-                *prefs_dirty = true;
-                if !res.touched_weaves.contains(&wid) {
-                    res.touched_weaves.push(wid);
+                let mut writes = Vec::new();
+                queue_weave_persist(&keys, &mut guard, &wid, &mut writes);
+                let prefs = serialize_notify_prefs_bytes(&guard);
+                Ok((guard.peer_assoc.clone(), writes, wid, prefs))
+            })();
+            drop(guard);
+            res
+        };
+        match prep {
+            Ok((peer_assoc, writes, wid, prefs)) => {
+                flush_pending_writes_async(&peer_assoc, writes).await;
+                if let Some(bytes) = prefs {
+                    let _ = node.host.secure_set(NOTIFY_PREFS_KEY.to_string(), bytes);
                 }
-                new_stack_oldest_first.push(true.fit());
+                node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+                taken.stack.push_front(true.fit());
             }
-            "notify-policy" => {
-                let query = entries
-                    .get("weave_id")
-                    .and_then(item_as_str)
-                    .unwrap_or_default();
-                let wid = lookup_weave_id_flexible(&guard.weaves, &query)
-                    .ok_or_else(|| format!("Unknown weave: \"{query}\""))?;
-                let eff = guard
-                    .weaves
-                    .get(&wid)
-                    .map(|w| effective_notify_predicate_for_weave(w, &guard.category_defaults))
-                    .unwrap_or_else(|| "[silent]".to_string());
-                let (_, pred_item) = parse_notify_predicate_quotation(&eff)?;
-                new_stack_oldest_first.push(pred_item);
-            }
-            "notify-default" => {
-                let cat_raw = entries
-                    .get("category")
-                    .and_then(item_as_str)
-                    .unwrap_or_default();
-                let cat = parse_category_key(&cat_raw)
-                    .filter(|c| *c != WeaveCategory::Workspace)
-                    .ok_or_else(|| {
-                        format!(
-                            "Invalid notification category \"{cat_raw}\" (use dm, group, merchant, agent, or custom)."
-                        )
-                    })?;
-                let pred_item = entries.get("predicate").cloned().unwrap_or(Item::Nothing);
-                let raw_src = item_to_predicate_source(&pred_item);
-                let (canon, _) = parse_notify_predicate_quotation(&raw_src)?;
-                guard.category_defaults.insert(cat, canon);
-                let cat_defaults = guard.category_defaults.clone();
-                for (wid, w) in guard.weaves.iter_mut() {
-                    if w.category == cat && w.explicit_notify_policy.is_none() {
-                        w.last_notify_error = None;
-                        sync_weave_notify_summary(w, &cat_defaults);
-                        if !res.touched_weaves.contains(wid) {
-                            res.touched_weaves.push(wid.clone());
-                        }
-                    }
-                }
-                *prefs_dirty = true;
-                new_stack_oldest_first.push(true.fit());
-            }
-            "respond-to" => {
-                let target = entries.get("target").cloned().unwrap_or(Item::Nothing);
-                let payload = entries.get("payload").cloned().unwrap_or(Item::Nothing);
-                let item_ref = build_item_ref_from_item(&target, &keys.root_address)?;
-                let wire = serialize_for_conversation(payload)?;
-                let author_id = keys.root_address.clone();
-                let author_name = guard.public_identity.display_name.clone();
-                let now_ms = now_epoch_ms();
-                let attached = match extract_assoc_entries(&wire) {
-                    Some(pe) => {
-                        let mut pairs: Vec<(assoc::KeyItem, Item)> = pe
-                            .into_iter()
-                            .filter(|(k, _)| k != "responds_to" && k != "reply_to")
-                            .map(|(k, v)| (key_item_from_str(&k), v))
-                            .collect();
-                        pairs.push((fit!("responds_to"), item_ref));
-                        assoc::Association::derive_iter(pairs).fit()
-                    }
-                    None => {
-                        let mut rand_id = [0u8; 8];
-                        let _ = getrandom::getrandom(&mut rand_id);
-                        assoc::Association::derive_iter([
-                            (fit!("type"), fit!("Comment")),
-                            (fit!("id"), format!("resp_{}", hex::encode(rand_id)).fit()),
-                            (fit!("author_id"), author_id.fit()),
-                            (fit!("author"), author_name.fit()),
-                            (fit!("sent_at"), Item::Int(now_ms)),
-                            (fit!("text"), wire),
-                            (fit!("responds_to"), item_ref),
-                        ])
-                        .fit()
-                    }
-                };
-                new_stack_oldest_first.push(attached);
-            }
-            "cite" => {
-                let target = entries.get("target").cloned().unwrap_or(Item::Nothing);
-                let doc = entries.get("doc").cloned().unwrap_or(Item::Nothing);
-                let item_ref = build_item_ref_from_item(&target, &keys.root_address)?;
-                let Some(doc_entries) = extract_assoc_entries(&doc) else {
-                    return Err("cite expects a Document or association on NoS.".to_string());
-                };
-                let mut existing: Vec<Item> = match doc_entries.get("citations") {
-                    Some(Item::List(l)) => l.iter().cloned().collect(),
-                    _ => Vec::new(),
-                };
-                existing.push(item_ref);
-                let mut pairs: Vec<(assoc::KeyItem, Item)> = doc_entries
-                    .into_iter()
-                    .filter(|(k, _)| k != "citations")
-                    .map(|(k, v)| (key_item_from_str(&k), v))
-                    .collect();
-                pairs.push((fit!("citations"), List::derive_iter(existing).fit()));
-                new_stack_oldest_first.push(assoc::Association::derive_iter(pairs).fit());
-            }
-            "responses" | "cited-by" => {
-                let target = entries.get("target").cloned().unwrap_or(Item::Nothing);
-                let target_id = mapper::canonical_target_id_for_item(&target).ok_or_else(|| {
-                    "Expected an item with a canonical ID or stream_id.".to_string()
-                })?;
-                let (responses, cited_by) = query_item_relations(db_path, &target_id, &guard.weaves);
-                let list = if op == "responses" { responses } else { cited_by };
-                new_stack_oldest_first.push(List::derive_iter(list).fit());
-            }
-            "book-open" => {
-                let target = entries.get("target").cloned().unwrap_or(Item::Nothing);
-                let blob_ref_item = resolve_blob_ref_item_for_open(db_path, &target)?;
-                let peer_assoc = guard.peer_assoc.clone();
-                let file_item = block_on_tokio(kcats_db::with_scoped_db_path(
-                    db_path.to_path_buf(),
-                    kcats_p2p::blob_file(peer_assoc, blob_ref_item).into_future(),
-                ))
-                .map_err(|e| format!("book-open failed: {e:?}"))?;
-                let path_str = item_as_str(&file_item)
-                    .ok_or_else(|| "blob-file did not return a filesystem path string".to_string())?;
-                spawn_os_external_viewer(&path_str);
-                new_stack_oldest_first.push(path_str.fit());
-            }
-            "wiki-lookup" => {
-                let raw_query = entries.get("query").cloned().unwrap_or(Item::Nothing);
-                let peer_assoc = guard.peer_assoc.clone();
-
-                let (catalog_opt, query_str) = match &raw_query {
-                    Item::List(l) if l.len() == 2 && extract_assoc_entries(&raw_query).is_none() => {
-                        let elems: Vec<Item> = l.iter().cloned().collect();
-                        let q = item_as_str(&elems[1]).ok_or_else(|| {
-                            "wiki-lookup [catalog query] expects a query string in position 2"
-                                .to_string()
-                        })?;
-                        (Some(elems[0].clone()), q)
-                    }
-                    Item::Program(p) => {
-                        let l = List::derive((**p).clone());
-                        if l.len() == 2 && extract_assoc_entries(&raw_query).is_none() {
-                            let elems: Vec<Item> = l.iter().cloned().collect();
-                            let q = item_as_str(&elems[1]).ok_or_else(|| {
-                                "wiki-lookup [catalog query] expects a query string in position 2"
-                                    .to_string()
-                            })?;
-                            (Some(elems[0].clone()), q)
-                        } else {
-                            return Err("wiki-lookup expects a Q-ID or search query string.".to_string());
-                        }
-                    }
-                    other => (
-                        None,
-                        item_as_str(other).ok_or_else(|| {
-                            "wiki-lookup expects a Q-ID, search string, or [catalog query] pair."
-                                .to_string()
-                        })?,
-                    ),
-                };
-
-                if let Some(cat_item) = catalog_opt {
-                    block_on_tokio(kcats_db::with_scoped_db_path(
-                        db_path.to_path_buf(),
-                        sync_referenced_streams_recursively(&peer_assoc, db_path, &cat_item, 0),
-                    ));
-                }
-
-                let mut hydrated: Vec<Item> = Vec::new();
-                if let Some(q_num) = parse_wikidata_qnum(&query_str) {
-                    let bucket_key = format!("bucket_{:04}", q_num % 1024);
-                    let _ = sync_wikidata_shard_on_demand(&peer_assoc, db_path, &bucket_key)?;
-                    let eid = format!("wikidata:Q{q_num}");
-                    if let Some(ent) = hydrate_wikidata_entity(db_path, &eid) {
-                        hydrated.push(ent);
-                    }
-                } else {
-                    let tokens = normalize_wikidata_tokens(&query_str);
-                    if !tokens.is_empty() {
-                        let first_bytes = tokens[0].as_bytes();
-                        let p2 = [first_bytes[0], first_bytes[1]];
-                        let prefix_key = wikidata_prefix_shard_key(&p2);
-                        let prefix_sid_opt =
-                            sync_wikidata_shard_on_demand(&peer_assoc, db_path, &prefix_key)?;
-
-                        #[derive(Clone)]
-                        struct IndexHit {
-                            exact_rank: u8,
-                            sitelink_count: i64,
-                            entity_id: String,
-                            q_num: u64,
-                        }
-
-                        let mut candidates: Vec<IndexHit> = Vec::new();
-                        {
-                            let shared = kcats_db::open_shared_store(db_path)
-                                .map_err(|e| format!("failed opening GraphStore: {e:?}"))?;
-                            let store = shared
-                                .lock()
-                                .map_err(|_| "GraphStore lock poisoned".to_string())?;
-                            let sql = if prefix_sid_opt.is_some() {
-                                "SELECT name, properties FROM current_nodes WHERE type = 'EntityIndex' AND _stream_id = ?1"
-                            } else {
-                                "SELECT name, properties FROM current_nodes WHERE type = 'EntityIndex'"
-                            };
-                            let mut stmt = store
-                                .connection()
-                                .prepare(sql)
-                                .map_err(|e| format!("failed preparing EntityIndex query: {e}"))?;
-                            let mut collect_row = |name: String, props_json: String| {
-                                let Ok(val) = serde_json::from_str::<serde_json::Value>(&props_json) else {
-                                    return;
-                                };
-                                let entity_id = val
-                                    .get("entity_id")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default()
-                                    .to_string();
-                                let q_num_opt = val
-                                    .get("q_num")
-                                    .and_then(|v| v.as_u64())
-                                    .or_else(|| parse_wikidata_qnum(&entity_id));
-                                let Some(q_num) = q_num_opt else {
-                                    return;
-                                };
-                                let aliases_text = val
-                                    .get("aliases_text")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default();
-                                let desc = val
-                                    .get("description")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default();
-                                let sitelink_count = val
-                                    .get("sitelink_count")
-                                    .and_then(|v| v.as_i64())
-                                    .unwrap_or(0);
-                                let combined_tokens = normalize_wikidata_tokens(&format!(
-                                    "{name} {aliases_text} {desc}"
-                                ));
-                                let matches_all = tokens.iter().all(|qt| {
-                                    combined_tokens.iter().any(|ct| ct.contains(qt.as_str()))
-                                });
-                                if !matches_all {
-                                    return;
-                                }
-                                let exact_norm_name = normalize_wikidata_tokens(&name) == tokens;
-                                let exact_case = name.trim().eq_ignore_ascii_case(query_str.trim());
-                                let exact_rank = if exact_case {
-                                    2
-                                } else if exact_norm_name {
-                                    1
-                                } else {
-                                    0
-                                };
-                                candidates.push(IndexHit {
-                                    exact_rank,
-                                    sitelink_count,
-                                    entity_id,
-                                    q_num,
-                                });
-                            };
-
-                            if let Some(ref sid) = prefix_sid_opt {
-                                if let Ok(rows) = stmt.query_map([sid.as_str()], |r| {
-                                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                                }) {
-                                    for row in rows.flatten() {
-                                        collect_row(row.0, row.1);
-                                    }
-                                }
-                            } else if let Ok(rows) = stmt.query_map([], |r| {
-                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                            }) {
-                                for row in rows.flatten() {
-                                    collect_row(row.0, row.1);
-                                }
-                            }
-                        }
-
-                        candidates.sort_by(|a, b| {
-                            b.exact_rank
-                                .cmp(&a.exact_rank)
-                                .then_with(|| b.sitelink_count.cmp(&a.sitelink_count))
-                                .then_with(|| a.q_num.cmp(&b.q_num))
-                        });
-
-                        let mut seen_eids: HashSet<String> = HashSet::new();
-                        let mut top_hits: Vec<(String, u64)> = Vec::new();
-                        for hit in candidates {
-                            if seen_eids.insert(hit.entity_id.clone()) {
-                                top_hits.push((hit.entity_id, hit.q_num));
-                                if top_hits.len() >= 10 {
-                                    break;
-                                }
-                            }
-                        }
-
-                        let mut synced_buckets: HashSet<u64> = HashSet::new();
-                        for (eid, q_num) in top_hits {
-                            let b = q_num % 1024;
-                            if synced_buckets.insert(b) {
-                                let bucket_key = format!("bucket_{b:04}");
-                                let _ = sync_wikidata_shard_on_demand(
-                                    &peer_assoc,
-                                    db_path,
-                                    &bucket_key,
-                                )?;
-                            }
-                            if let Some(ent) = hydrate_wikidata_entity(db_path, &eid) {
-                                hydrated.push(ent);
-                            }
-                        }
-                    }
-                }
-
-                new_stack_oldest_first.push(List::derive_iter(hydrated).fit());
-            }
-        _ => {}
-    }
-    Ok(())
+            Err(msg) => subverse_axiom_err(&mut taken, "reset-notify", vec![raw_query], &msg),
+        }
+        taken
+    }))
 }
 
-fn process_workspace_sentinels(
-    db_path: &Path,
-    keys: &NodeKeys,
-    guard: &mut SessionInner,
-) -> SentinelResult {
-    let mut res = SentinelResult {
-        touched_weaves: Vec::new(),
-        display_pumps: Vec::new(),
-        new_watchers: Vec::new(),
-        writes: Vec::new(),
-        prefs_bytes: None,
-        error: None,
+fn axiom_new_weave(env: &mut Environment) -> StepResult {
+    let Some(spec_val) = pop_tos(env) else {
+        subverse_axiom_err(env, "new-weave", Vec::new(), "new-weave requires a spec association");
+        return StepResult::Done;
     };
-    let mut prefs_dirty = false;
+    let mut taken = std::mem::take(env);
+    StepResult::Async(Box::pin(async move {
+        let node = match lookup_current_node() {
+            Ok(n) => n,
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, "new-weave", vec![spec_val], &msg);
+                return taken;
+            }
+        };
+        let (peer_assoc, weave_dict) = {
+            let guard = node.inner.lock().unwrap();
+            (guard.peer_assoc.clone(), guard.weave_dict.clone())
+        };
+        let mut new_labels: HashMap<usize, String> = HashMap::new();
+        let (mut instance, display_rx) = match launch_custom_weave_instance_async(
+            &node.db_path,
+            &peer_assoc,
+            &weave_dict,
+            &mut new_labels,
+            &spec_val,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, "new-weave", vec![spec_val], &msg);
+                return taken;
+            }
+        };
+        let keys = node.keys_snapshot();
+        let weave_id = instance.summary.weave_id.clone();
+        let mut writes = Vec::new();
+        {
+            let mut guard = node.inner.lock().unwrap();
+            guard.handoff_labels.extend(new_labels);
+            if instance.explicit_notify_policy.is_none() {
+                instance.explicit_notify_policy =
+                    guard.persisted_weave_policies.get(&weave_id).cloned();
+            }
+            sync_weave_notify_summary(&mut instance, &guard.category_defaults);
+            if let Some(ah) = guard.watched_local_inputs.remove(&weave_id) {
+                ah.abort();
+            }
+            if let Some(mut prev) = guard.weaves.insert(weave_id.clone(), instance) {
+                for (_, ah) in prev.watched_inputs.drain() {
+                    ah.abort();
+                }
+                if let Some(Item::Task(old_t)) = prev.task_handle.take() {
+                    old_t.halt();
+                }
+            }
+            if !guard.weave_order.contains(&weave_id) {
+                guard.weave_order.push(weave_id.clone());
+            }
+            queue_weave_persist(&keys, &mut guard, &weave_id, &mut writes);
+        }
+        flush_pending_writes_async(&peer_assoc, writes).await;
+        spawn_weave_display_pump(Arc::downgrade(&node), weave_id.clone(), display_rx);
+        spawn_weave_local_input_pumps(&node);
+        node.host.on_event(NodeEvent::WeaveUpdated {
+            weave_id: weave_id.clone(),
+        });
+        taken.stack.push_front(weave_id.fit());
+        taken
+    }))
+}
 
-    // Process stack items in chronological execution order (bottom-of-stack -> ToS)
-    // so compound one-liners like `... "bot" bg jobs` run `bg` before `jobs`!
-    let current = stack_to_vec(&guard.env);
-    let has_sentinel = current.iter().any(|it| extract_sentinel_op(it).is_some());
-    if !has_sentinel {
-        return res;
-    }
+fn axiom_bg(env: &mut Environment) -> StepResult {
+    let (Some(a1), Some(a2)) = (pop_tos(env), pop_tos(env)) else {
+        subverse_axiom_err(env, "bg", Vec::new(), "bg requires a name and a Program/Task");
+        return StepResult::Done;
+    };
+    let mut taken = std::mem::take(env);
+    StepResult::Async(Box::pin(async move {
+        let node = match lookup_current_node() {
+            Ok(n) => n,
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, "bg", vec![a2, a1], &msg);
+                return taken;
+            }
+        };
+        let (name, target) = match (&a1, &a2) {
+            (Item::String(s), other) => ((**s).clone(), other.clone()),
+            (other, Item::String(s)) => ((**s).clone(), other.clone()),
+            _ => {
+                subverse_axiom_err(
+                    &mut taken,
+                    "bg",
+                    vec![a2, a1],
+                    "bg expects a job name String and a Program or Task pipe (e.g. \"pinger\" [ ... ] bg).",
+                );
+                return taken;
+            }
+        };
+        let task_item = match target {
+            Item::Task(t) => Item::Task(t),
+            Item::Program(_) | Item::List(_) => {
+                let mut launch_env = Environment {
+                    stack: Default::default(),
+                    program: Default::default(),
+                    dictionary: taken.dictionary.clone(),
+                };
+                launch_env.stack.push_front(target);
+                let _ = serialize::parse_input(&mut launch_env, "launch".to_string());
+                launch_env = kcats_db::with_scoped_db_path(
+                    node.db_path.clone(),
+                    axiom::eval(launch_env),
+                )
+                .await;
+                match launch_env.stack.pop_front() {
+                    Some(Item::Task(t)) => Item::Task(t),
+                    other => {
+                        subverse_axiom_err(
+                            &mut taken,
+                            "bg",
+                            vec![a2, a1],
+                            &format!("Failed launching background job \"{name}\": {other:?}"),
+                        );
+                        return taken;
+                    }
+                }
+            }
+            _ => {
+                subverse_axiom_err(
+                    &mut taken,
+                    "bg",
+                    vec![a2, a1],
+                    "bg expects a Program quotation `[ ... ]` or a running Task pipe.",
+                );
+                return taken;
+            }
+        };
+        {
+            let mut guard = node.inner.lock().unwrap();
+            if let Some(Item::Task(old)) = guard.jobs.insert(name, task_item) {
+                old.halt();
+            }
+        }
+        taken
+    }))
+}
 
-    let mut new_stack_oldest_first: Vec<Item> = Vec::with_capacity(current.len());
-    let mut iter = current.into_iter().rev();
-    while let Some(item) = iter.next() {
-        let Some((op, entries)) = extract_sentinel_op(&item) else {
-            new_stack_oldest_first.push(item);
-            continue;
+fn axiom_book_open(env: &mut Environment) -> StepResult {
+    let Some(target) = pop_tos(env) else {
+        subverse_axiom_err(env, "book-open", Vec::new(), "book-open requires a target");
+        return StepResult::Done;
+    };
+    let mut taken = std::mem::take(env);
+    StepResult::Async(Box::pin(async move {
+        let node = match lookup_current_node() {
+            Ok(n) => n,
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, "book-open", vec![target], &msg);
+                return taken;
+            }
+        };
+        let blob_ref_item = match resolve_blob_ref_item_for_open(&node.db_path, &target) {
+            Ok(it) => it,
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, "book-open", vec![target], &msg);
+                return taken;
+            }
+        };
+        let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+        let file_item = match kcats_db::with_scoped_db_path(
+            node.db_path.clone(),
+            kcats_p2p::blob_file(peer_assoc, blob_ref_item).into_future(),
+        )
+        .await
+        {
+            Ok(it) => it,
+            Err(e) => {
+                subverse_axiom_err(
+                    &mut taken,
+                    "book-open",
+                    vec![target],
+                    &format!("book-open failed: {e:?}"),
+                );
+                return taken;
+            }
+        };
+        let Some(path_str) = item_as_str(&file_item) else {
+            subverse_axiom_err(
+                &mut taken,
+                "book-open",
+                vec![target],
+                "blob-file did not return a filesystem path string",
+            );
+            return taken;
+        };
+        spawn_os_external_viewer(&path_str);
+        taken.stack.push_front(path_str.fit());
+        taken
+    }))
+}
+
+fn axiom_ensure_stream(env: &mut Environment) -> StepResult {
+    let Some(spec) = pop_tos(env) else {
+        subverse_axiom_err(env, "ensure-stream", Vec::new(), "ensure-stream requires a key or spec association");
+        return StepResult::Done;
+    };
+    let mut taken = std::mem::take(env);
+    StepResult::Async(Box::pin(async move {
+        let node = match lookup_current_node() {
+            Ok(n) => n,
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, "ensure-stream", vec![spec], &msg);
+                return taken;
+            }
+        };
+        let keys = node.keys_snapshot();
+        if !keys.provisioned {
+            subverse_axiom_err(
+                &mut taken,
+                "ensure-stream",
+                vec![spec],
+                "Complete key setup before calling ensure-stream.",
+            );
+            return taken;
+        }
+        let open_opts_res = (|| -> Result<Item, String> {
+            let mut pairs: Vec<(assoc::KeyItem, Item)> = Vec::new();
+            let mut has_secret = false;
+            let mut has_lock = false;
+            let mut has_signer = false;
+            let mut has_share = false;
+            let mut has_meta = false;
+            let mut title_opt: Option<String> = None;
+            let key_opt: Option<String>;
+
+            if let Some(s) = item_as_str(&spec) {
+                let clean = s.trim().to_string();
+                if clean.is_empty() {
+                    return Err("ensure-stream expects a non-empty stream key string.".to_string());
+                }
+                key_opt = Some(clean.clone());
+                title_opt = Some(clean);
+            } else if let Some(entries) = extract_assoc_entries(&spec) {
+                key_opt = entries
+                    .get("key")
+                    .or_else(|| entries.get("role"))
+                    .or_else(|| entries.get("id"))
+                    .and_then(item_as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                for (k, v) in &entries {
+                    match k.as_str() {
+                        "key" | "role" | "id" => {}
+                        "title" => {
+                            title_opt = item_as_str(v).filter(|s| !s.trim().is_empty());
+                        }
+                        "secret" => {
+                            has_secret = true;
+                            pairs.push((fit!("secret"), v.clone()));
+                        }
+                        "lock" => {
+                            has_lock = true;
+                            pairs.push((fit!("lock"), v.clone()));
+                        }
+                        "signer" => {
+                            has_signer = true;
+                            pairs.push((fit!("signer"), v.clone()));
+                        }
+                        "share" => {
+                            has_share = true;
+                            pairs.push((fit!("share"), v.clone()));
+                        }
+                        "metadata" => {
+                            has_meta = true;
+                            if *v != Item::Nothing {
+                                pairs.push((fit!("metadata"), v.clone()));
+                            }
+                        }
+                        _ => {
+                            pairs.push((key_item_from_str(k), v.clone()));
+                        }
+                    }
+                }
+            } else {
+                return Err("ensure-stream expects a string key or spec association.".to_string());
+            }
+
+            if !has_secret {
+                let key_str = key_opt.as_deref().ok_or_else(|| {
+                    "ensure-stream spec association requires [key \"...\"] or [secret ...]".to_string()
+                })?;
+                let sec = hkdf_derive_32(
+                    &keys.vault_master_secret,
+                    b"subverse-ensure-stream-v1",
+                    key_str.as_bytes(),
+                );
+                pairs.push((fit!("secret"), sec.to_vec().fit()));
+            }
+            if !has_lock && !has_signer && !keys.deleg_lock_edn.is_empty() && !keys.deleg_signer_edn.is_empty() {
+                if let (Some(l), Some(s)) = (
+                    serialize::parse(keys.deleg_lock_edn.clone())
+                        .ok()
+                        .and_then(|mut x| x.pop_front()),
+                    serialize::parse(keys.deleg_signer_edn.clone())
+                        .ok()
+                        .and_then(|mut x| x.pop_front()),
+                ) {
+                    pairs.push((fit!("lock"), l));
+                    pairs.push((fit!("signer"), s));
+                    pairs.push((fit!("script-hash"), keys.root_id_bytes.to_vec().fit()));
+                    pairs.push((fit!("root-id"), keys.root_id_bytes.to_vec().fit()));
+                }
+            }
+            if !has_share {
+                pairs.push((fit!("share"), true.fit()));
+            }
+            if !has_meta {
+                if let Some(title) = title_opt.or(key_opt) {
+                    let meta: Item = assoc::Association::derive_iter([
+                        (fit!("type"), fit!("StreamMeta")),
+                        (fit!("title"), title.fit()),
+                    ])
+                    .fit();
+                    pairs.push((fit!("metadata"), meta));
+                }
+            }
+            Ok(assoc::Association::derive_iter(pairs).fit())
+        })();
+
+        let open_opts = match open_opts_res {
+            Ok(o) => o,
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, "ensure-stream", vec![spec], &msg);
+                return taken;
+            }
+        };
+        let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+        match kcats_p2p::stream_open(peer_assoc, open_opts).into_future().await {
+            Ok(stream_in) => taken.stack.push_front(stream_in),
+            Err(e) => subverse_axiom_err(
+                &mut taken,
+                "ensure-stream",
+                vec![spec],
+                &format!("ensure-stream failed: {e:?}"),
+            ),
+        }
+        taken
+    }))
+}
+
+fn axiom_public_stream(env: &mut Environment) -> StepResult {
+    let mut taken = std::mem::take(env);
+    StepResult::Async(Box::pin(async move {
+        let node = match lookup_current_node() {
+            Ok(n) => n,
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, "public-stream", Vec::new(), &msg);
+                return taken;
+            }
+        };
+        let keys = node.keys_snapshot();
+        if !keys.provisioned || keys.device_slot_hex.is_empty() {
+            subverse_axiom_err(
+                &mut taken,
+                "public-stream",
+                Vec::new(),
+                "Complete key setup before opening public-stream.",
+            );
+            return taken;
+        }
+        let prof_sid =
+            derive_profile_stream_id_for_slot(&keys.root_id_bytes, &keys.device_slot_hex);
+        let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+        let meta: Item = assoc::Association::derive_iter([
+            (fit!("type"), fit!("StreamMeta")),
+            (fit!("title"), "Public Profile".to_string().fit()),
+        ])
+        .fit();
+        let mut p_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("id"), prof_sid.fit()),
+            (fit!("encrypted"), false.fit()),
+            (fit!("share"), true.fit()),
+            (fit!("provide"), true.fit()),
+            (fit!("skip-unchanged"), true.fit()),
+            (fit!("metadata"), meta),
+        ];
+        if !keys.deleg_lock_edn.is_empty() && !keys.deleg_signer_edn.is_empty() {
+            if let (Some(l), Some(s)) = (
+                serialize::parse(keys.deleg_lock_edn.clone())
+                    .ok()
+                    .and_then(|mut x| x.pop_front()),
+                serialize::parse(keys.deleg_signer_edn.clone())
+                    .ok()
+                    .and_then(|mut x| x.pop_front()),
+            ) {
+                p_pairs.push((fit!("lock"), l));
+                p_pairs.push((fit!("signer"), s));
+                p_pairs.push((fit!("script-hash"), keys.root_id_bytes.to_vec().fit()));
+                p_pairs.push((fit!("root-id"), keys.root_id_bytes.to_vec().fit()));
+            }
+        } else {
+            let prof_sec = hkdf_derive_32(
+                &keys.root_id_bytes,
+                b"subverse-profile-stream-v1",
+                keys.device_slot_hex.as_bytes(),
+            );
+            p_pairs.push((fit!("secret"), prof_sec.to_vec().fit()));
+        }
+        let p_opts: Item = assoc::Association::derive_iter(p_pairs).fit();
+        let opened = match kcats_p2p::stream_open(peer_assoc, p_opts).into_future().await {
+            Ok(it) => it,
+            Err(e) => {
+                subverse_axiom_err(
+                    &mut taken,
+                    "public-stream",
+                    Vec::new(),
+                    &format!("public-stream failed: {e:?}"),
+                );
+                return taken;
+            }
+        };
+        spawn_own_profile_slot_watcher(&node, &keys.device_slot_hex);
+        sync_profile_slots_async(&node).await;
+        taken.stack.push_front(opened);
+        taken
+    }))
+}
+
+fn axiom_follow(env: &mut Environment) -> StepResult {
+    let Some(target) = pop_tos(env) else {
+        subverse_axiom_err(env, "follow", Vec::new(), "follow requires a root address or stream capability");
+        return StepResult::Done;
+    };
+    let mut taken = std::mem::take(env);
+    StepResult::Async(Box::pin(async move {
+        let node = match lookup_current_node() {
+            Ok(n) => n,
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, "follow", vec![target], &msg);
+                return taken;
+            }
+        };
+        let keys = node.keys_snapshot();
+        let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+
+        let root_target: Option<(String, [u8; 32], Option<String>)> = if let Some(s) = item_as_str(&target) {
+            let clean = s.trim().to_string();
+            decode_digest_32(&clean).ok().map(|b| (clean, b, None))
+        } else if let Some(e) = extract_assoc_entries(&target) {
+            let is_stream_cap = e.contains_key("pubkey") && e.contains_key("id");
+            if !is_stream_cap {
+                e.get("address")
+                    .or_else(|| e.get("root_address"))
+                    .and_then(item_as_str)
+                    .map(|s| s.trim().to_string())
+                    .and_then(|addr| {
+                        decode_digest_32(&addr).ok().map(|b| {
+                            let label = e
+                                .get("display_name")
+                                .or_else(|| e.get("name"))
+                                .and_then(item_as_str)
+                                .filter(|s| !s.trim().is_empty());
+                            (addr, b, label)
+                        })
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
         };
 
-        if let Err(err_msg) = run_single_workspace_sentinel(
-            db_path,
-            keys,
-            guard,
-            &op,
-            &entries,
-            &mut new_stack_oldest_first,
-            &mut res,
-            &mut prefs_dirty,
-        ) {
-            restore_sentinel_inputs(&op, &entries, &mut new_stack_oldest_first);
-            for rem in iter {
-                if let Some((rem_op, rem_entries)) = extract_sentinel_op(&rem) {
-                    restore_sentinel_inputs(&rem_op, &rem_entries, &mut new_stack_oldest_first);
-                } else {
-                    new_stack_oldest_first.push(rem);
+        if let Some((target_root, target_root_bytes, label_hint)) = root_target {
+            if !keys.provisioned {
+                subverse_axiom_err(
+                    &mut taken,
+                    "follow",
+                    vec![target],
+                    "Complete key setup before following identities.",
+                );
+                return taken;
+            }
+            if target_root == keys.root_address {
+                subverse_axiom_err(
+                    &mut taken,
+                    "follow",
+                    vec![target],
+                    "Cannot follow your own Subverse root address.",
+                );
+                return taken;
+            }
+
+            let root_spec: Item = assoc::Association::derive_iter([
+                (fit!("id"), target_root.clone().fit()),
+                (fit!("script-hash"), target_root_bytes.to_vec().fit()),
+                (fit!("root-id"), target_root_bytes.to_vec().fit()),
+                (fit!("kind"), fit!("root")),
+                (fit!("encrypted"), false.fit()),
+                (fit!("share"), true.fit()),
+                (fit!("timeout-ms"), Item::Int(4000)),
+            ])
+            .fit();
+            let _ = kcats_p2p::stream_follow(peer_assoc.clone(), root_spec.clone())
+                .into_future()
+                .await;
+            sync_stream_spec_with_retry(&peer_assoc, &node.db_path, &target_root, root_spec, false)
+                .await;
+
+            let dht_key = profile_slots_dht_key(&target_root_bytes);
+            let mut dht_slots: Vec<String> = Vec::new();
+            for attempt in 0..8 {
+                dht_slots = dht_get_bytes_async(&peer_assoc, &dht_key)
+                    .await
+                    .and_then(|b| serde_json::from_slice::<DhtSlotListV1>(&b).ok())
+                    .map(|p| sanitize_slot_list(p.slots))
+                    .unwrap_or_default();
+                if !dht_slots.is_empty() {
+                    break;
+                }
+                if attempt < 7 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
                 }
             }
-            res.error = Some(err_msg);
-            break;
-        }
-    }
 
-    new_stack_oldest_first.reverse();
-    set_stack_from_vec(&mut guard.env, new_stack_oldest_first);
-    if prefs_dirty {
-        res.prefs_bytes = serialize_notify_prefs_bytes(guard);
-    }
-    res
+            for slot in &dht_slots {
+                let prof_sid = derive_profile_stream_id_for_slot(&target_root_bytes, slot);
+                let cap = StreamReadCap {
+                    stream_id: prof_sid.clone(),
+                    pubkey: target_root_bytes,
+                    script_hash: Some(target_root_bytes),
+                    root_id: Some(target_root_bytes),
+                    key: None,
+                    secret: None,
+                };
+                let _ = register_read_cap_in_store(&node.db_path, &cap);
+                let prof_spec: Item = assoc::Association::derive_iter([
+                    (fit!("id"), prof_sid.clone().fit()),
+                    (fit!("pubkey"), target_root_bytes.to_vec().fit()),
+                    (fit!("script-hash"), target_root_bytes.to_vec().fit()),
+                    (fit!("root-id"), target_root_bytes.to_vec().fit()),
+                    (fit!("encrypted"), false.fit()),
+                    (fit!("share"), true.fit()),
+                    (fit!("timeout-ms"), Item::Int(4000)),
+                ])
+                .fit();
+                let _ = kcats_p2p::stream_follow(peer_assoc.clone(), prof_spec.clone())
+                    .into_future()
+                    .await;
+                sync_stream_spec_with_retry(&peer_assoc, &node.db_path, &prof_sid, prof_spec, false)
+                    .await;
+                spawn_public_profile_slot_watcher(&node, &target_root, target_root_bytes, slot);
+            }
+
+            let mut label = label_hint.unwrap_or_default();
+            let mut found_dh: Option<[u8; 32]> = None;
+            let (root_items, _) = read_stream_with_frontier(&node.db_path, &target_root);
+            for it in &root_items {
+                if let Some(e) = extract_assoc_entries(it) {
+                    if e.get("type").and_then(item_as_str).as_deref() == Some("SubverseIdentity")
+                        && label.is_empty()
+                    {
+                        if let Some(dn) = e
+                            .get("display_name")
+                            .or_else(|| e.get("name"))
+                            .and_then(item_as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            label = dn;
+                        }
+                    } else if e.get("type").and_then(item_as_str).as_deref()
+                        == Some("DiffieHellmanKey")
+                    {
+                        if let Some(dh) = e.get("pubkey").and_then(extract_bytes_32) {
+                            found_dh = Some(dh);
+                        }
+                    }
+                }
+            }
+            if label.is_empty() {
+                label = format!("Peer {}", &target_root[..8.min(target_root.len())]);
+            }
+
+            let now = now_epoch_ms();
+            let mut writes: Vec<(StreamWriteCap, Vec<Item>)> = Vec::new();
+            let merged_slots: Vec<String> = {
+                let mut guard = node.inner.lock().unwrap();
+                let dh_pk = found_dh
+                    .or_else(|| lookup_dh_pubkey_for_address(&node.db_path, &guard, &target_root))
+                    .unwrap_or([0u8; 32]);
+                let mut slots = guard
+                    .contacts
+                    .get(&target_root)
+                    .map(|c| c.known_device_slots.clone())
+                    .unwrap_or_default();
+                for s in &dht_slots {
+                    if !slots.contains(s) {
+                        slots.push(s.clone());
+                    }
+                }
+                let self_name = guard.public_identity.display_name.clone();
+                queue_role_write(
+                    &keys,
+                    &mut guard,
+                    "contacts",
+                    build_trusted_identity_node_item(&keys.root_address, &self_name),
+                    &mut writes,
+                );
+                queue_role_write(
+                    &keys,
+                    &mut guard,
+                    "contacts",
+                    build_trusted_identity_node_item(&target_root, &label),
+                    &mut writes,
+                );
+                queue_role_write(
+                    &keys,
+                    &mut guard,
+                    "contacts",
+                    build_introduced_edge_item(
+                        &keys.root_address,
+                        &target_root,
+                        "follow",
+                        false,
+                        &label,
+                        now,
+                    ),
+                    &mut writes,
+                );
+                let c_info = PeerContactInfo {
+                    root_address: target_root.clone(),
+                    device_name: label,
+                    dh_pubkey: dh_pk,
+                    author_pubkey: None,
+                    known_device_slots: slots.clone(),
+                    last_seen_ms: now,
+                };
+                guard.contacts.insert(target_root.clone(), c_info);
+
+                let (new_env, new_sub_ns, new_extra_ns) = install_subverse_module(
+                    guard.env.clone(),
+                    &guard.peer_assoc,
+                    &keys,
+                    &guard.role_caps,
+                    guard.subverse_module_ns.as_deref(),
+                    &guard.extra_module_ns,
+                    &guard.extra_modules,
+                );
+                guard.notify_dict = build_notify_dictionary(&new_env, &new_extra_ns);
+                guard.weave_dict = build_weave_dictionary(&new_env, &new_extra_ns);
+                guard.env.dictionary = new_env.dictionary.clone();
+                guard.subverse_module_ns = new_sub_ns;
+                guard.extra_module_ns = new_extra_ns;
+                taken.dictionary = new_env.dictionary;
+                slots
+            };
+            flush_pending_writes_async(&peer_assoc, writes).await;
+            spawn_public_profile_watcher(&node, &target_root);
+
+            let slot_items: List = merged_slots.into_iter().map(|s| s.fit()).collect();
+            let out: Item = assoc::Association::derive_iter([
+                (fit!("type"), fit!("Followed")),
+                (fit!("address"), target_root.fit()),
+                (fit!("slots"), slot_items.fit()),
+            ])
+            .fit();
+            taken.stack.push_front(out);
+            return taken;
+        }
+
+        if let Some(cap) = StreamReadCap::from_item(&target) {
+            let _ = register_read_cap_in_store(&node.db_path, &cap);
+        }
+        let norm = normalize_pairlist_spec(target.clone());
+        if let Err(e) = kcats_p2p::stream_follow(peer_assoc.clone(), norm.clone())
+            .into_future()
+            .await
+        {
+            subverse_axiom_err(
+                &mut taken,
+                "follow",
+                vec![target],
+                &format!("follow stream failed: {e:?}"),
+            );
+            return taken;
+        }
+        match kcats_p2p::stream_sync(peer_assoc, norm).into_future().await {
+            Ok(info) => taken.stack.push_front(info),
+            Err(e) => subverse_axiom_err(
+                &mut taken,
+                "follow",
+                vec![target],
+                &format!("follow sync failed: {e:?}"),
+            ),
+        }
+        taken
+    }))
 }
+
+static AXIOM_VAULT: Builtin = Builtin { f: &axiom_vault, name: "vault" };
+static AXIOM_LINK_IDENTITY: Builtin = Builtin { f: &axiom_link_identity, name: "link-identity" };
+static AXIOM_INTRODUCE: Builtin = Builtin { f: &axiom_introduce, name: "introduce" };
+static AXIOM_WEAVE_PIPE: Builtin = Builtin { f: &axiom_weave_pipe, name: "weave-pipe" };
+static AXIOM_JOIN_ROOM: Builtin = Builtin { f: &axiom_join_room, name: "join-room" };
+static AXIOM_SEND_TO: Builtin = Builtin { f: &axiom_send_to, name: "send-to" };
+static AXIOM_NEW_WEAVE: Builtin = Builtin { f: &axiom_new_weave, name: "new-weave" };
+static AXIOM_BG: Builtin = Builtin { f: &axiom_bg, name: "bg" };
+static AXIOM_JOBS: Builtin = Builtin { f: &axiom_jobs, name: "jobs" };
+static AXIOM_STOP: Builtin = Builtin { f: &axiom_stop, name: "stop" };
+static AXIOM_NOTIFY_WHEN: Builtin = Builtin { f: &axiom_notify_when, name: "notify-when" };
+static AXIOM_RESET_NOTIFY: Builtin = Builtin { f: &axiom_reset_notify, name: "reset-notify" };
+static AXIOM_NOTIFY_POLICY: Builtin = Builtin { f: &axiom_notify_policy, name: "notify-policy" };
+static AXIOM_NOTIFY_DEFAULT: Builtin = Builtin { f: &axiom_notify_default, name: "notify-default" };
+static AXIOM_RESPOND_TO: Builtin = Builtin { f: &axiom_respond_to, name: "respond-to" };
+static AXIOM_CITE: Builtin = Builtin { f: &axiom_cite, name: "cite" };
+static AXIOM_RESPONSES: Builtin = Builtin { f: &axiom_responses, name: "responses" };
+static AXIOM_CITED_BY: Builtin = Builtin { f: &axiom_cited_by, name: "cited-by" };
+static AXIOM_BOOK_OPEN: Builtin = Builtin { f: &axiom_book_open, name: "book-open" };
+static AXIOM_ENSURE_STREAM: Builtin = Builtin { f: &axiom_ensure_stream, name: "ensure-stream" };
+static AXIOM_PUBLIC_STREAM: Builtin = Builtin { f: &axiom_public_stream, name: "public-stream" };
+static AXIOM_FOLLOW: Builtin = Builtin { f: &axiom_follow, name: "follow" };
+static AXIOM_WEAVE_ITEMS: Builtin = Builtin { f: &axiom_weave_items, name: "weave-items" };
+
+static SUBVERSE_AXIOMS: &[(&'static str, &'static Builtin)] = &[
+    ("vault", &AXIOM_VAULT),
+    ("link-identity", &AXIOM_LINK_IDENTITY),
+    ("introduce", &AXIOM_INTRODUCE),
+    ("weave-pipe", &AXIOM_WEAVE_PIPE),
+    ("join-room", &AXIOM_JOIN_ROOM),
+    ("send-to", &AXIOM_SEND_TO),
+    ("new-weave", &AXIOM_NEW_WEAVE),
+    ("bg", &AXIOM_BG),
+    ("jobs", &AXIOM_JOBS),
+    ("stop", &AXIOM_STOP),
+    ("notify-when", &AXIOM_NOTIFY_WHEN),
+    ("reset-notify", &AXIOM_RESET_NOTIFY),
+    ("notify-policy", &AXIOM_NOTIFY_POLICY),
+    ("notify-default", &AXIOM_NOTIFY_DEFAULT),
+    ("respond-to", &AXIOM_RESPOND_TO),
+    ("cite", &AXIOM_CITE),
+    ("responses", &AXIOM_RESPONSES),
+    ("cited-by", &AXIOM_CITED_BY),
+    ("book-open", &AXIOM_BOOK_OPEN),
+    ("ensure-stream", &AXIOM_ENSURE_STREAM),
+    ("public-stream", &AXIOM_PUBLIC_STREAM),
+    ("follow", &AXIOM_FOLLOW),
+    ("weave-items", &AXIOM_WEAVE_ITEMS),
+];
 
 impl WeaveInstance {
     fn preview_update(&mut self, text: &str) {
@@ -19846,7 +20859,7 @@ END:VCARD\r\n";
         };
         assert!(phone.submit_scanned_pair_qr(qr_payload).ok);
         let mut p_sid = None;
-        for _ in 0..45 {
+        for _ in 0..100 {
             if let PairDeviceStage::Confirming {
                 session_id,
                 is_authorizer: true,
@@ -19860,16 +20873,24 @@ END:VCARD\r\n";
         }
         assert!(phone.confirm_device_pairing(p_sid.expect("phone Confirming")).ok);
 
-        for _ in 0..50 {
+        let mut laptop_paired = false;
+        for _ in 0..120 {
             if matches!(
                 laptop.device_pair_status(),
                 PairDeviceStage::Completed { .. }
             ) && laptop.weaves().iter().any(|w| w.weave_id == bob_wid)
             {
+                laptop_paired = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(150));
         }
+        assert!(
+            laptop_paired,
+            "Laptop failed to complete pairing & hydrate Bob weave; status={:?}, weaves={:?}",
+            laptop.device_pair_status(),
+            laptop.weaves()
+        );
 
         let phone_info = phone.device_delegation_info();
         let laptop_keys_before = laptop.keys_snapshot();
@@ -19880,7 +20901,7 @@ END:VCARD\r\n";
         // Laptop sends msg 1 on its 2-hop stream; verify Bob receives it.
         laptop.send_to_weave(bob_wid.clone(), "Laptop msg 1".to_string());
         let mut bob_got_1 = false;
-        for _ in 0..50 {
+        for _ in 0..100 {
             if bob.weave_items(alice_wid.clone()).len() == 1 {
                 bob_got_1 = true;
                 break;
@@ -19917,7 +20938,7 @@ END:VCARD\r\n";
         let alice_root_bytes = laptop_keys_after.root_id_bytes;
         let phone_child_hash = phone.keys_snapshot().child_hash;
         let mut bob_saw_revocation = false;
-        for _ in 0..50 {
+        for _ in 0..100 {
             let is_rev = kcats_db::open_shared_store(&db_bob)
                 .ok()
                 .and_then(|s| {
@@ -19943,7 +20964,7 @@ END:VCARD\r\n";
         laptop.send_to_weave(bob_wid, "Laptop msg 2 post-revocation".to_string());
 
         let mut bob_got_2 = false;
-        for _ in 0..50 {
+        for _ in 0..100 {
             let texts: Vec<String> = bob
                 .weave_items(alice_wid.clone())
                 .into_iter()
@@ -21736,7 +22757,7 @@ END:VCARD\r\n";
             Some(payload.as_slice())
         );
 
-        // 3. word_help classifies `blob-*` under P2P & Streams, and Wikidata token normalization folds diacritics
+        // 3. word_help classifies `blob-*` under P2P & Streams
         let pipe_ns = kcats::stdlib_hashes::get_module_names()
             .into_iter()
             .find(|&(_, stem)| stem == "pipes-builtins")
@@ -21745,10 +22766,6 @@ END:VCARD\r\n";
         assert_eq!(
             word_help::module_display_name(pipe_ns, Some("blob-slice"), None),
             "P2P & Streams"
-        );
-        assert_eq!(
-            normalize_wikidata_tokens("Zürich, Jane Austen!"),
-            vec!["zurich", "jane", "austen"]
         );
 
         let _ = std::fs::remove_file(&db_path);

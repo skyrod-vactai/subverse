@@ -126,7 +126,9 @@ for anyone to know.
 Swarming =StreamHead=s, RFC 6962 consistency/inclusion proofs, and =VerifiedChunk=s / =opaque_chunks= over =libp2p= (similar to BitTorrent).
 ** CANCELED i2p(d) integration
 Going with =libp2p= for cross-platform mobile support (Android and iOS) and smooth Wi-Fi/cellular transitions; revisit =i2pd= or custom mixnet routing later only if needed.
-** TODO Bot creation functionality
+** DONE Bot creation & general-purpose headless CLI runtime (=headless/= → =subverse=)
+- General-purpose =subverse= headless CLI supporting =-p= / =-f= / =-r= REPL / =-i= framed interactive mode / =--daemon= / =--print-invite= / =--auto-accept-invites= with exclusive =subverse.lock= =flock= guard and file-backed =keystore.json=.
+- Feature-gated =connectors= module exposes =wikidata-records=, =gutenberg-records=, and pure-=kcats= publishing words (=publish-wikidata=, =publish-gutenberg=).
 ** INPROGRESS mobile UI
 - State "INPROGRESS" from "TODO"       [2025-02-24 Mon 21:35]
 - Android Jetpack Compose + JNI =libkcats.so= + =subverse.db= REPL shell is working; next is wiring conversation and contact views to =graph_store=.
@@ -146,9 +148,9 @@ concepts of teams.
 ** INPROGRESS External dataset republication ([[file:republishing.org][republishing.org]])
 *** DONE Minimal =Blob= / =has_blob= schema extension in =filesystem_and_media.json=
 *** DONE =kcats= =parse=-based stream diffing and materialization helpers (=diff-assoc=, =diff-step=, =diff-stream=, =materialize-step=)
-*** DONE Starter connectors: Wikidata & Project Gutenberg (=connectors/= crate, =subverse-connect=)
-+ =wikidata=: $O(1)$-memory streaming =.json.bz2= (=MultiBzDecoder=) + =enwiki-abstract.xml.gz= reader; uniform =Root Catalog= + 1,024 =Q_num mod 1024= buckets + 256 FNV-1a 2-char prefix shards; =P31= schema mapping; =P2034= / =P1938= =same_entity_as= Gutenberg joins; =wiki-lookup= on-demand client word.
-+ =gutenberg=: Streaming =.tar.bz2= RDF parser (=Book=, =Person=, =Concept=) + 256 KiB EPUB =BlobStore= ingestion (=has_blob=); =book-open= OS viewer handoff via zero-copy =blob-file=.
+*** DONE Starter connectors: Wikidata & Project Gutenberg (=connectors/= crate + pure-=kcats= =Weave=s)
++ =wikidata=: $O(1)$-memory streaming =wikidata-records= reader pipe (=MultiBzDecoder= + =enwiki-abstract.xml.gz=) paired with pure-=kcats= 4-worker parallel shard ingestion (=ingest-dataset-records=, =seal-dataset-catalog=, =publish-wikidata=) producing uniform =DatasetShard= catalogs + 1,024 =Q_num mod 1024= buckets + 256 SHA-256 2-char prefix shards and =P2034= / =P1938= =same_entity_as= Gutenberg joins, exposed via a self-contained sandboxed =[type Weave]= (=wikidata-weave=).
++ =gutenberg=: Streaming =gutenberg-records= =.tar.bz2= RDF pipe (=Book=, =Person=, =Concept=) + 256 KiB EPUB =BlobStore= ingestion (=has_blob=) + self-contained =[type Weave]= (=gutenberg-weave=); =book-open= / Desktop `[📖 Open]` card button handles OS viewer export via zero-copy =blob-file=.
 *** TODO Remaining Wave 1 starter adapters (deferred until viewer UI settles)
 + OpenStreetMap regional =.pmtiles= vector tiles + POI/address graph shards
 + RSS / Podcast / Markdown publisher & MusicBrainz + FLAC/Opus audio catalogs

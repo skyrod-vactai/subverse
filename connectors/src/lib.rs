@@ -1,11 +1,186 @@
 pub mod gutenberg;
-pub mod publisher;
 pub mod wikidata;
 
-pub use gutenberg::{ingest_gutenberg, GutenbergConfig};
-pub use publisher::{
-    catalog_capability_item, load_or_create_seed, normalize_wikidata_tokens,
-    share_published_dataset, wikidata_prefix_shard_key, DatasetPublisher, PublishReport,
-    PublisherSeed,
+pub use gutenberg::{
+    open_gutenberg_records_pipe, parse_gutenberg_config, GutenbergConfig, AXIOM_GUTENBERG_RECORDS,
 };
-pub use wikidata::{ingest_wikidata, WikidataConfig};
+pub use wikidata::{
+    open_wikidata_records_pipe, parse_wikidata_config, WikidataConfig, AXIOM_WIKIDATA_RECORDS,
+};
+
+use kcats::axiom::Builtin;
+use kcats::derivation::*;
+use kcats::fit;
+use kcats::serialize::Emit;
+use kcats::types::container::associative as assoc;
+use kcats::types::container::environment::Environment;
+use kcats::types::container::error::Error as KcatsError;
+use kcats::types::container::pipe::channel::Handoff;
+use kcats::types::container::List;
+use kcats::types::Item;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+
+pub const CONNECTORS_MODULE_SRC: &str = include_str!("connectors.kcats");
+
+pub static CONNECTORS_AXIOMS: &[(&'static str, &'static Builtin)] = &[
+    ("wikidata-records", &wikidata::AXIOM_WIKIDATA_RECORDS),
+    ("gutenberg-records", &gutenberg::AXIOM_GUTENBERG_RECORDS),
+];
+
+/// Registers `wikidata-records`, `gutenberg-records`, and the `connectors.kcats` publishing
+/// and Weave builder library words on a `SubverseNode`.
+pub fn register_connectors_module(node: &subverse_core::SubverseNode) -> Result<(), String> {
+    node.register_module(CONNECTORS_MODULE_SRC, CONNECTORS_AXIOMS)
+}
+
+pub(crate) fn normalize_tokens(text: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let lower = raw.to_ascii_lowercase();
+        if lower.len() >= 2 && seen.insert(lower.clone()) {
+            out.push(lower);
+        }
+    }
+    out
+}
+
+pub(crate) fn prefix_shard_key(two_ascii: &[u8; 2], prefix_shards: usize) -> String {
+    let digest = Sha256::digest(two_ascii);
+    format!("prefix_{}", (digest[0] as usize) % prefix_shards.max(1))
+}
+
+pub(crate) fn key_item_from_str(k: &str) -> assoc::KeyItem {
+    assoc::KeyItem::try_derive(k).unwrap_or_else(|_| assoc::KeyItem::String(k.to_string()))
+}
+
+pub(crate) fn build_edge_record(
+    src: &str,
+    rel: &str,
+    dst: &str,
+    extra: Vec<(String, Item)>,
+) -> Item {
+    let digest = Sha256::digest(format!("{src}|{rel}|{dst}").as_bytes());
+    let edge_id = format!("e_{}", hex::encode(&digest[..16]));
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("edge_id"), edge_id.fit()),
+        (fit!("source"), src.to_string().fit()),
+        (fit!("relation"), rel.to_string().fit()),
+        (fit!("target"), dst.to_string().fit()),
+    ];
+    for (k, v) in extra {
+        pairs.push((key_item_from_str(&k), v));
+    }
+    assoc::Association::derive_iter(pairs).fit()
+}
+
+pub(crate) fn item_as_str(item: &Item) -> Option<String> {
+    match item {
+        Item::String(s) => Some(s.as_str().to_string()),
+        Item::Word(w) => Some(w.data.to_string()),
+        _ => None,
+    }
+}
+
+pub(crate) fn item_as_usize(item: &Item) -> Option<usize> {
+    match item {
+        Item::Int(n) if *n >= 0 => Some(*n as usize),
+        _ => None,
+    }
+}
+
+fn key_to_string(k: &assoc::KeyItem) -> String {
+    match k {
+        assoc::KeyItem::Word(w) => w.data.to_string(),
+        assoc::KeyItem::String(s) => s.clone(),
+        assoc::KeyItem::Int(i) => i.to_string(),
+        assoc::KeyItem::Char(c) => c.to_string(),
+        other => Item::derive(other.clone()).emit(),
+    }
+}
+
+fn item_as_key(item: &Item) -> Option<String> {
+    match item {
+        Item::Word(w) if !w.quoted => Some(w.data.to_string()),
+        Item::String(s) => Some(s.as_str().to_string()),
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_assoc_entries(item: &Item) -> Option<BTreeMap<String, Item>> {
+    match item {
+        Item::Assoc(a) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in a.iter() {
+                out.insert(key_to_string(k), v.clone());
+            }
+            Some(out)
+        }
+        Item::List(l) if !l.is_empty() => {
+            let mut out = BTreeMap::new();
+            for elem in l.iter() {
+                match elem {
+                    Item::List(p) if p.len() == 2 => {
+                        let k = item_as_key(&p[0])?;
+                        if out.contains_key(&k) {
+                            return None;
+                        }
+                        out.insert(k, p[1].clone());
+                    }
+                    Item::Program(p) => {
+                        let pl = List::derive((**p).clone());
+                        if pl.len() != 2 {
+                            return None;
+                        }
+                        let k = item_as_key(&pl[0])?;
+                        if out.contains_key(&k) {
+                            return None;
+                        }
+                        out.insert(k, pl[1].clone());
+                    }
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn make_bounded_handoff(cap: usize) -> (flume::Sender<Item>, Handoff<Item>) {
+    let (id_alloc, _) = Handoff::<Item>::unbounded_sink();
+    let (tx, rx) = flume::bounded(cap);
+    (
+        tx,
+        Handoff {
+            receiver: Some(rx),
+            sender: None,
+            bidirectional: false,
+            id: id_alloc.id,
+        },
+    )
+}
+
+pub(crate) fn wrap_shard_record(shard: &str, record: Item) -> Item {
+    assoc::Association::derive_iter([
+        (fit!("shard"), shard.to_string().fit()),
+        (fit!("record"), record),
+    ])
+    .fit()
+}
+
+pub(crate) fn axiom_record_err(
+    env: &mut Environment,
+    op: &'static str,
+    restored_bottom_to_top: Vec<Item>,
+    msg: &str,
+) {
+    for it in restored_bottom_to_top {
+        env.stack.push_front(it);
+    }
+    let items: [Item; 2] = [fit!("subverse"), op.to_string().fit()];
+    let asked: List = List::derive_iter(items);
+    env.stack
+        .push_front(KcatsError::create(asked, msg, Option::<Item>::None).fit());
+}

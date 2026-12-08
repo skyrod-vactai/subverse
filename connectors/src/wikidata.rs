@@ -1,11 +1,15 @@
-use crate::publisher::{
-    normalize_wikidata_tokens, wikidata_prefix_shard_key, DatasetPublisher, PublishReport,
+use crate::{
+    axiom_record_err, build_edge_record, extract_assoc_entries, item_as_str, item_as_usize,
+    key_item_from_str, make_bounded_handoff, normalize_tokens, prefix_shard_key, wrap_shard_record,
 };
 use bzip2::read::MultiBzDecoder;
 use flate2::read::MultiGzDecoder;
-use kcats::types::container::List;
-use kcats::types::Item;
+use kcats::axiom::Builtin;
 use kcats::derivation::*;
+use kcats::fit;
+use kcats::types::container::associative as assoc;
+use kcats::types::container::List;
+use kcats::types::{Item, StepResult};
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use rusqlite::Connection;
@@ -17,12 +21,23 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct WikidataConfig {
-    pub db_path: PathBuf,
     pub dump_path: PathBuf,
     pub abstracts_path: Option<PathBuf>,
-    pub seed: [u8; 32],
     pub limit: Option<usize>,
-    pub full_snapshot: bool,
+    pub entity_buckets: usize,
+    pub prefix_shards: usize,
+}
+
+impl Default for WikidataConfig {
+    fn default() -> Self {
+        Self {
+            dump_path: PathBuf::new(),
+            abstracts_path: None,
+            limit: None,
+            entity_buckets: 1024,
+            prefix_shards: 256,
+        }
+    }
 }
 
 struct TempAbstractDb {
@@ -32,14 +47,17 @@ struct TempAbstractDb {
 
 impl TempAbstractDb {
     fn open_and_load(abstracts_path: &Path) -> Result<Self, String> {
-        let mut rand_bytes = [0u8; 8];
-        if let Ok(sk) = graph_store::generate_signing_key().to_bytes()[..8].try_into() {
-            rand_bytes = sk;
-        }
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp_path = std::env::temp_dir().join(format!(
-            "subverse_enwiki_abstracts_{}_{}.sqlite",
+            "subverse_enwiki_abstracts_{}_{:x}_{}.sqlite",
             std::process::id(),
-            hex::encode(rand_bytes)
+            nanos,
+            seq
         ));
         let mut conn = Connection::open(&tmp_path)
             .map_err(|e| format!("failed creating temp abstracts db: {e}"))?;
@@ -321,17 +339,69 @@ fn extract_time_claim(claims: &Value, prop: &str) -> Option<String> {
     None
 }
 
-/// Streams a Wikidata `.json.bz2` / `.json.gz` / `.json` dump in O(1) memory, filters to
-/// English-Wikipedia entities, shards uniformly into 1,024 Q-ID buckets + 256 prefix shards,
-/// and publishes idempotent incremental diffs into `GraphStore`.
-pub fn ingest_wikidata(cfg: &WikidataConfig) -> Result<PublishReport, String> {
+pub fn parse_wikidata_config(opts: &Item) -> Result<WikidataConfig, String> {
+    if let Some(p) = item_as_str(opts) {
+        let clean = p.trim();
+        if clean.is_empty() {
+            return Err("wikidata-records expects a non-empty dump path".to_string());
+        }
+        return Ok(WikidataConfig {
+            dump_path: PathBuf::from(clean),
+            ..Default::default()
+        });
+    }
+    let Some(entries) = extract_assoc_entries(opts) else {
+        return Err(
+            "wikidata-records expects a dump path string or [[path ...] [limit ...] [entity-buckets ...] [prefix-shards ...]] association."
+                .to_string(),
+        );
+    };
+    let path_str = entries
+        .get("path")
+        .or_else(|| entries.get("dump-path"))
+        .or_else(|| entries.get("dump_path"))
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "wikidata-records options require [path \"...\"]".to_string())?;
+    let abstracts_path = entries
+        .get("abstracts-path")
+        .or_else(|| entries.get("abstracts_path"))
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let limit = entries.get("limit").and_then(item_as_usize);
+    let entity_buckets = entries
+        .get("entity-buckets")
+        .or_else(|| entries.get("entity_buckets"))
+        .and_then(item_as_usize)
+        .unwrap_or(1024)
+        .max(1);
+    let prefix_shards = entries
+        .get("prefix-shards")
+        .or_else(|| entries.get("prefix_shards"))
+        .and_then(item_as_usize)
+        .unwrap_or(256)
+        .max(1);
+    Ok(WikidataConfig {
+        dump_path: PathBuf::from(path_str),
+        abstracts_path,
+        limit,
+        entity_buckets,
+        prefix_shards,
+    })
+}
+
+/// Streams a Wikidata `.json.bz2` / `.json.gz` / `.json` dump over a bounded `Handoff(256)` pipe
+/// of `[[shard ...] [record ...]]` associations (zero `GraphStore`/`BlobStore` writes in Rust).
+pub fn open_wikidata_records_pipe(
+    cfg: WikidataConfig,
+) -> Result<kcats::types::container::pipe::channel::Handoff<Item>, String> {
     let abstracts_db = match &cfg.abstracts_path {
         Some(p) => Some(TempAbstractDb::open_and_load(p)?),
         None => None,
     };
-
-    let mut publisher =
-        DatasetPublisher::open(&cfg.db_path, cfg.seed, "wikidata", "Wikidata English Catalog")?;
 
     let dump_file = File::open(&cfg.dump_path)
         .map_err(|e| format!("failed opening dump {}: {e}", cfg.dump_path.display()))?;
@@ -341,264 +411,292 @@ pub fn ingest_wikidata(cfg: &WikidataConfig) -> Result<PublishReport, String> {
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let reader_box: Box<dyn Read> = if name_lower.ends_with(".bz2") {
-        Box::new(MultiBzDecoder::new(dump_file))
-    } else if name_lower.ends_with(".gz") {
-        Box::new(MultiGzDecoder::new(dump_file))
-    } else {
-        Box::new(dump_file)
-    };
-    let mut reader = BufReader::with_capacity(256 * 1024, reader_box);
-    let mut line_buf = String::with_capacity(16 * 1024);
-    let mut kept_entities: usize = 0;
+    let entity_buckets = cfg.entity_buckets.max(1);
+    let prefix_shards = cfg.prefix_shards.max(1);
+    let limit = cfg.limit;
 
-    loop {
-        line_buf.clear();
-        let n = reader
-            .read_line(&mut line_buf)
-            .map_err(|e| format!("error reading Wikidata dump: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        let mut trimmed = line_buf.trim();
-        if trimmed.is_empty() || trimmed == "[" || trimmed == "]" {
-            continue;
-        }
-        if let Some(stripped) = trimmed.strip_suffix(',') {
-            trimmed = stripped.trim();
-        }
-        if !trimmed.starts_with('{') {
-            continue;
-        }
+    let (tx, pipe) = make_bounded_handoff(256);
 
-        let entity: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if entity.get("type").and_then(|v| v.as_str()) != Some("item") {
-            continue;
-        }
-        let Some(qid) = entity.get("id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(q_num) = parse_qid_num(qid) else {
-            continue;
-        };
+    std::thread::Builder::new()
+        .name("wikidata-records".to_string())
+        .spawn(move || {
+            let reader_box: Box<dyn Read> = if name_lower.ends_with(".bz2") {
+                Box::new(MultiBzDecoder::new(dump_file))
+            } else if name_lower.ends_with(".gz") {
+                Box::new(MultiGzDecoder::new(dump_file))
+            } else {
+                Box::new(dump_file)
+            };
+            let mut reader = BufReader::with_capacity(256 * 1024, reader_box);
+            let mut line_buf = String::with_capacity(16 * 1024);
+            let mut kept_entities: usize = 0;
 
-        let Some(enwiki_title) = entity
-            .get("sitelinks")
-            .and_then(|s| s.get("enwiki"))
-            .and_then(|ew| ew.get("title"))
-            .and_then(|t| t.as_str())
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        else {
-            continue;
-        };
+            loop {
+                line_buf.clear();
+                let Ok(n) = reader.read_line(&mut line_buf) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let mut trimmed = line_buf.trim();
+                if trimmed.is_empty() || trimmed == "[" || trimmed == "]" {
+                    continue;
+                }
+                if let Some(stripped) = trimmed.strip_suffix(',') {
+                    trimmed = stripped.trim();
+                }
+                if !trimmed.starts_with('{') {
+                    continue;
+                }
 
-        if let Some(lim) = cfg.limit {
-            if kept_entities >= lim {
-                break;
-            }
-        }
-        kept_entities += 1;
-
-        let sitelink_count = entity
-            .get("sitelinks")
-            .and_then(|s| s.as_object())
-            .map(|m| m.len() as i64)
-            .unwrap_or(1);
-
-        let label = entity
-            .get("labels")
-            .and_then(|l| l.get("en"))
-            .and_then(|e| e.get("value"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(enwiki_title)
-            .to_string();
-
-        let description = entity
-            .get("descriptions")
-            .and_then(|d| d.get("en"))
-            .and_then(|e| e.get("value"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_string();
-
-        let aliases: Vec<String> = entity
-            .get("aliases")
-            .and_then(|a| a.get("en"))
-            .and_then(|arr| arr.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|it| it.get("value").and_then(|v| v.as_str()))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let claims = entity.get("claims").unwrap_or(&Value::Null);
-        let p31_qids = extract_entity_id_claims(claims, "P31");
-        let node_type = map_p31_to_node_type(&p31_qids);
-        let entity_id = format!("wikidata:{qid}");
-        let bucket_key = format!("bucket_{:04}", q_num % 1024);
-        let bucket_title = format!("Wikidata {bucket_key}");
-
-        let mut node_props: Vec<(String, Item)> = vec![
-            ("qid".to_string(), qid.to_string().fit()),
-            ("wikipedia_title".to_string(), enwiki_title.to_string().fit()),
-            ("sitelink_count".to_string(), Item::Int(sitelink_count)),
-        ];
-        if !description.is_empty() {
-            node_props.push(("description".to_string(), description.clone().fit()));
-        }
-        if !aliases.is_empty() {
-            let alias_items: Vec<Item> = aliases.iter().map(|s| s.clone().fit()).collect();
-            node_props.push(("aliases".to_string(), List::derive_iter(alias_items).fit()));
-        }
-        if let Some(ref abs_db) = abstracts_db {
-            if let Some(abs_txt) = abs_db.lookup(enwiki_title) {
-                node_props.push(("abstract_text".to_string(), abs_txt.fit()));
-            }
-        }
-        if let Some(bdate) = extract_time_claim(claims, "P569") {
-            node_props.push(("birth_date".to_string(), bdate.fit()));
-        }
-        if let Some(ddate) = extract_time_claim(claims, "P570") {
-            node_props.push(("death_date".to_string(), ddate.fit()));
-        }
-        if let Some(pdate) = extract_time_claim(claims, "P577") {
-            node_props.push(("publication_date".to_string(), pdate.fit()));
-        }
-
-        let pg_ebooks = extract_string_claims(claims, "P2034");
-        if let Some(first_ebook) = pg_ebooks.first() {
-            node_props.push(("gutenberg_ebook_id".to_string(), first_ebook.clone().fit()));
-        }
-        let pg_authors = extract_string_claims(claims, "P1938");
-        if let Some(first_author) = pg_authors.first() {
-            node_props.push(("gutenberg_author_id".to_string(), first_author.clone().fit()));
-        }
-        let isbns = extract_string_claims(claims, "P212");
-        if let Some(first_isbn) = isbns.first() {
-            node_props.push(("isbn_13".to_string(), first_isbn.clone().fit()));
-        }
-
-        publisher.upsert_node_if_changed(
-            &bucket_key,
-            "entity_bucket",
-            &bucket_title,
-            &entity_id,
-            node_type,
-            &label,
-            node_props,
-        )?;
-
-        if let Some(claims_obj) = claims.as_object() {
-            let mut emitted_edges: HashSet<(String, String)> = HashSet::new();
-            for (prop, _arr) in claims_obj {
-                let Some(rel) = map_claim_property_to_relation(prop.as_str()) else {
+                let Ok(entity) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
-                for target_qid in extract_entity_id_claims(claims, prop.as_str()) {
-                    let dst = format!("wikidata:{target_qid}");
-                    if emitted_edges.insert((rel.to_string(), dst.clone())) {
-                        publisher.upsert_edge_if_changed(
-                            &bucket_key,
-                            "entity_bucket",
-                            &bucket_title,
-                            &entity_id,
-                            rel,
-                            &dst,
-                            vec![("property".to_string(), prop.clone().fit())],
-                        )?;
+                if entity.get("type").and_then(|v| v.as_str()) != Some("item") {
+                    continue;
+                }
+                let Some(qid) = entity.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(q_num) = parse_qid_num(qid) else {
+                    continue;
+                };
+
+                let Some(enwiki_title) = entity
+                    .get("sitelinks")
+                    .and_then(|s| s.get("enwiki"))
+                    .and_then(|ew| ew.get("title"))
+                    .and_then(|t| t.as_str())
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                else {
+                    continue;
+                };
+
+                if let Some(lim) = limit {
+                    if kept_entities >= lim {
+                        break;
                     }
                 }
-            }
-        }
+                kept_entities += 1;
 
-        for pg_id in pg_ebooks {
-            let dst = format!("pg:ebook:{pg_id}");
-            publisher.upsert_edge_if_changed(
-                &bucket_key,
-                "entity_bucket",
-                &bucket_title,
-                &entity_id,
-                "same_entity_as",
-                &dst,
-                vec![("property".to_string(), "P2034".to_string().fit())],
-            )?;
-        }
-        for pg_aid in pg_authors {
-            let dst = format!("pg:author:{pg_aid}");
-            publisher.upsert_edge_if_changed(
-                &bucket_key,
-                "entity_bucket",
-                &bucket_title,
-                &entity_id,
-                "same_entity_as",
-                &dst,
-                vec![("property".to_string(), "P1938".to_string().fit())],
-            )?;
-        }
+                let sitelink_count = entity
+                    .get("sitelinks")
+                    .and_then(|s| s.as_object())
+                    .map(|m| m.len() as i64)
+                    .unwrap_or(1);
 
-        // Index tokens into up to 8 uniform 2-char FNV-1a prefix shards
-        let mut prefix_keys: BTreeSet<String> = BTreeSet::new();
-        for tok in normalize_wikidata_tokens(&label) {
-            let b = tok.as_bytes();
-            prefix_keys.insert(wikidata_prefix_shard_key(&[b[0], b[1]]));
-            if prefix_keys.len() >= 8 {
-                break;
-            }
-        }
-        if prefix_keys.len() < 8 {
-            for al in &aliases {
-                for tok in normalize_wikidata_tokens(al) {
+                let label = entity
+                    .get("labels")
+                    .and_then(|l| l.get("en"))
+                    .and_then(|e| e.get("value"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(enwiki_title)
+                    .to_string();
+
+                let description = entity
+                    .get("descriptions")
+                    .and_then(|d| d.get("en"))
+                    .and_then(|e| e.get("value"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+
+                let aliases: Vec<String> = entity
+                    .get("aliases")
+                    .and_then(|a| a.get("en"))
+                    .and_then(|arr| arr.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|it| it.get("value").and_then(|v| v.as_str()))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let claims = entity.get("claims").unwrap_or(&Value::Null);
+                let p31_qids = extract_entity_id_claims(claims, "P31");
+                let node_type = map_p31_to_node_type(&p31_qids);
+                let entity_id = format!("wikidata:{qid}");
+                let bucket_key = format!("bucket_{}", q_num % (entity_buckets as u64));
+
+                let mut edge_specs: Vec<(String, String, String)> = Vec::new();
+                let mut seen_edges: HashSet<(String, String)> = HashSet::new();
+                if let Some(claims_obj) = claims.as_object() {
+                    for prop in claims_obj.keys() {
+                        let Some(rel) = map_claim_property_to_relation(prop.as_str()) else {
+                            continue;
+                        };
+                        for target_qid in extract_entity_id_claims(claims, prop.as_str()) {
+                            let dst = format!("wikidata:{target_qid}");
+                            if seen_edges.insert((rel.to_string(), dst.clone())) {
+                                edge_specs.push((rel.to_string(), dst, prop.clone()));
+                            }
+                        }
+                    }
+                }
+                let pg_ebooks = extract_string_claims(claims, "P2034");
+                let pg_authors = extract_string_claims(claims, "P1938");
+                let mut same_as_targets: Vec<String> = Vec::new();
+                for pg_id in &pg_ebooks {
+                    let dst = format!("pg:ebook:{pg_id}");
+                    same_as_targets.push(dst.clone());
+                    edge_specs.push(("same_entity_as".to_string(), dst, "P2034".to_string()));
+                }
+                for pg_aid in &pg_authors {
+                    let dst = format!("pg:author:{pg_aid}");
+                    same_as_targets.push(dst.clone());
+                    edge_specs.push(("same_entity_as".to_string(), dst, "P1938".to_string()));
+                }
+
+                let mut node_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+                    (fit!("id"), entity_id.clone().fit()),
+                    (fit!("type"), node_type.to_string().fit()),
+                    (fit!("name"), label.clone().fit()),
+                    (fit!("qid"), qid.to_string().fit()),
+                    (fit!("q_num"), Item::Int(q_num as i64)),
+                    (fit!("wikipedia_title"), enwiki_title.to_string().fit()),
+                    (fit!("sitelink_count"), Item::Int(sitelink_count)),
+                ];
+                if !description.is_empty() {
+                    node_pairs.push((fit!("description"), description.clone().fit()));
+                }
+                if !aliases.is_empty() {
+                    let alias_items: List = aliases.iter().map(|s| s.clone().fit()).collect();
+                    node_pairs.push((fit!("aliases"), alias_items.fit()));
+                }
+                if let Some(ref abs_db) = abstracts_db {
+                    if let Some(abs_txt) = abs_db.lookup(enwiki_title) {
+                        node_pairs.push((fit!("abstract_text"), abs_txt.fit()));
+                    }
+                }
+                if let Some(bdate) = extract_time_claim(claims, "P569") {
+                    node_pairs.push((fit!("birth_date"), bdate.fit()));
+                }
+                if let Some(ddate) = extract_time_claim(claims, "P570") {
+                    node_pairs.push((fit!("death_date"), ddate.fit()));
+                }
+                if let Some(pdate) = extract_time_claim(claims, "P577") {
+                    node_pairs.push((fit!("publication_date"), pdate.fit()));
+                }
+                if let Some(first_ebook) = pg_ebooks.first() {
+                    node_pairs.push((fit!("gutenberg_ebook_id"), first_ebook.clone().fit()));
+                }
+                if let Some(first_author) = pg_authors.first() {
+                    node_pairs.push((fit!("gutenberg_author_id"), first_author.clone().fit()));
+                }
+                if let Some(first_isbn) = extract_string_claims(claims, "P212").first() {
+                    node_pairs.push((fit!("isbn_13"), first_isbn.clone().fit()));
+                }
+                if !same_as_targets.is_empty() {
+                    let sa_list: List = same_as_targets.into_iter().map(|s| s.fit()).collect();
+                    node_pairs.push((fit!("same_entity_as"), sa_list.fit()));
+                }
+                if !edge_specs.is_empty() {
+                    let rel_list: List = edge_specs
+                        .iter()
+                        .map(|(r, t, _)| -> Item {
+                            assoc::Association::derive_iter([
+                                (fit!("relation"), r.clone().fit()),
+                                (fit!("target"), t.clone().fit()),
+                            ])
+                            .fit()
+                        })
+                        .collect();
+                    node_pairs.push((fit!("relations"), rel_list.fit()));
+                }
+                let node_item: Item = assoc::Association::derive_iter(node_pairs).fit();
+                if tx.send(wrap_shard_record(&bucket_key, node_item)).is_err() {
+                    return;
+                }
+
+                for (rel, dst, prop) in edge_specs {
+                    let edge_item = build_edge_record(
+                        &entity_id,
+                        &rel,
+                        &dst,
+                        vec![("property".to_string(), prop.fit())],
+                    );
+                    if tx.send(wrap_shard_record(&bucket_key, edge_item)).is_err() {
+                        return;
+                    }
+                }
+
+                let mut prefix_keys: BTreeSet<String> = BTreeSet::new();
+                for tok in normalize_tokens(&label) {
                     let b = tok.as_bytes();
-                    prefix_keys.insert(wikidata_prefix_shard_key(&[b[0], b[1]]));
+                    prefix_keys.insert(prefix_shard_key(&[b[0], b[1]], prefix_shards));
                     if prefix_keys.len() >= 8 {
                         break;
                     }
                 }
-                if prefix_keys.len() >= 8 {
-                    break;
+                if prefix_keys.len() < 8 {
+                    for al in &aliases {
+                        for tok in normalize_tokens(al) {
+                            let b = tok.as_bytes();
+                            prefix_keys.insert(prefix_shard_key(&[b[0], b[1]], prefix_shards));
+                            if prefix_keys.len() >= 8 {
+                                break;
+                            }
+                        }
+                        if prefix_keys.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+
+                let aliases_text = aliases.join(" | ");
+                for pk in prefix_keys {
+                    let idx_id = format!("wikidata:idx:{pk}:{qid}");
+                    let mut idx_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+                        (fit!("id"), idx_id.fit()),
+                        (fit!("type"), fit!("EntityIndex")),
+                        (fit!("name"), label.clone().fit()),
+                        (fit!("qid"), qid.to_string().fit()),
+                        (fit!("entity_id"), entity_id.clone().fit()),
+                        (fit!("q_num"), Item::Int(q_num as i64)),
+                        (fit!("entity_type"), node_type.to_string().fit()),
+                        (fit!("sitelink_count"), Item::Int(sitelink_count)),
+                    ];
+                    if !description.is_empty() {
+                        idx_pairs.push((fit!("description"), description.clone().fit()));
+                    }
+                    if !aliases_text.is_empty() {
+                        idx_pairs.push((fit!("aliases_text"), aliases_text.clone().fit()));
+                    }
+                    let idx_item: Item = assoc::Association::derive_iter(idx_pairs).fit();
+                    if tx.send(wrap_shard_record(&pk, idx_item)).is_err() {
+                        return;
+                    }
                 }
             }
-        }
+        })
+        .map_err(|e| format!("failed spawning wikidata reader thread: {e}"))?;
 
-        let aliases_text = aliases.join(" | ");
-        for pk in prefix_keys {
-            let idx_id = format!("wikidata:idx:{pk}:{qid}");
-            let pk_title = format!("Wikidata {pk}");
-            let mut idx_props: Vec<(String, Item)> = vec![
-                ("qid".to_string(), qid.to_string().fit()),
-                ("entity_id".to_string(), entity_id.clone().fit()),
-                ("q_num".to_string(), Item::Int(q_num as i64)),
-                ("entity_type".to_string(), node_type.to_string().fit()),
-                ("sitelink_count".to_string(), Item::Int(sitelink_count)),
-            ];
-            if !description.is_empty() {
-                idx_props.push(("description".to_string(), description.clone().fit()));
-            }
-            if !aliases_text.is_empty() {
-                idx_props.push(("aliases_text".to_string(), aliases_text.clone().fit()));
-            }
-            publisher.upsert_node_if_changed(
-                &pk,
-                "prefix_index",
-                &pk_title,
-                &idx_id,
-                "EntityIndex",
-                &label,
-                idx_props,
-            )?;
-        }
-    }
-
-    publisher.finalize_and_seal("Wikidata English Catalog", cfg.full_snapshot)
+    Ok(pipe)
 }
+
+fn axiom_wikidata_records(env: &mut kcats::types::container::environment::Environment) -> StepResult {
+    let Some(opts) = env.stack.pop_front() else {
+        axiom_record_err(env, "wikidata-records", Vec::new(), "wikidata-records requires path or options");
+        return StepResult::Done;
+    };
+    let res = parse_wikidata_config(&opts).and_then(open_wikidata_records_pipe);
+    match res {
+        Ok(pipe) => env.stack.push_front(Item::Handoff(Box::new(pipe))),
+        Err(msg) => axiom_record_err(env, "wikidata-records", vec![opts], &msg),
+    }
+    let _ = key_item_from_str;
+    StepResult::Done
+}
+
+pub static AXIOM_WIKIDATA_RECORDS: Builtin = Builtin {
+    f: &axiom_wikidata_records,
+    name: "wikidata-records",
+};
