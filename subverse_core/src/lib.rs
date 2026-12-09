@@ -1160,6 +1160,7 @@ struct WeaveInstance {
     local_input_pipe: Option<Handoff<Item>>,
     local_input_rx: Option<flume::Receiver<Item>>,
     task_handle: Option<Item>,
+    citation_prefix: Option<String>,
 }
 
 fn category_for_weave(weave_id: &str, kind: WeaveKind) -> WeaveCategory {
@@ -1298,6 +1299,7 @@ struct SessionInner {
     saved_relays: Vec<String>,
     history: Vec<HistoryEntry>,
     handles: HashMap<String, Item>,
+    citation_misses: HashSet<String>,
     next_handle_seq: u64,
     next_msg_seq: u64,
     category_defaults: HashMap<WeaveCategory, String>,
@@ -3796,6 +3798,7 @@ fn build_weave_spec_item(
     output_caps: &[StreamWriteCap],
     program_item: Option<&Item>,
     explicit_notify_policy: Option<&str>,
+    citation_prefix: Option<&str>,
 ) -> Item {
     let inputs_list: List = input_caps.iter().map(StreamReadCap::to_item).collect();
     let outputs_list: List = output_caps.iter().map(StreamWriteCap::to_write_item).collect();
@@ -3834,6 +3837,9 @@ fn build_weave_spec_item(
     if let Some(np) = explicit_notify_policy {
         pairs.push((fit!("notify_policy"), np.to_string().fit()));
     }
+    if let Some(cp) = citation_prefix {
+        pairs.push((fit!("citation-prefix"), cp.to_string().fit()));
+    }
     assoc::Association::derive_iter(pairs).fit()
 }
 
@@ -3849,6 +3855,7 @@ fn build_weave_spec_from_instance(w: &WeaveInstance) -> Item {
         &w.output_caps,
         w.program_item.as_ref(),
         w.explicit_notify_policy.as_deref(),
+        w.citation_prefix.as_deref(),
     )
 }
 
@@ -4474,6 +4481,7 @@ fn ensure_workspace_weave(guard: &mut SessionInner) {
         local_input_pipe: None,
         local_input_rx: None,
         task_handle: None,
+        citation_prefix: None,
     };
     sync_weave_notify_summary(&mut workspace, &guard.category_defaults);
     guard.weaves.insert("workspace".to_string(), workspace);
@@ -4834,6 +4842,12 @@ async fn launch_custom_weave_instance_async(
         .get("anonymous?")
         .map(mapper::item_as_bool)
         .unwrap_or(false);
+    let citation_prefix = spec
+        .get("citation-prefix")
+        .or_else(|| spec.get("citation_prefix"))
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let raw_prog = spec
         .get("program")
         .cloned()
@@ -5058,6 +5072,7 @@ async fn launch_custom_weave_instance_async(
         local_input_pipe: ui_sink_opt,
         local_input_rx: None,
         task_handle: Some(task_item),
+        citation_prefix,
     };
     Ok((instance, display_rx))
 }
@@ -5456,6 +5471,7 @@ fn apply_persisted_weave_item(
         local_input_pipe: Some(pipe),
         local_input_rx: Some(rx),
         task_handle: None,
+        citation_prefix: None,
     };
     sync_weave_notify_summary(&mut inst, &cat_defaults_copy);
     let (watchers, links): (Vec<(String, StreamReadCap, u64)>, Vec<(String, String, i64)>) = {
@@ -5823,6 +5839,7 @@ impl SubverseNode {
             saved_relays,
             history: Vec::new(),
             handles: HashMap::new(),
+            citation_misses: HashSet::new(),
             next_handle_seq: 1,
             next_msg_seq: 100,
             category_defaults,
@@ -7113,15 +7130,89 @@ impl SubverseNode {
     /// Lazily syncs a per-document sub-stream (and its embedded media sub-streams) into local `GraphStore`
     /// when a user opens a remote `Document` card.
     pub fn ensure_document_synced(&self, doc_handle_or_stream_id: String) -> bool {
-        let (peer_assoc, raw_opt) = {
-            let guard = self.inner.lock().unwrap();
-            (
-                guard.peer_assoc.clone(),
-                guard.handles.get(&doc_handle_or_stream_id).cloned(),
-            )
+        let base_key = doc_handle_or_stream_id
+            .split('#')
+            .next()
+            .unwrap_or(&doc_handle_or_stream_id)
+            .trim()
+            .to_string();
+        let (peer_assoc, raw_opt, citation_req) = {
+            let mut guard = self.inner.lock().unwrap();
+            let raw = guard
+                .handles
+                .get(&doc_handle_or_stream_id)
+                .cloned()
+                .or_else(|| {
+                    (base_key != doc_handle_or_stream_id)
+                        .then(|| guard.handles.get(&base_key).cloned())
+                        .flatten()
+                });
+            let cit = if raw.is_none() {
+                guard
+                    .weaves
+                    .values()
+                    .find_map(|w| {
+                        if w.kind != WeaveKind::Custom || !w.summary.has_local_input {
+                            return None;
+                        }
+                        let pfx = w.citation_prefix.as_deref()?;
+                        let head = base_key.get(..pfx.len())?;
+                        if !head.eq_ignore_ascii_case(pfx) {
+                            return None;
+                        }
+                        let tx = w.local_input_pipe.as_ref()?.sender.clone()?;
+                        let req_key = format!("{pfx}{}", &base_key[pfx.len()..]);
+                        Some((tx, req_key))
+                    })
+            } else {
+                None
+            };
+            if let Some((_, ref req_key)) = cit {
+                guard.citation_misses.remove(req_key);
+                guard.citation_misses.remove(&base_key);
+            }
+            (guard.peer_assoc.clone(), raw, cit)
         };
-        let target_item = raw_opt
-            .or_else(|| mapper::lookup_item_in_store(&self.db_path, &doc_handle_or_stream_id));
+        let mut target_item = raw_opt
+            .or_else(|| mapper::lookup_item_in_store(&self.db_path, &doc_handle_or_stream_id))
+            .or_else(|| {
+                (base_key != doc_handle_or_stream_id)
+                    .then(|| mapper::lookup_item_in_store(&self.db_path, &base_key))
+                    .flatten()
+            });
+        if target_item.is_none() {
+            if let Some((tx, req_key)) = citation_req {
+                let _ = tx.send(req_key.clone().fit());
+                target_item = block_on_tokio(async {
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(5000);
+                    loop {
+                        {
+                            let mut guard = self.inner.lock().unwrap();
+                            if let Some(found) = guard
+                                .handles
+                                .get(&req_key)
+                                .cloned()
+                                .or_else(|| guard.handles.get(&base_key).cloned())
+                            {
+                                if req_key != base_key {
+                                    guard.handles.insert(base_key.clone(), found.clone());
+                                }
+                                break Some(found);
+                            }
+                            if guard.citation_misses.remove(&req_key)
+                                || guard.citation_misses.remove(&base_key)
+                            {
+                                break None;
+                            }
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            break None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                });
+            }
+        }
         let Some(item) = target_item else {
             return false;
         };
@@ -8230,11 +8321,22 @@ impl SubverseNode {
         let local_ids = local_identity_list(&guard);
         let author_names = build_known_author_names(db_names, &guard);
 
+        let base_key = handle_or_id.split('#').next().unwrap_or(&handle_or_id);
         let raw = guard
             .handles
             .get(&handle_or_id)
             .cloned()
-            .or_else(|| mapper::lookup_item_in_store(&self.db_path, &handle_or_id))?;
+            .or_else(|| {
+                (base_key != handle_or_id)
+                    .then(|| guard.handles.get(base_key).cloned())
+                    .flatten()
+            })
+            .or_else(|| mapper::lookup_item_in_store(&self.db_path, &handle_or_id))
+            .or_else(|| {
+                (base_key != handle_or_id)
+                    .then(|| mapper::lookup_item_in_store(&self.db_path, base_key))
+                    .flatten()
+            })?;
 
         let target = if let Some(entries) = extract_assoc_entries(&raw) {
             let outer_type = entries
@@ -14605,6 +14707,7 @@ fn ensure_peer_weave_locked(
         local_input_pipe: Some(dm_pipe),
         local_input_rx: Some(dm_rx),
         task_handle: None,
+        citation_prefix: None,
     };
     sync_weave_notify_summary(&mut inst, &guard.category_defaults);
     let (watchers, pending_links): (Vec<(String, StreamReadCap, u64)>, Vec<(String, String, i64)>) = {
@@ -14760,6 +14863,7 @@ fn ensure_group_weave_locked(
         local_input_pipe: Some(pipe.clone()),
         local_input_rx: Some(rx),
         task_handle: None,
+        citation_prefix: None,
     };
     sync_weave_notify_summary(&mut inst, &guard.category_defaults);
     let watchers: Vec<(String, StreamReadCap, u64)> =
@@ -14854,6 +14958,27 @@ fn spawn_weave_display_pump(
             let Some(node) = weak_node.upgrade() else {
                 return;
             };
+            if let Some(entries) = extract_assoc_entries(&item) {
+                if entries
+                    .get("type")
+                    .and_then(item_as_str)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("CitationNotFound"))
+                {
+                    let mut g = node.inner.lock().unwrap();
+                    if !g.weaves.contains_key(&weave_id) {
+                        return;
+                    }
+                    if let Some(req_id) = entries
+                        .get("requested_id")
+                        .and_then(item_as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        g.citation_misses.insert(req_id);
+                    }
+                    continue;
+                }
+            }
             let cur_seq = display_seq;
             display_seq = display_seq.saturating_add(1);
             let preview_str = preview_summary_for_item(&node.db_path, &item);
@@ -14864,6 +14989,18 @@ fn spawn_weave_display_pump(
                 .unwrap_or_else(now_epoch_ms);
             let has_stream_inputs = {
                 let mut g = node.inner.lock().unwrap();
+                if let Some(entries) = extract_assoc_entries(&item) {
+                    for key_field in ["id", "requested_id"] {
+                        if let Some(key_val) = entries
+                            .get(key_field)
+                            .and_then(item_as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                        {
+                            g.handles.insert(key_val, item.clone());
+                        }
+                    }
+                }
                 g.next_msg_seq += 1;
                 let rec_id = format!("wv_{}", g.next_msg_seq);
                 if let Some(w) = g.weaves.get_mut(&weave_id) {

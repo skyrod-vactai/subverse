@@ -2,6 +2,10 @@
                     [doc "Opens a bounded streaming reader pipe emitting [[shard ...] [record ...]] associations from a Wikidata .json.bz2 / .json.gz / .json dump (and optional enwiki abstracts XML)."]]]
   [gutenberg-records [[spec [[[item opts]] [pipe]]]
                      [doc "Opens a bounded streaming reader pipe emitting [[shard ...] [record ...] ...] associations from a Project Gutenberg RDF archive/directory (and optional EPUB mirror)."]]]
+ [wikipedia-prepare [[spec [[[item opts]] [association]]]
+                     [doc "Prepares a MediaWiki XML/multistream dump into 64-KiB CAS blob packs and streams title-sharded bucket/prefix descriptors."]]]
+ [wikipedia-cleanup [[spec [[[string work-dir]] [boolean]]]
+                     [doc "Removes a temporary subverse_wiki_work_* build directory after CAS blob ingestion."]]]
   [open-shard-stream [[spec [[[string shard] [sized opts]] [pipe]]]
                       [doc "Idempotently opens or resumes a single unencrypted batched shard stream for (opts, shard)."]
                       [definition [[[title-prefix stream-prefix] [["dataset" or] 🪄 under or pair] 🤹 •🗑️ [1️⃣ 2️⃣] #️⃣⛏️] 🪄
@@ -298,4 +302,303 @@
                  👥 [seal-dataset-catalog] 🪄
                  🔀 [catalog-cap] 🔀 assign
                  gutenberg-weave
-                 👥 public-stream 🔀 📮 🗑️]]]]]
+                 👥 public-stream 🔀 📮 🗑️]]]]
+  [ensure-catalog-stream
+   [[spec [[[item opts]] [pipe]]]
+    [doc "Idempotently opens or resumes the unencrypted batched catalog stream for dataset opts."]
+    [definition [[string?] 🛡️ [🗑️ [[dataset 1️⃣] [stream-prefix 1️⃣]] 🎒 association] when ▶️
+                 [stream-prefix dataset catalog-key] [[or "dataset" or ":catalog" 🔗] 🪄 🔀 or] 🤹
+                 [[stream-prefix dataset title-prefix catalog-title]
+                  [[[or "dataset" or] 🪄 🔀 or " Catalog" 🔗] 🪄 🔀 or] 🤹 •🗑️] 🪄
+                 [[key 1️⃣] [title 2️⃣] [encrypted 🔳] [batch-size 256] [skip-unchanged ✅] [share ✅]] 🎒
+                 ensure-stream]]]]
+  [serve-dataset
+   [[spec [[[item opts]] [item]]]
+    [doc "Idempotently resumes and re-shares all shard streams, CAS blob packs, and catalog stream for an already-ingested dataset; returns catalog stream-cap or 🔳."]
+    [definition [[string?] 🛡️ [🗑️ [[dataset 1️⃣] [stream-prefix 1️⃣]] 🎒 association] when ▶️
+                 [dataset] ["dataset" or] 🤹
+                 👥 [[s? DatasetShard [[dataset 1️⃣]]]] 🎒 [s?] graph-query
+                 [📏 zero?] 🛡️
+                 [🗑️ 🗑️ 🗑️ 🗑️ 🔳]
+                 [•🔀 [•👥 [s shard_key] 🔍 open-shard-stream 🗑️] 🪜 ▶️
+                  🔀 [[p? WikiBlobPack [[dataset 1️⃣]]]] 🎒 [p?] graph-query
+                  [local-peer 🔀 [p blob_ref] 🔍 blob-share 🗑️] 🪜 ▶️
+                  public-stream 🗑️
+                  ensure-catalog-stream 🔳 📮 stream-cap]
+                 ⚖️ ▶️]]]]
+  [wikipedia-weave
+   [[spec [[[item opts]] [association]]]
+    [doc "Builds a self-contained interactive English Wikipedia [type Weave] association with [citation-prefix \"wiki:\"]."]
+    [definition [[[pubkey] 🔍] 🛡️ [🗑️ [[catalog-cap 1️⃣]] 🎒 association] when ▶️
+                 [catalog-cap] [] 🤹
+                 [[stream-prefix dataset] [or "wikipedia" or] 🤹] 🪄
+                 [[title_shards title-shards] [or 256 or] 🤹] •🪄
+                 [[exact_buckets exact-buckets] [or 65536 or] 🤹] ••🪄
+                 [[cat-cap [1️⃣ association]] [ds-name [2️⃣]] [num-shards [3️⃣]] [num-buckets [4️⃣]]] 🎒
+                 [[[str-or-empty
+                    [[string?] 🛡️ [🗑️] [🗑️ ""] ⚖️ ▶️]]
+                   [norm-query
+                    [[string?] 🛡️
+                     [🗑️]
+                     [[[text content query] [or or "" or] 🤹 •🗑️] [🗑️ 🗑️ ""] 🩹 ▶️
+                      [string?] 🛡️ [🗑️] [🗑️ ""] ⚖️ ▶️]
+                     ⚖️ ▶️]]
+                   [hex-nib
+                    [[[[48 58 between?] [🗑️ 48 -]]
+                      [[65 71 between?] [🗑️ 55 -]]
+                      [[97 103 between?] [🗑️ 87 -]]
+                      [[✅] [🗑️ 🗑️ -1]]]
+                     decide]]
+                   [ascii-lower
+                    ["" 🔀 [number [65 91 between?] 🛡️ [🗑️ 32 +] when ▶️ character 📮] 🪜 ▶️]]
+                   [trim-spaces
+                    [[[📏 positive?] 🛡️ [🗑️ 0 1 slice " " =] [🔳] ⚖️ ▶️] 🛡️
+                     [🗑️ 1 0 slice] ⏳ ▶️
+                     [[📏 positive?] 🛡️ [🗑️ -1 0 slice " " =] [🔳] ⚖️ ▶️] 🛡️
+                     [🗑️ 0 -1 slice] ⏳ ▶️]]
+                   [strip-hash
+                    ["" 🔀
+                     [[📏 positive?] 🛡️ [🗑️ 0 1 slice "#" = ☯️] [🔳] ⚖️ ▶️] 🛡️
+                     [🗑️ 📤 🔀 [📮] 🪄] ⏳ ▶️
+                     🗑️]]
+                   [tokenize
+                    [🔳 "" 🛟
+                     [number
+                      [[[65 91 between?] [🗑️ 32 + character 📮]]
+                       [[97 123 between?] [🗑️ character 📮]]
+                       [[48 58 between?] [🗑️ character 📮]]
+                       [[✅] [🗑️ 🗑️ [📏 2 >=] 🛡️ [🗑️ 📮 ""] [🗑️ ""] ⚖️ ▶️]]]
+                      decide]
+                     🪜 ▶️
+                     [📏 2 >=] 🛡️ [🗑️ 📮] [🗑️] ⚖️ ▶️]]
+                   [pfx-3
+                    [[📏 3 >] 🛡️ [🗑️ 0 3 slice] when ▶️]]
+                   [first-alnum
+                    ["" 🔀
+                     [number
+                      [[[[[97 123 between?] [48 58 between?]] [▶️] •🛡️ 📣 ▶️]
+                        [🗑️ character 📮]]
+                       [[✅] [🗑️ 🗑️]]]
+                      decide]
+                     🪜 ▶️
+                     [📏 positive?] 🛡️ [🗑️ 0 1 slice 🎁] [🗑️ 🔳] ⚖️ ▶️]]
+                   [all-tokens-match?
+                    [[1️⃣ 🔀 contains?] 🎒 💯 ▶️]]
+                   [encode-wiki-id
+                    ["wiki:" 🔀
+                     [number
+                      [[[32 =] [🗑️ 🗑️ \_ 📮]]
+                       [[40 =] [🗑️ 🗑️ "%28" 🔗]]
+                       [[41 =] [🗑️ 🗑️ "%29" 🔗]]
+                       [[37 =] [🗑️ 🗑️ "%25" 🔗]]
+                       [[✅] [🗑️ character 📮]]]
+                      decide]
+                     🪜 ▶️]]
+                   [sync-cap
+                    [[[[id] 🔍 stream-info [readable-seq] 🔍 positive?] [🔳] 🩹 ▶️] 🛡️
+                     [🗑️ 🗑️]
+                     [[local-peer 🔀 stream-sync 🗑️] [🗑️ 🗑️] 🩹 ▶️]
+                     ⚖️ ▶️]]]
+                  [[[pct-decode
+                     [["" encode 🔀 encode
+                       [📏 positive?] 🛡️
+                       [🗑️ 📤
+                        [37 =] 🛡️
+                        [🗑️ 🗑️ [📏 2 >=] 🛡️
+                         [🗑️ 👥 📤 hex-nib 🔀 📤 hex-nib •🔀
+                          [[0 >=] both?] 🛡️
+                          [🗑️ [16 *] 🪄 + ••🗑️ 🔀 [📮] 🪄]
+                          [🗑️ 🗑️ 🗑️ [37 📮] 🪄]
+                          ⚖️ ▶️]
+                         [[37 📮] 🪄]
+                         ⚖️ ▶️]
+                        [🔀 [📮] 🪄]
+                        ⚖️ ▶️]
+                       ⏳ ▶️
+                       🗑️ string]
+                      [🗑️] 🩹 ▶️]]
+                    [strip-wiki-prefix
+                     [trim-spaces
+                      [[📏 9 >=] 🛡️ [🗑️ 0 9 slice ascii-lower "subverse:" =] [🔳] ⚖️ ▶️] 🛡️
+                      [🗑️ 9 0 slice trim-spaces] when ▶️
+                      [[📏 5 >=] 🛡️ [🗑️ 0 5 slice ascii-lower "wiki:" =] [🔳] ⚖️ ▶️] 🛡️
+                      [🗑️ 5 0 slice ✅] [🔳] ⚖️ ▶️]]
+                    [ensure-catalog
+                     [[ds-name [[s? DatasetShard [[dataset 1️⃣]]] [limit 1]] 🎒 [s?] graph-query 📏 zero?] 🛡️
+                      [🗑️ [local-peer cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️]
+                      when ▶️]]
+                    [lookup-shard-cap
+                     [ds-name 🔀 [[s? DatasetShard [[dataset 2️⃣] [shard_key 1️⃣]]] [limit 1]] 🎒 [s?] graph-query]]
+                    [exact-bucket-num
+                     [encode hash 👥 [0] 🔍 256 * 🔀 [1] 🔍 + num-buckets mod]]
+                    [search-pfx-shard
+                     [encode hash [0] 🔍 num-shards mod]]]
+                   [[[norm-wiki-title
+                      [strip-wiki-prefix 🗑️ strip-hash pct-decode
+                       "" ✅ 🛟
+                       [number
+                        [[[[95 32 9 10 13] 🔀 contains?]
+                          [🗑️ 🗑️ 🔳 [\  📮 ✅] ↔️]]
+                         [[65 91 between?]
+                          [🗑️ •🗑️ 32 + character 📮 🔳]]
+                         [[✅]
+                          [🗑️ •🗑️ character 📮 🔳]]]
+                        decide]
+                       🪜 ▶️
+                       🗑️ trim-spaces]]
+                     [sync-shard
+                      [👥 lookup-shard-cap
+                       [📏 zero?] 🛡️
+                       [🗑️ 🗑️ [local-peer cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️ lookup-shard-cap]
+                       [•🗑️]
+                       ⚖️ ▶️
+                       [📏 positive?] 🛡️
+                       [🗑️ first [s shard_cap] 🔍 sync-cap]
+                       [🗑️]
+                       ⚖️ ▶️]]
+                     [lookup-pack-ref
+                      [ensure-catalog
+                       ds-name 🔀 [[p? WikiBlobPack [[dataset 2️⃣] [pack_key 1️⃣]]] [limit 1]] 🎒 [p?] graph-query
+                       [📏 positive?] 🛡️
+                       [🗑️ first [p blob_ref] 🔍]
+                       [🗑️ 🔳]
+                       ⚖️ ▶️]]]
+                    [[[slice-pack
+                       [🛟 lookup-pack-ref
+                        [[⚓ pair local-peer ⚓ 🍫 blob-slice] [🗑️ 🗑️ 🗑️ 🗑️ 🗑️ 🔳] 🩹 ▶️]
+                        [🗑️ 🗑️ 🔳]
+                        ↔️]]]
+                     [[[slice-json
+                        [slice-pack [[string decodejson] [🗑️ 🗑️ 🔳] 🩹 ▶️] [🔳] ↔️]]
+                       [slice-str
+                        [slice-pack [[string] [🗑️ 🗑️ ""] 🩹 ▶️] [""] ↔️]]]
+                      [[[exact-lookup-once
+                         [👥 exact-bucket-num
+                          👥 num-shards mod string "title_" 🔀 🔗 sync-shard
+                          string "wiki:exact:" 🔀 🔗
+                          [[b? WikiExactBucket [[id 1️⃣]]] [limit 1]] 🎒 [b?] graph-query
+                          [📏 positive?] 🛡️
+                          [🗑️ first [b] 🔍 [len offset pack_key] [triplet] 🤹 •🗑️ 🍫
+                           slice-json [🔀 🎁 🔍] [🗑️ 🔳] ↔️]
+                          [🗑️ 🗑️ 🔳]
+                          ⚖️ ▶️]]
+                        [fetch-pfx-entries
+                         [👥 search-pfx-shard string "title_" 🔀 🔗 sync-shard
+                          "wiki:pfx:" 🔀 🔗
+                          [[idx? WikiSearchPrefix [[id 1️⃣]]] [limit 1]] 🎒 [idx?] graph-query
+                          [📏 positive?] 🛡️
+                          [🗑️ first [idx] 🔍 [len offset pack_key] [triplet] 🤹 •🗑️ 🍫
+                           slice-json [list?] 🛡️ [🗑️] [🗑️ 🔳] ⚖️ ▶️]
+                          [🗑️ 🔳]
+                          ⚖️ ▶️]]
+                        [fetch-article-doc
+                         [["t" "s" "m"] [[1 or] •🪄 [str-or-empty] 🪄 triplet] 🤹
+                          🔀 ["l" "o" "p"] [[string "pack:" 🔀 🔗] •🪄 triplet] 🤹 •🗑️
+                          🍫 slice-str
+                          🔀 🍫 👥 encode-wiki-id
+                          [[id 1️⃣] [type Document] [title 2️⃣] [name 2️⃣] [summary 3️⃣]
+                           [author_name "Wikipedia"] [reading_time_mins 4️⃣] [body 5️⃣]]
+                          🎒 association
+                          🔀 [[requested_id] 🔀 assign] [] ↔️]]]
+                       [[[resolve-exact-title
+                          [🔳 🔀
+                           [[exact-lookup-once
+                             [👥 ["r"] 🔍 [•🗑️ norm-wiki-title] [•🗑️ 🔳] ↔️]
+                             [🔳] ↔️]
+                            [🔳] ↔️]
+                           4 times ▶️ 🗑️]]]
+                        [[[search-wikipedia
+                           [norm-query trim-spaces
+                            [📏 zero?] 🛡️
+                            [🗑️ 🗑️ 🔳]
+                            [strip-wiki-prefix
+                             [🗑️ 👥 strip-hash "wiki:" 🔀 🔗
+                              🔀 norm-wiki-title resolve-exact-title
+                              [fetch-article-doc 🎁]
+                              [[[type CitationNotFound] [requested_id 1️⃣]] 🎒 association 🎁]
+                              ↔️]
+                             [👥 norm-wiki-title resolve-exact-title
+                              [ascii-lower] 🪄
+                              over tokenize
+                              [📏 positive?] 🛡️
+                              [🗑️ 👥 [📏] sort last pfx-3 🎁]
+                              [🗑️ over first-alnum 🔳 🔀]
+                              ⚖️ ▶️
+                              [fetch-pfx-entries] 🚜🔗 ▶️
+                              [over 📏 positive?] 🛡️
+                              [🗑️ 🔀 [["k"] 🔍 str-or-empty 1️⃣ 🔀 all-tokens-match?] 🎒 🧲 ▶️]
+                              [•🗑️]
+                              ⚖️ ▶️
+                              🛟
+                              [["t"] 🔍 str-or-empty ascii-lower 1️⃣ =] 🎒
+                              over over [🧲 ▶️] •🪄 🎭 🧲 ▶️ 🔗
+                              🔀
+                              [👥 ["t"] 🔍 str-or-empty
+                               [1️⃣ 🔀 ["t"] 🔍 str-or-empty = ☯️] 🎒
+                               •🔀 🧲 ▶️ [🎁] 🪄 🔗]
+                              [] ↔️
+                              [📏 5 >] 🛡️ [🗑️ 0 5 slice] when ▶️
+                              [🔳 🔀 fetch-article-doc] 🚜 ▶️]
+                             ↔️]
+                            ⚖️ ▶️]]]
+                         [ensure-catalog
+                          👥 [display] 🔍 🔀 [local-input] 🔍
+                          [📤] [search-wikipedia 🔀 [[•👥 📮 🗑️] 🪜 ▶️] 🪄] ⏳ ▶️
+                          🗑️ 🗑️] let ▶️] let ▶️] let ▶️] let ▶️] let ▶️] let ▶️] let ▶️] let ▶️]
+                 pair [let ▶️] 🔗
+                 [[catalog-cap icon title id]
+                  [["weave_wikipedia" or] 🪄 ["Wikipedia" or] •🪄 ["📖" or] ••🪄
+                   [[id 4️⃣] [type Weave] [name 3️⃣] [title 3️⃣] [icon 2️⃣]
+                    [local-input? ✅] [citation-prefix "wiki:"] [inputs [1️⃣]]] 🎒 association]
+                  🤹 •🗑️] 🪄
+                 [program] 🔀 assign]]]]
+  [publish-wikipedia
+   [[spec [[[item opts]] [association]]]
+    [doc "Prepares or resumes an English Wikipedia dump into sharded title substreams + 64-KiB CAS blob packs, seals its catalog, builds the interactive Wikipedia Weave, and appends it to public-stream."]
+    [definition [[string?] 🛡️ [🗑️ [[path 1️⃣]] 🎒 association] when ▶️
+                 [[dataset "wikipedia"] [stream-prefix "wikipedia"] [title-prefix "Wikipedia"]
+                  [id "weave_wikipedia"] [title "Wikipedia"] [icon "📖"]] association 🔀 🔗
+                 [[rebuild] 🔍] 🛡️
+                 [🗑️ 🔳]
+                 [👥 serve-dataset]
+                 ⚖️ ▶️
+                 [[catalog-cap] 🔀 assign
+                  [dataset] ["wikipedia" or] 🤹
+                  [[m? WikiDatasetMeta [[dataset 1️⃣]]] [limit 1]] 🎒 [m?] graph-query
+                  [📏 positive?] 🛡️
+                  [🗑️ first [m] 🔍 [exact_buckets title_shards] [pair] 🤹 •🗑️ 🍫
+                   •🔀 [exact_buckets] 🔀 assign 🔀 [title_shards] 🔀 assign]
+                  [🗑️]
+                  ⚖️ ▶️
+                  wikipedia-weave
+                  👥 public-stream 🔀 📮 🗑️]
+                 [👥 wikipedia-prepare
+                  👥 [title_shards] 🔍 •🔀 [title_shards] 🔀 assign 🔀
+                  👥 [exact_buckets] 🔍 •🔀 [exact_buckets] 🔀 assign
+                  under [dataset] 🔍
+                  over [packs] 🔍
+                  [[key filename mime_type path]
+                   [[[[encrypted 🔳] [chunk-size 65536] [mime-type 2️⃣] [filename 1️⃣]] 🎒
+                     blob-put
+                     👥 local-peer 🔀 blob-share 🗑️] 🪄
+                    👥 "wiki:pack:" 🔀 🔗
+                    [[id 1️⃣] [type WikiBlobPack] [name 2️⃣] [dataset 5️⃣] [pack_key 2️⃣] [blob_ref 3️⃣]] 🎒 association]
+                   🤹]
+                  🚜 ▶️
+                  •🗑️
+                  [👥 [work_dir] 🔍 wikipedia-cleanup 🗑️ [records] 🔍] 🪄
+                  •🔀
+                  over [dataset title_shards exact_buckets]
+                  [👥 "wiki:meta:" 🔀 🔗
+                   [[id 1️⃣] [type WikiDatasetMeta] [name 2️⃣] [dataset 2️⃣] [title_shards 3️⃣] [exact_buckets 4️⃣]] 🎒 association]
+                  🤹 •🗑️
+                  📮
+                  over ensure-catalog-stream 🔀
+                  [📮] 🪜 ▶️
+                  🔳 📮 🗑️
+                  👥 [ingest-dataset-records] 🪄
+                  👥 [seal-dataset-catalog] 🪄
+                  🔀 [catalog-cap] 🔀 assign
+                  wikipedia-weave
+                  👥 public-stream 🔀 📮 🗑️]
+                 ↔️]]]]]

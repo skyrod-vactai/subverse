@@ -1,11 +1,17 @@
 pub mod gutenberg;
 pub mod wikidata;
+pub mod wikipedia;
 
 pub use gutenberg::{
     open_gutenberg_records_pipe, parse_gutenberg_config, GutenbergConfig, AXIOM_GUTENBERG_RECORDS,
 };
 pub use wikidata::{
     open_wikidata_records_pipe, parse_wikidata_config, WikidataConfig, AXIOM_WIKIDATA_RECORDS,
+};
+pub use wikipedia::{
+    convert_wiki_page, encode_wiki_link_target, exact_bucket_for_norm, normalize_wiki_title,
+    parse_wikipedia_config, prepare_wikipedia_dataset, search_shard_for_prefix, WikipediaConfig,
+    AXIOM_WIKIPEDIA_CLEANUP, AXIOM_WIKIPEDIA_PREPARE,
 };
 
 use kcats::axiom::Builtin;
@@ -26,6 +32,8 @@ pub const CONNECTORS_MODULE_SRC: &str = include_str!("connectors.kcats");
 pub static CONNECTORS_AXIOMS: &[(&'static str, &'static Builtin)] = &[
     ("wikidata-records", &wikidata::AXIOM_WIKIDATA_RECORDS),
     ("gutenberg-records", &gutenberg::AXIOM_GUTENBERG_RECORDS),
+    ("wikipedia-prepare", &wikipedia::AXIOM_WIKIPEDIA_PREPARE),
+    ("wikipedia-cleanup", &wikipedia::AXIOM_WIKIPEDIA_CLEANUP),
 ];
 
 /// Registers `wikidata-records`, `gutenberg-records`, and the `connectors.kcats` publishing

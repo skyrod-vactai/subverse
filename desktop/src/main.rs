@@ -446,6 +446,7 @@ enum Message {
     DocComposerTogglePreview,
     SaveDocumentToStack,
     CloseDocReader,
+    DocReaderBack,
     CloseRelationsModal,
     SelectResponseTarget(usize),
     ResponseDraftChanged(String),
@@ -508,6 +509,7 @@ struct DocReaderState {
     item_handle: Option<String>,
     tree: UiTree,
     relations: ItemRelationsView,
+    history: Vec<(Option<String>, String)>,
 }
 
 struct RelationsModalState {
@@ -949,6 +951,27 @@ impl SubverseDesktop {
     }
 
     fn open_document_reader(&mut self, item_handle: Option<String>, doc_id: String) {
+        let next_base = doc_id.split('#').next().unwrap_or(&doc_id);
+        let history = self
+            .doc_reader
+            .as_ref()
+            .map(|dr| {
+                let mut h = dr.history.clone();
+                if dr.doc_id != next_base {
+                    h.push((dr.item_handle.clone(), dr.doc_id.clone()));
+                }
+                h
+            })
+            .unwrap_or_default();
+        self.open_document_reader_with_history(item_handle, next_base.to_string(), history);
+    }
+
+    fn open_document_reader_with_history(
+        &mut self,
+        item_handle: Option<String>,
+        doc_id: String,
+        history: Vec<(Option<String>, String)>,
+    ) {
         let lookup = item_handle.clone().unwrap_or_else(|| doc_id.clone());
         let _ = self.node.ensure_document_synced(lookup.clone());
         let tree_opt = self
@@ -970,6 +993,7 @@ impl SubverseDesktop {
                 item_handle,
                 tree,
                 relations,
+                history,
             });
         } else {
             self.last_error = Some(format!("Could not open document '{doc_id}'."));
@@ -1804,22 +1828,78 @@ impl SubverseDesktop {
                     target_id,
                     item_handle,
                 } => {
-                    let key = item_handle.clone().unwrap_or_else(|| target_id.clone());
+                    let (base_id, frag_opt) = match target_id.split_once('#') {
+                        Some((b, f)) if !f.trim().is_empty() => {
+                            (b.to_string(), Some(f.trim().to_string()))
+                        }
+                        Some((b, _)) => (b.to_string(), None),
+                        None => (target_id.clone(), None),
+                    };
+                    let key = item_handle.clone().unwrap_or_else(|| base_id.clone());
                     let _ = self.node.ensure_document_synced(key.clone());
                     let tree_opt = self
                         .node
                         .inspect_item_by_handle_or_id(key)
-                        .or_else(|| self.node.inspect_item_by_handle_or_id(target_id.clone()));
+                        .or_else(|| self.node.inspect_item_by_handle_or_id(base_id.clone()));
                     if let Some(ref tree) = tree_opt {
-                        if matches!(
-                            tree.nodes.get(tree.root as usize).map(|n| &n.kind),
-                            Some(UiKind::Document { .. })
-                        ) {
-                            self.open_document_reader(item_handle, target_id);
+                        if let Some(UiKind::Document { ref anchors, .. }) =
+                            tree.nodes.get(tree.root as usize).map(|n| &n.kind)
+                        {
+                            let target_block_idx = frag_opt.as_deref().and_then(|frag| {
+                                subverse_core::markdown_doc::resolve_md_anchor(anchors, frag)
+                            });
+                            self.open_document_reader(item_handle, base_id);
+                            if let (Some(anchor), Some(opened)) =
+                                (frag_opt, self.doc_reader.as_ref())
+                            {
+                                if let Some(block_idx) = target_block_idx {
+                                    let scroll_id = DocScope::Reader.scrollable_id();
+                                    let widget_id = md_anchor_container_id(
+                                        DocScope::Reader,
+                                        &opened.doc_id,
+                                        block_idx,
+                                    );
+                                    self.status_note = None;
+                                    return iced::advanced::widget::operate(
+                                        FindDocAnchorOffset::new(
+                                            scroll_id.clone().into(),
+                                            widget_id.into(),
+                                        ),
+                                    )
+                                    .then(move |offset_opt| {
+                                        if let Some(y) = offset_opt {
+                                            scrollable::scroll_to(
+                                                scroll_id.clone(),
+                                                scrollable::AbsoluteOffset { x: 0.0, y },
+                                            )
+                                        } else {
+                                            Task::none()
+                                        }
+                                    });
+                                }
+                                self.status_note = Some(format!(
+                                    "Section #{anchor} not found in document"
+                                ));
+                            } else {
+                                self.status_note = None;
+                                return scrollable::scroll_to(
+                                    DocScope::Reader.scrollable_id(),
+                                    scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+                                );
+                            }
                             return Task::none();
                         }
                     }
-                    let view = self.node.inspect_item_relations(target_id);
+                    if tree_opt.is_none()
+                        && base_id
+                            .get(..5)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("wiki:"))
+                    {
+                        self.status_note =
+                            Some(format!("Page '{base_id}' not found in dataset"));
+                        return Task::none();
+                    }
+                    let view = self.node.inspect_item_relations(base_id);
                     self.relations_modal = Some(RelationsModalState {
                         view,
                         target_tree: tree_opt,
@@ -2056,6 +2136,23 @@ impl SubverseDesktop {
 
             Message::CloseDocReader => {
                 self.doc_reader = None;
+            }
+
+            Message::DocReaderBack => {
+                if let Some(mut dr) = self.doc_reader.take() {
+                    if let Some((prev_handle, prev_doc_id)) = dr.history.pop() {
+                        self.open_document_reader_with_history(
+                            prev_handle,
+                            prev_doc_id,
+                            dr.history,
+                        );
+                        self.status_note = None;
+                        return scrollable::scroll_to(
+                            DocScope::Reader.scrollable_id(),
+                            scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+                        );
+                    }
+                }
             }
 
             Message::CloseRelationsModal => {
@@ -3191,6 +3288,15 @@ impl SubverseDesktop {
         ]
         .spacing(8)
         .align_y(Alignment::Center);
+
+        if !dr.history.is_empty() {
+            header = header.push(
+                button(text("← Back").size(12))
+                    .padding([4, 10])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(Message::DocReaderBack),
+            );
+        }
 
         let respond_handle = dr
             .item_handle
