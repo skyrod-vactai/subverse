@@ -235,6 +235,19 @@ pub enum UiKind {
         title: String,
         duration_secs: Option<u32>,
     },
+    FileAttachment {
+        file_id: String,
+        filename: String,
+        mime_type: String,
+        extension: String,
+        byte_size: u64,
+        sha256_short: String,
+        author: Option<String>,
+        reshare_allowed: bool,
+        blob_ready: bool,
+        has_key: bool,
+        open_blocked: bool,
+    },
     Location {
         lat: Option<f64>,
         lon: Option<f64>,
@@ -627,4 +640,16 @@ pub struct LinkedIdentityView {
     pub source_address: String,
     pub target_address: String,
     pub verified_at_ms: i64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ExportedFileResult {
+    pub ok: bool,
+    pub path: Option<String>,
+    pub filename: String,
+    pub mime_type: String,
+    pub byte_size: u64,
+    pub open_blocked: bool,
+    pub open_block_reason: Option<String>,
+    pub error_message: Option<String>,
 }

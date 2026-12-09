@@ -281,6 +281,7 @@ fun TypeIconBadge(typeName: String, hue: UShort) {
         "list", "collection" -> Icons.Default.DataArray
         "photo", "image" -> Icons.Default.Image
         "audio", "voice", "voicenote" -> Icons.Default.AudioFile
+        "file", "attachment", "storedfile", "rawfile" -> Icons.Default.DataArray
         "document", "documentsummary", "article", "blogpost" -> Icons.Default.Edit
         "product" -> Icons.Default.LocalOffer
         "program" -> Icons.Default.Code
@@ -339,7 +340,8 @@ fun StackWorkbenchDock(
     onStopVoiceRecording: () -> Unit = {},
     onCancelVoiceRecording: () -> Unit = {},
     onOpenDocComposer: () -> Unit = {},
-    onPickImage: () -> Unit = {}
+    onPickImage: () -> Unit = {},
+    onAttachFile: () -> Unit = {}
 ) {
     val accent = MaterialTheme.colorScheme.primary
     val onAccent = MaterialTheme.colorScheme.onPrimary
@@ -453,6 +455,11 @@ fun StackWorkbenchDock(
                                 label = "🖼️",
                                 active = false,
                                 onClick = onPickImage
+                            )
+                            DockMiniChip(
+                                label = "📎",
+                                active = false,
+                                onClick = onAttachFile
                             )
 
                             Surface(
@@ -826,6 +833,7 @@ fun StackWorkbenchDock(
                     DockMiniChip(label = "📝 New Doc", active = false, onClick = onOpenDocComposer)
                     DockMiniChip(label = "🎙️ Voice Note", active = false, onClick = onStartVoiceRecording)
                     DockMiniChip(label = "🖼️ Image", active = false, onClick = onPickImage)
+                    DockMiniChip(label = "📎 File", active = false, onClick = onAttachFile)
                 }
                 HorizontalDivider()
             }

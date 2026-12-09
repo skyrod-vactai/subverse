@@ -114,6 +114,7 @@ pub struct UiRenderCtx<'a> {
     pub audio_speed: f32,
     pub doc_scope: DocScope,
     pub expand_documents_inline: bool,
+    pub in_stack_inspector: bool,
     pub dark: bool,
 }
 
@@ -123,6 +124,8 @@ pub enum UiAction {
     RunWeaveHandle(String),
     OpenRunningWeave(String),
     OpenExternalHandle(String),
+    OpenFileFromStack(String),
+    SaveFileFromStack(String),
     DrillDown {
         kcats_expr: Option<String>,
         item_handle: Option<String>,
@@ -456,6 +459,179 @@ fn render_ui_node<'a>(
                 .padding([8, 12])
                 .width(Length::Fill)
                 .style(card_box(dark, false, 10.0))
+                .into()
+        }
+
+        UiKind::FileAttachment {
+            file_id: _,
+            filename,
+            mime_type,
+            extension,
+            byte_size,
+            sha256_short,
+            author,
+            reshare_allowed,
+            blob_ready,
+            has_key,
+            open_blocked,
+        } => {
+            let mut card_col = column![].spacing(8).width(Length::Fill);
+            if show_actions {
+                if let Some(ref parent) = node.responds_to {
+                    card_col = card_col.push(responds_to_chip(parent, dark));
+                }
+            }
+
+            let glyph = file_category_glyph(extension, mime_type);
+            let mut top_row = row![
+                text(glyph).size(18).font(EMOJI_FONT),
+                column![
+                    row![
+                        text(filename.as_str()).size(14).color(p.text_primary),
+                        container(
+                            text(mime_type.as_str())
+                                .size(10)
+                                .font(Font::MONOSPACE)
+                                .color(p.accent),
+                        )
+                        .padding([2, 6])
+                        .style(chip_box(dark, 5.0)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .wrap(),
+                    {
+                        let mut meta = vec![format_bytes(*byte_size)];
+                        if !sha256_short.is_empty() {
+                            meta.push(format!("sha:{sha256_short}"));
+                        }
+                        if let Some(a) = author {
+                            if !a.is_empty() {
+                                meta.push(a.clone());
+                            }
+                        }
+                        if *blob_ready {
+                            meta.push("✓ Local".to_string());
+                        } else if !has_key {
+                            meta.push("🔒 Key required".to_string());
+                        } else {
+                            meta.push("☁ Sync on open".to_string());
+                        }
+                        if !reshare_allowed {
+                            meta.push("🔒 Eyes-only".to_string());
+                        }
+                        text(meta.join(" · "))
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                            .color(p.text_muted)
+                    }
+                ]
+                .spacing(3),
+                horizontal_space(),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if let Some(ref h) = node.item_handle {
+                top_row = top_row.push(plus_stack_button(
+                    h,
+                    node.on_stack,
+                    node.sealed_in_tos_stream,
+                    dark,
+                ));
+            }
+            card_col = card_col.push(top_row);
+
+            if show_actions {
+                if ctx.in_stack_inspector {
+                    if let Some(ref h) = node.item_handle {
+                        let mut action_row = row![].spacing(8).align_y(Alignment::Center);
+                        if *open_blocked {
+                            action_row = action_row.push(with_tooltip(
+                                container(
+                                    text("⚠ Save only")
+                                        .size(11)
+                                        .font(Font::MONOSPACE)
+                                        .color(p.danger),
+                                )
+                                .padding([4, 9])
+                                .style(chip_box(dark, 6.0)),
+                                "Direct launch blocked for executable/script files — use Save Copy instead",
+                                dark,
+                            ));
+                        } else {
+                            let mut open_btn = button(
+                                row![
+                                    text("📂").size(12).font(EMOJI_FONT),
+                                    text("Open").size(11),
+                                ]
+                                .spacing(4)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([4, 10])
+                            .style(primary_button(dark, 6.0));
+                            if *has_key {
+                                open_btn = open_btn.on_press(UiAction::OpenFileFromStack(h.clone()));
+                            }
+                            action_row = action_row.push(with_tooltip(
+                                open_btn,
+                                if *has_key {
+                                    "Sync/decrypt read-only copy & open with system application"
+                                } else {
+                                    "Decryption key required"
+                                },
+                                dark,
+                            ));
+                        }
+
+                        let mut save_btn = button(
+                            row![
+                                text("💾").size(12).font(EMOJI_FONT),
+                                text("Save Copy").size(11),
+                            ]
+                            .spacing(4)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([4, 10])
+                        .style(subtle_button(dark, false, 6.0));
+                        if *has_key {
+                            save_btn = save_btn.on_press(UiAction::SaveFileFromStack(h.clone()));
+                        }
+                        action_row = action_row.push(with_tooltip(
+                            save_btn,
+                            if *has_key {
+                                "Export editable copy to disk"
+                            } else {
+                                "Decryption key required"
+                            },
+                            dark,
+                        ));
+                        card_col = card_col.push(action_row);
+                    }
+                } else {
+                    card_col = card_col.push(
+                        text("Push to Stack (+) to open or save")
+                            .size(11)
+                            .color(p.text_muted),
+                    );
+                }
+
+                if let Some(rel_bar) = relations_footer_row(
+                    node.item_handle.as_ref(),
+                    node.item_id.as_ref(),
+                    node.response_count,
+                    node.cited_by_count,
+                    filename.clone(),
+                    dark,
+                ) {
+                    card_col = card_col.push(rel_bar);
+                }
+            }
+
+            container(card_col)
+                .padding(10)
+                .width(Length::Fill)
+                .style(card_box(dark, highlighted, 10.0))
                 .into()
         }
 
@@ -2096,6 +2272,7 @@ fn node_summary_hint(tree: &UiTree, node: &UiNode) -> String {
         UiKind::Document { title, .. } => title.clone(),
         UiKind::Audio { title, .. } => title.clone(),
         UiKind::Image { alt, .. } => alt.clone(),
+        UiKind::FileAttachment { filename, .. } => filename.clone(),
         UiKind::Text { value, .. } => value.clone(),
         UiKind::AssociationCard {
             title,
@@ -2378,6 +2555,40 @@ fn scalar_preview(node: &UiNode) -> Option<String> {
         UiKind::Money { amount_display, .. } => Some(amount_display.clone()),
         UiKind::Timestamp { display, .. } => Some(display.clone()),
         _ => None,
+    }
+}
+
+fn file_category_glyph(ext: &str, mime: &str) -> &'static str {
+    let e = ext.to_ascii_lowercase();
+    let m = mime.to_ascii_lowercase();
+    if matches!(e.as_str(), "ods" | "xlsx" | "xls" | "csv" | "tsv")
+        || m.contains("spreadsheet")
+        || m.contains("excel")
+        || m == "text/csv"
+    {
+        "📊"
+    } else if matches!(e.as_str(), "pdf" | "odt" | "docx" | "doc" | "odp" | "pptx" | "epub" | "txt")
+        || m.contains("pdf")
+        || m.contains("wordprocessing")
+        || m.contains("presentation")
+        || m.contains("opendocument")
+    {
+        "📄"
+    } else if matches!(e.as_str(), "zip" | "tar" | "gz" | "tgz" | "7z")
+        || m.contains("zip")
+        || m.contains("tar")
+        || m.contains("gzip")
+        || m.contains("compressed")
+    {
+        "📦"
+    } else if matches!(e.as_str(), "mp4" | "m4v" | "webm" | "mkv" | "mov") || m.starts_with("video/")
+    {
+        "🎬"
+    } else if matches!(e.as_str(), "mp3" | "ogg" | "oga" | "flac" | "wav") || m.starts_with("audio/")
+    {
+        "🎵"
+    } else {
+        "📎"
     }
 }
 

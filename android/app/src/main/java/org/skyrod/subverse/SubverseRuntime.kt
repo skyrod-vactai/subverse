@@ -293,9 +293,18 @@ internal object SubverseRuntime {
         uri: Uri,
         fallbackMime: String?
     ): EvalOutcome {
+        return ingestArbitraryUri(appContext, node, uri, fallbackMime)
+    }
+
+    fun ingestArbitraryUri(
+        appContext: Context,
+        node: SubverseNode,
+        uri: Uri,
+        explicitMime: String? = null
+    ): EvalOutcome {
         val resolver = appContext.contentResolver
         val displayName = queryDisplayName(appContext, uri)
-        val mime = (resolver.getType(uri) ?: fallbackMime ?: "").lowercase()
+        val mime = (resolver.getType(uri) ?: explicitMime ?: "").lowercase()
         val lowerName = displayName.lowercase()
 
         if (mime.contains("vcard") || lowerName.endsWith(".vcf")) {
@@ -305,26 +314,24 @@ internal object SubverseRuntime {
             return node.ingestSharedVcard(vcfText)
         }
 
-        val looksLikeImage = mime.startsWith("image/") ||
-            lowerName.endsWith(".jpg") ||
-            lowerName.endsWith(".jpeg") ||
-            lowerName.endsWith(".png") ||
-            lowerName.endsWith(".webp") ||
-            lowerName.endsWith(".gif") ||
-            lowerName.endsWith(".bmp")
+        val rawBytes = resolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: throw IllegalArgumentException("Unable to read shared file: $displayName")
 
-        if (looksLikeImage) {
-            return ingestImageUri(appContext, node, uri, displayName, mime)
+        val isSvg = mime == "image/svg+xml" || lowerName.endsWith(".svg")
+        val looksLikeRasterImage = !isSvg && (
+            mime.startsWith("image/") ||
+                lowerName.endsWith(".jpg") ||
+                lowerName.endsWith(".jpeg") ||
+                lowerName.endsWith(".png") ||
+                lowerName.endsWith(".webp") ||
+                lowerName.endsWith(".gif") ||
+                lowerName.endsWith(".bmp")
+            )
+        if (looksLikeRasterImage) {
+            ingestRasterImageBytes(node, displayName, mime, rawBytes)?.let { return it }
         }
 
-        val textContent = resolver.openInputStream(uri)?.use {
-            it.bufferedReader(Charsets.UTF_8).readText()
-        } ?: throw IllegalArgumentException("Unable to read shared content")
-        return if (textContent.contains("BEGIN:VCARD", ignoreCase = true)) {
-            node.ingestSharedVcard(textContent)
-        } else {
-            node.ingestSharedText(textContent)
-        }
+        return node.ingestFileAttachment(displayName, mime, rawBytes)
     }
 
     fun ingestImageUri(
@@ -339,8 +346,18 @@ internal object SubverseRuntime {
         val mime = (explicitMime?.takeIf { it.isNotBlank() } ?: resolver.getType(uri) ?: "").lowercase()
         val rawBytes = resolver.openInputStream(uri)?.use { it.readBytes() }
             ?: throw IllegalArgumentException("Unable to read image URI")
-        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+        return ingestRasterImageBytes(node, displayName, mime, rawBytes)
             ?: throw IllegalArgumentException("Unsupported image format: $displayName")
+    }
+
+    private fun ingestRasterImageBytes(
+        node: SubverseNode,
+        displayName: String,
+        mime: String,
+        rawBytes: ByteArray
+    ): EvalOutcome? {
+        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+            ?: return null
 
         val w = decoded.width
         val h = decoded.height

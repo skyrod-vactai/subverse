@@ -2,6 +2,7 @@ package org.skyrod.subverse
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -18,6 +19,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -342,6 +345,74 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         }
                     )
                 }
+            }
+        }
+    }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                val res = runCatching { SubverseRuntime.ingestArbitraryUri(context, node, uri) }
+                withContext(Dispatchers.Main) {
+                    res.fold(
+                        onSuccess = { out ->
+                            if (out.ok) {
+                                errorBanner = null
+                                statusBanner = "Attached file onto Stack (ToS)"
+                                stackExpanded = true
+                                selectedSlot = 0
+                                refreshTick++
+                            } else {
+                                errorBanner = out.errorMessage
+                            }
+                        },
+                        onFailure = { err ->
+                            errorBanner = err.message ?: "Failed attaching selected file"
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    var pendingSaveFile by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+    val saveFileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val pending = pendingSaveFile
+        pendingSaveFile = null
+        if (pending == null || result.resultCode != Activity.RESULT_OK) {
+            return@rememberLauncherForActivityResult
+        }
+        val destUri = result.data?.data ?: return@rememberLauncherForActivityResult
+        val (handle, filename, _) = pending
+        statusBanner = "Saving copy '$filename'…"
+        scope.launch(Dispatchers.IO) {
+            val res = runCatching {
+                val exported = node.exportFileAttachment(handle, forOpen = false)
+                if (!exported.ok || exported.path == null) {
+                    throw IllegalStateException(
+                        exported.errorMessage ?: "Failed exporting '${exported.filename}'"
+                    )
+                }
+                val srcFile = File(exported.path!!)
+                context.contentResolver.openOutputStream(destUri)?.use { out ->
+                    srcFile.inputStream().use { inp -> inp.copyTo(out) }
+                } ?: throw IllegalStateException("Could not open destination URI for writing")
+                exported.filename
+            }
+            withContext(Dispatchers.Main) {
+                res.fold(
+                    onSuccess = { savedName ->
+                        errorBanner = null
+                        statusBanner = "Saved copy '$savedName'"
+                    },
+                    onFailure = { err ->
+                        errorBanner = err.message ?: "Failed saving file copy"
+                    }
+                )
             }
         }
     }
@@ -730,6 +801,78 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         },
         onOpenImageLightbox = { title, bytes ->
             lightboxImage = title to bytes
+        },
+        onOpenFileFromStack = { handle, filename, _ ->
+            statusBanner = "Preparing '$filename'…"
+            scope.launch(Dispatchers.IO) {
+                val exportRes = node.exportFileAttachment(handle, forOpen = true)
+                if (!exportRes.ok || exportRes.path == null) {
+                    withContext(Dispatchers.Main) {
+                        errorBanner = exportRes.openBlockReason
+                            ?: exportRes.errorMessage
+                            ?: "Could not export '$filename'"
+                    }
+                    return@launch
+                }
+                val stageRes = runCatching {
+                    val srcFile = File(exportRes.path!!)
+                    val shortKey = srcFile.parentFile?.name?.take(16)?.ifBlank { "cas" } ?: "cas"
+                    val exportsDir = File(context.cacheDir, "shared_exports/$shortKey").apply {
+                        mkdirs()
+                    }
+                    val stagedFile = File(exportsDir, exportRes.filename)
+                    if (!stagedFile.exists() || stagedFile.length() != srcFile.length()) {
+                        if (stagedFile.exists()) {
+                            stagedFile.setWritable(true)
+                            stagedFile.delete()
+                        }
+                        srcFile.inputStream().use { inp ->
+                            stagedFile.outputStream().use { out -> inp.copyTo(out) }
+                        }
+                    }
+                    stagedFile.setReadOnly()
+                    FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        stagedFile
+                    )
+                }
+                withContext(Dispatchers.Main) {
+                    stageRes.fold(
+                        onSuccess = { contentUri ->
+                            val viewIntent = Intent(Intent.ACTION_VIEW)
+                                .setDataAndType(contentUri, exportRes.mimeType.ifBlank { "*/*" })
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            try {
+                                context.startActivity(viewIntent)
+                                errorBanner = null
+                                statusBanner = "Opened '${exportRes.filename}'"
+                            } catch (_: ActivityNotFoundException) {
+                                statusBanner =
+                                    "No app installed to open ${exportRes.filename} (${exportRes.mimeType}). Use Save to export a copy."
+                            } catch (e: Exception) {
+                                errorBanner = e.message ?: "Failed opening '${exportRes.filename}'"
+                            }
+                        },
+                        onFailure = { err ->
+                            errorBanner = err.message ?: "Failed staging '${exportRes.filename}' for viewer"
+                        }
+                    )
+                }
+            }
+        },
+        onSaveFileFromStack = { handle, filename, mimeType ->
+            pendingSaveFile = Triple(handle, filename, mimeType)
+            val saveIntent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType(mimeType.ifBlank { "*/*" })
+                .putExtra(Intent.EXTRA_TITLE, filename)
+            try {
+                saveFileLauncher.launch(saveIntent)
+            } catch (_: ActivityNotFoundException) {
+                pendingSaveFile = null
+                errorBanner = "No document provider available to save '$filename'."
+            }
         }
     )
 
@@ -1274,7 +1417,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             statusBanner = "Canceled voice recording"
                         },
                         onOpenDocComposer = { showDocComposer = true },
-                        onPickImage = { imagePickerLauncher.launch("image/*") }
+                        onPickImage = { imagePickerLauncher.launch("image/*") },
+                        onAttachFile = { filePickerLauncher.launch(arrayOf("*/*")) }
                     )
                 }
             ) { innerPadding ->

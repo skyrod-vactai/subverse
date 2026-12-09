@@ -515,7 +515,16 @@ fn item_to_substream_entry(db_path: &Path, it: &Item) -> (u64, SubstreamEntry) {
             .unwrap_or_else(|| it.emit().len() as u64);
         let reshare = se.get("reshare?").map(item_as_bool).unwrap_or(true);
         let inc_key = se.get("include_key?").map(item_as_bool).unwrap_or(reshare);
-        let preview_bytes = resolve_blob_bytes(db_path, &se);
+        let item_type = se
+            .get("type")
+            .and_then(item_as_str)
+            .unwrap_or_default()
+            .to_lowercase();
+        let preview_bytes = if matches!(item_type.as_str(), "" | "image" | "photo" | "picture") {
+            resolve_blob_bytes(db_path, &se)
+        } else {
+            None
+        };
         let entry = SubstreamEntry {
             stream_id: sid,
             title: item_title,
@@ -987,6 +996,23 @@ pub fn summarize_stack_item(
                         truncate_str(&title, 22)
                     };
                     ("Audio".to_string(), label, false)
+                } else if raw_t.eq_ignore_ascii_case("file")
+                    || raw_t.eq_ignore_ascii_case("attachment")
+                    || raw_t.eq_ignore_ascii_case("storedfile")
+                    || raw_t.eq_ignore_ascii_case("rawfile")
+                {
+                    let raw_name = entries
+                        .get("filename")
+                        .or_else(|| {
+                            entries
+                                .get("name")
+                                .filter(|v| item_as_str(v).as_deref() != Some(""))
+                        })
+                        .or_else(|| entries.get("title"))
+                        .and_then(item_as_str)
+                        .unwrap_or_else(|| "attachment.bin".to_string());
+                    let fname = crate::sanitize_attachment_filename(&raw_name);
+                    ("File".to_string(), truncate_str(&fname, 22), false)
                 } else {
                     let title = entries
                         .get("title")
@@ -2155,6 +2181,149 @@ impl<'a> ArenaBuilder<'a> {
                         stream_id: sid,
                         title,
                         duration_secs: dur,
+                    },
+                    Some(raw_item),
+                );
+            }
+            "file" | "attachment" | "storedfile" | "rawfile" => {
+                let nested_blob = entries.get("blob").and_then(extract_assoc_entries);
+                let raw_name = entries
+                    .get("filename")
+                    .or_else(|| {
+                        entries
+                            .get("name")
+                            .filter(|v| item_as_str(v).as_deref() != Some(""))
+                    })
+                    .or_else(|| entries.get("title"))
+                    .or_else(|| {
+                        nested_blob
+                            .as_ref()
+                            .and_then(|be| be.get("filename").or_else(|| be.get("name")))
+                    })
+                    .and_then(item_as_str)
+                    .unwrap_or_else(|| "attachment.bin".to_string());
+                let filename = crate::sanitize_attachment_filename(&raw_name);
+                let extension = entries
+                    .get("extension")
+                    .and_then(item_as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                    .unwrap_or_else(|| crate::extract_extension_lower(&filename));
+                let raw_mime = entries
+                    .get("mime_type")
+                    .or_else(|| entries.get("mime-type"))
+                    .or_else(|| {
+                        nested_blob
+                            .as_ref()
+                            .and_then(|be| be.get("mime_type").or_else(|| be.get("mime-type")))
+                    })
+                    .and_then(item_as_str)
+                    .unwrap_or_default();
+                let mime_type = crate::infer_mime_type_from_filename(&filename, &raw_mime);
+                let byte_size = entries
+                    .get("byte_size")
+                    .or_else(|| entries.get("size_bytes"))
+                    .or_else(|| {
+                        nested_blob
+                            .as_ref()
+                            .and_then(|be| be.get("byte_size").or_else(|| be.get("size_bytes")))
+                    })
+                    .and_then(item_as_i64)
+                    .map(|n| n.max(0) as u64)
+                    .unwrap_or(0);
+                let sha256_short = entries
+                    .get("sha256")
+                    .or_else(|| entries.get("merkle_root"))
+                    .or_else(|| entries.get("merkle-root"))
+                    .or_else(|| nested_blob.as_ref().and_then(|be| be.get("sha256").or_else(|| be.get("merkle_root"))))
+                    .and_then(|v| match v {
+                        Item::String(s) => Some(s.trim().to_string()),
+                        Item::Bytes(b) => Some(hex::encode(b.as_slice())),
+                        _ => None,
+                    })
+                    .map(|s| s.chars().take(12).collect::<String>())
+                    .unwrap_or_default();
+                let file_id = entries
+                    .get("id")
+                    .or_else(|| entries.get("file_id"))
+                    .and_then(item_as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if sha256_short.is_empty() {
+                            filename.clone()
+                        } else {
+                            format!("file_{sha256_short}")
+                        }
+                    });
+                let author = entries
+                    .get("author")
+                    .or_else(|| entries.get("author_id"))
+                    .and_then(item_as_str)
+                    .map(|a| {
+                        self.author_names
+                            .get(&a)
+                            .filter(|n| !n.trim().is_empty())
+                            .cloned()
+                            .unwrap_or(a)
+                    });
+                let reshare_allowed = entries
+                    .get("reshare?")
+                    .map(item_as_bool)
+                    .unwrap_or(true);
+                let item_encrypted = entries
+                    .get("encrypted")
+                    .map(item_as_bool)
+                    .or_else(|| {
+                        nested_blob
+                            .as_ref()
+                            .and_then(|be| be.get("encrypted").map(item_as_bool))
+                    })
+                    .unwrap_or(false);
+
+                let (blob_ready, has_key) =
+                    if let Some((merkle_root, key_opt)) = extract_merkle_and_key(entries, 0) {
+                        let status_opt = kcats_db::open_shared_store(self.db_path)
+                            .ok()
+                            .and_then(|shared| shared.lock().ok().and_then(|g| g.blob_status(&merkle_root).ok().flatten()));
+                        if let Some(status) = status_opt {
+                            let hk = !status.encrypted || key_opt.is_some() || status.has_key;
+                            (status.complete && hk, hk)
+                        } else {
+                            (false, !item_encrypted || key_opt.is_some())
+                        }
+                    } else if entries.contains_key("data") {
+                        (true, true)
+                    } else if let Some(blob_sid) = entries
+                        .get("blob_stream_id")
+                        .or_else(|| entries.get("stream_id"))
+                        .and_then(resolve_stream_id_field)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let ready = kcats_db::open_shared_store(self.db_path)
+                            .ok()
+                            .and_then(|shared| shared.lock().ok().map(|g| g.contiguous_readable_seq(&blob_sid).unwrap_or(0) > 0))
+                            .unwrap_or(false);
+                        let hk = !item_encrypted
+                            || entries.contains_key("blob_key")
+                            || entries.contains_key("key");
+                        (ready && hk, hk)
+                    } else {
+                        (false, !item_encrypted)
+                    };
+                let open_blocked = crate::is_open_blocked(&filename, &mime_type);
+                return self.alloc(
+                    UiKind::FileAttachment {
+                        file_id,
+                        filename,
+                        mime_type,
+                        extension,
+                        byte_size,
+                        sha256_short,
+                        author,
+                        reshare_allowed,
+                        blob_ready,
+                        has_key,
+                        open_blocked,
                     },
                     Some(raw_item),
                 );

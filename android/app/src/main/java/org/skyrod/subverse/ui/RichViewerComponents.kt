@@ -286,7 +286,8 @@ fun RelationsFooterRow(
     modifier: Modifier = Modifier
 ) {
     val hasRespond = itemHandle != null && callbacks.onStartRespond != null
-    val hasCounts = itemId != null && (responseCount > 0u || citedByCount > 0u) && callbacks.onOpenRelations != null
+    val tid = itemId
+    val hasCounts = tid != null && (responseCount > 0u || citedByCount > 0u) && callbacks.onOpenRelations != null
     if (!hasRespond && !hasCounts) return
 
     Row(
@@ -310,7 +311,8 @@ fun RelationsFooterRow(
                 )
             }
         }
-        if (hasCounts && itemId != null) {
+        if (hasCounts) {
+            val targetId = tid!!
             if (responseCount > 0u) {
                 Surface(
                     shape = RoundedCornerShape(8.dp),
@@ -318,7 +320,7 @@ fun RelationsFooterRow(
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable { callbacks.onOpenRelations?.invoke(itemId, summaryHint) }
+                        .clickable { callbacks.onOpenRelations?.invoke(targetId, summaryHint) }
                 ) {
                     Text(
                         text = "💬 $responseCount",
@@ -334,7 +336,7 @@ fun RelationsFooterRow(
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable { callbacks.onOpenRelations?.invoke(itemId, summaryHint) }
+                        .clickable { callbacks.onOpenRelations?.invoke(targetId, summaryHint) }
                 ) {
                     Text(
                         text = "🔗 $citedByCount",
@@ -1928,6 +1930,192 @@ fun ImageLightboxDialog(
                         Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
                     }
                 }
+            }
+        }
+    }
+}
+
+internal fun fileCategoryGlyph(extension: String, mimeType: String): String {
+    val ext = extension.lowercase()
+    val mime = mimeType.lowercase()
+    return when {
+        ext in setOf("ods", "xlsx", "xls", "csv", "tsv") ||
+            mime.contains("spreadsheet") ||
+            mime.contains("excel") ||
+            mime == "text/csv" -> "📊"
+        ext in setOf("pdf", "odt", "docx", "doc", "odp", "pptx", "epub", "txt") ||
+            mime.contains("pdf") ||
+            mime.contains("wordprocessing") ||
+            mime.contains("presentation") ||
+            mime.contains("opendocument") -> "📄"
+        ext in setOf("zip", "tar", "gz", "tgz", "7z") ||
+            mime.contains("zip") ||
+            mime.contains("tar") ||
+            mime.contains("gzip") ||
+            mime.contains("compressed") -> "📦"
+        ext in setOf("mp4", "m4v", "webm", "mkv", "mov") || mime.startsWith("video/") -> "🎬"
+        ext in setOf("mp3", "ogg", "oga", "flac", "wav") || mime.startsWith("audio/") -> "🎵"
+        else -> "📎"
+    }
+}
+
+@Composable
+fun FileAttachmentCard(
+    file: UiKind.FileAttachment,
+    node: UiNode,
+    callbacks: UiRenderCallbacks,
+    showActions: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val accent = MaterialTheme.colorScheme.primary
+    val handle = node.itemHandle
+    val glyph = fileCategoryGlyph(file.extension, file.mimeType)
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(
+            1.dp,
+            if (node.onStack || node.sealedInTosStream) accent else MaterialTheme.colorScheme.outlineVariant
+        ),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (showActions && node.respondsTo != null) {
+                RespondsToChip(
+                    parent = node.respondsTo!!,
+                    onOpenCitation = callbacks.onOpenCitation
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = glyph,
+                        fontSize = 22.sp
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = file.filename,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        ) {
+                            Text(
+                                text = file.mimeType,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                        val metaParts = buildList {
+                            add(formatBytesUi(file.byteSize.toLong()))
+                            if (file.sha256Short.isNotBlank()) add("sha:${file.sha256Short}")
+                            file.author?.takeIf { it.isNotBlank() }?.let { add(it) }
+                            add(
+                                when {
+                                    file.blobReady -> "✓ Local"
+                                    !file.hasKey -> "🔒 Key required"
+                                    else -> "☁ Sync on open"
+                                }
+                            )
+                            if (!file.reshareAllowed) add("🔒 Eyes-only")
+                        }
+                        Text(
+                            text = metaParts.joinToString(" · "),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (handle != null) {
+                    PlusStackButton(
+                        onStack = node.onStack,
+                        sealedInStream = node.sealedInTosStream,
+                        onClick = { callbacks.onTapHandle(handle) }
+                    )
+                }
+            }
+
+            if (showActions) {
+                if (callbacks.inStackInspector && handle != null) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (file.openBlocked) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f))
+                            ) {
+                                Text(
+                                    text = "⚠ Save only",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                )
+                            }
+                        } else {
+                            Button(
+                                onClick = {
+                                    callbacks.onOpenFileFromStack?.invoke(handle, file.filename, file.mimeType)
+                                },
+                                enabled = file.hasKey && callbacks.onOpenFileFromStack != null,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text("📂 Open", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                callbacks.onSaveFileFromStack?.invoke(handle, file.filename, file.mimeType)
+                            },
+                            enabled = file.hasKey && callbacks.onSaveFileFromStack != null,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("💾 Save", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Push to Stack (+) to open or save",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                RelationsFooterRow(
+                    itemHandle = handle,
+                    itemId = node.itemId ?: file.fileId,
+                    responseCount = node.responseCount,
+                    citedByCount = node.citedByCount,
+                    summaryHint = file.filename,
+                    callbacks = callbacks
+                )
             }
         }
     }

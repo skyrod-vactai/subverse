@@ -525,3 +525,40 @@ On `jweiss@server` (`home.jweiss.com`, Fedora 43, system `rustc`), `~/workspace/
    ```bash
    ssh jweiss@server 'cd ~/workspace/subverse && cargo test --manifest-path headless/Cargo.toml && cargo test --manifest-path connectors/Cargo.toml'
    ```
+
+---
+
+## 6. Rich Media, Threading & Arbitrary MIME File Attachments (Desktop & Android)
+
+Both the Desktop (`desktop/`) and Android (`android/`) clients share the same `subverse_core` domain logic (`SubverseNode`) and `UiTree` (`UiKind`) schema.
+
+### Rich Input Types & Threading
+- **Voice Notes (`🎙️ Voice Note` / `UiKind::Audio`)**: Records 16 kHz mono PCM, encodes to FLAC in `subverse_core`, generates a 48-bar amplitude waveform, stores the encrypted audio stream, and pushes the `Audio` capability onto your Stack (`ToS`). Playback supports waveform click/drag scrubbing and sticky `1×` / `1.5×` / `2×` pitch-preserving speed (`PlaybackParams` on Android, `rodio`/resampling on Desktop). Android prompts for `RECORD_AUDIO` when tapping Record.
+- **Markdown Documents (`📝 New Doc` / `UiKind::Document`)**: Compose Markdown documents with formatting toolbar shortcuts, Stack item snippet insertion (`[[doc ...]]` / citations / media refs), and live Markdown preview. Opening a card launches the full Document Reader with clickable `subverse:...` citations, `#anchor` scrolling, and `← Back` navigation history.
+- **Images (`🖼️ Image` / `UiKind::Image`)**: In-app file picker (or Android `ACTION_SEND` `image/*`) scales oversized images if needed, stores encrypted image blobs in `subverse.db`, and opens an interactive pinch/pan lightbox when tapped.
+- **Cross-Stream Threading (`responds_to` & `cites`)**: Any `Message`, `Document`, `Audio`, `Image`, `AssociationCard`, or `FileAttachment` with an ID can be targeted via **`↩ Respond`** (replying in the current weave or into a `StreamIn` pipe on the Stack) and inspected via **`💬 <N>`** / **`🔗 <N>`** in the Relations modal. All relationship & target resolution lives centrally in `subverse_core`.
+
+### Arbitrary MIME File Attachments (`UiKind::FileAttachment`)
+
+#### Attaching Files
+- **Desktop**: Click **`📎 File`** in the Stack dock header (or empty inspector), click **`📎`** in an active weave input dock, or drag and drop any file onto the Subverse window (`zenity` file chooser or `FileDropped`).
+- **Android**: Tap **`📎`** / **`📎 File`** in the Stack dock (`ACTION_OPEN_DOCUMENT` `*/*`) or use the Android system Share Sheet (`ACTION_SEND` / `ACTION_SEND_MULTIPLE` `*/*`) to share spreadsheets, PDFs, archives, or other files straight onto the Subverse Stack.
+
+#### Smart Ingest Routing
+When importing a file from Desktop (`ingest_file_from_path`) or Android (`SubverseRuntime.ingestArbitraryUri`) or calling `SubverseNode::ingest_file_attachment`:
+1. **Decodable raster images** (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp` — excluding SVG) route through `ingest_shared_image` as `UiKind::Image` so thumbnails and the lightbox work identically to adding an image directly.
+2. **Markdown files (strict rule)**: Only files whose filename ends with `.md` (case-insensitive) **and** whose payload is valid UTF-8 with no NUL bytes (`!bytes.contains(&0)`) import as `UiKind::Document`. Binary `.md` files and `.txt` files containing Markdown syntax (such as `# Heading`) are **not** guessed as Markdown and stay generic `File` attachments.
+3. **All other MIME types** (for example `.ods`, `.xlsx`, `.csv`, `.pdf`, `.zip`, `.svg`, `.blend`) are chunked and encrypted in CAS `BlobStore` (`256 KiB` chunks via `SubverseNode::ingest_file_attachment`), announced on Kademlia DHT (`blob-share`), appended to the local `media` index pipe if provisioned, and pushed onto `ToS` as a `[type File]` association (`UiKind::FileAttachment`).
+
+#### Stack-Only `Open` and `Save Copy` (`export_file_attachment`)
+- **Feed View Restriction**: Inside weave feeds, `FileAttachment` cards intentionally hide `Open` and `Save Copy` actions and display **`Push to Stack (+) to open or save`**.
+- **Stack Actions**: Tap **`+`** to push a file onto your Stack, then select it in the Stack Inspector (Desktop) or expanded Stack Canvas (Android):
+  - **`📂 Open`**: Runs `export_file_attachment(handle, true)` — pulls any missing encrypted CAS chunks over P2P (`blob-file`), decrypts them, stages a read-only (`0444`) copy under `<data_dir>/blobs/friendly_exports/<short_hash>/<filename>` (Desktop) or `cacheDir/shared_exports/<short_hash>/<filename>` served via `${applicationId}.fileprovider` (Android), and launches the system viewer (`xdg-open` / `open` / `cmd /C start` on Desktop unless `SUBVERSE_NO_SPAWN` is set; `Intent.ACTION_VIEW` with `FLAG_GRANT_READ_URI_PERMISSION` on Android).
+  - **`💾 Save Copy` / `💾 Save`**: Runs `export_file_attachment(handle, false)` and writes a **writable** (`0644`) copy to the destination chosen via `zenity --save` (falling back to `~/Downloads/<filename>` with collision numbering on Desktop) or Storage Access Framework (`ACTION_CREATE_DOCUMENT`) on Android.
+- **Spreadsheet Edit & Re-Attach Round-Trip** *(e.g. LibreOffice / Android Sheets)*:
+  1. Push a received `.ods` / `.xlsx` attachment from a conversation to your Stack (`+`).
+  2. Click **`💾 Save Copy`** (or open read-only and **Save As** a working file) so your spreadsheet app has a writable local copy.
+  3. Edit and save the spreadsheet, then attach the new version with **`📎 File`** (or drag & drop / Share Sheet) and send it into your own stream/conversation.
+- **Executable / Script Open Safety**:
+  - Potentially executable files (`.exe`, `.msi`, `.sh`, `.bash`, `.ps1`, `.bat`, `.cmd`, `.desktop`, `.apk`, `.xapk`, `.jar`, `.dmg`, `.pkg`, `.deb`, `.rpm`, `.so`, `.dll`, `.js`, etc., and corresponding executable MIME types) are flagged `open_blocked = true`.
+  - Direct **`📂 Open`** is replaced with **`⚠ Save only`** (`export_file_attachment(_, true)` refuses to launch them), while **`💾 Save Copy`** (`for_open = false`) stays enabled so you can still explicitly export a copy to disk.

@@ -81,6 +81,8 @@ data class UiRenderCallbacks(
     val onOpenRelations: ((targetId: String, title: String) -> Unit)? = null,
     val onCopyText: ((label: String, text: String) -> Unit)? = null,
     val onOpenImageLightbox: ((title: String, bytes: ByteArray) -> Unit)? = null,
+    val onOpenFileFromStack: ((itemHandle: String, filename: String, mimeType: String) -> Unit)? = null,
+    val onSaveFileFromStack: ((itemHandle: String, filename: String, mimeType: String) -> Unit)? = null,
     val inStackInspector: Boolean = false
 )
 
@@ -320,6 +322,16 @@ fun UiNodeView(
                     Text(text = k.title, style = MaterialTheme.typography.bodyMedium)
                 }
             }
+        }
+
+        is UiKind.FileAttachment -> {
+            FileAttachmentCard(
+                file = k,
+                node = node,
+                callbacks = callbacks,
+                showActions = showActions,
+                modifier = modifier
+            )
         }
 
         is UiKind.Location -> {
@@ -1285,6 +1297,7 @@ private fun nodeSummaryHint(tree: UiTree, node: UiNode): String {
         is UiKind.Document -> k.title.ifBlank { "Document" }
         is UiKind.Audio -> k.title.ifBlank { "Voice Note" }
         is UiKind.Image -> k.alt.ifBlank { "Image" }
+        is UiKind.FileAttachment -> k.filename.ifBlank { "File" }
         is UiKind.Text -> k.value
         is UiKind.AssociationCard -> k.title ?: k.description ?: k.typeLabel ?: "Item"
         is UiKind.Message -> tree.nodes.getOrNull(k.contentNode.toInt())

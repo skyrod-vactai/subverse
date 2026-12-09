@@ -954,6 +954,10 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
 
 
 
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1042,11 +1046,15 @@ internal interface UniffiLib : Library {
     ): Byte
     fun uniffi_subverse_core_fn_method_subversenode_eval_kcats(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_export_file_attachment(`ptr`: Pointer,`itemHandle`: RustBuffer.ByValue,`forOpen`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_generate_onboarding_seed(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_ignore_introduction(`ptr`: Pointer,`inviteId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_ingest_audio_blob(`ptr`: Pointer,`title`: RustBuffer.ByValue,`mimeType`: RustBuffer.ByValue,`durationMs`: Long,`waveform`: RustBuffer.ByValue,`audioBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_ingest_file_attachment(`ptr`: Pointer,`filename`: RustBuffer.ByValue,`mimeType`: RustBuffer.ByValue,`fileBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_ingest_shared_image(`ptr`: Pointer,`filename`: RustBuffer.ByValue,`mimeType`: RustBuffer.ByValue,`width`: Int,`height`: Int,`imageBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1324,11 +1332,15 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_eval_kcats(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_export_file_attachment(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_generate_onboarding_seed(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_ignore_introduction(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_ingest_audio_blob(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_ingest_file_attachment(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_ingest_shared_image(
     ): Short
@@ -1543,6 +1555,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_eval_kcats() != 46991.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_export_file_attachment() != 34118.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_generate_onboarding_seed() != 28567.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1550,6 +1565,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_ingest_audio_blob() != 43282.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_ingest_file_attachment() != 34117.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_ingest_shared_image() != 27072.toShort()) {
@@ -2761,6 +2779,13 @@ public interface SubverseNodeInterface {
     
     fun `evalKcats`(`weaveId`: kotlin.String, `code`: kotlin.String): EvalOutcome
     
+    /**
+     * Syncs (if needed), verifies, decrypts, and exports a read-only friendly-named file for a
+     * `File` / `Blob` attachment handle or ID. Enforces executable/script safety blocking when
+     * `for_open == true`.
+     */
+    fun `exportFileAttachment`(`itemHandle`: kotlin.String, `forOpen`: kotlin.Boolean): ExportedFileResult
+    
     fun `generateOnboardingSeed`(): EvalOutcome
     
     fun `ignoreIntroduction`(`inviteId`: kotlin.String): EvalOutcome
@@ -2770,6 +2795,13 @@ public interface SubverseNodeInterface {
      * and pushes the compact `Audio` capability association onto `ToS`.
      */
     fun `ingestAudioBlob`(`title`: kotlin.String, `mimeType`: kotlin.String, `durationMs`: kotlin.ULong, `waveform`: kotlin.ByteArray, `audioBytes`: kotlin.ByteArray): EvalOutcome
+    
+    /**
+     * Ingests an arbitrary MIME attachment onto `ToS` (`Stack`):
+     * - Strictly UTF-8 `.md` (without NUL bytes) is imported as a Subverse `Document`.
+     * - Everything else is stored as an encrypted CAS `Blob` + `File` association pushed onto `ToS`.
+     */
+    fun `ingestFileAttachment`(`filename`: kotlin.String, `mimeType`: kotlin.String, `fileBytes`: kotlin.ByteArray): EvalOutcome
     
     /**
      * Android Share Target (image MIME types): writes binary bytes into an encrypted `Blob` stream,
@@ -3250,6 +3282,23 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    
+    /**
+     * Syncs (if needed), verifies, decrypts, and exports a read-only friendly-named file for a
+     * `File` / `Blob` attachment handle or ID. Enforces executable/script safety blocking when
+     * `for_open == true`.
+     */override fun `exportFileAttachment`(`itemHandle`: kotlin.String, `forOpen`: kotlin.Boolean): ExportedFileResult {
+            return FfiConverterTypeExportedFileResult.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_export_file_attachment(
+        it, FfiConverterString.lower(`itemHandle`),FfiConverterBoolean.lower(`forOpen`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `generateOnboardingSeed`(): EvalOutcome {
             return FfiConverterTypeEvalOutcome.lift(
     callWithPointer {
@@ -3284,6 +3333,23 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_ingest_audio_blob(
         it, FfiConverterString.lower(`title`),FfiConverterString.lower(`mimeType`),FfiConverterULong.lower(`durationMs`),FfiConverterByteArray.lower(`waveform`),FfiConverterByteArray.lower(`audioBytes`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Ingests an arbitrary MIME attachment onto `ToS` (`Stack`):
+     * - Strictly UTF-8 `.md` (without NUL bytes) is imported as a Subverse `Document`.
+     * - Everything else is stored as an encrypted CAS `Blob` + `File` association pushed onto `ToS`.
+     */override fun `ingestFileAttachment`(`filename`: kotlin.String, `mimeType`: kotlin.String, `fileBytes`: kotlin.ByteArray): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_ingest_file_attachment(
+        it, FfiConverterString.lower(`filename`),FfiConverterString.lower(`mimeType`),FfiConverterByteArray.lower(`fileBytes`),_status)
 }
     }
     )
@@ -4248,6 +4314,62 @@ public object FfiConverterTypeEvalOutcome: FfiConverterRustBuffer<EvalOutcome> {
             FfiConverterBoolean.write(value.`ok`, buf)
             FfiConverterOptionalString.write(value.`errorMessage`, buf)
             FfiConverterUInt.write(value.`stackDepth`, buf)
+    }
+}
+
+
+
+data class ExportedFileResult (
+    var `ok`: kotlin.Boolean, 
+    var `path`: kotlin.String?, 
+    var `filename`: kotlin.String, 
+    var `mimeType`: kotlin.String, 
+    var `byteSize`: kotlin.ULong, 
+    var `openBlocked`: kotlin.Boolean, 
+    var `openBlockReason`: kotlin.String?, 
+    var `errorMessage`: kotlin.String?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeExportedFileResult: FfiConverterRustBuffer<ExportedFileResult> {
+    override fun read(buf: ByteBuffer): ExportedFileResult {
+        return ExportedFileResult(
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ExportedFileResult) = (
+            FfiConverterBoolean.allocationSize(value.`ok`) +
+            FfiConverterOptionalString.allocationSize(value.`path`) +
+            FfiConverterString.allocationSize(value.`filename`) +
+            FfiConverterString.allocationSize(value.`mimeType`) +
+            FfiConverterULong.allocationSize(value.`byteSize`) +
+            FfiConverterBoolean.allocationSize(value.`openBlocked`) +
+            FfiConverterOptionalString.allocationSize(value.`openBlockReason`) +
+            FfiConverterOptionalString.allocationSize(value.`errorMessage`)
+    )
+
+    override fun write(value: ExportedFileResult, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`ok`, buf)
+            FfiConverterOptionalString.write(value.`path`, buf)
+            FfiConverterString.write(value.`filename`, buf)
+            FfiConverterString.write(value.`mimeType`, buf)
+            FfiConverterULong.write(value.`byteSize`, buf)
+            FfiConverterBoolean.write(value.`openBlocked`, buf)
+            FfiConverterOptionalString.write(value.`openBlockReason`, buf)
+            FfiConverterOptionalString.write(value.`errorMessage`, buf)
     }
 }
 
@@ -6806,6 +6928,21 @@ sealed class UiKind {
         companion object
     }
     
+    data class FileAttachment(
+        val `fileId`: kotlin.String, 
+        val `filename`: kotlin.String, 
+        val `mimeType`: kotlin.String, 
+        val `extension`: kotlin.String, 
+        val `byteSize`: kotlin.ULong, 
+        val `sha256Short`: kotlin.String, 
+        val `author`: kotlin.String?, 
+        val `reshareAllowed`: kotlin.Boolean, 
+        val `blobReady`: kotlin.Boolean, 
+        val `hasKey`: kotlin.Boolean, 
+        val `openBlocked`: kotlin.Boolean) : UiKind() {
+        companion object
+    }
+    
     data class Location(
         val `lat`: kotlin.Double?, 
         val `lon`: kotlin.Double?, 
@@ -6981,12 +7118,25 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterString.read(buf),
                 FfiConverterOptionalUInt.read(buf),
                 )
-            9 -> UiKind.Location(
+            9 -> UiKind.FileAttachment(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterULong.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterOptionalString.read(buf),
+                FfiConverterBoolean.read(buf),
+                FfiConverterBoolean.read(buf),
+                FfiConverterBoolean.read(buf),
+                FfiConverterBoolean.read(buf),
+                )
+            10 -> UiKind.Location(
                 FfiConverterOptionalDouble.read(buf),
                 FfiConverterOptionalDouble.read(buf),
                 FfiConverterString.read(buf),
                 )
-            10 -> UiKind.Document(
+            11 -> UiKind.Document(
                 FfiConverterString.read(buf),
                 FfiConverterOptionalString.read(buf),
                 FfiConverterString.read(buf),
@@ -7002,7 +7152,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterString.read(buf),
                 FfiConverterBoolean.read(buf),
                 )
-            11 -> UiKind.Invoice(
+            12 -> UiKind.Invoice(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
@@ -7011,7 +7161,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterOptionalString.read(buf),
                 FfiConverterBoolean.read(buf),
                 )
-            12 -> UiKind.IntroInvite(
+            13 -> UiKind.IntroInvite(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
@@ -7019,22 +7169,22 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            13 -> UiKind.StreamView(
+            14 -> UiKind.StreamView(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterULong.read(buf),
                 FfiConverterSequenceTypeSubstreamEntry.read(buf),
                 FfiConverterUInt.read(buf),
                 )
-            14 -> UiKind.PipeView(
+            15 -> UiKind.PipeView(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            15 -> UiKind.Program(
+            16 -> UiKind.Program(
                 FfiConverterString.read(buf),
                 )
-            16 -> UiKind.Message(
+            17 -> UiKind.Message(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterBoolean.read(buf),
@@ -7042,7 +7192,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterString.read(buf),
                 FfiConverterUInt.read(buf),
                 )
-            17 -> UiKind.AssociationCard(
+            18 -> UiKind.AssociationCard(
                 FfiConverterOptionalString.read(buf),
                 FfiConverterOptionalString.read(buf),
                 FfiConverterOptionalUInt.read(buf),
@@ -7050,7 +7200,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterOptionalString.read(buf),
                 FfiConverterSequenceTypeUiField.read(buf),
                 )
-            18 -> UiKind.CollectionView(
+            19 -> UiKind.CollectionView(
                 FfiConverterTypeCollectionMode.read(buf),
                 FfiConverterBoolean.read(buf),
                 FfiConverterSequenceString.read(buf),
@@ -7058,13 +7208,13 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterBoolean.read(buf),
                 FfiConverterUInt.read(buf),
                 )
-            19 -> UiKind.DrilldownRef(
+            20 -> UiKind.DrilldownRef(
                 FfiConverterString.read(buf),
                 FfiConverterUShort.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterOptionalString.read(buf),
                 )
-            20 -> UiKind.KeyValueCard(
+            21 -> UiKind.KeyValueCard(
                 FfiConverterString.read(buf),
                 FfiConverterUShort.read(buf),
                 FfiConverterOptionalString.read(buf),
@@ -7072,7 +7222,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterSequenceTypeUiKeyValueRow.read(buf),
                 FfiConverterUInt.read(buf),
                 )
-            21 -> UiKind.BytesView(
+            22 -> UiKind.BytesView(
                 FfiConverterULong.read(buf),
                 FfiConverterString.read(buf),
                 )
@@ -7154,6 +7304,23 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 + FfiConverterString.allocationSize(value.`streamId`)
                 + FfiConverterString.allocationSize(value.`title`)
                 + FfiConverterOptionalUInt.allocationSize(value.`durationSecs`)
+            )
+        }
+        is UiKind.FileAttachment -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`fileId`)
+                + FfiConverterString.allocationSize(value.`filename`)
+                + FfiConverterString.allocationSize(value.`mimeType`)
+                + FfiConverterString.allocationSize(value.`extension`)
+                + FfiConverterULong.allocationSize(value.`byteSize`)
+                + FfiConverterString.allocationSize(value.`sha256Short`)
+                + FfiConverterOptionalString.allocationSize(value.`author`)
+                + FfiConverterBoolean.allocationSize(value.`reshareAllowed`)
+                + FfiConverterBoolean.allocationSize(value.`blobReady`)
+                + FfiConverterBoolean.allocationSize(value.`hasKey`)
+                + FfiConverterBoolean.allocationSize(value.`openBlocked`)
             )
         }
         is UiKind.Location -> {
@@ -7366,15 +7533,30 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterOptionalUInt.write(value.`durationSecs`, buf)
                 Unit
             }
-            is UiKind.Location -> {
+            is UiKind.FileAttachment -> {
                 buf.putInt(9)
+                FfiConverterString.write(value.`fileId`, buf)
+                FfiConverterString.write(value.`filename`, buf)
+                FfiConverterString.write(value.`mimeType`, buf)
+                FfiConverterString.write(value.`extension`, buf)
+                FfiConverterULong.write(value.`byteSize`, buf)
+                FfiConverterString.write(value.`sha256Short`, buf)
+                FfiConverterOptionalString.write(value.`author`, buf)
+                FfiConverterBoolean.write(value.`reshareAllowed`, buf)
+                FfiConverterBoolean.write(value.`blobReady`, buf)
+                FfiConverterBoolean.write(value.`hasKey`, buf)
+                FfiConverterBoolean.write(value.`openBlocked`, buf)
+                Unit
+            }
+            is UiKind.Location -> {
+                buf.putInt(10)
                 FfiConverterOptionalDouble.write(value.`lat`, buf)
                 FfiConverterOptionalDouble.write(value.`lon`, buf)
                 FfiConverterString.write(value.`address`, buf)
                 Unit
             }
             is UiKind.Document -> {
-                buf.putInt(10)
+                buf.putInt(11)
                 FfiConverterString.write(value.`docId`, buf)
                 FfiConverterOptionalString.write(value.`streamId`, buf)
                 FfiConverterString.write(value.`title`, buf)
@@ -7392,7 +7574,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.Invoice -> {
-                buf.putInt(11)
+                buf.putInt(12)
                 FfiConverterString.write(value.`invoiceId`, buf)
                 FfiConverterString.write(value.`bolt11`, buf)
                 FfiConverterString.write(value.`fiatDisplay`, buf)
@@ -7403,7 +7585,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.IntroInvite -> {
-                buf.putInt(12)
+                buf.putInt(13)
                 FfiConverterString.write(value.`inviteId`, buf)
                 FfiConverterString.write(value.`introducerAddress`, buf)
                 FfiConverterString.write(value.`introducerName`, buf)
@@ -7413,7 +7595,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.StreamView -> {
-                buf.putInt(13)
+                buf.putInt(14)
                 FfiConverterString.write(value.`streamId`, buf)
                 FfiConverterString.write(value.`title`, buf)
                 FfiConverterULong.write(value.`totalBytes`, buf)
@@ -7422,19 +7604,19 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.PipeView -> {
-                buf.putInt(14)
+                buf.putInt(15)
                 FfiConverterString.write(value.`label`, buf)
                 FfiConverterString.write(value.`direction`, buf)
                 FfiConverterString.write(value.`hint`, buf)
                 Unit
             }
             is UiKind.Program -> {
-                buf.putInt(15)
+                buf.putInt(16)
                 FfiConverterString.write(value.`code`, buf)
                 Unit
             }
             is UiKind.Message -> {
-                buf.putInt(16)
+                buf.putInt(17)
                 FfiConverterString.write(value.`authorId`, buf)
                 FfiConverterString.write(value.`authorName`, buf)
                 FfiConverterBoolean.write(value.`isOwn`, buf)
@@ -7444,7 +7626,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.AssociationCard -> {
-                buf.putInt(17)
+                buf.putInt(18)
                 FfiConverterOptionalString.write(value.`typeLabel`, buf)
                 FfiConverterOptionalString.write(value.`title`, buf)
                 FfiConverterOptionalUInt.write(value.`metricNode`, buf)
@@ -7454,7 +7636,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.CollectionView -> {
-                buf.putInt(18)
+                buf.putInt(19)
                 FfiConverterTypeCollectionMode.write(value.`defaultMode`, buf)
                 FfiConverterBoolean.write(value.`supportsTable`, buf)
                 FfiConverterSequenceString.write(value.`tableColumns`, buf)
@@ -7464,7 +7646,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.DrilldownRef -> {
-                buf.putInt(19)
+                buf.putInt(20)
                 FfiConverterString.write(value.`typeName`, buf)
                 FfiConverterUShort.write(value.`typeHue`, buf)
                 FfiConverterString.write(value.`summary`, buf)
@@ -7472,7 +7654,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.KeyValueCard -> {
-                buf.putInt(20)
+                buf.putInt(21)
                 FfiConverterString.write(value.`typeLabel`, buf)
                 FfiConverterUShort.write(value.`typeHue`, buf)
                 FfiConverterOptionalString.write(value.`subtitle`, buf)
@@ -7482,7 +7664,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.BytesView -> {
-                buf.putInt(21)
+                buf.putInt(22)
                 FfiConverterULong.write(value.`byteLen`, buf)
                 FfiConverterString.write(value.`preview`, buf)
                 Unit

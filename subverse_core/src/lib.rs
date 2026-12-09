@@ -2975,9 +2975,244 @@ fn strip_private_keys_if_no_reshare(item: &Item) -> Item {
     let pairs: Vec<(assoc::KeyItem, Item)> = entries
         .into_iter()
         .filter(|(k, _)| !matches!(k.as_str(), "blob_key" | "doc_key" | "contact_key" | "key"))
-        .map(|(k, v)| (key_item_from_str(&k), v))
+        .map(|(k, v)| {
+            let clean_val = if k == "blob" {
+                if let Some(blob_entries) = extract_assoc_entries(&v) {
+                    let blob_pairs: Vec<(assoc::KeyItem, Item)> = blob_entries
+                        .into_iter()
+                        .filter(|(bk, _)| !matches!(bk.as_str(), "blob_key" | "key"))
+                        .map(|(bk, bv)| (key_item_from_str(&bk), bv))
+                        .collect();
+                    assoc::Association::derive_iter(blob_pairs).fit()
+                } else {
+                    v
+                }
+            } else {
+                v
+            };
+            (key_item_from_str(&k), clean_val)
+        })
         .collect();
     normalize_wire_item(assoc::Association::derive_iter(pairs).fit())
+}
+
+pub(crate) fn sanitize_attachment_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let mut cleaned = String::with_capacity(base.len());
+    for ch in base.chars() {
+        let is_bidi = matches!(
+            ch,
+            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        );
+        let is_unsafe = matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*');
+        if ch.is_control() || is_bidi || is_unsafe {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    let trimmed = cleaned.trim_start_matches(['.', ' ']).trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "attachment.bin".to_string();
+    }
+    if trimmed.chars().count() <= 180 {
+        return trimmed.to_string();
+    }
+    if let Some((stem, ext)) = trimmed.rsplit_once('.') {
+        if !ext.is_empty() && ext.chars().count() <= 16 {
+            let max_stem = 180usize.saturating_sub(ext.chars().count() + 1).max(1);
+            let s: String = stem.chars().take(max_stem).collect();
+            return format!("{s}.{ext}");
+        }
+    }
+    trimmed.chars().take(180).collect()
+}
+
+pub(crate) fn extract_extension_lower(filename: &str) -> String {
+    let base = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let Some((stem, ext)) = base.rsplit_once('.') else {
+        return String::new();
+    };
+    if stem.is_empty() || ext.is_empty() || ext.len() > 16 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return String::new();
+    }
+    ext.to_ascii_lowercase()
+}
+
+pub(crate) fn infer_mime_type_from_filename(filename: &str, provided: &str) -> String {
+    let prov = provided.trim();
+    if !prov.is_empty() && !prov.eq_ignore_ascii_case("application/octet-stream") {
+        return prov.to_string();
+    }
+    match extract_extension_lower(filename).as_str() {
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "xls" => "application/vnd.ms-excel",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "pdf" => "application/pdf",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "doc" => "application/msword",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "txt" => "text/plain",
+        "md" => "text/markdown",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "gz" | "tgz" => "application/gzip",
+        "7z" => "application/x-7z-compressed",
+        "epub" => "application/epub+zip",
+        "mp3" => "audio/mpeg",
+        "ogg" | "oga" => "audio/ogg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "blend" => "application/x-blender",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+fn is_markdown_file_candidate(filename: &str, bytes: &[u8]) -> Option<String> {
+    if !filename.to_ascii_lowercase().ends_with(".md") || bytes.contains(&0) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_string)
+}
+
+fn derive_markdown_title(filename: &str, md_text: &str) -> String {
+    for line in md_text.lines() {
+        let trimmed = line.trim();
+        if let Some(after) = trimmed.strip_prefix('#') {
+            let heading = after.trim_start_matches('#').trim();
+            if !heading.is_empty() {
+                return heading.to_string();
+            }
+        }
+    }
+    let stem = filename
+        .rsplit_once('.')
+        .map(|(s, _)| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Markdown Document");
+    stem.to_string()
+}
+
+pub(crate) fn check_open_safety(filename: &str, mime_type: &str) -> Option<String> {
+    let ext = extract_extension_lower(filename);
+    let dangerous_ext = matches!(
+        ext.as_str(),
+        "exe"
+            | "msi"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "scr"
+            | "ps1"
+            | "psm1"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "mjs"
+            | "cjs"
+            | "wsf"
+            | "wsh"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "ksh"
+            | "csh"
+            | "fish"
+            | "run"
+            | "appimage"
+            | "desktop"
+            | "apk"
+            | "xapk"
+            | "apkm"
+            | "dex"
+            | "jar"
+            | "dmg"
+            | "pkg"
+            | "command"
+            | "elf"
+            | "so"
+            | "dll"
+            | "dylib"
+            | "deb"
+            | "rpm"
+            | "hta"
+            | "lnk"
+            | "reg"
+            | "pif"
+    );
+    let lower_mime = mime_type
+        .split(';')
+        .next()
+        .unwrap_or(mime_type)
+        .trim()
+        .to_ascii_lowercase();
+    let dangerous_mime = matches!(
+        lower_mime.as_str(),
+        "application/x-executable"
+            | "application/x-sharedlib"
+            | "application/x-pie-executable"
+            | "application/x-msdownload"
+            | "application/x-msdos-program"
+            | "application/vnd.microsoft.portable-executable"
+            | "application/x-msi"
+            | "application/x-sh"
+            | "application/x-shellscript"
+            | "text/x-shellscript"
+            | "application/x-bat"
+            | "application/x-desktop"
+            | "application/vnd.android.package-archive"
+            | "application/java-archive"
+            | "application/x-apple-diskimage"
+            | "application/x-debian-package"
+            | "application/x-rpm"
+            | "text/javascript"
+            | "application/javascript"
+    );
+    if dangerous_ext || dangerous_mime {
+        let label = if ext.is_empty() {
+            lower_mime
+        } else {
+            format!(".{ext}")
+        };
+        Some(format!(
+            "Direct Open is blocked for executable/script file '{filename}' ({label}). Use Save Copy to export it safely."
+        ))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_open_blocked(filename: &str, mime_type: &str) -> bool {
+    check_open_safety(filename, mime_type).is_some()
+}
+
+fn set_strict_read_only(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = std::fs::metadata(path)?.permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(path, perms)
+    }
 }
 
 fn is_crypto_bytes_key(k: &str) -> bool {
@@ -6877,6 +7112,436 @@ impl SubverseNode {
             ok: true,
             error_message: None,
             stack_depth: depth,
+        }
+    }
+
+    /// Ingests an arbitrary MIME attachment onto `ToS` (`Stack`):
+    /// - Strictly UTF-8 `.md` (without NUL bytes) is imported as a Subverse `Document`.
+    /// - Everything else is stored as an encrypted CAS `Blob` + `File` association pushed onto `ToS`.
+    pub fn ingest_file_attachment(
+        &self,
+        filename: String,
+        mime_type: String,
+        file_bytes: Vec<u8>,
+    ) -> EvalOutcome {
+        let safe_name = sanitize_attachment_filename(&filename);
+        if let Some(md_text) = is_markdown_file_candidate(&safe_name, &file_bytes) {
+            let title = derive_markdown_title(&safe_name, &md_text);
+            return self.create_document_to_stack(title, String::new(), md_text);
+        }
+
+        let resolved_mime = infer_mime_type_from_filename(&safe_name, &mime_type);
+        let ext = extract_extension_lower(&safe_name);
+
+        let keys = self.keys_snapshot();
+        let (peer_assoc, media_pipe, author_id, author_label, media_vault_write) = {
+            let mut guard = self.inner.lock().unwrap();
+            let mut vault_writes = Vec::new();
+            if keys.provisioned && !guard.recorded_vault_roles.contains("media") {
+                if let Some(mcap) = guard.role_caps.get("media").cloned() {
+                    guard.recorded_vault_roles.insert("media".to_string());
+                    vault_writes.push((
+                        keys.vault_cap.clone(),
+                        vec![build_vault_stream_item("media", &mcap)],
+                    ));
+                }
+            }
+            let author_id = keys.root_address.clone();
+            let author_label = if !guard.public_identity.display_name.trim().is_empty()
+                && guard.public_identity.display_name != guard.device_name
+            {
+                guard.public_identity.display_name.clone()
+            } else if !author_id.is_empty() {
+                author_id.clone()
+            } else {
+                guard.public_identity.display_name.clone()
+            };
+            (
+                guard.peer_assoc.clone(),
+                guard.media_index_pipe.clone(),
+                author_id,
+                author_label,
+                vault_writes,
+            )
+        };
+        flush_pending_writes_sync(&peer_assoc, media_vault_write);
+
+        let blob_ref = match kcats_db::open_shared_store(&self.db_path) {
+            Ok(shared) => {
+                let put_res = {
+                    let store = shared.lock().unwrap();
+                    store.put_blob_bytes(
+                        &file_bytes,
+                        graph_store::BlobPutOpts {
+                            chunk_size: graph_store::DEFAULT_BLOB_CHUNK_SIZE,
+                            encrypted: true,
+                            key: None,
+                            mime_type: resolved_mime.clone(),
+                            filename: safe_name.clone(),
+                        },
+                    )
+                };
+                match put_res {
+                    Ok(br) => br,
+                    Err(e) => {
+                        let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                        return EvalOutcome {
+                            ok: false,
+                            error_message: Some(format!("Failed storing attachment blob: {e}")),
+                            stack_depth: depth,
+                        };
+                    }
+                }
+            }
+            Err(e) => {
+                let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(format!("Failed opening GraphStore: {e:?}")),
+                    stack_depth: depth,
+                };
+            }
+        };
+
+        let _ = block_on_tokio(kcats_db::with_scoped_db_path(
+            self.db_path.clone(),
+            kcats_p2p::blob_share(peer_assoc, kcats_db::blob_ref_to_item(&blob_ref)).into_future(),
+        ));
+
+        let sha_bytes: [u8; 32] = blob_ref
+            .sha256
+            .unwrap_or_else(|| Sha256::digest(&file_bytes).into());
+        let sha_hex = hex::encode(sha_bytes);
+        let short_sha = &sha_hex[..12];
+        let merkle_b64 = encode_b64(&blob_ref.merkle_root);
+        let modified_at = now_epoch_ms();
+
+        let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("type"), fit!("File")),
+            (fit!("id"), format!("file_{short_sha}").fit()),
+            (fit!("name"), safe_name.clone().fit()),
+            (fit!("filename"), safe_name.clone().fit()),
+            (fit!("extension"), ext.fit()),
+            (fit!("mime_type"), resolved_mime.fit()),
+            (fit!("byte_size"), Item::Int(blob_ref.byte_size as i64)),
+            (fit!("sha256"), sha_hex.fit()),
+            (fit!("author"), author_label.fit()),
+            (fit!("author_id"), author_id.fit()),
+            (fit!("modified_at"), Item::Int(modified_at)),
+            (fit!("merkle_root"), merkle_b64.fit()),
+            (fit!("chunk_size"), Item::Int(blob_ref.chunk_size as i64)),
+            (fit!("chunk_count"), Item::Int(blob_ref.chunk_count as i64)),
+            (fit!("encrypted"), true.fit()),
+            (fit!("reshare?"), true.fit()),
+        ];
+        if let Some(k) = blob_ref.key {
+            pairs.push((fit!("key"), k.to_vec().fit()));
+        }
+
+        let file_item: Item = assoc::Association::derive_iter(pairs).fit();
+        if let Some(Item::StreamIn(idx_pipe)) = media_pipe {
+            let _ = block_on_tokio(idx_pipe.put(file_item.clone()).into_future());
+        }
+
+        let depth = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.env.stack.push_front(file_item);
+            guard.history.push(HistoryEntry {
+                action_label: format!("Attached file '{safe_name}' -> Stack"),
+                kcats_source: format!(";; File ({safe_name})"),
+            });
+            guard.env.stack.len() as u32
+        };
+        self.host.on_event(NodeEvent::StackChanged { depth });
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    /// Syncs (if needed), verifies, decrypts, and exports a read-only friendly-named file for a
+    /// `File` / `Blob` attachment handle or ID. Enforces executable/script safety blocking when
+    /// `for_open == true`.
+    pub fn export_file_attachment(&self, item_handle: String, for_open: bool) -> ExportedFileResult {
+        let (target_opt, peer_assoc) = {
+            let guard = self.inner.lock().unwrap();
+            (
+                guard.handles.get(&item_handle).cloned(),
+                guard.peer_assoc.clone(),
+            )
+        };
+        let Some(raw_target) =
+            target_opt.or_else(|| mapper::lookup_item_in_store(&self.db_path, &item_handle))
+        else {
+            return ExportedFileResult {
+                ok: false,
+                path: None,
+                filename: "attachment.bin".to_string(),
+                mime_type: "application/octet-stream".to_string(),
+                byte_size: 0,
+                open_blocked: false,
+                open_block_reason: None,
+                error_message: Some(format!("Unknown file handle '{item_handle}'.")),
+            };
+        };
+
+        let target = {
+            if let Some(e) = extract_assoc_entries(&raw_target) {
+                let is_msg = e
+                    .get("type")
+                    .and_then(item_as_str)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("message") || t.eq_ignore_ascii_case("chatmessage"));
+                if is_msg {
+                    e.get("content")
+                        .or_else(|| e.get("payload"))
+                        .cloned()
+                        .unwrap_or_else(|| raw_target.clone())
+                } else {
+                    raw_target.clone()
+                }
+            } else {
+                raw_target.clone()
+            }
+        };
+
+        let entries = extract_assoc_entries(&target).unwrap_or_default();
+        let nested_blob = entries.get("blob").and_then(extract_assoc_entries);
+
+        let raw_name = entries
+            .get("filename")
+            .or_else(|| entries.get("name"))
+            .or_else(|| entries.get("title"))
+            .or_else(|| nested_blob.as_ref().and_then(|be| be.get("filename").or_else(|| be.get("name"))))
+            .and_then(item_as_str)
+            .unwrap_or_else(|| "attachment.bin".to_string());
+        let safe_name = sanitize_attachment_filename(&raw_name);
+
+        let raw_mime = entries
+            .get("mime_type")
+            .or_else(|| entries.get("mime-type"))
+            .or_else(|| nested_blob.as_ref().and_then(|be| be.get("mime_type").or_else(|| be.get("mime-type"))))
+            .and_then(item_as_str)
+            .unwrap_or_default();
+        let mime_type = infer_mime_type_from_filename(&safe_name, &raw_mime);
+        let expected_size = entries
+            .get("byte_size")
+            .or_else(|| entries.get("size_bytes"))
+            .or_else(|| nested_blob.as_ref().and_then(|be| be.get("byte_size").or_else(|| be.get("size_bytes"))))
+            .and_then(mapper::item_as_i64)
+            .map(|n| n.max(0) as u64)
+            .unwrap_or(0);
+
+        let block_reason = check_open_safety(&safe_name, &mime_type);
+        if for_open {
+            if let Some(ref reason) = block_reason {
+                return ExportedFileResult {
+                    ok: false,
+                    path: None,
+                    filename: safe_name,
+                    mime_type,
+                    byte_size: expected_size,
+                    open_blocked: true,
+                    open_block_reason: Some(reason.clone()),
+                    error_message: Some(reason.clone()),
+                };
+            }
+        }
+
+        let blob_dir = match kcats_db::open_shared_store(&self.db_path) {
+            Ok(shared) => shared.lock().unwrap().blob_dir().to_path_buf(),
+            Err(e) => {
+                return ExportedFileResult {
+                    ok: false,
+                    path: None,
+                    filename: safe_name,
+                    mime_type,
+                    byte_size: expected_size,
+                    open_blocked: block_reason.is_some(),
+                    open_block_reason: block_reason,
+                    error_message: Some(format!("Failed opening GraphStore: {e:?}")),
+                };
+            }
+        };
+
+        if let Ok(blob_ref_item) = resolve_blob_ref_item_for_open(&self.db_path, &target) {
+            let file_res = block_on_tokio(kcats_db::with_scoped_db_path(
+                self.db_path.clone(),
+                kcats_p2p::blob_file(peer_assoc, blob_ref_item).into_future(),
+            ));
+            match file_res {
+                Ok(file_item) => {
+                    let Some(src_str) = item_as_str(&file_item) else {
+                        return ExportedFileResult {
+                            ok: false,
+                            path: None,
+                            filename: safe_name,
+                            mime_type,
+                            byte_size: expected_size,
+                            open_blocked: block_reason.is_some(),
+                            open_block_reason: block_reason,
+                            error_message: Some("blob-file returned no export path".to_string()),
+                        };
+                    };
+                    let src_path = PathBuf::from(&src_str);
+                    let src_meta_len = std::fs::metadata(&src_path).map(|m| m.len()).unwrap_or(expected_size);
+                    let short_key = src_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.chars().take(16).collect::<String>())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "cas".to_string());
+                    let friendly_dir = blob_dir.join("friendly_exports").join(short_key);
+                    if let Err(e) = std::fs::create_dir_all(&friendly_dir) {
+                        return ExportedFileResult {
+                            ok: false,
+                            path: None,
+                            filename: safe_name,
+                            mime_type,
+                            byte_size: src_meta_len,
+                            open_blocked: block_reason.is_some(),
+                            open_block_reason: block_reason,
+                            error_message: Some(format!("Failed creating export directory: {e}")),
+                        };
+                    }
+                    let dst_path = friendly_dir.join(&safe_name);
+                    let already_ok = std::fs::metadata(&dst_path)
+                        .map(|m| m.is_file() && m.len() == src_meta_len)
+                        .unwrap_or(false);
+                    if !already_ok {
+                        if dst_path.exists() {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = std::fs::set_permissions(
+                                    &dst_path,
+                                    std::fs::Permissions::from_mode(0o644),
+                                );
+                            }
+                            #[cfg(not(unix))]
+                            if let Ok(mut p) = std::fs::metadata(&dst_path).map(|m| m.permissions()) {
+                                p.set_readonly(false);
+                                let _ = std::fs::set_permissions(&dst_path, p);
+                            }
+                            let _ = std::fs::remove_file(&dst_path);
+                        }
+                        if std::fs::hard_link(&src_path, &dst_path).is_err() {
+                            if let Err(e) = std::fs::copy(&src_path, &dst_path) {
+                                return ExportedFileResult {
+                                    ok: false,
+                                    path: None,
+                                    filename: safe_name,
+                                    mime_type,
+                                    byte_size: src_meta_len,
+                                    open_blocked: block_reason.is_some(),
+                                    open_block_reason: block_reason,
+                                    error_message: Some(format!("Failed exporting file: {e}")),
+                                };
+                            }
+                        }
+                    }
+                    let _ = set_strict_read_only(&dst_path);
+                    let final_len = std::fs::metadata(&dst_path).map(|m| m.len()).unwrap_or(src_meta_len);
+                    return ExportedFileResult {
+                        ok: true,
+                        path: Some(dst_path.to_string_lossy().to_string()),
+                        filename: safe_name,
+                        mime_type,
+                        byte_size: final_len,
+                        open_blocked: block_reason.is_some(),
+                        open_block_reason: block_reason,
+                        error_message: None,
+                    };
+                }
+                Err(e) => {
+                    return ExportedFileResult {
+                        ok: false,
+                        path: None,
+                        filename: safe_name,
+                        mime_type,
+                        byte_size: expected_size,
+                        open_blocked: block_reason.is_some(),
+                        open_block_reason: block_reason,
+                        error_message: Some(format!("File sync/export failed: {e:?}")),
+                    };
+                }
+            }
+        }
+
+        // Legacy fallback for inline/substream blobs without a CAS merkle_root
+        if let Some(bytes) = mapper::resolve_blob_bytes(&self.db_path, &entries) {
+            let sha_hex = hex::encode(Sha256::digest(&bytes));
+            let legacy_dir = blob_dir
+                .join("friendly_exports")
+                .join(format!("legacy_{}", &sha_hex[..12]));
+            if let Err(e) = std::fs::create_dir_all(&legacy_dir) {
+                return ExportedFileResult {
+                    ok: false,
+                    path: None,
+                    filename: safe_name,
+                    mime_type,
+                    byte_size: bytes.len() as u64,
+                    open_blocked: block_reason.is_some(),
+                    open_block_reason: block_reason,
+                    error_message: Some(format!("Failed creating legacy export dir: {e}")),
+                };
+            }
+            let dst_path = legacy_dir.join(&safe_name);
+            let already_ok = std::fs::metadata(&dst_path)
+                .map(|m| m.is_file() && m.len() == bytes.len() as u64)
+                .unwrap_or(false);
+            if !already_ok {
+                if dst_path.exists() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &dst_path,
+                            std::fs::Permissions::from_mode(0o644),
+                        );
+                    }
+                    #[cfg(not(unix))]
+                    if let Ok(mut p) = std::fs::metadata(&dst_path).map(|m| m.permissions()) {
+                        p.set_readonly(false);
+                        let _ = std::fs::set_permissions(&dst_path, p);
+                    }
+                    let _ = std::fs::remove_file(&dst_path);
+                }
+                if let Err(e) = std::fs::write(&dst_path, &bytes) {
+                    return ExportedFileResult {
+                        ok: false,
+                        path: None,
+                        filename: safe_name,
+                        mime_type,
+                        byte_size: bytes.len() as u64,
+                        open_blocked: block_reason.is_some(),
+                        open_block_reason: block_reason,
+                        error_message: Some(format!("Failed writing exported file: {e}")),
+                    };
+                }
+            }
+            let _ = set_strict_read_only(&dst_path);
+            return ExportedFileResult {
+                ok: true,
+                path: Some(dst_path.to_string_lossy().to_string()),
+                filename: safe_name,
+                mime_type,
+                byte_size: bytes.len() as u64,
+                open_blocked: block_reason.is_some(),
+                open_block_reason: block_reason,
+                error_message: None,
+            };
+        }
+
+        ExportedFileResult {
+            ok: false,
+            path: None,
+            filename: safe_name,
+            mime_type,
+            byte_size: expected_size,
+            open_blocked: block_reason.is_some(),
+            open_block_reason: block_reason,
+            error_message: Some("File payload is not synced locally yet or decryption key is withheld.".to_string()),
         }
     }
 
@@ -22907,5 +23572,334 @@ END:VCARD\r\n";
 
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_dir_all(db_path.with_extension("blobs"));
+    }
+
+    #[test]
+    fn file_attachment_markdown_routing_is_strict() {
+        let node = boot_ide_test_node("file_md_routing");
+
+        // 1. Valid UTF-8 .md without NUL bytes -> imports as Document
+        let md_bytes = b"# Budget Plan\n\nQuarterly notes.\n".to_vec();
+        let md_out = node.ingest_file_attachment(
+            "budget_notes.md".to_string(),
+            String::new(),
+            md_bytes,
+        );
+        assert!(md_out.ok, "valid .md ingest failed: {:?}", md_out.error_message);
+        let md_tree = node.inspect_slot(0).expect("Document on ToS");
+        assert!(
+            matches!(
+                md_tree.nodes[md_tree.root as usize].kind,
+                UiKind::Document { ref title, .. } if title == "Budget Plan"
+            ),
+            "valid UTF-8 .md must import as UiKind::Document, got {:?}",
+            md_tree.nodes[md_tree.root as usize].kind
+        );
+
+        // 2. Binary .md containing NUL byte -> MUST NOT be guessed as Document; stays FileAttachment
+        let bin_md = vec![b'#', b' ', 0u8, b'X', 0xFF];
+        let bin_out = node.ingest_file_attachment(
+            "corrupt.md".to_string(),
+            "text/markdown".to_string(),
+            bin_md,
+        );
+        assert!(bin_out.ok, "binary .md ingest failed: {:?}", bin_out.error_message);
+        let bin_tree = node.inspect_slot(0).expect("File on ToS");
+        assert!(
+            matches!(
+                bin_tree.nodes[bin_tree.root as usize].kind,
+                UiKind::FileAttachment { ref filename, .. } if filename == "corrupt.md"
+            ),
+            "binary .md must remain UiKind::FileAttachment, got {:?}",
+            bin_tree.nodes[bin_tree.root as usize].kind
+        );
+
+        // 3. .txt containing Markdown syntax (# Heading) -> stays FileAttachment (strict .md extension rule)
+        let txt_md = b"# Not Markdown\n\nJust plain text.\n".to_vec();
+        let txt_out = node.ingest_file_attachment(
+            "readme.txt".to_string(),
+            "text/plain".to_string(),
+            txt_md,
+        );
+        assert!(txt_out.ok, ".txt ingest failed: {:?}", txt_out.error_message);
+        let txt_tree = node.inspect_slot(0).expect("File on ToS");
+        assert!(
+            matches!(
+                txt_tree.nodes[txt_tree.root as usize].kind,
+                UiKind::FileAttachment { ref filename, ref mime_type, .. }
+                    if filename == "readme.txt" && mime_type == "text/plain"
+            ),
+            ".txt must NOT be guessed as Markdown, got {:?}",
+            txt_tree.nodes[txt_tree.root as usize].kind
+        );
+    }
+
+    #[test]
+    fn file_attachment_cas_ingest_export_and_open_blocking() {
+        let node = boot_ide_test_node("file_cas_open_block");
+
+        // 1. Filename sanitization & .ods spreadsheet ingest/export
+        let ods_bytes = b"PK\x03\x04fake-opendocument-spreadsheet-content".to_vec();
+        let out = node.ingest_file_attachment(
+            "../../\u{202E}Q1_budget.ods".to_string(),
+            String::new(),
+            ods_bytes.clone(),
+        );
+        assert!(out.ok, "ingest .ods failed: {:?}", out.error_message);
+        let tree = node.inspect_slot(0).expect("inspect .ods");
+        let root = &tree.nodes[tree.root as usize];
+        let handle = root.item_handle.clone().expect("FileAttachment handle");
+        match &root.kind {
+            UiKind::FileAttachment {
+                filename,
+                mime_type,
+                extension,
+                byte_size,
+                blob_ready,
+                has_key,
+                open_blocked,
+                ..
+            } => {
+                assert_eq!(filename, "Q1_budget.ods");
+                assert_eq!(
+                    mime_type,
+                    "application/vnd.oasis.opendocument.spreadsheet"
+                );
+                assert_eq!(extension, "ods");
+                assert_eq!(*byte_size, ods_bytes.len() as u64);
+                assert!(*blob_ready);
+                assert!(*has_key);
+                assert!(!*open_blocked);
+            }
+            other => panic!("expected UiKind::FileAttachment, got {other:?}"),
+        }
+
+        let exported = node.export_file_attachment(handle, true);
+        assert!(exported.ok, "export_file_attachment failed: {:?}", exported.error_message);
+        assert!(!exported.open_blocked);
+        let exp_path = PathBuf::from(exported.path.expect("exported path"));
+        assert_eq!(
+            exp_path.file_name().and_then(|s| s.to_str()),
+            Some("Q1_budget.ods")
+        );
+        assert_eq!(std::fs::read(&exp_path).unwrap(), ods_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&exp_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode & 0o111, 0, "exported file must be non-executable");
+            assert_eq!(mode & 0o222, 0, "exported file must be read-only");
+        }
+
+        // 2. Executables / scripts / launchers blocked for for_open=true, allowed for for_open=false (Save Copy)
+        for (fname, mime, payload) in [
+            ("installer.apk", "application/vnd.android.package-archive", b"PK\x03\x04apk".as_slice()),
+            ("run.sh", "text/x-shellscript", b"#!/bin/sh\necho hi\n".as_slice()),
+            ("evil.desktop", "application/x-desktop", b"[Desktop Entry]\nExec=id\n".as_slice()),
+        ] {
+            let inj = node.ingest_file_attachment(
+                fname.to_string(),
+                mime.to_string(),
+                payload.to_vec(),
+            );
+            assert!(inj.ok, "ingest {fname} failed: {:?}", inj.error_message);
+            let t = node.inspect_slot(0).unwrap();
+            let h = t.nodes[t.root as usize].item_handle.clone().unwrap();
+            assert!(
+                matches!(t.nodes[t.root as usize].kind, UiKind::FileAttachment { open_blocked: true, .. }),
+                "{fname} must flag open_blocked=true"
+            );
+
+            let open_res = node.export_file_attachment(h.clone(), true);
+            assert!(!open_res.ok, "{fname} must be blocked for_open=true");
+            assert!(open_res.open_blocked);
+            assert!(open_res.path.is_none());
+
+            let save_res = node.export_file_attachment(h, false);
+            assert!(save_res.ok, "{fname} Save Copy (for_open=false) must succeed: {:?}", save_res.error_message);
+            let saved = PathBuf::from(save_res.path.unwrap());
+            assert_eq!(std::fs::read(&saved).unwrap(), payload);
+        }
+
+        // 3. strip_private_keys_if_no_reshare strips top-level AND nested blob keys when reshare?: false
+        let nested_item = assoc::Association::derive_iter([
+            (fit!("type"), fit!("File")),
+            (fit!("reshare?"), false.fit()),
+            (fit!("key"), vec![7u8; 32].fit()),
+            (
+                fit!("blob"),
+                assoc::Association::derive_iter([
+                    (fit!("type"), fit!("Blob")),
+                    (fit!("merkle_root"), encode_b64(&[3u8; 32]).fit()),
+                    (fit!("key"), vec![9u8; 32].fit()),
+                    (fit!("blob_key"), vec![8u8; 32].fit()),
+                ])
+                .fit(),
+            ),
+        ])
+        .fit();
+        let stripped = strip_private_keys_if_no_reshare(&nested_item);
+        let stripped_entries = extract_assoc_entries(&stripped).unwrap();
+        assert!(!stripped_entries.contains_key("key"));
+        let nested_clean = extract_assoc_entries(stripped_entries.get("blob").unwrap()).unwrap();
+        assert!(!nested_clean.contains_key("key"));
+        assert!(!nested_clean.contains_key("blob_key"));
+    }
+
+    #[test]
+    fn file_attachment_p2p_sync_encrypted_ods() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_file_hub_{unique_ns}.db"));
+        let db_a = std::env::temp_dir().join(format!("subverse_file_a_{unique_ns}.db"));
+        let db_b = std::env::temp_dir().join(format!("subverse_file_b_{unique_ns}.db"));
+
+        let node_a = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_a.to_string_lossy().to_string(),
+            "Spreadsheet Author".to_string(),
+            Arc::new(MockHost),
+        );
+        let node_b = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_b.to_string_lossy().to_string(),
+            "Spreadsheet Reader".to_string(),
+            Arc::new(MockHost),
+        );
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = TOKIO_RT
+            .block_on(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+
+        assert!(node_a.connect_relay(hub_addr.clone()).ok);
+        assert!(node_b.connect_relay(hub_addr).ok);
+
+        introduce_via_qr(
+            &node_a,
+            &node_b,
+            "Spreadsheet Reader",
+            "Spreadsheet Author",
+            true,
+        );
+        let dm_b_on_a = node_a
+            .weaves()
+            .into_iter()
+            .find(|w| w.title == "Spreadsheet Reader")
+            .expect("Node A DM weave")
+            .weave_id;
+        let dm_a_on_b = node_b
+            .weaves()
+            .into_iter()
+            .find(|w| w.title == "Spreadsheet Author")
+            .expect("Node B DM weave")
+            .weave_id;
+
+        // Multi-chunk-ish deterministic payload (> 262 KiB) to verify multi-chunk encrypted CAS swarming
+        let mut ods_payload = b"PK\x03\x04OPENDOCUMENT_SPREADSHEET_HEADER".to_vec();
+        while ods_payload.len() < 300_000 {
+            let idx = (ods_payload.len() % 251) as u8;
+            ods_payload.push(idx ^ 0x5A);
+        }
+
+        let inj = node_a.ingest_file_attachment(
+            "budget.ods".to_string(),
+            String::new(),
+            ods_payload.clone(),
+        );
+        assert!(inj.ok, "Node A ingest_file_attachment failed: {:?}", inj.error_message);
+        let send_out = node_a.send_stack_slot_to_weave(0, dm_b_on_a);
+        assert!(send_out.ok, "Node A send_stack_slot_to_weave failed: {:?}", send_out.error_message);
+
+        // Node B polls DM until UiKind::FileAttachment appears
+        let mut received_handle: Option<String> = None;
+        for _ in 0..50 {
+            let items = node_b.weave_items(dm_a_on_b.clone());
+            for it in &items {
+                let t = &it.content;
+                if let UiKind::Message { content_node, .. } = &t.nodes[t.root as usize].kind {
+                    let inner = &t.nodes[*content_node as usize];
+                    if let UiKind::FileAttachment {
+                        ref filename,
+                        has_key,
+                        ..
+                    } = inner.kind
+                    {
+                        if filename == "budget.ods" && has_key {
+                            received_handle = inner.item_handle.clone();
+                            break;
+                        }
+                    }
+                }
+            }
+            if received_handle.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        let remote_handle = received_handle.expect("Node B must receive FileAttachment in DM");
+
+        // Push to Stack on Node B and export over P2P CAS
+        node_b.tap_item_handle(remote_handle);
+        let stack_tree = node_b.inspect_slot(0).expect("Node B inspect_slot");
+        let stack_handle = stack_tree.nodes[stack_tree.root as usize]
+            .item_handle
+            .clone()
+            .expect("Node B stack handle");
+
+        let export_res = node_b.export_file_attachment(stack_handle, true);
+        assert!(
+            export_res.ok,
+            "Node B export_file_attachment failed: {:?}",
+            export_res.error_message
+        );
+        let exported_path = PathBuf::from(export_res.path.expect("exported path"));
+        assert_eq!(
+            exported_path.file_name().and_then(|s| s.to_str()),
+            Some("budget.ods")
+        );
+        assert_eq!(
+            std::fs::read(&exported_path).expect("read exported budget.ods"),
+            ods_payload
+        );
+
+        let after_tree = node_b.inspect_slot(0).expect("Node B re-inspect");
+        assert!(
+            matches!(
+                after_tree.nodes[after_tree.root as usize].kind,
+                UiKind::FileAttachment { blob_ready: true, has_key: true, .. }
+            ),
+            "after P2P export, blob_ready must be true, got {:?}",
+            after_tree.nodes[after_tree.root as usize].kind
+        );
+
+        let _ = TOKIO_RT.block_on(kcats_p2p::peer_stop(hub_peer).into_future());
+        for p in [&hub_db, &db_a, &db_b] {
+            let _ = std::fs::remove_file(p);
+            let _ = std::fs::remove_dir_all(p.with_extension("blobs"));
+        }
     }
 }
