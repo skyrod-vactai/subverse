@@ -5,9 +5,11 @@ pub mod markdown_doc;
 pub mod seed;
 pub mod ui_model;
 pub mod vcard;
+pub mod visual_hash;
 pub mod word_help;
 
 pub use ui_model::*;
+pub use visual_hash::{visual_hash_portrait, VisualHashPortrait};
 
 use cache::cache::Cache;
 use graph_store::{
@@ -96,6 +98,89 @@ const NOTIFY_STEP_LIMIT: usize = 100_000;
 
 const SUBVERSE_MODULE_TEMPLATE: &str = include_str!("subverse.kcats");
 const DEFAULT_CHAT_WEAVER_SRC: &str = include_str!("chat_weaver.kcats");
+const BATTERIES_SRC: &str = include_str!("batteries.kcats");
+
+#[derive(Clone)]
+struct BatteryTemplate {
+    battery_id: String,
+    weave_id: String,
+    title: String,
+    icon: String,
+    default_enabled: bool,
+    description: String,
+    program_item: Item,
+    program_source: String,
+}
+
+static BATTERY_TEMPLATES: Lazy<Vec<BatteryTemplate>> = Lazy::new(|| {
+    let mut out = Vec::new();
+    let Ok(mut parsed) = serialize::parse(BATTERIES_SRC.to_string()) else {
+        return out;
+    };
+    let Some(Item::List(items)) = parsed.pop_front() else {
+        return out;
+    };
+    for raw in items.iter() {
+        let Some(entries) = extract_assoc_entries(raw) else {
+            continue;
+        };
+        let Some(battery_id) = entries
+            .get("id")
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let Some(title) = entries
+            .get("title")
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let weave_id = entries
+            .get("weave_id")
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("battery_{battery_id}"));
+        let icon = entries
+            .get("icon")
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "🧶".to_string());
+        let default_enabled = entries
+            .get("default?")
+            .map(mapper::item_as_bool)
+            .unwrap_or(false);
+        let description = entries
+            .get("description")
+            .and_then(item_as_str)
+            .unwrap_or_default();
+        let Some(program_item) = entries
+            .get("program")
+            .cloned()
+            .filter(|p| matches!(p, Item::Program(_) | Item::List(_)))
+        else {
+            continue;
+        };
+        let program_source = program_item.emit();
+        out.push(BatteryTemplate {
+            battery_id,
+            weave_id,
+            title,
+            icon,
+            default_enabled,
+            description,
+            program_item,
+            program_source,
+        });
+    }
+    out
+});
+
+fn load_battery_templates() -> &'static [BatteryTemplate] {
+    BATTERY_TEMPLATES.as_slice()
+}
 
 /// Bidirectional callback interface implemented by Android (Kotlin) and iOS (Swift).
 #[uniffi::export(with_foreign)]
@@ -1144,6 +1229,9 @@ struct WeaveInstance {
     summary: WeaveSummary,
     kind: WeaveKind,
     category: WeaveCategory,
+    is_paused: bool,
+    is_hidden: bool,
+    battery_id: Option<String>,
     explicit_notify_policy: Option<String>,
     last_notify_error: Option<String>,
     room_id: Option<String>,
@@ -1292,11 +1380,14 @@ struct SessionInner {
     last_peer_count: usize,
     weaves: HashMap<String, WeaveInstance>,
     weave_order: Vec<String>,
+    archived_weaves: HashSet<String>,
     handoff_labels: HashMap<usize, String>,
     watched_local_inputs: HashMap<String, AbortHandle>,
     jobs: BTreeMap<String, Item>,
     shipping_address: String,
     saved_relays: Vec<String>,
+    seeded_batteries: Vec<String>,
+    auto_seed_batteries: bool,
     history: Vec<HistoryEntry>,
     handles: HashMap<String, Item>,
     citation_misses: HashSet<String>,
@@ -1925,10 +2016,13 @@ fn install_subverse_module(
 }
 
 const NOTIFY_REVOKED_WORDS: &[&str] = &[
+    "add-battery",
     "aead-open",
     "aead-seal",
     "animate",
+    "archive-weave",
     "attend",
+    "batteries",
     "bg",
     "blob-file",
     "blob-get",
@@ -1946,8 +2040,10 @@ const NOTIFY_REVOKED_WORDS: &[&str] = &[
     "cypher-write",
     "decache",
     "default-peer",
+    "delete-weave",
     "dht-get",
     "dht-put",
+    "enable-battery",
     "ensure-stream",
     "file-in",
     "file-out",
@@ -1960,6 +2056,7 @@ const NOTIFY_REVOKED_WORDS: &[&str] = &[
     "graph-watch",
     "halt",
     "handoff",
+    "hide-weave",
     "introduce",
     "jobs",
     "join-room",
@@ -1972,6 +2069,7 @@ const NOTIFY_REVOKED_WORDS: &[&str] = &[
     "notify-when",
     "open-book",
     "open-external",
+    "pause-weave",
     "peer-connect",
     "peer-peers",
     "peer-relay",
@@ -1982,9 +2080,11 @@ const NOTIFY_REVOKED_WORDS: &[&str] = &[
     "public-stream",
     "random",
     "receiver",
+    "remove-weave",
     "reset-notify",
     "respond-to",
     "responses",
+    "resume-weave",
     "root-assign",
     "root-create",
     "root-revoke",
@@ -1992,8 +2092,11 @@ const NOTIFY_REVOKED_WORDS: &[&str] = &[
     "send-to",
     "sender",
     "serversocket",
+    "show-weave",
     "socket",
     "standard",
+    "start-weave",
+    "starter-weaves",
     "stop",
     "stream-cap",
     "stream-chunk",
@@ -2008,11 +2111,16 @@ const NOTIFY_REVOKED_WORDS: &[&str] = &[
     "stream-sync",
     "stream-unfollow",
     "stream-unlock",
+    "task-for",
     "timer",
+    "unhide-weave",
     "vault",
     "view-stream",
     "weave-items",
+    "weave-job",
     "weave-pipe",
+    "weave-task",
+    "weaves",
 ];
 
 const WEAVE_REVOKED_WORDS: &[&str] = &[
@@ -2070,6 +2178,23 @@ const WEAVE_REVOKED_WORDS: &[&str] = &[
     "new-weave",
     "view-stream",
     "weave-pipe",
+    "weave-task",
+    "task-for",
+    "weave-job",
+    "weaves",
+    "pause-weave",
+    "resume-weave",
+    "start-weave",
+    "hide-weave",
+    "show-weave",
+    "unhide-weave",
+    "delete-weave",
+    "archive-weave",
+    "remove-weave",
+    "batteries",
+    "starter-weaves",
+    "enable-battery",
+    "add-battery",
     "weave-items",
     "join-room",
     "send-to",
@@ -2226,6 +2351,14 @@ fn build_weave_summary(
     category_defaults: &HashMap<WeaveCategory, String>,
 ) -> WeaveSummary {
     let mut s = w.summary.clone();
+    s.peer_root_address = w.peer_root.clone();
+    if w.kind == WeaveKind::Peer {
+        if s.provenance.starts_with("E2EE P2P Peer · ") {
+            s.provenance = "E2EE P2P Peer".to_string();
+        } else if s.provenance == "Introduced in person (QR)" {
+            s.provenance = "Self-introduced".to_string();
+        }
+    }
     let eff = effective_notify_predicate_for_weave(w, category_defaults);
     s.category = w.category;
     s.notify_inherited =
@@ -2233,8 +2366,23 @@ fn build_weave_summary(
     s.is_muted = w.category == WeaveCategory::Workspace || is_predicate_trivially_silent(&eff);
     s.notify_predicate = eff;
     s.last_notify_error = w.last_notify_error.clone();
-    if let Some(Item::Task(ref t)) = w.task_handle {
-        s.is_running = t.status_str() == "running";
+    s.is_paused = w.is_paused;
+    s.is_hidden = w.is_hidden;
+    s.is_deletable = w.kind != WeaveKind::Workspace;
+    s.battery_id = w.battery_id.clone();
+    s.is_running = if w.is_paused || w.kind == WeaveKind::Workspace {
+        false
+    } else if let Some(Item::Task(ref t)) = w.task_handle {
+        t.status_str() == "running"
+    } else {
+        w.kind != WeaveKind::Custom
+    };
+    if w.items.is_empty() && !s.is_running && w.kind != WeaveKind::Workspace {
+        s.preview = if w.is_paused {
+            "Paused".to_string()
+        } else {
+            "Stopped".to_string()
+        };
     }
     s
 }
@@ -2508,7 +2656,12 @@ fn eval_notify_predicate_sync(
     Ok(Some((None, None, false)))
 }
 
-fn message_body_for_notification(db_path: &Path, item: &Item) -> String {
+fn message_body_for_notification(
+    db_path: &Path,
+    item: &Item,
+    author_names: Option<&HashMap<String, String>>,
+    intro_statuses: Option<&HashMap<String, String>>,
+) -> String {
     if let Some(entries) = extract_assoc_entries(item) {
         let is_msg = entries
             .get("type")
@@ -2517,6 +2670,69 @@ fn message_body_for_notification(db_path: &Path, item: &Item) -> String {
             .unwrap_or(false);
         if is_msg {
             if let Some(content) = entries.get("content") {
+                if let Some(ce) = extract_assoc_entries(content) {
+                    let is_intro = ce
+                        .get("type")
+                        .and_then(item_as_str)
+                        .is_some_and(|t| {
+                            t.eq_ignore_ascii_case("introductioninvite")
+                                || t.eq_ignore_ascii_case("introinvite")
+                        });
+                    if is_intro {
+                        let invite_id = ce
+                            .get("invite_id")
+                            .or_else(|| ce.get("id"))
+                            .and_then(item_as_str)
+                            .unwrap_or_default();
+                        let introducer_addr = ce
+                            .get("introducer_address")
+                            .and_then(item_as_str)
+                            .unwrap_or_default();
+                        let introducer_name = author_names
+                            .and_then(|m| m.get(&introducer_addr))
+                            .filter(|s| !s.trim().is_empty())
+                            .cloned()
+                            .or_else(|| {
+                                ce.get("introducer_name")
+                                    .and_then(item_as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                            })
+                            .unwrap_or_else(|| "Contact".to_string());
+                        let subject = ce
+                            .get("subject_display_name")
+                            .and_then(item_as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "a contact".to_string());
+                        let note = ce
+                            .get("note")
+                            .and_then(item_as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let status = intro_statuses
+                            .and_then(|m| m.get(&invite_id))
+                            .map(String::as_str)
+                            .unwrap_or("pending");
+                        return match (status, note) {
+                            ("auto_accepted", Some(n)) => {
+                                format!("⚡ Auto-added {subject} via {introducer_name}: \"{n}\"")
+                            }
+                            ("auto_accepted", None) => {
+                                format!("⚡ Auto-added {subject} via {introducer_name}")
+                            }
+                            ("already_contact", _) => {
+                                format!(
+                                    "🔗 {introducer_name} introduced you to {subject} (already a contact)"
+                                )
+                            }
+                            (_, Some(n)) => {
+                                format!("🔗 {introducer_name} wants to introduce you to {subject}: \"{n}\"")
+                            }
+                            (_, None) => {
+                                format!("🔗 {introducer_name} wants to introduce you to {subject}")
+                            }
+                        };
+                    }
+                }
                 return preview_summary_for_item(db_path, content);
             }
         }
@@ -3908,16 +4124,60 @@ fn maybe_queue_own_vault_device_write(
     ));
 }
 
-fn build_settings_item(shipping_address: &str, saved_relays: &[String]) -> Item {
+fn build_settings_item(
+    shipping_address: &str,
+    saved_relays: &[String],
+    seeded_batteries: &[String],
+) -> Item {
     let relay_list: List = saved_relays.iter().map(|r| r.clone().fit()).collect();
+    let seeded_list: List = seeded_batteries.iter().map(|b| b.clone().fit()).collect();
     assoc::Association::derive_iter([
         (fit!("type"), fit!("NodeSettings")),
         (fit!("id"), fit!("settings_main")),
         (fit!("name"), fit!("Settings")),
         (fit!("shipping_address"), shipping_address.to_string().fit()),
         (fit!("relays"), relay_list.fit()),
+        (fit!("seeded_batteries"), seeded_list.fit()),
     ])
     .fit()
+}
+
+/// Applies a `NodeSettings` item into `(shipping_address, saved_relays, seeded_batteries)`,
+/// returning any newly added relay addresses.
+fn apply_node_settings_item(
+    item: &Item,
+    shipping_address: &mut String,
+    saved_relays: &mut Vec<String>,
+    seeded_batteries: &mut Vec<String>,
+) -> Vec<String> {
+    let mut new_relays = Vec::new();
+    let Some(e) = extract_assoc_entries(item) else {
+        return new_relays;
+    };
+    if e.get("type").and_then(item_as_str).as_deref() != Some("NodeSettings") {
+        return new_relays;
+    }
+    if let Some(addr) = e.get("shipping_address").and_then(item_as_str) {
+        if !addr.is_empty() {
+            *shipping_address = addr;
+        }
+    }
+    if let Some(Item::List(rels)) = e.get("relays") {
+        for r in rels.iter().filter_map(item_as_str) {
+            if !r.is_empty() && !saved_relays.contains(&r) {
+                saved_relays.push(r.clone());
+                new_relays.push(r);
+            }
+        }
+    }
+    if let Some(Item::List(seeded)) = e.get("seeded_batteries") {
+        for b in seeded.iter().filter_map(item_as_str) {
+            if !b.is_empty() && !seeded_batteries.contains(&b) {
+                seeded_batteries.push(b);
+            }
+        }
+    }
+    new_relays
 }
 
 fn build_peer_contact_item(c: &PeerContactInfo) -> Item {
@@ -3992,11 +4252,64 @@ fn build_same_actor_edge_item(
     .fit()
 }
 
+fn normalize_intro_method(raw: &str, is_self: bool) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "self" | "qr" | "direct" => "self",
+        "brokered" | "online" | "third_party" => "brokered",
+        _ => {
+            if is_self {
+                "self"
+            } else {
+                "brokered"
+            }
+        }
+    }
+}
+
+fn lookup_direct_intro_policy(
+    store: &graph_store::store::GraphStore,
+    target_address: &str,
+    contacts_sids: &[String],
+    fallback_can_introduce: bool,
+) -> (String, IntroPolicy) {
+    let target_node_id = format!("subverse_{target_address}");
+    let mut method = String::new();
+    let mut direct_can_introduce = fallback_can_introduce;
+    let mut policy_opt: Option<String> = None;
+    if let Ok(mut stmt) = store.connection().prepare(
+        "SELECT _stream_id, properties FROM current_edges WHERE target_id = ?1 AND relation = 'introduced' ORDER BY timestamp DESC, _stream_id DESC, id DESC",
+    ) {
+        if let Ok(rows) = stmt.query_map([target_node_id.as_str()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            if let Some((_, props_str)) =
+                rows.flatten().find(|(sid, _)| contacts_sids.contains(sid))
+            {
+                if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&props_str) {
+                    if let Some(m) = map.get("method").and_then(|v| v.as_str()) {
+                        method = m.to_string();
+                    }
+                    if let Some(ci) = map.get("can_introduce").and_then(|v| v.as_bool()) {
+                        direct_can_introduce = ci;
+                    } else if let Some(n) = map.get("can_introduce").and_then(|v| v.as_i64()) {
+                        direct_can_introduce = n != 0;
+                    }
+                    if let Some(ip) = map.get("intro_policy").and_then(|v| v.as_str()) {
+                        policy_opt = Some(ip.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let policy = IntroPolicy::from_str_or_bool(policy_opt.as_deref(), direct_can_introduce);
+    (method, policy)
+}
+
 fn build_introduced_edge_item(
     introducer_address: &str,
     subject_address: &str,
     method: &str,
-    can_introduce: bool,
+    intro_policy: IntroPolicy,
     local_name: &str,
     introduced_at_ms: i64,
 ) -> Item {
@@ -4015,16 +4328,27 @@ fn build_introduced_edge_item(
             format!("subverse_{subject_address}").fit(),
         ),
         (fit!("method"), method.to_string().fit()),
-        (fit!("can_introduce"), can_introduce.fit()),
+        (
+            fit!("can_introduce"),
+            intro_policy.allows_introductions().fit(),
+        ),
+        (
+            fit!("intro_policy"),
+            intro_policy.as_str().to_string().fit(),
+        ),
         (fit!("local_name"), local_name.to_string().fit()),
         (fit!("introduced_at"), Item::Int(introduced_at_ms)),
     ])
     .fit()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_weave_spec_item(
     summary: &WeaveSummary,
     kind: WeaveKind,
+    is_paused: bool,
+    is_hidden: bool,
+    battery_id: Option<&str>,
     room_id: Option<&str>,
     peer_root: Option<&str>,
     peer_dh_pub: Option<&[u8; 32]>,
@@ -4043,10 +4367,11 @@ fn build_weave_spec_item(
         (fit!("name"), summary.title.clone().fit()),
         (fit!("title"), summary.title.clone().fit()),
         (fit!("icon"), summary.avatar_glyph.clone().fit()),
-        (fit!("status"), fit!("active")),
+        (fit!("status"), if is_paused { fit!("paused") } else { fit!("active") }),
         (fit!("weave_kind"), kind.as_str().to_string().fit()),
         (fit!("local-input?"), summary.has_local_input.fit()),
         (fit!("anonymous?"), summary.is_anonymous.fit()),
+        (fit!("hidden?"), is_hidden.fit()),
         (fit!("provenance"), summary.provenance.clone().fit()),
         (fit!("inputs"), inputs_list.fit()),
         (fit!("outputs"), outputs_list.fit()),
@@ -4057,6 +4382,9 @@ fn build_weave_spec_item(
                 .unwrap_or_else(default_chat_weaver_program),
         ),
     ];
+    if let Some(bid) = battery_id {
+        pairs.push((fit!("battery_id"), bid.to_string().fit()));
+    }
     if let Some(rid) = room_id {
         pairs.push((fit!("room_id"), rid.to_string().fit()));
     }
@@ -4082,6 +4410,9 @@ fn build_weave_spec_from_instance(w: &WeaveInstance) -> Item {
     build_weave_spec_item(
         &w.summary,
         w.kind,
+        w.is_paused,
+        w.is_hidden,
+        w.battery_id.as_deref(),
         w.room_id.as_deref(),
         w.peer_root.as_deref(),
         w.peer_dh_pub.as_ref(),
@@ -4092,6 +4423,21 @@ fn build_weave_spec_from_instance(w: &WeaveInstance) -> Item {
         w.explicit_notify_policy.as_deref(),
         w.citation_prefix.as_deref(),
     )
+}
+
+fn build_archived_weave_item(w: &WeaveInstance) -> Item {
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("type"), fit!("Weave")),
+        (fit!("id"), w.summary.weave_id.clone().fit()),
+        (fit!("name"), w.summary.title.clone().fit()),
+        (fit!("title"), w.summary.title.clone().fit()),
+        (fit!("status"), fit!("archived")),
+        (fit!("weave_kind"), w.kind.as_str().to_string().fit()),
+    ];
+    if let Some(ref bid) = w.battery_id {
+        pairs.push((fit!("battery_id"), bid.clone().fit()));
+    }
+    assoc::Association::derive_iter(pairs).fit()
 }
 
 fn queue_role_write(
@@ -4156,7 +4502,12 @@ enum IntroGateOutcome {
     NotIntro,
     OwnSentIntro { invite_id: String },
     DropSilently,
-    Accept {
+    Ask {
+        view: PendingIntroView,
+        subject_dh: [u8; 32],
+        subject_slots: Vec<String>,
+    },
+    AutoAccept {
         view: PendingIntroView,
         subject_dh: [u8; 32],
         subject_slots: Vec<String>,
@@ -4165,14 +4516,15 @@ enum IntroGateOutcome {
 
 /// Cryptographically verifies an incoming `IntroductionInvite` inside a `Message`:
 /// 1. Stream owner (`cap.root_id` / `identities.asserter`) MUST equal `introducer_address`.
-/// 2. `introducer_address` MUST NOT be revoked (`is_identity_revoked`).
+/// 2. Neither `introducer_address` nor `subject_address` is revoked (`dead_identity_reason`).
 /// 3. `(self_root)-[:introduced*1..6]->(introducer_address)` across `contacts_sids` MUST have
-///    `in_trust_path == true` AND `can_introduce == true`!
-/// Anything failing these checks returns `DropSilently` (zero UI, zero notifications, zero DB mutation).
+///    `in_trust_path == true` AND `can_introduce == true`, and `intro_policy` (`Off` / `Ask` / `Auto`)
+///    governs whether the invite is silently dropped, queued for manual confirmation, or auto-accepted.
 fn evaluate_incoming_intro_invite(
     db_path: &Path,
     self_root: &str,
     contacts_sids: &[String],
+    contacts: &HashMap<String, PeerContactInfo>,
     cap: &StreamReadCap,
     msg_item: &Item,
     sent_at_ms: i64,
@@ -4207,10 +4559,16 @@ fn evaluate_incoming_intro_invite(
         .get("introducer_address")
         .and_then(item_as_str)
         .unwrap_or_default();
-    let introducer_name = inv_entries
+    let wire_introducer_name = inv_entries
         .get("introducer_name")
         .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Contact".to_string());
+    let introducer_name = contacts
+        .get(&introducer_address)
+        .map(|c| c.device_name.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(wire_introducer_name);
     let subject_address = inv_entries
         .get("subject_address")
         .and_then(item_as_str)
@@ -4218,7 +4576,13 @@ fn evaluate_incoming_intro_invite(
     let subject_display_name = inv_entries
         .get("subject_display_name")
         .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Subverse User".to_string());
+    let note = inv_entries
+        .get("note")
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let Some(subject_dh) = inv_entries
         .get("subject_dh_pubkey")
         .and_then(extract_bytes_32)
@@ -4245,9 +4609,9 @@ fn evaluate_incoming_intro_invite(
     let Ok(introducer_bytes) = decode_digest_32(&introducer_address) else {
         return IntroGateOutcome::DropSilently;
     };
-    if decode_digest_32(&subject_address).is_err() {
+    let Ok(subject_bytes) = decode_digest_32(&subject_address) else {
         return IntroGateOutcome::DropSilently;
-    }
+    };
 
     let stream_owner_addr = cap.root_id.map(|r| encode_b64(&r)).or_else(|| {
         kcats_db::open_shared_store(db_path)
@@ -4274,6 +4638,11 @@ fn evaluate_incoming_intro_invite(
         .ok()
         .flatten()
         .is_some()
+        || store
+            .dead_identity_reason(&subject_bytes)
+            .ok()
+            .flatten()
+            .is_some()
     {
         return IntroGateOutcome::DropSilently;
     }
@@ -4287,18 +4656,44 @@ fn evaluate_incoming_intro_invite(
         return IntroGateOutcome::DropSilently;
     }
 
-    IntroGateOutcome::Accept {
-        view: PendingIntroView {
-            invite_id,
-            introducer_address,
-            introducer_name,
-            subject_address,
-            subject_display_name,
-            sent_at_ms,
-            status: "pending".to_string(),
+    let (_, intro_policy) = lookup_direct_intro_policy(
+        &store,
+        &introducer_address,
+        contacts_sids,
+        path_status.can_introduce,
+    );
+    if !intro_policy.allows_introductions() {
+        return IntroGateOutcome::DropSilently;
+    }
+
+    let introducer_weave_id = format!(
+        "peer:{}",
+        &introducer_address[..16.min(introducer_address.len())]
+    );
+    let view = PendingIntroView {
+        invite_id,
+        introducer_address,
+        introducer_weave_id,
+        introducer_name,
+        subject_address,
+        subject_display_name,
+        note,
+        sent_at_ms,
+        status: "pending".to_string(),
+    };
+
+    match intro_policy {
+        IntroPolicy::Off => IntroGateOutcome::DropSilently,
+        IntroPolicy::Ask => IntroGateOutcome::Ask {
+            view,
+            subject_dh,
+            subject_slots,
         },
-        subject_dh,
-        subject_slots,
+        IntroPolicy::Auto => IntroGateOutcome::AutoAccept {
+            view,
+            subject_dh,
+            subject_slots,
+        },
     }
 }
 
@@ -4502,7 +4897,7 @@ fn insert_weave_record_ordered(db_path: &Path, w: &mut WeaveInstance, rec_id: St
     if !w.seen_msg_ids.insert(rec_id.clone()) {
         return false;
     }
-    let preview = preview_summary_for_item(db_path, &msg_item);
+    let preview = preview_summary_for_weave_record(db_path, w, &msg_item);
     let rec = WeaveRecord {
         id: rec_id,
         sent_at,
@@ -4515,12 +4910,18 @@ fn insert_weave_record_ordered(db_path: &Path, w: &mut WeaveInstance, rec_id: St
         w.items.insert(pos, rec);
     }
     if let Some(last) = w.items.last() {
-        let last_preview = preview_summary_for_item(db_path, &last.item);
+        let last_preview = preview_summary_for_weave_record(db_path, w, &last.item);
         w.preview_update(&last_preview);
     } else {
         w.preview_update(&preview);
     }
     true
+}
+
+struct PendingAutoIntro {
+    view: PendingIntroView,
+    subject_dh: [u8; 32],
+    subject_slots: Vec<String>,
 }
 
 struct HydrateIntroContext<'a> {
@@ -4533,6 +4934,7 @@ struct HydrateIntroContext<'a> {
     pending_intro_slots: &'a mut HashMap<String, Vec<String>>,
     intro_statuses: &'a mut HashMap<String, String>,
     pending_links: Vec<(String, String, i64)>,
+    pending_auto_intros: Vec<PendingAutoIntro>,
 }
 
 /// Synchronously registers every input cap in `GraphStore` and hydrates all contiguous sealed messages `[0..frontier)`.
@@ -4578,6 +4980,7 @@ fn hydrate_weave_inputs_sync(
                         db_path,
                         ctx.self_root,
                         &ctx.contacts_sids,
+                        ctx.contacts,
                         &cap,
                         &msg_item,
                         sent_at,
@@ -4592,7 +4995,7 @@ fn hydrate_weave_inputs_sync(
                                 .entry(invite_id)
                                 .or_insert_with(|| "sent".to_string());
                         }
-                        IntroGateOutcome::Accept {
+                        IntroGateOutcome::Ask {
                             mut view,
                             subject_dh,
                             subject_slots,
@@ -4605,6 +5008,9 @@ fn hydrate_weave_inputs_sync(
                             }
                             if let Some(st) = existing_status {
                                 view.status = st;
+                            } else if ctx.contacts.contains_key(&view.subject_address) {
+                                ctx.intro_statuses
+                                    .insert(view.invite_id.clone(), "already_contact".to_string());
                             } else {
                                 ctx.intro_statuses
                                     .insert(view.invite_id.clone(), "pending".to_string());
@@ -4615,6 +5021,32 @@ fn hydrate_weave_inputs_sync(
                                         .insert(view.invite_id.clone(), subject_slots);
                                 }
                                 ctx.pending_intros.insert(view.invite_id.clone(), view);
+                            }
+                        }
+                        IntroGateOutcome::AutoAccept {
+                            view,
+                            subject_dh,
+                            subject_slots,
+                        } => {
+                            let existing_status =
+                                ctx.intro_statuses.get(&view.invite_id).cloned();
+                            if existing_status.as_deref() == Some("ignored") {
+                                w.seen_msg_ids.insert(msg_id);
+                                continue;
+                            }
+                            if existing_status.is_none() {
+                                if ctx.contacts.contains_key(&view.subject_address) {
+                                    ctx.intro_statuses.insert(
+                                        view.invite_id.clone(),
+                                        "already_contact".to_string(),
+                                    );
+                                } else {
+                                    ctx.pending_auto_intros.push(PendingAutoIntro {
+                                        view,
+                                        subject_dh,
+                                        subject_slots,
+                                    });
+                                }
                             }
                         }
                     }
@@ -4663,7 +5095,7 @@ fn hydrate_weave_inputs_sync(
     }
     w.items.sort_by_key(|r| r.sent_at);
     if let Some(last) = w.items.last() {
-        let last_preview = preview_summary_for_item(db_path, &last.item);
+        let last_preview = preview_summary_for_weave_record(db_path, w, &last.item);
         w.preview_update(&last_preview);
     }
     to_watch
@@ -4679,6 +5111,7 @@ fn ensure_workspace_weave(guard: &mut SessionInner) {
             weave_id: "workspace".to_string(),
             title: "Personal Workspace".to_string(),
             avatar_glyph: "🗂️".to_string(),
+            peer_root_address: None,
             has_local_input: false,
             is_anonymous: false,
             provenance: "Private kcats REPL over local subverse.db (schemas loaded)".to_string(),
@@ -4686,6 +5119,10 @@ fn ensure_workspace_weave(guard: &mut SessionInner) {
             source_count: 1,
             output_count: 0,
             is_running: false,
+            is_paused: false,
+            is_hidden: false,
+            is_deletable: false,
+            battery_id: None,
             category: WeaveCategory::Workspace,
             notify_predicate: "[silent]".to_string(),
             notify_inherited: false,
@@ -4694,6 +5131,9 @@ fn ensure_workspace_weave(guard: &mut SessionInner) {
         },
         kind: WeaveKind::Workspace,
         category: WeaveCategory::Workspace,
+        is_paused: false,
+        is_hidden: false,
+        battery_id: None,
         explicit_notify_policy: Some("[silent]".to_string()),
         last_notify_error: None,
         room_id: None,
@@ -5020,29 +5460,23 @@ async fn follow_and_watch_stream_nodes(
     watch_stream_nodes_at(db_path, stream_id, from_seq, true)
 }
 
-fn launch_custom_weave_instance(
-    db_path: &Path,
-    peer_assoc: &Item,
-    weave_dict: &Dictionary,
-    handoff_labels: &mut HashMap<usize, String>,
-    spec_item: &Item,
-) -> Result<(WeaveInstance, flume::Receiver<Item>), String> {
-    block_on_tokio(launch_custom_weave_instance_async(
-        db_path,
-        peer_assoc,
-        weave_dict,
-        handoff_labels,
-        spec_item,
-    ))
+struct ParsedCustomWeaveMeta {
+    spec: BTreeMap<String, Item>,
+    title: String,
+    weave_id: String,
+    icon: String,
+    has_local_input: bool,
+    is_anonymous: bool,
+    citation_prefix: Option<String>,
+    is_hidden: bool,
+    battery_id: Option<String>,
+    raw_prog: Item,
+    program_source: String,
+    explicit_notify: Option<String>,
+    provenance_override: Option<String>,
 }
 
-async fn launch_custom_weave_instance_async(
-    db_path: &Path,
-    peer_assoc: &Item,
-    weave_dict: &Dictionary,
-    handoff_labels: &mut HashMap<usize, String>,
-    spec_item: &Item,
-) -> Result<(WeaveInstance, flume::Receiver<Item>), String> {
+fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCustomWeaveMeta, String> {
     let Some(spec) = extract_assoc_entries(spec_item) else {
         return Err(
             "new-weave expects a spec association ([[title ...] [program [ ... ]]]).".to_string(),
@@ -5083,6 +5517,14 @@ async fn launch_custom_weave_instance_async(
         .and_then(item_as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let is_hidden = spec
+        .get("hidden?")
+        .map(mapper::item_as_bool)
+        .unwrap_or(false);
+    let battery_id = spec
+        .get("battery_id")
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty());
     let raw_prog = spec
         .get("program")
         .cloned()
@@ -5100,6 +5542,150 @@ async fn launch_custom_weave_instance_async(
         None
     };
     let program_source = raw_prog.emit();
+    let provenance_override = spec.get("provenance").and_then(item_as_str);
+    Ok(ParsedCustomWeaveMeta {
+        spec,
+        title,
+        weave_id,
+        icon,
+        has_local_input,
+        is_anonymous,
+        citation_prefix,
+        is_hidden,
+        battery_id,
+        raw_prog,
+        program_source,
+        explicit_notify,
+        provenance_override,
+    })
+}
+
+fn build_paused_custom_weave_instance(
+    db_path: &Path,
+    spec_item: &Item,
+) -> Result<WeaveInstance, String> {
+    let meta = parse_custom_weave_spec_meta(spec_item)?;
+    let mut input_caps: Vec<StreamReadCap> = Vec::new();
+    let mut raw_input_count = 0u32;
+    for inp in extract_spec_list(meta.spec.get("inputs")) {
+        raw_input_count += 1;
+        if let Some(cap) = StreamReadCap::from_item(&inp) {
+            input_caps.push(cap);
+        } else {
+            let norm = normalize_pairlist_spec(inp);
+            if let Some(cap) = resolve_read_cap_from_spec(db_path, &norm) {
+                input_caps.push(cap);
+            }
+        }
+    }
+    let mut output_caps: Vec<StreamWriteCap> = Vec::new();
+    let mut raw_output_count = 0u32;
+    for outp in extract_spec_list(meta.spec.get("outputs")) {
+        raw_output_count += 1;
+        if let Some(cap) = StreamWriteCap::from_item(&outp) {
+            output_caps.push(cap);
+        } else if let Some(sid) = item_as_str(&outp) {
+            if let Some(cap) = extract_write_cap_from_store(db_path, &sid) {
+                output_caps.push(cap);
+            }
+        }
+    }
+    let provenance = meta.provenance_override.unwrap_or_else(|| {
+        format!(
+            "Custom Weave · {} source{}, {} output{}",
+            raw_input_count,
+            if raw_input_count == 1 { "" } else { "s" },
+            raw_output_count,
+            if raw_output_count == 1 { "" } else { "s" }
+        )
+    });
+    let explicit_notify = meta.explicit_notify;
+    Ok(WeaveInstance {
+        summary: WeaveSummary {
+            weave_id: meta.weave_id,
+            title: meta.title,
+            avatar_glyph: meta.icon,
+            peer_root_address: None,
+            has_local_input: meta.has_local_input,
+            is_anonymous: meta.is_anonymous,
+            provenance,
+            preview: "Paused".to_string(),
+            source_count: raw_input_count,
+            output_count: raw_output_count,
+            is_running: false,
+            is_paused: true,
+            is_hidden: meta.is_hidden,
+            is_deletable: true,
+            battery_id: meta.battery_id.clone(),
+            category: WeaveCategory::Custom,
+            notify_predicate: "[silent]".to_string(),
+            notify_inherited: explicit_notify.is_none(),
+            is_muted: explicit_notify
+                .as_deref()
+                .is_none_or(is_predicate_trivially_silent),
+            last_notify_error: None,
+        },
+        kind: WeaveKind::Custom,
+        category: WeaveCategory::Custom,
+        is_paused: true,
+        is_hidden: meta.is_hidden,
+        battery_id: meta.battery_id,
+        explicit_notify_policy: explicit_notify,
+        last_notify_error: None,
+        room_id: None,
+        peer_root: None,
+        peer_dh_pub: None,
+        peer_author_pk: None,
+        input_caps,
+        output_caps,
+        watched_inputs: HashMap::new(),
+        seen_msg_ids: HashSet::new(),
+        program_item: Some(meta.raw_prog),
+        program_source: Some(meta.program_source),
+        items: Vec::new(),
+        local_input_pipe: None,
+        local_input_rx: None,
+        task_handle: None,
+        citation_prefix: meta.citation_prefix,
+    })
+}
+
+fn launch_custom_weave_instance(
+    db_path: &Path,
+    peer_assoc: &Item,
+    weave_dict: &Dictionary,
+    handoff_labels: &mut HashMap<usize, String>,
+    spec_item: &Item,
+) -> Result<(WeaveInstance, flume::Receiver<Item>), String> {
+    block_on_tokio(launch_custom_weave_instance_async(
+        db_path,
+        peer_assoc,
+        weave_dict,
+        handoff_labels,
+        spec_item,
+    ))
+}
+
+async fn launch_custom_weave_instance_async(
+    db_path: &Path,
+    peer_assoc: &Item,
+    weave_dict: &Dictionary,
+    handoff_labels: &mut HashMap<usize, String>,
+    spec_item: &Item,
+) -> Result<(WeaveInstance, flume::Receiver<Item>), String> {
+    let meta = parse_custom_weave_spec_meta(spec_item)?;
+    let spec = meta.spec;
+    let title = meta.title;
+    let weave_id = meta.weave_id;
+    let icon = meta.icon;
+    let has_local_input = meta.has_local_input;
+    let is_anonymous = meta.is_anonymous;
+    let citation_prefix = meta.citation_prefix;
+    let is_hidden = meta.is_hidden;
+    let battery_id = meta.battery_id;
+    let raw_prog = meta.raw_prog;
+    let explicit_notify = meta.explicit_notify;
+    let program_source = meta.program_source;
     let resolved_prog = raw_prog.clone();
 
     let mut resolved_inputs: Vec<Item> = Vec::new();
@@ -5254,24 +5840,22 @@ async fn launch_custom_weave_instance_async(
         }
     };
 
-    let provenance = spec
-        .get("provenance")
-        .and_then(item_as_str)
-        .unwrap_or_else(|| {
-            format!(
-                "Custom Weave · {} source{}, {} output{}",
-                source_count,
-                if source_count == 1 { "" } else { "s" },
-                output_count,
-                if output_count == 1 { "" } else { "s" }
-            )
-        });
+    let provenance = meta.provenance_override.unwrap_or_else(|| {
+        format!(
+            "Custom Weave · {} source{}, {} output{}",
+            source_count,
+            if source_count == 1 { "" } else { "s" },
+            output_count,
+            if output_count == 1 { "" } else { "s" }
+        )
+    });
 
     let instance = WeaveInstance {
         summary: WeaveSummary {
             weave_id,
             title,
             avatar_glyph: icon,
+            peer_root_address: None,
             has_local_input,
             is_anonymous,
             provenance,
@@ -5283,6 +5867,10 @@ async fn launch_custom_weave_instance_async(
             source_count,
             output_count,
             is_running: true,
+            is_paused: false,
+            is_hidden,
+            is_deletable: true,
+            battery_id: battery_id.clone(),
             category: WeaveCategory::Custom,
             notify_predicate: "[silent]".to_string(),
             notify_inherited: explicit_notify.is_none(),
@@ -5291,6 +5879,9 @@ async fn launch_custom_weave_instance_async(
         },
         kind: WeaveKind::Custom,
         category: WeaveCategory::Custom,
+        is_paused: false,
+        is_hidden,
+        battery_id,
         explicit_notify_policy: explicit_notify,
         last_notify_error: None,
         room_id: None,
@@ -5394,6 +5985,7 @@ fn apply_persisted_weave_item(
     Vec<(String, StreamReadCap, u64)>,
     Option<(String, flume::Receiver<Item>)>,
     Vec<(String, String, i64)>,
+    Vec<PendingAutoIntro>,
 )> {
     let entries = extract_assoc_entries(spec_item)?;
     let t = entries
@@ -5432,6 +6024,7 @@ fn apply_persisted_weave_item(
         .and_then(item_as_str)
         .unwrap_or_else(|| "active".to_string());
     if status.eq_ignore_ascii_case("archived") {
+        guard.archived_weaves.insert(wid.clone());
         if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
             ah.abort();
         }
@@ -5444,8 +6037,19 @@ fn apply_persisted_weave_item(
             }
         }
         guard.weave_order.retain(|id| id != &wid);
-        return Some((wid, Vec::new(), None, Vec::new()));
+        return Some((wid, Vec::new(), None, Vec::new(), Vec::new()));
     }
+    guard.archived_weaves.remove(&wid);
+
+    let is_paused = status.eq_ignore_ascii_case("paused");
+    let is_hidden = entries
+        .get("hidden?")
+        .map(mapper::item_as_bool)
+        .unwrap_or(false);
+    let battery_id = entries
+        .get("battery_id")
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty());
 
     let kind_str = entries
         .get("weave_kind")
@@ -5479,12 +6083,29 @@ fn apply_persisted_weave_item(
         .get("anonymous?")
         .map(mapper::item_as_bool)
         .unwrap_or(false);
-    let provenance = entries
+    let raw_provenance = entries
         .get("provenance")
         .and_then(item_as_str)
         .unwrap_or_else(|| "Subverse Stream Weave".to_string());
+    let provenance = if raw_provenance == "Introduced in person (QR)" {
+        "Self-introduced".to_string()
+    } else {
+        raw_provenance
+    };
     let room_id = entries.get("room_id").and_then(item_as_str);
-    let peer_root = entries.get("peer_root").and_then(item_as_str);
+    let mut peer_root = entries
+        .get("peer_root")
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty());
+    if peer_root.is_none() && kind == WeaveKind::Peer {
+        if let Some(prefix) = wid.strip_prefix("peer:") {
+            peer_root = guard
+                .contacts
+                .keys()
+                .find(|addr| addr.starts_with(prefix))
+                .cloned();
+        }
+    }
     let peer_dh_pub = entries.get("peer_dh_pub").and_then(extract_bytes_32);
     let peer_author_pk = entries.get("peer_author_pk").and_then(extract_bytes_32);
 
@@ -5494,10 +6115,62 @@ fn apply_persisted_weave_item(
             return None;
         }
         let incoming_prog_src = entries.get("program").map(|p| p.emit());
-        if guard.weaves.get(&wid).is_some_and(|ex| {
-            ex.kind == WeaveKind::Custom && ex.program_source == incoming_prog_src
-        }) {
-            return Some((wid, Vec::new(), None, Vec::new()));
+        if is_paused {
+            if let Ok(mut inst) = build_paused_custom_weave_instance(db_path, spec_item) {
+                if let Some(prev) = guard.weaves.get(&wid) {
+                    inst.items = prev.items.clone();
+                    inst.seen_msg_ids = prev.seen_msg_ids.clone();
+                    if inst.explicit_notify_policy.is_none() {
+                        inst.explicit_notify_policy = prev.explicit_notify_policy.clone();
+                    }
+                }
+                if inst.explicit_notify_policy.is_none() {
+                    inst.explicit_notify_policy = guard.persisted_weave_policies.get(&wid).cloned();
+                }
+                sync_weave_notify_summary(&mut inst, &guard.category_defaults);
+                if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
+                    ah.abort();
+                }
+                if let Some(mut prev) = guard.weaves.insert(wid.clone(), inst) {
+                    for (_, ah) in prev.watched_inputs.drain() {
+                        ah.abort();
+                    }
+                    if let Some(Item::Task(old_t)) = prev.task_handle.take() {
+                        old_t.halt();
+                    }
+                }
+                if !guard.weave_order.contains(&wid) {
+                    guard.weave_order.push(wid.clone());
+                }
+                return Some((wid, Vec::new(), None, Vec::new(), Vec::new()));
+            }
+            return None;
+        }
+        if let Some(ex) = guard.weaves.get_mut(&wid) {
+            if ex.kind == WeaveKind::Custom
+                && ex.program_source == incoming_prog_src
+                && !ex.is_paused
+                && ex.task_handle.is_some()
+            {
+                ex.summary.title = title;
+                ex.summary.avatar_glyph = icon;
+                ex.summary.is_anonymous = is_anonymous;
+                ex.is_hidden = is_hidden;
+                if battery_id.is_some() {
+                    ex.battery_id = battery_id;
+                }
+                if let Some(np) = entries
+                    .get("notify_policy")
+                    .and_then(item_as_str)
+                    .and_then(|s| parse_notify_predicate_quotation(&s).ok().map(|(c, _)| c))
+                {
+                    if ex.explicit_notify_policy.is_none() {
+                        ex.explicit_notify_policy = Some(np);
+                    }
+                }
+                sync_weave_notify_summary(ex, &guard.category_defaults);
+                return Some((wid, Vec::new(), None, Vec::new(), Vec::new()));
+            }
         }
         let weave_dict = guard.weave_dict.clone();
         let peer_assoc = guard.peer_assoc.clone();
@@ -5511,6 +6184,10 @@ fn apply_persisted_weave_item(
         );
         if let Ok((mut inst, display_rx)) = res {
             guard.handoff_labels.extend(new_labels);
+            inst.is_hidden = is_hidden;
+            if inst.battery_id.is_none() {
+                inst.battery_id = battery_id;
+            }
             if inst.explicit_notify_policy.is_none() {
                 inst.explicit_notify_policy = guard.persisted_weave_policies.get(&wid).cloned();
             }
@@ -5529,7 +6206,7 @@ fn apply_persisted_weave_item(
             if !guard.weave_order.contains(&wid) {
                 guard.weave_order.push(wid.clone());
             }
-            return Some((wid.clone(), Vec::new(), Some((wid, display_rx)), Vec::new()));
+            return Some((wid.clone(), Vec::new(), Some((wid, display_rx)), Vec::new(), Vec::new()));
         }
         return None;
     }
@@ -5607,61 +6284,82 @@ fn apply_persisted_weave_item(
     let contacts_sids = keys.all_contacts_stream_ids(&guard.role_caps);
 
     if guard.weaves.contains_key(&wid) {
-        let SessionInner {
-            ref mut weaves,
-            ref mut pending_intros,
-            ref mut pending_intro_dh,
-            ref mut pending_intro_slots,
-            ref mut intro_statuses,
-            ref contacts,
-            ..
-        } = *guard;
-        let existing = weaves.get_mut(&wid).unwrap();
-        existing.summary.title = title;
-        existing.summary.avatar_glyph = icon;
-        existing.summary.has_local_input = has_local_input;
-        existing.summary.is_anonymous = is_anonymous;
-        existing.summary.provenance = provenance;
-        existing.category = cat;
-        if let Some(p) = effective_explicit_policy {
-            existing.explicit_notify_policy = Some(p);
-        }
-        existing.room_id = room_id;
-        existing.peer_root = peer_root;
-        existing.peer_dh_pub = peer_dh_pub;
-        existing.peer_author_pk = peer_author_pk;
-        for cap in input_caps {
-            if !existing.input_caps.iter().any(|c| c.stream_id == cap.stream_id) {
-                existing.input_caps.push(cap);
+        let (watchers, pending_links, pending_auto): (
+            Vec<(String, StreamReadCap, u64)>,
+            Vec<(String, String, i64)>,
+            Vec<PendingAutoIntro>,
+        ) = {
+            let SessionInner {
+                ref mut weaves,
+                ref mut pending_intros,
+                ref mut pending_intro_dh,
+                ref mut pending_intro_slots,
+                ref mut intro_statuses,
+                ref contacts,
+                ..
+            } = *guard;
+            let existing = weaves.get_mut(&wid).unwrap();
+            existing.summary.title = title;
+            existing.summary.avatar_glyph = icon;
+            existing.summary.has_local_input = has_local_input;
+            existing.summary.is_anonymous = is_anonymous;
+            existing.summary.provenance = provenance;
+            existing.category = cat;
+            existing.is_paused = is_paused;
+            existing.is_hidden = is_hidden;
+            if battery_id.is_some() {
+                existing.battery_id = battery_id;
             }
-        }
-        if !from_sibling {
-            for ocap in output_caps {
-                if !existing.output_caps.iter().any(|c| c.stream_id == ocap.stream_id) {
-                    existing.output_caps.push(ocap);
+            if is_paused {
+                for (_, ah) in existing.watched_inputs.drain() {
+                    ah.abort();
                 }
             }
-        } else if existing.output_caps.is_empty() && !output_caps.is_empty() {
-            existing.output_caps = output_caps;
-        }
-        sync_weave_notify_summary(existing, &cat_defaults_copy);
-        let mut ictx = HydrateIntroContext {
-            self_root: &keys.root_address,
-            self_dh_sk: &keys.dh_secret,
-            contacts_sids,
-            contacts,
-            pending_intros,
-            pending_intro_dh,
-            pending_intro_slots,
-            intro_statuses,
-            pending_links: Vec::new(),
+            if let Some(p) = effective_explicit_policy {
+                existing.explicit_notify_policy = Some(p);
+            }
+            existing.room_id = room_id;
+            if peer_root.is_some() {
+                existing.peer_root = peer_root.clone();
+            }
+            existing.peer_dh_pub = peer_dh_pub;
+            existing.peer_author_pk = peer_author_pk;
+            for cap in input_caps {
+                if !existing.input_caps.iter().any(|c| c.stream_id == cap.stream_id) {
+                    existing.input_caps.push(cap);
+                }
+            }
+            if !from_sibling {
+                for ocap in output_caps {
+                    if !existing.output_caps.iter().any(|c| c.stream_id == ocap.stream_id) {
+                        existing.output_caps.push(ocap);
+                    }
+                }
+            } else if existing.output_caps.is_empty() && !output_caps.is_empty() {
+                existing.output_caps = output_caps;
+            }
+            sync_weave_notify_summary(existing, &cat_defaults_copy);
+            let mut ictx = HydrateIntroContext {
+                self_root: &keys.root_address,
+                self_dh_sk: &keys.dh_secret,
+                contacts_sids,
+                contacts,
+                pending_intros,
+                pending_intro_dh,
+                pending_intro_slots,
+                intro_statuses,
+                pending_links: Vec::new(),
+                pending_auto_intros: Vec::new(),
+            };
+            let watchers: Vec<(String, StreamReadCap, u64)> =
+                hydrate_weave_inputs_sync(db_path, existing, Some(&mut ictx))
+                    .into_iter()
+                    .filter(|_| !is_paused)
+                    .map(|(c, f)| (wid.clone(), c, f))
+                    .collect();
+            (watchers, ictx.pending_links, ictx.pending_auto_intros)
         };
-        let watchers: Vec<(String, StreamReadCap, u64)> =
-            hydrate_weave_inputs_sync(db_path, existing, Some(&mut ictx))
-                .into_iter()
-                .map(|(c, f)| (wid.clone(), c, f))
-                .collect();
-        return Some((wid, watchers, None, ictx.pending_links));
+        return Some((wid, watchers, None, pending_links, pending_auto));
     }
 
     let (pipe, rx) = Handoff::unbounded_sink();
@@ -5671,6 +6369,7 @@ fn apply_persisted_weave_item(
             weave_id: wid.clone(),
             title,
             avatar_glyph: icon,
+            peer_root_address: peer_root.clone(),
             has_local_input,
             is_anonymous,
             provenance,
@@ -5681,7 +6380,11 @@ fn apply_persisted_weave_item(
             },
             source_count: input_caps.len().max(1) as u32,
             output_count: output_caps.len().max(1) as u32,
-            is_running: true,
+            is_running: !is_paused,
+            is_paused,
+            is_hidden,
+            is_deletable: kind != WeaveKind::Workspace,
+            battery_id: battery_id.clone(),
             category: cat,
             notify_predicate: default_predicate_for_category(cat).to_string(),
             notify_inherited: true,
@@ -5690,6 +6393,9 @@ fn apply_persisted_weave_item(
         },
         kind,
         category: cat,
+        is_paused,
+        is_hidden,
+        battery_id,
         explicit_notify_policy: effective_explicit_policy,
         last_notify_error: None,
         room_id,
@@ -5709,7 +6415,11 @@ fn apply_persisted_weave_item(
         citation_prefix: None,
     };
     sync_weave_notify_summary(&mut inst, &cat_defaults_copy);
-    let (watchers, links): (Vec<(String, StreamReadCap, u64)>, Vec<(String, String, i64)>) = {
+    let (watchers, links, pending_auto): (
+        Vec<(String, StreamReadCap, u64)>,
+        Vec<(String, String, i64)>,
+        Vec<PendingAutoIntro>,
+    ) = {
         let mut ictx = HydrateIntroContext {
             self_root: &keys.root_address,
             self_dh_sk: &keys.dh_secret,
@@ -5720,12 +6430,14 @@ fn apply_persisted_weave_item(
             pending_intro_slots: &mut guard.pending_intro_slots,
             intro_statuses: &mut guard.intro_statuses,
             pending_links: Vec::new(),
+            pending_auto_intros: Vec::new(),
         };
         let w = hydrate_weave_inputs_sync(db_path, &mut inst, Some(&mut ictx))
             .into_iter()
+            .filter(|_| !is_paused)
             .map(|(c, f)| (wid.clone(), c, f))
             .collect();
-        (w, ictx.pending_links)
+        (w, ictx.pending_links, ictx.pending_auto_intros)
     };
     guard.weaves.insert(wid.clone(), inst);
     if !guard.weave_order.contains(&wid) {
@@ -5740,7 +6452,502 @@ fn apply_persisted_weave_item(
             guard.weave_order.push(wid.clone());
         }
     }
-    Some((wid, watchers, None, links))
+    Some((wid, watchers, None, links, pending_auto))
+}
+
+fn build_battery_spec_item(b: &BatteryTemplate) -> Item {
+    assoc::Association::derive_iter([
+        (fit!("weave_id"), b.weave_id.clone().fit()),
+        (fit!("title"), b.title.clone().fit()),
+        (fit!("icon"), b.icon.clone().fit()),
+        (fit!("battery_id"), b.battery_id.clone().fit()),
+        (
+            fit!("provenance"),
+            format!("Starter Weave · {}", b.battery_id).fit(),
+        ),
+        (fit!("program"), b.program_item.clone()),
+    ])
+    .fit()
+}
+
+fn find_battery_template(query: &str) -> Option<&'static BatteryTemplate> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let templates = load_battery_templates();
+    let q_low = q.to_lowercase();
+    templates
+        .iter()
+        .find(|b| b.battery_id == q || b.weave_id == q)
+        .or_else(|| {
+            templates.iter().find(|b| {
+                b.battery_id.eq_ignore_ascii_case(&q_low)
+                    || b.weave_id.eq_ignore_ascii_case(&q_low)
+                    || b.title.eq_ignore_ascii_case(&q_low)
+            })
+        })
+}
+
+fn enable_battery_weave_locked(
+    db_path: &Path,
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    battery_id_or_query: &str,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+    display_pumps: &mut Vec<(String, flume::Receiver<Item>)>,
+    touched_weaves: &mut Vec<String>,
+) -> Result<String, String> {
+    let Some(tpl) = find_battery_template(battery_id_or_query) else {
+        return Err(format!("Unknown starter weave: \"{battery_id_or_query}\""));
+    };
+    let wid = tpl.weave_id.clone();
+    guard.archived_weaves.remove(&wid);
+    let mut settings_dirty = false;
+    if !guard.seeded_batteries.contains(&tpl.battery_id) {
+        guard.seeded_batteries.push(tpl.battery_id.clone());
+        settings_dirty = true;
+    }
+
+    if let Some(existing) = guard.weaves.get_mut(&wid) {
+        let needs_relaunch = existing.is_paused
+            || existing
+                .task_handle
+                .as_ref()
+                .is_none_or(|t| !matches!(t, Item::Task(tp) if tp.status_str() == "running"));
+        let was_hidden = existing.is_hidden;
+        if !needs_relaunch {
+            if was_hidden {
+                existing.is_hidden = false;
+                sync_weave_notify_summary(existing, &guard.category_defaults);
+                if keys.provisioned {
+                    queue_weave_persist(keys, guard, &wid, pending_writes);
+                }
+                if !touched_weaves.contains(&wid) {
+                    touched_weaves.push(wid.clone());
+                }
+            }
+            if settings_dirty && keys.provisioned {
+                let s_item = build_settings_item(
+                    &guard.shipping_address,
+                    &guard.saved_relays,
+                    &guard.seeded_batteries,
+                );
+                queue_role_write(keys, guard, "settings", s_item, pending_writes);
+            }
+            return Ok(wid);
+        }
+    }
+
+    let spec_item = build_battery_spec_item(tpl);
+    let peer_assoc = guard.peer_assoc.clone();
+    let weave_dict = guard.weave_dict.clone();
+    let mut new_labels: HashMap<usize, String> = HashMap::new();
+    let (mut inst, rx) = launch_custom_weave_instance(
+        db_path,
+        &peer_assoc,
+        &weave_dict,
+        &mut new_labels,
+        &spec_item,
+    )?;
+    guard.handoff_labels.extend(new_labels);
+    if let Some(prev) = guard.weaves.get(&wid) {
+        if inst.explicit_notify_policy.is_none() {
+            inst.explicit_notify_policy = prev.explicit_notify_policy.clone();
+        }
+    }
+    if inst.explicit_notify_policy.is_none() {
+        inst.explicit_notify_policy = guard.persisted_weave_policies.get(&wid).cloned();
+    }
+    sync_weave_notify_summary(&mut inst, &guard.category_defaults);
+
+    if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
+        ah.abort();
+    }
+    if let Some(mut prev) = guard.weaves.insert(wid.clone(), inst) {
+        for (_, ah) in prev.watched_inputs.drain() {
+            ah.abort();
+        }
+        if let Some(Item::Task(old_t)) = prev.task_handle.take() {
+            old_t.halt();
+        }
+    }
+    if !guard.weave_order.contains(&wid) {
+        guard.weave_order.push(wid.clone());
+    }
+    if keys.provisioned {
+        queue_weave_persist(keys, guard, &wid, pending_writes);
+        if settings_dirty {
+            let s_item = build_settings_item(
+                &guard.shipping_address,
+                &guard.saved_relays,
+                &guard.seeded_batteries,
+            );
+            queue_role_write(keys, guard, "settings", s_item, pending_writes);
+        }
+    }
+    display_pumps.push((wid.clone(), rx));
+    if !touched_weaves.contains(&wid) {
+        touched_weaves.push(wid.clone());
+    }
+    Ok(wid)
+}
+
+fn seed_default_batteries_locked(
+    db_path: &Path,
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+    display_pumps: &mut Vec<(String, flume::Receiver<Item>)>,
+    touched_weaves: &mut Vec<String>,
+) {
+    let mut settings_dirty = false;
+    for tpl in load_battery_templates() {
+        if !tpl.default_enabled {
+            continue;
+        }
+        if guard.seeded_batteries.contains(&tpl.battery_id) {
+            continue;
+        }
+        guard.seeded_batteries.push(tpl.battery_id.clone());
+        settings_dirty = true;
+        if guard.weaves.contains_key(&tpl.weave_id) || guard.archived_weaves.contains(&tpl.weave_id)
+        {
+            continue;
+        }
+        let spec_item = build_battery_spec_item(tpl);
+        let peer_assoc = guard.peer_assoc.clone();
+        let weave_dict = guard.weave_dict.clone();
+        let mut new_labels: HashMap<usize, String> = HashMap::new();
+        if let Ok((mut inst, rx)) = launch_custom_weave_instance(
+            db_path,
+            &peer_assoc,
+            &weave_dict,
+            &mut new_labels,
+            &spec_item,
+        ) {
+            guard.handoff_labels.extend(new_labels);
+            if inst.explicit_notify_policy.is_none() {
+                inst.explicit_notify_policy =
+                    guard.persisted_weave_policies.get(&tpl.weave_id).cloned();
+            }
+            sync_weave_notify_summary(&mut inst, &guard.category_defaults);
+            guard.weaves.insert(tpl.weave_id.clone(), inst);
+            if !guard.weave_order.contains(&tpl.weave_id) {
+                guard.weave_order.push(tpl.weave_id.clone());
+            }
+            if keys.provisioned {
+                queue_weave_persist(keys, guard, &tpl.weave_id, pending_writes);
+            }
+            display_pumps.push((tpl.weave_id.clone(), rx));
+            if !touched_weaves.contains(&tpl.weave_id) {
+                touched_weaves.push(tpl.weave_id.clone());
+            }
+        }
+    }
+    if settings_dirty && keys.provisioned {
+        let s_item = build_settings_item(
+            &guard.shipping_address,
+            &guard.saved_relays,
+            &guard.seeded_batteries,
+        );
+        queue_role_write(keys, guard, "settings", s_item, pending_writes);
+    }
+}
+
+fn build_starter_weaves_list(guard: &SessionInner) -> Vec<StarterWeaveInfo> {
+    load_battery_templates()
+        .iter()
+        .map(|tpl| StarterWeaveInfo {
+            battery_id: tpl.battery_id.clone(),
+            weave_id: tpl.weave_id.clone(),
+            title: tpl.title.clone(),
+            icon: tpl.icon.clone(),
+            description: tpl.description.clone(),
+            default_enabled: tpl.default_enabled,
+            installed: guard.weaves.contains_key(&tpl.weave_id),
+            program_source: tpl.program_source.clone(),
+        })
+        .collect()
+}
+
+fn pause_weave_locked(
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    query: &str,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+    touched_weaves: &mut Vec<String>,
+) -> Result<String, String> {
+    let wid = lookup_weave_id_flexible(&guard.weaves, query)
+        .ok_or_else(|| format!("Unknown weave: \"{query}\""))?;
+    if wid == "workspace"
+        || guard
+            .weaves
+            .get(&wid)
+            .is_some_and(|w| w.kind == WeaveKind::Workspace)
+    {
+        return Err("Personal Workspace cannot be paused.".to_string());
+    }
+    if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
+        ah.abort();
+    }
+    let cat_defaults = guard.category_defaults.clone();
+    if let Some(w) = guard.weaves.get_mut(&wid) {
+        w.is_paused = true;
+        if let Some(Item::Task(t)) = w.task_handle.take() {
+            t.halt();
+        }
+        for (_, ah) in w.watched_inputs.drain() {
+            ah.abort();
+        }
+        sync_weave_notify_summary(w, &cat_defaults);
+    }
+    if keys.provisioned {
+        queue_weave_persist(keys, guard, &wid, pending_writes);
+    }
+    if !touched_weaves.contains(&wid) {
+        touched_weaves.push(wid.clone());
+    }
+    Ok(wid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resume_weave_locked(
+    db_path: &Path,
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    query: &str,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+    display_pumps: &mut Vec<(String, flume::Receiver<Item>)>,
+    new_watchers: &mut Vec<(String, StreamReadCap, u64)>,
+    touched_weaves: &mut Vec<String>,
+) -> Result<String, String> {
+    let wid = lookup_weave_id_flexible(&guard.weaves, query)
+        .ok_or_else(|| format!("Unknown weave: \"{query}\""))?;
+    let Some((kind, already_running_custom, spec_item, old_state)) =
+        guard.weaves.get(&wid).map(|w| {
+            let running_custom = !w.is_paused
+                && w.task_handle
+                    .as_ref()
+                    .is_some_and(|t| matches!(t, Item::Task(tp) if tp.status_str() == "running"));
+            let spec = if w.kind == WeaveKind::Custom {
+                Some(build_weave_spec_from_instance(w))
+            } else {
+                None
+            };
+            let saved = (
+                w.items.clone(),
+                w.seen_msg_ids.clone(),
+                w.explicit_notify_policy.clone(),
+                w.is_hidden,
+                w.battery_id.clone(),
+            );
+            (w.kind, running_custom, spec, saved)
+        })
+    else {
+        return Err(format!("Unknown weave: \"{query}\""));
+    };
+
+    match kind {
+        WeaveKind::Workspace => Ok(wid),
+        WeaveKind::Custom => {
+            if already_running_custom {
+                return Ok(wid);
+            }
+            let spec_item = spec_item
+                .ok_or_else(|| format!("Custom weave \"{wid}\" has no spec to relaunch."))?;
+            let peer_assoc = guard.peer_assoc.clone();
+            let weave_dict = guard.weave_dict.clone();
+            let mut new_labels: HashMap<usize, String> = HashMap::new();
+            let (mut inst, rx) = launch_custom_weave_instance(
+                db_path,
+                &peer_assoc,
+                &weave_dict,
+                &mut new_labels,
+                &spec_item,
+            )?;
+            guard.handoff_labels.extend(new_labels);
+            let (old_items, old_seen, old_explicit, old_hidden, old_battery) = old_state;
+            inst.items = old_items;
+            inst.seen_msg_ids = old_seen;
+            if inst.explicit_notify_policy.is_none() {
+                inst.explicit_notify_policy = old_explicit
+                    .or_else(|| guard.persisted_weave_policies.get(&wid).cloned());
+            }
+            inst.is_paused = false;
+            inst.is_hidden = old_hidden;
+            if inst.battery_id.is_none() {
+                inst.battery_id = old_battery;
+            }
+            sync_weave_notify_summary(&mut inst, &guard.category_defaults);
+            if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
+                ah.abort();
+            }
+            if let Some(mut prev) = guard.weaves.insert(wid.clone(), inst) {
+                for (_, ah) in prev.watched_inputs.drain() {
+                    ah.abort();
+                }
+                if let Some(Item::Task(old_t)) = prev.task_handle.take() {
+                    old_t.halt();
+                }
+            }
+            if keys.provisioned {
+                queue_weave_persist(keys, guard, &wid, pending_writes);
+            }
+            display_pumps.push((wid.clone(), rx));
+            if !touched_weaves.contains(&wid) {
+                touched_weaves.push(wid.clone());
+            }
+            Ok(wid)
+        }
+        WeaveKind::Peer | WeaveKind::Group => {
+            let contacts_sids = keys.all_contacts_stream_ids(&guard.role_caps);
+            let cat_defaults = guard.category_defaults.clone();
+            let (pending_links, pending_auto) = {
+                let SessionInner {
+                    ref mut weaves,
+                    ref contacts,
+                    ref mut pending_intros,
+                    ref mut pending_intro_dh,
+                    ref mut pending_intro_slots,
+                    ref mut intro_statuses,
+                    ..
+                } = *guard;
+                let w = weaves.get_mut(&wid).unwrap();
+                w.is_paused = false;
+                sync_weave_notify_summary(w, &cat_defaults);
+                let (ws, links, autos) = if kind == WeaveKind::Peer {
+                    let mut ictx = HydrateIntroContext {
+                        self_root: &keys.root_address,
+                        self_dh_sk: &keys.dh_secret,
+                        contacts_sids,
+                        contacts,
+                        pending_intros,
+                        pending_intro_dh,
+                        pending_intro_slots,
+                        intro_statuses,
+                        pending_links: Vec::new(),
+                        pending_auto_intros: Vec::new(),
+                    };
+                    let ws = hydrate_weave_inputs_sync(db_path, w, Some(&mut ictx));
+                    (ws, ictx.pending_links, ictx.pending_auto_intros)
+                } else {
+                    (
+                        hydrate_weave_inputs_sync(db_path, w, None),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                };
+                for (c, f) in ws {
+                    new_watchers.push((wid.clone(), c, f));
+                }
+                (links, autos)
+            };
+            queue_verified_links_locked(db_path, keys, guard, pending_links, pending_writes);
+            let auto_added = queue_auto_intros_locked(
+                db_path,
+                keys,
+                guard,
+                pending_auto,
+                pending_writes,
+                new_watchers,
+            );
+            for (awid, iwid, _) in auto_added {
+                if !touched_weaves.contains(&awid) {
+                    touched_weaves.push(awid);
+                }
+                if guard.weaves.contains_key(&iwid) && !touched_weaves.contains(&iwid) {
+                    touched_weaves.push(iwid);
+                }
+            }
+            if keys.provisioned {
+                queue_weave_persist(keys, guard, &wid, pending_writes);
+            }
+            if !touched_weaves.contains(&wid) {
+                touched_weaves.push(wid.clone());
+            }
+            Ok(wid)
+        }
+    }
+}
+
+fn set_weave_hidden_locked(
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    query: &str,
+    hidden: bool,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+    touched_weaves: &mut Vec<String>,
+) -> Result<String, String> {
+    let wid = lookup_weave_id_flexible(&guard.weaves, query)
+        .ok_or_else(|| format!("Unknown weave: \"{query}\""))?;
+    if hidden
+        && (wid == "workspace"
+            || guard
+                .weaves
+                .get(&wid)
+                .is_some_and(|w| w.kind == WeaveKind::Workspace))
+    {
+        return Err("Personal Workspace cannot be hidden.".to_string());
+    }
+    let cat_defaults = guard.category_defaults.clone();
+    if let Some(w) = guard.weaves.get_mut(&wid) {
+        w.is_hidden = hidden;
+        sync_weave_notify_summary(w, &cat_defaults);
+    }
+    if keys.provisioned {
+        queue_weave_persist(keys, guard, &wid, pending_writes);
+    }
+    if !touched_weaves.contains(&wid) {
+        touched_weaves.push(wid.clone());
+    }
+    Ok(wid)
+}
+
+fn delete_weave_locked(
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    query: &str,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+    touched_weaves: &mut Vec<String>,
+    prefs_dirty: &mut bool,
+) -> Result<String, String> {
+    let wid = lookup_weave_id_flexible(&guard.weaves, query)
+        .ok_or_else(|| format!("Unknown weave: \"{query}\""))?;
+    if wid == "workspace"
+        || guard
+            .weaves
+            .get(&wid)
+            .is_some_and(|w| w.kind == WeaveKind::Workspace)
+    {
+        return Err("Personal Workspace cannot be deleted.".to_string());
+    }
+    if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
+        ah.abort();
+    }
+    let Some(mut removed) = guard.weaves.remove(&wid) else {
+        return Err(format!("Unknown weave: \"{query}\""));
+    };
+    guard.weave_order.retain(|id| id != &wid);
+    guard.archived_weaves.insert(wid.clone());
+    if guard.persisted_weave_policies.remove(&wid).is_some() {
+        *prefs_dirty = true;
+    }
+    for (_, ah) in removed.watched_inputs.drain() {
+        ah.abort();
+    }
+    if let Some(Item::Task(t)) = removed.task_handle.take() {
+        t.halt();
+    }
+    if keys.provisioned {
+        let arch_item = build_archived_weave_item(&removed);
+        queue_role_write(keys, guard, "weaves", arch_item, pending_writes);
+    }
+    drop(removed);
+    if !touched_weaves.contains(&wid) {
+        touched_weaves.push(wid.clone());
+    }
+    Ok(wid)
 }
 
 impl SubverseNode {
@@ -5882,6 +7089,7 @@ impl SubverseNode {
         let mut vault_devices: HashMap<String, VaultDeviceRecord> = HashMap::new();
         let mut shipping_address = String::new();
         let mut saved_relays: Vec<String> = Vec::new();
+        let mut seeded_batteries: Vec<String> = Vec::new();
         let mut contacts: HashMap<String, PeerContactInfo> = HashMap::new();
         let mut intro_statuses: HashMap<String, String> = HashMap::new();
         let mut media_index_pipe: Option<Item> = None;
@@ -5930,22 +7138,12 @@ impl SubverseNode {
             let (settings_items, sf) = read_stream_with_frontier(&db_path_buf, &settings_sid);
             settings_frontier = sf;
             for item in &settings_items {
-                if let Some(e) = extract_assoc_entries(item) {
-                    if e.get("type").and_then(item_as_str).as_deref() == Some("NodeSettings") {
-                        if let Some(addr) = e.get("shipping_address").and_then(item_as_str) {
-                            if !addr.is_empty() {
-                                shipping_address = addr;
-                            }
-                        }
-                        if let Some(Item::List(rel_list)) = e.get("relays") {
-                            for r in rel_list.iter().filter_map(item_as_str) {
-                                if !r.is_empty() && !saved_relays.contains(&r) {
-                                    saved_relays.push(r);
-                                }
-                            }
-                        }
-                    }
-                }
+                let _ = apply_node_settings_item(
+                    item,
+                    &mut shipping_address,
+                    &mut saved_relays,
+                    &mut seeded_batteries,
+                );
             }
 
             let contacts_sid = role_caps["contacts"].stream_id.clone();
@@ -6067,11 +7265,14 @@ impl SubverseNode {
             last_peer_count: 0,
             weaves: HashMap::new(),
             weave_order: Vec::new(),
+            archived_weaves: HashSet::new(),
             handoff_labels: HashMap::new(),
             watched_local_inputs: HashMap::new(),
             jobs: BTreeMap::new(),
             shipping_address,
             saved_relays,
+            seeded_batteries,
+            auto_seed_batteries: mode != InitMode::HeadlessClean,
             history: Vec::new(),
             handles: HashMap::new(),
             citation_misses: HashSet::new(),
@@ -6092,9 +7293,10 @@ impl SubverseNode {
         let mut pending_display_pumps: Vec<(String, flume::Receiver<Item>)> = Vec::new();
         let mut pending_writes: Vec<(StreamWriteCap, Vec<Item>)> = Vec::new();
         let mut pending_links: Vec<(String, String, i64)> = Vec::new();
+        let mut pending_auto_intros: Vec<PendingAutoIntro> = Vec::new();
 
         for w_item in &weave_items_raw {
-            if let Some((_wid, watchers, pump_opt, links)) =
+            if let Some((_wid, watchers, pump_opt, links, autos)) =
                 apply_persisted_weave_item(&db_path_buf, &keys, false, &mut inner, w_item)
             {
                 pending_watchers.extend(watchers);
@@ -6102,6 +7304,7 @@ impl SubverseNode {
                     pending_display_pumps.push(p);
                 }
                 pending_links.extend(links);
+                pending_auto_intros.extend(autos);
             }
         }
         let is_provisioned = keys.provisioned;
@@ -6121,11 +7324,22 @@ impl SubverseNode {
                     &mut pending_watchers,
                     &mut pending_display_pumps,
                     &mut pending_links,
+                    &mut pending_auto_intros,
                 );
             }
         }
         if keys.provisioned && !pending_links.is_empty() {
             queue_verified_links_locked(&db_path_buf, &keys, &mut inner, pending_links, &mut pending_writes);
+        }
+        if keys.provisioned && !pending_auto_intros.is_empty() {
+            let _ = queue_auto_intros_locked(
+                &db_path_buf,
+                &keys,
+                &mut inner,
+                pending_auto_intros,
+                &mut pending_writes,
+                &mut pending_watchers,
+            );
         }
         if keys.provisioned && (keys.was_fresh_seed || vault_frontier > 0) {
             maybe_queue_own_vault_device_write(&keys, &mut inner, &mut pending_writes);
@@ -6134,8 +7348,20 @@ impl SubverseNode {
         if include_workspace_weave {
             ensure_workspace_weave(&mut inner);
         }
-
-        let initial_contact_roots: Vec<String> = inner.contacts.keys().cloned().collect();
+        if mode != InitMode::HeadlessClean
+            && keys.provisioned
+            && matches!(inner.onboarding, OnboardingInternalStage::Ready)
+        {
+            let mut dummy_touched = Vec::new();
+            seed_default_batteries_locked(
+                &db_path_buf,
+                &keys,
+                &mut inner,
+                &mut pending_writes,
+                &mut pending_display_pumps,
+                &mut dummy_touched,
+            );
+        }
         let (mesh_wake_tx, _mesh_wake_rx) = tokio::sync::watch::channel(0u64);
         let node = Arc::new(Self {
             db_path: db_path_buf,
@@ -6173,9 +7399,7 @@ impl SubverseNode {
             for slot in sibling_slots_init {
                 attach_sibling_device_slot(&node, &slot);
             }
-            for c_root in initial_contact_roots {
-                spawn_public_profile_watcher(&node, &c_root);
-            }
+            spawn_unwatched_contact_profiles(&node);
         }
 
         spawn_background_mesh_worker(Arc::downgrade(&node));
@@ -6488,6 +7712,94 @@ impl SubverseNode {
             .ok_or_else(|| "blob-file did not return a filesystem path string".to_string())?;
         spawn_os_external_viewer(&path_str);
         Ok(path_str)
+    }
+
+    fn run_weave_lifecycle_op<F>(&self, f: F) -> EvalOutcome
+    where
+        F: FnOnce(
+            &NodeKeys,
+            &mut SessionInner,
+            &mut Vec<(StreamWriteCap, Vec<Item>)>,
+            &mut Vec<(String, flume::Receiver<Item>)>,
+            &mut Vec<(String, StreamReadCap, u64)>,
+            &mut Vec<String>,
+            &mut bool,
+        ) -> Result<String, String>,
+    {
+        let keys = self.keys_snapshot();
+        let (
+            res,
+            depth,
+            peer_assoc,
+            self_weak,
+            writes,
+            display_pumps,
+            new_watchers,
+            touched_weaves,
+            prefs_bytes,
+        ) = {
+            let mut guard = self.inner.lock().unwrap();
+            let mut writes = Vec::new();
+            let mut display_pumps = Vec::new();
+            let mut new_watchers = Vec::new();
+            let mut touched_weaves = Vec::new();
+            let mut prefs_dirty = false;
+            let res = f(
+                &keys,
+                &mut guard,
+                &mut writes,
+                &mut display_pumps,
+                &mut new_watchers,
+                &mut touched_weaves,
+                &mut prefs_dirty,
+            );
+            let prefs_bytes = if prefs_dirty {
+                serialize_notify_prefs_bytes(&guard)
+            } else {
+                None
+            };
+            let depth = guard.env.stack.len() as u32;
+            let peer_assoc = guard.peer_assoc.clone();
+            let self_weak = guard.self_ref.clone();
+            (
+                res,
+                depth,
+                peer_assoc,
+                self_weak,
+                writes,
+                display_pumps,
+                new_watchers,
+                touched_weaves,
+                prefs_bytes,
+            )
+        };
+        flush_pending_writes_sync(&peer_assoc, writes);
+        if let Some(bytes) = prefs_bytes {
+            let _ = self.host.secure_set(NOTIFY_PREFS_KEY.to_string(), bytes);
+        }
+        if let Some(node_arc) = self_weak.and_then(|w| w.upgrade()) {
+            for (pwid, rx) in display_pumps {
+                spawn_weave_display_pump(Arc::downgrade(&node_arc), pwid, rx);
+            }
+            spawn_weave_input_watchers(&node_arc, new_watchers);
+            spawn_weave_local_input_pumps(&node_arc);
+            spawn_unwatched_contact_profiles(&node_arc);
+        }
+        for wid in touched_weaves {
+            self.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+        }
+        match res {
+            Ok(_) => EvalOutcome {
+                ok: true,
+                error_message: None,
+                stack_depth: depth,
+            },
+            Err(err) => EvalOutcome {
+                ok: false,
+                error_message: Some(err),
+                stack_depth: depth,
+            },
+        }
     }
 }
 
@@ -6845,33 +8157,28 @@ impl SubverseNode {
                 let mut writes = Vec::new();
                 let self_arc_opt = {
                     let mut guard = self.inner.lock().unwrap();
+                    let SessionInner {
+                        ref mut shipping_address,
+                        ref mut saved_relays,
+                        ref mut seeded_batteries,
+                        ..
+                    } = *guard;
                     for item in &synced_items {
-                        if let Some(e) = extract_assoc_entries(item) {
-                            if e.get("type").and_then(item_as_str).as_deref()
-                                == Some("NodeSettings")
-                            {
-                                if let Some(addr) =
-                                    e.get("shipping_address").and_then(item_as_str)
-                                {
-                                    if !addr.is_empty() {
-                                        guard.shipping_address = addr;
-                                    }
-                                }
-                                if let Some(Item::List(rels)) = e.get("relays") {
-                                    for r in rels.iter().filter_map(item_as_str) {
-                                        if !r.is_empty() && !guard.saved_relays.contains(&r) {
-                                            guard.saved_relays.push(r);
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        let _ = apply_node_settings_item(
+                            item,
+                            shipping_address,
+                            saved_relays,
+                            seeded_batteries,
+                        );
                     }
                     if !clean.is_empty() && !guard.saved_relays.contains(&clean) {
                         guard.saved_relays.push(clean.clone());
                         if keys.provisioned {
-                            let settings_item =
-                                build_settings_item(&guard.shipping_address, &guard.saved_relays);
+                            let settings_item = build_settings_item(
+                                &guard.shipping_address,
+                                &guard.saved_relays,
+                                &guard.seeded_batteries,
+                            );
                             queue_role_write(
                                 &keys,
                                 &mut guard,
@@ -8508,6 +9815,7 @@ impl SubverseNode {
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
         let author_names = build_known_author_names(db_names, &guard);
+        let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
 
         let target_title = mapper::lookup_item_in_store(&self.db_path, &target_id)
             .and_then(|it| extract_assoc_entries(&it))
@@ -8547,6 +9855,7 @@ impl SubverseNode {
                         handoff_labels,
                         local_identities: &local_ids,
                         author_names: &author_names,
+                        known_contact_addrs: &known_contact_addrs,
                         intro_statuses,
                         relation_counts: &rel_counts,
                         shallow_drilldown: false,
@@ -8602,10 +9911,19 @@ impl SubverseNode {
             .weave_order
             .iter()
             .filter_map(|id| {
-                guard
-                    .weaves
-                    .get(id)
-                    .map(|w| build_weave_summary(w, &guard.category_defaults))
+                guard.weaves.get(id).map(|w| {
+                    let mut s = build_weave_summary(w, &guard.category_defaults);
+                    if s.peer_root_address.is_none() && w.kind == WeaveKind::Peer {
+                        if let Some(prefix) = w.summary.weave_id.strip_prefix("peer:") {
+                            s.peer_root_address = guard
+                                .contacts
+                                .keys()
+                                .find(|addr| addr.starts_with(prefix))
+                                .cloned();
+                        }
+                    }
+                    s
+                })
             })
             .collect()
     }
@@ -8872,7 +10190,11 @@ impl SubverseNode {
             guard.shipping_address = address;
             let mut w = Vec::new();
             if keys.provisioned {
-                let item = build_settings_item(&guard.shipping_address, &guard.saved_relays);
+                let item = build_settings_item(
+                    &guard.shipping_address,
+                    &guard.saved_relays,
+                    &guard.seeded_batteries,
+                );
                 queue_role_write(&keys, &mut guard, "settings", item, &mut w);
             }
             (guard.peer_assoc.clone(), w)
@@ -8887,6 +10209,7 @@ impl SubverseNode {
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
         let author_names = build_known_author_names(db_names, &guard);
+        let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
         let items = guard
             .weaves
             .get(&weave_id)
@@ -8914,6 +10237,7 @@ impl SubverseNode {
                     handoff_labels,
                     local_identities: &local_ids,
                     author_names: &author_names,
+                    known_contact_addrs: &known_contact_addrs,
                     intro_statuses,
                     relation_counts: &rel_counts,
                     shallow_drilldown: false,
@@ -8949,6 +10273,7 @@ impl SubverseNode {
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
         let author_names = build_known_author_names(db_names, &guard);
+        let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
         let target = stack_snapshot.get(index as usize)?.clone();
         let SessionInner {
             ref mut handles,
@@ -8967,6 +10292,7 @@ impl SubverseNode {
             handoff_labels,
             local_identities: &local_ids,
             author_names: &author_names,
+            known_contact_addrs: &known_contact_addrs,
             intro_statuses,
             relation_counts: &rel_counts,
             shallow_drilldown: true,
@@ -8985,6 +10311,7 @@ impl SubverseNode {
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
         let author_names = build_known_author_names(db_names, &guard);
+        let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
 
         let base_key = handle_or_id.split('#').next().unwrap_or(&handle_or_id);
         let raw = guard
@@ -9064,6 +10391,7 @@ impl SubverseNode {
             handoff_labels,
             local_identities: &local_ids,
             author_names: &author_names,
+            known_contact_addrs: &known_contact_addrs,
             intro_statuses,
             relation_counts: &rel_counts,
             shallow_drilldown: false,
@@ -9138,6 +10466,7 @@ impl SubverseNode {
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
         let author_names = build_known_author_names(db_names, &guard);
+        let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
         let author_id = keys.root_address.clone();
         let author_label = if !guard.public_identity.display_name.trim().is_empty()
             && guard.public_identity.display_name != guard.device_name
@@ -9248,6 +10577,7 @@ impl SubverseNode {
             handoff_labels,
             local_identities: &local_ids,
             author_names: &author_names,
+            known_contact_addrs: &known_contact_addrs,
             intro_statuses,
             relation_counts: &rel_counts,
             shallow_drilldown: false,
@@ -9327,9 +10657,14 @@ impl SubverseNode {
         }
 
         let _eval_guard = self.eval_lock.lock().unwrap();
-        let mut env_val = {
+        let (mut env_val, self_weak, prev_running) = {
             let guard = self.inner.lock().unwrap();
-            guard.env.clone()
+            let pr: Vec<(String, bool)> = guard
+                .weaves
+                .iter()
+                .map(|(id, w)| (id.clone(), w.summary.is_running))
+                .collect();
+            (guard.env.clone(), guard.self_ref.clone(), pr)
         };
         let program_with_handler = format!("{trimmed} handle");
         let parse_res = serialize::parse_input(&mut env_val, program_with_handler);
@@ -9378,6 +10713,17 @@ impl SubverseNode {
                     kcats_source: trimmed.to_string(),
                 });
 
+                let cat_defaults_snap = guard.category_defaults.clone();
+                let mut status_changed_weaves = Vec::new();
+                for (wid, was_running) in prev_running {
+                    if let Some(w) = guard.weaves.get_mut(&wid) {
+                        sync_weave_notify_summary(w, &cat_defaults_snap);
+                        if w.summary.is_running != was_running {
+                            status_changed_weaves.push(wid);
+                        }
+                    }
+                }
+
                 if let Some(job_err) = unwrapped_subverse_err {
                     let depth = guard.env.stack.len() as u32;
                     let peer_assoc = guard.peer_assoc.clone();
@@ -9389,11 +10735,16 @@ impl SubverseNode {
                         },
                         peer_assoc,
                         Vec::new(),
-                        Vec::new(),
+                        status_changed_weaves,
                     )
                 } else {
                     // Drain any items sent into weave local-input Handoff pipes via `📮`!
-                    let (touched, writes) = drain_weave_receivers(&self.db_path, &mut guard);
+                    let (mut touched, writes) = drain_weave_receivers(&self.db_path, &mut guard);
+                    for wid in status_changed_weaves {
+                        if !touched.contains(&wid) {
+                            touched.push(wid);
+                        }
+                    }
                     let err_msg = match guard.env.stack.front() {
                         Some(Item::Error(e)) => Some(format!("{e:?}")),
                         _ => None,
@@ -9431,6 +10782,9 @@ impl SubverseNode {
         };
 
         flush_pending_writes_sync(&peer_assoc_out, msg_writes);
+        if let Some(weak_node) = self_weak.and_then(|w| w.upgrade()) {
+            spawn_unwatched_contact_profiles(&weak_node);
+        }
 
         self.host.on_event(NodeEvent::StackChanged {
             depth: outcome.stack_depth,
@@ -10280,7 +11634,9 @@ impl SubverseNode {
         }
 
         let mut vault_writes = Vec::new();
-        {
+        let mut battery_pumps = Vec::new();
+        let mut battery_wids = Vec::new();
+        let self_arc_for_pumps = {
             let mut guard = self.inner.lock().unwrap();
             let (initials, handle) = compute_initials_and_handle(&clean_name);
             guard.public_identity = PublicIdentity {
@@ -10301,23 +11657,53 @@ impl SubverseNode {
                 &mut vault_writes,
             );
 
-            if let Some(ship) = private_shipping_address
+            let had_ship = if let Some(ship) = private_shipping_address
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
             {
                 guard.shipping_address = ship;
-                let s_item = build_settings_item(&guard.shipping_address, &guard.saved_relays);
+                true
+            } else {
+                false
+            };
+            let prev_seeded_len = guard.seeded_batteries.len();
+            if guard.auto_seed_batteries {
+                seed_default_batteries_locked(
+                    &self.db_path,
+                    &keys,
+                    &mut guard,
+                    &mut vault_writes,
+                    &mut battery_pumps,
+                    &mut battery_wids,
+                );
+            }
+            if had_ship && guard.seeded_batteries.len() == prev_seeded_len {
+                let s_item = build_settings_item(
+                    &guard.shipping_address,
+                    &guard.saved_relays,
+                    &guard.seeded_batteries,
+                );
                 queue_role_write(&keys, &mut guard, "settings", s_item, &mut vault_writes);
             }
             maybe_queue_own_vault_device_write(&keys, &mut guard, &mut vault_writes);
-        }
+            guard.self_ref.as_ref().and_then(Weak::upgrade)
+        };
         flush_pending_writes_sync(&peer_assoc, vault_writes);
+        if let Some(node_arc) = self_arc_for_pumps {
+            for (wid, rx) in battery_pumps {
+                spawn_weave_display_pump(Arc::downgrade(&node_arc), wid, rx);
+            }
+        }
 
         if let Some((mut drawer, _)) = load_or_migrate_drawer_state(&self.host) {
             drawer.profile_completed = true;
             let _ = save_drawer_state(&self.host, &drawer);
         }
 
+        for wid in battery_wids {
+            self.host
+                .on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+        }
         self.host.on_event(NodeEvent::OnboardingChanged);
         EvalOutcome {
             ok: true,
@@ -10491,7 +11877,7 @@ impl SubverseNode {
         &self,
         session_id: String,
         local_name: String,
-        can_introduce: bool,
+        intro_policy: IntroPolicy,
     ) -> EvalOutcome {
         let keys = self.keys_snapshot();
         let mut writes = Vec::new();
@@ -10545,8 +11931,8 @@ impl SubverseNode {
                 &peer_dh,
                 &peer_slots,
                 &eff_name,
-                "qr",
-                can_introduce,
+                "self",
+                intro_policy,
                 &mut writes,
                 &mut watchers,
             );
@@ -10569,6 +11955,11 @@ impl SubverseNode {
             spawn_weave_input_watchers(&node_arc, watchers);
             spawn_weave_local_input_pumps(&node_arc);
             spawn_public_profile_watcher(&node_arc, &peer_addr);
+            node_arc.wake_mesh_worker();
+            let node_poll = Arc::clone(&node_arc);
+            TOKIO_RT.spawn(async move {
+                poll_peer_dm_slots_async(&node_poll).await;
+            });
         }
         self.host.on_event(NodeEvent::QrIntroChanged);
         self.host
@@ -10594,7 +11985,7 @@ impl SubverseNode {
         &self,
         invite_id: String,
         local_name: String,
-        can_introduce: bool,
+        intro_policy: IntroPolicy,
     ) -> EvalOutcome {
         let keys = self.keys_snapshot();
         let mut writes = Vec::new();
@@ -10646,8 +12037,8 @@ impl SubverseNode {
                 &subject_dh,
                 &subject_slots,
                 &eff_name,
-                "online",
-                can_introduce,
+                "brokered",
+                intro_policy,
                 &mut writes,
                 &mut watchers,
             );
@@ -10671,6 +12062,11 @@ impl SubverseNode {
             spawn_weave_input_watchers(&node_arc, watchers);
             spawn_weave_local_input_pumps(&node_arc);
             spawn_public_profile_watcher(&node_arc, &subject_addr);
+            node_arc.wake_mesh_worker();
+            let node_poll = Arc::clone(&node_arc);
+            TOKIO_RT.spawn(async move {
+                poll_peer_dm_slots_async(&node_poll).await;
+            });
         }
         if let Some(iwid) = introducer_wid_opt {
             self.host.on_event(NodeEvent::WeaveUpdated { weave_id: iwid });
@@ -10741,90 +12137,181 @@ impl SubverseNode {
         if !keys.provisioned {
             return None;
         }
-        let guard = self.inner.lock().unwrap();
-        let resolved_addr = guard
-            .weaves
-            .get(&peer_address)
-            .and_then(|w| w.peer_root.clone())
-            .unwrap_or(peer_address);
-        let contacts_sids = keys.all_contacts_stream_ids(&guard.role_caps);
+        let (resolved_addr, contacts_sids, contacts) = {
+            let guard = self.inner.lock().unwrap();
+            let resolved_addr = guard
+                .weaves
+                .get(&peer_address)
+                .and_then(|w| w.peer_root.clone())
+                .unwrap_or(peer_address);
+            let contacts_sids = keys.all_contacts_stream_ids(&guard.role_caps);
+            (resolved_addr, contacts_sids, guard.contacts.clone())
+        };
         if contacts_sids.is_empty() {
             return None;
         }
-        let contact_info = guard.contacts.get(&resolved_addr).cloned();
-        drop(guard);
-
         let shared = kcats_db::open_shared_store(&self.db_path).ok()?;
         let store = shared.lock().ok()?;
-        let contacts_refs: Vec<&str> = contacts_sids.iter().map(String::as_str).collect();
-        let status = store
-            .verify_trust_path_multi(&keys.root_address, &resolved_addr, &contacts_refs, 6)
-            .ok()?;
-        if !status.in_trust_path {
-            return None;
-        }
+        lookup_contact_provenance_in_store(
+            &store,
+            &keys,
+            &contacts,
+            &contacts_sids,
+            &resolved_addr,
+        )
+    }
 
-        let target_node_id = format!("subverse_{resolved_addr}");
-        let mut method = "qr".to_string();
-        let mut direct_can_introduce = status.can_introduce;
-        if let Ok(mut stmt) = store.connection().prepare(
-            "SELECT _stream_id, properties FROM current_edges WHERE target_id = ?1 AND relation = 'introduced' ORDER BY timestamp DESC, id DESC",
-        ) {
-            if let Ok(rows) = stmt.query_map([target_node_id.as_str()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            }) {
-                if let Some((_, props_str)) =
-                    rows.flatten().find(|(sid, _)| contacts_sids.contains(sid))
-                {
-                    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&props_str) {
-                        if let Some(m) = map.get("method").and_then(|v| v.as_str()) {
-                            method = m.to_string();
-                        }
-                        if let Some(ci) = map.get("can_introduce").and_then(|v| v.as_bool()) {
-                            direct_can_introduce = ci;
-                        }
-                    }
-                }
-            }
+    pub fn trusted_contacts(&self) -> Vec<ContactProvenance> {
+        let keys = self.keys_snapshot();
+        if !keys.provisioned {
+            return Vec::new();
         }
-
-        let display_name = contact_info
-            .as_ref()
-            .map(|c| c.device_name.clone())
-            .unwrap_or_else(|| resolved_addr.clone());
-        let local_name = status.local_name.unwrap_or_else(|| display_name.clone());
-        let introduced_by_address = status.introduced_by.clone();
-        let introduced_by_name = introduced_by_address.as_ref().map(|addr| {
-            if addr == &keys.root_address {
-                "You (in person)".to_string()
-            } else {
-                self.inner
-                    .lock()
-                    .unwrap()
-                    .contacts
-                    .get(addr)
-                    .map(|c| c.device_name.clone())
-                    .unwrap_or_else(|| format!("Peer {}", &addr[..8.min(addr.len())]))
-            }
+        let (addrs, contacts_sids, contacts) = {
+            let guard = self.inner.lock().unwrap();
+            let contacts_sids = keys.all_contacts_stream_ids(&guard.role_caps);
+            let addrs: Vec<String> = guard
+                .contacts
+                .keys()
+                .filter(|a| *a != &keys.root_address)
+                .cloned()
+                .collect();
+            (addrs, contacts_sids, guard.contacts.clone())
+        };
+        if addrs.is_empty() || contacts_sids.is_empty() {
+            return Vec::new();
+        }
+        let Ok(shared) = kcats_db::open_shared_store(&self.db_path) else {
+            return Vec::new();
+        };
+        let Ok(store) = shared.lock() else {
+            return Vec::new();
+        };
+        let mut list: Vec<ContactProvenance> = addrs
+            .into_iter()
+            .filter_map(|addr| {
+                lookup_contact_provenance_in_store(&store, &keys, &contacts, &contacts_sids, &addr)
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            a.local_name
+                .to_lowercase()
+                .cmp(&b.local_name.to_lowercase())
+                .then_with(|| a.address.cmp(&b.address))
         });
+        list
+    }
 
-        Some(ContactProvenance {
-            address: resolved_addr,
-            display_name,
-            local_name,
-            method,
-            introduced_by_address,
-            introduced_by_name,
-            hop_depth: status.hop_depth.unwrap_or(1) as u32,
-            can_introduce: direct_can_introduce,
-        })
+    pub fn introduce_contacts(
+        &self,
+        party_a_address: String,
+        party_b_address: String,
+        note: Option<String>,
+    ) -> EvalOutcome {
+        let keys = self.keys_snapshot();
+        if !keys.provisioned {
+            let d = self.inner.lock().unwrap().env.stack.len() as u32;
+            return EvalOutcome {
+                ok: false,
+                error_message: Some(
+                    "Complete Getting Started key setup before introducing contacts.".to_string(),
+                ),
+                stack_depth: d,
+            };
+        }
+        let mut writes = Vec::new();
+        let mut watchers = Vec::new();
+        let mut touched_weaves = Vec::new();
+        let (peer_assoc, self_weak, depth) = {
+            let mut guard = self.inner.lock().unwrap();
+            let d = guard.env.stack.len() as u32;
+            let resolve_addr_or_wid = |raw: &str, weaves: &HashMap<String, WeaveInstance>| {
+                let trimmed = raw.trim().to_string();
+                weaves
+                    .get(&trimmed)
+                    .and_then(|w| w.peer_root.clone())
+                    .unwrap_or(trimmed)
+            };
+            let addr_a = resolve_addr_or_wid(&party_a_address, &guard.weaves);
+            let addr_b = resolve_addr_or_wid(&party_b_address, &guard.weaves);
+            let make_id_item = |addr: String| {
+                assoc::Association::derive_iter([
+                    (fit!("type"), fit!("SubverseIdentity")),
+                    (fit!("address"), addr.fit()),
+                ])
+                .fit()
+            };
+            let party_a = match resolve_intro_party_locked(
+                &self.db_path,
+                &keys,
+                &guard,
+                &make_id_item(addr_a),
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(e),
+                        stack_depth: d,
+                    };
+                }
+            };
+            let party_b = match resolve_intro_party_locked(
+                &self.db_path,
+                &keys,
+                &guard,
+                &make_id_item(addr_b),
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(e),
+                        stack_depth: d,
+                    };
+                }
+            };
+            if let Err(e) = send_brokered_introduction_locked(
+                &self.db_path,
+                &keys,
+                &mut guard,
+                &party_a,
+                &party_b,
+                note.as_deref(),
+                &mut writes,
+                &mut watchers,
+                &mut touched_weaves,
+            ) {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(e),
+                    stack_depth: d,
+                };
+            }
+            (guard.peer_assoc.clone(), guard.self_ref.clone(), d)
+        };
+
+        flush_pending_writes_sync(&peer_assoc, writes);
+        if let Some(node_arc) = self_weak.and_then(|w| w.upgrade()) {
+            spawn_weave_input_watchers(&node_arc, watchers);
+            spawn_weave_local_input_pumps(&node_arc);
+            spawn_unwatched_contact_profiles(&node_arc);
+            node_arc.wake_mesh_worker();
+        }
+        for wid in touched_weaves {
+            self.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+        }
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
     }
 
     pub fn update_contact_trust(
         &self,
         peer_address: String,
         local_name: String,
-        can_introduce: bool,
+        intro_policy: IntroPolicy,
     ) -> EvalOutcome {
         let keys = self.keys_snapshot();
         let Some(prov) = self.contact_provenance(peer_address) else {
@@ -10853,7 +12340,7 @@ impl SubverseNode {
                 &introducer_addr,
                 &target_addr,
                 &prov.method,
-                can_introduce,
+                intro_policy,
                 &eff_name,
                 now_epoch_ms(),
             );
@@ -11793,6 +13280,58 @@ impl SubverseNode {
         }
         out
     }
+
+    pub fn starter_weaves(&self) -> Vec<StarterWeaveInfo> {
+        let guard = self.inner.lock().unwrap();
+        build_starter_weaves_list(&guard)
+    }
+
+    pub fn enable_battery_weave(&self, battery_id: String) -> EvalOutcome {
+        self.run_weave_lifecycle_op(|keys, guard, writes, pumps, _watchers, touched, _pd| {
+            enable_battery_weave_locked(
+                &self.db_path,
+                keys,
+                guard,
+                &battery_id,
+                writes,
+                pumps,
+                touched,
+            )
+        })
+    }
+
+    pub fn pause_weave(&self, weave_id: String) -> EvalOutcome {
+        self.run_weave_lifecycle_op(|keys, guard, writes, _pumps, _watchers, touched, _pd| {
+            pause_weave_locked(keys, guard, &weave_id, writes, touched)
+        })
+    }
+
+    pub fn resume_weave(&self, weave_id: String) -> EvalOutcome {
+        self.run_weave_lifecycle_op(|keys, guard, writes, pumps, watchers, touched, _pd| {
+            resume_weave_locked(
+                &self.db_path,
+                keys,
+                guard,
+                &weave_id,
+                writes,
+                pumps,
+                watchers,
+                touched,
+            )
+        })
+    }
+
+    pub fn set_weave_hidden(&self, weave_id: String, hidden: bool) -> EvalOutcome {
+        self.run_weave_lifecycle_op(|keys, guard, writes, _pumps, _watchers, touched, _pd| {
+            set_weave_hidden_locked(keys, guard, &weave_id, hidden, writes, touched)
+        })
+    }
+
+    pub fn delete_weave(&self, weave_id: String) -> EvalOutcome {
+        self.run_weave_lifecycle_op(|keys, guard, writes, _pumps, _watchers, touched, prefs_dirty| {
+            delete_weave_locked(keys, guard, &weave_id, writes, touched, prefs_dirty)
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -12181,6 +13720,62 @@ fn build_onboarding_status_snapshot(guard: &SessionInner) -> OnboardingStatus {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn lookup_contact_provenance_in_store(
+    store: &graph_store::store::GraphStore,
+    keys: &NodeKeys,
+    contacts: &HashMap<String, PeerContactInfo>,
+    contacts_sids: &[String],
+    resolved_addr: &str,
+) -> Option<ContactProvenance> {
+    let contacts_refs: Vec<&str> = contacts_sids.iter().map(String::as_str).collect();
+    let status = store
+        .verify_trust_path_multi(&keys.root_address, resolved_addr, &contacts_refs, 6)
+        .ok()?;
+    if !status.in_trust_path {
+        return None;
+    }
+
+    let introduced_by_address = status.introduced_by.clone();
+    let is_self_introduced = introduced_by_address.as_deref() == Some(keys.root_address.as_str());
+    let (raw_method, intro_policy) =
+        lookup_direct_intro_policy(store, resolved_addr, contacts_sids, status.can_introduce);
+    let method = normalize_intro_method(&raw_method, is_self_introduced).to_string();
+
+    let contact_info = contacts.get(resolved_addr);
+    let display_name = contact_info
+        .map(|c| c.device_name.clone())
+        .unwrap_or_else(|| resolved_addr.to_string());
+    let local_name = status.local_name.unwrap_or_else(|| display_name.clone());
+    let weave_id = format!(
+        "peer:{}",
+        &resolved_addr[..16.min(resolved_addr.len())]
+    );
+    let introduced_by_name = introduced_by_address.as_ref().map(|addr| {
+        if addr == &keys.root_address {
+            "Self-introduced".to_string()
+        } else {
+            contacts
+                .get(addr)
+                .map(|c| c.device_name.clone())
+                .unwrap_or_else(|| format!("Peer {}", &addr[..8.min(addr.len())]))
+        }
+    });
+
+    Some(ContactProvenance {
+        address: resolved_addr.to_string(),
+        weave_id,
+        display_name,
+        local_name,
+        method,
+        is_self_introduced,
+        introduced_by_address,
+        introduced_by_name,
+        hop_depth: status.hop_depth.unwrap_or(1) as u32,
+        intro_policy,
+        can_introduce: intro_policy.allows_introductions(),
+    })
+}
+
 fn commit_trusted_introduction_locked(
     db_path: &Path,
     keys: &NodeKeys,
@@ -12191,7 +13786,7 @@ fn commit_trusted_introduction_locked(
     subject_slots: &[String],
     local_name: &str,
     method: &str,
-    can_introduce: bool,
+    intro_policy: IntroPolicy,
     writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
     watchers: &mut Vec<(String, StreamReadCap, u64)>,
 ) -> String {
@@ -12233,7 +13828,7 @@ fn commit_trusted_introduction_locked(
             introducer_address,
             subject_address,
             method,
-            can_introduce,
+            intro_policy,
             local_name,
             now,
         ),
@@ -12250,6 +13845,7 @@ fn commit_trusted_introduction_locked(
             merged_slots.push(s.clone());
         }
     }
+    let merged_slots = sanitize_slot_list(merged_slots);
     let c_info = PeerContactInfo {
         root_address: subject_address.to_string(),
         device_name: local_name.to_string(),
@@ -12269,8 +13865,30 @@ fn commit_trusted_introduction_locked(
         writes,
     );
 
+    let stale_invite_ids: Vec<String> = guard
+        .pending_intros
+        .iter()
+        .filter(|(_, v)| v.subject_address == subject_address)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for stale_id in stale_invite_ids {
+        guard.pending_intros.remove(&stale_id);
+        guard.pending_intro_dh.remove(&stale_id);
+        guard.pending_intro_slots.remove(&stale_id);
+        guard
+            .intro_statuses
+            .insert(stale_id.clone(), "already_contact".to_string());
+        queue_role_write(
+            keys,
+            guard,
+            "contacts",
+            build_intro_decision_item(&stale_id, "already_contact"),
+            writes,
+        );
+    }
+
     let provenance_label = if introducer_address == keys.root_address {
-        "Introduced in person (QR)".to_string()
+        "Self-introduced".to_string()
     } else {
         let by_name = guard
             .contacts
@@ -12343,6 +13961,86 @@ async fn recv_rendezvous_with_resync(
         }
     }
     rx.try_recv().ok()
+}
+
+fn queue_auto_intros_locked(
+    db_path: &Path,
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    pending_autos: Vec<PendingAutoIntro>,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+    watchers_out: &mut Vec<(String, StreamReadCap, u64)>,
+) -> Vec<(String, String, String)> {
+    let mut added = Vec::new();
+    for entry in pending_autos {
+        let PendingAutoIntro {
+            view,
+            subject_dh,
+            subject_slots,
+        } = entry;
+        let existing_st = guard.intro_statuses.get(&view.invite_id).cloned();
+        if existing_st.as_deref().is_some_and(|st| {
+            matches!(st, "ignored" | "accepted" | "auto_accepted" | "already_contact")
+        }) {
+            continue;
+        }
+        guard.pending_intros.remove(&view.invite_id);
+        guard.pending_intro_dh.remove(&view.invite_id);
+        guard.pending_intro_slots.remove(&view.invite_id);
+
+        if guard.contacts.contains_key(&view.subject_address) {
+            guard
+                .intro_statuses
+                .insert(view.invite_id.clone(), "already_contact".to_string());
+            if keys.provisioned {
+                queue_role_write(
+                    keys,
+                    guard,
+                    "contacts",
+                    build_intro_decision_item(&view.invite_id, "already_contact"),
+                    pending_writes,
+                );
+            }
+            continue;
+        }
+
+        guard
+            .intro_statuses
+            .insert(view.invite_id.clone(), "auto_accepted".to_string());
+        if keys.provisioned {
+            queue_role_write(
+                keys,
+                guard,
+                "contacts",
+                build_intro_decision_item(&view.invite_id, "auto_accepted"),
+                pending_writes,
+            );
+        }
+        let eff_name = if view.subject_display_name.trim().is_empty() {
+            format!(
+                "Peer {}",
+                &view.subject_address[..8.min(view.subject_address.len())]
+            )
+        } else {
+            view.subject_display_name.clone()
+        };
+        let new_wid = commit_trusted_introduction_locked(
+            db_path,
+            keys,
+            guard,
+            &view.introducer_address,
+            &view.subject_address,
+            &subject_dh,
+            &subject_slots,
+            &eff_name,
+            "brokered",
+            IntroPolicy::Off,
+            pending_writes,
+            watchers_out,
+        );
+        added.push((new_wid, view.introducer_weave_id, view.subject_address));
+    }
+    added
 }
 
 fn spawn_qr_presenter_watcher(
@@ -12816,6 +14514,46 @@ fn mark_invoice_paid_if_matching(item: &Item, invoice_id: &str) -> Option<(Item,
     Some((assoc::Association::derive_iter(updated).fit(), uri))
 }
 
+fn intro_invite_subject_and_sender(entries: &BTreeMap<String, Item>) -> Option<(String, String)> {
+    let raw_t = entries.get("type").and_then(item_as_str).unwrap_or_default();
+    if raw_t.eq_ignore_ascii_case("introductioninvite") || raw_t.eq_ignore_ascii_case("introinvite")
+    {
+        let subj = entries
+            .get("subject_display_name")
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "a contact".to_string());
+        let introducer = entries
+            .get("introducer_address")
+            .and_then(item_as_str)
+            .unwrap_or_default();
+        Some((subj, introducer))
+    } else {
+        None
+    }
+}
+
+fn preview_summary_for_weave_record(db_path: &Path, w: &WeaveInstance, item: &Item) -> String {
+    if w.kind == WeaveKind::Peer {
+        if let Some(entries) = extract_assoc_entries(item) {
+            let intro_entries = entries
+                .get("content")
+                .and_then(extract_assoc_entries)
+                .filter(|ce| intro_invite_subject_and_sender(ce).is_some())
+                .unwrap_or(entries);
+            if let Some((subj, introducer)) = intro_invite_subject_and_sender(&intro_entries) {
+                let is_from_peer = w.peer_root.as_deref() == Some(introducer.as_str());
+                return if is_from_peer {
+                    format!("🔗 Introduction to {subj}")
+                } else {
+                    format!("🔗 Sent introduction to {subj}")
+                };
+            }
+        }
+    }
+    preview_summary_for_item(db_path, item)
+}
+
 fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
     match item {
         Item::String(s) => (**s).clone(),
@@ -12825,7 +14563,9 @@ fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
                     .get("type")
                     .and_then(item_as_str)
                     .unwrap_or_default();
-                if raw_t.eq_ignore_ascii_case("stream") {
+                if let Some((subj, _)) = intro_invite_subject_and_sender(&entries) {
+                    format!("🔗 Introduction to {subj}")
+                } else if raw_t.eq_ignore_ascii_case("stream") {
                     let sid = entries
                         .get("id")
                         .and_then(mapper::resolve_stream_id_field)
@@ -12896,7 +14636,10 @@ fn append_outbound_item_to_weave(
     guard.next_msg_seq += 1;
     let seq_num = guard.next_msg_seq;
     let sent_at_ms = now_epoch_ms();
-    let preview_str = preview_summary_for_item(db_path, &item);
+    let preview_str = extract_assoc_entries(&item)
+        .and_then(|e| intro_invite_subject_and_sender(&e))
+        .map(|(subj, _)| format!("🔗 Sent introduction to {subj}"))
+        .unwrap_or_else(|| preview_summary_for_item(db_path, &item));
 
     let (is_anon, out_cap_opt, peer_announce) = {
         let Some(weave) = guard.weaves.get_mut(weave_id) else {
@@ -13111,6 +14854,7 @@ fn spawn_weave_input_watchers(
                     &node_live.db_path,
                     &self_root,
                     &contacts_sids,
+                    &contacts_snap,
                     &cap,
                     &msg_item,
                     sent_at,
@@ -13129,12 +14873,13 @@ fn spawn_weave_input_watchers(
                             .entry(invite_id)
                             .or_insert_with(|| "sent".to_string());
                     }
-                    IntroGateOutcome::Accept {
+                    IntroGateOutcome::Ask {
                         mut view,
                         subject_dh,
                         subject_slots,
                     } => {
                         let mut drop_ignored = false;
+                        let mut need_already_decision = false;
                         {
                             let mut g = node_live.inner.lock().unwrap();
                             let existing_st = g.intro_statuses.get(&view.invite_id).cloned();
@@ -13145,6 +14890,10 @@ fn spawn_weave_input_watchers(
                                 drop_ignored = true;
                             } else if let Some(st) = existing_st {
                                 view.status = st;
+                            } else if g.contacts.contains_key(&view.subject_address) {
+                                g.intro_statuses
+                                    .insert(view.invite_id.clone(), "already_contact".to_string());
+                                need_already_decision = true;
                             } else {
                                 g.intro_statuses
                                     .insert(view.invite_id.clone(), "pending".to_string());
@@ -13154,11 +14903,85 @@ fn spawn_weave_input_watchers(
                                     g.pending_intro_slots
                                         .insert(view.invite_id.clone(), subject_slots);
                                 }
-                                g.pending_intros.insert(view.invite_id.clone(), view);
+                                g.pending_intros.insert(view.invite_id.clone(), view.clone());
+                            }
+                        }
+                        if need_already_decision {
+                            let keys_now = node_live.keys_snapshot();
+                            if keys_now.provisioned {
+                                let mut writes = Vec::new();
+                                {
+                                    let mut g = node_live.inner.lock().unwrap();
+                                    queue_role_write(
+                                        &keys_now,
+                                        &mut g,
+                                        "contacts",
+                                        build_intro_decision_item(&view.invite_id, "already_contact"),
+                                        &mut writes,
+                                    );
+                                }
+                                flush_pending_writes_async(&peer_assoc, writes).await;
                             }
                         }
                         if drop_ignored {
                             continue;
+                        }
+                    }
+                    IntroGateOutcome::AutoAccept {
+                        view,
+                        subject_dh,
+                        subject_slots,
+                    } => {
+                        let mut drop_ignored = false;
+                        let mut auto_writes = Vec::new();
+                        let mut auto_watchers = Vec::new();
+                        let mut auto_added = Vec::new();
+                        {
+                            let keys_now = node_live.keys_snapshot();
+                            let mut g = node_live.inner.lock().unwrap();
+                            let existing_st = g.intro_statuses.get(&view.invite_id).cloned();
+                            if existing_st.as_deref() == Some("ignored") {
+                                if let Some(w) = g.weaves.get_mut(&wid_task) {
+                                    w.seen_msg_ids.insert(msg_id.clone());
+                                }
+                                drop_ignored = true;
+                            } else if existing_st.is_none() {
+                                auto_added = queue_auto_intros_locked(
+                                    &node_live.db_path,
+                                    &keys_now,
+                                    &mut g,
+                                    vec![PendingAutoIntro {
+                                        view,
+                                        subject_dh,
+                                        subject_slots,
+                                    }],
+                                    &mut auto_writes,
+                                    &mut auto_watchers,
+                                );
+                            }
+                        }
+                        if drop_ignored {
+                            continue;
+                        }
+                        if !auto_writes.is_empty() {
+                            flush_pending_writes_async(&peer_assoc, auto_writes).await;
+                        }
+                        if !auto_watchers.is_empty() {
+                            spawn_weave_input_watchers(&node_live, auto_watchers);
+                            spawn_weave_local_input_pumps(&node_live);
+                        }
+                        if !auto_added.is_empty() {
+                            node_live.wake_mesh_worker();
+                            let node_poll = Arc::clone(&node_live);
+                            TOKIO_RT.spawn(async move {
+                                poll_peer_dm_slots_async(&node_poll).await;
+                            });
+                            for (new_wid, _intro_wid, subj_addr) in auto_added {
+                                spawn_public_profile_watcher(&node_live, &subj_addr);
+                                node_live
+                                    .host
+                                    .on_event(NodeEvent::WeaveUpdated { weave_id: new_wid });
+                            }
                         }
                     }
                 }
@@ -13257,10 +15080,23 @@ fn spawn_weave_input_watchers(
                 let msg_author_id = extract_assoc_entries(&msg_item)
                     .and_then(|e| e.get("author_id").and_then(item_as_str))
                     .unwrap_or_default();
-                let notif_body = message_body_for_notification(&node_live.db_path, &msg_item);
+                let db_author_names = load_subverse_identity_names(&node_live.db_path);
                 let msg_for_notify = msg_item.clone();
-                let (inserted, watch_sender_root) = {
+                let (notif_body, inserted, watch_sender_root) = {
                     let mut g = node_live.inner.lock().unwrap();
+                    let mut author_names = db_author_names;
+                    author_names.insert(self_root.clone(), g.public_identity.display_name.clone());
+                    for (addr, info) in &g.contacts {
+                        if !info.device_name.trim().is_empty() {
+                            author_names.insert(addr.clone(), info.device_name.clone());
+                        }
+                    }
+                    let nb = message_body_for_notification(
+                        &node_live.db_path,
+                        &msg_item,
+                        Some(&author_names),
+                        Some(&g.intro_statuses),
+                    );
                     let need_profile = !msg_author_id.is_empty()
                         && msg_author_id != "anon"
                         && !local_identity_list(&g).contains(&msg_author_id)
@@ -13271,7 +15107,7 @@ fn spawn_weave_input_watchers(
                     } else {
                         false
                     };
-                    (ins, if need_profile { Some(msg_author_id) } else { None })
+                    (nb, ins, if need_profile { Some(msg_author_id) } else { None })
                 };
                 if let Some(sender_root) = watch_sender_root {
                     spawn_public_profile_watcher(&node_live, &sender_root);
@@ -13359,7 +15195,7 @@ fn spawn_weave_local_input_pumps(node: &Arc<SubverseNode>) {
         g.weaves
             .iter()
             .filter_map(|(wid, w)| {
-                if g.watched_local_inputs.contains_key(wid) {
+                if w.is_paused || g.watched_local_inputs.contains_key(wid) {
                     None
                 } else {
                     w.local_input_rx.as_ref().map(|rx| (wid.clone(), rx.clone()))
@@ -13647,6 +15483,7 @@ fn hydrate_sibling_role_streams_sync(
     watchers_out: &mut Vec<(String, StreamReadCap, u64)>,
     display_pumps_out: &mut Vec<(String, flume::Receiver<Item>)>,
     links_out: &mut Vec<(String, String, i64)>,
+    auto_intros_out: &mut Vec<PendingAutoIntro>,
 ) -> Vec<(String, StreamReadCap, u64)> {
     let mut role_caps_frontiers = Vec::with_capacity(DEFAULT_ROLES.len());
     for role in DEFAULT_ROLES {
@@ -13656,22 +15493,12 @@ fn hydrate_sibling_role_streams_sync(
         match role {
             "settings" => {
                 for item in &items {
-                    if let Some(e) = extract_assoc_entries(item) {
-                        if e.get("type").and_then(item_as_str).as_deref() == Some("NodeSettings") {
-                            if let Some(addr) = e.get("shipping_address").and_then(item_as_str) {
-                                if !addr.is_empty() {
-                                    guard.shipping_address = addr;
-                                }
-                            }
-                            if let Some(Item::List(rels)) = e.get("relays") {
-                                for r in rels.iter().filter_map(item_as_str) {
-                                    if !r.is_empty() && !guard.saved_relays.contains(&r) {
-                                        guard.saved_relays.push(r);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let _ = apply_node_settings_item(
+                        item,
+                        &mut guard.shipping_address,
+                        &mut guard.saved_relays,
+                        &mut guard.seeded_batteries,
+                    );
                 }
             }
             "contacts" => {
@@ -13730,7 +15557,7 @@ fn hydrate_sibling_role_streams_sync(
             }
             "weaves" => {
                 for item in &items {
-                    if let Some((_wid, ws, p_opt, links)) =
+                    if let Some((_wid, ws, p_opt, links, autos)) =
                         apply_persisted_weave_item(db_path, keys, true, guard, item)
                     {
                         watchers_out.extend(ws);
@@ -13738,6 +15565,7 @@ fn hydrate_sibling_role_streams_sync(
                             display_pumps_out.push(p);
                         }
                         links_out.extend(links);
+                        auto_intros_out.extend(autos);
                     }
                 }
             }
@@ -13777,7 +15605,16 @@ fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot: &str) {
     let (v_items, vf) = read_stream_with_frontier(&node.db_path, &v_cap.stream_id);
     spawn_sibling_vault_watcher(node, v_cap, vf);
 
-    let (role_caps_frontiers, watchers_to_spawn, pump_list, updated_wids, pending_links, contact_roots, peer_assoc) = {
+    let (
+        role_caps_frontiers,
+        watchers_to_spawn,
+        pump_list,
+        updated_wids,
+        pending_links,
+        pending_autos,
+        contact_roots,
+        peer_assoc,
+    ) = {
         let mut guard = node.inner.lock().unwrap();
         for v_item in &v_items {
             if let Some(e) = extract_assoc_entries(v_item) {
@@ -13791,6 +15628,7 @@ fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot: &str) {
         let mut new_watchers = Vec::new();
         let mut pump_list = Vec::new();
         let mut all_links = Vec::new();
+        let mut all_auto_intros = Vec::new();
         let role_caps_frontiers = hydrate_sibling_role_streams_sync(
             &node.db_path,
             &keys,
@@ -13799,92 +15637,109 @@ fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot: &str) {
             &mut new_watchers,
             &mut pump_list,
             &mut all_links,
+            &mut all_auto_intros,
         );
         let contact_roots: Vec<String> = guard.contacts.keys().cloned().collect();
         let contacts_sids = keys.all_contacts_stream_ids(&guard.role_caps);
-        let SessionInner {
-            ref mut weaves,
-            ref contacts,
-            ref mut pending_intros,
-            ref mut pending_intro_dh,
-            ref mut pending_intro_slots,
-            ref mut intro_statuses,
-            ref role_caps,
-            ref peer_assoc,
-            ref mut env,
-            ref mut notify_dict,
-            ref mut weave_dict,
-            ref mut subverse_module_ns,
-            ref mut extra_module_ns,
-            ref extra_modules,
-            ..
-        } = *guard;
+        let (touched_wids, peer_assoc_out) = {
+            let SessionInner {
+                ref mut weaves,
+                ref contacts,
+                ref mut pending_intros,
+                ref mut pending_intro_dh,
+                ref mut pending_intro_slots,
+                ref mut intro_statuses,
+                ref role_caps,
+                ref peer_assoc,
+                ref mut env,
+                ref mut notify_dict,
+                ref mut weave_dict,
+                ref mut subverse_module_ns,
+                ref mut extra_module_ns,
+                ref extra_modules,
+                ..
+            } = *guard;
 
-        let (new_env, new_subverse_ns, new_extra_ns) = install_subverse_module(
-            env.clone(),
-            peer_assoc,
-            &keys,
-            role_caps,
-            subverse_module_ns.as_deref(),
-            extra_module_ns,
-            extra_modules,
-        );
-        *notify_dict = build_notify_dictionary(&new_env, &new_extra_ns);
-        *weave_dict = build_weave_dictionary(&new_env, &new_extra_ns);
-        *env = new_env;
-        *subverse_module_ns = new_subverse_ns;
-        *extra_module_ns = new_extra_ns;
+            let (new_env, new_subverse_ns, new_extra_ns) = install_subverse_module(
+                env.clone(),
+                peer_assoc,
+                &keys,
+                role_caps,
+                subverse_module_ns.as_deref(),
+                extra_module_ns,
+                extra_modules,
+            );
+            *notify_dict = build_notify_dictionary(&new_env, &new_extra_ns);
+            *weave_dict = build_weave_dictionary(&new_env, &new_extra_ns);
+            *env = new_env;
+            *subverse_module_ns = new_subverse_ns;
+            *extra_module_ns = new_extra_ns;
 
-        let mut touched_wids = Vec::new();
-        for (wid, weave) in weaves.iter_mut() {
-            let mut added_cap = false;
-            match weave.kind {
-                WeaveKind::Peer => {
-                    if let (Some(pr), Some(pdh)) = (weave.peer_root.clone(), weave.peer_dh_pub) {
-                        let rcap = keys.derive_my_dm_read_cap_for_slot(&pr, &pdh, &clean_slot);
-                        if !weave.input_caps.iter().any(|c| c.stream_id == rcap.stream_id) {
+            let mut touched_wids = Vec::new();
+            for (wid, weave) in weaves.iter_mut() {
+                let mut added_cap = false;
+                match weave.kind {
+                    WeaveKind::Peer => {
+                        if let (Some(pr), Some(pdh)) = (weave.peer_root.clone(), weave.peer_dh_pub)
+                        {
+                            let rcap = keys.derive_my_dm_read_cap_for_slot(&pr, &pdh, &clean_slot);
+                            if !weave
+                                .input_caps
+                                .iter()
+                                .any(|c| c.stream_id == rcap.stream_id)
+                            {
+                                weave.input_caps.push(rcap);
+                                added_cap = true;
+                            }
+                        }
+                    }
+                    WeaveKind::Group => {
+                        let rkey = weave.room_id.as_deref().unwrap_or(wid);
+                        let rcap = keys.derive_group_read_cap_for_slot(rkey, &clean_slot);
+                        if !weave
+                            .input_caps
+                            .iter()
+                            .any(|c| c.stream_id == rcap.stream_id)
+                        {
                             weave.input_caps.push(rcap);
                             added_cap = true;
                         }
                     }
+                    _ => {}
                 }
-                WeaveKind::Group => {
-                    let rkey = weave.room_id.as_deref().unwrap_or(wid);
-                    let rcap = keys.derive_group_read_cap_for_slot(rkey, &clean_slot);
-                    if !weave.input_caps.iter().any(|c| c.stream_id == rcap.stream_id) {
-                        weave.input_caps.push(rcap);
-                        added_cap = true;
+                if added_cap {
+                    let mut ictx = HydrateIntroContext {
+                        self_root: &keys.root_address,
+                        self_dh_sk: &keys.dh_secret,
+                        contacts_sids: contacts_sids.clone(),
+                        contacts,
+                        pending_intros,
+                        pending_intro_dh,
+                        pending_intro_slots,
+                        intro_statuses,
+                        pending_links: Vec::new(),
+                        pending_auto_intros: Vec::new(),
+                    };
+                    for (c, f) in hydrate_weave_inputs_sync(&node.db_path, weave, Some(&mut ictx))
+                    {
+                        new_watchers.push((wid.clone(), c, f));
                     }
+                    all_links.extend(ictx.pending_links);
+                    all_auto_intros.extend(ictx.pending_auto_intros);
+                    touched_wids.push(wid.clone());
                 }
-                _ => {}
             }
-            if added_cap {
-                let mut ictx = HydrateIntroContext {
-                    self_root: &keys.root_address,
-                    self_dh_sk: &keys.dh_secret,
-                    contacts_sids: contacts_sids.clone(),
-                    contacts,
-                    pending_intros,
-                    pending_intro_dh,
-                    pending_intro_slots,
-                    intro_statuses,
-                    pending_links: Vec::new(),
-                };
-                for (c, f) in hydrate_weave_inputs_sync(&node.db_path, weave, Some(&mut ictx)) {
-                    new_watchers.push((wid.clone(), c, f));
-                }
-                all_links.extend(ictx.pending_links);
-                touched_wids.push(wid.clone());
-            }
-        }
+            (touched_wids, peer_assoc.clone())
+        };
         (
             role_caps_frontiers,
             new_watchers,
             pump_list,
             touched_wids,
             all_links,
+            all_auto_intros,
             contact_roots,
-            peer_assoc.clone(),
+            peer_assoc_out,
         )
     };
 
@@ -13898,19 +15753,38 @@ fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot: &str) {
     for (pwid, rx) in pump_list {
         spawn_weave_display_pump(Arc::downgrade(node), pwid, rx);
     }
-    if !pending_links.is_empty() {
+    let mut final_watchers = watchers_to_spawn;
+    let mut extra_wids = updated_wids;
+    if !pending_links.is_empty() || !pending_autos.is_empty() {
         let mut writes = Vec::new();
         {
             let mut guard = node.inner.lock().unwrap();
             queue_verified_links_locked(&node.db_path, &keys, &mut guard, pending_links, &mut writes);
+            let added = queue_auto_intros_locked(
+                &node.db_path,
+                &keys,
+                &mut guard,
+                pending_autos,
+                &mut writes,
+                &mut final_watchers,
+            );
+            for (awid, iwid, _) in added {
+                if !extra_wids.contains(&awid) {
+                    extra_wids.push(awid);
+                }
+                if guard.weaves.contains_key(&iwid) && !extra_wids.contains(&iwid) {
+                    extra_wids.push(iwid);
+                }
+            }
         }
         flush_pending_writes_sync(&peer_assoc, writes);
+        spawn_unwatched_contact_profiles(node);
     }
-    if !watchers_to_spawn.is_empty() {
-        spawn_weave_input_watchers(node, watchers_to_spawn);
+    if !final_watchers.is_empty() {
+        spawn_weave_input_watchers(node, final_watchers);
         spawn_weave_local_input_pumps(node);
     }
-    for wid in updated_wids {
+    for wid in extra_wids {
         node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
     }
 }
@@ -14181,6 +16055,7 @@ async fn poll_peer_dm_slots_async(node: &Arc<SubverseNode>) {
 
     let mut all_watchers: Vec<(String, StreamReadCap, u64)> = Vec::new();
     let mut all_links: Vec<(String, String, i64)> = Vec::new();
+    let mut all_auto_intros: Vec<PendingAutoIntro> = Vec::new();
     let mut updated_wids: Vec<String> = Vec::new();
 
     for (wid, peer_root, peer_dh_pub, peer_author_pk) in peers {
@@ -14264,23 +16139,49 @@ async fn poll_peer_dm_slots_async(node: &Arc<SubverseNode>) {
                     pending_intro_slots,
                     intro_statuses,
                     pending_links: Vec::new(),
+                    pending_auto_intros: Vec::new(),
                 };
                 for (c, f) in hydrate_weave_inputs_sync(&node.db_path, w, Some(&mut ictx)) {
                     all_watchers.push((wid.clone(), c, f));
                 }
                 all_links.extend(ictx.pending_links);
+                all_auto_intros.extend(ictx.pending_auto_intros);
                 updated_wids.push(wid);
             }
         }
     }
 
-    if !all_links.is_empty() {
+    if !all_links.is_empty() || !all_auto_intros.is_empty() {
         let mut writes = Vec::new();
+        let mut auto_added = Vec::new();
         {
             let mut g = node.inner.lock().unwrap();
             queue_verified_links_locked(&node.db_path, &keys, &mut g, all_links, &mut writes);
+            if !all_auto_intros.is_empty() {
+                auto_added = queue_auto_intros_locked(
+                    &node.db_path,
+                    &keys,
+                    &mut g,
+                    all_auto_intros,
+                    &mut writes,
+                    &mut all_watchers,
+                );
+                for (awid, iwid, _) in &auto_added {
+                    if !updated_wids.contains(awid) {
+                        updated_wids.push(awid.clone());
+                    }
+                    if g.weaves.contains_key(iwid) && !updated_wids.contains(iwid) {
+                        updated_wids.push(iwid.clone());
+                    }
+                }
+            }
         }
         flush_pending_writes_async(&peer_assoc, writes).await;
+        if !auto_added.is_empty() {
+            spawn_unwatched_contact_profiles(node);
+            spawn_weave_local_input_pumps(node);
+            node.wake_mesh_worker();
+        }
     }
     if !all_watchers.is_empty() {
         spawn_weave_input_watchers(node, all_watchers);
@@ -14500,10 +16401,11 @@ fn spawn_role_stream_watcher(
                             &ev_item,
                         )
                     };
-                    if let Some((wid, watchers, pump_opt, pending_links)) = res {
-                        if !pending_links.is_empty() {
+                    if let Some((wid, mut watchers, pump_opt, pending_links, pending_auto)) = res {
+                        let mut touched = vec![wid.clone()];
+                        if !pending_links.is_empty() || !pending_auto.is_empty() {
                             let mut link_writes = Vec::new();
-                            {
+                            let auto_added = {
                                 let mut g = node_live.inner.lock().unwrap();
                                 queue_verified_links_locked(
                                     &node_live.db_path,
@@ -14512,44 +16414,55 @@ fn spawn_role_stream_watcher(
                                     pending_links,
                                     &mut link_writes,
                                 );
-                            }
+                                let added = queue_auto_intros_locked(
+                                    &node_live.db_path,
+                                    &keys,
+                                    &mut g,
+                                    pending_auto,
+                                    &mut link_writes,
+                                    &mut watchers,
+                                );
+                                for (awid, iwid, _) in &added {
+                                    if !touched.contains(awid) {
+                                        touched.push(awid.clone());
+                                    }
+                                    if g.weaves.contains_key(iwid) && !touched.contains(iwid) {
+                                        touched.push(iwid.clone());
+                                    }
+                                }
+                                added
+                            };
                             flush_pending_writes_async(&peer_assoc, link_writes).await;
+                            if !auto_added.is_empty() {
+                                spawn_unwatched_contact_profiles(&node_live);
+                                node_live.wake_mesh_worker();
+                            }
                         }
                         if let Some((pwid, rx)) = pump_opt {
                             spawn_weave_display_pump(Arc::downgrade(&node_live), pwid, rx);
                         }
                         spawn_weave_input_watchers(&node_live, watchers);
                         spawn_weave_local_input_pumps(&node_live);
-                        node_live.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+                        for twid in touched {
+                            node_live.host.on_event(NodeEvent::WeaveUpdated { weave_id: twid });
+                        }
                     }
                 }
                 "settings" => {
-                    if let Some(e) = extract_assoc_entries(&ev_item) {
-                        if e.get("type").and_then(item_as_str).as_deref() == Some("NodeSettings") {
-                            let mut new_relays = Vec::new();
-                            {
-                                let mut g = node_live.inner.lock().unwrap();
-                                if let Some(addr) = e.get("shipping_address").and_then(item_as_str)
-                                {
-                                    if !addr.is_empty() {
-                                        g.shipping_address = addr;
-                                    }
-                                }
-                                if let Some(Item::List(rels)) = e.get("relays") {
-                                    for r in rels.iter().filter_map(item_as_str) {
-                                        if !r.is_empty() && !g.saved_relays.contains(&r) {
-                                            g.saved_relays.push(r.clone());
-                                            new_relays.push(r);
-                                        }
-                                    }
-                                }
-                            }
-                            for r in new_relays {
-                                let _ = kcats_p2p::peer_relay(peer_assoc.clone(), r.fit())
-                                    .into_future()
-                                    .await;
-                            }
-                        }
+                    let new_relays = {
+                        let mut g = node_live.inner.lock().unwrap();
+                        let inner = &mut *g;
+                        apply_node_settings_item(
+                            &ev_item,
+                            &mut inner.shipping_address,
+                            &mut inner.saved_relays,
+                            &mut inner.seeded_batteries,
+                        )
+                    };
+                    for r in new_relays {
+                        let _ = kcats_p2p::peer_relay(peer_assoc.clone(), r.fit())
+                            .into_future()
+                            .await;
                     }
                 }
                 "contacts" => {
@@ -14573,6 +16486,8 @@ fn spawn_role_stream_watcher(
                                         .and_then(mapper::item_as_i64)
                                         .unwrap_or(0);
                                     let mut extra_watchers = Vec::new();
+                                    let mut auto_writes = Vec::new();
+                                    let mut added_autos = Vec::new();
                                     let peer_wid = format!(
                                         "peer:{}",
                                         &root_addr[..16.min(root_addr.len())]
@@ -14598,56 +16513,84 @@ fn spawn_role_stream_watcher(
                                             },
                                         );
                                         let contacts_sids = keys.all_contacts_stream_ids(&g.role_caps);
-                                        let SessionInner {
-                                            ref mut weaves,
-                                            ref contacts,
-                                            ref mut pending_intros,
-                                            ref mut pending_intro_dh,
-                                            ref mut pending_intro_slots,
-                                            ref mut intro_statuses,
-                                            ..
-                                        } = *g;
-                                        if let Some(w) = weaves.get_mut(&peer_wid) {
-                                            let mut added = false;
-                                            for slot in &merged_slots {
-                                                let rcap = keys.derive_peer_in_cap_for_slot(
-                                                    &root_addr,
-                                                    &dh_pk,
-                                                    auth_pk.as_ref(),
-                                                    Some(slot),
-                                                );
-                                                if !w
-                                                    .input_caps
-                                                    .iter()
-                                                    .any(|c| c.stream_id == rcap.stream_id)
-                                                {
-                                                    w.input_caps.push(rcap);
-                                                    added = true;
+                                        let mut pending_auto: Vec<PendingAutoIntro> = Vec::new();
+                                        {
+                                            let SessionInner {
+                                                ref mut weaves,
+                                                ref contacts,
+                                                ref mut pending_intros,
+                                                ref mut pending_intro_dh,
+                                                ref mut pending_intro_slots,
+                                                ref mut intro_statuses,
+                                                ..
+                                            } = *g;
+                                            if let Some(w) = weaves.get_mut(&peer_wid) {
+                                                let mut added = false;
+                                                for slot in &merged_slots {
+                                                    let rcap = keys.derive_peer_in_cap_for_slot(
+                                                        &root_addr,
+                                                        &dh_pk,
+                                                        auth_pk.as_ref(),
+                                                        Some(slot),
+                                                    );
+                                                    if !w
+                                                        .input_caps
+                                                        .iter()
+                                                        .any(|c| c.stream_id == rcap.stream_id)
+                                                    {
+                                                        w.input_caps.push(rcap);
+                                                        added = true;
+                                                    }
                                                 }
-                                            }
-                                            if added {
-                                                let mut ictx = HydrateIntroContext {
-                                                    self_root: &keys.root_address,
-                                                    self_dh_sk: &keys.dh_secret,
-                                                    contacts_sids,
-                                                    contacts,
-                                                    pending_intros,
-                                                    pending_intro_dh,
-                                                    pending_intro_slots,
-                                                    intro_statuses,
-                                                    pending_links: Vec::new(),
-                                                };
-                                                for (c, f) in hydrate_weave_inputs_sync(
-                                                    &node_live.db_path,
-                                                    w,
-                                                    Some(&mut ictx),
-                                                ) {
-                                                    extra_watchers.push((peer_wid.clone(), c, f));
+                                                if added {
+                                                    let mut ictx = HydrateIntroContext {
+                                                        self_root: &keys.root_address,
+                                                        self_dh_sk: &keys.dh_secret,
+                                                        contacts_sids,
+                                                        contacts,
+                                                        pending_intros,
+                                                        pending_intro_dh,
+                                                        pending_intro_slots,
+                                                        intro_statuses,
+                                                        pending_links: Vec::new(),
+                                                        pending_auto_intros: Vec::new(),
+                                                    };
+                                                    for (c, f) in hydrate_weave_inputs_sync(
+                                                        &node_live.db_path,
+                                                        w,
+                                                        Some(&mut ictx),
+                                                    ) {
+                                                        extra_watchers.push((peer_wid.clone(), c, f));
+                                                    }
+                                                    pending_auto.extend(ictx.pending_auto_intros);
                                                 }
                                             }
                                         }
+                                        if !pending_auto.is_empty() {
+                                            added_autos = queue_auto_intros_locked(
+                                                &node_live.db_path,
+                                                &keys,
+                                                &mut g,
+                                                pending_auto,
+                                                &mut auto_writes,
+                                                &mut extra_watchers,
+                                            );
+                                        }
+                                    }
+                                    if !auto_writes.is_empty() {
+                                        flush_pending_writes_async(&peer_assoc, auto_writes).await;
                                     }
                                     spawn_public_profile_watcher(&node_live, &root_addr);
+                                    if !added_autos.is_empty() {
+                                        spawn_unwatched_contact_profiles(&node_live);
+                                        spawn_weave_local_input_pumps(&node_live);
+                                        node_live.wake_mesh_worker();
+                                        for (awid, _, _) in added_autos {
+                                            node_live.host.on_event(NodeEvent::WeaveUpdated {
+                                                weave_id: awid,
+                                            });
+                                        }
+                                    }
                                     if !extra_watchers.is_empty() {
                                         spawn_weave_input_watchers(&node_live, extra_watchers);
                                         node_live
@@ -14810,6 +16753,16 @@ fn spawn_public_profile_watcher(node: &Arc<SubverseNode>, peer_root: &str) {
         ah.abort();
     } else {
         g.watched_public_profiles.insert(root_key, ah);
+    }
+}
+
+fn spawn_unwatched_contact_profiles(node: &Arc<SubverseNode>) {
+    let contact_roots: Vec<String> = {
+        let g = node.inner.lock().unwrap();
+        g.contacts.keys().cloned().collect()
+    };
+    for root in contact_roots {
+        spawn_public_profile_watcher(node, &root);
     }
 }
 
@@ -15176,12 +17129,7 @@ fn ensure_peer_weave_locked(
     let display_name = remote_name.to_string();
     let provenance = explicit_provenance
         .map(str::to_string)
-        .unwrap_or_else(|| {
-            format!(
-                "E2EE P2P Peer · {}",
-                &remote_root_addr[..12.min(remote_root_addr.len())]
-            )
-        });
+        .unwrap_or_else(|| "E2EE P2P Peer".to_string());
     let my_out_cap = keys.derive_my_dm_out_cap(remote_root_addr, remote_dh_pk);
     let legacy_peer_in_cap =
         keys.derive_peer_in_cap_for_slot(remote_root_addr, remote_dh_pk, remote_author_pk, None);
@@ -15221,6 +17169,11 @@ fn ensure_peer_weave_locked(
             }
             if explicit_provenance.is_some() && existing.summary.provenance != provenance {
                 existing.summary.provenance = provenance.clone();
+                ch = true;
+            }
+            if existing.peer_root.as_deref() != Some(remote_root_addr) {
+                existing.peer_root = Some(remote_root_addr.to_string());
+                existing.summary.peer_root_address = Some(remote_root_addr.to_string());
                 ch = true;
             }
             if existing.peer_dh_pub.as_ref() != Some(remote_dh_pk)
@@ -15272,7 +17225,11 @@ fn ensure_peer_weave_locked(
             }
             ch
         };
-        let (watchers, pending_links): (Vec<(String, StreamReadCap, u64)>, Vec<(String, String, i64)>) = {
+        let (mut watchers, pending_links, pending_autos): (
+            Vec<(String, StreamReadCap, u64)>,
+            Vec<(String, String, i64)>,
+            Vec<PendingAutoIntro>,
+        ) = {
             let SessionInner {
                 ref mut weaves,
                 ref contacts,
@@ -15299,17 +17256,28 @@ fn ensure_peer_weave_locked(
                     pending_intro_slots,
                     intro_statuses,
                     pending_links: Vec::new(),
+                    pending_auto_intros: Vec::new(),
                 };
                 let ws = hydrate_weave_inputs_sync(db_path, existing, Some(&mut ictx))
                     .into_iter()
                     .map(|(c, f)| (weave_id.clone(), c, f))
                     .collect();
-                (ws, ictx.pending_links)
+                (ws, ictx.pending_links, ictx.pending_auto_intros)
             } else {
-                (Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), Vec::new())
             }
         };
         queue_verified_links_locked(db_path, keys, guard, pending_links, pending_writes);
+        if !pending_autos.is_empty() {
+            let _ = queue_auto_intros_locked(
+                db_path,
+                keys,
+                guard,
+                pending_autos,
+                pending_writes,
+                &mut watchers,
+            );
+        }
         if changed {
             queue_weave_persist(keys, guard, &weave_id, pending_writes);
         }
@@ -15338,6 +17306,7 @@ fn ensure_peer_weave_locked(
             weave_id: weave_id.clone(),
             title: display_name,
             avatar_glyph: "📱".to_string(),
+            peer_root_address: Some(remote_root_addr.to_string()),
             has_local_input: true,
             is_anonymous: false,
             provenance,
@@ -15345,6 +17314,10 @@ fn ensure_peer_weave_locked(
             source_count: input_caps.len() as u32,
             output_count: 1,
             is_running: true,
+            is_paused: false,
+            is_hidden: false,
+            is_deletable: true,
+            battery_id: None,
             category: WeaveCategory::Dm,
             notify_predicate: "[all]".to_string(),
             notify_inherited: true,
@@ -15353,6 +17326,9 @@ fn ensure_peer_weave_locked(
         },
         kind: WeaveKind::Peer,
         category: WeaveCategory::Dm,
+        is_paused: false,
+        is_hidden: false,
+        battery_id: None,
         explicit_notify_policy: explicit_policy,
         last_notify_error: None,
         room_id: None,
@@ -15375,7 +17351,11 @@ fn ensure_peer_weave_locked(
         citation_prefix: None,
     };
     sync_weave_notify_summary(&mut inst, &guard.category_defaults);
-    let (watchers, pending_links): (Vec<(String, StreamReadCap, u64)>, Vec<(String, String, i64)>) = {
+    let (mut watchers, pending_links, pending_autos): (
+        Vec<(String, StreamReadCap, u64)>,
+        Vec<(String, String, i64)>,
+        Vec<PendingAutoIntro>,
+    ) = {
         let SessionInner {
             ref contacts,
             ref mut pending_intros,
@@ -15394,13 +17374,15 @@ fn ensure_peer_weave_locked(
             pending_intro_slots,
             intro_statuses,
             pending_links: Vec::new(),
+            pending_auto_intros: Vec::new(),
         };
         let ws = hydrate_weave_inputs_sync(db_path, &mut inst, Some(&mut ictx))
             .into_iter()
             .map(|(c, f)| (weave_id.clone(), c, f))
             .collect();
-        (ws, ictx.pending_links)
+        (ws, ictx.pending_links, ictx.pending_auto_intros)
     };
+    guard.archived_weaves.remove(&weave_id);
     guard.weaves.insert(weave_id.clone(), inst);
     if !guard.weave_order.contains(&weave_id) {
         let pos = if guard.weave_order.first().map(String::as_str) == Some("workspace") {
@@ -15411,6 +17393,16 @@ fn ensure_peer_weave_locked(
         guard.weave_order.insert(pos, weave_id.clone());
     }
     queue_verified_links_locked(db_path, keys, guard, pending_links, pending_writes);
+    if !pending_autos.is_empty() {
+        let _ = queue_auto_intros_locked(
+            db_path,
+            keys,
+            guard,
+            pending_autos,
+            pending_writes,
+            &mut watchers,
+        );
+    }
     queue_weave_persist(keys, guard, &weave_id, pending_writes);
     (weave_id, true, watchers)
 }
@@ -15494,6 +17486,7 @@ fn ensure_group_weave_locked(
             weave_id: weave_id.clone(),
             title,
             avatar_glyph: glyph,
+            peer_root_address: None,
             has_local_input: true,
             is_anonymous: false,
             provenance: "Live Mesh Group Room · Explicit capability group weave".to_string(),
@@ -15501,6 +17494,10 @@ fn ensure_group_weave_locked(
             source_count: input_caps.len() as u32,
             output_count: 1,
             is_running: true,
+            is_paused: false,
+            is_hidden: false,
+            is_deletable: true,
+            battery_id: None,
             category: WeaveCategory::Group,
             notify_predicate: "[all]".to_string(),
             notify_inherited: true,
@@ -15509,6 +17506,9 @@ fn ensure_group_weave_locked(
         },
         kind: WeaveKind::Group,
         category: WeaveCategory::Group,
+        is_paused: false,
+        is_hidden: false,
+        battery_id: None,
         explicit_notify_policy: explicit_policy,
         last_notify_error: None,
         room_id: Some(weave_id.clone()),
@@ -15536,6 +17536,7 @@ fn ensure_group_weave_locked(
             .into_iter()
             .map(|(c, f)| (weave_id.clone(), c, f))
             .collect();
+    guard.archived_weaves.remove(&weave_id);
     guard.weaves.insert(weave_id.clone(), inst);
     if !guard.weave_order.contains(&weave_id) {
         let pos = if guard.weave_order.first().map(String::as_str) == Some("workspace") {
@@ -15647,12 +17648,12 @@ fn spawn_weave_display_pump(
             let cur_seq = display_seq;
             display_seq = display_seq.saturating_add(1);
             let preview_str = preview_summary_for_item(&node.db_path, &item);
-            let notif_body = message_body_for_notification(&node.db_path, &item);
+            let notif_body = message_body_for_notification(&node.db_path, &item, None, None);
             let item_for_notify = item.clone();
             let sent_at = extract_assoc_entries(&item)
                 .and_then(|e| e.get("sent_at").and_then(mapper::item_as_i64))
                 .unwrap_or_else(now_epoch_ms);
-            let has_stream_inputs = {
+            let should_track = {
                 let mut g = node.inner.lock().unwrap();
                 if let Some(entries) = extract_assoc_entries(&item) {
                     for key_field in ["id", "requested_id"] {
@@ -15669,14 +17670,17 @@ fn spawn_weave_display_pump(
                 g.next_msg_seq += 1;
                 let rec_id = format!("wv_{}", g.next_msg_seq);
                 if let Some(w) = g.weaves.get_mut(&weave_id) {
-                    let has_streams = !w.input_caps.is_empty();
+                    let track_cursor = !w.input_caps.is_empty()
+                        || (w.kind == WeaveKind::Custom
+                            && !w.summary.has_local_input
+                            && !w.program_item.as_ref().is_some_and(contains_ephemeral_item));
                     w.preview_update(&preview_str);
                     w.items.push(WeaveRecord {
                         id: rec_id,
                         sent_at,
                         item,
                     });
-                    has_streams
+                    track_cursor
                 } else {
                     return;
                 }
@@ -15685,7 +17689,7 @@ fn spawn_weave_display_pump(
                 weave_id: weave_id.clone(),
             });
 
-            let should_notify = if has_stream_inputs {
+            let should_notify = if should_track {
                 let prev = *notified_display_seq.get_or_insert_with(|| {
                     kcats_db::open_shared_store(&node.db_path)
                         .ok()
@@ -16089,6 +18093,131 @@ fn axiom_vault(env: &mut Environment) -> StepResult {
     StepResult::Done
 }
 
+#[allow(clippy::too_many_arguments)]
+fn send_brokered_introduction_locked(
+    db_path: &Path,
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    party_a: &ResolvedIntroParty,
+    party_b: &ResolvedIntroParty,
+    note: Option<&str>,
+    writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+    new_watchers: &mut Vec<(String, StreamReadCap, u64)>,
+    touched_weaves: &mut Vec<String>,
+) -> Result<(String, String), String> {
+    if !keys.provisioned {
+        return Err("Complete Getting Started key setup before introducing contacts.".to_string());
+    }
+    if party_a.address == party_b.address {
+        return Err("Cannot introduce an identity to itself.".to_string());
+    }
+    if party_a.address == keys.root_address || party_b.address == keys.root_address {
+        return Err("introduce expects two contacts other than yourself.".to_string());
+    }
+
+    let now_ms = now_epoch_ms();
+    let nonce = seed::os_csprng_32()?;
+    let inv_id_for_a = format!("inv_{}", hex::encode(&nonce[..8]));
+    let inv_id_for_b = format!("inv_{}", hex::encode(&nonce[8..16]));
+    let my_name = guard.public_identity.display_name.clone();
+    let note_clean = note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let build_invite = |inv_id: &str, subject: &ResolvedIntroParty| {
+        let slots: Vec<Item> = guard
+            .contacts
+            .get(&subject.address)
+            .map(|c| {
+                c.known_device_slots
+                    .iter()
+                    .map(|s| s.clone().fit())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut pairs = vec![
+            (fit!("type"), fit!("IntroductionInvite")),
+            (fit!("id"), inv_id.to_string().fit()),
+            (fit!("introducer_address"), keys.root_address.clone().fit()),
+            (fit!("introducer_name"), my_name.clone().fit()),
+            (fit!("subject_address"), subject.address.clone().fit()),
+            (
+                fit!("subject_display_name"),
+                subject.display_name.clone().fit(),
+            ),
+            (fit!("subject_dh_pubkey"), subject.dh_pubkey.to_vec().fit()),
+            (
+                fit!("public_profile_stream"),
+                subject.address.clone().fit(),
+            ),
+            (fit!("sent_at"), Item::Int(now_ms)),
+        ];
+        if !slots.is_empty() {
+            pairs.push((
+                fit!("subject_device_slots"),
+                List::derive_iter(slots).fit(),
+            ));
+        }
+        if let Some(ref n) = note_clean {
+            pairs.push((fit!("note"), n.clone().fit()));
+        }
+        assoc::Association::derive_iter(pairs).fit()
+    };
+
+    let invite_to_a = build_invite(&inv_id_for_a, party_b);
+    let invite_to_b = build_invite(&inv_id_for_b, party_a);
+
+    let (wid_a, _, w_a) = ensure_peer_weave_locked(
+        db_path,
+        keys,
+        guard,
+        &party_a.address,
+        &party_a.display_name,
+        &party_a.dh_pubkey,
+        None,
+        None,
+        writes,
+    );
+    new_watchers.extend(w_a);
+    let (wid_b, _, w_b) = ensure_peer_weave_locked(
+        db_path,
+        keys,
+        guard,
+        &party_b.address,
+        &party_b.display_name,
+        &party_b.dh_pubkey,
+        None,
+        None,
+        writes,
+    );
+    new_watchers.extend(w_b);
+
+    guard
+        .intro_statuses
+        .insert(inv_id_for_a.clone(), "sent".to_string());
+    guard
+        .intro_statuses
+        .insert(inv_id_for_b.clone(), "sent".to_string());
+
+    if let Some((out_a, msg_a)) = append_outbound_item_to_weave(db_path, guard, &wid_a, invite_to_a)
+    {
+        writes.push((out_a, vec![msg_a]));
+    }
+    if let Some((out_b, msg_b)) = append_outbound_item_to_weave(db_path, guard, &wid_b, invite_to_b)
+    {
+        writes.push((out_b, vec![msg_b]));
+    }
+    if !touched_weaves.contains(&wid_a) {
+        touched_weaves.push(wid_a);
+    }
+    if !touched_weaves.contains(&wid_b) {
+        touched_weaves.push(wid_b);
+    }
+
+    Ok((inv_id_for_a, inv_id_for_b))
+}
+
 fn axiom_weave_pipe(env: &mut Environment) -> StepResult {
     let Some(raw_wid) = pop_tos(env) else {
         subverse_axiom_err(env, "weave-pipe", Vec::new(), "weave-pipe requires a weave_id string");
@@ -16132,10 +18261,35 @@ fn axiom_jobs(env: &mut Environment) -> StepResult {
         if let Item::Task(t) = j_item {
             let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
                 (fit!("type"), fit!("Job")),
+                (fit!("kind"), fit!("bg")),
                 (fit!("name"), name.clone().fit()),
                 (fit!("task_id"), (t.id as i64).fit()),
                 (fit!("status"), t.status_str().to_string().fit()),
                 (fit!("label"), t.label.clone().fit()),
+                (fit!("task"), Item::Task(t.clone())),
+            ];
+            if let Ok(g) = t.last_error.lock() {
+                if let Some(err) = g.as_ref() {
+                    pairs.push((fit!("error"), err.emit().fit()));
+                }
+            }
+            rows.push(assoc::Association::derive_iter(pairs).fit());
+        }
+    }
+    for wid in &guard.weave_order {
+        let Some(w) = guard.weaves.get(wid) else {
+            continue;
+        };
+        if let Some(Item::Task(ref t)) = w.task_handle {
+            let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+                (fit!("type"), fit!("Job")),
+                (fit!("kind"), fit!("weave")),
+                (fit!("weave_id"), w.summary.weave_id.clone().fit()),
+                (fit!("name"), w.summary.title.clone().fit()),
+                (fit!("task_id"), (t.id as i64).fit()),
+                (fit!("status"), t.status_str().to_string().fit()),
+                (fit!("label"), t.label.clone().fit()),
+                (fit!("task"), Item::Task(t.clone())),
             ];
             if let Ok(g) = t.last_error.lock() {
                 if let Some(err) = g.as_ref() {
@@ -16152,7 +18306,7 @@ fn axiom_jobs(env: &mut Environment) -> StepResult {
 
 fn axiom_stop(env: &mut Environment) -> StepResult {
     let Some(raw_name) = pop_tos(env) else {
-        subverse_axiom_err(env, "stop", Vec::new(), "stop requires a job name string");
+        subverse_axiom_err(env, "stop", Vec::new(), "stop requires a job or weave name string");
         return StepResult::Done;
     };
     let node = match lookup_current_node() {
@@ -16163,16 +18317,32 @@ fn axiom_stop(env: &mut Environment) -> StepResult {
         }
     };
     let name = item_as_str(&raw_name).unwrap_or_default();
-    let stopped = {
+    let (stopped, updated_wid) = {
         let mut guard = node.inner.lock().unwrap();
         if let Some(Item::Task(t)) = guard.jobs.remove(&name) {
             t.halt();
             drop(t);
-            true
+            (true, None)
+        } else if let Some(wid) = lookup_weave_id_flexible(&guard.weaves, &name) {
+            let cat_defaults = guard.category_defaults.clone();
+            if let Some(w) = guard.weaves.get_mut(&wid) {
+                if let Some(Item::Task(ref t)) = w.task_handle {
+                    let halted = t.halt();
+                    sync_weave_notify_summary(w, &cat_defaults);
+                    (halted, if halted { Some(wid) } else { None })
+                } else {
+                    (false, None)
+                }
+            } else {
+                (false, None)
+            }
         } else {
-            false
+            (false, None)
         }
     };
+    if let Some(wid) = updated_wid {
+        node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+    }
     env.stack.push_front(stopped.fit());
     StepResult::Done
 }
@@ -16580,96 +18750,20 @@ fn axiom_introduce(env: &mut Environment) -> StepResult {
             > {
                 let party_a = resolve_intro_party_locked(&node.db_path, &keys, &guard, &raw_a)?;
                 let party_b = resolve_intro_party_locked(&node.db_path, &keys, &guard, &raw_b)?;
-                if party_a.address == party_b.address {
-                    return Err("Cannot introduce an identity to itself.".to_string());
-                }
-                if party_a.address == keys.root_address || party_b.address == keys.root_address {
-                    return Err("introduce expects two contacts other than yourself.".to_string());
-                }
-                let now_ms = now_epoch_ms();
-                let nonce = seed::os_csprng_32()?;
-                let inv_id_for_a = format!("inv_{}", hex::encode(&nonce[..8]));
-                let inv_id_for_b = format!("inv_{}", hex::encode(&nonce[8..16]));
-                let my_name = guard.public_identity.display_name.clone();
-                let slots_for = |addr: &str| -> Vec<Item> {
-                    guard
-                        .contacts
-                        .get(addr)
-                        .map(|c| {
-                            c.known_device_slots
-                                .iter()
-                                .map(|s| s.clone().fit())
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                let slots_a = slots_for(&party_a.address);
-                let slots_b = slots_for(&party_b.address);
-                let build_invite = |inv_id: String, subj: &ResolvedIntroParty, slots: Vec<Item>| {
-                    let mut pairs = vec![
-                        (fit!("type"), fit!("IntroductionInvite")),
-                        (fit!("id"), inv_id.fit()),
-                        (fit!("introducer_address"), keys.root_address.clone().fit()),
-                        (fit!("introducer_name"), my_name.clone().fit()),
-                        (fit!("subject_address"), subj.address.clone().fit()),
-                        (fit!("subject_display_name"), subj.display_name.clone().fit()),
-                        (fit!("subject_dh_pubkey"), subj.dh_pubkey.to_vec().fit()),
-                        (fit!("public_profile_stream"), subj.address.clone().fit()),
-                        (fit!("sent_at"), Item::Int(now_ms)),
-                    ];
-                    if !slots.is_empty() {
-                        pairs.push((
-                            fit!("subject_device_slots"),
-                            List::derive_iter(slots).fit(),
-                        ));
-                    }
-                    assoc::Association::derive_iter(pairs).fit()
-                };
-                let invite_to_a = build_invite(inv_id_for_a.clone(), &party_b, slots_b);
-                let invite_to_b = build_invite(inv_id_for_b.clone(), &party_a, slots_a);
-
                 let mut writes = Vec::new();
                 let mut watchers = Vec::new();
-                let (wid_a, _, w_a) = ensure_peer_weave_locked(
+                let mut touched = Vec::new();
+                send_brokered_introduction_locked(
                     &node.db_path,
                     &keys,
                     &mut guard,
-                    &party_a.address,
-                    &party_a.display_name,
-                    &party_a.dh_pubkey,
-                    None,
+                    &party_a,
+                    &party_b,
                     None,
                     &mut writes,
-                );
-                watchers.extend(w_a);
-                let (wid_b, _, w_b) = ensure_peer_weave_locked(
-                    &node.db_path,
-                    &keys,
-                    &mut guard,
-                    &party_b.address,
-                    &party_b.display_name,
-                    &party_b.dh_pubkey,
-                    None,
-                    None,
-                    &mut writes,
-                );
-                watchers.extend(w_b);
-                guard.intro_statuses.insert(inv_id_for_a, "sent".to_string());
-                guard.intro_statuses.insert(inv_id_for_b, "sent".to_string());
-                if let Some((out_a, msg_a)) =
-                    append_outbound_item_to_weave(&node.db_path, &mut guard, &wid_a, invite_to_a)
-                {
-                    writes.push((out_a, vec![msg_a]));
-                }
-                if let Some((out_b, msg_b)) =
-                    append_outbound_item_to_weave(&node.db_path, &mut guard, &wid_b, invite_to_b)
-                {
-                    writes.push((out_b, vec![msg_b]));
-                }
-                let mut touched = vec![wid_a];
-                if !touched.contains(&wid_b) {
-                    touched.push(wid_b);
-                }
+                    &mut watchers,
+                    &mut touched,
+                )?;
                 let summary: Item = assoc::Association::derive_iter([
                     (fit!("type"), fit!("IntroductionSent")),
                     (fit!("party_a"), party_a.address.fit()),
@@ -16686,6 +18780,7 @@ fn axiom_introduce(env: &mut Environment) -> StepResult {
             Ok((peer_assoc, writes, watchers, touched, summary)) => {
                 flush_pending_writes_async(&peer_assoc, writes).await;
                 spawn_weave_input_watchers(&node, watchers);
+                spawn_unwatched_contact_profiles(&node);
                 for wid in touched {
                     node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
                 }
@@ -17539,7 +19634,7 @@ fn axiom_follow(env: &mut Environment) -> StepResult {
                         &keys.root_address,
                         &target_root,
                         "follow",
-                        false,
+                        IntroPolicy::Off,
                         &label,
                         now,
                     ),
@@ -17615,10 +19710,290 @@ fn axiom_follow(env: &mut Environment) -> StepResult {
     }))
 }
 
+fn axiom_weave_task(env: &mut Environment) -> StepResult {
+    let Some(raw_wid) = pop_tos(env) else {
+        subverse_axiom_err(env, "weave-task", Vec::new(), "weave-task requires a weave_id string");
+        return StepResult::Done;
+    };
+    let node = match lookup_current_node() {
+        Ok(n) => n,
+        Err(msg) => {
+            subverse_axiom_err(env, "weave-task", vec![raw_wid], &msg);
+            return StepResult::Done;
+        }
+    };
+    let wid_q = item_as_str(&raw_wid).unwrap_or_default();
+    let res = {
+        let guard = node.inner.lock().unwrap();
+        lookup_weave_id_flexible(&guard.weaves, &wid_q)
+            .map(|wid| {
+                guard
+                    .weaves
+                    .get(&wid)
+                    .and_then(|w| w.task_handle.clone())
+                    .unwrap_or(Item::Nothing)
+            })
+    };
+    match res {
+        Some(task_item) => env.stack.push_front(task_item),
+        None => subverse_axiom_err(
+            env,
+            "weave-task",
+            vec![raw_wid],
+            &format!("Unknown weave: \"{wid_q}\""),
+        ),
+    }
+    StepResult::Done
+}
+
+fn axiom_weaves(env: &mut Environment) -> StepResult {
+    let node = match lookup_current_node() {
+        Ok(n) => n,
+        Err(msg) => {
+            subverse_axiom_err(env, "weaves", Vec::new(), &msg);
+            return StepResult::Done;
+        }
+    };
+    let guard = node.inner.lock().unwrap();
+    let mut rows: Vec<Item> = Vec::new();
+    for wid in &guard.weave_order {
+        let Some(w) = guard.weaves.get(wid) else {
+            continue;
+        };
+        let running = if w.is_paused || w.kind == WeaveKind::Workspace {
+            false
+        } else if let Some(Item::Task(ref t)) = w.task_handle {
+            t.status_str() == "running"
+        } else {
+            true
+        };
+        let status_str = if w.is_paused {
+            "paused"
+        } else if running {
+            "active"
+        } else {
+            "stopped"
+        };
+        let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("type"), fit!("WeaveInfo")),
+            (fit!("weave_id"), w.summary.weave_id.clone().fit()),
+            (fit!("title"), w.summary.title.clone().fit()),
+            (fit!("icon"), w.summary.avatar_glyph.clone().fit()),
+            (fit!("status"), status_str.to_string().fit()),
+            (fit!("running?"), running.fit()),
+            (fit!("paused?"), w.is_paused.fit()),
+            (fit!("hidden?"), w.is_hidden.fit()),
+            (fit!("local-input?"), w.summary.has_local_input.fit()),
+        ];
+        if let Some(ref bid) = w.battery_id {
+            pairs.push((fit!("battery_id"), bid.clone().fit()));
+        }
+        if let Some(Item::Task(ref t)) = w.task_handle {
+            pairs.push((fit!("task"), Item::Task(t.clone())));
+        }
+        rows.push(assoc::Association::derive_iter(pairs).fit());
+    }
+    drop(guard);
+    env.stack.push_front(List::derive_iter(rows).fit());
+    StepResult::Done
+}
+
+fn axiom_batteries(env: &mut Environment) -> StepResult {
+    let node = match lookup_current_node() {
+        Ok(n) => n,
+        Err(msg) => {
+            subverse_axiom_err(env, "batteries", Vec::new(), &msg);
+            return StepResult::Done;
+        }
+    };
+    let guard = node.inner.lock().unwrap();
+    let rows: Vec<Item> = build_starter_weaves_list(&guard)
+        .into_iter()
+        .map(|b| {
+            assoc::Association::derive_iter([
+                (fit!("type"), fit!("StarterWeave")),
+                (fit!("battery_id"), b.battery_id.fit()),
+                (fit!("weave_id"), b.weave_id.fit()),
+                (fit!("title"), b.title.fit()),
+                (fit!("icon"), b.icon.fit()),
+                (fit!("description"), b.description.fit()),
+                (fit!("default_enabled"), b.default_enabled.fit()),
+                (fit!("installed"), b.installed.fit()),
+                (fit!("enabled"), b.installed.fit()),
+                (fit!("program_source"), b.program_source.fit()),
+            ])
+            .fit()
+        })
+        .collect();
+    drop(guard);
+    env.stack.push_front(List::derive_iter(rows).fit());
+    StepResult::Done
+}
+
+fn run_weave_lifecycle_axiom<F>(
+    env: &mut Environment,
+    op_name: &'static str,
+    raw_arg: Item,
+    f: F,
+) -> StepResult
+where
+    F: FnOnce(
+            &Path,
+            &NodeKeys,
+            &mut SessionInner,
+            &mut Vec<(StreamWriteCap, Vec<Item>)>,
+            &mut Vec<(String, flume::Receiver<Item>)>,
+            &mut Vec<(String, StreamReadCap, u64)>,
+            &mut Vec<String>,
+            &mut bool,
+        ) -> Result<Item, String>
+        + Send
+        + 'static,
+{
+    let mut taken = std::mem::take(env);
+    StepResult::Async(Box::pin(async move {
+        let node = match lookup_current_node() {
+            Ok(n) => n,
+            Err(msg) => {
+                subverse_axiom_err(&mut taken, op_name, vec![raw_arg], &msg);
+                return taken;
+            }
+        };
+        let keys = node.keys_snapshot();
+        let (res, peer_assoc, writes, display_pumps, new_watchers, touched_weaves, prefs_bytes) = {
+            let mut guard = node.inner.lock().unwrap();
+            let mut writes = Vec::new();
+            let mut display_pumps = Vec::new();
+            let mut new_watchers = Vec::new();
+            let mut touched_weaves = Vec::new();
+            let mut prefs_dirty = false;
+            let res = f(
+                &node.db_path,
+                &keys,
+                &mut guard,
+                &mut writes,
+                &mut display_pumps,
+                &mut new_watchers,
+                &mut touched_weaves,
+                &mut prefs_dirty,
+            );
+            let prefs_bytes = if prefs_dirty {
+                serialize_notify_prefs_bytes(&guard)
+            } else {
+                None
+            };
+            (
+                res,
+                guard.peer_assoc.clone(),
+                writes,
+                display_pumps,
+                new_watchers,
+                touched_weaves,
+                prefs_bytes,
+            )
+        };
+        flush_pending_writes_async(&peer_assoc, writes).await;
+        if let Some(bytes) = prefs_bytes {
+            let _ = node.host.secure_set(NOTIFY_PREFS_KEY.to_string(), bytes);
+        }
+        for (pwid, rx) in display_pumps {
+            spawn_weave_display_pump(Arc::downgrade(&node), pwid, rx);
+        }
+        spawn_weave_input_watchers(&node, new_watchers);
+        spawn_weave_local_input_pumps(&node);
+        spawn_unwatched_contact_profiles(&node);
+        for wid in touched_weaves {
+            node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+        }
+        match res {
+            Ok(item) => taken.stack.push_front(item),
+            Err(msg) => subverse_axiom_err(&mut taken, op_name, vec![raw_arg], &msg),
+        }
+        taken
+    }))
+}
+
+fn axiom_pause_weave(env: &mut Environment) -> StepResult {
+    let Some(raw_wid) = pop_tos(env) else {
+        subverse_axiom_err(env, "pause-weave", Vec::new(), "pause-weave requires a weave_id string");
+        return StepResult::Done;
+    };
+    let wid_q = item_as_str(&raw_wid).unwrap_or_default();
+    run_weave_lifecycle_axiom(env, "pause-weave", raw_wid, move |_, keys, guard, writes, _, _, touched, _| {
+        pause_weave_locked(keys, guard, &wid_q, writes, touched).map(|_| true.fit())
+    })
+}
+
+fn axiom_resume_weave(env: &mut Environment) -> StepResult {
+    let Some(raw_wid) = pop_tos(env) else {
+        subverse_axiom_err(env, "resume-weave", Vec::new(), "resume-weave requires a weave_id string");
+        return StepResult::Done;
+    };
+    let wid_q = item_as_str(&raw_wid).unwrap_or_default();
+    run_weave_lifecycle_axiom(env, "resume-weave", raw_wid, move |db_path, keys, guard, writes, pumps, watchers, touched, _| {
+        resume_weave_locked(db_path, keys, guard, &wid_q, writes, pumps, watchers, touched)
+            .map(|_| true.fit())
+    })
+}
+
+fn axiom_hide_weave(env: &mut Environment) -> StepResult {
+    let Some(raw_wid) = pop_tos(env) else {
+        subverse_axiom_err(env, "hide-weave", Vec::new(), "hide-weave requires a weave_id string");
+        return StepResult::Done;
+    };
+    let wid_q = item_as_str(&raw_wid).unwrap_or_default();
+    run_weave_lifecycle_axiom(env, "hide-weave", raw_wid, move |_, keys, guard, writes, _, _, touched, _| {
+        set_weave_hidden_locked(keys, guard, &wid_q, true, writes, touched).map(|_| true.fit())
+    })
+}
+
+fn axiom_show_weave(env: &mut Environment) -> StepResult {
+    let Some(raw_wid) = pop_tos(env) else {
+        subverse_axiom_err(env, "show-weave", Vec::new(), "show-weave requires a weave_id string");
+        return StepResult::Done;
+    };
+    let wid_q = item_as_str(&raw_wid).unwrap_or_default();
+    run_weave_lifecycle_axiom(env, "show-weave", raw_wid, move |_, keys, guard, writes, _, _, touched, _| {
+        set_weave_hidden_locked(keys, guard, &wid_q, false, writes, touched).map(|_| true.fit())
+    })
+}
+
+fn axiom_delete_weave(env: &mut Environment) -> StepResult {
+    let Some(raw_wid) = pop_tos(env) else {
+        subverse_axiom_err(env, "delete-weave", Vec::new(), "delete-weave requires a weave_id string");
+        return StepResult::Done;
+    };
+    let wid_q = item_as_str(&raw_wid).unwrap_or_default();
+    run_weave_lifecycle_axiom(env, "delete-weave", raw_wid, move |_, keys, guard, writes, _, _, touched, prefs_dirty| {
+        delete_weave_locked(keys, guard, &wid_q, writes, touched, prefs_dirty).map(|_| true.fit())
+    })
+}
+
+fn axiom_enable_battery(env: &mut Environment) -> StepResult {
+    let Some(raw_bid) = pop_tos(env) else {
+        subverse_axiom_err(env, "enable-battery", Vec::new(), "enable-battery requires a battery_id string");
+        return StepResult::Done;
+    };
+    let bid_q = item_as_str(&raw_bid).unwrap_or_default();
+    run_weave_lifecycle_axiom(env, "enable-battery", raw_bid, move |db_path, keys, guard, writes, pumps, _, touched, _| {
+        enable_battery_weave_locked(db_path, keys, guard, &bid_q, writes, pumps, touched)
+            .map(|wid| wid.fit())
+    })
+}
+
 static AXIOM_VAULT: Builtin = Builtin { f: &axiom_vault, name: "vault" };
 static AXIOM_LINK_IDENTITY: Builtin = Builtin { f: &axiom_link_identity, name: "link-identity" };
 static AXIOM_INTRODUCE: Builtin = Builtin { f: &axiom_introduce, name: "introduce" };
 static AXIOM_WEAVE_PIPE: Builtin = Builtin { f: &axiom_weave_pipe, name: "weave-pipe" };
+static AXIOM_WEAVE_TASK: Builtin = Builtin { f: &axiom_weave_task, name: "weave-task" };
+static AXIOM_WEAVES: Builtin = Builtin { f: &axiom_weaves, name: "weaves" };
+static AXIOM_PAUSE_WEAVE: Builtin = Builtin { f: &axiom_pause_weave, name: "pause-weave" };
+static AXIOM_RESUME_WEAVE: Builtin = Builtin { f: &axiom_resume_weave, name: "resume-weave" };
+static AXIOM_HIDE_WEAVE: Builtin = Builtin { f: &axiom_hide_weave, name: "hide-weave" };
+static AXIOM_SHOW_WEAVE: Builtin = Builtin { f: &axiom_show_weave, name: "show-weave" };
+static AXIOM_DELETE_WEAVE: Builtin = Builtin { f: &axiom_delete_weave, name: "delete-weave" };
+static AXIOM_BATTERIES: Builtin = Builtin { f: &axiom_batteries, name: "batteries" };
+static AXIOM_ENABLE_BATTERY: Builtin = Builtin { f: &axiom_enable_battery, name: "enable-battery" };
 static AXIOM_JOIN_ROOM: Builtin = Builtin { f: &axiom_join_room, name: "join-room" };
 static AXIOM_SEND_TO: Builtin = Builtin { f: &axiom_send_to, name: "send-to" };
 static AXIOM_NEW_WEAVE: Builtin = Builtin { f: &axiom_new_weave, name: "new-weave" };
@@ -17644,6 +20019,15 @@ static SUBVERSE_AXIOMS: &[(&'static str, &'static Builtin)] = &[
     ("link-identity", &AXIOM_LINK_IDENTITY),
     ("introduce", &AXIOM_INTRODUCE),
     ("weave-pipe", &AXIOM_WEAVE_PIPE),
+    ("weave-task", &AXIOM_WEAVE_TASK),
+    ("weaves", &AXIOM_WEAVES),
+    ("pause-weave", &AXIOM_PAUSE_WEAVE),
+    ("resume-weave", &AXIOM_RESUME_WEAVE),
+    ("hide-weave", &AXIOM_HIDE_WEAVE),
+    ("show-weave", &AXIOM_SHOW_WEAVE),
+    ("delete-weave", &AXIOM_DELETE_WEAVE),
+    ("batteries", &AXIOM_BATTERIES),
+    ("enable-battery", &AXIOM_ENABLE_BATTERY),
     ("join-room", &AXIOM_JOIN_ROOM),
     ("send-to", &AXIOM_SEND_TO),
     ("new-weave", &AXIOM_NEW_WEAVE),
@@ -17771,14 +20155,19 @@ mod tests {
         assert_eq!(s_em, p_em, "SAS emojis must match symmetrically");
         assert_eq!(s_code, p_code, "SAS 4-digit codes must match symmetrically");
 
+        let intro_policy = if can_introduce {
+            IntroPolicy::Ask
+        } else {
+            IntroPolicy::Off
+        };
         assert!(
             scanner
-                .confirm_qr_introduction(s_id, name_for_presenter.to_string(), can_introduce)
+                .confirm_qr_introduction(s_id, name_for_presenter.to_string(), intro_policy)
                 .ok
         );
         assert!(
             presenter
-                .confirm_qr_introduction(p_id, name_for_scanner.to_string(), can_introduce)
+                .confirm_qr_introduction(p_id, name_for_scanner.to_string(), intro_policy)
                 .ok
         );
     }
@@ -18721,14 +21110,23 @@ END:VCARD\r\n";
         assert_eq!(node.stack_strip()[0].type_name, "Assoc");
         node.drop_slot(0);
 
-        // 6. Another sentinel (`weave-pipe`) also preserves its input on error and leaves REPL healthy
+        // 6. Another sentinel (`pause-weave`) preserves its input on error, and live RPC (`weave-pipe`) surfaces an Error without breaking REPL
+        let bad_sentinel = node.eval_kcats(
+            "workspace".to_string(),
+            r#""no_such_weave" pause-weave"#.to_string(),
+        );
+        assert!(!bad_sentinel.ok);
+        assert_eq!(bad_sentinel.stack_depth, 1);
+        assert_eq!(node.stack_strip()[0].summary, "\"no_such_weave\"");
+        node.drop_slot(0);
+
         let bad_wp = node.eval_kcats(
             "workspace".to_string(),
             r#""no_such_weave" weave-pipe"#.to_string(),
         );
         assert!(!bad_wp.ok);
         assert_eq!(bad_wp.stack_depth, 1);
-        assert_eq!(node.stack_strip()[0].summary, "\"no_such_weave\"");
+        assert_eq!(node.stack_strip()[0].type_name, "Error");
         node.drop_slot(0);
 
         let follow_up = node.eval_kcats("workspace".to_string(), "1 2 +".to_string());
@@ -20713,9 +23111,16 @@ END:VCARD\r\n";
             "presenter session must remain bound to first verified scanner (Alice)"
         );
 
-        // Alice confirms with can_introduce = true; Bob confirms with can_introduce = false
-        assert!(alice.confirm_qr_introduction(a_sid, "Bob Builder".to_string(), true).ok);
-        assert!(bob.confirm_qr_introduction(b_sid, "Alice".to_string(), false).ok);
+        // Alice confirms with IntroPolicy::Ask; Bob confirms with IntroPolicy::Off
+        assert!(
+            alice
+                .confirm_qr_introduction(a_sid, "Bob Builder".to_string(), IntroPolicy::Ask)
+                .ok
+        );
+        assert!(
+            bob.confirm_qr_introduction(b_sid, "Alice".to_string(), IntroPolicy::Off)
+                .ok
+        );
 
         let bob_wid_on_alice = format!(
             "peer:{}",
@@ -20729,28 +23134,32 @@ END:VCARD\r\n";
         let prov_a = alice
             .contact_provenance(bob_wid_on_alice.clone())
             .expect("Alice provenance for Bob");
-        assert_eq!(prov_a.method, "qr");
+        assert_eq!(prov_a.method, "self");
+        assert!(prov_a.is_self_introduced);
+        assert_eq!(prov_a.intro_policy, IntroPolicy::Ask);
         assert!(prov_a.can_introduce);
+        assert_eq!(prov_a.weave_id, bob_wid_on_alice);
         assert_eq!(
             prov_a.introduced_by_name.as_deref(),
-            Some("You (in person)")
+            Some("Self-introduced")
         );
 
         let prov_b = bob
             .contact_provenance(alice_wid_on_bob.clone())
             .expect("Bob provenance for Alice");
-        assert_eq!(prov_b.method, "qr");
+        assert_eq!(prov_b.method, "self");
+        assert!(prov_b.is_self_introduced);
+        assert_eq!(prov_b.intro_policy, IntroPolicy::Off);
         assert!(!prov_b.can_introduce);
 
-        // Toggle `can_introduce` live via `update_contact_trust`
+        // Toggle `intro_policy` live via `update_contact_trust`
         assert!(
-            bob.update_contact_trust(alice_wid_on_bob.clone(), String::new(), true)
+            bob.update_contact_trust(alice_wid_on_bob.clone(), String::new(), IntroPolicy::Ask)
                 .ok
         );
-        assert!(bob
-            .contact_provenance(alice_wid_on_bob)
-            .unwrap()
-            .can_introduce);
+        let prov_b2 = bob.contact_provenance(alice_wid_on_bob).unwrap();
+        assert_eq!(prov_b2.intro_policy, IntroPolicy::Ask);
+        assert!(prov_b2.can_introduce);
 
         // Even if Alice's node syncs Eve's public root stream chunks as an untrusted mesh provider,
         // `trusted` MUST exclude Eve's self-asserted Person while returning Bob's Person!
@@ -20882,10 +23291,10 @@ END:VCARD\r\n";
             std::thread::sleep(Duration::from_millis(120));
         }
         assert!(alice
-            .confirm_qr_introduction(a_s.unwrap(), "Bob".to_string(), false)
+            .confirm_qr_introduction(a_s.unwrap(), "Bob".to_string(), IntroPolicy::Off)
             .ok);
         assert!(bob
-            .confirm_qr_introduction(b_s.unwrap(), "Alice".to_string(), true)
+            .confirm_qr_introduction(b_s.unwrap(), "Alice".to_string(), IntroPolicy::Ask)
             .ok);
 
         // Bob <-> Carol with `can_introduce = true`
@@ -20987,10 +23396,10 @@ END:VCARD\r\n";
         assert!(carol.ignore_introduction(c_inv_1).ok);
         assert!(carol.pending_introductions().is_empty());
 
-        // 3. Alice enables `can_introduce = true` for Bob -> Bob's next `introduce` delivers `UiKind::IntroInvite`!
+        // 3. Alice enables `IntroPolicy::Ask` for Bob -> Bob's next `introduce` delivers `UiKind::IntroInvite`!
         assert!(
             alice
-                .update_contact_trust(bob_wid_on_alice.clone(), String::new(), true)
+                .update_contact_trust(bob_wid_on_alice.clone(), String::new(), IntroPolicy::Ask)
                 .ok
         );
         let intro_ok = bob.eval_kcats(
@@ -21037,10 +23446,10 @@ END:VCARD\r\n";
             "expected UiKind::IntroInvite card in introducer's DM weave"
         );
 
-        // Unilateral silent acceptance: Alice accepts (with default `can_introduce = false`), Carol ignores!
+        // Unilateral silent acceptance: Alice accepts (with default `IntroPolicy::Off`), Carol ignores!
         assert!(
             alice
-                .accept_introduction(inv.invite_id, "Carol C".to_string(), false)
+                .accept_introduction(inv.invite_id, "Carol C".to_string(), IntroPolicy::Off)
                 .ok
         );
         if let Some(cp) = carol.pending_introductions().into_iter().next() {
@@ -21054,18 +23463,651 @@ END:VCARD\r\n";
         let carol_prov = alice
             .contact_provenance(carol_wid_on_alice)
             .expect("Alice provenance for Carol");
-        assert_eq!(carol_prov.method, "online");
+        assert_eq!(carol_prov.method, "brokered");
+        assert!(!carol_prov.is_self_introduced);
+        assert_eq!(carol_prov.intro_policy, IntroPolicy::Off);
         assert_eq!(
             carol_prov.introduced_by_address.as_deref(),
             Some(bob_addr.as_str())
         );
-        assert!(!carol_prov.can_introduce, "online intro can_introduce defaults to false");
+        assert!(!carol_prov.can_introduce, "brokered intro policy defaults to Off");
         assert_eq!(carol_prov.introduced_by_name.as_deref(), Some("Bob"));
 
         assert!(
             !carol.weaves().iter().any(|w| w.weave_id == alice_wid_on_carol),
             "unilateral acceptance must NOT force a DM weave or back-ping onto Carol"
         );
+
+        let _ = block_on_tokio(kcats_p2p::peer_stop(hub_peer).into_future());
+    }
+
+    struct TestNotifyHost {
+        store: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        notifications: Mutex<Vec<NotificationPayload>>,
+    }
+
+    impl TestNotifyHost {
+        fn new() -> Self {
+            Self {
+                store: Arc::new(Mutex::new(HashMap::new())),
+                notifications: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn snapshot_notifications(&self) -> Vec<NotificationPayload> {
+            self.notifications.lock().unwrap().clone()
+        }
+    }
+
+    impl PlatformHost for TestNotifyHost {
+        fn network_state(&self) -> HostNetworkState {
+            MockHost.network_state()
+        }
+        fn power_state(&self) -> HostPowerState {
+            MockHost.power_state()
+        }
+        fn os_entropy(&self, num_bytes: u32) -> Vec<u8> {
+            MockHost.os_entropy(num_bytes)
+        }
+        fn secure_get(&self, key: String) -> Option<Vec<u8>> {
+            self.store.lock().unwrap().get(&key).cloned()
+        }
+        fn secure_set(&self, key: String, value: Vec<u8>) -> bool {
+            self.store.lock().unwrap().insert(key, value);
+            true
+        }
+        fn set_multicast_lock(&self, _enabled: bool) {}
+        fn launch_payment_uri(&self, _uri: String) -> bool {
+            true
+        }
+        fn on_event(&self, event: NodeEvent) {
+            if let NodeEvent::Notify { notification } = event {
+                self.notifications.lock().unwrap().push(notification);
+            }
+        }
+    }
+
+    fn start_test_relay_hub(db_path: &Path) -> (Item, String) {
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            db_path.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+        (hub_peer, hub_addr)
+    }
+
+    fn pair_via_qr_with_policies(
+        scanner: &Arc<SubverseNode>,
+        presenter: &Arc<SubverseNode>,
+        name_for_presenter: &str,
+        policy_on_scanner: IntroPolicy,
+        name_for_scanner: &str,
+        policy_on_presenter: IntroPolicy,
+    ) {
+        let QrIntroStage::WaitingForScan { qr_payload, .. } = presenter.start_qr_introduction()
+        else {
+            panic!("expected presenter WaitingForScan stage");
+        };
+        assert!(scanner.submit_scanned_qr(qr_payload).ok);
+        let mut s_sid = None;
+        let mut p_sid = None;
+        for _ in 0..50 {
+            if let QrIntroStage::Confirming { session_id, .. } = scanner.qr_intro_status() {
+                s_sid = Some(session_id);
+            }
+            if let QrIntroStage::Confirming { session_id, .. } = presenter.qr_intro_status() {
+                p_sid = Some(session_id);
+            }
+            if s_sid.is_some() && p_sid.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            scanner
+                .confirm_qr_introduction(
+                    s_sid.expect("scanner Confirming"),
+                    name_for_presenter.to_string(),
+                    policy_on_scanner,
+                )
+                .ok
+        );
+        assert!(
+            presenter
+                .confirm_qr_introduction(
+                    p_sid.expect("presenter Confirming"),
+                    name_for_scanner.to_string(),
+                    policy_on_presenter,
+                )
+                .ok
+        );
+    }
+
+    #[test]
+    fn test_brokered_intro_ask_e2e_notifications_and_messaging() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let hub_db = std::env::temp_dir().join(format!("subverse_bask_hub_{ns}.db"));
+
+        let host_a = Arc::new(TestNotifyHost::new());
+        let host_b = Arc::new(TestNotifyHost::new());
+        let host_c = Arc::new(TestNotifyHost::new());
+
+        let alice = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            std::env::temp_dir()
+                .join(format!("subverse_bask_a_{ns}.db"))
+                .to_string_lossy()
+                .to_string(),
+            "Alice".to_string(),
+            host_a.clone(),
+        );
+        let bob = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            std::env::temp_dir()
+                .join(format!("subverse_bask_b_{ns}.db"))
+                .to_string_lossy()
+                .to_string(),
+            "Bob".to_string(),
+            host_b.clone(),
+        );
+        let carol = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            std::env::temp_dir()
+                .join(format!("subverse_bask_c_{ns}.db"))
+                .to_string_lossy()
+                .to_string(),
+            "Carol".to_string(),
+            host_c.clone(),
+        );
+
+        let (hub_peer, hub_addr) = start_test_relay_hub(&hub_db);
+
+        assert!(alice.connect_relay(hub_addr.clone()).ok);
+        assert!(bob.connect_relay(hub_addr.clone()).ok);
+        assert!(carol.connect_relay(hub_addr).ok);
+
+        pair_via_qr_with_policies(
+            &bob,
+            &alice,
+            "Alice",
+            IntroPolicy::Ask,
+            "Bob",
+            IntroPolicy::Ask,
+        );
+        pair_via_qr_with_policies(
+            &carol,
+            &alice,
+            "Alice",
+            IntroPolicy::Ask,
+            "Carol",
+            IntroPolicy::Ask,
+        );
+
+        let alice_addr = alice.public_identity().address;
+        let bob_addr = bob.public_identity().address;
+        let carol_addr = carol.public_identity().address;
+        let alice_wid = format!("peer:{}", &alice_addr[..16.min(alice_addr.len())]);
+        let bob_wid = format!("peer:{}", &bob_addr[..16.min(bob_addr.len())]);
+        let carol_wid = format!("peer:{}", &carol_addr[..16.min(carol_addr.len())]);
+
+        let intro_out = alice.introduce_contacts(
+            bob_addr.clone(),
+            carol_addr.clone(),
+            Some("Met at the workshop".to_string()),
+        );
+        assert!(intro_out.ok, "introduce_contacts failed: {:?}", intro_out.error_message);
+
+        // Verify Alice's outbound cards show `is_own = true`, `status = "sent"`, `note`, and friendly preview
+        let alice_bob_items = alice.weave_items(bob_wid.clone());
+        assert!(
+            alice_bob_items.iter().any(|wi| wi.content.nodes.iter().any(|n| matches!(
+                &n.kind,
+                UiKind::IntroInvite { is_own, status, note, subject_address, subject_weave_id, .. }
+                    if *is_own
+                        && status == "sent"
+                        && note.as_deref() == Some("Met at the workshop")
+                        && subject_address == &carol_addr
+                        && subject_weave_id.as_deref() == Some(carol_wid.as_str())
+            ))),
+            "expected Alice outbound IntroInvite card in Bob's DM weave"
+        );
+        let alice_bob_sum = alice
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id == bob_wid)
+            .expect("Bob weave on Alice");
+        assert!(
+            alice_bob_sum.preview.contains("Sent introduction"),
+            "unexpected preview on Alice outbound intro: {}",
+            alice_bob_sum.preview
+        );
+
+        // Wait until Bob and Carol both receive their pending intros and notifications
+        let mut bob_inv = None;
+        let mut carol_inv = None;
+        for _ in 0..50 {
+            if bob_inv.is_none() {
+                bob_inv = bob.pending_introductions().into_iter().next();
+            }
+            if carol_inv.is_none() {
+                carol_inv = carol.pending_introductions().into_iter().next();
+            }
+            if bob_inv.is_some() && carol_inv.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        let b_inv = bob_inv.expect("Bob must receive PendingIntroView");
+        let c_inv = carol_inv.expect("Carol must receive PendingIntroView");
+        assert_eq!(b_inv.introducer_weave_id, alice_wid);
+        assert_eq!(b_inv.note.as_deref(), Some("Met at the workshop"));
+        assert_eq!(c_inv.introducer_weave_id, alice_wid);
+        assert_eq!(c_inv.note.as_deref(), Some("Met at the workshop"));
+
+        // Verify Notify events emitted on both Bob and Carol
+        let mut b_notified = false;
+        let mut c_notified = false;
+        for _ in 0..30 {
+            b_notified = host_b.snapshot_notifications().iter().any(|n| {
+                n.weave_id == alice_wid
+                    && n.body.contains("wants to introduce you to")
+                    && n.body.contains("Met at the workshop")
+            });
+            c_notified = host_c.snapshot_notifications().iter().any(|n| {
+                n.weave_id == alice_wid
+                    && n.body.contains("wants to introduce you to")
+                    && n.body.contains("Met at the workshop")
+            });
+            if b_notified && c_notified {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(b_notified, "Bob should emit clickable notification for Ask intro");
+        assert!(c_notified, "Carol should emit clickable notification for Ask intro");
+
+        // Both Bob and Carol accept with default Off policy
+        assert!(
+            bob.accept_introduction(b_inv.invite_id, "Carol B".to_string(), IntroPolicy::Off)
+                .ok
+        );
+        assert!(
+            carol
+                .accept_introduction(c_inv.invite_id, "Bob C".to_string(), IntroPolicy::Off)
+                .ok
+        );
+
+        let prov_c_on_b = bob.contact_provenance(carol_wid.clone()).expect("Carol prov on Bob");
+        assert_eq!(prov_c_on_b.method, "brokered");
+        assert!(!prov_c_on_b.is_self_introduced);
+        assert_eq!(prov_c_on_b.intro_policy, IntroPolicy::Off);
+        assert_eq!(
+            prov_c_on_b.introduced_by_address.as_deref(),
+            Some(alice_addr.as_str())
+        );
+
+        let prov_b_on_c = carol.contact_provenance(bob_wid.clone()).expect("Bob prov on Carol");
+        assert_eq!(prov_b_on_c.method, "brokered");
+        assert!(!prov_b_on_c.is_self_introduced);
+        assert_eq!(prov_b_on_c.intro_policy, IntroPolicy::Off);
+
+        // Verify Bob's card inside Alice's weave updates to accepted + subject_weave_id
+        assert!(bob.weave_items(alice_wid.clone()).iter().any(|wi| {
+            wi.content.nodes.iter().any(|n| matches!(
+                &n.kind,
+                UiKind::IntroInvite { is_own, status, subject_weave_id, .. }
+                    if !*is_own
+                        && status == "accepted"
+                        && subject_weave_id.as_deref() == Some(carol_wid.as_str())
+            ))
+        }));
+
+        // Verify bidirectional E2EE DM messaging between Bob and Carol after brokered intro acceptance
+        bob.send_to_weave(carol_wid.clone(), "Hey Carol, nice to meet you!".to_string());
+        carol.send_to_weave(bob_wid.clone(), "Hi Bob! Glad Alice introduced us.".to_string());
+
+        let mut both_delivered = false;
+        for _ in 0..50 {
+            let carol_from_bob = carol.weave_items(bob_wid.clone()).iter().any(|wi| {
+                wi.content.nodes.iter().any(|n| {
+                    matches!(&n.kind, UiKind::Text { value, .. } if value.contains("nice to meet you"))
+                })
+            });
+            let bob_from_carol = bob.weave_items(carol_wid.clone()).iter().any(|wi| {
+                wi.content.nodes.iter().any(|n| {
+                    matches!(&n.kind, UiKind::Text { value, .. } if value.contains("Glad Alice introduced us"))
+                })
+            });
+            if carol_from_bob && bob_from_carol {
+                both_delivered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(
+            both_delivered,
+            "Bob and Carol must exchange E2EE DMs after accepting brokered introduction"
+        );
+
+        let _ = block_on_tokio(kcats_p2p::peer_stop(hub_peer).into_future());
+    }
+
+    #[test]
+    fn test_brokered_intro_auto_policy_and_no_transitive_auto() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let hub_db = std::env::temp_dir().join(format!("subverse_bauto_hub_{ns}.db"));
+
+        let host_b = Arc::new(TestNotifyHost::new());
+        let alice = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            std::env::temp_dir()
+                .join(format!("subverse_bauto_a_{ns}.db"))
+                .to_string_lossy()
+                .to_string(),
+            "Alice".to_string(),
+            Arc::new(TestNotifyHost::new()),
+        );
+        let bob = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            std::env::temp_dir()
+                .join(format!("subverse_bauto_b_{ns}.db"))
+                .to_string_lossy()
+                .to_string(),
+            "Bob".to_string(),
+            host_b.clone(),
+        );
+        let carol = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            std::env::temp_dir()
+                .join(format!("subverse_bauto_c_{ns}.db"))
+                .to_string_lossy()
+                .to_string(),
+            "Carol".to_string(),
+            Arc::new(TestNotifyHost::new()),
+        );
+        let dave = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            std::env::temp_dir()
+                .join(format!("subverse_bauto_d_{ns}.db"))
+                .to_string_lossy()
+                .to_string(),
+            "Dave".to_string(),
+            Arc::new(TestNotifyHost::new()),
+        );
+
+        let (hub_peer, hub_addr) = start_test_relay_hub(&hub_db);
+
+        assert!(alice.connect_relay(hub_addr.clone()).ok);
+        assert!(bob.connect_relay(hub_addr.clone()).ok);
+        assert!(carol.connect_relay(hub_addr.clone()).ok);
+        assert!(dave.connect_relay(hub_addr).ok);
+
+        // Bob trusts Alice with IntroPolicy::Auto
+        pair_via_qr_with_policies(
+            &bob,
+            &alice,
+            "Alice",
+            IntroPolicy::Auto,
+            "Bob",
+            IntroPolicy::Ask,
+        );
+        pair_via_qr_with_policies(
+            &carol,
+            &alice,
+            "Alice",
+            IntroPolicy::Ask,
+            "Carol",
+            IntroPolicy::Ask,
+        );
+        pair_via_qr_with_policies(
+            &dave,
+            &carol,
+            "Carol",
+            IntroPolicy::Ask,
+            "Dave",
+            IntroPolicy::Ask,
+        );
+
+        let alice_addr = alice.public_identity().address;
+        let bob_addr = bob.public_identity().address;
+        let carol_addr = carol.public_identity().address;
+        let dave_addr = dave.public_identity().address;
+        let alice_wid = format!("peer:{}", &alice_addr[..16.min(alice_addr.len())]);
+        let carol_wid = format!("peer:{}", &carol_addr[..16.min(carol_addr.len())]);
+        let dave_wid = format!("peer:{}", &dave_addr[..16.min(dave_addr.len())]);
+
+        let out = alice.introduce_contacts(
+            bob_addr.clone(),
+            carol_addr.clone(),
+            Some("Auto test".to_string()),
+        );
+        assert!(out.ok);
+
+        // Bob must auto-accept Carol without manual `accept_introduction`
+        let mut auto_done = false;
+        for _ in 0..80 {
+            if bob.weaves().iter().any(|w| w.weave_id == carol_wid)
+                && bob.contact_provenance(carol_wid.clone()).is_some()
+            {
+                auto_done = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(auto_done, "Bob with IntroPolicy::Auto must auto-add Carol's peer weave");
+        assert!(bob.pending_introductions().is_empty(), "Auto-accepted intro must not remain pending");
+
+        let carol_prov = bob
+            .contact_provenance(carol_wid.clone())
+            .expect("Auto-added Carol provenance");
+        assert_eq!(carol_prov.method, "brokered");
+        assert_eq!(carol_prov.intro_policy, IntroPolicy::Off);
+        assert!(!carol_prov.can_introduce, "auto-added contact policy MUST be forced to Off");
+
+        let mut saw_auto_card = false;
+        for _ in 0..30 {
+            if bob.weave_items(alice_wid.clone()).iter().any(|wi| {
+                wi.content.nodes.iter().any(|n| {
+                    matches!(
+                        &n.kind,
+                        UiKind::IntroInvite { status, subject_weave_id, .. }
+                            if status == "auto_accepted"
+                                && subject_weave_id.as_deref() == Some(carol_wid.as_str())
+                    )
+                })
+            }) {
+                saw_auto_card = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(
+            saw_auto_card,
+            "expected auto_accepted UiKind::IntroInvite card in Alice DM weave on Bob"
+        );
+
+        let mut saw_auto_notify = false;
+        for _ in 0..25 {
+            if host_b
+                .snapshot_notifications()
+                .iter()
+                .any(|n| n.body.contains("Auto-added") && n.body.contains("Auto test"))
+            {
+                saw_auto_notify = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(saw_auto_notify, "expected Auto-added notification on Bob");
+
+        // Transitive auto-accept guard: Carol accepts Bob and introduces Bob <-> Dave -> Bob MUST drop it silently!
+        let mut c_inv_id = None;
+        for _ in 0..40 {
+            if let Some(p) = carol.pending_introductions().into_iter().next() {
+                c_inv_id = Some(p.invite_id);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            carol
+                .accept_introduction(c_inv_id.expect("Carol pending intro"), "Bob".to_string(), IntroPolicy::Off)
+                .ok
+        );
+        assert!(carol.introduce_contacts(bob_addr, dave_addr, None).ok);
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(
+            bob.pending_introductions().is_empty(),
+            "auto-added Carol has Off policy and MUST NOT trigger Ask/Auto on Bob"
+        );
+        assert!(
+            !bob.weaves().iter().any(|w| w.weave_id == dave_wid),
+            "Bob must NEVER auto-add Dave transitively through Carol"
+        );
+        assert!(
+            bob.weave_items(carol_wid).is_empty(),
+            "dropped transitive intro must leave Carol's DM timeline clean"
+        );
+
+        let _ = block_on_tokio(kcats_p2p::peer_stop(hub_peer).into_future());
+    }
+
+    #[test]
+    fn test_brokered_intro_already_contact_preserves_provenance() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let hub_db = std::env::temp_dir().join(format!("subverse_balready_hub_{ns}.db"));
+
+        let alice = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            std::env::temp_dir()
+                .join(format!("subverse_balready_a_{ns}.db"))
+                .to_string_lossy()
+                .to_string(),
+            "Alice".to_string(),
+            Arc::new(TestNotifyHost::new()),
+        );
+        let bob = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            std::env::temp_dir()
+                .join(format!("subverse_balready_b_{ns}.db"))
+                .to_string_lossy()
+                .to_string(),
+            "Bob".to_string(),
+            Arc::new(TestNotifyHost::new()),
+        );
+        let carol = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            std::env::temp_dir()
+                .join(format!("subverse_balready_c_{ns}.db"))
+                .to_string_lossy()
+                .to_string(),
+            "Carol".to_string(),
+            Arc::new(TestNotifyHost::new()),
+        );
+
+        let (hub_peer, hub_addr) = start_test_relay_hub(&hub_db);
+
+        assert!(alice.connect_relay(hub_addr.clone()).ok);
+        assert!(bob.connect_relay(hub_addr.clone()).ok);
+        assert!(carol.connect_relay(hub_addr).ok);
+
+        pair_via_qr_with_policies(&bob, &alice, "Alice", IntroPolicy::Ask, "Bob", IntroPolicy::Ask);
+        pair_via_qr_with_policies(
+            &carol,
+            &alice,
+            "Alice",
+            IntroPolicy::Ask,
+            "Carol",
+            IntroPolicy::Ask,
+        );
+        // Bob and Carol ALREADY know each other directly via QR!
+        pair_via_qr_with_policies(
+            &carol,
+            &bob,
+            "Bob Direct",
+            IntroPolicy::Ask,
+            "Carol Direct",
+            IntroPolicy::Ask,
+        );
+
+        let alice_addr = alice.public_identity().address;
+        let bob_addr = bob.public_identity().address;
+        let carol_addr = carol.public_identity().address;
+        let alice_wid = format!("peer:{}", &alice_addr[..16.min(alice_addr.len())]);
+        let carol_wid = format!("peer:{}", &carol_addr[..16.min(carol_addr.len())]);
+
+        assert!(alice.introduce_contacts(bob_addr, carol_addr.clone(), None).ok);
+
+        let mut saw_already_card = false;
+        for _ in 0..50 {
+            if bob.weave_items(alice_wid.clone()).iter().any(|wi| {
+                wi.content.nodes.iter().any(|n| matches!(
+                    &n.kind,
+                    UiKind::IntroInvite { status, subject_address, subject_weave_id, .. }
+                        if status == "already_contact"
+                            && subject_address == &carol_addr
+                            && subject_weave_id.as_deref() == Some(carol_wid.as_str())
+                ))
+            }) {
+                saw_already_card = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(saw_already_card, "expected already_contact card when subject is already known");
+        assert!(bob.pending_introductions().is_empty(), "already_contact must NOT queue pending intro");
+
+        let prov = bob.contact_provenance(carol_wid).expect("Carol provenance preserved");
+        assert!(prov.is_self_introduced);
+        assert_eq!(prov.method, "self");
+        assert_eq!(prov.intro_policy, IntroPolicy::Ask);
+        assert_eq!(prov.introduced_by_name.as_deref(), Some("Self-introduced"));
+        assert_eq!(prov.local_name, "Carol Direct");
 
         let _ = block_on_tokio(kcats_p2p::peer_stop(hub_peer).into_future());
     }
@@ -21095,6 +24137,7 @@ END:VCARD\r\n";
 
         for (name, src) in [
             ("subverse.kcats", rendered.as_str()),
+            ("batteries.kcats", BATTERIES_SRC.trim()),
             ("notify.kcats", NOTIFY_MODULE_SRC),
             ("chat_weaver.kcats", DEFAULT_CHAT_WEAVER_SRC.trim()),
         ] {
@@ -21539,6 +24582,7 @@ END:VCARD\r\n";
             let mut bg = bob2.inner.lock().unwrap();
             let local_ids = local_identity_list(&bg);
             let author_names = build_known_author_names(db_names, &bg);
+            let known_contact_addrs: HashSet<String> = bg.contacts.keys().cloned().collect();
             let SessionInner {
                 ref mut handles,
                 ref mut next_handle_seq,
@@ -21555,6 +24599,7 @@ END:VCARD\r\n";
                 handoff_labels,
                 local_identities: &local_ids,
                 author_names: &author_names,
+                known_contact_addrs: &known_contact_addrs,
                 intro_statuses,
                 relation_counts: &HashMap::new(),
                 shallow_drilldown: false,
@@ -23901,5 +26946,403 @@ END:VCARD\r\n";
             let _ = std::fs::remove_file(p);
             let _ = std::fs::remove_dir_all(p.with_extension("blobs"));
         }
+    }
+
+    #[test]
+    fn live_jobs_includes_custom_weaves_and_weave_task_halt_composes_in_one_line() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("subverse_live_jobs_{unique_ns}.db"));
+
+        let node = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_path.to_string_lossy().to_string(),
+            "Live Jobs Node".to_string(),
+            Arc::new(MockHost),
+        );
+
+        let en = node.eval_kcats(
+            "workspace".to_string(),
+            r#""blog_posts" enable-battery"#.to_string(),
+        );
+        assert!(en.ok, "enable-battery failed: {:?}", en.error_message);
+        node.drop_slot(0);
+
+        assert!(node
+            .weaves()
+            .iter()
+            .any(|w| w.weave_id == "battery_blog_posts" && w.is_running && w.is_deletable));
+
+        // Launch a named background job too and inspect `jobs` + `weaves`.
+        let job_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#""sleeper" [5000 sleep] bg jobs"#.to_string(),
+        );
+        assert!(job_res.ok, "bg jobs failed: {:?}", job_res.error_message);
+        let jobs_list = node
+            .inner
+            .lock()
+            .unwrap()
+            .env
+            .stack
+            .front()
+            .cloned()
+            .unwrap_or(Item::Nothing);
+        let Item::List(rows) = jobs_list else {
+            panic!("expected jobs list on stack, got {jobs_list:?}");
+        };
+        assert_eq!(rows.len(), 2, "expected sleeper bg job + custom weave task");
+        let has_weave_job = rows.iter().any(|r| {
+            extract_assoc_entries(r)
+                .and_then(|e| e.get("weave_id").and_then(item_as_str))
+                .as_deref()
+                == Some("battery_blog_posts")
+        });
+        assert!(has_weave_job, "jobs must include custom weave task entry");
+
+        // Dropping `jobs` result off UI stack must NOT halt either background job or running weave!
+        node.drop_slot(0);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            node.weaves()
+                .iter()
+                .find(|w| w.weave_id == "battery_blog_posts")
+                .is_some_and(|w| w.is_running),
+            "dropping jobs result must not stop running weave"
+        );
+
+        // `weave-task` + `halt` must compose cleanly inside a single evaluation!
+        let halt_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#""battery_blog_posts" weave-task halt"#.to_string(),
+        );
+        assert!(halt_res.ok, "weave-task halt failed: {:?}", halt_res.error_message);
+        node.drop_slot(0);
+        let halted_summary = node
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id == "battery_blog_posts")
+            .expect("battery_blog_posts still listed when halted");
+        assert!(!halted_summary.is_running);
+        assert_eq!(halted_summary.preview, "Stopped");
+
+        // `resume-weave` restarts the stopped weave cleanly.
+        let res_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#""battery_blog_posts" resume-weave"#.to_string(),
+        );
+        assert!(res_res.ok, "resume-weave failed: {:?}", res_res.error_message);
+        node.drop_slot(0);
+        assert!(
+            node.weaves()
+                .into_iter()
+                .find(|w| w.weave_id == "battery_blog_posts")
+                .is_some_and(|w| w.is_running),
+            "resume-weave should restart stopped weave"
+        );
+
+        let stop_bg = node.eval_kcats("workspace".to_string(), r#""sleeper" stop"#.to_string());
+        assert!(stop_bg.ok);
+        assert_eq!(node.stack_strip()[0].summary, "true");
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn weave_lifecycle_pause_hide_and_delete_persist_across_restart() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("subverse_lifecycle_{unique_ns}.db"));
+        let ks = Arc::new(Mutex::new(HashMap::new()));
+
+        {
+            let (node, _phrase) = provision_via_onboarding(
+                &cache_dir,
+                &schemas_dir,
+                &db_path,
+                Arc::clone(&ks),
+                "Lifecycle Laptop",
+                "Alice Lifecycle",
+                "Testing weave lifecycle",
+            );
+
+            // Personal Workspace refuses pause, hide, and delete.
+            assert!(!node.pause_weave("workspace".to_string()).ok);
+            assert!(!node.set_weave_hidden("workspace".to_string(), true).ok);
+            assert!(!node.delete_weave("workspace".to_string()).ok);
+
+            // Enable two optional batteries + join group room.
+            assert!(node.enable_battery_weave("invoices".to_string()).ok);
+            assert!(node.enable_battery_weave("places".to_string()).ok);
+            let jr = node.eval_kcats("workspace".to_string(), r#""party" join-room"#.to_string());
+            assert!(jr.ok, "join-room failed: {:?}", jr.error_message);
+            node.drop_slot(0);
+
+            // Hide `battery_places`: keeps running while hidden.
+            let hide_res = node.set_weave_hidden("battery_places".to_string(), true);
+            assert!(hide_res.ok, "{:?}", hide_res.error_message);
+            let places = node
+                .weaves()
+                .into_iter()
+                .find(|w| w.weave_id == "battery_places")
+                .expect("hidden weave present");
+            assert!(places.is_hidden);
+            assert!(places.is_running, "hiding a weave must keep it running");
+
+            // Pause `battery_invoices`: halts execution and marks paused.
+            let pause_res = node.eval_kcats(
+                "workspace".to_string(),
+                r#""battery_invoices" pause-weave"#.to_string(),
+            );
+            assert!(pause_res.ok, "{:?}", pause_res.error_message);
+            node.drop_slot(0);
+            let inv = node
+                .weaves()
+                .into_iter()
+                .find(|w| w.weave_id == "battery_invoices")
+                .expect("paused weave present");
+            assert!(inv.is_paused);
+            assert!(!inv.is_running);
+
+            // Delete `party`: removes from active list and writes tombstone.
+            let del_res = node.eval_kcats(
+                "workspace".to_string(),
+                r#""party" delete-weave"#.to_string(),
+            );
+            assert!(del_res.ok, "{:?}", del_res.error_message);
+            node.drop_slot(0);
+            assert!(!node.weaves().iter().any(|w| w.weave_id == "party"));
+        }
+
+        // Restart node on same DB & keystore: paused, hidden, and deleted states persist.
+        let node2 = SubverseNode::new_unprovisioned(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_path.to_string_lossy().to_string(),
+            "Lifecycle Laptop".to_string(),
+            Arc::new(SharedKeystoreHost { store: ks }),
+        );
+        let weaves2 = node2.weaves();
+        let places2 = weaves2
+            .iter()
+            .find(|w| w.weave_id == "battery_places")
+            .expect("battery_places persists across restart");
+        assert!(places2.is_hidden);
+        assert!(places2.is_running);
+
+        let inv2 = weaves2
+            .iter()
+            .find(|w| w.weave_id == "battery_invoices")
+            .expect("battery_invoices persists paused across restart");
+        assert!(inv2.is_paused);
+        assert!(!inv2.is_running);
+
+        assert!(
+            !weaves2.iter().any(|w| w.weave_id == "party"),
+            "deleted weave must stay deleted after restart"
+        );
+
+        // Resuming the paused weave brings it back to running.
+        let res = node2.resume_weave("battery_invoices".to_string());
+        assert!(res.ok, "resume_weave failed: {:?}", res.error_message);
+        let inv3 = node2
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id == "battery_invoices")
+            .unwrap();
+        assert!(!inv3.is_paused);
+        assert!(inv3.is_running);
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn default_batteries_seed_once_dedup_documents_and_stay_deleted_across_restart() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("subverse_batteries_{unique_ns}.db"));
+        let ks = Arc::new(Mutex::new(HashMap::new()));
+
+        {
+            let (node, _phrase) = provision_via_onboarding(
+                &cache_dir,
+                &schemas_dir,
+                &db_path,
+                Arc::clone(&ks),
+                "Batteries Workstation",
+                "Alice Batteries",
+                "Testing default batteries",
+            );
+
+            let ws = node.weaves();
+            for expected_id in [
+                "battery_blog_posts",
+                "battery_photos",
+                "battery_voice_notes",
+                "battery_replies",
+            ] {
+                let w = ws
+                    .iter()
+                    .find(|w| w.weave_id == expected_id)
+                    .unwrap_or_else(|| panic!("expected default battery {expected_id}"));
+                assert!(w.is_running, "{expected_id} should start running");
+                assert!(w.is_deletable, "{expected_id} should be deletable");
+                assert_eq!(w.notify_predicate, "[silent]");
+                assert!(w.is_muted);
+            }
+
+            let catalog = node.starter_weaves();
+            assert_eq!(catalog.iter().filter(|s| s.default_enabled && s.installed).count(), 4);
+            assert_eq!(catalog.iter().filter(|s| !s.default_enabled && !s.installed).count(), 4);
+
+            // Publish a Document twice with the same [id] and once with a distinct [id] into a trusted stream.
+            let mk_stream = node.eval_kcats(
+                "workspace".to_string(),
+                r#""Alice Blog" new-stream"#.to_string(),
+            );
+            assert!(mk_stream.ok, "new-stream failed: {:?}", mk_stream.error_message);
+            for doc_cmd in [
+                r#"[[type DocumentSummary] [id "doc-dedup-1"] [title "First Draft"] [body "Hello 1"]] association 📮"#,
+                r#"[[type DocumentSummary] [id "doc-dedup-1"] [title "First Updated"] [body "Hello 2"]] association 📮"#,
+                r#"[[type DocumentSummary] [id "doc-distinct-2"] [title "Second Post"] [body "World"]] association 📮"#,
+            ] {
+                let put = node.eval_kcats("workspace".to_string(), doc_cmd.to_string());
+                assert!(put.ok, "append doc failed: {:?}", put.error_message);
+            }
+            node.drop_slot(0);
+
+            for _ in 0..35 {
+                if node.weave_items("battery_blog_posts".to_string()).len() >= 2 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            std::thread::sleep(Duration::from_millis(120));
+            let item_count = node.weave_items("battery_blog_posts".to_string()).len();
+            assert_eq!(
+                item_count, 2,
+                "pump-unique must deduplicate repeated Document [id] records in battery_blog_posts"
+            );
+
+            // Deleting a default battery removes it from active weaves.
+            let del = node.delete_weave("battery_blog_posts".to_string());
+            assert!(del.ok, "delete battery failed: {:?}", del.error_message);
+            assert!(!node
+                .weaves()
+                .iter()
+                .any(|w| w.weave_id == "battery_blog_posts"));
+        }
+
+        // Restarting must NOT re-seed the deleted default battery.
+        let node2 = SubverseNode::new_unprovisioned(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_path.to_string_lossy().to_string(),
+            "Batteries Workstation".to_string(),
+            Arc::new(SharedKeystoreHost { store: ks }),
+        );
+        assert!(
+            !node2
+                .weaves()
+                .iter()
+                .any(|w| w.weave_id == "battery_blog_posts"),
+            "deleted default battery must stay deleted after restart"
+        );
+        let cat2 = node2.starter_weaves();
+        assert!(cat2
+            .iter()
+            .find(|s| s.battery_id == "blog_posts")
+            .is_some_and(|s| !s.installed));
+
+        // Explicitly re-enabling via starter weaves brings it back and hydrates persisted docs.
+        let re_en = node2.enable_battery_weave("blog_posts".to_string());
+        assert!(re_en.ok, "re-enable battery failed: {:?}", re_en.error_message);
+        let mut restored_count = 0usize;
+        for _ in 0..35 {
+            restored_count = node2.weave_items("battery_blog_posts".to_string()).len();
+            if restored_count >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert_eq!(restored_count, 2);
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn test_build_weave_summary_exposes_peer_root_and_sanitizes_provenance() {
+        let peer_root = "sv_root_k9XmP2qR7vL4nW8yB3jT6cF1dH5zA0eN".to_string();
+        let inst = WeaveInstance {
+            summary: WeaveSummary {
+                weave_id: format!("peer:{}", &peer_root[..16]),
+                title: "Bob".to_string(),
+                avatar_glyph: "📱".to_string(),
+                peer_root_address: None,
+                has_local_input: true,
+                is_anonymous: false,
+                provenance: "E2EE P2P Peer · sv_root_k9Xm".to_string(),
+                preview: "Ready".to_string(),
+                source_count: 1,
+                output_count: 1,
+                is_running: true,
+                is_paused: false,
+                is_hidden: false,
+                is_deletable: true,
+                battery_id: None,
+                category: WeaveCategory::Dm,
+                notify_predicate: "[all]".to_string(),
+                notify_inherited: true,
+                is_muted: false,
+                last_notify_error: None,
+            },
+            kind: WeaveKind::Peer,
+            category: WeaveCategory::Dm,
+            is_paused: false,
+            is_hidden: false,
+            battery_id: None,
+            explicit_notify_policy: None,
+            last_notify_error: None,
+            room_id: None,
+            peer_root: Some(peer_root.clone()),
+            peer_dh_pub: None,
+            peer_author_pk: None,
+            input_caps: Vec::new(),
+            output_caps: Vec::new(),
+            watched_inputs: HashMap::new(),
+            seen_msg_ids: HashSet::new(),
+            program_item: None,
+            program_source: None,
+            items: Vec::new(),
+            local_input_pipe: None,
+            local_input_rx: None,
+            task_handle: None,
+            citation_prefix: None,
+        };
+
+        let summary = build_weave_summary(&inst, &default_category_defaults_map());
+        assert_eq!(summary.peer_root_address.as_deref(), Some(peer_root.as_str()));
+        assert_eq!(summary.provenance, "E2EE P2P Peer");
     }
 }

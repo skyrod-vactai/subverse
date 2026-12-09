@@ -70,6 +70,7 @@ data class UiRenderCallbacks(
     val onPayInvoice: (String) -> Unit,
     val onAcceptIntro: ((UiKind.IntroInvite) -> Unit)? = null,
     val onIgnoreIntro: ((String) -> Unit)? = null,
+    val onOpenWeave: ((String) -> Unit)? = null,
     val activeAudio: ActiveAudioPlayback? = null,
     val audioSpeed: Float = 1.0f,
     val onToggleAudioPlay: ((audioId: String, itemHandle: String?, durationMs: Long) -> Unit)? = null,
@@ -118,6 +119,7 @@ fun UiNodeView(
     val onPayInvoice = callbacks.onPayInvoice
     val onAcceptIntro = callbacks.onAcceptIntro
     val onIgnoreIntro = callbacks.onIgnoreIntro
+    val onOpenWeave = callbacks.onOpenWeave
     when (val k = node.kind) {
         is UiKind.Text -> {
             Text(
@@ -443,13 +445,28 @@ fun UiNodeView(
                                 onOpenCitation = callbacks.onOpenCitation
                             )
                         }
-                        if (!k.isOwn && k.authorName.isNotBlank()) {
-                            Text(
-                                text = k.authorName,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                        val hasAuthorBadge = !k.isOwn && k.authorId.isNotBlank() && k.authorId != "anon"
+                        if (hasAuthorBadge || (!k.isOwn && k.authorName.isNotBlank())) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (hasAuthorBadge) {
+                                    VisualHashBadge(
+                                        rootId = k.authorId,
+                                        label = "${k.authorName.ifBlank { "Author" }} Root ID",
+                                        size = 18.dp
+                                    )
+                                }
+                                if (k.authorName.isNotBlank()) {
+                                    Text(
+                                        text = k.authorName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
                         }
                         if (innerNode != null) {
                             UiNodeView(
@@ -528,21 +545,12 @@ fun UiNodeView(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = k.title,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-                            if (k.streamId.isNotBlank()) {
-                                Text(
-                                    text = "id: ${k.streamId.take(12)}…",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
+                        Text(
+                            text = k.title,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -554,6 +562,13 @@ fun UiNodeView(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            if (k.streamId.isNotBlank()) {
+                                CopyIdChip(
+                                    rawId = k.streamId,
+                                    label = "Stream ID",
+                                    chipText = "📋 ID"
+                                )
+                            }
                             node.itemHandle?.let { handle ->
                                 PlusStackButton(
                                     onStack = node.onStack,
@@ -732,7 +747,22 @@ fun UiNodeView(
         }
 
         is UiKind.IntroInvite -> {
-            val isPending = k.status == "pending"
+            val isPending = k.status == "pending" && !k.isOwn
+            val headline = when {
+                k.isOwn -> "🔗 You introduced this contact to ${k.subjectDisplayName}"
+                k.status == "auto_accepted" -> "⚡ ${k.introducerName} introduced you to ${k.subjectDisplayName}"
+                k.status == "already_contact" -> "🔗 ${k.introducerName} introduced you to ${k.subjectDisplayName}"
+                else -> "🔗 ${k.introducerName} wants to introduce you to ${k.subjectDisplayName}"
+            }
+            val badgeText = when (k.status) {
+                "sent" -> "Sent"
+                "accepted" -> "✓ Accepted"
+                "auto_accepted" -> "⚡ Auto-added"
+                "already_contact" -> "Already a Contact"
+                "ignored" -> "Ignored"
+                else -> "Pending"
+            }
+            val positiveStatus = k.status == "accepted" || k.status == "auto_accepted"
             Card(
                 shape = RoundedCornerShape(16.dp),
                 border = BorderStroke(
@@ -745,50 +775,79 @@ fun UiNodeView(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        VisualHashBadge(
+                            rootId = k.subjectAddress,
+                            label = "Subject Root ID",
+                            size = 36.dp
+                        )
                         Text(
-                            text = "🔗 ${k.introducerName} wants to introduce you to ${k.subjectDisplayName}",
+                            text = headline,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
-                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                            modifier = Modifier.weight(1f)
                         )
-                        val badgeText = when (k.status) {
-                            "accepted" -> "Accepted"
-                            "ignored" -> "Ignored"
-                            else -> "Pending"
-                        }
                         Surface(
                             shape = CircleShape,
-                            color = if (isPending) accentColor.copy(alpha = 0.15f) else MaterialTheme.colorScheme.surfaceVariant
+                            color = when {
+                                isPending -> accentColor.copy(alpha = 0.15f)
+                                positiveStatus -> MaterialTheme.colorScheme.primaryContainer
+                                else -> MaterialTheme.colorScheme.surfaceVariant
+                            }
                         ) {
                             Text(
                                 text = badgeText,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (isPending) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = when {
+                                    isPending -> accentColor
+                                    positiveStatus -> MaterialTheme.colorScheme.onPrimaryContainer
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                             )
                         }
                     }
-                    Text(
-                        text = "ID: ${k.subjectAddress.take(18)}…",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    k.note?.takeIf { it.isNotBlank() }?.let { note ->
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "\"$note\"",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
                     if (isPending && (onAcceptIntro != null || onIgnoreIntro != null)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (onAcceptIntro != null) {
                                 Button(onClick = { onAcceptIntro(k) }) {
-                                    Text("Accept…")
+                                    Text("Add Contact…")
                                 }
                             }
                             if (onIgnoreIntro != null) {
                                 OutlinedButton(onClick = { onIgnoreIntro(k.inviteId) }) {
                                     Text("Ignore")
                                 }
+                            }
+                        }
+                    } else if (
+                        k.status in setOf("accepted", "auto_accepted", "already_contact", "sent") &&
+                            !k.subjectWeaveId.isNullOrBlank() &&
+                            onOpenWeave != null
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            OutlinedButton(onClick = { onOpenWeave(k.subjectWeaveId!!) }) {
+                                Text("Open Weave →")
                             }
                         }
                     }

@@ -27,6 +27,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -106,7 +107,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.skyrod.subverse.ffi.AvatarUpload
+import org.skyrod.subverse.ffi.ContactProvenance
 import org.skyrod.subverse.ffi.DeviceDelegationInfo
+import org.skyrod.subverse.ffi.IntroPolicy
 import org.skyrod.subverse.ffi.OnboardingStage
 import org.skyrod.subverse.ffi.OnboardingStatus
 import org.skyrod.subverse.ffi.PairDeviceStage
@@ -871,12 +874,21 @@ fun GettingStartedScreen(
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold
                     )
-                    Text(
-                        text = "Root ID: ${st.rootAddress.take(22)}…",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        VisualHashBadge(
+                            rootId = st.rootAddress,
+                            label = "Root Identity",
+                            size = 40.dp
+                        )
+                        Text(
+                            text = "Your Identity Badge · Tap to copy, hold to inspect",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Text(
                         text = "Uncheck any contact fields you do NOT want published on your public profile stream.",
                         style = MaterialTheme.typography.bodySmall,
@@ -1041,6 +1053,40 @@ fun GettingStartedScreen(
     }
 }
 
+@Composable
+fun IntroPolicySelector(
+    policy: IntroPolicy,
+    onPolicyChange: (IntroPolicy) -> Unit,
+    compact: Boolean = false
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(
+                IntroPolicy.OFF to "Off",
+                IntroPolicy.ASK to "Ask",
+                IntroPolicy.AUTO to "Auto"
+            ).forEach { (option, label) ->
+                FilterChip(
+                    selected = policy == option,
+                    onClick = { onPolicyChange(option) },
+                    label = { Text(label) }
+                )
+            }
+        }
+        if (!compact) {
+            Text(
+                text = when (policy) {
+                    IntroPolicy.OFF -> "Block incoming introductions from this contact"
+                    IntroPolicy.ASK -> "Ask before adding introduced contacts"
+                    IntroPolicy.AUTO -> "Automatically add introduced contacts (Off transitively)"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QrIntroduceSheet(
@@ -1066,13 +1112,13 @@ fun QrIntroduceSheet(
 
     var manualQrInput by remember { mutableStateOf("") }
     var localName by remember { mutableStateOf("") }
-    var canIntroduce by remember { mutableStateOf(true) } // Default ON for in-person QR!
+    var introPolicy by remember { mutableStateOf(IntroPolicy.ASK) } // Default Ask for in-person QR!
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(qrStage) {
         if (qrStage is QrIntroStage.Confirming) {
             localName = qrStage.peerDisplayName
-            canIntroduce = true
+            introPolicy = IntroPolicy.ASK
         } else if (qrStage is QrIntroStage.Completed) {
             onConfirmedWeave(qrStage.weaveId)
         }
@@ -1246,6 +1292,22 @@ fun QrIntroduceSheet(
                             )
                         }
                     }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        VisualHashBadge(
+                            rootId = qrStage.peerAddress,
+                            label = "Peer Root ID",
+                            size = 40.dp
+                        )
+                        Text(
+                            text = "Peer Identity · Tap to copy, hold to inspect",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     OutlinedTextField(
                         value = localName,
                         onValueChange = { localName = it },
@@ -1253,19 +1315,17 @@ fun QrIntroduceSheet(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Row(
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
                             text = "Allow this person to introduce me to others",
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                            style = MaterialTheme.typography.bodyMedium
                         )
-                        Switch(
-                            checked = canIntroduce,
-                            onCheckedChange = { canIntroduce = it }
+                        IntroPolicySelector(
+                            policy = introPolicy,
+                            onPolicyChange = { introPolicy = it }
                         )
                     }
                     Button(
@@ -1274,7 +1334,7 @@ fun QrIntroduceSheet(
                                 val out = node.confirmQrIntroduction(
                                     qrStage.sessionId,
                                     localName,
-                                    canIntroduce
+                                    introPolicy
                                 )
                                 withContext(Dispatchers.Main) {
                                     if (out.ok) {
@@ -1320,21 +1380,45 @@ fun QrIntroduceSheet(
 fun OnlineIntroConfirmDialog(
     invite: UiKind.IntroInvite,
     onDismiss: () -> Unit,
-    onConfirm: (localName: String, canIntroduce: Boolean) -> Unit
+    onConfirm: (localName: String, introPolicy: IntroPolicy) -> Unit
 ) {
     var localName by remember(invite.inviteId) { mutableStateOf(invite.subjectDisplayName) }
-    var canIntroduce by remember(invite.inviteId) { mutableStateOf(false) } // Default OFF for online intros!
+    var introPolicy by remember(invite.inviteId) { mutableStateOf(IntroPolicy.OFF) } // Default Off for online intros!
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Accept Introduction from ${invite.introducerName}") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "ID: ${invite.subjectAddress.take(22)}…",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    VisualHashBadge(
+                        rootId = invite.subjectAddress,
+                        label = "Subject Root ID",
+                        size = 36.dp
+                    )
+                    Text(
+                        text = "Subject Identity · Tap to copy, hold to inspect",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                invite.note?.takeIf { it.isNotBlank() }?.let { note ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "\"$note\"",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = localName,
                     onValueChange = { localName = it },
@@ -1342,26 +1426,21 @@ fun OnlineIntroConfirmDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         text = "Allow to introduce me to others",
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        style = MaterialTheme.typography.bodySmall
                     )
-                    Switch(
-                        checked = canIntroduce,
-                        onCheckedChange = { canIntroduce = it }
+                    IntroPolicySelector(
+                        policy = introPolicy,
+                        onPolicyChange = { introPolicy = it }
                     )
                 }
             }
         },
         confirmButton = {
-            Button(onClick = { onConfirm(localName, canIntroduce) }) {
-                Text("Accept")
+            Button(onClick = { onConfirm(localName, introPolicy) }) {
+                Text("Add Contact")
             }
         },
         dismissButton = {
@@ -1370,6 +1449,196 @@ fun OnlineIntroConfirmDialog(
             }
         }
     )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun IntroduceContactsSheet(
+    node: SubverseNode,
+    contacts: List<ContactProvenance>,
+    initialPartyAAddress: String?,
+    onDismiss: () -> Unit,
+    onSent: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var partyA by remember(initialPartyAAddress) { mutableStateOf(initialPartyAAddress) }
+    var partyB by remember { mutableStateOf<String?>(null) }
+    var note by remember { mutableStateOf("") }
+    var sending by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "🔗 Introduce Two Contacts",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+
+            if (contacts.size < 2) {
+                Text(
+                    text = "Add at least two trusted contacts first to introduce them.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Text(
+                    text = "First Contact",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    contacts.forEach { c ->
+                        val isSelected = partyA == c.address
+                        val isOther = partyB == c.address
+                        val label = c.localName.ifBlank { c.displayName }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                            ),
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
+                            } else {
+                                MaterialTheme.colorScheme.surface
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !isOther) {
+                                    partyA = c.address
+                                    errorMsg = null
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                VisualHashBadge(rootId = c.address, label = label, size = 28.dp)
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (isOther) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (isSelected) {
+                                    Text(
+                                        text = "✓ Selected",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Text(
+                    text = "Second Contact",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    contacts.forEach { c ->
+                        val isSelected = partyB == c.address
+                        val isOther = partyA == c.address
+                        val label = c.localName.ifBlank { c.displayName }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                            ),
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
+                            } else {
+                                MaterialTheme.colorScheme.surface
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !isOther) {
+                                    partyB = c.address
+                                    errorMsg = null
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                VisualHashBadge(rootId = c.address, label = label, size = 28.dp)
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (isOther) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (isSelected) {
+                                    Text(
+                                        text = "✓ Selected",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = note,
+                    onValueChange = { note = it },
+                    label = { Text("Optional note (e.g. how they know each other)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                errorMsg?.let { err ->
+                    Text(
+                        text = err,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+
+                val canSend = partyA != null && partyB != null && partyA != partyB && !sending
+                Button(
+                    enabled = canSend,
+                    onClick = {
+                        val a = partyA ?: return@Button
+                        val b = partyB ?: return@Button
+                        sending = true
+                        val noteArg = note.trim().ifEmpty { null }
+                        scope.launch(Dispatchers.IO) {
+                            val res = node.introduceContacts(a, b, noteArg)
+                            withContext(Dispatchers.Main) {
+                                sending = false
+                                if (res.ok) {
+                                    onSent()
+                                } else {
+                                    errorMsg = res.errorMessage ?: "Failed to send introduction."
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (sending) "Sending…" else "🔗 Send Introductions")
+                }
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

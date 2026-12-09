@@ -958,6 +958,24 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1010,7 +1028,7 @@ internal interface UniffiLib : Library {
     ): Pointer
     fun uniffi_subverse_core_fn_constructor_subversenode_new_unprovisioned(`cachePath`: RustBuffer.ByValue,`schemasPath`: RustBuffer.ByValue,`dbPath`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,`host`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
-    fun uniffi_subverse_core_fn_method_subversenode_accept_introduction(`ptr`: Pointer,`inviteId`: RustBuffer.ByValue,`localName`: RustBuffer.ByValue,`canIntroduce`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_subverse_core_fn_method_subversenode_accept_introduction(`ptr`: Pointer,`inviteId`: RustBuffer.ByValue,`localName`: RustBuffer.ByValue,`introPolicy`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_cancel_device_pairing(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1024,7 +1042,7 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_confirm_device_pairing(`ptr`: Pointer,`sessionId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_subverse_core_fn_method_subversenode_confirm_qr_introduction(`ptr`: Pointer,`sessionId`: RustBuffer.ByValue,`localName`: RustBuffer.ByValue,`canIntroduce`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_subverse_core_fn_method_subversenode_confirm_qr_introduction(`ptr`: Pointer,`sessionId`: RustBuffer.ByValue,`localName`: RustBuffer.ByValue,`introPolicy`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_confirm_seed_backup(`ptr`: Pointer,`wordA`: RustBuffer.ByValue,`wordB`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1036,12 +1054,16 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_create_document_to_stack(`ptr`: Pointer,`title`: RustBuffer.ByValue,`summary`: RustBuffer.ByValue,`markdownBody`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_delete_weave(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_device_delegation_info(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_device_pair_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_drop_slot(`ptr`: Pointer,`index`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_subverse_core_fn_method_subversenode_enable_battery_weave(`ptr`: Pointer,`batteryId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_ensure_document_synced(`ptr`: Pointer,`docHandleOrStreamId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     fun uniffi_subverse_core_fn_method_subversenode_eval_kcats(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1072,6 +1094,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_inspect_weave_program(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_introduce_contacts(`ptr`: Pointer,`partyAAddress`: RustBuffer.ByValue,`partyBAddress`: RustBuffer.ByValue,`note`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_known_devices(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_linked_identities(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1085,6 +1109,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_method_subversenode_onboarding_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_parse_vcard_for_profile(`ptr`: Pointer,`vcfText`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_pause_weave(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_pay_invoice(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`invoiceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
@@ -1112,6 +1138,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_restore_from_mnemonic(`ptr`: Pointer,`phrase`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_resume_weave(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_revoke_device_with_mnemonic(`ptr`: Pointer,`phrase`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,`targetChildHashB64`: RustBuffer.ByValue,`reason`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_send_identity_link(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`otherRootAddress`: RustBuffer.ByValue,`otherDhSecret`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1130,6 +1158,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_set_shipping_address(`ptr`: Pointer,`address`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_subverse_core_fn_method_subversenode_set_weave_hidden(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`hidden`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_set_weave_notify_policy(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`predicate`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_shipping_address(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1143,6 +1173,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_method_subversenode_start_pair_new_device(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_start_qr_introduction(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_starter_weaves(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_submit_scanned_pair_qr(`ptr`: Pointer,`qrPayload`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1160,13 +1192,17 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_test_weave_notify_policy(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`predicate`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_subverse_core_fn_method_subversenode_update_contact_trust(`ptr`: Pointer,`peerAddress`: RustBuffer.ByValue,`localName`: RustBuffer.ByValue,`canIntroduce`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_subverse_core_fn_method_subversenode_trusted_contacts(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_update_contact_trust(`ptr`: Pointer,`peerAddress`: RustBuffer.ByValue,`localName`: RustBuffer.ByValue,`introPolicy`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_upgrade_delegation_with_mnemonic(`ptr`: Pointer,`phrase`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_weave_items(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_weaves(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_func_visual_hash_portrait(`id`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun ffi_subverse_core_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1280,6 +1316,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun ffi_subverse_core_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_subverse_core_checksum_func_visual_hash_portrait(
+    ): Short
     fun uniffi_subverse_core_checksum_method_platformhost_network_state(
     ): Short
     fun uniffi_subverse_core_checksum_method_platformhost_power_state(
@@ -1322,11 +1360,15 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_create_document_to_stack(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_delete_weave(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_device_delegation_info(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_device_pair_status(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_drop_slot(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_enable_battery_weave(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_ensure_document_synced(
     ): Short
@@ -1358,6 +1400,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_inspect_weave_program(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_introduce_contacts(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_known_devices(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_linked_identities(
@@ -1371,6 +1415,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_onboarding_status(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_parse_vcard_for_profile(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_pause_weave(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_pay_invoice(
     ): Short
@@ -1398,6 +1444,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_restore_from_mnemonic(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_resume_weave(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_revoke_device_with_mnemonic(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_send_identity_link(
@@ -1416,6 +1464,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_set_shipping_address(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_set_weave_hidden(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_set_weave_notify_policy(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_shipping_address(
@@ -1429,6 +1479,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_start_pair_new_device(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_start_qr_introduction(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_starter_weaves(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_submit_scanned_pair_qr(
     ): Short
@@ -1445,6 +1497,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_tap_item_handle(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_test_weave_notify_policy(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_trusted_contacts(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_update_contact_trust(
     ): Short
@@ -1477,6 +1531,9 @@ private fun uniffiCheckContractApiVersion(lib: UniffiLib) {
 
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: UniffiLib) {
+    if (lib.uniffi_subverse_core_checksum_func_visual_hash_portrait() != 51322.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_platformhost_network_state() != 56874.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1501,7 +1558,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_platformhost_on_event() != 17768.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_subverse_core_checksum_method_subversenode_accept_introduction() != 64097.toShort()) {
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_accept_introduction() != 22008.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_cancel_device_pairing() != 55614.toShort()) {
@@ -1522,7 +1579,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_confirm_device_pairing() != 1183.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_subverse_core_checksum_method_subversenode_confirm_qr_introduction() != 61209.toShort()) {
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_confirm_qr_introduction() != 49514.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_confirm_seed_backup() != 18918.toShort()) {
@@ -1540,6 +1597,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_create_document_to_stack() != 18175.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_delete_weave() != 48423.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_device_delegation_info() != 31633.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1547,6 +1607,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_drop_slot() != 21612.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_enable_battery_weave() != 32054.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_ensure_document_synced() != 5637.toShort()) {
@@ -1594,6 +1657,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_inspect_weave_program() != 44517.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_introduce_contacts() != 20841.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_known_devices() != 9082.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1613,6 +1679,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_parse_vcard_for_profile() != 19082.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_pause_weave() != 50374.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_pay_invoice() != 55622.toShort()) {
@@ -1654,6 +1723,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_restore_from_mnemonic() != 42388.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_resume_weave() != 54326.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_revoke_device_with_mnemonic() != 7770.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1681,6 +1753,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_set_shipping_address() != 55927.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_set_weave_hidden() != 51410.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_set_weave_notify_policy() != 30567.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1700,6 +1775,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_start_qr_introduction() != 16343.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_starter_weaves() != 13344.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_submit_scanned_pair_qr() != 15864.toShort()) {
@@ -1726,7 +1804,10 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_test_weave_notify_policy() != 8505.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_subverse_core_checksum_method_subversenode_update_contact_trust() != 8095.toShort()) {
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_trusted_contacts() != 23538.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_update_contact_trust() != 63388.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_upgrade_delegation_with_mnemonic() != 31147.toShort()) {
@@ -2734,7 +2815,7 @@ public object FfiConverterTypePlatformHost: FfiConverter<PlatformHost, Pointer> 
 
 public interface SubverseNodeInterface {
     
-    fun `acceptIntroduction`(`inviteId`: kotlin.String, `localName`: kotlin.String, `canIntroduce`: kotlin.Boolean): EvalOutcome
+    fun `acceptIntroduction`(`inviteId`: kotlin.String, `localName`: kotlin.String, `introPolicy`: IntroPolicy): EvalOutcome
     
     fun `cancelDevicePairing`()
     
@@ -2748,7 +2829,7 @@ public interface SubverseNodeInterface {
     
     fun `confirmDevicePairing`(`sessionId`: kotlin.String): EvalOutcome
     
-    fun `confirmQrIntroduction`(`sessionId`: kotlin.String, `localName`: kotlin.String, `canIntroduce`: kotlin.Boolean): EvalOutcome
+    fun `confirmQrIntroduction`(`sessionId`: kotlin.String, `localName`: kotlin.String, `introPolicy`: IntroPolicy): EvalOutcome
     
     fun `confirmSeedBackup`(`wordA`: kotlin.String, `wordB`: kotlin.String): EvalOutcome
     
@@ -2765,11 +2846,15 @@ public interface SubverseNodeInterface {
      */
     fun `createDocumentToStack`(`title`: kotlin.String, `summary`: kotlin.String, `markdownBody`: kotlin.String): EvalOutcome
     
+    fun `deleteWeave`(`weaveId`: kotlin.String): EvalOutcome
+    
     fun `deviceDelegationInfo`(): DeviceDelegationInfo
     
     fun `devicePairStatus`(): PairDeviceStage
     
     fun `dropSlot`(`index`: kotlin.UInt)
+    
+    fun `enableBatteryWeave`(`batteryId`: kotlin.String): EvalOutcome
     
     /**
      * Lazily syncs a per-document sub-stream (and its embedded media sub-streams) into local `GraphStore`
@@ -2844,6 +2929,8 @@ public interface SubverseNodeInterface {
     
     fun `inspectWeaveProgram`(`weaveId`: kotlin.String): kotlin.String?
     
+    fun `introduceContacts`(`partyAAddress`: kotlin.String, `partyBAddress`: kotlin.String, `note`: kotlin.String?): EvalOutcome
+    
     fun `knownDevices`(): List<VaultDeviceInfo>
     
     fun `linkedIdentities`(): List<LinkedIdentityView>
@@ -2857,6 +2944,8 @@ public interface SubverseNodeInterface {
     fun `onboardingStatus`(): OnboardingStatus
     
     fun `parseVcardForProfile`(`vcfText`: kotlin.String): ParsedProfileDraft
+    
+    fun `pauseWeave`(`weaveId`: kotlin.String): EvalOutcome
     
     fun `payInvoice`(`weaveId`: kotlin.String, `invoiceId`: kotlin.String): kotlin.Boolean
     
@@ -2895,6 +2984,8 @@ public interface SubverseNodeInterface {
     
     fun `restoreFromMnemonic`(`phrase`: kotlin.String, `passphrase`: kotlin.String): EvalOutcome
     
+    fun `resumeWeave`(`weaveId`: kotlin.String): EvalOutcome
+    
     fun `revokeDeviceWithMnemonic`(`phrase`: kotlin.String, `passphrase`: kotlin.String, `targetChildHashB64`: kotlin.String, `reason`: kotlin.String?): EvalOutcome
     
     fun `sendIdentityLink`(`weaveId`: kotlin.String, `otherRootAddress`: kotlin.String, `otherDhSecret`: kotlin.ByteArray): EvalOutcome
@@ -2921,6 +3012,8 @@ public interface SubverseNodeInterface {
     
     fun `setShippingAddress`(`address`: kotlin.String)
     
+    fun `setWeaveHidden`(`weaveId`: kotlin.String, `hidden`: kotlin.Boolean): EvalOutcome
+    
     fun `setWeaveNotifyPolicy`(`weaveId`: kotlin.String, `predicate`: kotlin.String?): EvalOutcome
     
     fun `shippingAddress`(): kotlin.String
@@ -2942,6 +3035,8 @@ public interface SubverseNodeInterface {
     
     fun `startQrIntroduction`(): QrIntroStage
     
+    fun `starterWeaves`(): List<StarterWeaveInfo>
+    
     fun `submitScannedPairQr`(`qrPayload`: kotlin.String): EvalOutcome
     
     fun `submitScannedQr`(`qrPayload`: kotlin.String): EvalOutcome
@@ -2961,7 +3056,9 @@ public interface SubverseNodeInterface {
     
     fun `testWeaveNotifyPolicy`(`weaveId`: kotlin.String, `predicate`: kotlin.String): NotifyTestReport
     
-    fun `updateContactTrust`(`peerAddress`: kotlin.String, `localName`: kotlin.String, `canIntroduce`: kotlin.Boolean): EvalOutcome
+    fun `trustedContacts`(): List<ContactProvenance>
+    
+    fun `updateContactTrust`(`peerAddress`: kotlin.String, `localName`: kotlin.String, `introPolicy`: IntroPolicy): EvalOutcome
     
     fun `upgradeDelegationWithMnemonic`(`phrase`: kotlin.String, `passphrase`: kotlin.String): EvalOutcome
     
@@ -3060,12 +3157,12 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
         }
     }
 
-    override fun `acceptIntroduction`(`inviteId`: kotlin.String, `localName`: kotlin.String, `canIntroduce`: kotlin.Boolean): EvalOutcome {
+    override fun `acceptIntroduction`(`inviteId`: kotlin.String, `localName`: kotlin.String, `introPolicy`: IntroPolicy): EvalOutcome {
             return FfiConverterTypeEvalOutcome.lift(
     callWithPointer {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_accept_introduction(
-        it, FfiConverterString.lower(`inviteId`),FfiConverterString.lower(`localName`),FfiConverterBoolean.lower(`canIntroduce`),_status)
+        it, FfiConverterString.lower(`inviteId`),FfiConverterString.lower(`localName`),FfiConverterTypeIntroPolicy.lower(`introPolicy`),_status)
 }
     }
     )
@@ -3142,12 +3239,12 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
-    override fun `confirmQrIntroduction`(`sessionId`: kotlin.String, `localName`: kotlin.String, `canIntroduce`: kotlin.Boolean): EvalOutcome {
+    override fun `confirmQrIntroduction`(`sessionId`: kotlin.String, `localName`: kotlin.String, `introPolicy`: IntroPolicy): EvalOutcome {
             return FfiConverterTypeEvalOutcome.lift(
     callWithPointer {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_confirm_qr_introduction(
-        it, FfiConverterString.lower(`sessionId`),FfiConverterString.lower(`localName`),FfiConverterBoolean.lower(`canIntroduce`),_status)
+        it, FfiConverterString.lower(`sessionId`),FfiConverterString.lower(`localName`),FfiConverterTypeIntroPolicy.lower(`introPolicy`),_status)
 }
     }
     )
@@ -3219,6 +3316,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    override fun `deleteWeave`(`weaveId`: kotlin.String): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_delete_weave(
+        it, FfiConverterString.lower(`weaveId`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `deviceDelegationInfo`(): DeviceDelegationInfo {
             return FfiConverterTypeDeviceDelegationInfo.lift(
     callWithPointer {
@@ -3252,6 +3361,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
 }
     }
     
+    
+
+    override fun `enableBatteryWeave`(`batteryId`: kotlin.String): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_enable_battery_weave(
+        it, FfiConverterString.lower(`batteryId`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -3477,6 +3598,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    override fun `introduceContacts`(`partyAAddress`: kotlin.String, `partyBAddress`: kotlin.String, `note`: kotlin.String?): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_introduce_contacts(
+        it, FfiConverterString.lower(`partyAAddress`),FfiConverterString.lower(`partyBAddress`),FfiConverterOptionalString.lower(`note`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `knownDevices`(): List<VaultDeviceInfo> {
             return FfiConverterSequenceTypeVaultDeviceInfo.lift(
     callWithPointer {
@@ -3553,6 +3686,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_parse_vcard_for_profile(
         it, FfiConverterString.lower(`vcfText`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `pauseWeave`(`weaveId`: kotlin.String): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_pause_weave(
+        it, FfiConverterString.lower(`weaveId`),_status)
 }
     }
     )
@@ -3724,6 +3869,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    override fun `resumeWeave`(`weaveId`: kotlin.String): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_resume_weave(
+        it, FfiConverterString.lower(`weaveId`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `revokeDeviceWithMnemonic`(`phrase`: kotlin.String, `passphrase`: kotlin.String, `targetChildHashB64`: kotlin.String, `reason`: kotlin.String?): EvalOutcome {
             return FfiConverterTypeEvalOutcome.lift(
     callWithPointer {
@@ -3835,6 +3992,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     
     
 
+    override fun `setWeaveHidden`(`weaveId`: kotlin.String, `hidden`: kotlin.Boolean): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_set_weave_hidden(
+        it, FfiConverterString.lower(`weaveId`),FfiConverterBoolean.lower(`hidden`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `setWeaveNotifyPolicy`(`weaveId`: kotlin.String, `predicate`: kotlin.String?): EvalOutcome {
             return FfiConverterTypeEvalOutcome.lift(
     callWithPointer {
@@ -3919,6 +4088,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     callWithPointer {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_start_qr_introduction(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `starterWeaves`(): List<StarterWeaveInfo> {
+            return FfiConverterSequenceTypeStarterWeaveInfo.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_starter_weaves(
         it, _status)
 }
     }
@@ -4024,12 +4205,24 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
-    override fun `updateContactTrust`(`peerAddress`: kotlin.String, `localName`: kotlin.String, `canIntroduce`: kotlin.Boolean): EvalOutcome {
+    override fun `trustedContacts`(): List<ContactProvenance> {
+            return FfiConverterSequenceTypeContactProvenance.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_trusted_contacts(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `updateContactTrust`(`peerAddress`: kotlin.String, `localName`: kotlin.String, `introPolicy`: IntroPolicy): EvalOutcome {
             return FfiConverterTypeEvalOutcome.lift(
     callWithPointer {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_update_contact_trust(
-        it, FfiConverterString.lower(`peerAddress`),FfiConverterString.lower(`localName`),FfiConverterBoolean.lower(`canIntroduce`),_status)
+        it, FfiConverterString.lower(`peerAddress`),FfiConverterString.lower(`localName`),FfiConverterTypeIntroPolicy.lower(`introPolicy`),_status)
 }
     }
     )
@@ -4177,12 +4370,15 @@ public object FfiConverterTypeAvatarUpload: FfiConverterRustBuffer<AvatarUpload>
 
 data class ContactProvenance (
     var `address`: kotlin.String, 
+    var `weaveId`: kotlin.String, 
     var `displayName`: kotlin.String, 
     var `localName`: kotlin.String, 
     var `method`: kotlin.String, 
+    var `isSelfIntroduced`: kotlin.Boolean, 
     var `introducedByAddress`: kotlin.String?, 
     var `introducedByName`: kotlin.String?, 
     var `hopDepth`: kotlin.UInt, 
+    var `introPolicy`: IntroPolicy, 
     var `canIntroduce`: kotlin.Boolean
 ) {
     
@@ -4199,32 +4395,41 @@ public object FfiConverterTypeContactProvenance: FfiConverterRustBuffer<ContactP
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterUInt.read(buf),
+            FfiConverterTypeIntroPolicy.read(buf),
             FfiConverterBoolean.read(buf),
         )
     }
 
     override fun allocationSize(value: ContactProvenance) = (
             FfiConverterString.allocationSize(value.`address`) +
+            FfiConverterString.allocationSize(value.`weaveId`) +
             FfiConverterString.allocationSize(value.`displayName`) +
             FfiConverterString.allocationSize(value.`localName`) +
             FfiConverterString.allocationSize(value.`method`) +
+            FfiConverterBoolean.allocationSize(value.`isSelfIntroduced`) +
             FfiConverterOptionalString.allocationSize(value.`introducedByAddress`) +
             FfiConverterOptionalString.allocationSize(value.`introducedByName`) +
             FfiConverterUInt.allocationSize(value.`hopDepth`) +
+            FfiConverterTypeIntroPolicy.allocationSize(value.`introPolicy`) +
             FfiConverterBoolean.allocationSize(value.`canIntroduce`)
     )
 
     override fun write(value: ContactProvenance, buf: ByteBuffer) {
             FfiConverterString.write(value.`address`, buf)
+            FfiConverterString.write(value.`weaveId`, buf)
             FfiConverterString.write(value.`displayName`, buf)
             FfiConverterString.write(value.`localName`, buf)
             FfiConverterString.write(value.`method`, buf)
+            FfiConverterBoolean.write(value.`isSelfIntroduced`, buf)
             FfiConverterOptionalString.write(value.`introducedByAddress`, buf)
             FfiConverterOptionalString.write(value.`introducedByName`, buf)
             FfiConverterUInt.write(value.`hopDepth`, buf)
+            FfiConverterTypeIntroPolicy.write(value.`introPolicy`, buf)
             FfiConverterBoolean.write(value.`canIntroduce`, buf)
     }
 }
@@ -4888,9 +5093,11 @@ public object FfiConverterTypePeerMeshStatus: FfiConverterRustBuffer<PeerMeshSta
 data class PendingIntroView (
     var `inviteId`: kotlin.String, 
     var `introducerAddress`: kotlin.String, 
+    var `introducerWeaveId`: kotlin.String, 
     var `introducerName`: kotlin.String, 
     var `subjectAddress`: kotlin.String, 
     var `subjectDisplayName`: kotlin.String, 
+    var `note`: kotlin.String?, 
     var `sentAtMs`: kotlin.Long, 
     var `status`: kotlin.String
 ) {
@@ -4909,6 +5116,8 @@ public object FfiConverterTypePendingIntroView: FfiConverterRustBuffer<PendingIn
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterLong.read(buf),
             FfiConverterString.read(buf),
         )
@@ -4917,9 +5126,11 @@ public object FfiConverterTypePendingIntroView: FfiConverterRustBuffer<PendingIn
     override fun allocationSize(value: PendingIntroView) = (
             FfiConverterString.allocationSize(value.`inviteId`) +
             FfiConverterString.allocationSize(value.`introducerAddress`) +
+            FfiConverterString.allocationSize(value.`introducerWeaveId`) +
             FfiConverterString.allocationSize(value.`introducerName`) +
             FfiConverterString.allocationSize(value.`subjectAddress`) +
             FfiConverterString.allocationSize(value.`subjectDisplayName`) +
+            FfiConverterOptionalString.allocationSize(value.`note`) +
             FfiConverterLong.allocationSize(value.`sentAtMs`) +
             FfiConverterString.allocationSize(value.`status`)
     )
@@ -4927,9 +5138,11 @@ public object FfiConverterTypePendingIntroView: FfiConverterRustBuffer<PendingIn
     override fun write(value: PendingIntroView, buf: ByteBuffer) {
             FfiConverterString.write(value.`inviteId`, buf)
             FfiConverterString.write(value.`introducerAddress`, buf)
+            FfiConverterString.write(value.`introducerWeaveId`, buf)
             FfiConverterString.write(value.`introducerName`, buf)
             FfiConverterString.write(value.`subjectAddress`, buf)
             FfiConverterString.write(value.`subjectDisplayName`, buf)
+            FfiConverterOptionalString.write(value.`note`, buf)
             FfiConverterLong.write(value.`sentAtMs`, buf)
             FfiConverterString.write(value.`status`, buf)
     }
@@ -5220,6 +5433,62 @@ public object FfiConverterTypeStackPill: FfiConverterRustBuffer<StackPill> {
             FfiConverterBoolean.write(value.`isContainer`, buf)
             FfiConverterBoolean.write(value.`isAppendOnly`, buf)
             FfiConverterBoolean.write(value.`canSendToWeave`, buf)
+    }
+}
+
+
+
+data class StarterWeaveInfo (
+    var `batteryId`: kotlin.String, 
+    var `weaveId`: kotlin.String, 
+    var `title`: kotlin.String, 
+    var `icon`: kotlin.String, 
+    var `description`: kotlin.String, 
+    var `defaultEnabled`: kotlin.Boolean, 
+    var `installed`: kotlin.Boolean, 
+    var `programSource`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeStarterWeaveInfo: FfiConverterRustBuffer<StarterWeaveInfo> {
+    override fun read(buf: ByteBuffer): StarterWeaveInfo {
+        return StarterWeaveInfo(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: StarterWeaveInfo) = (
+            FfiConverterString.allocationSize(value.`batteryId`) +
+            FfiConverterString.allocationSize(value.`weaveId`) +
+            FfiConverterString.allocationSize(value.`title`) +
+            FfiConverterString.allocationSize(value.`icon`) +
+            FfiConverterString.allocationSize(value.`description`) +
+            FfiConverterBoolean.allocationSize(value.`defaultEnabled`) +
+            FfiConverterBoolean.allocationSize(value.`installed`) +
+            FfiConverterString.allocationSize(value.`programSource`)
+    )
+
+    override fun write(value: StarterWeaveInfo, buf: ByteBuffer) {
+            FfiConverterString.write(value.`batteryId`, buf)
+            FfiConverterString.write(value.`weaveId`, buf)
+            FfiConverterString.write(value.`title`, buf)
+            FfiConverterString.write(value.`icon`, buf)
+            FfiConverterString.write(value.`description`, buf)
+            FfiConverterBoolean.write(value.`defaultEnabled`, buf)
+            FfiConverterBoolean.write(value.`installed`, buf)
+            FfiConverterString.write(value.`programSource`, buf)
     }
 }
 
@@ -5608,6 +5877,80 @@ public object FfiConverterTypeVaultDeviceInfo: FfiConverterRustBuffer<VaultDevic
 
 
 
+/**
+ * Deterministic Expanded Beam+ portrait parameters derived from a Subverse Root ID.
+ *
+ * Consumed identically by Desktop (Iced `Canvas`) and Android (Jetpack Compose `Canvas`)
+ * via UniFFI so both platforms render the exact same visual hash for a given ID.
+ */
+data class VisualHashPortrait (
+    var `bgArgb`: kotlin.UInt, 
+    var `shirtArgb`: kotlin.UInt, 
+    var `skinArgb`: kotlin.UInt, 
+    var `hairArgb`: kotlin.UInt, 
+    var `inkArgb`: kotlin.UInt, 
+    var `cheekArgb`: kotlin.UInt, 
+    var `headShape`: kotlin.UByte, 
+    var `hairStyle`: kotlin.UByte, 
+    var `eyeStyle`: kotlin.UByte, 
+    var `mouthStyle`: kotlin.UByte, 
+    var `accentStyle`: kotlin.UByte
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeVisualHashPortrait: FfiConverterRustBuffer<VisualHashPortrait> {
+    override fun read(buf: ByteBuffer): VisualHashPortrait {
+        return VisualHashPortrait(
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterUByte.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: VisualHashPortrait) = (
+            FfiConverterUInt.allocationSize(value.`bgArgb`) +
+            FfiConverterUInt.allocationSize(value.`shirtArgb`) +
+            FfiConverterUInt.allocationSize(value.`skinArgb`) +
+            FfiConverterUInt.allocationSize(value.`hairArgb`) +
+            FfiConverterUInt.allocationSize(value.`inkArgb`) +
+            FfiConverterUInt.allocationSize(value.`cheekArgb`) +
+            FfiConverterUByte.allocationSize(value.`headShape`) +
+            FfiConverterUByte.allocationSize(value.`hairStyle`) +
+            FfiConverterUByte.allocationSize(value.`eyeStyle`) +
+            FfiConverterUByte.allocationSize(value.`mouthStyle`) +
+            FfiConverterUByte.allocationSize(value.`accentStyle`)
+    )
+
+    override fun write(value: VisualHashPortrait, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`bgArgb`, buf)
+            FfiConverterUInt.write(value.`shirtArgb`, buf)
+            FfiConverterUInt.write(value.`skinArgb`, buf)
+            FfiConverterUInt.write(value.`hairArgb`, buf)
+            FfiConverterUInt.write(value.`inkArgb`, buf)
+            FfiConverterUInt.write(value.`cheekArgb`, buf)
+            FfiConverterUByte.write(value.`headShape`, buf)
+            FfiConverterUByte.write(value.`hairStyle`, buf)
+            FfiConverterUByte.write(value.`eyeStyle`, buf)
+            FfiConverterUByte.write(value.`mouthStyle`, buf)
+            FfiConverterUByte.write(value.`accentStyle`, buf)
+    }
+}
+
+
+
 data class WeaveItem (
     var `id`: kotlin.String, 
     var `content`: UiTree
@@ -5644,6 +5987,7 @@ data class WeaveSummary (
     var `weaveId`: kotlin.String, 
     var `title`: kotlin.String, 
     var `avatarGlyph`: kotlin.String, 
+    var `peerRootAddress`: kotlin.String?, 
     var `hasLocalInput`: kotlin.Boolean, 
     var `isAnonymous`: kotlin.Boolean, 
     var `provenance`: kotlin.String, 
@@ -5651,6 +5995,10 @@ data class WeaveSummary (
     var `sourceCount`: kotlin.UInt, 
     var `outputCount`: kotlin.UInt, 
     var `isRunning`: kotlin.Boolean, 
+    var `isPaused`: kotlin.Boolean, 
+    var `isHidden`: kotlin.Boolean, 
+    var `isDeletable`: kotlin.Boolean, 
+    var `batteryId`: kotlin.String?, 
     var `category`: WeaveCategory, 
     var `notifyPredicate`: kotlin.String, 
     var `notifyInherited`: kotlin.Boolean, 
@@ -5670,6 +6018,7 @@ public object FfiConverterTypeWeaveSummary: FfiConverterRustBuffer<WeaveSummary>
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterString.read(buf),
@@ -5677,6 +6026,10 @@ public object FfiConverterTypeWeaveSummary: FfiConverterRustBuffer<WeaveSummary>
             FfiConverterUInt.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterTypeWeaveCategory.read(buf),
             FfiConverterString.read(buf),
             FfiConverterBoolean.read(buf),
@@ -5689,6 +6042,7 @@ public object FfiConverterTypeWeaveSummary: FfiConverterRustBuffer<WeaveSummary>
             FfiConverterString.allocationSize(value.`weaveId`) +
             FfiConverterString.allocationSize(value.`title`) +
             FfiConverterString.allocationSize(value.`avatarGlyph`) +
+            FfiConverterOptionalString.allocationSize(value.`peerRootAddress`) +
             FfiConverterBoolean.allocationSize(value.`hasLocalInput`) +
             FfiConverterBoolean.allocationSize(value.`isAnonymous`) +
             FfiConverterString.allocationSize(value.`provenance`) +
@@ -5696,6 +6050,10 @@ public object FfiConverterTypeWeaveSummary: FfiConverterRustBuffer<WeaveSummary>
             FfiConverterUInt.allocationSize(value.`sourceCount`) +
             FfiConverterUInt.allocationSize(value.`outputCount`) +
             FfiConverterBoolean.allocationSize(value.`isRunning`) +
+            FfiConverterBoolean.allocationSize(value.`isPaused`) +
+            FfiConverterBoolean.allocationSize(value.`isHidden`) +
+            FfiConverterBoolean.allocationSize(value.`isDeletable`) +
+            FfiConverterOptionalString.allocationSize(value.`batteryId`) +
             FfiConverterTypeWeaveCategory.allocationSize(value.`category`) +
             FfiConverterString.allocationSize(value.`notifyPredicate`) +
             FfiConverterBoolean.allocationSize(value.`notifyInherited`) +
@@ -5707,6 +6065,7 @@ public object FfiConverterTypeWeaveSummary: FfiConverterRustBuffer<WeaveSummary>
             FfiConverterString.write(value.`weaveId`, buf)
             FfiConverterString.write(value.`title`, buf)
             FfiConverterString.write(value.`avatarGlyph`, buf)
+            FfiConverterOptionalString.write(value.`peerRootAddress`, buf)
             FfiConverterBoolean.write(value.`hasLocalInput`, buf)
             FfiConverterBoolean.write(value.`isAnonymous`, buf)
             FfiConverterString.write(value.`provenance`, buf)
@@ -5714,6 +6073,10 @@ public object FfiConverterTypeWeaveSummary: FfiConverterRustBuffer<WeaveSummary>
             FfiConverterUInt.write(value.`sourceCount`, buf)
             FfiConverterUInt.write(value.`outputCount`, buf)
             FfiConverterBoolean.write(value.`isRunning`, buf)
+            FfiConverterBoolean.write(value.`isPaused`, buf)
+            FfiConverterBoolean.write(value.`isHidden`, buf)
+            FfiConverterBoolean.write(value.`isDeletable`, buf)
+            FfiConverterOptionalString.write(value.`batteryId`, buf)
             FfiConverterTypeWeaveCategory.write(value.`category`, buf)
             FfiConverterString.write(value.`notifyPredicate`, buf)
             FfiConverterBoolean.write(value.`notifyInherited`, buf)
@@ -5911,6 +6274,37 @@ public object FfiConverterTypeCollectionMode: FfiConverterRustBuffer<CollectionM
     override fun allocationSize(value: CollectionMode) = 4UL
 
     override fun write(value: CollectionMode, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class IntroPolicy {
+    
+    OFF,
+    ASK,
+    AUTO;
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeIntroPolicy: FfiConverterRustBuffer<IntroPolicy> {
+    override fun read(buf: ByteBuffer) = try {
+        IntroPolicy.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: IntroPolicy) = 4UL
+
+    override fun write(value: IntroPolicy, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -6985,6 +7379,9 @@ sealed class UiKind {
         val `introducerName`: kotlin.String, 
         val `subjectAddress`: kotlin.String, 
         val `subjectDisplayName`: kotlin.String, 
+        val `note`: kotlin.String?, 
+        val `isOwn`: kotlin.Boolean, 
+        val `subjectWeaveId`: kotlin.String?, 
         val `status`: kotlin.String) : UiKind() {
         companion object
     }
@@ -7167,6 +7564,9 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
+                FfiConverterOptionalString.read(buf),
+                FfiConverterBoolean.read(buf),
+                FfiConverterOptionalString.read(buf),
                 FfiConverterString.read(buf),
                 )
             14 -> UiKind.StreamView(
@@ -7374,6 +7774,9 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 + FfiConverterString.allocationSize(value.`introducerName`)
                 + FfiConverterString.allocationSize(value.`subjectAddress`)
                 + FfiConverterString.allocationSize(value.`subjectDisplayName`)
+                + FfiConverterOptionalString.allocationSize(value.`note`)
+                + FfiConverterBoolean.allocationSize(value.`isOwn`)
+                + FfiConverterOptionalString.allocationSize(value.`subjectWeaveId`)
                 + FfiConverterString.allocationSize(value.`status`)
             )
         }
@@ -7591,6 +7994,9 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterString.write(value.`introducerName`, buf)
                 FfiConverterString.write(value.`subjectAddress`, buf)
                 FfiConverterString.write(value.`subjectDisplayName`, buf)
+                FfiConverterOptionalString.write(value.`note`, buf)
+                FfiConverterBoolean.write(value.`isOwn`, buf)
+                FfiConverterOptionalString.write(value.`subjectWeaveId`, buf)
                 FfiConverterString.write(value.`status`, buf)
                 Unit
             }
@@ -8151,6 +8557,34 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeContactProvenance: FfiConverterRustBuffer<List<ContactProvenance>> {
+    override fun read(buf: ByteBuffer): List<ContactProvenance> {
+        val len = buf.getInt()
+        return List<ContactProvenance>(len) {
+            FfiConverterTypeContactProvenance.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<ContactProvenance>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeContactProvenance.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<ContactProvenance>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeContactProvenance.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeHistoryEntry: FfiConverterRustBuffer<List<HistoryEntry>> {
     override fun read(buf: ByteBuffer): List<HistoryEntry> {
         val len = buf.getInt()
@@ -8449,6 +8883,34 @@ public object FfiConverterSequenceTypeStackPill: FfiConverterRustBuffer<List<Sta
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeStackPill.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeStarterWeaveInfo: FfiConverterRustBuffer<List<StarterWeaveInfo>> {
+    override fun read(buf: ByteBuffer): List<StarterWeaveInfo> {
+        val len = buf.getInt()
+        return List<StarterWeaveInfo>(len) {
+            FfiConverterTypeStarterWeaveInfo.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<StarterWeaveInfo>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeStarterWeaveInfo.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<StarterWeaveInfo>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeStarterWeaveInfo.write(it, buf)
         }
     }
 }
@@ -8788,4 +9250,16 @@ public object FfiConverterSequenceTypeMdBlock: FfiConverterRustBuffer<List<MdBlo
         }
     }
 }
+        /**
+         * UniFFI-exported constructor returning the deterministic Expanded Beam+ portrait for `id`.
+         */ fun `visualHashPortrait`(`id`: kotlin.String): VisualHashPortrait {
+            return FfiConverterTypeVisualHashPortrait.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_func_visual_hash_portrait(
+        FfiConverterString.lower(`id`),_status)
+}
+    )
+    }
+    
+
 

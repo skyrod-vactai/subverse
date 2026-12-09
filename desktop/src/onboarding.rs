@@ -1,6 +1,7 @@
 use crate::theme::{
     card_box, chip_box, panel_box, primary_button, subtle_button, txt as text, Palette, EMOJI_FONT,
 };
+use crate::visual_hash::{visual_hash_badge, IdBadgeAction};
 use iced::widget::{
     button, checkbox, column, container, horizontal_rule, horizontal_space, image as iced_image,
     mouse_area, row, scrollable, text_input,
@@ -9,8 +10,9 @@ use iced::{Alignment, Background, Color, ContentFit, Element, Font, Length};
 use qrcode::{EcLevel, QrCode};
 use std::time::Instant;
 use subverse_core::{
-    AvatarUpload, DeviceDelegationInfo, OnboardingStage, OnboardingStatus, PairDeviceStage,
-    ParsedProfileDraft, ProfileFieldItem, ProfileFieldKind, QrIntroStage,
+    AvatarUpload, ContactProvenance, DeviceDelegationInfo, IntroPolicy, OnboardingStage,
+    OnboardingStatus, PairDeviceStage, ParsedProfileDraft, ProfileFieldItem, ProfileFieldKind,
+    QrIntroStage,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +29,17 @@ pub struct PendingOnlineAccept {
     pub introducer_name: String,
     pub subject_address: String,
     pub local_name: String,
-    pub can_introduce: bool,
+    pub note: Option<String>,
+    pub intro_policy: IntroPolicy,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BrokerIntroModalState {
+    pub open: bool,
+    pub party_a_address: Option<String>,
+    pub party_b_address: Option<String>,
+    pub note: String,
+    pub error: Option<String>,
 }
 
 pub struct OnboardingUiState {
@@ -57,11 +69,14 @@ pub struct OnboardingUiState {
     pub qr_image: Option<(String, iced_image::Handle)>,
     pub scan_uri_input: String,
     pub qr_confirm_name: String,
-    pub qr_can_introduce: bool,
+    pub qr_intro_policy: IntroPolicy,
     pub qr_error: Option<String>,
 
     // Online introduction confirmation modal
     pub online_accept: Option<PendingOnlineAccept>,
+
+    // Brokered introduction composer modal
+    pub broker_intro: BrokerIntroModalState,
 
     // Device pairing modal / wizard state
     pub pair_stage: PairDeviceStage,
@@ -123,9 +138,10 @@ impl OnboardingUiState {
             qr_image: None,
             scan_uri_input: String::new(),
             qr_confirm_name: String::new(),
-            qr_can_introduce: true,
+            qr_intro_policy: IntroPolicy::Ask,
             qr_error: None,
             online_accept: None,
+            broker_intro: BrokerIntroModalState::default(),
             pair_stage: PairDeviceStage::Idle,
             pair_qr_image: None,
             pair_modal_open: false,
@@ -164,7 +180,7 @@ impl OnboardingUiState {
         {
             if !matches!(self.qr_stage, QrIntroStage::Confirming { .. }) {
                 self.qr_confirm_name = peer_display_name.clone();
-                self.qr_can_introduce = true; // Default ON for in-person QR intros!
+                self.qr_intro_policy = IntroPolicy::Ask; // Default Ask for in-person QR intros!
                 self.qr_modal_open = true;
             }
         }
@@ -286,14 +302,21 @@ pub enum OnboardingAction {
     ScanUriChanged(String),
     SubmitScannedQr,
     QrConfirmNameChanged(String),
-    QrCanIntroduceToggled(bool),
+    QrIntroPolicyChanged(IntroPolicy),
     ConfirmQrIntro(String),
 
     // Online Intro Confirmation modal
     OnlineLocalNameChanged(String),
-    OnlineCanIntroduceToggled(bool),
+    OnlineIntroPolicyChanged(IntroPolicy),
     ConfirmOnlineIntro,
     CancelOnlineIntro,
+
+    // Brokered Introduction composer modal
+    CloseBrokerIntroModal,
+    BrokerSelectPartyA(String),
+    BrokerSelectPartyB(String),
+    BrokerNoteChanged(String),
+    SubmitBrokerIntro,
 
     // Device pairing & 1-hop delegation upgrade
     ChoosePairDevice,
@@ -308,6 +331,9 @@ pub enum OnboardingAction {
     UpgradePhraseChanged(String),
     UpgradePassphraseChanged(String),
     SubmitUpgradeDelegation,
+
+    // Visual hash / ID badge interactions
+    IdBadge(IdBadgeAction),
 }
 
 pub fn view_onboarding_overlay<'a>(
@@ -833,10 +859,24 @@ pub fn view_onboarding_overlay<'a>(
                 text("Step 3 of 3 · Public Profile Stream")
                     .size(20)
                     .color(p.text_primary),
-                text(format!("Root Identity: {root_address}"))
-                    .size(11)
-                    .font(Font::MONOSPACE)
-                    .color(p.accent),
+                row![
+                    visual_hash_badge(
+                        root_address,
+                        "Root Identity",
+                        36.0,
+                        dark,
+                        OnboardingAction::IdBadge
+                    ),
+                    column![
+                        text("Your Identity Badge").size(12).color(p.text_primary),
+                        text("Click to copy Root ID · Hold or right-click to inspect")
+                            .size(11)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(1),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
                 text(
                     "Choose what goes into your public profile stream. Sensitive contact fields \
                      default to unchecked so they stay off your public stream unless you opt in."
@@ -1037,20 +1077,39 @@ pub fn view_qr_intro_modal<'a>(
             .padding([10, 16])
             .width(Length::Fill)
             .style(chip_box(dark, 8.0)),
-            text(format!("Peer Root ID: {peer_address}"))
-                .size(11)
-                .font(Font::MONOSPACE)
-                .color(p.text_muted),
+            row![
+                visual_hash_badge(
+                    peer_address,
+                    "Peer Root ID",
+                    38.0,
+                    dark,
+                    OnboardingAction::IdBadge
+                ),
+                column![
+                    text("Peer Identity").size(12).color(p.text_primary),
+                    text("Click to copy · Hold or right-click to inspect ID")
+                        .size(11)
+                        .color(p.text_muted),
+                ]
+                .spacing(1),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
             text_input("Local Name for Contact", &ui.qr_confirm_name)
                 .size(13)
                 .on_input(OnboardingAction::QrConfirmNameChanged),
-            checkbox(
-                "Allow this person to introduce me to others",
-                ui.qr_can_introduce,
-            )
-            .size(15)
-            .text_size(13)
-            .on_toggle(OnboardingAction::QrCanIntroduceToggled),
+            column![
+                text("Allow this contact to introduce me to others")
+                    .size(12)
+                    .color(p.text_muted),
+                view_intro_policy_picker(
+                    ui.qr_intro_policy,
+                    dark,
+                    false,
+                    OnboardingAction::QrIntroPolicyChanged,
+                ),
+            ]
+            .spacing(5),
             row![
                 horizontal_space(),
                 button(text("✓ Confirm & Add to Trust Graph").size(13))
@@ -1095,56 +1154,275 @@ pub fn view_qr_intro_modal<'a>(
     .into()
 }
 
+pub fn view_intro_policy_picker<'a, M: Clone + 'a>(
+    current: IntroPolicy,
+    dark: bool,
+    compact: bool,
+    on_select: impl Fn(IntroPolicy) -> M + 'a,
+) -> Element<'a, M> {
+    let p = Palette::for_theme(dark);
+    let pad = if compact { [3, 8] } else { [5, 11] };
+    let font_sz = if compact { 11 } else { 12 };
+
+    let mk_btn = |policy: IntroPolicy, label: &'a str| {
+        let selected = current == policy;
+        let btn = button(text(label).size(font_sz))
+            .padding(pad)
+            .on_press(on_select(policy));
+        if selected {
+            btn.style(primary_button(dark, 6.0))
+        } else {
+            btn.style(subtle_button(dark, false, 6.0))
+        }
+    };
+
+    let buttons = row![
+        mk_btn(IntroPolicy::Off, "Off"),
+        mk_btn(IntroPolicy::Ask, "Ask"),
+        mk_btn(IntroPolicy::Auto, "Auto"),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center);
+
+    if compact {
+        buttons.into()
+    } else {
+        let caption = match current {
+            IntroPolicy::Off => "Block incoming introductions from this contact",
+            IntroPolicy::Ask => "Ask before adding introduced contacts",
+            IntroPolicy::Auto => "Automatically add introduced contacts (set to Off transitively)",
+        };
+        column![buttons, text(caption).size(11).color(p.text_muted)]
+            .spacing(4)
+            .into()
+    }
+}
+
 pub fn view_online_accept_modal<'a>(
     pending: &'a PendingOnlineAccept,
     dark: bool,
 ) -> Element<'a, OnboardingAction> {
     let p = Palette::for_theme(dark);
 
-    let card = container(
-        column![
-            row![
-                text(format!(
-                    "🔗 Introduction from {}",
-                    pending.introducer_name
-                ))
-                .size(16)
-                .color(p.text_primary),
-                horizontal_space(),
-                button(text("✕ Cancel").size(12))
-                    .padding([4, 9])
-                    .style(subtle_button(dark, false, 6.0))
-                    .on_press(OnboardingAction::CancelOnlineIntro),
+    let mut card_col = column![
+        row![
+            text(format!(
+                "🔗 Introduction from {}",
+                pending.introducer_name
+            ))
+            .size(16)
+            .color(p.text_primary),
+            horizontal_space(),
+            button(text("✕ Cancel").size(12))
+                .padding([4, 9])
+                .style(subtle_button(dark, false, 6.0))
+                .on_press(OnboardingAction::CancelOnlineIntro),
+        ]
+        .align_y(Alignment::Center),
+        horizontal_rule(1),
+        row![
+            visual_hash_badge(
+                &pending.subject_address,
+                "Subject Root ID",
+                38.0,
+                dark,
+                OnboardingAction::IdBadge
+            ),
+            column![
+                text(pending.local_name.as_str())
+                    .size(13)
+                    .color(p.text_primary),
+                text("Click to copy · Hold or right-click to inspect ID")
+                    .size(11)
+                    .color(p.text_muted),
             ]
-            .align_y(Alignment::Center),
-            horizontal_rule(1),
-            text(format!("Subject Root ID: {}", pending.subject_address))
-                .size(11)
-                .font(Font::MONOSPACE)
-                .color(p.text_muted),
+            .spacing(1),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(10);
+
+    if let Some(ref note) = pending.note {
+        card_col = card_col.push(
+            container(text(format!("\"{note}\"")).size(12).color(p.text_muted))
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(chip_box(dark, 7.0)),
+        );
+    }
+
+    card_col = card_col
+        .push(
             text_input("Local Name for Contact", &pending.local_name)
                 .size(13)
                 .on_input(OnboardingAction::OnlineLocalNameChanged),
-            checkbox(
-                "Allow this person to introduce me to others",
-                pending.can_introduce,
-            )
-            .size(15)
-            .text_size(13)
-            .on_toggle(OnboardingAction::OnlineCanIntroduceToggled),
+        )
+        .push(
+            column![
+                text("Allow this contact to introduce me to others")
+                    .size(12)
+                    .color(p.text_muted),
+                view_intro_policy_picker(
+                    pending.intro_policy,
+                    dark,
+                    false,
+                    OnboardingAction::OnlineIntroPolicyChanged,
+                ),
+            ]
+            .spacing(5),
+        )
+        .push(row![
+            horizontal_space(),
+            button(text("✓ Accept Introduction").size(13))
+                .padding([8, 16])
+                .style(primary_button(dark, 8.0))
+                .on_press(OnboardingAction::ConfirmOnlineIntro),
+        ]);
+
+    let card = container(card_col)
+        .padding(20)
+        .max_width(480.0)
+        .style(card_box(dark, true, 12.0));
+
+    container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.78))),
+            ..Default::default()
+        })
+        .into()
+}
+
+pub fn view_broker_intro_modal<'a>(
+    state: &'a BrokerIntroModalState,
+    contacts: &'a [ContactProvenance],
+    dark: bool,
+) -> Element<'a, OnboardingAction> {
+    let p = Palette::for_theme(dark);
+
+    let header = row![
+        text("🔗 Introduce Two Contacts")
+            .size(16)
+            .color(p.text_primary),
+        horizontal_space(),
+        button(text("✕ Close").size(12))
+            .padding([4, 9])
+            .style(subtle_button(dark, false, 6.0))
+            .on_press(OnboardingAction::CloseBrokerIntroModal),
+    ]
+    .align_y(Alignment::Center);
+
+    let mut col = column![header, horizontal_rule(1)].spacing(10);
+
+    if contacts.len() < 2 {
+        col = col.push(
+            text("Add at least two trusted contacts first to introduce them.")
+                .size(13)
+                .color(p.text_muted),
+        );
+    } else {
+        let mk_picker = |label: &'a str,
+                         selected_addr: &'a Option<String>,
+                         other_addr: &'a Option<String>,
+                         on_pick: fn(String) -> OnboardingAction| {
+            let mut list = column![text(label).size(12).color(p.text_muted)].spacing(6);
+            for c in contacts {
+                let is_selected = selected_addr.as_deref() == Some(c.address.as_str());
+                let is_other = other_addr.as_deref() == Some(c.address.as_str());
+                let title = if c.local_name.trim().is_empty() {
+                    c.display_name.as_str()
+                } else {
+                    c.local_name.as_str()
+                };
+                let btn = button(
+                    row![
+                        crate::visual_hash::visual_hash_avatar(&c.address, 22.0),
+                        text(title).size(12).color(if is_other {
+                            p.text_muted
+                        } else {
+                            p.text_primary
+                        }),
+                        horizontal_space(),
+                        if is_selected {
+                            text("✓ Selected").size(11).color(p.accent)
+                        } else if is_other {
+                            text("Picked on other side").size(10).color(p.text_muted)
+                        } else {
+                            text("Select").size(11).color(p.text_muted)
+                        },
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(subtle_button(dark, is_selected, 7.0));
+                list = list.push(if is_other {
+                    btn
+                } else {
+                    btn.on_press(on_pick(c.address.clone()))
+                });
+            }
+            container(scrollable(list).height(Length::Fixed(160.0)))
+                .padding(8)
+                .width(Length::FillPortion(1))
+                .style(chip_box(dark, 8.0))
+        };
+
+        col = col.push(
             row![
-                horizontal_space(),
-                button(text("✓ Accept Introduction").size(13))
-                    .padding([8, 16])
-                    .style(primary_button(dark, 8.0))
-                    .on_press(OnboardingAction::ConfirmOnlineIntro),
-            ],
-        ]
-        .spacing(10),
-    )
-    .padding(20)
-    .max_width(480.0)
-    .style(card_box(dark, true, 12.0));
+                mk_picker(
+                    "First Contact",
+                    &state.party_a_address,
+                    &state.party_b_address,
+                    OnboardingAction::BrokerSelectPartyA,
+                ),
+                mk_picker(
+                    "Second Contact",
+                    &state.party_b_address,
+                    &state.party_a_address,
+                    OnboardingAction::BrokerSelectPartyB,
+                ),
+            ]
+            .spacing(10),
+        );
+
+        col = col.push(
+            text_input(
+                "Optional note (e.g. how they know each other)…",
+                &state.note,
+            )
+            .size(13)
+            .on_input(OnboardingAction::BrokerNoteChanged),
+        );
+
+        if let Some(ref err) = state.error {
+            col = col.push(text(err.as_str()).size(12).color(p.danger));
+        }
+
+        let ready = matches!(
+            (&state.party_a_address, &state.party_b_address),
+            (Some(a), Some(b)) if a != b
+        );
+        let send_btn = button(text("🔗 Send Introductions").size(13))
+            .padding([8, 16])
+            .style(primary_button(dark, 8.0));
+        let send_btn = if ready {
+            send_btn.on_press(OnboardingAction::SubmitBrokerIntro)
+        } else {
+            send_btn
+        };
+        col = col.push(row![horizontal_space(), send_btn]);
+    }
+
+    let card = container(col)
+        .padding(20)
+        .max_width(580.0)
+        .style(card_box(dark, true, 12.0));
 
     container(card)
         .width(Length::Fill)

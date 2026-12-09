@@ -3,6 +3,7 @@ mod onboarding;
 mod platform;
 mod theme;
 mod ui_tree;
+mod visual_hash;
 
 use audio_io::{AudioPlayer, VoiceRecorder};
 use iced::advanced::text::highlighter;
@@ -11,7 +12,7 @@ use iced::futures::stream;
 use iced::keyboard;
 use iced::mouse;
 use iced::widget::{
-    button, checkbox, column, container, horizontal_rule, horizontal_space, image as iced_image,
+    button, column, container, horizontal_rule, horizontal_space, image as iced_image,
     mouse_area, opaque, pane_grid, row, scrollable, stack, text_editor, text_input, vertical_rule,
     Column, Row, Space,
 };
@@ -20,9 +21,10 @@ use iced::{
     Subscription, Task, Theme,
 };
 use onboarding::{
-    view_link_device_modal, view_onboarding_overlay, view_online_accept_modal, view_qr_intro_modal,
-    view_upgrade_delegation_modal, OnboardingAction, OnboardingUiState, PendingOnlineAccept,
-    WelcomeChoice,
+    view_broker_intro_modal, view_intro_policy_picker, view_link_device_modal,
+    view_onboarding_overlay, view_online_accept_modal, view_qr_intro_modal,
+    view_upgrade_delegation_modal, BrokerIntroModalState, OnboardingAction, OnboardingUiState,
+    PendingOnlineAccept, WelcomeChoice,
 };
 use platform::{
     default_device_name, resolve_desktop_data_dir, resolve_kcats_cache_dir, resolve_schemas_dir,
@@ -33,10 +35,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use subverse_core::{
     AvatarUpload, CollectionMode, ContactProvenance, DeviceDelegationInfo, HistoryEntry,
-    HostNetworkState, ItemRelationsView, NodeEvent, OnboardingStage, PairDeviceStage,
-    PeerMeshStatus, PlatformHost, ProfileFieldItem, ProfileFieldKind, PublicIdentity,
-    ResponseTargetOption, SchemaSummary, StackPill, SubverseNode, SuggestedWord, UiKind, UiTree,
-    WeaveItem, WeaveSummary, WordCompletion, WordModuleCount,
+    HostNetworkState, IntroPolicy, ItemRelationsView, NodeEvent, NotificationPayload,
+    OnboardingStage, PairDeviceStage, PeerMeshStatus, PendingIntroView, PlatformHost,
+    ProfileFieldItem, ProfileFieldKind, PublicIdentity, ResponseTargetOption, SchemaSummary,
+    StackPill, StarterWeaveInfo, SubverseNode, SuggestedWord, UiKind, UiTree, WeaveItem,
+    WeaveSummary, WordCompletion, WordModuleCount,
 };
 use theme::{
     card_box, chip_box, configure_emoji_fonts, drop_target_box, hue_to_color, panel_box,
@@ -395,6 +398,14 @@ enum Message {
     PushWeavePipe,
     InspectWeaveProgram,
     EditWeaveNotifyPolicy,
+    ToggleStarterWeaves,
+    EnableBatteryWeave(String),
+    ToggleHiddenWeaves,
+    SetWeaveHidden(String, bool),
+    RequestDeleteWeave(String),
+    CancelDeleteWeave,
+    ConfirmDeleteWeave(String),
+    ResumeWeave(String),
     StackPillPressed(u32),
     StackDragMoved(Point),
     StackDragReleased,
@@ -482,7 +493,10 @@ enum Message {
     Onboarding(OnboardingAction),
     EntropyKeyPress(String),
     OpenIntroduceModal,
-    ToggleContactCanIntroduce(bool),
+    OpenBrokerIntroModal(Option<String>),
+    SetContactIntroPolicy(IntroPolicy),
+    OpenNotificationWeave(String),
+    DismissNotification,
     VcardFilePicked {
         path: Option<PathBuf>,
         error: Option<String>,
@@ -493,6 +507,19 @@ enum Message {
     },
     PaneResized(pane_grid::ResizeEvent),
     PaneDragged(pane_grid::DragEvent),
+    IdBadge(visual_hash::IdBadgeAction),
+    IdBadgeLongPressFired(u64),
+    CopyPeekId,
+    ClosePeekId,
+    ClearCopyToast(u64),
+    NoOp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PeekIdState {
+    label: String,
+    raw_id: String,
+    show_portrait: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -556,6 +583,10 @@ struct SubverseDesktop {
     mesh: PeerMeshStatus,
     schemas: Vec<SchemaSummary>,
     weaves: Vec<WeaveSummary>,
+    starter_weaves: Vec<StarterWeaveInfo>,
+    show_starter_weaves: bool,
+    show_hidden_weaves: bool,
+    confirm_delete_weave: Option<String>,
     active_weave_id: Option<String>,
     weave_items: Vec<WeaveItem>,
     stack: Vec<StackPill>,
@@ -597,6 +628,14 @@ struct SubverseDesktop {
     onboarding: OnboardingUiState,
     delegation_info: DeviceDelegationInfo,
     active_provenance: Option<ContactProvenance>,
+    pending_intros: Vec<PendingIntroView>,
+    trusted_contacts: Vec<ContactProvenance>,
+    active_notification: Option<NotificationPayload>,
+    peek_id: Option<PeekIdState>,
+    active_id_press: Option<(u64, PeekIdState)>,
+    id_press_seq: u64,
+    copy_toast: Option<(u64, String)>,
+    copy_toast_seq: u64,
 }
 
 impl SubverseDesktop {
@@ -636,6 +675,9 @@ impl SubverseDesktop {
         let mesh = node.peer_mesh_status();
         let schemas = node.loaded_schemas();
         let weaves = node.weaves();
+        let pending_intros = node.pending_introductions();
+        let trusted_contacts = node.trusted_contacts();
+        let starter_weaves = node.starter_weaves();
         let stack = node.stack_strip();
         let inspected_tree = if !stack.is_empty() {
             node.inspect_slot(0)
@@ -677,6 +719,10 @@ impl SubverseDesktop {
             mesh,
             schemas,
             weaves,
+            starter_weaves,
+            show_starter_weaves: false,
+            show_hidden_weaves: false,
+            confirm_delete_weave: None,
             active_weave_id: None,
             weave_items: Vec::new(),
             stack,
@@ -716,6 +762,14 @@ impl SubverseDesktop {
             onboarding: onboarding_ui,
             delegation_info,
             active_provenance: None,
+            pending_intros,
+            trusted_contacts,
+            active_notification: None,
+            peek_id: None,
+            active_id_press: None,
+            id_press_seq: 0,
+            copy_toast: None,
+            copy_toast_seq: 0,
         };
 
         (app, Task::none())
@@ -1001,13 +1055,41 @@ impl SubverseDesktop {
 
     fn refresh_weaves(&mut self) {
         self.weaves = self.node.weaves();
+        self.pending_intros = self.node.pending_introductions();
+        self.trusted_contacts = self.node.trusted_contacts();
+        self.starter_weaves = self.node.starter_weaves();
         if let Some(ref wid) = self.active_weave_id {
-            self.weave_items = self.node.weave_items(wid.clone());
-            self.active_provenance = self.node.contact_provenance(wid.clone());
+            if !self.weaves.iter().any(|w| &w.weave_id == wid) {
+                self.active_weave_id = None;
+                self.weave_items.clear();
+                self.active_provenance = None;
+                self.confirm_delete_weave = None;
+                self.node.set_active_foreground_weave(None);
+            } else {
+                self.weave_items = self.node.weave_items(wid.clone());
+                self.active_provenance = self.node.contact_provenance(wid.clone());
+            }
         } else {
             self.active_provenance = None;
         }
         self.refresh_open_modals_relations();
+    }
+
+    fn select_weave(&mut self, wid: String) {
+        self.confirm_delete_weave = None;
+        self.sidebar_tab = SidebarTab::Weaves;
+        self.active_weave_id = Some(wid.clone());
+        self.active_provenance = self.node.contact_provenance(wid.clone());
+        self.node.set_active_foreground_weave(Some(wid.clone()));
+        self.weave_items = self.node.weave_items(wid.clone());
+        if self
+            .active_notification
+            .as_ref()
+            .is_some_and(|n| n.weave_id == wid)
+        {
+            self.active_notification = None;
+        }
+        self.refresh_draft_help();
     }
 
     fn refresh_doc_composer_preview(&mut self) {
@@ -1275,6 +1357,7 @@ impl SubverseDesktop {
                 NodeEvent::Notify { notification } => {
                     self.status_note =
                         Some(format!("🔔 {}: {}", notification.title, notification.body));
+                    self.active_notification = Some(notification.clone());
                     #[cfg(target_os = "linux")]
                     {
                         let _ = std::process::Command::new("notify-send")
@@ -1311,17 +1394,14 @@ impl SubverseDesktop {
             Message::FocusWorkbench => {
                 self.active_weave_id = None;
                 self.active_provenance = None;
+                self.confirm_delete_weave = None;
                 self.node.set_active_foreground_weave(None);
                 self.weave_items.clear();
                 self.refresh_draft_help();
             }
 
             Message::SelectWeave(wid) => {
-                self.active_weave_id = Some(wid.clone());
-                self.active_provenance = self.node.contact_provenance(wid.clone());
-                self.node.set_active_foreground_weave(Some(wid));
-                self.weave_items = self.node.weave_items(self.active_weave_id.clone().unwrap());
-                self.refresh_draft_help();
+                self.select_weave(wid);
             }
 
             Message::ToggleWeaveAnonymous(anon) => {
@@ -1367,6 +1447,82 @@ impl SubverseDesktop {
                     let cmd = format!("\"{}\" {} notify-when", w.weave_id, w.notify_predicate);
                     self.editor = text_editor::Content::with_text(&cmd);
                 }
+            }
+
+            Message::ToggleStarterWeaves => {
+                self.show_starter_weaves = !self.show_starter_weaves;
+                self.starter_weaves = self.node.starter_weaves();
+            }
+
+            Message::EnableBatteryWeave(bid) => {
+                let out = self.node.enable_battery_weave(bid.clone());
+                if !out.ok {
+                    self.last_error = out.error_message;
+                } else {
+                    self.last_error = None;
+                }
+                self.refresh_weaves();
+                if out.ok {
+                    let target_wid = self
+                        .starter_weaves
+                        .iter()
+                        .find(|s| s.battery_id == bid)
+                        .map(|s| s.weave_id.clone());
+                    if let Some(wid) = target_wid
+                        .filter(|wid| self.weaves.iter().any(|w| &w.weave_id == wid))
+                    {
+                        self.confirm_delete_weave = None;
+                        self.active_weave_id = Some(wid.clone());
+                        self.active_provenance = self.node.contact_provenance(wid.clone());
+                        self.node.set_active_foreground_weave(Some(wid.clone()));
+                        self.weave_items = self.node.weave_items(wid);
+                        self.refresh_draft_help();
+                    }
+                }
+            }
+
+            Message::ToggleHiddenWeaves => {
+                self.show_hidden_weaves = !self.show_hidden_weaves;
+            }
+
+            Message::SetWeaveHidden(wid, hidden) => {
+                let out = self.node.set_weave_hidden(wid, hidden);
+                if !out.ok {
+                    self.last_error = out.error_message;
+                } else {
+                    self.last_error = None;
+                }
+                self.refresh_weaves();
+            }
+
+            Message::RequestDeleteWeave(wid) => {
+                self.confirm_delete_weave = Some(wid);
+            }
+
+            Message::CancelDeleteWeave => {
+                self.confirm_delete_weave = None;
+            }
+
+            Message::ConfirmDeleteWeave(wid) => {
+                self.confirm_delete_weave = None;
+                let out = self.node.delete_weave(wid);
+                if !out.ok {
+                    self.last_error = out.error_message;
+                } else {
+                    self.last_error = None;
+                }
+                self.refresh_weaves();
+                self.refresh_draft_help();
+            }
+
+            Message::ResumeWeave(wid) => {
+                let out = self.node.resume_weave(wid);
+                if !out.ok {
+                    self.last_error = out.error_message;
+                } else {
+                    self.last_error = None;
+                }
+                self.refresh_weaves();
             }
 
             Message::StackPillPressed(idx) => {
@@ -1945,13 +2101,15 @@ impl SubverseDesktop {
                     introducer_name,
                     subject_address,
                     subject_display_name,
+                    note,
                 } => {
                     self.onboarding.online_accept = Some(PendingOnlineAccept {
                         invite_id,
                         introducer_name,
                         subject_address,
                         local_name: subject_display_name,
-                        can_introduce: false, // Default OFF for online introductions!
+                        note,
+                        intro_policy: IntroPolicy::Off, // Default Off for online introductions!
                     });
                 }
                 UiAction::IgnoreIntro(invite_id) => {
@@ -1960,6 +2118,9 @@ impl SubverseDesktop {
                         self.last_error = out.error_message;
                     }
                     self.refresh_weaves();
+                }
+                UiAction::OpenWeave(wid) => {
+                    self.select_weave(wid);
                 }
                 UiAction::OpenDocumentReader {
                     item_handle,
@@ -2178,10 +2339,15 @@ impl SubverseDesktop {
                     self.status_note = Some("Copied code block to clipboard".to_string());
                     return iced::clipboard::write(code);
                 }
+                UiAction::IdBadge(action) => {
+                    return self.handle_id_badge_action(action);
+                }
             },
 
             Message::CloseLightbox => {
-                if self.lightbox.is_some() {
+                if self.peek_id.is_some() {
+                    self.peek_id = None;
+                } else if self.lightbox.is_some() {
                     self.lightbox = None;
                 } else if self.response_draft.is_some() {
                     self.response_draft = None;
@@ -2547,17 +2713,38 @@ impl SubverseDesktop {
                 self.onboarding.sync_qr_stage(st);
             }
 
-            Message::ToggleContactCanIntroduce(allowed) => {
+            Message::OpenBrokerIntroModal(preselect) => {
+                self.trusted_contacts = self.node.trusted_contacts();
+                self.open_drawer = None;
+                self.onboarding.broker_intro = BrokerIntroModalState {
+                    open: true,
+                    party_a_address: preselect,
+                    party_b_address: None,
+                    note: String::new(),
+                    error: None,
+                };
+            }
+
+            Message::SetContactIntroPolicy(policy) => {
                 if let Some(ref wid) = self.active_weave_id {
                     let out = self
                         .node
-                        .update_contact_trust(wid.clone(), String::new(), allowed);
+                        .update_contact_trust(wid.clone(), String::new(), policy);
                     if !out.ok {
                         self.last_error = out.error_message;
                     } else {
                         self.active_provenance = self.node.contact_provenance(wid.clone());
+                        self.trusted_contacts = self.node.trusted_contacts();
                     }
                 }
+            }
+
+            Message::OpenNotificationWeave(wid) => {
+                self.select_weave(wid);
+            }
+
+            Message::DismissNotification => {
+                self.active_notification = None;
             }
 
             Message::VcardFilePicked { path, error } => {
@@ -2915,14 +3102,14 @@ impl SubverseDesktop {
                 OnboardingAction::QrConfirmNameChanged(v) => {
                     self.onboarding.qr_confirm_name = v;
                 }
-                OnboardingAction::QrCanIntroduceToggled(b) => {
-                    self.onboarding.qr_can_introduce = b;
+                OnboardingAction::QrIntroPolicyChanged(pol) => {
+                    self.onboarding.qr_intro_policy = pol;
                 }
                 OnboardingAction::ConfirmQrIntro(session_id) => {
                     let out = self.node.confirm_qr_introduction(
                         session_id,
                         self.onboarding.qr_confirm_name.clone(),
-                        self.onboarding.qr_can_introduce,
+                        self.onboarding.qr_intro_policy,
                     );
                     if out.ok {
                         self.onboarding.qr_modal_open = false;
@@ -2938,9 +3125,9 @@ impl SubverseDesktop {
                         p.local_name = v;
                     }
                 }
-                OnboardingAction::OnlineCanIntroduceToggled(b) => {
+                OnboardingAction::OnlineIntroPolicyChanged(pol) => {
                     if let Some(ref mut p) = self.onboarding.online_accept {
-                        p.can_introduce = b;
+                        p.intro_policy = pol;
                     }
                 }
                 OnboardingAction::ConfirmOnlineIntro => {
@@ -2948,7 +3135,7 @@ impl SubverseDesktop {
                         let out = self.node.accept_introduction(
                             p.invite_id,
                             p.local_name,
-                            p.can_introduce,
+                            p.intro_policy,
                         );
                         if !out.ok {
                             self.last_error = out.error_message;
@@ -2958,6 +3145,52 @@ impl SubverseDesktop {
                 }
                 OnboardingAction::CancelOnlineIntro => {
                     self.onboarding.online_accept = None;
+                }
+                OnboardingAction::CloseBrokerIntroModal => {
+                    self.onboarding.broker_intro.open = false;
+                    self.onboarding.broker_intro.error = None;
+                }
+                OnboardingAction::BrokerSelectPartyA(addr) => {
+                    if self.onboarding.broker_intro.party_b_address.as_deref() == Some(addr.as_str())
+                    {
+                        self.onboarding.broker_intro.party_b_address = None;
+                    }
+                    self.onboarding.broker_intro.party_a_address = Some(addr);
+                    self.onboarding.broker_intro.error = None;
+                }
+                OnboardingAction::BrokerSelectPartyB(addr) => {
+                    if self.onboarding.broker_intro.party_a_address.as_deref() == Some(addr.as_str())
+                    {
+                        self.onboarding.broker_intro.party_a_address = None;
+                    }
+                    self.onboarding.broker_intro.party_b_address = Some(addr);
+                    self.onboarding.broker_intro.error = None;
+                }
+                OnboardingAction::BrokerNoteChanged(v) => {
+                    self.onboarding.broker_intro.note = v;
+                }
+                OnboardingAction::SubmitBrokerIntro => {
+                    if let (Some(a), Some(b)) = (
+                        self.onboarding.broker_intro.party_a_address.clone(),
+                        self.onboarding.broker_intro.party_b_address.clone(),
+                    ) {
+                        let note = {
+                            let t = self.onboarding.broker_intro.note.trim().to_string();
+                            (!t.is_empty()).then_some(t)
+                        };
+                        let out = self.node.introduce_contacts(a, b, note);
+                        if out.ok {
+                            self.onboarding.broker_intro = BrokerIntroModalState::default();
+                            self.status_note =
+                                Some("🔗 Sent introductions to both contacts".to_string());
+                            self.refresh_weaves();
+                        } else {
+                            self.onboarding.broker_intro.error = out.error_message;
+                        }
+                    } else {
+                        self.onboarding.broker_intro.error =
+                            Some("Select two distinct trusted contacts first.".to_string());
+                    }
                 }
                 OnboardingAction::CopyPairQrPayload(payload) => {
                     self.status_note = Some("Copied device pairing URI to clipboard".to_string());
@@ -3033,7 +3266,46 @@ impl SubverseDesktop {
                         self.onboarding.upgrade_error = out.error_message;
                     }
                 }
+                OnboardingAction::IdBadge(action) => {
+                    return self.handle_id_badge_action(action);
+                }
             },
+
+            Message::IdBadge(action) => {
+                return self.handle_id_badge_action(action);
+            }
+
+            Message::IdBadgeLongPressFired(seq) => {
+                if let Some((active_seq, _)) = self.active_id_press {
+                    if active_seq == seq {
+                        if let Some((_, item)) = self.active_id_press.take() {
+                            self.peek_id = Some(item);
+                        }
+                    }
+                }
+            }
+
+            Message::CopyPeekId => {
+                if let Some(ref peek) = self.peek_id {
+                    let label = peek.label.clone();
+                    let raw_id = peek.raw_id.clone();
+                    return self.trigger_copy_id(&label, raw_id);
+                }
+            }
+
+            Message::ClosePeekId => {
+                self.peek_id = None;
+            }
+
+            Message::ClearCopyToast(seq) => {
+                if let Some((active_seq, _)) = self.copy_toast {
+                    if active_seq == seq {
+                        self.copy_toast = None;
+                    }
+                }
+            }
+
+            Message::NoOp => {}
 
             Message::PaneResized(pane_grid::ResizeEvent { split, ratio }) => {
                 self.panes.resize(split, ratio);
@@ -3047,6 +3319,129 @@ impl SubverseDesktop {
         }
 
         Task::none()
+    }
+
+    fn trigger_copy_id(&mut self, label: &str, raw_id: String) -> Task<Message> {
+        let msg = format!("✓ Copied {label}");
+        self.copy_toast_seq = self.copy_toast_seq.wrapping_add(1);
+        let toast_seq = self.copy_toast_seq;
+        self.copy_toast = Some((toast_seq, msg.clone()));
+        self.status_note = Some(msg);
+        Task::batch([
+            iced::clipboard::write(raw_id),
+            Task::perform(
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    toast_seq
+                },
+                Message::ClearCopyToast,
+            ),
+        ])
+    }
+
+    fn handle_id_badge_action(&mut self, action: visual_hash::IdBadgeAction) -> Task<Message> {
+        match action {
+            visual_hash::IdBadgeAction::PressStart {
+                label,
+                raw_id,
+                show_portrait,
+            } => {
+                self.id_press_seq = self.id_press_seq.wrapping_add(1);
+                let seq = self.id_press_seq;
+                self.active_id_press = Some((
+                    seq,
+                    PeekIdState {
+                        label,
+                        raw_id,
+                        show_portrait,
+                    },
+                ));
+                Task::perform(
+                    async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                        seq
+                    },
+                    Message::IdBadgeLongPressFired,
+                )
+            }
+            visual_hash::IdBadgeAction::PressRelease => {
+                if let Some((_, item)) = self.active_id_press.take() {
+                    return self.trigger_copy_id(&item.label, item.raw_id);
+                }
+                Task::none()
+            }
+            visual_hash::IdBadgeAction::PressCancel => {
+                self.active_id_press = None;
+                Task::none()
+            }
+            visual_hash::IdBadgeAction::RightClick {
+                label,
+                raw_id,
+                show_portrait,
+            } => {
+                self.active_id_press = None;
+                self.peek_id = Some(PeekIdState {
+                    label,
+                    raw_id,
+                    show_portrait,
+                });
+                Task::none()
+            }
+        }
+    }
+
+    fn view_peek_id_modal<'a>(&'a self, peek: &'a PeekIdState) -> Element<'a, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+        let mut col = column![
+            row![
+                text(peek.label.as_str()).size(15).color(p.text_primary),
+                horizontal_space(),
+                button(text("✕ Close").size(12))
+                    .padding([4, 9])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(Message::ClosePeekId),
+            ]
+            .align_y(Alignment::Center),
+            horizontal_rule(1),
+        ]
+        .spacing(10);
+
+        if peek.show_portrait {
+            col = col.push(
+                container(visual_hash::visual_hash_avatar(&peek.raw_id, 72.0))
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+            );
+        }
+
+        col = col.push(
+            text_input("", &peek.raw_id)
+                .font(Font::MONOSPACE)
+                .size(12)
+                .on_input(|_| Message::NoOp),
+        );
+        col = col.push(
+            row![
+                text("Select text above to copy, or use the button")
+                    .size(11)
+                    .color(p.text_muted),
+                horizontal_space(),
+                button(text("📋 Copy Full ID").size(12))
+                    .padding([6, 12])
+                    .style(primary_button(dark, 7.0))
+                    .on_press(Message::CopyPeekId),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+
+        container(col)
+            .padding(18)
+            .max_width(480.0)
+            .width(Length::Fill)
+            .style(card_box(dark, true, 12.0))
+            .into()
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -3075,8 +3470,43 @@ impl SubverseDesktop {
         } else {
             container(Space::with_height(0)).width(Length::Fill).into()
         };
+        let notify_banner: Element<'_, Message> = if let Some(ref notif) = self.active_notification {
+            container(
+                row![
+                    button(
+                        row![
+                            text("🔔").size(13).font(EMOJI_FONT),
+                            text(format!("{}: {}", notif.title, notif.body))
+                                .size(12)
+                                .color(p.text_primary),
+                            horizontal_space(),
+                            text("Open Weave →").size(11).color(p.accent),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([5, 10])
+                    .width(Length::Fill)
+                    .style(subtle_button(dark, true, 6.0))
+                    .on_press(Message::OpenNotificationWeave(notif.weave_id.clone())),
+                    button(text("✕").size(12))
+                        .padding([5, 9])
+                        .style(subtle_button(dark, false, 6.0))
+                        .on_press(Message::DismissNotification),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
+            .width(Length::Fill)
+            .style(panel_box(dark))
+            .into()
+        } else {
+            container(Space::with_height(0)).width(Length::Fill).into()
+        };
         let root_col = column![
             top_bar,
+            notify_banner,
             drawer_slot,
             container(grid)
                 .padding(6)
@@ -3095,49 +3525,52 @@ impl SubverseDesktop {
             })
             .into();
 
-        if self.onboarding.status.stage != OnboardingStage::Ready {
+        let mut active_layer: Element<'_, Message> = if self.onboarding.status.stage
+            != OnboardingStage::Ready
+        {
             let overlay = view_onboarding_overlay(&self.onboarding, dark).map(Message::Onboarding);
-            return stack![base_root, opaque(overlay)]
+            stack![base_root, opaque(overlay)]
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .into();
-        }
-
-        if self.onboarding.qr_modal_open {
+                .into()
+        } else if self.onboarding.qr_modal_open {
             let overlay = view_qr_intro_modal(&self.onboarding, dark).map(Message::Onboarding);
-            return stack![base_root, opaque(overlay)]
+            stack![base_root, opaque(overlay)]
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .into();
-        }
-
-        if self.onboarding.pair_modal_open {
+                .into()
+        } else if self.onboarding.pair_modal_open {
             let overlay = view_link_device_modal(&self.onboarding, dark).map(Message::Onboarding);
-            return stack![base_root, opaque(overlay)]
+            stack![base_root, opaque(overlay)]
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .into();
-        }
-
-        if self.onboarding.upgrade_modal_open {
+                .into()
+        } else if self.onboarding.upgrade_modal_open {
             let overlay =
                 view_upgrade_delegation_modal(&self.onboarding, &self.delegation_info, dark)
                     .map(Message::Onboarding);
-            return stack![base_root, opaque(overlay)]
+            stack![base_root, opaque(overlay)]
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .into();
-        }
-
-        if let Some(ref pending) = self.onboarding.online_accept {
+                .into()
+        } else if let Some(ref pending) = self.onboarding.online_accept {
             let overlay = view_online_accept_modal(pending, dark).map(Message::Onboarding);
-            return stack![base_root, opaque(overlay)]
+            stack![base_root, opaque(overlay)]
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .into();
-        }
-
-        if let Some(ref lb) = self.lightbox {
+                .into()
+        } else if self.onboarding.broker_intro.open {
+            let overlay = view_broker_intro_modal(
+                &self.onboarding.broker_intro,
+                &self.trusted_contacts,
+                dark,
+            )
+            .map(Message::Onboarding);
+            stack![base_root, opaque(overlay)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else if let Some(ref lb) = self.lightbox {
             let (w, h) = lb.dimensions;
             let modal_header = row![
                 text("🖼️").size(16).font(EMOJI_FONT),
@@ -3177,26 +3610,16 @@ impl SubverseDesktop {
             .height(Length::Fill)
             .style(card_box(dark, true, 12.0));
 
-            return modal_backdrop(base_root, modal_card, 28);
-        }
-
-        if let Some(ref draft) = self.response_draft {
-            return modal_backdrop(base_root, self.view_response_modal(draft), 48);
-        }
-
-        if let Some(ref rm) = self.relations_modal {
-            return modal_backdrop(base_root, self.view_relations_modal(rm), 36);
-        }
-
-        if let Some(ref dr) = self.doc_reader {
-            return modal_backdrop(base_root, self.view_doc_reader_modal(dr), 28);
-        }
-
-        if let Some(ref comp) = self.doc_composer {
-            return modal_backdrop(base_root, self.view_doc_composer_modal(comp), 28);
-        }
-
-        if let Some(drag) = self.stack_drag.as_ref().filter(|d| d.active) {
+            modal_backdrop(base_root, modal_card, 28)
+        } else if let Some(ref draft) = self.response_draft {
+            modal_backdrop(base_root, self.view_response_modal(draft), 48)
+        } else if let Some(ref rm) = self.relations_modal {
+            modal_backdrop(base_root, self.view_relations_modal(rm), 36)
+        } else if let Some(ref dr) = self.doc_reader {
+            modal_backdrop(base_root, self.view_doc_reader_modal(dr), 28)
+        } else if let Some(ref comp) = self.doc_composer {
+            modal_backdrop(base_root, self.view_doc_composer_modal(comp), 28)
+        } else if let Some(drag) = self.stack_drag.as_ref().filter(|d| d.active) {
             if let (Some(pos), Some(pill)) = (drag.current, self.stack.get(drag.slot as usize)) {
                 let type_color = hue_to_color(pill.type_hue, dark);
                 let (badge_hint, hint_color) = if let Some(dst_pill) = self
@@ -3261,7 +3684,52 @@ impl SubverseDesktop {
             }
         } else {
             base_root
+        };
+
+        if let Some(ref peek) = self.peek_id {
+            active_layer = modal_backdrop(active_layer, self.view_peek_id_modal(peek), 24);
         }
+
+        if let Some((_, ref msg)) = self.copy_toast {
+            let toast_pill = container(
+                text(msg.as_str())
+                    .size(12)
+                    .color(if dark {
+                        Color::from_rgb8(232, 238, 246)
+                    } else {
+                        Color::WHITE
+                    }),
+            )
+            .padding([6, 14])
+            .style(move |_theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.08, 0.11, 0.16, 0.92))),
+                border: iced::Border {
+                    color: p.accent,
+                    width: 1.0,
+                    radius: 14.0.into(),
+                },
+                ..Default::default()
+            });
+
+            let toast_overlay = container(toast_pill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 20.0,
+                    left: 0.0,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::End);
+
+            active_layer = stack![active_layer, toast_overlay]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        active_layer
     }
 
     fn ui_render_ctx<'a>(
@@ -3814,23 +4282,37 @@ impl SubverseDesktop {
             .map(|w| w.is_anonymous)
             .unwrap_or(false);
 
-        let short_addr = if self.identity.address.len() > 10 {
-            format!("{}…", &self.identity.address[..10])
+        let identity_content: Element<'_, Message> = if active_weave_anon {
+            text("🕶️ Anon Persona").size(12).into()
         } else {
-            self.identity.address.clone()
+            let avatar: Element<'_, Message> = self
+                .identity
+                .avatar_bytes
+                .as_ref()
+                .and_then(|b| ui_tree::cached_image_for_bytes(b))
+                .map(|(handle, _)| {
+                    iced_image(handle)
+                        .width(Length::Fixed(22.0))
+                        .height(Length::Fixed(22.0))
+                        .content_fit(ContentFit::Cover)
+                        .into()
+                })
+                .unwrap_or_else(|| visual_hash::visual_hash_avatar(&self.identity.address, 22.0));
+
+            let display = if self.identity.display_name.trim().is_empty() {
+                "Profile"
+            } else {
+                self.identity.display_name.as_str()
+            };
+
+            row![avatar, text(display).size(12)]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into()
         };
 
-        let ident_label = if active_weave_anon {
-            "🕶️ Anon Persona".to_string()
-        } else {
-            format!(
-                "{} · {} ({short_addr})",
-                self.identity.initials, self.identity.display_name
-            )
-        };
-
-        let identity_btn = button(text(ident_label).size(12))
-            .padding([5, 12])
+        let identity_btn = button(identity_content)
+            .padding([4, 10])
             .style(subtle_button(
                 dark,
                 self.open_drawer == Some(TopDrawer::Identity),
@@ -3913,10 +4395,22 @@ impl SubverseDesktop {
                             .on_press(Message::RefreshMesh),
                     ]
                     .align_y(Alignment::Center),
-                    text(format!("Local PeerId: {}", self.mesh.peer_id))
-                        .size(12)
-                        .font(Font::MONOSPACE)
-                        .color(p.accent),
+                    row![
+                        text("Local Mesh Peer").size(12).color(p.text_muted),
+                        if self.mesh.peer_id.is_empty() {
+                            text("initializing…").size(11).color(p.text_muted).into()
+                        } else {
+                            visual_hash::copy_id_chip(
+                                &self.mesh.peer_id,
+                                "Local PeerId",
+                                "📋 Copy PeerId",
+                                dark,
+                                Message::IdBadge,
+                            )
+                        },
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
                     text(format!(
                         "Role: {}  ·  NAT: {}  ·  Known Peers: {}",
                         self.mesh.relay_role, self.mesh.nat_status, self.mesh.known_peer_count
@@ -3974,6 +4468,10 @@ impl SubverseDesktop {
                         .padding([5, 12])
                         .style(primary_button(dark, 6.0))
                         .on_press(Message::OpenIntroduceModal),
+                    button(text("🔗 Introduce Contacts").size(12))
+                        .padding([5, 12])
+                        .style(subtle_button(dark, false, 6.0))
+                        .on_press(Message::OpenBrokerIntroModal(None)),
                     button(text("🔗 Link New Device").size(12))
                         .padding([5, 12])
                         .style(subtle_button(dark, false, 6.0))
@@ -3985,6 +4483,19 @@ impl SubverseDesktop {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center);
+
+                if let Some(first_pending) = self.pending_intros.first() {
+                    row_actions = row_actions.push(
+                        button(
+                            text(format!("🔗 {} pending intro(s)", self.pending_intros.len()))
+                                .size(11)
+                                .color(p.accent),
+                        )
+                        .padding([5, 10])
+                        .style(subtle_button(dark, true, 6.0))
+                        .on_press(Message::SelectWeave(first_pending.introducer_weave_id.clone())),
+                    );
+                }
 
                 if let Some(ref wid) = self.active_weave_id {
                     let is_anon = self
@@ -4009,23 +4520,41 @@ impl SubverseDesktop {
                 }
 
                 let mut profile_head = row![].spacing(10).align_y(Alignment::Center);
-                if let Some(ref av_bytes) = self.identity.avatar_bytes {
-                    if let Some((av_handle, _)) = ui_tree::cached_image_for_bytes(av_bytes) {
-                        profile_head = profile_head.push(
-                            iced_image(av_handle)
-                                .width(Length::Fixed(36.0))
-                                .height(Length::Fixed(36.0))
-                                .content_fit(ContentFit::Cover),
-                        );
-                    }
+                let photo_handle = self
+                    .identity
+                    .avatar_bytes
+                    .as_ref()
+                    .and_then(|b| ui_tree::cached_image_for_bytes(b))
+                    .map(|(h, _)| h);
+                let has_photo = photo_handle.is_some();
+                if let Some(av_handle) = photo_handle {
+                    profile_head = profile_head.push(
+                        iced_image(av_handle)
+                            .width(Length::Fixed(36.0))
+                            .height(Length::Fixed(36.0))
+                            .content_fit(ContentFit::Cover),
+                    );
                 }
+                profile_head = profile_head.push(visual_hash::visual_hash_badge(
+                    &self.identity.address,
+                    "Subverse Root ID",
+                    if has_photo { 28.0 } else { 38.0 },
+                    dark,
+                    Message::IdBadge,
+                ));
                 profile_head = profile_head.push(
-                    text(format!(
-                        "{}  ({})",
-                        self.identity.display_name, self.identity.handle
-                    ))
-                    .size(14)
-                    .color(p.text_primary),
+                    column![
+                        text(format!(
+                            "{}  ({})",
+                            self.identity.display_name, self.identity.handle
+                        ))
+                        .size(14)
+                        .color(p.text_primary),
+                        text("Click badge to copy Root ID · Hold or right-click to inspect")
+                            .size(11)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(1),
                 );
                 profile_head = profile_head.push(horizontal_space());
                 if self.delegation_info.can_upgrade_to_direct {
@@ -4057,10 +4586,6 @@ impl SubverseDesktop {
 
                 column![
                     profile_head,
-                    text(format!("Subverse Root Address: {}", self.identity.address))
-                        .size(12)
-                        .font(Font::MONOSPACE)
-                        .color(p.accent),
                     text(self.identity.bio.as_str())
                         .size(12)
                         .color(p.text_muted),
@@ -4101,9 +4626,14 @@ impl SubverseDesktop {
         .style(subtle_button(dark, wb_active, 8.0))
         .on_press(Message::FocusWorkbench);
 
+        let visible_weaves: Vec<&WeaveSummary> =
+            self.weaves.iter().filter(|w| !w.is_hidden).collect();
+        let hidden_weaves: Vec<&WeaveSummary> =
+            self.weaves.iter().filter(|w| w.is_hidden).collect();
+
         let tabs = row![
             button(
-                text(format!("Weaves ({})", self.weaves.len()))
+                text(format!("Weaves ({})", visible_weaves.len()))
                     .size(12)
                     .width(Length::Fill)
             )
@@ -4146,40 +4676,122 @@ impl SubverseDesktop {
 
         let body: Element<'_, Message> = match self.sidebar_tab {
             SidebarTab::Weaves => {
-                if self.weaves.is_empty() {
-                    container(
-                        column![
-                            text("No weaves yet").size(14).color(p.text_primary),
-                            text(
-                                "Weaves start empty with zero mockups. Connect a Subverse peer over LAN (mDNS) or a Relay Hub, or run `new-weave` in the Workbench."
-                            )
-                            .size(12)
-                            .color(p.text_muted),
-                            button(text("⇄ Configure Relay / Dial Peer").size(12))
-                                .padding([6, 10])
-                                .style(subtle_button(dark, false, 6.0))
-                                .on_press(Message::ToggleDrawer(TopDrawer::Mesh)),
-                        ]
-                        .spacing(10),
-                    )
-                    .padding(12)
-                    .width(Length::Fill)
-                    .style(card_box(dark, false, 10.0))
-                    .into()
+                let mut list = column![].spacing(6);
+                let starter_lbl = if self.show_starter_weaves {
+                    "− Starter Weaves"
                 } else {
-                    let mut list = column![].spacing(6);
-                    for w in &self.weaves {
+                    "+ Starter Weaves"
+                };
+                list = list.push(
+                    button(
+                        row![
+                            text(starter_lbl).size(12).color(p.text_primary),
+                            horizontal_space(),
+                            text(format!("{}", self.starter_weaves.len()))
+                                .size(11)
+                                .font(Font::MONOSPACE)
+                                .color(p.text_muted),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(subtle_button(dark, self.show_starter_weaves, 7.0))
+                    .on_press(Message::ToggleStarterWeaves),
+                );
+
+                if self.show_starter_weaves {
+                    let mut catalog_col = column![].spacing(6);
+                    for s in &self.starter_weaves {
+                        let action_btn = if s.installed {
+                            button(text("Open").size(11))
+                                .padding([3, 8])
+                                .style(subtle_button(dark, true, 5.0))
+                                .on_press(Message::SelectWeave(s.weave_id.clone()))
+                        } else {
+                            button(text("+ Add").size(11))
+                                .padding([3, 8])
+                                .style(primary_button(dark, 5.0))
+                                .on_press(Message::EnableBatteryWeave(s.battery_id.clone()))
+                        };
+                        catalog_col = catalog_col.push(
+                            container(
+                                column![
+                                    row![
+                                        text(s.icon.as_str()).size(14).font(EMOJI_FONT),
+                                        text(s.title.as_str()).size(12).color(p.text_primary),
+                                        horizontal_space(),
+                                        action_btn,
+                                    ]
+                                    .spacing(6)
+                                    .align_y(Alignment::Center),
+                                    text(s.description.as_str()).size(11).color(p.text_muted),
+                                ]
+                                .spacing(4),
+                            )
+                            .padding(8)
+                            .width(Length::Fill)
+                            .style(card_box(dark, s.installed, 8.0)),
+                        );
+                    }
+                    list = list.push(catalog_col);
+                }
+
+                if visible_weaves.is_empty() && hidden_weaves.is_empty() {
+                    list = list.push(
+                        container(
+                            column![
+                                text("No weaves yet").size(14).color(p.text_primary),
+                                text(
+                                    "Weaves start empty with zero mockups. Connect a Subverse peer over LAN (mDNS) or a Relay Hub, add a Starter Weave above, or run `new-weave` in the Workbench."
+                                )
+                                .size(12)
+                                .color(p.text_muted),
+                                button(text("⇄ Configure Relay / Dial Peer").size(12))
+                                    .padding([6, 10])
+                                    .style(subtle_button(dark, false, 6.0))
+                                    .on_press(Message::ToggleDrawer(TopDrawer::Mesh)),
+                            ]
+                            .spacing(10),
+                        )
+                        .padding(12)
+                        .width(Length::Fill)
+                        .style(card_box(dark, false, 10.0)),
+                    );
+                } else {
+                    for w in visible_weaves {
                         let selected = self.active_weave_id.as_ref() == Some(&w.weave_id);
+                        let avatar_el: Element<'_, Message> =
+                            if let Some(ref peer_root) = w.peer_root_address {
+                                visual_hash::visual_hash_avatar(peer_root, 20.0)
+                            } else {
+                                text(w.avatar_glyph.as_str()).size(16).font(EMOJI_FONT).into()
+                            };
                         let mut title_row = row![
-                            text(w.avatar_glyph.as_str()).size(16).font(EMOJI_FONT),
+                            avatar_el,
                             text(w.title.as_str()).size(13),
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center);
+                        if !w.is_running {
+                            title_row = title_row.push(text("⏸").size(12).font(EMOJI_FONT));
+                        }
                         if w.is_muted {
                             title_row = title_row.push(text("🔕").size(12).font(EMOJI_FONT));
                         } else if !w.notify_inherited {
                             title_row = title_row.push(text("⚡").size(12).font(EMOJI_FONT));
+                        }
+                        let pending_count = self
+                            .pending_intros
+                            .iter()
+                            .filter(|pi| pi.introducer_weave_id == w.weave_id)
+                            .count();
+                        if pending_count > 0 {
+                            title_row = title_row.push(
+                                container(text(format!("🔗 {pending_count}")).size(10).color(p.accent))
+                                    .padding([1, 5])
+                                    .style(chip_box(dark, 6.0)),
+                            );
                         }
                         let is_drop_hovered = self.stack_drag.as_ref().is_some_and(|d| d.active)
                             && self.weave_drop_target.as_deref() == Some(w.weave_id.as_str());
@@ -4205,8 +4817,63 @@ impl SubverseDesktop {
                         };
                         list = list.push(item_el);
                     }
-                    scrollable(list).height(Length::Fill).into()
+                    if !hidden_weaves.is_empty() {
+                        let hidden_lbl = format!(
+                            "{} 👁 Hidden ({})",
+                            if self.show_hidden_weaves { "▾" } else { "▸" },
+                            hidden_weaves.len()
+                        );
+                        list = list.push(
+                            button(text(hidden_lbl).size(12).color(p.text_muted))
+                                .padding([6, 10])
+                                .width(Length::Fill)
+                                .style(subtle_button(dark, self.show_hidden_weaves, 7.0))
+                                .on_press(Message::ToggleHiddenWeaves),
+                        );
+                        if self.show_hidden_weaves {
+                            for hw in hidden_weaves {
+                                let selected = self.active_weave_id.as_ref() == Some(&hw.weave_id);
+                                let h_avatar_el: Element<'_, Message> =
+                                    if let Some(ref peer_root) = hw.peer_root_address {
+                                        visual_hash::visual_hash_avatar(peer_root, 18.0)
+                                    } else {
+                                        text(hw.avatar_glyph.as_str())
+                                            .size(14)
+                                            .font(EMOJI_FONT)
+                                            .into()
+                                    };
+                                let mut htitle = row![
+                                    h_avatar_el,
+                                    text(hw.title.as_str()).size(12).color(p.text_primary),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center);
+                                if !hw.is_running {
+                                    htitle = htitle.push(text("⏸").size(11).font(EMOJI_FONT));
+                                }
+                                list = list.push(
+                                    row![
+                                        button(htitle)
+                                            .padding([6, 8])
+                                            .width(Length::Fill)
+                                            .style(subtle_button(dark, selected, 6.0))
+                                            .on_press(Message::SelectWeave(hw.weave_id.clone())),
+                                        button(text("Show").size(11))
+                                            .padding([5, 8])
+                                            .style(subtle_button(dark, false, 6.0))
+                                            .on_press(Message::SetWeaveHidden(
+                                                hw.weave_id.clone(),
+                                                false,
+                                            )),
+                                    ]
+                                    .spacing(4)
+                                    .align_y(Alignment::Center),
+                                );
+                            }
+                        }
+                    }
                 }
+                scrollable(list).height(Length::Fill).into()
             }
 
             SidebarTab::Schemas => {
@@ -4584,11 +5251,23 @@ impl SubverseDesktop {
 
         let summary_opt = self.weaves.iter().find(|w| w.weave_id == wid);
         let title_el: Element<'_, Message> = if let Some(w) = summary_opt {
+            let header_avatar: Element<'_, Message> =
+                if let Some(ref peer_root) = w.peer_root_address {
+                    visual_hash::visual_hash_badge(
+                        peer_root,
+                        &format!("{} Root ID", w.title),
+                        26.0,
+                        dark,
+                        Message::IdBadge,
+                    )
+                } else {
+                    text(w.avatar_glyph.as_str()).size(17).font(EMOJI_FONT).into()
+                };
             row![
-                text(w.avatar_glyph.as_str()).size(17).font(EMOJI_FONT),
+                header_avatar,
                 text(w.title.as_str()).size(15).color(p.text_primary),
             ]
-            .spacing(6)
+            .spacing(8)
             .align_y(Alignment::Center)
             .into()
         } else {
@@ -4605,10 +5284,12 @@ impl SubverseDesktop {
 
         let mut header_actions = row![].spacing(6).align_y(Alignment::Center);
         if let Some(ref prov) = self.active_provenance {
-            let prov_txt = match prov.introduced_by_name.as_deref() {
-                Some("You (in person)") => "🤝 In person (QR)".to_string(),
-                Some(by) => format!("🔗 via {by}"),
-                None => "🤝 Trusted".to_string(),
+            let prov_txt = if prov.is_self_introduced {
+                "🤝 Self-introduced".to_string()
+            } else if let Some(ref by) = prov.introduced_by_name {
+                format!("🔗 via {by}")
+            } else {
+                "🤝 Trusted".to_string()
             };
             header_actions = header_actions.push(
                 container(text(prov_txt).size(11).color(p.ok))
@@ -4616,10 +5297,23 @@ impl SubverseDesktop {
                     .style(chip_box(dark, 6.0)),
             );
             header_actions = header_actions.push(
-                checkbox("Can introduce me", prov.can_introduce)
-                    .size(13)
-                    .text_size(11)
-                    .on_toggle(Message::ToggleContactCanIntroduce),
+                row![
+                    text("Intros:").size(11).color(p.text_muted),
+                    view_intro_policy_picker(
+                        prov.intro_policy,
+                        dark,
+                        true,
+                        Message::SetContactIntroPolicy,
+                    ),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            );
+            header_actions = header_actions.push(
+                button(text("🔗 Introduce…").size(11))
+                    .padding([4, 9])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(Message::OpenBrokerIntroModal(Some(prov.address.clone()))),
             );
         }
         if !io_badge.is_empty() {
@@ -4690,6 +5384,56 @@ impl SubverseDesktop {
                     "Load weave notification predicate into Workbench editor",
                     dark,
                 ));
+            }
+        }
+        if let Some(w) = summary_opt {
+            if w.is_deletable {
+                if !w.is_running {
+                    let stopped_lbl = if w.is_paused {
+                        "⏸ Paused"
+                    } else {
+                        "⏸ Stopped"
+                    };
+                    header_actions = header_actions.push(
+                        container(text(stopped_lbl).size(11).color(p.warn))
+                            .padding([3, 7])
+                            .style(chip_box(dark, 6.0)),
+                    );
+                    header_actions = header_actions.push(
+                        button(text("▶ Restart").size(11).color(p.ok))
+                            .padding([4, 9])
+                            .style(subtle_button(dark, false, 6.0))
+                            .on_press(Message::ResumeWeave(w.weave_id.clone())),
+                    );
+                }
+                let hide_lbl = if w.is_hidden { "👁 Unhide" } else { "👁 Hide" };
+                header_actions = header_actions.push(
+                    button(text(hide_lbl).size(11))
+                        .padding([4, 9])
+                        .style(subtle_button(dark, w.is_hidden, 6.0))
+                        .on_press(Message::SetWeaveHidden(w.weave_id.clone(), !w.is_hidden)),
+                );
+                if self.confirm_delete_weave.as_deref() == Some(w.weave_id.as_str()) {
+                    header_actions = header_actions.push(
+                        button(text("Confirm Delete").size(11).color(p.danger))
+                            .padding([4, 9])
+                            .style(subtle_button(dark, true, 6.0))
+                            .on_press(Message::ConfirmDeleteWeave(w.weave_id.clone())),
+                    );
+                    header_actions = header_actions.push(
+                        button(text("Cancel").size(11))
+                            .padding([4, 9])
+                            .style(subtle_button(dark, false, 6.0))
+                            .on_press(Message::CancelDeleteWeave),
+                    );
+                } else {
+                    header_actions = header_actions.push(
+                        button(text("🗑 Delete").size(11).color(p.danger))
+                            .padding([4, 9])
+                            .style(subtle_button(dark, false, 6.0))
+                            .on_press(Message::RequestDeleteWeave(w.weave_id.clone())),
+                    );
+                }
             }
         }
 
@@ -7207,6 +7951,328 @@ mod tests {
                 UiKind::Document { ref title, .. } if title == "Notes Heading"
             ));
             let _ = app.view();
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn starter_weaves_and_lifecycle_ui_flow() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_lifecycle_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+
+            assert!(app.weaves.is_empty());
+            assert!(!app.starter_weaves.is_empty());
+            assert!(!app.show_starter_weaves);
+
+            // Toggle Starter Weaves catalog open and install Blog Posts.
+            let _ = app.update(Message::ToggleStarterWeaves);
+            assert!(app.show_starter_weaves);
+            let _ = app.view();
+
+            let _ = app.update(Message::EnableBatteryWeave("blog_posts".to_string()));
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.active_weave_id.as_deref(), Some("battery_blog_posts"));
+            let w = app
+                .weaves
+                .iter()
+                .find(|w| w.weave_id == "battery_blog_posts")
+                .expect("battery_blog_posts added");
+            assert!(w.is_running);
+            assert!(w.is_deletable);
+            assert!(!w.is_hidden);
+            assert!(app
+                .starter_weaves
+                .iter()
+                .any(|s| s.battery_id == "blog_posts" && s.installed));
+            let _ = app.view();
+
+            // Hide weave: moves to hidden section while keeping it running.
+            let _ = app.update(Message::SetWeaveHidden(
+                "battery_blog_posts".to_string(),
+                true,
+            ));
+            assert_eq!(app.last_error, None);
+            let w_hidden = app
+                .weaves
+                .iter()
+                .find(|w| w.weave_id == "battery_blog_posts")
+                .unwrap();
+            assert!(w_hidden.is_hidden);
+            assert!(w_hidden.is_running);
+            let _ = app.update(Message::ToggleHiddenWeaves);
+            assert!(app.show_hidden_weaves);
+            let _ = app.view();
+
+            let _ = app.update(Message::SetWeaveHidden(
+                "battery_blog_posts".to_string(),
+                false,
+            ));
+            assert!(!app
+                .weaves
+                .iter()
+                .find(|w| w.weave_id == "battery_blog_posts")
+                .unwrap()
+                .is_hidden);
+
+            // Halt via REPL `weave-task halt` -> `!is_running`, then restart via UI `ResumeWeave`.
+            let _ = app.update(Message::RunWord(
+                r#""battery_blog_posts" weave-task halt"#.to_string(),
+            ));
+            assert_eq!(app.last_error, None);
+            let _ = app.update(Message::DropStackSlot(0));
+            assert!(!app
+                .weaves
+                .iter()
+                .find(|w| w.weave_id == "battery_blog_posts")
+                .unwrap()
+                .is_running);
+            let _ = app.view();
+
+            let _ = app.update(Message::ResumeWeave("battery_blog_posts".to_string()));
+            assert_eq!(app.last_error, None);
+            assert!(
+                app.weaves
+                    .iter()
+                    .find(|w| w.weave_id == "battery_blog_posts")
+                    .unwrap()
+                    .is_running
+            );
+
+            // Two-step Delete confirmation: request -> cancel preserves; request -> confirm deletes.
+            let _ = app.update(Message::RequestDeleteWeave("battery_blog_posts".to_string()));
+            assert_eq!(
+                app.confirm_delete_weave.as_deref(),
+                Some("battery_blog_posts")
+            );
+            let _ = app.view();
+            let _ = app.update(Message::CancelDeleteWeave);
+            assert_eq!(app.confirm_delete_weave, None);
+            assert!(app
+                .weaves
+                .iter()
+                .any(|w| w.weave_id == "battery_blog_posts"));
+
+            let _ = app.update(Message::RequestDeleteWeave("battery_blog_posts".to_string()));
+            let _ = app.update(Message::ConfirmDeleteWeave("battery_blog_posts".to_string()));
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.confirm_delete_weave, None);
+            assert_eq!(app.active_weave_id, None);
+            assert!(!app
+                .weaves
+                .iter()
+                .any(|w| w.weave_id == "battery_blog_posts"));
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn id_badge_click_long_press_cancel_and_right_click_behave_cleanly() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_id_badge_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let sample_id = "sv_root_k9XmP2qR7vL4nW8yB3jT6cF1dH5zA0eN".to_string();
+
+            // 1. Short click copies without opening peek modal
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressStart {
+                label: "Subverse Root ID".to_string(),
+                raw_id: sample_id.clone(),
+                show_portrait: true,
+            }));
+            assert!(app.active_id_press.is_some());
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressRelease));
+            assert!(app.active_id_press.is_none());
+            assert_eq!(app.peek_id, None);
+            assert_eq!(
+                app.status_note.as_deref(),
+                Some("✓ Copied Subverse Root ID")
+            );
+            assert_eq!(
+                app.copy_toast.as_ref().map(|(_, s)| s.as_str()),
+                Some("✓ Copied Subverse Root ID")
+            );
+            let _ = app.view();
+
+            let toast_seq = app.copy_toast.as_ref().unwrap().0;
+            let _ = app.update(Message::ClearCopyToast(toast_seq));
+            assert_eq!(app.copy_toast, None);
+
+            // 2. Long press opens peek modal, subsequent PressRelease does not dismiss or overwrite
+            app.status_note = None;
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressStart {
+                label: "Subverse Root ID".to_string(),
+                raw_id: sample_id.clone(),
+                show_portrait: true,
+            }));
+            let press_seq = app.id_press_seq;
+            let _ = app.update(Message::IdBadgeLongPressFired(press_seq));
+            assert!(app.active_id_press.is_none());
+            assert_eq!(
+                app.peek_id,
+                Some(PeekIdState {
+                    label: "Subverse Root ID".to_string(),
+                    raw_id: sample_id.clone(),
+                    show_portrait: true,
+                })
+            );
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressRelease));
+            assert!(app.peek_id.is_some());
+            assert_eq!(app.status_note, None);
+            let _ = app.view();
+
+            // Copy from peek modal and close via Esc (CloseLightbox)
+            let _ = app.update(Message::CopyPeekId);
+            assert_eq!(
+                app.status_note.as_deref(),
+                Some("✓ Copied Subverse Root ID")
+            );
+            let _ = app.update(Message::CloseLightbox);
+            assert_eq!(app.peek_id, None);
+
+            // 3. Drag-off cancel suppresses both copy and long press
+            app.status_note = None;
+            app.copy_toast = None;
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressStart {
+                label: "Stream ID".to_string(),
+                raw_id: "stream_abc123".to_string(),
+                show_portrait: false,
+            }));
+            let canceled_seq = app.id_press_seq;
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressCancel));
+            assert!(app.active_id_press.is_none());
+            let _ = app.update(Message::IdBadgeLongPressFired(canceled_seq));
+            assert_eq!(app.peek_id, None);
+            assert_eq!(app.status_note, None);
+
+            // 4. Right-click opens peek modal immediately and ClosePeekId dismisses it
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::RightClick {
+                label: "Local PeerId".to_string(),
+                raw_id: "12D3KooWR8qM4nP7xT2vL".to_string(),
+                show_portrait: false,
+            }));
+            assert_eq!(
+                app.peek_id,
+                Some(PeekIdState {
+                    label: "Local PeerId".to_string(),
+                    raw_id: "12D3KooWR8qM4nP7xT2vL".to_string(),
+                    show_portrait: false,
+                })
+            );
+            let _ = app.view();
+            let _ = app.update(Message::ClosePeekId);
+            assert_eq!(app.peek_id, None);
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn broker_intro_modal_and_clickable_notification_flow() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_broker_ui_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let _ = app.update(Message::RunWord(r#""room1" join-room"#.to_string()));
+            let room_wid = app
+                .weaves
+                .iter()
+                .find(|w| w.title == "room1" || w.weave_id.contains("room1"))
+                .map(|w| w.weave_id.clone())
+                .unwrap_or_else(|| "room1".to_string());
+
+            // 1. OpenBrokerIntroModal with preselect sets party_a_address cleanly and clears party_b if same
+            let _ = app.update(Message::OpenBrokerIntroModal(Some("addr_alice".to_string())));
+            assert!(app.onboarding.broker_intro.open);
+            assert_eq!(
+                app.onboarding.broker_intro.party_a_address.as_deref(),
+                Some("addr_alice")
+            );
+            let _ = app.update(Message::Onboarding(OnboardingAction::BrokerSelectPartyB(
+                "addr_bob".to_string(),
+            )));
+            assert_eq!(
+                app.onboarding.broker_intro.party_b_address.as_deref(),
+                Some("addr_bob")
+            );
+            let _ = app.update(Message::Onboarding(OnboardingAction::BrokerSelectPartyA(
+                "addr_bob".to_string(),
+            )));
+            assert_eq!(
+                app.onboarding.broker_intro.party_a_address.as_deref(),
+                Some("addr_bob")
+            );
+            assert_eq!(app.onboarding.broker_intro.party_b_address, None);
+            let _ = app.view();
+            let _ = app.update(Message::Onboarding(OnboardingAction::CloseBrokerIntroModal));
+            assert!(!app.onboarding.broker_intro.open);
+
+            // 2. NodeEvent::Notify sets active_notification and OpenNotificationWeave selects + clears
+            let _ = app.update(Message::NodeEvent(NodeEvent::Notify {
+                notification: NotificationPayload {
+                    weave_id: room_wid.clone(),
+                    weave_title: "room1".to_string(),
+                    avatar_glyph: "💬".to_string(),
+                    category: subverse_core::WeaveCategory::Group,
+                    sender_name: Some("Alice".to_string()),
+                    title: "Alice".to_string(),
+                    body: "🔗 Alice wants to introduce you to Carol".to_string(),
+                    urgent: false,
+                    timestamp_ms: 1,
+                },
+            }));
+            assert!(app.active_notification.is_some());
+            let _ = app.view();
+            let _ = app.update(Message::OpenNotificationWeave(room_wid.clone()));
+            assert_eq!(app.active_weave_id.as_deref(), Some(room_wid.as_str()));
+            assert!(app.active_notification.is_none());
+
+            // 3. DismissNotification clears active_notification without navigating
+            let _ = app.update(Message::FocusWorkbench);
+            let _ = app.update(Message::NodeEvent(NodeEvent::Notify {
+                notification: NotificationPayload {
+                    weave_id: room_wid.clone(),
+                    weave_title: "room1".to_string(),
+                    avatar_glyph: "💬".to_string(),
+                    category: subverse_core::WeaveCategory::Group,
+                    sender_name: None,
+                    title: "Notice".to_string(),
+                    body: "Hello".to_string(),
+                    urgent: false,
+                    timestamp_ms: 2,
+                },
+            }));
+            assert!(app.active_notification.is_some());
+            let _ = app.update(Message::DismissNotification);
+            assert!(app.active_notification.is_none());
+
+            // 4. UiAction::OpenWeave navigates to target weave
+            let _ = app.update(Message::UiTreeAction(UiAction::OpenWeave(room_wid.clone())));
+            assert_eq!(app.active_weave_id.as_deref(), Some(room_wid.as_str()));
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

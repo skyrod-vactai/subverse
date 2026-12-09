@@ -284,6 +284,9 @@ pub enum UiKind {
         introducer_name: String,
         subject_address: String,
         subject_display_name: String,
+        note: Option<String>,
+        is_own: bool,
+        subject_weave_id: Option<String>,
         status: String,
     },
     StreamView {
@@ -438,6 +441,7 @@ pub struct WeaveSummary {
     pub weave_id: String,
     pub title: String,
     pub avatar_glyph: String,
+    pub peer_root_address: Option<String>,
     pub has_local_input: bool,
     pub is_anonymous: bool,
     pub provenance: String,
@@ -445,11 +449,27 @@ pub struct WeaveSummary {
     pub source_count: u32,
     pub output_count: u32,
     pub is_running: bool,
+    pub is_paused: bool,
+    pub is_hidden: bool,
+    pub is_deletable: bool,
+    pub battery_id: Option<String>,
     pub category: WeaveCategory,
     pub notify_predicate: String,
     pub notify_inherited: bool,
     pub is_muted: bool,
     pub last_notify_error: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct StarterWeaveInfo {
+    pub battery_id: String,
+    pub weave_id: String,
+    pub title: String,
+    pub icon: String,
+    pub description: String,
+    pub default_enabled: bool,
+    pub installed: bool,
+    pub program_source: String,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -566,13 +586,51 @@ pub enum QrIntroStage {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum IntroPolicy {
+    Off,
+    Ask,
+    Auto,
+}
+
+impl IntroPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IntroPolicy::Off => "off",
+            IntroPolicy::Ask => "ask",
+            IntroPolicy::Auto => "auto",
+        }
+    }
+
+    pub fn from_str_or_bool(raw: Option<&str>, legacy_can_introduce: bool) -> Self {
+        match raw.map(str::trim).unwrap_or("") {
+            s if s.eq_ignore_ascii_case("auto") => IntroPolicy::Auto,
+            s if s.eq_ignore_ascii_case("ask") => IntroPolicy::Ask,
+            s if s.eq_ignore_ascii_case("off") => IntroPolicy::Off,
+            _ => {
+                if legacy_can_introduce {
+                    IntroPolicy::Ask
+                } else {
+                    IntroPolicy::Off
+                }
+            }
+        }
+    }
+
+    pub fn allows_introductions(self) -> bool {
+        !matches!(self, IntroPolicy::Off)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PendingIntroView {
     pub invite_id: String,
     pub introducer_address: String,
+    pub introducer_weave_id: String,
     pub introducer_name: String,
     pub subject_address: String,
     pub subject_display_name: String,
+    pub note: Option<String>,
     pub sent_at_ms: i64,
     pub status: String,
 }
@@ -580,12 +638,15 @@ pub struct PendingIntroView {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ContactProvenance {
     pub address: String,
+    pub weave_id: String,
     pub display_name: String,
     pub local_name: String,
     pub method: String,
+    pub is_self_introduced: bool,
     pub introduced_by_address: Option<String>,
     pub introduced_by_name: Option<String>,
     pub hop_depth: u32,
+    pub intro_policy: IntroPolicy,
     pub can_introduce: bool,
 }
 

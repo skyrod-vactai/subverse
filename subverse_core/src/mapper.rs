@@ -8,7 +8,7 @@ use kcats::types::container::dictionary::{Entry as DictEntry, Executable};
 use kcats::types::container::environment::Environment;
 use kcats::types::container::pipe::db as kcats_db;
 use kcats::types::{Item, Word};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -93,6 +93,21 @@ pub fn is_non_stream_pipe(item: &Item) -> bool {
             | Item::Task(_)
             | Item::Error(_)
     )
+}
+
+/// Returns `true` if `item` is or recursively contains a local/ephemeral non-stream pipe.
+pub fn contains_non_stream_pipe(item: &Item) -> bool {
+    if is_non_stream_pipe(item) {
+        return true;
+    }
+    match item {
+        Item::List(l) => l.iter().any(contains_non_stream_pipe),
+        Item::Program(p) => kcats::types::container::List::derive((**p).clone())
+            .iter()
+            .any(contains_non_stream_pipe),
+        Item::Assoc(a) => a.iter().any(|(_, v)| contains_non_stream_pipe(v)),
+        _ => false,
+    }
 }
 
 /// Extracts ordered `(key, value)` pairs from either an `Item::Assoc` or an association-shaped
@@ -810,7 +825,7 @@ pub fn summarize_stack_item(
     item: &Item,
     handoff_labels: &HashMap<usize, String>,
 ) -> StackPill {
-    let can_send_to_weave = !is_non_stream_pipe(item);
+    let can_send_to_weave = !contains_non_stream_pipe(item);
     let is_container = is_put_target(item);
 
     let (type_name, summary, is_append_only) = match item {
@@ -1065,6 +1080,7 @@ pub struct ArenaBuilder<'a> {
     pub handoff_labels: &'a HashMap<usize, String>,
     pub local_identities: &'a [String],
     pub author_names: &'a HashMap<String, String>,
+    pub known_contact_addrs: &'a HashSet<String>,
     pub intro_statuses: &'a HashMap<String, String>,
     pub relation_counts: &'a HashMap<String, (u32, u32)>,
     pub shallow_drilldown: bool,
@@ -1219,7 +1235,7 @@ impl<'a> ArenaBuilder<'a> {
         let id = self.nodes.len() as u32;
         // Never clone local/ephemeral pipes (especially `Item::Task`) into `handle_registry`,
         // so dropping a Task pill off the stack drops its sole `Arc` and halts it immediately!
-        let safe_raw = raw_item.filter(|it| !is_non_stream_pipe(it));
+        let safe_raw = raw_item.filter(|it| !contains_non_stream_pipe(it));
         let (handle, on_stack, sealed_in_tos, item_id, responds_to, response_count, cited_by_count) =
             if let Some(it) = safe_raw {
                 let h = format!("h_{}", *self.next_handle_seq);
@@ -2374,7 +2390,7 @@ impl<'a> ArenaBuilder<'a> {
                     Some(raw_item),
                 );
             }
-            "introductioninvite" => {
+            "introductioninvite" | "introinvite" => {
                 let invite_id = entries
                     .get("invite_id")
                     .or_else(|| entries.get("id"))
@@ -2384,9 +2400,19 @@ impl<'a> ArenaBuilder<'a> {
                     .get("introducer_address")
                     .and_then(item_as_str)
                     .unwrap_or_default();
-                let introducer_name = entries
-                    .get("introducer_name")
-                    .and_then(item_as_str)
+                let is_own = !introducer_address.is_empty()
+                    && self.local_identities.contains(&introducer_address);
+                let introducer_name = self
+                    .author_names
+                    .get(&introducer_address)
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        entries
+                            .get("introducer_name")
+                            .and_then(item_as_str)
+                            .filter(|s| !s.trim().is_empty())
+                    })
                     .unwrap_or_else(|| "Contact".to_string());
                 let subj_entries = entries.get("subject").and_then(extract_assoc_entries);
                 let subject_address = entries
@@ -2414,12 +2440,42 @@ impl<'a> ArenaBuilder<'a> {
                             &subject_address[..8.min(subject_address.len())]
                         )
                     });
-                let status = self
-                    .intro_statuses
-                    .get(&invite_id)
-                    .cloned()
-                    .or_else(|| entries.get("status").and_then(item_as_str))
-                    .unwrap_or_else(|| "pending".to_string());
+                let note = entries
+                    .get("note")
+                    .and_then(item_as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let is_known_contact =
+                    !subject_address.is_empty() && self.known_contact_addrs.contains(&subject_address);
+                let status = if is_own {
+                    "sent".to_string()
+                } else if let Some(st) = self.intro_statuses.get(&invite_id) {
+                    if st == "pending" && is_known_contact {
+                        "already_contact".to_string()
+                    } else {
+                        st.clone()
+                    }
+                } else if is_known_contact {
+                    "already_contact".to_string()
+                } else {
+                    entries
+                        .get("status")
+                        .and_then(item_as_str)
+                        .unwrap_or_else(|| "pending".to_string())
+                };
+                let subject_weave_id = if !subject_address.is_empty()
+                    && (is_known_contact
+                        || matches!(
+                            status.as_str(),
+                            "accepted" | "auto_accepted" | "already_contact"
+                        )) {
+                    Some(format!(
+                        "peer:{}",
+                        &subject_address[..16.min(subject_address.len())]
+                    ))
+                } else {
+                    None
+                };
                 return self.alloc(
                     UiKind::IntroInvite {
                         invite_id,
@@ -2427,6 +2483,9 @@ impl<'a> ArenaBuilder<'a> {
                         introducer_name,
                         subject_address,
                         subject_display_name,
+                        note,
+                        is_own,
+                        subject_weave_id,
                         status,
                     },
                     Some(raw_item),

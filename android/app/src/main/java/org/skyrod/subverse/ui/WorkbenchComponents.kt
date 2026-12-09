@@ -219,6 +219,11 @@ fun PersonaBadgeButton(
                             .size(24.dp)
                             .clip(CircleShape)
                     )
+                } else if (!identity?.address.isNullOrBlank()) {
+                    VisualHashAvatar(
+                        rootId = identity!!.address,
+                        size = 24.dp
+                    )
                 } else {
                     Box(
                         modifier = Modifier

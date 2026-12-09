@@ -675,6 +675,13 @@ fun MarkdownDocumentCard(
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                     )
                 }
+                if (doc.authorId.isNotBlank() && doc.authorId != "anon") {
+                    VisualHashBadge(
+                        rootId = doc.authorId,
+                        label = "${doc.authorName.ifBlank { "Author" }} Root ID",
+                        size = 18.dp
+                    )
+                }
                 if (meta.isNotEmpty()) {
                     Text(
                         text = meta,

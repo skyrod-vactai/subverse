@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use subverse_core::{
-    HeadlessNodeConfig, HostNetworkState, HostPowerState, NodeEvent, PlatformHost, QrIntroStage,
-    SubverseNode,
+    HeadlessNodeConfig, HostNetworkState, HostPowerState, IntroPolicy, NodeEvent, PlatformHost,
+    QrIntroStage, SubverseNode,
 };
 
 #[derive(Parser, Debug)]
@@ -442,7 +442,11 @@ fn spawn_auto_accept_worker(
                         ..
                     } = node.qr_intro_status()
                     {
-                        let _ = node.confirm_qr_introduction(session_id, peer_display_name, false);
+                        let _ = node.confirm_qr_introduction(
+                            session_id,
+                            peer_display_name,
+                            IntroPolicy::Off,
+                        );
                         if keep_qr_ready {
                             let _ = node.start_qr_introduction();
                         }
@@ -452,7 +456,7 @@ fn spawn_auto_accept_worker(
                     let _ = node.accept_introduction(
                         pending.invite_id,
                         pending.subject_display_name,
-                        false,
+                        IntroPolicy::Off,
                     );
                 }
             }

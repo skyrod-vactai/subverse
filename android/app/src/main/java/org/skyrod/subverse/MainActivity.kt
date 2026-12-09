@@ -112,10 +112,12 @@ import org.skyrod.subverse.ffi.DeviceDelegationInfo
 import org.skyrod.subverse.ffi.HistoryEntry
 import org.skyrod.subverse.ffi.HostNetworkState
 import org.skyrod.subverse.ffi.ItemRelationsView
+import org.skyrod.subverse.ffi.IntroPolicy
 import org.skyrod.subverse.ffi.OnboardingStage
 import org.skyrod.subverse.ffi.OnboardingStatus
 import org.skyrod.subverse.ffi.PairDeviceStage
 import org.skyrod.subverse.ffi.PeerMeshStatus
+import org.skyrod.subverse.ffi.PendingIntroView
 import org.skyrod.subverse.ffi.PublicIdentity
 import org.skyrod.subverse.ffi.QrIntroStage
 import org.skyrod.subverse.ffi.ResponseTargetOption
@@ -127,9 +129,12 @@ import org.skyrod.subverse.ffi.UiTree
 import org.skyrod.subverse.ffi.WeaveItem
 import org.skyrod.subverse.ffi.WeaveSummary
 import org.skyrod.subverse.ui.DocumentReaderDialog
+import org.skyrod.subverse.ui.CopyIdChip
 import org.skyrod.subverse.ui.GettingStartedScreen
 import org.skyrod.subverse.ui.ImageLightboxDialog
 import org.skyrod.subverse.ui.ItemRelationsDialog
+import org.skyrod.subverse.ui.IntroPolicySelector
+import org.skyrod.subverse.ui.IntroduceContactsSheet
 import org.skyrod.subverse.ui.LinkNewDeviceSheet
 import org.skyrod.subverse.ui.MarkdownDocComposerDialog
 import org.skyrod.subverse.ui.OnlineIntroConfirmDialog
@@ -141,6 +146,7 @@ import org.skyrod.subverse.ui.StackWorkbenchDock
 import org.skyrod.subverse.ui.TypeIconBadge
 import org.skyrod.subverse.ui.UiRenderCallbacks
 import org.skyrod.subverse.ui.UiTreeView
+import org.skyrod.subverse.ui.VisualHashBadge
 import org.skyrod.subverse.ui.UpgradeDelegationDialog
 import org.skyrod.subverse.ui.rememberDecodedBitmap
 
@@ -416,12 +422,16 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             }
         }
     }
+    var showIntroduceContactsSheet by remember { mutableStateOf(false) }
+    var introInitialPartyA by remember { mutableStateOf<String?>(null) }
     var onboardingStatus by remember { mutableStateOf(node.onboardingStatus()) }
     var publicIdentity by remember { mutableStateOf(node.publicIdentity()) }
     var qrIntroStatus by remember { mutableStateOf(node.qrIntroStatus()) }
     var pairStage by remember { mutableStateOf(node.devicePairStatus()) }
     var delegationInfo by remember { mutableStateOf(node.deviceDelegationInfo()) }
     var activeProvenance by remember { mutableStateOf<ContactProvenance?>(null) }
+    var pendingIntros by remember { mutableStateOf<List<PendingIntroView>>(emptyList()) }
+    var trustedContacts by remember { mutableStateOf<List<ContactProvenance>>(emptyList()) }
     var shippingAddress by remember { mutableStateOf("") }
     var peerMesh by remember {
         mutableStateOf(
@@ -539,7 +549,9 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 val tid = rm.view.targetId
                 node.inspectItemByHandleOrId(tid) to node.inspectItemRelations(tid)
             }
-            RefreshSnapshot(weaveList, items, pills, safeSlot, tree, words, hist, addr, mesh, onb, pubId, qrSt, pairSt, delInfo, prov, openDoc, openRel)
+            val pending = node.pendingIntroductions()
+            val trusted = node.trustedContacts()
+            RefreshSnapshot(weaveList, items, pills, safeSlot, tree, words, hist, addr, mesh, onb, pubId, qrSt, pairSt, delInfo, prov, openDoc, openRel, pending, trusted)
         }
         weaves = snapshot.weaves
         weaveItems = snapshot.items
@@ -565,6 +577,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         snapshot.openRelRefresh?.let { (t, rel) ->
             relationsModalState = relationsModalState?.copy(targetTree = t, view = rel)
         }
+        pendingIntros = snapshot.pendingIntros
+        trustedContacts = snapshot.trustedContacts
     }
 
     if (onboardingStatus.stage !is OnboardingStage.Ready) {
@@ -873,12 +887,18 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 pendingSaveFile = null
                 errorBanner = "No document provider available to save '$filename'."
             }
+        },
+        onOpenWeave = { targetWid ->
+            showContactInfo = false
+            errorBanner = null
+            activeWeaveId = targetWid
         }
     )
 
     if (activeWeaveId == null) {
         WeavesScreen(
             weaves = weaves,
+            pendingIntros = pendingIntros,
             identity = publicIdentity,
             netState = netState,
             peerCount = peerMesh.connectedPeers.size,
@@ -918,10 +938,19 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
                                 IconButton(onClick = { activeWeaveId = null }) {
                                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Weaves")
+                                }
+                                val peerRoot = currentSummary?.peerRootAddress?.takeIf { it.isNotBlank() }
+                                if (peerRoot != null) {
+                                    VisualHashBadge(
+                                        rootId = peerRoot,
+                                        label = "${currentSummary?.title ?: "Contact"} Root ID",
+                                        size = 34.dp
+                                    )
                                 }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -931,13 +960,15 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         .clickable { showContactInfo = !showContactInfo }
                                         .padding(horizontal = 6.dp, vertical = 4.dp)
                                 ) {
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.secondaryContainer,
-                                        modifier = Modifier.size(32.dp)
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Text(text = currentSummary?.avatarGlyph ?: "💬")
+                                    if (peerRoot == null) {
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = MaterialTheme.colorScheme.secondaryContainer,
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Text(text = currentSummary?.avatarGlyph ?: "💬")
+                                            }
                                         }
                                     }
                                     Text(
@@ -1026,53 +1057,78 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         .padding(horizontal = 16.dp, vertical = 10.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
+                                    val contactRoot = summary?.peerRootAddress?.takeIf { it.isNotBlank() }
+                                        ?: activeProvenance?.address?.takeIf { it.isNotBlank() }
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(
-                                            text = summary?.provenance ?: "",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            modifier = Modifier.weight(1f)
-                                        )
+                                        if (contactRoot != null) {
+                                            VisualHashBadge(
+                                                rootId = contactRoot,
+                                                label = "${summary?.title ?: "Contact"} Root ID",
+                                                size = 40.dp
+                                            )
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = summary?.provenance ?: "",
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                            if (contactRoot != null) {
+                                                Text(
+                                                    text = "Tap badge to copy · Long-press to inspect ID",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
                                         TextButton(onClick = { showContactInfo = false }) {
                                             Text("Close")
                                         }
                                     }
 
                                     activeProvenance?.let { prov ->
-                                        val viaLabel = when (prov.introducedByName) {
-                                            "You (in person)" -> "🤝 Introduced in person (QR)"
-                                            null -> "🤝 Trusted Contact"
-                                            else -> "🔗 Introduced by ${prov.introducedByName}"
+                                        val viaLabel = when {
+                                            prov.isSelfIntroduced -> "🤝 Self-introduced"
+                                            prov.introducedByName != null -> "🔗 Introduced by ${prov.introducedByName}"
+                                            else -> "🤝 Trusted Contact"
                                         }
-                                        Row(
+                                        Column(
                                             modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                                Text(
-                                                    text = viaLabel,
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = MaterialTheme.colorScheme.primary
-                                                )
-                                                Text(
-                                                    text = "Allow ${prov.localName} to introduce me to others",
-                                                    style = MaterialTheme.typography.bodySmall
-                                                )
-                                            }
-                                            Switch(
-                                                checked = prov.canIntroduce,
-                                                onCheckedChange = { allowed ->
+                                            Text(
+                                                text = viaLabel,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            Text(
+                                                text = "Allow ${prov.localName} to introduce me to others",
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                            IntroPolicySelector(
+                                                policy = prov.introPolicy,
+                                                compact = true,
+                                                onPolicyChange = { policy ->
                                                     scope.launch(Dispatchers.IO) {
-                                                        node.updateContactTrust(cidNonNull, "", allowed)
+                                                        node.updateContactTrust(cidNonNull, "", policy)
                                                         withContext(Dispatchers.Main) { refreshTick++ }
                                                     }
                                                 }
                                             )
+                                            OutlinedButton(
+                                                onClick = {
+                                                    introInitialPartyA = prov.address
+                                                    showContactInfo = false
+                                                    showIntroduceContactsSheet = true
+                                                },
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text("🔗 Introduce ${prov.localName} to…")
+                                            }
                                         }
                                     }
 
@@ -1618,11 +1674,30 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         }
                     }
                     HorizontalDivider()
-                    Text(
-                        text = "Local PeerId: ${peerMesh.peerId.ifBlank { "initializing…" }}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Local Mesh Peer",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (peerMesh.peerId.isBlank()) {
+                            Text(
+                                text = "initializing…",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        } else {
+                            CopyIdChip(
+                                rawId = peerMesh.peerId,
+                                label = "Local PeerId",
+                                chipText = "📋 Copy PeerId"
+                            )
+                        }
+                    }
                     Text(
                         text = "Role: ${peerMesh.relayRole} · NAT: ${peerMesh.natStatus} · Known: ${peerMesh.knownPeerCount}",
                         style = MaterialTheme.typography.labelSmall,
@@ -1744,34 +1819,37 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             .size(64.dp)
                             .clip(CircleShape)
                     )
-                } else {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(64.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(
-                                text = publicIdentity.initials.ifBlank { "SV" },
-                                color = MaterialTheme.colorScheme.onPrimary,
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
+                        VisualHashBadge(
+                            rootId = publicIdentity.address,
+                            label = "Subverse Root ID",
+                            size = 32.dp
+                        )
+                        Text(
+                            text = publicIdentity.displayName,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
+                } else {
+                    VisualHashBadge(
+                        rootId = publicIdentity.address,
+                        label = "Subverse Root ID",
+                        size = 64.dp
+                    )
+                    Text(
+                        text = publicIdentity.displayName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
                 Text(
-                    text = publicIdentity.displayName,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = publicIdentity.address,
+                    text = "Tap badge to copy · Long-press to inspect ID",
                     style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 if (delegationInfo.canUpgradeToDirect) {
                     OutlinedButton(
@@ -1809,6 +1887,16 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("🤝 Introduce (Show / Scan QR)")
+                }
+                OutlinedButton(
+                    onClick = {
+                        introInitialPartyA = null
+                        showPersonaSheet = false
+                        showIntroduceContactsSheet = true
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("🔗 Introduce Contacts")
                 }
                 OutlinedButton(
                     onClick = {
@@ -1922,11 +2010,11 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         OnlineIntroConfirmDialog(
             invite = invite,
             onDismiss = { pendingOnlineInvite = null },
-            onConfirm = { localName, canIntroduce ->
+            onConfirm = { localName, introPolicy ->
                 val invId = invite.inviteId
                 pendingOnlineInvite = null
                 scope.launch(Dispatchers.IO) {
-                    val out = node.acceptIntroduction(invId, localName, canIntroduce)
+                    val out = node.acceptIntroduction(invId, localName, introPolicy)
                     withContext(Dispatchers.Main) {
                         if (!out.ok) errorBanner = out.errorMessage
                         refreshTick++
@@ -2050,6 +2138,19 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         )
     }
 
+    if (showIntroduceContactsSheet) {
+        IntroduceContactsSheet(
+            node = node,
+            contacts = trustedContacts,
+            initialPartyAAddress = introInitialPartyA,
+            onDismiss = { showIntroduceContactsSheet = false },
+            onSent = {
+                showIntroduceContactsSheet = false
+                refreshTick++
+            }
+        )
+    }
+
     if (showHistorySheet) {
         ModalBottomSheet(onDismissRequest = { showHistorySheet = false }) {
             Column(
@@ -2124,12 +2225,15 @@ private data class RefreshSnapshot(
     val delegationInfo: DeviceDelegationInfo,
     val provenance: ContactProvenance?,
     val openDocRefresh: Pair<UiTree?, ItemRelationsView>? = null,
-    val openRelRefresh: Pair<UiTree?, ItemRelationsView>? = null
+    val openRelRefresh: Pair<UiTree?, ItemRelationsView>? = null,
+    val pendingIntros: List<PendingIntroView>,
+    val trustedContacts: List<ContactProvenance>
 )
 
 @Composable
 private fun WeavesScreen(
     weaves: List<WeaveSummary>,
+    pendingIntros: List<PendingIntroView>,
     identity: PublicIdentity,
     netState: HostNetworkState,
     peerCount: Int,
@@ -2175,13 +2279,23 @@ private fun WeavesScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        modifier = Modifier.size(44.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(w.avatarGlyph, style = MaterialTheme.typography.titleMedium)
+                    val peerRoot = w.peerRootAddress?.takeIf { it.isNotBlank() }
+                    if (peerRoot != null) {
+                        VisualHashBadge(
+                            rootId = peerRoot,
+                            label = "${w.title} Root ID",
+                            size = 44.dp,
+                            onClickOverride = { onOpenWeave(w.weaveId) }
+                        )
+                    } else {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(w.avatarGlyph, style = MaterialTheme.typography.titleMedium)
+                            }
                         }
                     }
                     Column(modifier = Modifier.weight(1f)) {
@@ -2211,6 +2325,21 @@ private fun WeavesScreen(
                                         !w.notifyInherited -> Text(
                                             text = "⚡",
                                             style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                }
+                                val pendingCount = pendingIntros.count { it.introducerWeaveId == w.weaveId }
+                                if (pendingCount > 0) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.primaryContainer
+                                    ) {
+                                        Text(
+                                            text = "🔗 $pendingCount",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                         )
                                     }
                                 }

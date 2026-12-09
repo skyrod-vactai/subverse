@@ -2,6 +2,7 @@ use crate::theme::{
     card_box, chip_box, hue_to_color, message_bubble_box, primary_button, subtle_button,
     txt as text, with_tooltip, Palette, EMOJI_FONT,
 };
+use crate::visual_hash::{copy_id_chip, visual_hash_badge, IdBadgeAction};
 use iced::font::{Style as FontStyle, Weight as FontWeight};
 use iced::mouse;
 use iced::widget::text::LineHeight;
@@ -145,8 +146,10 @@ pub enum UiAction {
         introducer_name: String,
         subject_address: String,
         subject_display_name: String,
+        note: Option<String>,
     },
     IgnoreIntro(String),
+    OpenWeave(String),
     OpenDocumentReader {
         item_handle: Option<String>,
         doc_id: String,
@@ -183,6 +186,7 @@ pub enum UiAction {
     },
     CopyExternalUrl(String),
     CopyCodeBlock(String),
+    IdBadge(IdBadgeAction),
 }
 
 pub fn render_ui_tree<'a>(tree: &'a UiTree, ctx: &UiRenderCtx<'a>) -> Element<'a, UiAction> {
@@ -640,7 +644,7 @@ fn render_ui_node<'a>(
             stream_id: _,
             title,
             summary,
-            author_id: _,
+            author_id,
             author_name,
             published_at_ms: _,
             published_at_display,
@@ -679,18 +683,45 @@ fn render_ui_node<'a>(
                 )
                 .padding([2, 7])
                 .style(chip_box(dark, 6.0)),
-                text(meta_line).size(11).color(p.text_muted),
-                horizontal_space(),
-                button(text(if ctx.expand_documents_inline { "📖 Reader" } else { "📖 Read" }).size(11))
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if !author_id.is_empty() && author_id != "anon" {
+                let lbl = format!(
+                    "{} Root ID",
+                    if author_name.is_empty() {
+                        "Author"
+                    } else {
+                        author_name.as_str()
+                    }
+                );
+                top_bar = top_bar.push(visual_hash_badge(
+                    author_id,
+                    &lbl,
+                    18.0,
+                    dark,
+                    UiAction::IdBadge,
+                ));
+            }
+            top_bar = top_bar
+                .push(text(meta_line).size(11).color(p.text_muted))
+                .push(horizontal_space())
+                .push(
+                    button(
+                        text(if ctx.expand_documents_inline {
+                            "📖 Reader"
+                        } else {
+                            "📖 Read"
+                        })
+                        .size(11),
+                    )
                     .padding([3, 9])
                     .style(subtle_button(dark, !ctx.expand_documents_inline, 6.0))
                     .on_press(UiAction::OpenDocumentReader {
                         item_handle: node.item_handle.clone(),
                         doc_id: doc_id.clone(),
                     }),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
+                );
 
             if let Some(ref h) = node.item_handle {
                 top_bar = top_bar.push(plus_stack_button(
@@ -951,11 +982,12 @@ fn render_ui_node<'a>(
         }
 
         UiKind::Message {
+            author_id,
             author_name,
             is_own,
+            sent_at_ms: _,
             sent_at_display,
             content_node,
-            ..
         } => {
             let inner_node_opt = tree.nodes.get(*content_node as usize);
             let inner = inner_node_opt
@@ -1022,9 +1054,27 @@ fn render_ui_node<'a>(
                     .align_x(Alignment::End)
                     .into()
             } else {
+                let has_author_badge = !author_id.is_empty() && author_id != "anon";
                 let mut msg_col = column![].spacing(3).align_x(Alignment::Start);
-                if !author_name.is_empty() || !sent_at_display.is_empty() {
+                if has_author_badge || !author_name.is_empty() || !sent_at_display.is_empty() {
                     let mut meta_row = row![].spacing(6).align_y(Alignment::Center);
+                    if has_author_badge {
+                        let lbl = format!(
+                            "{} Root ID",
+                            if author_name.is_empty() {
+                                "Author"
+                            } else {
+                                author_name.as_str()
+                            }
+                        );
+                        meta_row = meta_row.push(visual_hash_badge(
+                            author_id,
+                            &lbl,
+                            18.0,
+                            dark,
+                            UiAction::IdBadge,
+                        ));
+                    }
                     if !author_name.is_empty() {
                         meta_row =
                             meta_row.push(text(author_name.as_str()).size(11).color(p.accent));
@@ -1074,21 +1124,9 @@ fn render_ui_node<'a>(
             substreams,
             truncated_count,
         } => {
-            let short_id = if stream_id.len() > 14 {
-                format!("{}…", &stream_id[..14])
-            } else {
-                stream_id.clone()
-            };
             let total_items = substreams.len() as u32 + *truncated_count;
             let mut header = row![
-                column![
-                    text(format!("🌊 {title}")).size(14).color(p.text_primary),
-                    text(format!("id: {short_id}"))
-                        .size(11)
-                        .font(Font::MONOSPACE)
-                        .color(p.text_muted),
-                ]
-                .spacing(2),
+                text(format!("🌊 {title}")).size(14).color(p.text_primary),
                 horizontal_space(),
                 text(format!(
                     "Append-only · {} items · {}",
@@ -1100,6 +1138,16 @@ fn render_ui_node<'a>(
             ]
             .spacing(8)
             .align_y(Alignment::Center);
+
+            if !stream_id.is_empty() {
+                header = header.push(copy_id_chip(
+                    stream_id,
+                    "Stream ID",
+                    "📋 ID",
+                    dark,
+                    UiAction::IdBadge,
+                ));
+            }
 
             if let Some(ref h) = node.item_handle {
                 header = header.push(plus_stack_button(
@@ -1225,43 +1273,69 @@ fn render_ui_node<'a>(
             introducer_name,
             subject_address,
             subject_display_name,
+            note,
+            is_own,
+            subject_weave_id,
             status,
             ..
         } => {
-            let short_subj = if subject_address.len() > 14 {
-                format!("{}…", &subject_address[..14])
+            let is_pending = status == "pending" && !*is_own;
+            let headline = if *is_own {
+                format!("🔗 You introduced this contact to {subject_display_name}")
             } else {
-                subject_address.clone()
+                match status.as_str() {
+                    "auto_accepted" => {
+                        format!("⚡ {introducer_name} introduced you to {subject_display_name}")
+                    }
+                    "already_contact" => {
+                        format!("🔗 {introducer_name} introduced you to {subject_display_name}")
+                    }
+                    _ => {
+                        format!("🔗 {introducer_name} wants to introduce you to {subject_display_name}")
+                    }
+                }
             };
-            let is_pending = status == "pending";
             let status_badge = match status.as_str() {
+                "sent" => ("Sent", p.text_muted),
                 "accepted" => ("✓ Accepted", p.ok),
+                "auto_accepted" => ("⚡ Auto-added", p.ok),
+                "already_contact" => ("Already a Contact", p.text_muted),
                 "ignored" => ("Ignored", p.text_muted),
                 _ => ("Pending", p.accent),
             };
             let mut col = column![
                 row![
-                    text(format!(
-                        "🔗 {} wants to introduce you to {}",
-                        introducer_name, subject_display_name
-                    ))
-                    .size(14)
-                    .color(p.text_primary),
+                    visual_hash_badge(
+                        subject_address,
+                        "Subject Root ID",
+                        34.0,
+                        dark,
+                        UiAction::IdBadge
+                    ),
+                    text(headline).size(14).color(p.text_primary),
                     horizontal_space(),
                     text(status_badge.0).size(12).color(status_badge.1),
                 ]
+                .spacing(10)
                 .align_y(Alignment::Center),
-                text(format!("Subverse ID: {short_subj}"))
-                    .size(11)
-                    .font(Font::MONOSPACE)
-                    .color(p.text_muted),
             ]
             .spacing(6);
+
+            if let Some(ref note_str) = note {
+                if !note_str.trim().is_empty() {
+                    col = col.push(
+                        container(text(format!("\"{note_str}\"")).size(12).color(p.text_muted))
+                            .padding([5, 9])
+                            .width(Length::Fill)
+                            .style(chip_box(dark, 6.0)),
+                    );
+                }
+            }
 
             if is_pending {
                 col = col.push(
                     row![
-                        button(text("Accept Introduction…").size(12))
+                        button(text("Add Contact…").size(12))
                             .padding([5, 12])
                             .style(primary_button(dark, 7.0))
                             .on_press(UiAction::OpenIntroAcceptModal {
@@ -1269,6 +1343,7 @@ fn render_ui_node<'a>(
                                 introducer_name: introducer_name.clone(),
                                 subject_address: subject_address.clone(),
                                 subject_display_name: subject_display_name.clone(),
+                                note: note.clone(),
                             }),
                         button(text("Ignore").size(12))
                             .padding([5, 12])
@@ -1278,6 +1353,22 @@ fn render_ui_node<'a>(
                     .spacing(8)
                     .align_y(Alignment::Center),
                 );
+            } else if matches!(
+                status.as_str(),
+                "accepted" | "auto_accepted" | "already_contact" | "sent"
+            ) {
+                if let Some(ref wid) = subject_weave_id {
+                    col = col.push(
+                        row![
+                            horizontal_space(),
+                            button(text("Open Weave →").size(12))
+                                .padding([5, 12])
+                                .style(subtle_button(dark, false, 7.0))
+                                .on_press(UiAction::OpenWeave(wid.clone())),
+                        ]
+                        .align_y(Alignment::Center),
+                    );
+                }
             }
 
             container(col)
