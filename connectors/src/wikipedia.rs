@@ -210,11 +210,9 @@ pub fn percent_decode_lossy(s: &str) -> String {
 }
 
 fn strip_ascii_ci_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
 }
 
 /// Normalizes a Wikipedia article title or `subverse:wiki:...` URI into canonical
@@ -297,19 +295,24 @@ pub fn encode_wiki_link_target(target: &str) -> String {
     }
 
     let mut encoded = String::with_capacity(norm_base.len() + 8);
-    for &b in norm_base.as_bytes() {
-        if b <= 0x20
-            || matches!(
-                b,
-                b'%' | b'(' | b')' | b'[' | b']' | b'"' | b'<' | b'>' | b'#' | b'\\'
-            )
-        {
-            encoded.push('%');
-            let hex_digits = b"0123456789ABCDEF";
-            encoded.push(hex_digits[(b >> 4) as usize] as char);
-            encoded.push(hex_digits[(b & 0x0F) as usize] as char);
+    let hex_digits = b"0123456789ABCDEF";
+    for ch in norm_base.chars() {
+        if ch.is_ascii() {
+            let b = ch as u8;
+            if b <= 0x20
+                || matches!(
+                    b,
+                    b'%' | b'(' | b')' | b'[' | b']' | b'"' | b'<' | b'>' | b'#' | b'\\'
+                )
+            {
+                encoded.push('%');
+                encoded.push(hex_digits[(b >> 4) as usize] as char);
+                encoded.push(hex_digits[(b & 0x0F) as usize] as char);
+            } else {
+                encoded.push(ch);
+            }
         } else {
-            encoded.push(b as char);
+            encoded.push(ch);
         }
     }
 
@@ -353,7 +356,11 @@ pub enum ConvertedPage {
 
 pub fn parse_redirect_target(wikitext: &str) -> Option<String> {
     let trimmed = wikitext.trim_start();
-    if trimmed.len() < 12 || !trimmed[..9].eq_ignore_ascii_case("#redirect") {
+    if trimmed.len() < 12
+        || !trimmed
+            .get(..9)
+            .is_some_and(|head| head.eq_ignore_ascii_case("#redirect"))
+    {
         return None;
     }
     let rest = &trimmed[9..];
@@ -381,7 +388,10 @@ fn find_ascii_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
     let mut i = from;
     while i + nb.len() <= hb.len() {
         let b = hb[i];
-        if (b == first_l || b == first_u) && haystack[i..i + nb.len()].eq_ignore_ascii_case(needle)
+        if (b == first_l || b == first_u)
+            && haystack
+                .get(i..i + nb.len())
+                .is_some_and(|win| win.eq_ignore_ascii_case(needle))
         {
             return Some(i);
         }
@@ -420,7 +430,10 @@ fn decode_html_entities(s: &str) -> String {
         let amp = i + rel;
         out.push_str(&s[i..amp]);
         let tail = &s[amp + 1..];
-        let max_len = tail.len().min(12);
+        let mut max_len = tail.len().min(12);
+        while max_len > 0 && !tail.is_char_boundary(max_len) {
+            max_len -= 1;
+        }
         if let Some(semi) = tail[..max_len].find(';') {
             let ent = &tail[..semi];
             let decoded_char: Option<&str> = match ent {
@@ -1066,6 +1079,9 @@ fn strip_wiki_tables(input: &str) -> String {
                 j += 1;
             }
             out.push('\n');
+            if depth > 0 {
+                break;
+            }
             i = j;
         } else {
             let next = input[i..].find("{|").map(|o| i + o).unwrap_or(bytes.len());
@@ -1989,9 +2005,16 @@ fn write_exact_spill(
         ),
     };
 
-    let norm_b = &norm.as_bytes()[..norm.len().min(u16::MAX as usize)];
-    let tit_b = &title_or_target.as_bytes()[..title_or_target.len().min(u16::MAX as usize)];
-    let sum_b = &summary.as_bytes()[..summary.len().min(u16::MAX as usize)];
+    fn cap_utf8(s: &str) -> &[u8] {
+        let mut end = s.len().min(u16::MAX as usize);
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        &s.as_bytes()[..end]
+    }
+    let norm_b = cap_utf8(norm);
+    let tit_b = cap_utf8(title_or_target);
+    let sum_b = cap_utf8(summary);
 
     let mut hdr = Vec::with_capacity(64 + norm_b.len() + tit_b.len() + sum_b.len());
     hdr.push(SPILL_MAGIC);
@@ -2573,13 +2596,22 @@ pub fn prepare_wikipedia_dataset(cfg: &WikipediaConfig) -> Result<Item, String> 
     }
 
     drop(batch_rx);
-    let _ = producer_handle.join();
+    let join_res = producer_handle.join();
     if let Ok(g) = producer_res.lock() {
         if let Err(ref e) = *g {
             if cfg.limit.is_none() || total_pages == 0 {
+                let _ = fs::remove_dir_all(&work_dir);
                 return Err(e.clone());
             }
         }
+    }
+    if join_res.is_err() {
+        let _ = fs::remove_dir_all(&work_dir);
+        return Err("wikipedia producer worker thread panicked during XML extraction".to_string());
+    }
+    if total_pages == 0 && cfg.limit.is_none() {
+        let _ = fs::remove_dir_all(&work_dir);
+        return Err("wikipedia-prepare extracted 0 pages from dump".to_string());
     }
 
     for w in &mut exact_spills {
@@ -3000,5 +3032,48 @@ He developed [[General relativity]] and [[Rust (programming language)|Rust]] con
         }
         assert!(count >= 4, "expected bucket + prefix descriptor records, got {count}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf8_multibyte_boundaries_in_titles_redirects_tags_entities_and_unclosed_tables() {
+        // Multi-byte UTF-8 chars straddling byte indices 5, 9, and 12
+        for title in [
+            "Chloé",
+            "Évariste Galois",
+            "Subv–test title",
+            "Alphabétí–test",
+            "–leading dash",
+            "Wikí–page",
+        ] {
+            let norm = normalize_wiki_title(title);
+            assert!(!norm.is_empty(), "title {title:?} failed to normalize");
+            let encoded = encode_wiki_link_target(title);
+            assert!(
+                normalize_wiki_title(&encoded) == norm,
+                "round-trip mismatch for {title:?}: {encoded}"
+            );
+        }
+
+        // `#redirect` check against multi-byte UTF-8 around byte index 9
+        assert_eq!(parse_redirect_target("Plain–article without redirect"), None);
+        assert_eq!(
+            parse_redirect_target("#REDIREcT [[Évariste Galois–math]]"),
+            Some("Évariste Galois–math".to_string())
+        );
+
+        // `<ref>`, HTML entity tails with multi-byte chars around byte 12, and unclosed `{|` table ending in `'–'`
+        let pathological = "A\u{2013}B <ref>note with \u{2013} inside</ref> &notanent\u{00ed}ty! {| class=\"wikitable\"\n|cell \u{2013}";
+        let conv = convert_wiki_page("Alphabétí–test", None, pathological)
+            .expect("pathological UTF-8 page should convert cleanly without panic");
+        match conv {
+            ConvertedPage::Article {
+                title, markdown, ..
+            } => {
+                assert_eq!(title, "Alphabétí–test");
+                assert!(markdown.contains("A–B"));
+                assert!(!markdown.contains("wikitable"));
+            }
+            other => panic!("expected Article, got {other:?}"),
+        }
     }
 }
