@@ -1427,7 +1427,12 @@ fn format_wiki_lines(text: &str) -> String {
             }
         }
         // Lists `*` / `#`, quotes `:`, definition lists `; term : def`
-        if trimmed.starts_with('*') && !trimmed.starts_with("**") {
+        if trimmed.starts_with('*')
+            && !trimmed.starts_with("**")
+            && !trimmed.starts_with("*Main article:")
+            && !trimmed.starts_with("*See also:")
+            && !trimmed.starts_with("*Not to be confused")
+        {
             let body = convert_wiki_quotes(trimmed[1..].trim_start());
             if !body.is_empty() {
                 lines_out.push(format!("- {body}"));
@@ -1951,12 +1956,28 @@ fn parse_pages_from_reader<R: Read>(
             }
             Ok(Event::GeneralRef(ref r)) => {
                 if field != 0 {
-                    if let Ok(txt) = r.xml10_content() {
-                        match field {
-                            1 => cur_title.push_str(&txt),
-                            2 => cur_ns.push_str(&txt),
-                            3 => cur_text.push_str(&txt),
-                            _ => {}
+                    let target = match field {
+                        1 => Some(&mut cur_title),
+                        2 => Some(&mut cur_ns),
+                        3 => Some(&mut cur_text),
+                        _ => None,
+                    };
+                    if let Some(dst) = target {
+                        if let Ok(Some(ch)) = r.resolve_char_ref() {
+                            dst.push(ch);
+                        } else if let Ok(txt) = r.xml10_content() {
+                            match txt.as_ref() {
+                                "lt" => dst.push('<'),
+                                "gt" => dst.push('>'),
+                                "amp" => dst.push('&'),
+                                "quot" => dst.push('"'),
+                                "apos" => dst.push('\''),
+                                other => {
+                                    dst.push('&');
+                                    dst.push_str(other);
+                                    dst.push(';');
+                                }
+                            }
                         }
                     }
                 }
@@ -3072,6 +3093,68 @@ He developed [[General relativity]] and [[Rust (programming language)|Rust]] con
                 assert_eq!(title, "Alphabétí–test");
                 assert!(markdown.contains("A–B"));
                 assert!(!markdown.contains("wikitable"));
+            }
+            other => panic!("expected Article, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn xml_escaped_refs_comments_quotes_and_hatnotes_render_clean_markdown() {
+        let xml_doc = br#"<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/">
+<page>
+  <title>Matrix mechanics</title>
+  <ns>0</ns>
+  <id>42</id>
+  <revision>
+    <text>{{Main|General relativity}}
+{{See also|Special relativity}}
+The community is &quot;unusually friendly&quot; &#8211; text&amp;nbsp;here.&lt;ref name=&quot;p1&quot;&gt;Citation body&lt;/ref&gt; Another claim.&lt;ref name=&quot;p1&quot; /&gt;&lt;!-- hidden comment --&gt;
+== References ==
+&lt;references /&gt;</text>
+  </revision>
+</page>
+</mediawiki>"#;
+
+        let mut pages = Vec::new();
+        parse_pages_from_reader(&xml_doc[..], &mut |p| {
+            pages.push(p);
+            true
+        })
+        .expect("parse_pages_from_reader");
+        assert_eq!(pages.len(), 1);
+        let p = &pages[0];
+        let conv = convert_wiki_page(&p.title, p.redirect_attr.as_deref(), &p.wikitext)
+            .expect("convert_wiki_page");
+        match conv {
+            ConvertedPage::Article { markdown, .. } => {
+                assert!(
+                    markdown.contains("*Main article: [General relativity](subverse:wiki:General_relativity)*"),
+                    "{markdown}"
+                );
+                assert!(
+                    markdown.contains("*See also: [Special relativity](subverse:wiki:Special_relativity)*"),
+                    "{markdown}"
+                );
+                assert!(!markdown.contains("- Main article:"), "{markdown}");
+                assert!(!markdown.contains("- See also:"), "{markdown}");
+                assert!(
+                    markdown.contains("\"unusually friendly\" – text here."),
+                    "{markdown}"
+                );
+                for forbidden in [
+                    "ltref",
+                    "ltreferences",
+                    "lt!--",
+                    "quot",
+                    "Citation body",
+                    "hidden comment",
+                    "## References",
+                ] {
+                    assert!(
+                        !markdown.contains(forbidden),
+                        "found {forbidden:?} in markdown:\n{markdown}"
+                    );
+                }
             }
             other => panic!("expected Article, got {other:?}"),
         }
