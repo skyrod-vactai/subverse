@@ -1,12 +1,56 @@
 # Subverse Usage Guide
 
-Practical guide to building and running the Subverse headless CLI (`subverse`), using Subverse `kcats` workspace and `BlobStore` words, republishing and consuming external datasets (`Wikidata`, `Project Gutenberg`), using Desktop card actions, and deploying to `jweiss@server`.
+Practical guide to building and running the Subverse headless CLI (`subverse`), using Subverse `kcats` workspace and `BlobStore` words, republishing and consuming external datasets (`English Wikipedia`, `Wikidata`, `Project Gutenberg`), navigating on-demand Markdown citations in the Desktop reader, and deploying to `jweiss@server`.
 
 For protocol architecture and dataset design notes, see [republishing.org](republishing.org).
 
 ---
 
-## Quick Start: Publish on `jweiss@server`, Consume on Your Laptop
+## Quick Start: Connect & Consume From Your Laptop
+
+### Quick Start A: Browse Live English Wikipedia (`jweiss@server` → Your Laptop)
+
+`subverse-wikipedia.service` on `jweiss@server` is already serving the full **`enwiki-20261101` English Wikipedia** dump (`7,255,345` articles and `12,097,294` redirects across `256` sharded metadata substreams + `136` `64-KiB`-chunked CAS packs). Clients fetch only the matched index shards and byte ranges on demand (~`10 MB` on disk vs `25.27 GiB` raw `.xml.bz2`).
+
+- **Live Publisher `Root Address`:** `moZZPse466PNNvWj8QJ65VZZj9kKcNCMH3otS-09zgs`
+
+#### Option 1 — Desktop GUI
+1. Launch Desktop from this repository:
+   ```bash
+   ./scripts/run_desktop.sh
+   ```
+   *(If starting with a fresh profile, complete initial onboarding first.)*
+2. In the `kcats` input bar at the bottom, follow the live Wikipedia publisher and list discovered weaves:
+   ```kcats
+   "moZZPse466PNNvWj8QJ65VZZj9kKcNCMH3otS-09zgs" follow
+   ```
+   Then evaluate:
+   ```kcats
+   weaves-db
+   ```
+3. On the **`📖 Wikipedia`** card (`weave_wikipedia`), click **`[▶ Run Weave]`** (it switches to **`[Open Weave]`**), open it, and send a query:
+   - Exact title: `"Quantum mechanics"`
+   - Redirect title: `"USA"` *(resolves to `United States` alongside prefix hits)*
+   - Keyword / citation link: `"matrix mechanics"` or `"wiki:Rust_%28programming_language%29"`
+4. Open any returned `Document` card to read clean CommonMark. Click any internal `subverse:wiki:...` link (including section links like `#syntax`) to fetch that target article on demand and jump to the heading, or click **`← Back`** in the reader header to step back through navigation history. Missing redlinks return `CitationNotFound` cleanly without blocking future lookups.
+
+#### Option 2 — Headless CLI (one command)
+From `/home/v/workspace/subverse_republish` (build first if needed: `export RUSTUP_HOME="/home/v/.rustup" CARGO_HOME="/home/v/.cargo" PATH="/home/v/.cargo/bin:${PATH}"; cargo build --manifest-path headless/Cargo.toml`):
+
+```bash
+rm -rf /tmp/subverse_wiki_test
+./headless/target/debug/subverse \
+  --data-dir /tmp/subverse_wiki_test \
+  -p '3000 sleep "moZZPse466PNNvWj8QJ65VZZj9kKcNCMH3otS-09zgs" follow 🗑️ 3000 sleep weaves-db [new-weave] 🚜 ▶️ 🗑️ 1500 sleep "weave_wikipedia" "Matrix mechanics" send-to "weave_wikipedia" "USA" send-to "weave_wikipedia" "wiki:Rust_%28programming_language%29" send-to 20000 sleep "weave_wikipedia" weave-items [[body] unassign] 🚜 ▶️'
+du -sh /tmp/subverse_wiki_test
+rm -rf /tmp/subverse_wiki_test
+```
+
+Expect `[type Document]` associations for `Matrix mechanics`, `United States` (resolved from the `"USA"` redirect, alongside `USA*` prefix hits), and `Rust (programming language)` printed in EDN (omit `[[body] unassign] 🚜 ▶️` to print each article's full CommonMark `[body]` as well), with `/tmp/subverse_wiki_test` using only ~`10M` on disk.
+
+---
+
+### Quick Start B: Publish Your Own Test Dataset (`jweiss@server` → Your Laptop)
 
 `~/workspace/subverse/headless/target/release/subverse` and `subverse-relay.service` (port `41017`) are already built and running on `jweiss@server`, so you can test cross-machine publishing and consuming in under a minute without downloading any large dumps.
 
@@ -286,14 +330,67 @@ All stacks below follow `kcats` ToS-first `[spec [[in1 in2 ...] [out1 ...]]]` or
   - `blob-file` `( blob peer -- path )`: syncs & exports read-only file path (zero-copy hardlink when unencrypted)
 - **Diffs / Materialization** (`src/kcats/stdlib/generators.kcats`): `diff-assoc`, `diff-step`, `diff-stream`, `materialize-step`.
 
-### Sandboxed `[type Weave]` Execution
+### Sandboxed `[type Weave]` Execution & On-Demand Citation Navigation
 Published/shared `[type Weave]` records remain inert data until explicitly launched by `new-weave` (or **`[▶ Run Weave]`** in Desktop). Once launched, their `program` evaluates under `weave_dict` ([lib.rs](subverse_core/src/lib.rs)), which permits read queries (`graph-query`, `cypher`, `graph-fts`), `graph-watch`, `stream-sync`/`stream-follow` on shard handles, `blob-slice`/`blob-get`/`blob-sync`, and `local-peer`, while stripping `file-in`, `file-out`, `socket`, `book-open`, `my-dh`, `vault`, `dht-put`/`dht-get`, `graph-node`/`cypher-write`, `new-weave`, and `follow`.
+
+A `[type Weave]` spec may also declare `[citation-prefix "<prefix>"]` (for example `[citation-prefix "wiki:"]` on `wikipedia-weave`):
+- When a user clicks an internal `subverse:<prefix>...` link (such as `subverse:wiki:Rust_%28programming_language%29#syntax`) in the Desktop `Document` reader and the target node is not yet cached locally, `subverse_core` normalizes the target ID and forwards it to the running Weave matching `[citation-prefix]`.
+- If the link target does not exist, the Weave emits `[type CitationNotFound]` (`SessionInner.citation_misses`), letting the reader fail fast on repeated clicks without re-querying.
+- Clicking links pushes the previous document onto the reader's history stack (navigable via **`← Back`** in the reader header), and optional `#anchor` fragments scroll to the matching heading.
 
 ---
 
 ## 4. Republishing & Consuming External Datasets (`connectors/`)
 
-`connectors/src/connectors.kcats` combines bounded streaming Rust reader pipes (`wikidata-records`, `gutenberg-records`) with pure-`kcats` 4-worker parallel shard ingestion (`ingest-dataset-records`), catalog sealing (`seal-dataset-catalog`), and self-contained interactive `[type Weave]` definitions (`wikidata-weave`, `gutenberg-weave`). Publishers do **not** run any special connector service; consumers do **not** even need `connectors/` compiled in.
+`connectors/src/connectors.kcats` combines bounded streaming Rust reader pipes (`wikidata-records`, `gutenberg-records`) and parallel dump preparation (`wikipedia-prepare`, `wikipedia-cleanup`) with pure-`kcats` 4-worker parallel shard ingestion (`ingest-dataset-records`), catalog sealing (`seal-dataset-catalog`), warm resumption (`serve-dataset`), and self-contained interactive `[type Weave]` definitions (`wikipedia-weave`, `wikidata-weave`, `gutenberg-weave`). Publishers do **not** run any special connector service; consumers do **not** even need `connectors/` compiled in.
+
+### Publishing English Wikipedia (`publish-wikipedia`)
+`publish-wikipedia` indexes a full MediaWiki multistream XML dump into a hybrid substream + content-addressed CAS pack layout so clients can search, resolve `#REDIRECT`s (up to 4 hops), and read clean CommonMark articles on demand without syncing the entire dataset:
+- **Title metadata substreams (`wikipedia:title_0..255`):** `256` unencrypted shard streams hold compact ~85-byte descriptor nodes (`~91.6k` total for `enwiki-20261101`):
+  - `WikiExactBucket` across `65,536` SHA-256 normalized-title buckets mapping exact titles (`{"o", "l", "p", "t", "s", "m"}`) and redirects (`{"r"}`) to pack offsets or target titles.
+  - `WikiSearchPrefix` holding top-`250` ranked postings per 1..3-character title token prefix (`{"t", "k", "o", "l", "p", "s", "m"}`).
+- **Catalog (`wikipedia:catalog`):** opened via `ensure-catalog-stream`, storing `DatasetShard` handles, `WikiBlobPack` refs, and `WikiDatasetMeta`.
+- **CAS blob packs (`.mdpack` & `.idxpack`):** rolling `<= 256 MiB` UTF-8 CommonMark packs (`136` packs for `enwiki-20261101`) and JSON index tables stored via `blob-put` (`[encrypted 🔳] [chunk-size 65536]`) and announced via `blob-share`; clients read byte ranges via verified `blob-slice`.
+- **Words & Weave (`connectors.kcats`):** `publish-wikipedia`, `serve-dataset` (idempotently resumes all `DatasetShard` streams, re-announces `WikiBlobPack` CAS blobs, and returns the `ensure-catalog-stream` read capability in ~3 seconds without re-parsing the dump), `wikipedia-prepare`, `wikipedia-cleanup`, `ensure-catalog-stream`, and `wikipedia-weave` (sets `[citation-prefix "wiki:"]`).
+
+Options association accepted by `publish-wikipedia` / `wikipedia-prepare` (a plain path string is shorthand for `[[path "<dump>"]]`):
+- `[path "<dump>"]` (**required**; alias `dump-path` / `dump_path`): MediaWiki XML dump (`.xml.bz2`, `.xml.gz`, or `.xml`). Automatically detects a sibling `*-pages-articles-multistream-index.txt.bz2` (or `.txt`) to decompress and convert `.bz2` streams in parallel across threads.
+- `[index-path "<txt.bz2>"]` (optional; alias `index_path`): explicit multistream index path overriding auto-detection.
+- `[work-dir "<dir>"]` (optional; alias `work_dir`): temporary spill/pack build directory (defaults to `<dump_dir>/subverse_wiki_work_<pid>_<ts>`, removed automatically by `wikipedia-cleanup` after `blob-put`).
+- `[title-shards N]` (default `256`), `[exact-buckets N]` (default `65536`), `[pack-max-bytes N]` (default `268435456` / 256 MiB), `[max-prefix-results N]` (default `250`), `[threads N]` (default CPU count clamped `1..48` for config default, `1..64` explicit), `[limit N]` (optional page cap for smoke tests), `[rebuild ✅]` (forces cold `wikipedia-prepare` instead of `serve-dataset` warm resume), plus optional Weave overrides `[id "..."]`, `[title "..."]`, `[icon "..."]`.
+
+#### Production Server Ingestion & Systemd Service (`jweiss@server`)
+Because `256` active shard streams + storage handles exceed Linux's default `1024` open-file limit, raise `ulimit -n` to `8192` (`LimitNOFILE=8192`) during ingest and service operation.
+
+One-shot initial ingestion of `/home/jweiss/datasets/wikipedia/enwiki-20261101-pages-articles-multistream.xml.bz2` (+ sibling `-index.txt.bz2`) on `jweiss@server`:
+```bash
+ulimit -n 8192
+~/workspace/subverse/headless/target/release/subverse \
+  --data-dir ~/.local/share/subverse-wikipedia \
+  --schemas-dir ~/workspace/subverse/android/app/src/main/assets/schemas \
+  --name "English Wikipedia" \
+  --listen /ip4/0.0.0.0/tcp/0 \
+  --listen /ip6/::/tcp/0 \
+  --print-invite \
+  -p '2500 sleep "/home/jweiss/datasets/wikipedia/enwiki-20261101-pages-articles-multistream.xml.bz2" publish-wikipedia [id] 🔍'
+```
+Once complete (~9.5 minutes for `7,255,345` articles and `12,097,294` redirects; `34 GiB` in `~/.local/share/subverse-wikipedia`), run persistently via `~/.config/systemd/user/subverse-wikipedia.service`:
+```ini
+[Unit]
+Description=Subverse English Wikipedia Publisher (256 Title Substreams + CAS Blob Packs)
+After=network-online.target subverse-relay.service
+
+[Service]
+Type=simple
+LimitNOFILE=8192
+ExecStart=/home/jweiss/workspace/subverse/headless/target/release/subverse --data-dir /home/jweiss/.local/share/subverse-wikipedia --schemas-dir /home/jweiss/workspace/subverse/android/app/src/main/assets/schemas --name "English Wikipedia" --listen /ip4/0.0.0.0/tcp/0 --listen /ip6/::/tcp/0 --print-invite --daemon -p '2500 sleep "/home/jweiss/datasets/wikipedia/enwiki-20261101-pages-articles-multistream.xml.bz2" publish-wikipedia 🗑️ "WIKIPEDIA_READY"'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+On restart, `publish-wikipedia` detects the sealed `DatasetShard` and `WikiDatasetMeta` entries, invokes `serve-dataset`, and prints `"WIKIPEDIA_READY"` in ~3 seconds.
 
 ### Publishing Wikidata (`publish-wikidata`)
 Options association accepted by `publish-wikidata` (and `wikidata-records`):
