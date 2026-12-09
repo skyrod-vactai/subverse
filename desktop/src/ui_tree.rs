@@ -139,8 +139,10 @@ pub enum UiAction {
         introducer_name: String,
         subject_address: String,
         subject_display_name: String,
+        note: Option<String>,
     },
     IgnoreIntro(String),
+    OpenWeave(String),
     OpenDocumentReader {
         item_handle: Option<String>,
         doc_id: String,
@@ -1091,12 +1093,33 @@ fn render_ui_node<'a>(
             introducer_name,
             subject_address,
             subject_display_name,
+            note,
+            is_own,
+            subject_weave_id,
             status,
             ..
         } => {
-            let is_pending = status == "pending";
+            let is_pending = status == "pending" && !*is_own;
+            let headline = if *is_own {
+                format!("🔗 You introduced this contact to {subject_display_name}")
+            } else {
+                match status.as_str() {
+                    "auto_accepted" => {
+                        format!("⚡ {introducer_name} introduced you to {subject_display_name}")
+                    }
+                    "already_contact" => {
+                        format!("🔗 {introducer_name} introduced you to {subject_display_name}")
+                    }
+                    _ => {
+                        format!("🔗 {introducer_name} wants to introduce you to {subject_display_name}")
+                    }
+                }
+            };
             let status_badge = match status.as_str() {
+                "sent" => ("Sent", p.text_muted),
                 "accepted" => ("✓ Accepted", p.ok),
+                "auto_accepted" => ("⚡ Auto-added", p.ok),
+                "already_contact" => ("Already a Contact", p.text_muted),
                 "ignored" => ("Ignored", p.text_muted),
                 _ => ("Pending", p.accent),
             };
@@ -1109,12 +1132,7 @@ fn render_ui_node<'a>(
                         dark,
                         UiAction::IdBadge
                     ),
-                    text(format!(
-                        "🔗 {} wants to introduce you to {}",
-                        introducer_name, subject_display_name
-                    ))
-                    .size(14)
-                    .color(p.text_primary),
+                    text(headline).size(14).color(p.text_primary),
                     horizontal_space(),
                     text(status_badge.0).size(12).color(status_badge.1),
                 ]
@@ -1123,10 +1141,21 @@ fn render_ui_node<'a>(
             ]
             .spacing(6);
 
+            if let Some(ref note_str) = note {
+                if !note_str.trim().is_empty() {
+                    col = col.push(
+                        container(text(format!("\"{note_str}\"")).size(12).color(p.text_muted))
+                            .padding([5, 9])
+                            .width(Length::Fill)
+                            .style(chip_box(dark, 6.0)),
+                    );
+                }
+            }
+
             if is_pending {
                 col = col.push(
                     row![
-                        button(text("Accept Introduction…").size(12))
+                        button(text("Add Contact…").size(12))
                             .padding([5, 12])
                             .style(primary_button(dark, 7.0))
                             .on_press(UiAction::OpenIntroAcceptModal {
@@ -1134,6 +1163,7 @@ fn render_ui_node<'a>(
                                 introducer_name: introducer_name.clone(),
                                 subject_address: subject_address.clone(),
                                 subject_display_name: subject_display_name.clone(),
+                                note: note.clone(),
                             }),
                         button(text("Ignore").size(12))
                             .padding([5, 12])
@@ -1143,6 +1173,22 @@ fn render_ui_node<'a>(
                     .spacing(8)
                     .align_y(Alignment::Center),
                 );
+            } else if matches!(
+                status.as_str(),
+                "accepted" | "auto_accepted" | "already_contact" | "sent"
+            ) {
+                if let Some(ref wid) = subject_weave_id {
+                    col = col.push(
+                        row![
+                            horizontal_space(),
+                            button(text("Open Weave →").size(12))
+                                .padding([5, 12])
+                                .style(subtle_button(dark, false, 7.0))
+                                .on_press(UiAction::OpenWeave(wid.clone())),
+                        ]
+                        .align_y(Alignment::Center),
+                    );
+                }
             }
 
             container(col)

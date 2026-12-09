@@ -12,7 +12,7 @@ use iced::futures::stream;
 use iced::keyboard;
 use iced::mouse;
 use iced::widget::{
-    button, checkbox, column, container, horizontal_rule, horizontal_space, image as iced_image,
+    button, column, container, horizontal_rule, horizontal_space, image as iced_image,
     mouse_area, opaque, pane_grid, row, scrollable, stack, text_editor, text_input, vertical_rule,
     Column, Row, Space,
 };
@@ -21,9 +21,10 @@ use iced::{
     Subscription, Task, Theme,
 };
 use onboarding::{
-    view_link_device_modal, view_onboarding_overlay, view_online_accept_modal, view_qr_intro_modal,
-    view_upgrade_delegation_modal, OnboardingAction, OnboardingUiState, PendingOnlineAccept,
-    WelcomeChoice,
+    view_broker_intro_modal, view_intro_policy_picker, view_link_device_modal,
+    view_onboarding_overlay, view_online_accept_modal, view_qr_intro_modal,
+    view_upgrade_delegation_modal, BrokerIntroModalState, OnboardingAction, OnboardingUiState,
+    PendingOnlineAccept, WelcomeChoice,
 };
 use platform::{
     default_device_name, resolve_desktop_data_dir, resolve_kcats_cache_dir, resolve_schemas_dir,
@@ -34,10 +35,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use subverse_core::{
     AvatarUpload, CollectionMode, ContactProvenance, DeviceDelegationInfo, HistoryEntry,
-    HostNetworkState, ItemRelationsView, NodeEvent, OnboardingStage, PairDeviceStage,
-    PeerMeshStatus, PlatformHost, ProfileFieldItem, ProfileFieldKind, PublicIdentity,
-    ResponseTargetOption, SchemaSummary, StackPill, StarterWeaveInfo, SubverseNode, SuggestedWord,
-    UiKind, UiTree, WeaveItem, WeaveSummary, WordCompletion, WordModuleCount,
+    HostNetworkState, IntroPolicy, ItemRelationsView, NodeEvent, NotificationPayload,
+    OnboardingStage, PairDeviceStage, PeerMeshStatus, PendingIntroView, PlatformHost,
+    ProfileFieldItem, ProfileFieldKind, PublicIdentity, ResponseTargetOption, SchemaSummary,
+    StackPill, StarterWeaveInfo, SubverseNode, SuggestedWord, UiKind, UiTree, WeaveItem,
+    WeaveSummary, WordCompletion, WordModuleCount,
 };
 use theme::{
     card_box, chip_box, configure_emoji_fonts, drop_target_box, hue_to_color, panel_box,
@@ -476,7 +478,10 @@ enum Message {
     Onboarding(OnboardingAction),
     EntropyKeyPress(String),
     OpenIntroduceModal,
-    ToggleContactCanIntroduce(bool),
+    OpenBrokerIntroModal(Option<String>),
+    SetContactIntroPolicy(IntroPolicy),
+    OpenNotificationWeave(String),
+    DismissNotification,
     VcardFilePicked {
         path: Option<PathBuf>,
         error: Option<String>,
@@ -607,6 +612,9 @@ struct SubverseDesktop {
     onboarding: OnboardingUiState,
     delegation_info: DeviceDelegationInfo,
     active_provenance: Option<ContactProvenance>,
+    pending_intros: Vec<PendingIntroView>,
+    trusted_contacts: Vec<ContactProvenance>,
+    active_notification: Option<NotificationPayload>,
     peek_id: Option<PeekIdState>,
     active_id_press: Option<(u64, PeekIdState)>,
     id_press_seq: u64,
@@ -651,6 +659,8 @@ impl SubverseDesktop {
         let mesh = node.peer_mesh_status();
         let schemas = node.loaded_schemas();
         let weaves = node.weaves();
+        let pending_intros = node.pending_introductions();
+        let trusted_contacts = node.trusted_contacts();
         let starter_weaves = node.starter_weaves();
         let stack = node.stack_strip();
         let inspected_tree = if !stack.is_empty() {
@@ -736,6 +746,9 @@ impl SubverseDesktop {
             onboarding: onboarding_ui,
             delegation_info,
             active_provenance: None,
+            pending_intros,
+            trusted_contacts,
+            active_notification: None,
             peek_id: None,
             active_id_press: None,
             id_press_seq: 0,
@@ -966,6 +979,8 @@ impl SubverseDesktop {
 
     fn refresh_weaves(&mut self) {
         self.weaves = self.node.weaves();
+        self.pending_intros = self.node.pending_introductions();
+        self.trusted_contacts = self.node.trusted_contacts();
         self.starter_weaves = self.node.starter_weaves();
         if let Some(ref wid) = self.active_weave_id {
             if !self.weaves.iter().any(|w| &w.weave_id == wid) {
@@ -982,6 +997,23 @@ impl SubverseDesktop {
             self.active_provenance = None;
         }
         self.refresh_open_modals_relations();
+    }
+
+    fn select_weave(&mut self, wid: String) {
+        self.confirm_delete_weave = None;
+        self.sidebar_tab = SidebarTab::Weaves;
+        self.active_weave_id = Some(wid.clone());
+        self.active_provenance = self.node.contact_provenance(wid.clone());
+        self.node.set_active_foreground_weave(Some(wid.clone()));
+        self.weave_items = self.node.weave_items(wid.clone());
+        if self
+            .active_notification
+            .as_ref()
+            .is_some_and(|n| n.weave_id == wid)
+        {
+            self.active_notification = None;
+        }
+        self.refresh_draft_help();
     }
 
     fn refresh_doc_composer_preview(&mut self) {
@@ -1227,6 +1259,7 @@ impl SubverseDesktop {
                 NodeEvent::Notify { notification } => {
                     self.status_note =
                         Some(format!("🔔 {}: {}", notification.title, notification.body));
+                    self.active_notification = Some(notification.clone());
                     #[cfg(target_os = "linux")]
                     {
                         let _ = std::process::Command::new("notify-send")
@@ -1270,12 +1303,7 @@ impl SubverseDesktop {
             }
 
             Message::SelectWeave(wid) => {
-                self.confirm_delete_weave = None;
-                self.active_weave_id = Some(wid.clone());
-                self.active_provenance = self.node.contact_provenance(wid.clone());
-                self.node.set_active_foreground_weave(Some(wid));
-                self.weave_items = self.node.weave_items(self.active_weave_id.clone().unwrap());
-                self.refresh_draft_help();
+                self.select_weave(wid);
             }
 
             Message::ToggleWeaveAnonymous(anon) => {
@@ -1872,13 +1900,15 @@ impl SubverseDesktop {
                     introducer_name,
                     subject_address,
                     subject_display_name,
+                    note,
                 } => {
                     self.onboarding.online_accept = Some(PendingOnlineAccept {
                         invite_id,
                         introducer_name,
                         subject_address,
                         local_name: subject_display_name,
-                        can_introduce: false, // Default OFF for online introductions!
+                        note,
+                        intro_policy: IntroPolicy::Off, // Default Off for online introductions!
                     });
                 }
                 UiAction::IgnoreIntro(invite_id) => {
@@ -1887,6 +1917,9 @@ impl SubverseDesktop {
                         self.last_error = out.error_message;
                     }
                     self.refresh_weaves();
+                }
+                UiAction::OpenWeave(wid) => {
+                    self.select_weave(wid);
                 }
                 UiAction::OpenDocumentReader {
                     item_handle,
@@ -2323,17 +2356,38 @@ impl SubverseDesktop {
                 self.onboarding.sync_qr_stage(st);
             }
 
-            Message::ToggleContactCanIntroduce(allowed) => {
+            Message::OpenBrokerIntroModal(preselect) => {
+                self.trusted_contacts = self.node.trusted_contacts();
+                self.open_drawer = None;
+                self.onboarding.broker_intro = BrokerIntroModalState {
+                    open: true,
+                    party_a_address: preselect,
+                    party_b_address: None,
+                    note: String::new(),
+                    error: None,
+                };
+            }
+
+            Message::SetContactIntroPolicy(policy) => {
                 if let Some(ref wid) = self.active_weave_id {
                     let out = self
                         .node
-                        .update_contact_trust(wid.clone(), String::new(), allowed);
+                        .update_contact_trust(wid.clone(), String::new(), policy);
                     if !out.ok {
                         self.last_error = out.error_message;
                     } else {
                         self.active_provenance = self.node.contact_provenance(wid.clone());
+                        self.trusted_contacts = self.node.trusted_contacts();
                     }
                 }
+            }
+
+            Message::OpenNotificationWeave(wid) => {
+                self.select_weave(wid);
+            }
+
+            Message::DismissNotification => {
+                self.active_notification = None;
             }
 
             Message::VcardFilePicked { path, error } => {
@@ -2691,14 +2745,14 @@ impl SubverseDesktop {
                 OnboardingAction::QrConfirmNameChanged(v) => {
                     self.onboarding.qr_confirm_name = v;
                 }
-                OnboardingAction::QrCanIntroduceToggled(b) => {
-                    self.onboarding.qr_can_introduce = b;
+                OnboardingAction::QrIntroPolicyChanged(pol) => {
+                    self.onboarding.qr_intro_policy = pol;
                 }
                 OnboardingAction::ConfirmQrIntro(session_id) => {
                     let out = self.node.confirm_qr_introduction(
                         session_id,
                         self.onboarding.qr_confirm_name.clone(),
-                        self.onboarding.qr_can_introduce,
+                        self.onboarding.qr_intro_policy,
                     );
                     if out.ok {
                         self.onboarding.qr_modal_open = false;
@@ -2714,9 +2768,9 @@ impl SubverseDesktop {
                         p.local_name = v;
                     }
                 }
-                OnboardingAction::OnlineCanIntroduceToggled(b) => {
+                OnboardingAction::OnlineIntroPolicyChanged(pol) => {
                     if let Some(ref mut p) = self.onboarding.online_accept {
-                        p.can_introduce = b;
+                        p.intro_policy = pol;
                     }
                 }
                 OnboardingAction::ConfirmOnlineIntro => {
@@ -2724,7 +2778,7 @@ impl SubverseDesktop {
                         let out = self.node.accept_introduction(
                             p.invite_id,
                             p.local_name,
-                            p.can_introduce,
+                            p.intro_policy,
                         );
                         if !out.ok {
                             self.last_error = out.error_message;
@@ -2734,6 +2788,52 @@ impl SubverseDesktop {
                 }
                 OnboardingAction::CancelOnlineIntro => {
                     self.onboarding.online_accept = None;
+                }
+                OnboardingAction::CloseBrokerIntroModal => {
+                    self.onboarding.broker_intro.open = false;
+                    self.onboarding.broker_intro.error = None;
+                }
+                OnboardingAction::BrokerSelectPartyA(addr) => {
+                    if self.onboarding.broker_intro.party_b_address.as_deref() == Some(addr.as_str())
+                    {
+                        self.onboarding.broker_intro.party_b_address = None;
+                    }
+                    self.onboarding.broker_intro.party_a_address = Some(addr);
+                    self.onboarding.broker_intro.error = None;
+                }
+                OnboardingAction::BrokerSelectPartyB(addr) => {
+                    if self.onboarding.broker_intro.party_a_address.as_deref() == Some(addr.as_str())
+                    {
+                        self.onboarding.broker_intro.party_a_address = None;
+                    }
+                    self.onboarding.broker_intro.party_b_address = Some(addr);
+                    self.onboarding.broker_intro.error = None;
+                }
+                OnboardingAction::BrokerNoteChanged(v) => {
+                    self.onboarding.broker_intro.note = v;
+                }
+                OnboardingAction::SubmitBrokerIntro => {
+                    if let (Some(a), Some(b)) = (
+                        self.onboarding.broker_intro.party_a_address.clone(),
+                        self.onboarding.broker_intro.party_b_address.clone(),
+                    ) {
+                        let note = {
+                            let t = self.onboarding.broker_intro.note.trim().to_string();
+                            (!t.is_empty()).then_some(t)
+                        };
+                        let out = self.node.introduce_contacts(a, b, note);
+                        if out.ok {
+                            self.onboarding.broker_intro = BrokerIntroModalState::default();
+                            self.status_note =
+                                Some("🔗 Sent introductions to both contacts".to_string());
+                            self.refresh_weaves();
+                        } else {
+                            self.onboarding.broker_intro.error = out.error_message;
+                        }
+                    } else {
+                        self.onboarding.broker_intro.error =
+                            Some("Select two distinct trusted contacts first.".to_string());
+                    }
                 }
                 OnboardingAction::CopyPairQrPayload(payload) => {
                     self.status_note = Some("Copied device pairing URI to clipboard".to_string());
@@ -3013,8 +3113,43 @@ impl SubverseDesktop {
         } else {
             container(Space::with_height(0)).width(Length::Fill).into()
         };
+        let notify_banner: Element<'_, Message> = if let Some(ref notif) = self.active_notification {
+            container(
+                row![
+                    button(
+                        row![
+                            text("🔔").size(13).font(EMOJI_FONT),
+                            text(format!("{}: {}", notif.title, notif.body))
+                                .size(12)
+                                .color(p.text_primary),
+                            horizontal_space(),
+                            text("Open Weave →").size(11).color(p.accent),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([5, 10])
+                    .width(Length::Fill)
+                    .style(subtle_button(dark, true, 6.0))
+                    .on_press(Message::OpenNotificationWeave(notif.weave_id.clone())),
+                    button(text("✕").size(12))
+                        .padding([5, 9])
+                        .style(subtle_button(dark, false, 6.0))
+                        .on_press(Message::DismissNotification),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
+            .width(Length::Fill)
+            .style(panel_box(dark))
+            .into()
+        } else {
+            container(Space::with_height(0)).width(Length::Fill).into()
+        };
         let root_col = column![
             top_bar,
+            notify_banner,
             drawer_slot,
             container(grid)
                 .padding(6)
@@ -3063,6 +3198,17 @@ impl SubverseDesktop {
                 .into()
         } else if let Some(ref pending) = self.onboarding.online_accept {
             let overlay = view_online_accept_modal(pending, dark).map(Message::Onboarding);
+            stack![base_root, opaque(overlay)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else if self.onboarding.broker_intro.open {
+            let overlay = view_broker_intro_modal(
+                &self.onboarding.broker_intro,
+                &self.trusted_contacts,
+                dark,
+            )
+            .map(Message::Onboarding);
             stack![base_root, opaque(overlay)]
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -3954,6 +4100,10 @@ impl SubverseDesktop {
                         .padding([5, 12])
                         .style(primary_button(dark, 6.0))
                         .on_press(Message::OpenIntroduceModal),
+                    button(text("🔗 Introduce Contacts").size(12))
+                        .padding([5, 12])
+                        .style(subtle_button(dark, false, 6.0))
+                        .on_press(Message::OpenBrokerIntroModal(None)),
                     button(text("🔗 Link New Device").size(12))
                         .padding([5, 12])
                         .style(subtle_button(dark, false, 6.0))
@@ -3965,6 +4115,19 @@ impl SubverseDesktop {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center);
+
+                if let Some(first_pending) = self.pending_intros.first() {
+                    row_actions = row_actions.push(
+                        button(
+                            text(format!("🔗 {} pending intro(s)", self.pending_intros.len()))
+                                .size(11)
+                                .color(p.accent),
+                        )
+                        .padding([5, 10])
+                        .style(subtle_button(dark, true, 6.0))
+                        .on_press(Message::SelectWeave(first_pending.introducer_weave_id.clone())),
+                    );
+                }
 
                 if let Some(ref wid) = self.active_weave_id {
                     let is_anon = self
@@ -4249,6 +4412,18 @@ impl SubverseDesktop {
                             title_row = title_row.push(text("🔕").size(12).font(EMOJI_FONT));
                         } else if !w.notify_inherited {
                             title_row = title_row.push(text("⚡").size(12).font(EMOJI_FONT));
+                        }
+                        let pending_count = self
+                            .pending_intros
+                            .iter()
+                            .filter(|pi| pi.introducer_weave_id == w.weave_id)
+                            .count();
+                        if pending_count > 0 {
+                            title_row = title_row.push(
+                                container(text(format!("🔗 {pending_count}")).size(10).color(p.accent))
+                                    .padding([1, 5])
+                                    .style(chip_box(dark, 6.0)),
+                            );
                         }
                         let is_drop_hovered = self.stack_drag.as_ref().is_some_and(|d| d.active)
                             && self.weave_drop_target.as_deref() == Some(w.weave_id.as_str());
@@ -4728,10 +4903,12 @@ impl SubverseDesktop {
 
         let mut header_actions = row![].spacing(6).align_y(Alignment::Center);
         if let Some(ref prov) = self.active_provenance {
-            let prov_txt = match prov.introduced_by_name.as_deref() {
-                Some("You (in person)") => "🤝 In person (QR)".to_string(),
-                Some(by) => format!("🔗 via {by}"),
-                None => "🤝 Trusted".to_string(),
+            let prov_txt = if prov.is_self_introduced {
+                "🤝 Self-introduced".to_string()
+            } else if let Some(ref by) = prov.introduced_by_name {
+                format!("🔗 via {by}")
+            } else {
+                "🤝 Trusted".to_string()
             };
             header_actions = header_actions.push(
                 container(text(prov_txt).size(11).color(p.ok))
@@ -4739,10 +4916,23 @@ impl SubverseDesktop {
                     .style(chip_box(dark, 6.0)),
             );
             header_actions = header_actions.push(
-                checkbox("Can introduce me", prov.can_introduce)
-                    .size(13)
-                    .text_size(11)
-                    .on_toggle(Message::ToggleContactCanIntroduce),
+                row![
+                    text("Intros:").size(11).color(p.text_muted),
+                    view_intro_policy_picker(
+                        prov.intro_policy,
+                        dark,
+                        true,
+                        Message::SetContactIntroPolicy,
+                    ),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            );
+            header_actions = header_actions.push(
+                button(text("🔗 Introduce…").size(11))
+                    .padding([4, 9])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(Message::OpenBrokerIntroModal(Some(prov.address.clone()))),
             );
         }
         if !io_badge.is_empty() {
@@ -7408,6 +7598,100 @@ mod tests {
             let _ = app.view();
             let _ = app.update(Message::ClosePeekId);
             assert_eq!(app.peek_id, None);
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn broker_intro_modal_and_clickable_notification_flow() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_broker_ui_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let _ = app.update(Message::RunWord(r#""room1" join-room"#.to_string()));
+            let room_wid = app
+                .weaves
+                .iter()
+                .find(|w| w.title == "room1" || w.weave_id.contains("room1"))
+                .map(|w| w.weave_id.clone())
+                .unwrap_or_else(|| "room1".to_string());
+
+            // 1. OpenBrokerIntroModal with preselect sets party_a_address cleanly and clears party_b if same
+            let _ = app.update(Message::OpenBrokerIntroModal(Some("addr_alice".to_string())));
+            assert!(app.onboarding.broker_intro.open);
+            assert_eq!(
+                app.onboarding.broker_intro.party_a_address.as_deref(),
+                Some("addr_alice")
+            );
+            let _ = app.update(Message::Onboarding(OnboardingAction::BrokerSelectPartyB(
+                "addr_bob".to_string(),
+            )));
+            assert_eq!(
+                app.onboarding.broker_intro.party_b_address.as_deref(),
+                Some("addr_bob")
+            );
+            let _ = app.update(Message::Onboarding(OnboardingAction::BrokerSelectPartyA(
+                "addr_bob".to_string(),
+            )));
+            assert_eq!(
+                app.onboarding.broker_intro.party_a_address.as_deref(),
+                Some("addr_bob")
+            );
+            assert_eq!(app.onboarding.broker_intro.party_b_address, None);
+            let _ = app.view();
+            let _ = app.update(Message::Onboarding(OnboardingAction::CloseBrokerIntroModal));
+            assert!(!app.onboarding.broker_intro.open);
+
+            // 2. NodeEvent::Notify sets active_notification and OpenNotificationWeave selects + clears
+            let _ = app.update(Message::NodeEvent(NodeEvent::Notify {
+                notification: NotificationPayload {
+                    weave_id: room_wid.clone(),
+                    weave_title: "room1".to_string(),
+                    avatar_glyph: "💬".to_string(),
+                    category: subverse_core::WeaveCategory::Group,
+                    sender_name: Some("Alice".to_string()),
+                    title: "Alice".to_string(),
+                    body: "🔗 Alice wants to introduce you to Carol".to_string(),
+                    urgent: false,
+                    timestamp_ms: 1,
+                },
+            }));
+            assert!(app.active_notification.is_some());
+            let _ = app.view();
+            let _ = app.update(Message::OpenNotificationWeave(room_wid.clone()));
+            assert_eq!(app.active_weave_id.as_deref(), Some(room_wid.as_str()));
+            assert!(app.active_notification.is_none());
+
+            // 3. DismissNotification clears active_notification without navigating
+            let _ = app.update(Message::FocusWorkbench);
+            let _ = app.update(Message::NodeEvent(NodeEvent::Notify {
+                notification: NotificationPayload {
+                    weave_id: room_wid.clone(),
+                    weave_title: "room1".to_string(),
+                    avatar_glyph: "💬".to_string(),
+                    category: subverse_core::WeaveCategory::Group,
+                    sender_name: None,
+                    title: "Notice".to_string(),
+                    body: "Hello".to_string(),
+                    urgent: false,
+                    timestamp_ms: 2,
+                },
+            }));
+            assert!(app.active_notification.is_some());
+            let _ = app.update(Message::DismissNotification);
+            assert!(app.active_notification.is_none());
+
+            // 4. UiAction::OpenWeave navigates to target weave
+            let _ = app.update(Message::UiTreeAction(UiAction::OpenWeave(room_wid.clone())));
+            assert_eq!(app.active_weave_id.as_deref(), Some(room_wid.as_str()));
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
