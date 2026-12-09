@@ -309,41 +309,12 @@ internal object SubverseRuntime {
             lowerName.endsWith(".jpg") ||
             lowerName.endsWith(".jpeg") ||
             lowerName.endsWith(".png") ||
-            lowerName.endsWith(".webp")
+            lowerName.endsWith(".webp") ||
+            lowerName.endsWith(".gif") ||
+            lowerName.endsWith(".bmp")
 
         if (looksLikeImage) {
-            val rawBytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: throw IllegalArgumentException("Unable to read shared image URI")
-            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
-                ?: throw IllegalArgumentException("Unsupported image format: $displayName")
-
-            val w = decoded.width
-            val h = decoded.height
-            val maxEdge = maxOf(w, h)
-            return if (maxEdge <= 1280 && rawBytes.size <= 512_000) {
-                val outMime = mime.takeIf { it.startsWith("image/") } ?: "image/jpeg"
-                node.ingestSharedImage(displayName, outMime, w.toUInt(), h.toUInt(), rawBytes)
-            } else {
-                val scale = if (maxEdge > 1280) 1280f / maxEdge.toFloat() else 1f
-                val targetW = (w * scale).roundToInt().coerceAtLeast(1)
-                val targetH = (h * scale).roundToInt().coerceAtLeast(1)
-                val scaled = if (targetW != w || targetH != h) {
-                    Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
-                } else {
-                    decoded
-                }
-                val out = ByteArrayOutputStream()
-                scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
-                val jpegBytes = out.toByteArray()
-                val baseName = displayName.substringBeforeLast('.', displayName)
-                node.ingestSharedImage(
-                    "$baseName.jpg",
-                    "image/jpeg",
-                    scaled.width.toUInt(),
-                    scaled.height.toUInt(),
-                    jpegBytes
-                )
-            }
+            return ingestImageUri(appContext, node, uri, displayName, mime)
         }
 
         val textContent = resolver.openInputStream(uri)?.use {
@@ -356,7 +327,51 @@ internal object SubverseRuntime {
         }
     }
 
-    private fun queryDisplayName(appContext: Context, uri: Uri): String {
+    fun ingestImageUri(
+        appContext: Context,
+        node: SubverseNode,
+        uri: Uri,
+        explicitName: String? = null,
+        explicitMime: String? = null
+    ): EvalOutcome {
+        val resolver = appContext.contentResolver
+        val displayName = explicitName ?: queryDisplayName(appContext, uri)
+        val mime = (explicitMime?.takeIf { it.isNotBlank() } ?: resolver.getType(uri) ?: "").lowercase()
+        val rawBytes = resolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: throw IllegalArgumentException("Unable to read image URI")
+        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+            ?: throw IllegalArgumentException("Unsupported image format: $displayName")
+
+        val w = decoded.width
+        val h = decoded.height
+        val maxEdge = maxOf(w, h)
+        return if (maxEdge <= 1280 && rawBytes.size <= 512_000) {
+            val outMime = mime.takeIf { it.startsWith("image/") } ?: "image/jpeg"
+            node.ingestSharedImage(displayName, outMime, w.toUInt(), h.toUInt(), rawBytes)
+        } else {
+            val scale = if (maxEdge > 1280) 1280f / maxEdge.toFloat() else 1f
+            val targetW = (w * scale).roundToInt().coerceAtLeast(1)
+            val targetH = (h * scale).roundToInt().coerceAtLeast(1)
+            val scaled = if (targetW != w || targetH != h) {
+                Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
+            } else {
+                decoded
+            }
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
+            val jpegBytes = out.toByteArray()
+            val baseName = displayName.substringBeforeLast('.', displayName)
+            node.ingestSharedImage(
+                "$baseName.jpg",
+                "image/jpeg",
+                scaled.width.toUInt(),
+                scaled.height.toUInt(),
+                jpegBytes
+            )
+        }
+    }
+
+    internal fun queryDisplayName(appContext: Context, uri: Uri): String {
         runCatching {
             appContext.contentResolver.query(
                 uri,

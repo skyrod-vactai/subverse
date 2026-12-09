@@ -31,6 +31,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DataArray
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -279,6 +280,8 @@ fun TypeIconBadge(typeName: String, hue: UShort) {
         "stream" -> Icons.Default.Waves
         "list", "collection" -> Icons.Default.DataArray
         "photo", "image" -> Icons.Default.Image
+        "audio", "voice", "voicenote" -> Icons.Default.AudioFile
+        "document", "documentsummary", "article", "blogpost" -> Icons.Default.Edit
         "product" -> Icons.Default.LocalOffer
         "program" -> Icons.Default.Code
         "number" -> Icons.Default.Numbers
@@ -314,6 +317,10 @@ fun StackWorkbenchDock(
     isKcatsMode: Boolean,
     composerText: String,
     weaveTitle: String,
+    isRecording: Boolean = false,
+    recordingElapsedMs: Long = 0L,
+    recordingBars: List<Int> = emptyList(),
+    uiCallbacks: UiRenderCallbacks,
     onDockTopYChanged: (Float) -> Unit,
     onPillDragUpdate: (StackPill?, Offset?) -> Unit,
     onPillDropAtRoot: (Int, Offset) -> Unit,
@@ -328,8 +335,11 @@ fun StackWorkbenchDock(
     onToggleInputMode: () -> Unit,
     onComposerChange: (String) -> Unit,
     onSubmitInput: () -> Unit,
-    onTapItemHandle: (String) -> Unit,
-    onPayInvoice: (String) -> Unit
+    onStartVoiceRecording: () -> Unit = {},
+    onStopVoiceRecording: () -> Unit = {},
+    onCancelVoiceRecording: () -> Unit = {},
+    onOpenDocComposer: () -> Unit = {},
+    onPickImage: () -> Unit = {}
 ) {
     val accent = MaterialTheme.colorScheme.primary
     val onAccent = MaterialTheme.colorScheme.onPrimary
@@ -426,8 +436,25 @@ fun StackWorkbenchDock(
 
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
                         ) {
+                            DockMiniChip(
+                                label = "📝",
+                                active = false,
+                                onClick = onOpenDocComposer
+                            )
+                            DockMiniChip(
+                                label = if (isRecording) "⏹" else "🎙️",
+                                active = isRecording,
+                                onClick = if (isRecording) onStopVoiceRecording else onStartVoiceRecording
+                            )
+                            DockMiniChip(
+                                label = "🖼️",
+                                active = false,
+                                onClick = onPickImage
+                            )
+
                             Surface(
                                 onClick = {
                                     editMode = !editMode
@@ -721,8 +748,7 @@ fun StackWorkbenchDock(
                                 inspectedTree?.let { tree ->
                                     UiTreeView(
                                         tree = tree,
-                                        onTapHandle = onTapItemHandle,
-                                        onPayInvoice = onPayInvoice
+                                        callbacks = uiCallbacks.copy(inStackInspector = true)
                                     )
                                 }
                             }
@@ -774,6 +800,32 @@ fun StackWorkbenchDock(
                             }
                         }
                     }
+                }
+                HorizontalDivider()
+            }
+
+            if (isRecording) {
+                Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                    RecordingBanner(
+                        elapsedMs = recordingElapsedMs,
+                        liveBars = recordingBars,
+                        onCancel = onCancelVoiceRecording,
+                        onStopToStack = onStopVoiceRecording
+                    )
+                }
+                HorizontalDivider()
+            } else if (!showStackPanel && canUseInputDock) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    DockMiniChip(label = "📝 New Doc", active = false, onClick = onOpenDocComposer)
+                    DockMiniChip(label = "🎙️ Voice Note", active = false, onClick = onStartVoiceRecording)
+                    DockMiniChip(label = "🖼️ Image", active = false, onClick = onPickImage)
                 }
                 HorizontalDivider()
             }
@@ -887,6 +939,31 @@ fun StackWorkbenchDock(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DockMiniChip(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    val accent = MaterialTheme.colorScheme.primary
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(8.dp),
+        color = if (active) accent.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            1.dp,
+            if (active) accent else MaterialTheme.colorScheme.outlineVariant
+        )
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (active) accent else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        )
     }
 }
 

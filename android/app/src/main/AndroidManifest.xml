@@ -92,9 +92,10 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
-    <!-- Optional Camera (QR Introductions) & Contacts ("My Contact" Profile Import) -->
+    <!-- Optional Camera (QR Introductions), Contacts ("My Contact" Profile Import) & Microphone (Voice Notes) -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <!-- Notifications, Foreground Mesh Service, Periodic Sync & WakeLock -->

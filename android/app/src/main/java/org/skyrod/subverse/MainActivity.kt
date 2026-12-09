@@ -2,8 +2,11 @@ package org.skyrod.subverse
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -11,8 +14,10 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -97,16 +102,20 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.skyrod.subverse.audio.AndroidVoicePlayer
+import org.skyrod.subverse.audio.AndroidVoiceRecorder
 import org.skyrod.subverse.ffi.ContactProvenance
 import org.skyrod.subverse.ffi.DeviceDelegationInfo
 import org.skyrod.subverse.ffi.HistoryEntry
 import org.skyrod.subverse.ffi.HostNetworkState
+import org.skyrod.subverse.ffi.ItemRelationsView
 import org.skyrod.subverse.ffi.OnboardingStage
 import org.skyrod.subverse.ffi.OnboardingStatus
 import org.skyrod.subverse.ffi.PairDeviceStage
 import org.skyrod.subverse.ffi.PeerMeshStatus
 import org.skyrod.subverse.ffi.PublicIdentity
 import org.skyrod.subverse.ffi.QrIntroStage
+import org.skyrod.subverse.ffi.ResponseTargetOption
 import org.skyrod.subverse.ffi.StackPill
 import org.skyrod.subverse.ffi.SubverseNode
 import org.skyrod.subverse.ffi.SuggestedWord
@@ -114,14 +123,20 @@ import org.skyrod.subverse.ffi.UiKind
 import org.skyrod.subverse.ffi.UiTree
 import org.skyrod.subverse.ffi.WeaveItem
 import org.skyrod.subverse.ffi.WeaveSummary
+import org.skyrod.subverse.ui.DocumentReaderDialog
 import org.skyrod.subverse.ui.GettingStartedScreen
+import org.skyrod.subverse.ui.ImageLightboxDialog
+import org.skyrod.subverse.ui.ItemRelationsDialog
 import org.skyrod.subverse.ui.LinkNewDeviceSheet
+import org.skyrod.subverse.ui.MarkdownDocComposerDialog
 import org.skyrod.subverse.ui.OnlineIntroConfirmDialog
 import org.skyrod.subverse.ui.PersonaBadgeButton
 import org.skyrod.subverse.ui.QrIntroduceSheet
 import org.skyrod.subverse.ui.ReceptionBarsButton
+import org.skyrod.subverse.ui.RespondDialog
 import org.skyrod.subverse.ui.StackWorkbenchDock
 import org.skyrod.subverse.ui.TypeIconBadge
+import org.skyrod.subverse.ui.UiRenderCallbacks
 import org.skyrod.subverse.ui.UiTreeView
 import org.skyrod.subverse.ui.UpgradeDelegationDialog
 import org.skyrod.subverse.ui.rememberDecodedBitmap
@@ -238,6 +253,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var isKcatsMode by remember { mutableStateOf(false) }
     var composerText by remember { mutableStateOf("") }
     var errorBanner by remember { mutableStateOf<String?>(null) }
+    var statusBanner by remember { mutableStateOf<String?>(null) }
     var showContactInfo by remember { mutableStateOf(false) }
     var showNetDialog by remember { mutableStateOf(false) }
     var showPersonaSheet by remember { mutableStateOf(false) }
@@ -246,6 +262,89 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var showLinkDeviceSheet by remember { mutableStateOf(false) }
     var showUpgradeDelegationDialog by remember { mutableStateOf(false) }
     var pendingOnlineInvite by remember { mutableStateOf<UiKind.IntroInvite?>(null) }
+    var showDocComposer by remember { mutableStateOf(false) }
+    var docReaderState by remember { mutableStateOf<DocReaderUiState?>(null) }
+    var relationsModalState by remember { mutableStateOf<RelationsUiState?>(null) }
+    var respondModalState by remember { mutableStateOf<RespondUiState?>(null) }
+    var lightboxImage by remember { mutableStateOf<Pair<String, ByteArray>?>(null) }
+
+    val voiceRecorder = remember { AndroidVoiceRecorder() }
+    val voicePlayer = remember { AndroidVoicePlayer() }
+    DisposableEffect(Unit) {
+        onDispose {
+            voiceRecorder.cancel()
+            voicePlayer.release()
+        }
+    }
+    val isRecording by voiceRecorder.isRecording.collectAsState()
+    val recordingElapsedMs by voiceRecorder.elapsedMs.collectAsState()
+    val recordingBars by voiceRecorder.liveBars.collectAsState()
+    val activeAudio by voicePlayer.activePlayback.collectAsState()
+    val audioSpeed by voicePlayer.stickySpeed.collectAsState()
+    val audioBytesCache = remember { LinkedHashMap<String, ByteArray>(16, 0.75f, true) }
+
+    fun startRecordingNow() {
+        voicePlayer.stop()
+        voiceRecorder.start().fold(
+            onSuccess = {
+                errorBanner = null
+                statusBanner = "Recording voice note…"
+            },
+            onFailure = { err ->
+                errorBanner = err.message ?: "Could not start voice recording"
+            }
+        )
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startRecordingNow()
+        } else {
+            errorBanner = "Microphone permission is required to record voice notes."
+        }
+    }
+
+    fun requestOrStartVoiceRecording() {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            startRecordingNow()
+        } else {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                val res = runCatching { SubverseRuntime.ingestImageUri(context, node, uri) }
+                withContext(Dispatchers.Main) {
+                    res.fold(
+                        onSuccess = { out ->
+                            if (out.ok) {
+                                errorBanner = null
+                                statusBanner = "Added image onto Stack (ToS)"
+                                stackExpanded = true
+                                selectedSlot = 0
+                                refreshTick++
+                            } else {
+                                errorBanner = out.errorMessage
+                            }
+                        },
+                        onFailure = { err ->
+                            errorBanner = err.message ?: "Failed reading selected image"
+                        }
+                    )
+                }
+            }
+        }
+    }
     var onboardingStatus by remember { mutableStateOf(node.onboardingStatus()) }
     var publicIdentity by remember { mutableStateOf(node.publicIdentity()) }
     var qrIntroStatus by remember { mutableStateOf(node.qrIntroStatus()) }
@@ -358,7 +457,18 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             val pairSt = node.devicePairStatus()
             val delInfo = node.deviceDelegationInfo()
             val prov = if (wid != null) node.contactProvenance(wid) else null
-            RefreshSnapshot(weaveList, items, pills, safeSlot, tree, words, hist, addr, mesh, onb, pubId, qrSt, pairSt, delInfo, prov)
+            val openDoc = docReaderState?.let { dr ->
+                val lookup = dr.itemHandle ?: dr.docId
+                val updatedTree = node.inspectItemByHandleOrId(lookup)
+                    ?: node.inspectItemByHandleOrId(dr.docId)
+                val updatedRel = node.inspectItemRelations(dr.docId)
+                updatedTree to updatedRel
+            }
+            val openRel = relationsModalState?.let { rm ->
+                val tid = rm.view.targetId
+                node.inspectItemByHandleOrId(tid) to node.inspectItemRelations(tid)
+            }
+            RefreshSnapshot(weaveList, items, pills, safeSlot, tree, words, hist, addr, mesh, onb, pubId, qrSt, pairSt, delInfo, prov, openDoc, openRel)
         }
         weaves = snapshot.weaves
         weaveItems = snapshot.items
@@ -378,6 +488,12 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         pairStage = snapshot.pairStage
         delegationInfo = snapshot.delegationInfo
         activeProvenance = snapshot.provenance
+        snapshot.openDocRefresh?.let { (t, rel) ->
+            docReaderState = docReaderState?.copy(tree = t ?: docReaderState!!.tree, relations = rel)
+        }
+        snapshot.openRelRefresh?.let { (t, rel) ->
+            relationsModalState = relationsModalState?.copy(targetTree = t, view = rel)
+        }
     }
 
     if (onboardingStatus.stage !is OnboardingStage.Ready) {
@@ -391,6 +507,231 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         )
         return
     }
+
+    fun openDocumentReader(
+        itemHandle: String?,
+        docId: String,
+        initialAnchor: String? = null,
+        pushHistory: Boolean = false
+    ) {
+        val baseId = docId.substringBefore('#')
+        val history = if (pushHistory) {
+            val cur = docReaderState
+            if (cur != null && cur.docId != baseId) {
+                cur.history + (cur.itemHandle to cur.docId)
+            } else {
+                cur?.history ?: emptyList()
+            }
+        } else {
+            emptyList()
+        }
+        scope.launch(Dispatchers.IO) {
+            val lookup = itemHandle ?: baseId
+            runCatching { node.ensureDocumentSynced(lookup) }
+            val tree = node.inspectItemByHandleOrId(lookup)
+                ?: node.inspectItemByHandleOrId(baseId)
+            if (tree == null) {
+                withContext(Dispatchers.Main) {
+                    errorBanner = "Could not open document '$baseId'."
+                }
+                return@launch
+            }
+            val rootNode = tree.nodes.getOrNull(tree.root.toInt())
+            val effId = when (val rk = rootNode?.kind) {
+                is UiKind.Document -> rk.docId.ifBlank { baseId }
+                else -> rootNode?.itemId ?: baseId
+            }
+            val relations = node.inspectItemRelations(effId)
+            withContext(Dispatchers.Main) {
+                errorBanner = null
+                docReaderState = DocReaderUiState(
+                    docId = effId,
+                    itemHandle = itemHandle,
+                    tree = tree,
+                    relations = relations,
+                    initialAnchor = initialAnchor,
+                    history = history
+                )
+            }
+        }
+    }
+
+    fun openCitationTarget(targetId: String, itemHandle: String?) {
+        val parts = targetId.split('#', limit = 2)
+        val baseId = parts[0]
+        val fragOpt = parts.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+        scope.launch(Dispatchers.IO) {
+            val key = itemHandle ?: baseId
+            runCatching { node.ensureDocumentSynced(key) }
+            val treeOpt = node.inspectItemByHandleOrId(key)
+                ?: node.inspectItemByHandleOrId(baseId)
+            val rootKind = treeOpt?.nodes?.getOrNull(treeOpt.root.toInt())?.kind
+            if (rootKind is UiKind.Document) {
+                withContext(Dispatchers.Main) {
+                    openDocumentReader(
+                        itemHandle = itemHandle,
+                        docId = baseId,
+                        initialAnchor = fragOpt,
+                        pushHistory = docReaderState != null
+                    )
+                }
+                return@launch
+            }
+            if (treeOpt == null && baseId.startsWith("wiki:", ignoreCase = true)) {
+                withContext(Dispatchers.Main) {
+                    statusBanner = "Page '$baseId' not found in dataset"
+                }
+                return@launch
+            }
+            val view = node.inspectItemRelations(baseId)
+            withContext(Dispatchers.Main) {
+                relationsModalState = RelationsUiState(view = view, targetTree = treeOpt)
+            }
+        }
+    }
+
+    fun toggleAudioPlay(audioId: String, itemHandle: String?, durationMs: Long) {
+        if (isRecording) {
+            voiceRecorder.cancel()
+        }
+        val activeSame = activeAudio?.audioId == audioId
+        if (activeSame) {
+            voicePlayer.playOrToggle(audioId, ByteArray(0), durationMs).onFailure {
+                errorBanner = it.message
+            }
+            return
+        }
+        val cached = audioBytesCache[audioId]
+        if (cached != null) {
+            voicePlayer.playOrToggle(audioId, cached, durationMs).fold(
+                onSuccess = { errorBanner = null },
+                onFailure = { errorBanner = it.message }
+            )
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            val lookup = itemHandle ?: audioId
+            val bytes = node.readAudioBytes(lookup)
+            withContext(Dispatchers.Main) {
+                if (bytes == null || bytes.isEmpty()) {
+                    errorBanner = "Audio stream is not synced locally yet (or key is withheld)."
+                } else {
+                    if (audioBytesCache.size >= 16) {
+                        audioBytesCache.keys.firstOrNull()?.let { audioBytesCache.remove(it) }
+                    }
+                    audioBytesCache[audioId] = bytes
+                    voicePlayer.playOrToggle(audioId, bytes, durationMs).fold(
+                        onSuccess = { errorBanner = null },
+                        onFailure = { errorBanner = it.message }
+                    )
+                }
+            }
+        }
+    }
+
+    fun seekAudio(audioId: String, itemHandle: String?, durationMs: Long, fraction: Float) {
+        if (isRecording) {
+            voiceRecorder.cancel()
+        }
+        val activeSame = activeAudio?.audioId == audioId
+        if (activeSame) {
+            voicePlayer.seekFraction(audioId, null, durationMs, fraction).onFailure {
+                errorBanner = it.message
+            }
+            return
+        }
+        val cached = audioBytesCache[audioId]
+        if (cached != null) {
+            voicePlayer.seekFraction(audioId, cached, durationMs, fraction).fold(
+                onSuccess = { errorBanner = null },
+                onFailure = { errorBanner = it.message }
+            )
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            val bytes = node.readAudioBytes(itemHandle ?: audioId)
+            withContext(Dispatchers.Main) {
+                if (bytes == null || bytes.isEmpty()) {
+                    errorBanner = "Audio stream is not synced locally yet (or key is withheld)."
+                } else {
+                    if (audioBytesCache.size >= 16) {
+                        audioBytesCache.keys.firstOrNull()?.let { audioBytesCache.remove(it) }
+                    }
+                    audioBytesCache[audioId] = bytes
+                    voicePlayer.seekFraction(audioId, bytes, durationMs, fraction).fold(
+                        onSuccess = { errorBanner = null },
+                        onFailure = { errorBanner = it.message }
+                    )
+                }
+            }
+        }
+    }
+
+    val uiCallbacks = UiRenderCallbacks(
+        onTapHandle = { h ->
+            scope.launch(Dispatchers.IO) {
+                node.tapItemHandle(h)
+                withContext(Dispatchers.Main) { refreshTick++ }
+            }
+        },
+        onPayInvoice = { invId ->
+            val targetWeave = activeWeaveId ?: "workspace"
+            scope.launch(Dispatchers.IO) {
+                node.payInvoice(targetWeave, invId)
+                withContext(Dispatchers.Main) { refreshTick++ }
+            }
+        },
+        onAcceptIntro = { invite ->
+            pendingOnlineInvite = invite
+        },
+        onIgnoreIntro = { invId ->
+            scope.launch(Dispatchers.IO) {
+                node.ignoreIntroduction(invId)
+                withContext(Dispatchers.Main) { refreshTick++ }
+            }
+        },
+        activeAudio = activeAudio,
+        audioSpeed = audioSpeed,
+        onToggleAudioPlay = { aid, handle, dur -> toggleAudioPlay(aid, handle, dur) },
+        onSeekAudio = { aid, handle, dur, frac -> seekAudio(aid, handle, dur, frac) },
+        onCycleAudioSpeed = { voicePlayer.cycleSpeed() },
+        onOpenDocReader = { handle, did -> openDocumentReader(handle, did) },
+        onOpenCitation = { tid, handle -> openCitationTarget(tid, handle) },
+        onStartRespond = { handle, summary ->
+            scope.launch(Dispatchers.IO) {
+                val targets = node.responseTargetsForHandle(handle, activeWeaveId)
+                withContext(Dispatchers.Main) {
+                    respondModalState = RespondUiState(
+                        targetHandle = handle,
+                        targetSummary = summary,
+                        targets = targets
+                    )
+                }
+            }
+        },
+        onOpenRelations = { tid, title ->
+            scope.launch(Dispatchers.IO) {
+                val targetTree = node.inspectItemByHandleOrId(tid)
+                val view = node.inspectItemRelations(tid)
+                val effView = if (view.targetTitle == tid && title.isNotBlank()) {
+                    view.copy(targetTitle = title)
+                } else {
+                    view
+                }
+                withContext(Dispatchers.Main) {
+                    relationsModalState = RelationsUiState(view = effView, targetTree = targetTree)
+                }
+            }
+        },
+        onCopyText = { label, text ->
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("Subverse $label", text))
+            statusBanner = "Copied $label to clipboard"
+        },
+        onOpenImageLightbox = { title, bytes ->
+            lightboxImage = title to bytes
+        }
+    )
 
     if (activeWeaveId == null) {
         WeavesScreen(
@@ -729,6 +1070,38 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             }
                         }
 
+                        AnimatedVisibility(visible = statusBanner != null) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = statusBanner ?: "",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = { statusBanner = null },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Close,
+                                            contentDescription = "Dismiss status",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         AnimatedVisibility(visible = errorBanner != null) {
                             Surface(
                                 color = MaterialTheme.colorScheme.errorContainer,
@@ -776,6 +1149,10 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         isKcatsMode = isKcatsMode,
                         composerText = composerText,
                         weaveTitle = currentSummary?.title ?: "",
+                        isRecording = isRecording,
+                        recordingElapsedMs = recordingElapsedMs,
+                        recordingBars = recordingBars,
+                        uiCallbacks = uiCallbacks,
                         onDockTopYChanged = { y -> dockTopRootY = y },
                         onPillDragUpdate = { pill, rootPos ->
                             draggingPill = pill
@@ -874,18 +1251,30 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                 }
                             }
                         },
-                        onTapItemHandle = { handle ->
+                        onStartVoiceRecording = { requestOrStartVoiceRecording() },
+                        onStopVoiceRecording = {
                             scope.launch(Dispatchers.IO) {
-                                node.tapItemHandle(handle)
-                                withContext(Dispatchers.Main) { refreshTick++ }
+                                val (sr, pcm) = voiceRecorder.stop()
+                                val outcome = node.ingestVoiceNotePcm("Voice Note", sr.toUInt(), pcm)
+                                withContext(Dispatchers.Main) {
+                                    if (outcome.ok) {
+                                        errorBanner = null
+                                        statusBanner = "Saved Voice Note onto Stack (ToS)"
+                                        stackExpanded = true
+                                        selectedSlot = 0
+                                        refreshTick++
+                                    } else {
+                                        errorBanner = outcome.errorMessage
+                                    }
+                                }
                             }
                         },
-                        onPayInvoice = { invId ->
-                            scope.launch(Dispatchers.IO) {
-                                node.payInvoice(cidNonNull, invId)
-                                withContext(Dispatchers.Main) { refreshTick++ }
-                            }
-                        }
+                        onCancelVoiceRecording = {
+                            voiceRecorder.cancel()
+                            statusBanner = "Canceled voice recording"
+                        },
+                        onOpenDocComposer = { showDocComposer = true },
+                        onPickImage = { imagePickerLauncher.launch("image/*") }
                     )
                 }
             ) { innerPadding ->
@@ -926,27 +1315,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         items(weaveItems, key = { it.id }) { item ->
                             UiTreeView(
                                 tree = item.content,
-                                onTapHandle = { h ->
-                                    scope.launch(Dispatchers.IO) {
-                                        node.tapItemHandle(h)
-                                        withContext(Dispatchers.Main) { refreshTick++ }
-                                    }
-                                },
-                                onPayInvoice = { invId ->
-                                    scope.launch(Dispatchers.IO) {
-                                        node.payInvoice(cidNonNull, invId)
-                                        withContext(Dispatchers.Main) { refreshTick++ }
-                                    }
-                                },
-                                onAcceptIntro = { invite ->
-                                    pendingOnlineInvite = invite
-                                },
-                                onIgnoreIntro = { invId ->
-                                    scope.launch(Dispatchers.IO) {
-                                        node.ignoreIntroduction(invId)
-                                        withContext(Dispatchers.Main) { refreshTick++ }
-                                    }
-                                },
+                                callbacks = uiCallbacks,
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
@@ -1423,6 +1792,120 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         )
     }
 
+    if (showDocComposer) {
+        MarkdownDocComposerDialog(
+            node = node,
+            stackPills = stackPills,
+            callbacks = uiCallbacks,
+            onDismiss = { showDocComposer = false },
+            onSavedToStack = { savedTitle ->
+                showDocComposer = false
+                errorBanner = null
+                statusBanner = "Saved Document '$savedTitle' onto Stack (ToS)"
+                stackExpanded = true
+                selectedSlot = 0
+                refreshTick++
+            }
+        )
+    }
+
+    docReaderState?.let { dr ->
+        DocumentReaderDialog(
+            docId = dr.docId,
+            tree = dr.tree,
+            relations = dr.relations,
+            initialAnchor = dr.initialAnchor,
+            callbacks = uiCallbacks,
+            onDismiss = { docReaderState = null },
+            onBackInHistory = if (dr.history.isNotEmpty()) {
+                {
+                    val prev = dr.history.last()
+                    val rest = dr.history.dropLast(1)
+                    docReaderState = dr.copy(history = rest)
+                    openDocumentReader(
+                        itemHandle = prev.first,
+                        docId = prev.second,
+                        initialAnchor = null,
+                        pushHistory = false
+                    )
+                }
+            } else {
+                null
+            }
+        )
+    }
+
+    relationsModalState?.let { rm ->
+        ItemRelationsDialog(
+            view = rm.view,
+            targetTree = rm.targetTree,
+            callbacks = uiCallbacks,
+            onDismiss = { relationsModalState = null }
+        )
+    }
+
+    respondModalState?.let { draft ->
+        val tosPill = stackPills.firstOrNull()
+        RespondDialog(
+            targetSummary = draft.targetSummary,
+            targets = draft.targets,
+            hasStackTos = tosPill != null,
+            stackTosSummary = tosPill?.summary,
+            errorMessage = draft.errorMessage,
+            onDismiss = { respondModalState = null },
+            onSubmitText = { opt, replyText ->
+                scope.launch(Dispatchers.IO) {
+                    val out = node.sendResponse(
+                        draft.targetHandle,
+                        opt.kind,
+                        opt.targetId,
+                        replyText,
+                        null
+                    )
+                    withContext(Dispatchers.Main) {
+                        if (out.ok) {
+                            respondModalState = null
+                            errorBanner = null
+                            statusBanner = "Published response → ${opt.label}"
+                            refreshTick++
+                        } else {
+                            respondModalState = draft.copy(errorMessage = out.errorMessage)
+                        }
+                    }
+                }
+            },
+            onSubmitStackTos = { opt ->
+                scope.launch(Dispatchers.IO) {
+                    val out = node.sendResponse(
+                        draft.targetHandle,
+                        opt.kind,
+                        opt.targetId,
+                        "",
+                        0u
+                    )
+                    withContext(Dispatchers.Main) {
+                        if (out.ok) {
+                            respondModalState = null
+                            errorBanner = null
+                            statusBanner = "Published Stack ToS response → ${opt.label}"
+                            refreshTick++
+                        } else {
+                            respondModalState = draft.copy(errorMessage = out.errorMessage)
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    lightboxImage?.let { (imgTitle, imgBytes) ->
+        ImageLightboxDialog(
+            title = imgTitle,
+            bytes = imgBytes,
+            onDismiss = { lightboxImage = null }
+        )
+    }
+
     if (showHistorySheet) {
         ModalBottomSheet(onDismissRequest = { showHistorySheet = false }) {
             Column(
@@ -1459,6 +1942,27 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     }
 }
 
+private data class DocReaderUiState(
+    val docId: String,
+    val itemHandle: String?,
+    val tree: UiTree,
+    val relations: ItemRelationsView,
+    val initialAnchor: String?,
+    val history: List<Pair<String?, String>>
+)
+
+private data class RelationsUiState(
+    val view: ItemRelationsView,
+    val targetTree: UiTree?
+)
+
+private data class RespondUiState(
+    val targetHandle: String,
+    val targetSummary: String,
+    val targets: List<ResponseTargetOption>,
+    val errorMessage: String? = null
+)
+
 private data class RefreshSnapshot(
     val weaves: List<WeaveSummary>,
     val items: List<WeaveItem>,
@@ -1474,7 +1978,9 @@ private data class RefreshSnapshot(
     val qrStage: QrIntroStage,
     val pairStage: PairDeviceStage,
     val delegationInfo: DeviceDelegationInfo,
-    val provenance: ContactProvenance?
+    val provenance: ContactProvenance?,
+    val openDocRefresh: Pair<UiTree?, ItemRelationsView>? = null,
+    val openRelRefresh: Pair<UiTree?, ItemRelationsView>? = null
 )
 
 @Composable

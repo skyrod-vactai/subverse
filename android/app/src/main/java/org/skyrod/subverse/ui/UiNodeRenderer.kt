@@ -5,6 +5,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,7 +26,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
@@ -59,18 +59,35 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.skyrod.subverse.audio.ActiveAudioPlayback
 import org.skyrod.subverse.ffi.CollectionMode
 import org.skyrod.subverse.ffi.UiKind
 import org.skyrod.subverse.ffi.UiNode
 import org.skyrod.subverse.ffi.UiTree
 
+data class UiRenderCallbacks(
+    val onTapHandle: (String) -> Unit,
+    val onPayInvoice: (String) -> Unit,
+    val onAcceptIntro: ((UiKind.IntroInvite) -> Unit)? = null,
+    val onIgnoreIntro: ((String) -> Unit)? = null,
+    val activeAudio: ActiveAudioPlayback? = null,
+    val audioSpeed: Float = 1.0f,
+    val onToggleAudioPlay: ((audioId: String, itemHandle: String?, durationMs: Long) -> Unit)? = null,
+    val onSeekAudio: ((audioId: String, itemHandle: String?, durationMs: Long, fraction: Float) -> Unit)? = null,
+    val onCycleAudioSpeed: (() -> Unit)? = null,
+    val onOpenDocReader: ((itemHandle: String?, docId: String) -> Unit)? = null,
+    val onOpenCitation: ((targetId: String, itemHandle: String?) -> Unit)? = null,
+    val onStartRespond: ((itemHandle: String, summary: String) -> Unit)? = null,
+    val onOpenRelations: ((targetId: String, title: String) -> Unit)? = null,
+    val onCopyText: ((label: String, text: String) -> Unit)? = null,
+    val onOpenImageLightbox: ((title: String, bytes: ByteArray) -> Unit)? = null,
+    val inStackInspector: Boolean = false
+)
+
 @Composable
 fun UiTreeView(
     tree: UiTree,
-    onTapHandle: (String) -> Unit,
-    onPayInvoice: (String) -> Unit,
-    onAcceptIntro: ((UiKind.IntroInvite) -> Unit)? = null,
-    onIgnoreIntro: ((String) -> Unit)? = null,
+    callbacks: UiRenderCallbacks,
     modifier: Modifier = Modifier
 ) {
     val rootIdx = tree.root.toInt()
@@ -78,10 +95,8 @@ fun UiTreeView(
         UiNodeView(
             tree = tree,
             node = tree.nodes[rootIdx],
-            onTapHandle = onTapHandle,
-            onPayInvoice = onPayInvoice,
-            onAcceptIntro = onAcceptIntro,
-            onIgnoreIntro = onIgnoreIntro,
+            callbacks = callbacks,
+            showActions = true,
             modifier = modifier
         )
     }
@@ -92,13 +107,15 @@ fun UiTreeView(
 fun UiNodeView(
     tree: UiTree,
     node: UiNode,
-    onTapHandle: (String) -> Unit,
-    onPayInvoice: (String) -> Unit,
-    onAcceptIntro: ((UiKind.IntroInvite) -> Unit)? = null,
-    onIgnoreIntro: ((String) -> Unit)? = null,
+    callbacks: UiRenderCallbacks,
+    showActions: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val accentColor = MaterialTheme.colorScheme.primary
+    val onTapHandle = callbacks.onTapHandle
+    val onPayInvoice = callbacks.onPayInvoice
+    val onAcceptIntro = callbacks.onAcceptIntro
+    val onIgnoreIntro = callbacks.onIgnoreIntro
     when (val k = node.kind) {
         is UiKind.Text -> {
             Text(
@@ -159,6 +176,12 @@ fun UiNodeView(
                 modifier = modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (showActions && node.respondsTo != null) {
+                        RespondsToChip(
+                            parent = node.respondsTo!!,
+                            onOpenCitation = callbacks.onOpenCitation
+                        )
+                    }
                     if (bmp != null) {
                         Image(
                             bitmap = bmp,
@@ -168,7 +191,38 @@ fun UiNodeView(
                                 .fillMaxWidth()
                                 .height(140.dp)
                                 .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = callbacks.onOpenImageLightbox != null) {
+                                    k.previewBytes?.let { bytes ->
+                                        callbacks.onOpenImageLightbox?.invoke(k.alt, bytes)
+                                    }
+                                }
                         )
+                    } else {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.65f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = if (!k.reshareAllowed) "🔒" else "⏳",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                Text(
+                                    text = if (!k.reshareAllowed) {
+                                        "Encrypted image (key withheld)"
+                                    } else {
+                                        "Syncing image stream…"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -227,30 +281,28 @@ fun UiNodeView(
                             )
                         }
                     }
+                    if (showActions) {
+                        RelationsFooterRow(
+                            itemHandle = node.itemHandle,
+                            itemId = node.itemId,
+                            responseCount = node.responseCount,
+                            citedByCount = node.citedByCount,
+                            summaryHint = k.alt,
+                            callbacks = callbacks
+                        )
+                    }
                 }
             }
         }
 
         is UiKind.Audio -> {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                modifier = modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(Icons.Default.AudioFile, contentDescription = null, tint = accentColor)
-                    Text(
-                        text = k.title,
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text("1.0×", style = MaterialTheme.typography.labelSmall)
-                }
-            }
+            VoiceNoteCard(
+                node = node,
+                audio = k,
+                callbacks = callbacks,
+                showActions = showActions,
+                modifier = modifier
+            )
         }
 
         is UiKind.Video -> {
@@ -336,6 +388,15 @@ fun UiNodeView(
         }
 
         is UiKind.Message -> {
+            val contentIdx = k.contentNode.toInt()
+            val innerNode = tree.nodes.getOrNull(contentIdx)
+            val parentRef = node.respondsTo ?: innerNode?.respondsTo
+            val respCnt = maxOf(node.responseCount, innerNode?.responseCount ?: 0u)
+            val citeCnt = maxOf(node.citedByCount, innerNode?.citedByCount ?: 0u)
+            val effHandle = node.itemHandle ?: innerNode?.itemHandle
+            val effId = node.itemId ?: innerNode?.itemId
+            val summaryHint = innerNode?.let { nodeSummaryHint(tree, it) } ?: "Message"
+
             Row(
                 modifier = modifier.fillMaxWidth(),
                 horizontalArrangement = if (k.isOwn) Arrangement.End else Arrangement.Start
@@ -362,8 +423,14 @@ fun UiNodeView(
                 ) {
                     Column(
                         modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        if (showActions && parentRef != null) {
+                            RespondsToChip(
+                                parent = parentRef,
+                                onOpenCitation = callbacks.onOpenCitation
+                            )
+                        }
                         if (!k.isOwn && k.authorName.isNotBlank()) {
                             Text(
                                 text = k.authorName,
@@ -372,28 +439,42 @@ fun UiNodeView(
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
-                        val contentIdx = k.contentNode.toInt()
-                        if (contentIdx in tree.nodes.indices) {
+                        if (innerNode != null) {
                             UiNodeView(
                                 tree = tree,
-                                node = tree.nodes[contentIdx],
-                                onTapHandle = onTapHandle,
-                                onPayInvoice = onPayInvoice,
-                                onAcceptIntro = onAcceptIntro,
-                                onIgnoreIntro = onIgnoreIntro
+                                node = innerNode,
+                                callbacks = callbacks,
+                                showActions = false
                             )
                         }
-                        if (k.sentAtDisplay.isNotBlank()) {
-                            Text(
-                                text = k.sentAtDisplay,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (k.isOwn) {
-                                    MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f)
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                modifier = Modifier.align(Alignment.End)
-                            )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (showActions) {
+                                RelationsFooterRow(
+                                    itemHandle = effHandle,
+                                    itemId = effId,
+                                    responseCount = respCnt,
+                                    citedByCount = citeCnt,
+                                    summaryHint = summaryHint,
+                                    callbacks = callbacks
+                                )
+                            } else {
+                                Spacer(modifier = Modifier.width(1.dp))
+                            }
+                            if (k.sentAtDisplay.isNotBlank()) {
+                                Text(
+                                    text = k.sentAtDisplay,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (k.isOwn) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f)
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -714,6 +795,12 @@ fun UiNodeView(
                 modifier = modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (showActions && node.respondsTo != null) {
+                        RespondsToChip(
+                            parent = node.respondsTo!!,
+                            onOpenCitation = callbacks.onOpenCitation
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -731,7 +818,15 @@ fun UiNodeView(
                                     modifier = Modifier
                                         .size(48.dp)
                                         .clip(RoundedCornerShape(10.dp))
-                                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                        .clickable(enabled = mediaBmp != null && callbacks.onOpenImageLightbox != null) {
+                                            mediaImg?.previewBytes?.let { bytes ->
+                                                callbacks.onOpenImageLightbox?.invoke(
+                                                    k.title ?: mediaImg.alt,
+                                                    bytes
+                                                )
+                                            }
+                                        },
                                     contentAlignment = Alignment.Center
                                 ) {
                                     if (mediaBmp != null) {
@@ -778,8 +873,8 @@ fun UiNodeView(
                                 UiNodeView(
                                     tree = tree,
                                     node = tree.nodes[mIdx],
-                                    onTapHandle = onTapHandle,
-                                    onPayInvoice = onPayInvoice
+                                    callbacks = callbacks,
+                                    showActions = false
                                 )
                             }
                             node.itemHandle?.let { handle ->
@@ -816,6 +911,17 @@ fun UiNodeView(
                                 }
                             }
                         }
+                    }
+
+                    if (showActions) {
+                        RelationsFooterRow(
+                            itemHandle = node.itemHandle,
+                            itemId = node.itemId,
+                            responseCount = node.responseCount,
+                            citedByCount = node.citedByCount,
+                            summaryHint = k.title ?: k.typeLabel ?: "Record",
+                            callbacks = callbacks
+                        )
                     }
                 }
             }
@@ -877,10 +983,8 @@ fun UiNodeView(
                                                 UiNodeView(
                                                     tree = tree,
                                                     node = tree.nodes[cIdx],
-                                                    onTapHandle = onTapHandle,
-                                                    onPayInvoice = onPayInvoice,
-                                                    onAcceptIntro = onAcceptIntro,
-                                                    onIgnoreIntro = onIgnoreIntro
+                                                    callbacks = callbacks,
+                                                    showActions = true
                                                 )
                                             }
                                         }
@@ -907,10 +1011,8 @@ fun UiNodeView(
                                         UiNodeView(
                                             tree = tree,
                                             node = tree.nodes[cIdx],
-                                            onTapHandle = onTapHandle,
-                                            onPayInvoice = onPayInvoice,
-                                            onAcceptIntro = onAcceptIntro,
-                                            onIgnoreIntro = onIgnoreIntro
+                                            callbacks = callbacks,
+                                            showActions = true
                                         )
                                     }
                                 }
@@ -922,66 +1024,14 @@ fun UiNodeView(
         }
 
         is UiKind.Document -> {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(
-                    1.dp,
-                    if (node.onStack || node.sealedInTosStream) accentColor else MaterialTheme.colorScheme.outlineVariant
-                ),
-                color = MaterialTheme.colorScheme.surface,
-                modifier = modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = k.title.ifBlank { "Untitled Document" },
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            val meta = listOfNotNull(
-                                k.authorName.takeIf { it.isNotBlank() },
-                                k.publishedAtDisplay.takeIf { it.isNotBlank() },
-                                "${k.readingTimeMins} min read".takeIf { k.readingTimeMins > 0u }
-                            ).joinToString(" • ")
-                            if (meta.isNotEmpty()) {
-                                Text(
-                                    text = meta,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                        node.itemHandle?.let { handle ->
-                            Spacer(modifier = Modifier.width(8.dp))
-                            PlusStackButton(
-                                onStack = node.onStack,
-                                sealedInStream = node.sealedInTosStream,
-                                onClick = { onTapHandle(handle) }
-                            )
-                        }
-                    }
-                    val previewText = k.summary.ifBlank { k.rawMarkdown.trim() }
-                    if (previewText.isNotBlank()) {
-                        Text(
-                            text = previewText,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 6,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
+            MarkdownDocumentCard(
+                tree = tree,
+                node = node,
+                doc = k,
+                callbacks = callbacks,
+                showActions = showActions,
+                modifier = modifier
+            )
         }
 
         is UiKind.KeyValueCard -> {
@@ -1057,10 +1107,8 @@ fun UiNodeView(
                                             UiNodeView(
                                                 tree = tree,
                                                 node = tree.nodes[vIdx],
-                                                onTapHandle = onTapHandle,
-                                                onPayInvoice = onPayInvoice,
-                                                onAcceptIntro = onAcceptIntro,
-                                                onIgnoreIntro = onIgnoreIntro
+                                                callbacks = callbacks,
+                                                showActions = false
                                             )
                                         }
                                     }
@@ -1230,6 +1278,22 @@ private fun formatBytes(bytes: Long): String {
         bytes >= 1_000L -> String.format("%.1f KB", bytes.toDouble() / 1_000.0)
         else -> "$bytes B"
     }
+}
+
+private fun nodeSummaryHint(tree: UiTree, node: UiNode): String {
+    val raw = when (val k = node.kind) {
+        is UiKind.Document -> k.title.ifBlank { "Document" }
+        is UiKind.Audio -> k.title.ifBlank { "Voice Note" }
+        is UiKind.Image -> k.alt.ifBlank { "Image" }
+        is UiKind.Text -> k.value
+        is UiKind.AssociationCard -> k.title ?: k.description ?: k.typeLabel ?: "Item"
+        is UiKind.Message -> tree.nodes.getOrNull(k.contentNode.toInt())
+            ?.let { nodeSummaryHint(tree, it) }
+            ?: "Message"
+        else -> "Item"
+    }
+    val trimmed = raw.trim()
+    return if (trimmed.length > 48) trimmed.take(48) + "…" else trimmed.ifBlank { "Item" }
 }
 
 private fun scalarTextPreview(node: UiNode): String? {

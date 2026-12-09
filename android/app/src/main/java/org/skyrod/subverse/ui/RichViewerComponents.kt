@@ -1,0 +1,1942 @@
+package org.skyrod.subverse.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.skyrod.subverse.audio.ActiveAudioPlayback
+import org.skyrod.subverse.ffi.ItemRelationsView
+import org.skyrod.subverse.ffi.MdAnchor
+import org.skyrod.subverse.ffi.MdBlock
+import org.skyrod.subverse.ffi.MdLink
+import org.skyrod.subverse.ffi.MdSpan
+import org.skyrod.subverse.ffi.ResponseTargetOption
+import org.skyrod.subverse.ffi.StackPill
+import org.skyrod.subverse.ffi.SubverseNode
+import org.skyrod.subverse.ffi.UiItemRef
+import org.skyrod.subverse.ffi.UiKind
+import org.skyrod.subverse.ffi.UiNode
+import org.skyrod.subverse.ffi.UiTree
+
+internal fun formatDurationMs(ms: Long, roundUpSubsecond: Boolean): String {
+    val totalSecs = when {
+        ms <= 0L -> 0L
+        roundUpSubsecond && ms < 1000L -> 1L
+        else -> ms / 1000L
+    }
+    return String.format("%02d:%02d", totalSecs / 60L, totalSecs % 60L)
+}
+
+internal fun formatSpeedLabel(speed: Float): String {
+    return when {
+        abs(speed - 1.5f) < 0.05f -> "1.5×"
+        abs(speed - 2.0f) < 0.05f -> "2×"
+        else -> "1×"
+    }
+}
+
+internal fun slugifyHeading(text: String): String {
+    val sb = StringBuilder()
+    for (ch in text.trim()) {
+        if (ch.isLetterOrDigit()) {
+            sb.append(ch.lowercaseChar())
+        } else if (ch == ' ' || ch == '-' || ch == '_') {
+            sb.append(if (ch == ' ') '-' else ch)
+        }
+    }
+    return sb.toString()
+}
+
+private fun percentDecode(s: String): String {
+    val bytes = s.toByteArray(Charsets.UTF_8)
+    val out = ArrayList<Byte>(bytes.size)
+    var i = 0
+    while (i < bytes.size) {
+        if (bytes[i] == '%'.code.toByte() && i + 2 < bytes.size) {
+            val hi = (bytes[i + 1].toInt() and 0xFF).toChar().digitToIntOrNull(16)
+            val lo = (bytes[i + 2].toInt() and 0xFF).toChar().digitToIntOrNull(16)
+            if (hi != null && lo != null) {
+                out.add(((hi shl 4) or lo).toByte())
+                i += 3
+                continue
+            }
+        }
+        out.add(bytes[i])
+        i++
+    }
+    return out.toByteArray().toString(Charsets.UTF_8)
+}
+
+internal fun resolveMdAnchor(anchors: List<MdAnchor>, target: String): Int? {
+    val raw = target.trim().trimStart('#').trim()
+    if (raw.isEmpty()) return null
+    anchors.firstOrNull { it.id == raw }?.let { return it.blockIndex.toInt() }
+    val rawLower = raw.lowercase()
+    anchors.firstOrNull { it.id.lowercase() == rawLower }?.let { return it.blockIndex.toInt() }
+    val decoded = percentDecode(raw)
+    if (decoded != raw) {
+        anchors.firstOrNull { it.id == decoded }?.let { return it.blockIndex.toInt() }
+        val decLower = decoded.lowercase()
+        anchors.firstOrNull { it.id.lowercase() == decLower }?.let { return it.blockIndex.toInt() }
+    }
+    val slug = slugifyHeading(decoded)
+    if (slug.isNotEmpty()) {
+        anchors.firstOrNull { it.id.lowercase() == slug }?.let { return it.blockIndex.toInt() }
+    }
+    return null
+}
+
+@Composable
+fun RecordingBanner(
+    elapsedMs: Long,
+    liveBars: List<Int>,
+    onCancel: () -> Unit,
+    onStopToStack: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val accent = MaterialTheme.colorScheme.primary
+    val danger = MaterialTheme.colorScheme.error
+    val secs = elapsedMs / 1000L
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f),
+        border = BorderStroke(1.dp, danger.copy(alpha = 0.45f)),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text("🔴", style = MaterialTheme.typography.bodyMedium)
+            Text(
+                text = String.format("%02d:%02d", secs / 60L, secs % 60L),
+                style = MaterialTheme.typography.labelMedium,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                color = danger
+            )
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(22.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                liveBars.forEach { level ->
+                    val frac = (level.coerceIn(6, 100) / 100f)
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height((frac * 18f).coerceAtLeast(3f).dp)
+                            .clip(RoundedCornerShape(1.5.dp))
+                            .background(accent)
+                    )
+                }
+            }
+            TextButton(
+                onClick = onCancel,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+            ) {
+                Text("Cancel", style = MaterialTheme.typography.labelSmall)
+            }
+            Button(
+                onClick = onStopToStack,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = accent),
+                modifier = Modifier.height(30.dp)
+            ) {
+                Text("⏹ Stop", style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+}
+
+@Composable
+fun RespondsToChip(
+    parent: UiItemRef,
+    onOpenCitation: ((targetId: String, itemHandle: String?) -> Unit)?,
+    modifier: Modifier = Modifier
+) {
+    val label = when {
+        parent.authorName.isNotBlank() && parent.title.isNotBlank() ->
+            "↩ Responds to ${parent.authorName}: ${parent.title}"
+        parent.title.isNotBlank() ->
+            "↩ Responds to ${parent.title}"
+        else ->
+            "↩ Responds to ${parent.targetId}"
+    }
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(enabled = onOpenCitation != null) {
+                onOpenCitation?.invoke(parent.targetId, parent.itemHandle)
+            }
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+        )
+    }
+}
+
+@Composable
+fun RelationsFooterRow(
+    itemHandle: String?,
+    itemId: String?,
+    responseCount: UInt,
+    citedByCount: UInt,
+    summaryHint: String,
+    callbacks: UiRenderCallbacks,
+    modifier: Modifier = Modifier
+) {
+    val hasRespond = itemHandle != null && callbacks.onStartRespond != null
+    val hasCounts = itemId != null && (responseCount > 0u || citedByCount > 0u) && callbacks.onOpenRelations != null
+    if (!hasRespond && !hasCounts) return
+
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (hasRespond) {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { callbacks.onStartRespond?.invoke(itemHandle!!, summaryHint) }
+            ) {
+                Text(
+                    text = "↩ Respond",
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
+        if (hasCounts && itemId != null) {
+            if (responseCount > 0u) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { callbacks.onOpenRelations?.invoke(itemId, summaryHint) }
+                ) {
+                    Text(
+                        text = "💬 $responseCount",
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+            if (citedByCount > 0u) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { callbacks.onOpenRelations?.invoke(itemId, summaryHint) }
+                ) {
+                    Text(
+                        text = "🔗 $citedByCount",
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun VoiceNoteCard(
+    node: UiNode,
+    audio: UiKind.Audio,
+    callbacks: UiRenderCallbacks,
+    showActions: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val accentColor = MaterialTheme.colorScheme.primary
+    val active = callbacks.activeAudio?.takeIf { it.audioId == audio.audioId }
+    val isPlaying = active?.playing == true
+    val progress = active?.progress?.coerceIn(0f, 1f) ?: 0f
+    val posMs = active?.positionMs ?: 0L
+    val declaredDur = audio.durationMs.toLong()
+    val effDurMs = if (declaredDur > 0L) declaredDur else (active?.durationMs ?: 0L)
+    val speed = active?.speed ?: callbacks.audioSpeed
+    val canAttemptPlay = audio.blobReady || audio.reshareAllowed
+    val highlighted = node.onStack || node.sealedInTosStream
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(
+            1.dp,
+            if (highlighted) accentColor else MaterialTheme.colorScheme.outlineVariant
+        ),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (showActions && node.respondsTo != null) {
+                RespondsToChip(
+                    parent = node.respondsTo!!,
+                    onOpenCitation = callbacks.onOpenCitation
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (canAttemptPlay && callbacks.onToggleAudioPlay != null) {
+                    Surface(
+                        onClick = {
+                            callbacks.onToggleAudioPlay.invoke(
+                                audio.audioId,
+                                node.itemHandle,
+                                effDurMs
+                            )
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isPlaying) accentColor else MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isPlaying) accentColor else MaterialTheme.colorScheme.outlineVariant
+                        )
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isPlaying) {
+                                Text(
+                                    text = "⏸",
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            } else {
+                                Icon(
+                                    Icons.Default.PlayArrow,
+                                    contentDescription = if (audio.blobReady) "Play voice note" else "Sync & play voice note",
+                                    tint = accentColor,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                            Icon(
+                                Icons.Default.Lock,
+                                contentDescription = "Key withheld",
+                                tint = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+
+                ScrubbableWaveform(
+                    waveform = audio.waveform,
+                    progress = progress,
+                    enabled = canAttemptPlay && callbacks.onSeekAudio != null,
+                    onSeek = { frac ->
+                        callbacks.onSeekAudio?.invoke(
+                            audio.audioId,
+                            node.itemHandle,
+                            effDurMs,
+                            frac
+                        )
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp)
+                )
+
+                if ((canAttemptPlay || active != null) && callbacks.onCycleAudioSpeed != null) {
+                    val speedActive = abs(speed - 1.0f) > 0.05f
+                    Surface(
+                        onClick = callbacks.onCycleAudioSpeed,
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (speedActive) accentColor.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(
+                            1.dp,
+                            if (speedActive) accentColor else MaterialTheme.colorScheme.outlineVariant
+                        )
+                    ) {
+                        Text(
+                            text = formatSpeedLabel(speed),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (speedActive) accentColor else MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+
+            val metaParts = mutableListOf<String>()
+            if (effDurMs > 0L || posMs > 0L) {
+                metaParts.add(
+                    "${formatDurationMs(posMs, false)} / ${formatDurationMs(effDurMs, true)}"
+                )
+            }
+            if (!audio.author.isNullOrBlank()) metaParts.add(audio.author!!)
+            audio.sizeBytes?.let { metaParts.add(formatBytesUi(it.toLong())) }
+            if (!audio.blobReady) {
+                metaParts.add(if (audio.reshareAllowed) "⏳ Syncing audio…" else "🔒 Eyes-only (key withheld)")
+            } else if (!audio.reshareAllowed) {
+                metaParts.add("🔒 Eyes-only")
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("🎙️", style = MaterialTheme.typography.bodyMedium)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = audio.title,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (metaParts.isNotEmpty()) {
+                        Text(
+                            text = metaParts.joinToString(" · "),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                node.itemHandle?.let { handle ->
+                    PlusStackButton(
+                        onStack = node.onStack,
+                        sealedInStream = node.sealedInTosStream,
+                        onClick = { callbacks.onTapHandle(handle) }
+                    )
+                }
+            }
+
+            if (showActions) {
+                RelationsFooterRow(
+                    itemHandle = node.itemHandle,
+                    itemId = node.itemId,
+                    responseCount = node.responseCount,
+                    citedByCount = node.citedByCount,
+                    summaryHint = audio.title,
+                    callbacks = callbacks
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScrubbableWaveform(
+    waveform: ByteArray,
+    progress: Float,
+    enabled: Boolean,
+    onSeek: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val accent = MaterialTheme.colorScheme.primary
+    val inactive = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+    val thumbColor = MaterialTheme.colorScheme.onSurface
+    var widthPx by remember { mutableFloatStateOf(1f) }
+
+    val bars = remember(waveform) {
+        if (waveform.isEmpty()) {
+            IntArray(48) { 35 }
+        } else {
+            IntArray(waveform.size) { idx -> (waveform[idx].toInt() and 0xFF).coerceIn(8, 100) }
+        }
+    }
+
+    Canvas(
+        modifier = modifier
+            .onSizeChanged { sz -> widthPx = sz.width.toFloat().coerceAtLeast(1f) }
+            .pointerInput(enabled, bars.size) {
+                if (!enabled) return@pointerInput
+                detectTapGestures { offset ->
+                    val frac = (offset.x / widthPx).coerceIn(0f, 1f)
+                    onSeek(frac)
+                }
+            }
+            .pointerInput(enabled, bars.size) {
+                if (!enabled) return@pointerInput
+                detectHorizontalDragGestures { change, _ ->
+                    change.consume()
+                    val frac = (change.position.x / widthPx).coerceIn(0f, 1f)
+                    onSeek(frac)
+                }
+            }
+    ) {
+        val n = max(bars.size, 1)
+        val slotW = size.width / n.toFloat()
+        val barW = (slotW * 0.64f).coerceIn(2.dp.toPx(), 6.dp.toPx())
+        val maxH = (size.height - 6.dp.toPx()).coerceAtLeast(6.dp.toPx())
+        val midY = size.height * 0.5f
+
+        for (i in 0 until n) {
+            val frac = (i + 0.5f) / n.toFloat()
+            val ampNorm = bars[i] / 100f
+            val h = (ampNorm * maxH).coerceAtLeast(3.dp.toPx())
+            val x = i * slotW + (slotW - barW) * 0.5f
+            val y = midY - h * 0.5f
+            drawRoundRect(
+                color = if (frac <= progress) accent else inactive,
+                topLeft = Offset(x, y),
+                size = Size(barW, h),
+                cornerRadius = CornerRadius(2f, 2f)
+            )
+        }
+
+        if (progress > 0f && progress < 1f) {
+            val px = (progress * size.width).coerceIn(1f, (size.width - 2f).coerceAtLeast(1f))
+            drawRect(
+                color = thumbColor,
+                topLeft = Offset(px, 2.dp.toPx()),
+                size = Size(1.5.dp.toPx(), (size.height - 4.dp.toPx()).coerceAtLeast(4.dp.toPx()))
+            )
+        }
+    }
+}
+
+@Composable
+fun MarkdownDocumentCard(
+    tree: UiTree,
+    node: UiNode,
+    doc: UiKind.Document,
+    callbacks: UiRenderCallbacks,
+    showActions: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val accentColor = MaterialTheme.colorScheme.primary
+    val highlighted = node.onStack || node.sealedInTosStream
+
+    val meta = listOfNotNull(
+        doc.authorName.takeIf { it.isNotBlank() },
+        doc.publishedAtDisplay.takeIf { it.isNotBlank() },
+        "${max(doc.readingTimeMins.toInt(), 1)} min read"
+    ).joinToString(" · ")
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(
+            1.dp,
+            if (highlighted) accentColor else MaterialTheme.colorScheme.outlineVariant
+        ),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (showActions && node.respondsTo != null) {
+                RespondsToChip(
+                    parent = node.respondsTo!!,
+                    onOpenCitation = callbacks.onOpenCitation
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Text(
+                        text = "📄 Document",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = accentColor,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+                if (meta.isNotEmpty()) {
+                    Text(
+                        text = meta,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                } else {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+                if (callbacks.onOpenDocReader != null) {
+                    OutlinedButton(
+                        onClick = { callbacks.onOpenDocReader.invoke(node.itemHandle, doc.docId) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Text("📖 Read", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+                node.itemHandle?.let { handle ->
+                    PlusStackButton(
+                        onStack = node.onStack,
+                        sealedInStream = node.sealedInTosStream,
+                        onClick = { callbacks.onTapHandle(handle) }
+                    )
+                }
+            }
+
+            Text(
+                text = doc.title.ifBlank { "Untitled Document" },
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            val heroImage = doc.heroMediaNode?.toInt()
+                ?.let { tree.nodes.getOrNull(it)?.kind as? UiKind.Image }
+            val heroBmp = rememberDecodedBitmap(heroImage?.previewBytes)
+            val previewText = doc.summary.ifBlank { doc.rawMarkdown.trim() }
+
+            if (heroBmp != null || previewText.isNotBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (heroBmp != null) {
+                        Image(
+                            bitmap = heroBmp,
+                            contentDescription = heroImage?.alt ?: doc.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(68.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(enabled = callbacks.onOpenImageLightbox != null) {
+                                    heroImage?.previewBytes?.let { bytes ->
+                                        callbacks.onOpenImageLightbox?.invoke(
+                                            heroImage.alt.ifBlank { doc.title },
+                                            bytes
+                                        )
+                                    }
+                                }
+                        )
+                    }
+                    if (previewText.isNotBlank()) {
+                        Text(
+                            text = previewText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            if (showActions) {
+                RelationsFooterRow(
+                    itemHandle = node.itemHandle,
+                    itemId = node.itemId,
+                    responseCount = node.responseCount,
+                    citedByCount = node.citedByCount,
+                    summaryHint = doc.title.ifBlank { "Document" },
+                    callbacks = callbacks
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun MarkdownBlockView(
+    tree: UiTree,
+    block: MdBlock,
+    anchors: List<MdAnchor>,
+    callbacks: UiRenderCallbacks,
+    onScrollToBlock: (Int) -> Unit,
+    onAnchorNotFound: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    when (block) {
+        is MdBlock.Heading -> {
+            val style = when (block.level.toInt()) {
+                1 -> MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold)
+                2 -> MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                3 -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                else -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            RichMdSpansText(
+                spans = block.spans,
+                style = style,
+                anchors = anchors,
+                callbacks = callbacks,
+                onScrollToBlock = onScrollToBlock,
+                onAnchorNotFound = onAnchorNotFound,
+                modifier = modifier
+            )
+        }
+
+        is MdBlock.Paragraph -> {
+            RichMdSpansText(
+                spans = block.spans,
+                style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
+                anchors = anchors,
+                callbacks = callbacks,
+                onScrollToBlock = onScrollToBlock,
+                onAnchorNotFound = onAnchorNotFound,
+                modifier = modifier
+            )
+        }
+
+        is MdBlock.Quote -> {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Row(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .width(3.dp)
+                            .heightIn(min = 20.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    RichMdSpansText(
+                        spans = block.lines,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontStyle = FontStyle.Italic,
+                            lineHeight = 21.sp
+                        ),
+                        anchors = anchors,
+                        callbacks = callbacks,
+                        onScrollToBlock = onScrollToBlock,
+                        onAnchorNotFound = onAnchorNotFound,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        is MdBlock.ListItem -> {
+            Row(
+                modifier = modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                Text(
+                    text = block.bullet,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold
+                )
+                RichMdSpansText(
+                    spans = block.spans,
+                    style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
+                    anchors = anchors,
+                    callbacks = callbacks,
+                    onScrollToBlock = onScrollToBlock,
+                    onAnchorNotFound = onAnchorNotFound,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        is MdBlock.CodeBlock -> {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = block.lang?.takeIf { it.isNotBlank() } ?: "code",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        TextButton(
+                            onClick = { callbacks.onCopyText?.invoke("code block", block.code) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.height(26.dp)
+                        ) {
+                            Text("📋 Copy", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    Box(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        Text(
+                            text = block.code,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+            }
+        }
+
+        is MdBlock.EmbeddedMedia -> {
+            Column(
+                modifier = modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                val mNode = block.mediaNode?.toInt()?.let { tree.nodes.getOrNull(it) }
+                if (mNode != null) {
+                    UiNodeView(
+                        tree = tree,
+                        node = mNode,
+                        callbacks = callbacks,
+                        showActions = false
+                    )
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "⏳ Syncing embedded media (subverse:${block.refId})…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+                if (block.caption.isNotBlank()) {
+                    Text(
+                        text = block.caption,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        is MdBlock.ExternalImageBlocked -> {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("🛡️", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = if (block.alt.isBlank()) {
+                            "External image blocked (no remote HTTP fetch)"
+                        } else {
+                            "External image blocked (no remote HTTP fetch): ${block.alt}"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = { callbacks.onCopyText?.invoke("external URL", block.url) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text("📋 Copy URL", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+        }
+
+        MdBlock.Rule -> HorizontalDivider(modifier = modifier.padding(vertical = 4.dp))
+    }
+}
+
+@Composable
+private fun RichMdSpansText(
+    spans: List<MdSpan>,
+    style: TextStyle,
+    anchors: List<MdAnchor>,
+    callbacks: UiRenderCallbacks,
+    onScrollToBlock: (Int) -> Unit,
+    onAnchorNotFound: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (spans.isEmpty()) return
+    val accent = MaterialTheme.colorScheme.primary
+    val warnColor = MaterialTheme.colorScheme.tertiary
+    val chipBg = MaterialTheme.colorScheme.surfaceVariant
+    val defaultColor = MaterialTheme.colorScheme.onSurface
+
+    val annotated = buildAnnotatedString {
+        spans.forEach { s ->
+            val link = s.link
+            val spanStyle = SpanStyle(
+                fontWeight = if (s.bold) FontWeight.Bold else null,
+                fontStyle = if (s.italic) FontStyle.Italic else null,
+                fontFamily = if (s.monospace) FontFamily.Monospace else null,
+                background = if (s.monospace) chipBg else Color.Unspecified,
+                textDecoration = when {
+                    s.strikethrough && link != null -> TextDecoration.combine(
+                        listOf(TextDecoration.LineThrough, TextDecoration.Underline)
+                    )
+                    s.strikethrough -> TextDecoration.LineThrough
+                    link != null -> TextDecoration.Underline
+                    else -> null
+                },
+                color = when (link) {
+                    is MdLink.SubverseCitation, is MdLink.InternalAnchor -> accent
+                    is MdLink.ExternalCopyOnly -> warnColor
+                    null -> if (s.monospace) accent else Color.Unspecified
+                }
+            )
+            if (link != null) {
+                val displayText = if (link is MdLink.ExternalCopyOnly) "${s.text} 📋" else s.text
+                withLink(
+                    LinkAnnotation.Clickable(
+                        tag = "md_link",
+                        styles = TextLinkStyles(style = spanStyle),
+                        linkInteractionListener = {
+                            when (link) {
+                                is MdLink.SubverseCitation -> {
+                                    callbacks.onOpenCitation?.invoke(link.targetId, link.itemHandle)
+                                }
+                                is MdLink.InternalAnchor -> {
+                                    val idx = resolveMdAnchor(anchors, link.anchor)
+                                    if (idx != null) {
+                                        onScrollToBlock(idx)
+                                    } else {
+                                        onAnchorNotFound(link.anchor)
+                                    }
+                                }
+                                is MdLink.ExternalCopyOnly -> {
+                                    callbacks.onCopyText?.invoke(
+                                        "external link (browser never opened)",
+                                        link.url
+                                    )
+                                }
+                            }
+                        }
+                    )
+                ) {
+                    append(displayText)
+                }
+            } else {
+                withStyle(spanStyle) {
+                    append(s.text)
+                }
+            }
+        }
+    }
+
+    Text(
+        text = annotated,
+        style = style.copy(color = defaultColor),
+        modifier = modifier
+    )
+}
+
+@Composable
+fun MarkdownDocComposerDialog(
+    node: SubverseNode,
+    stackPills: List<StackPill>,
+    callbacks: UiRenderCallbacks,
+    onDismiss: () -> Unit,
+    onSavedToStack: (title: String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var title by remember { mutableStateOf("") }
+    var summary by remember { mutableStateOf("") }
+    var bodyField by remember { mutableStateOf(TextFieldValue("")) }
+    var previewMode by remember { mutableStateOf(false) }
+    var previewTree by remember { mutableStateOf<UiTree?>(null) }
+    var stackSnippets by remember { mutableStateOf<List<Pair<StackPill, String>>>(emptyList()) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    val previewListState = rememberLazyListState()
+    var localNotice by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(stackPills) {
+        val loaded = withContext(Dispatchers.IO) {
+            stackPills.mapNotNull { pill ->
+                node.stackSlotMarkdownSnippet(pill.index)?.let { snip -> pill to snip }
+            }
+        }
+        stackSnippets = loaded
+    }
+
+    LaunchedEffect(previewMode, title, summary, bodyField.text) {
+        if (previewMode) {
+            previewTree = withContext(Dispatchers.IO) {
+                node.previewMarkdownDraft(title, summary, bodyField.text)
+            }
+        }
+    }
+
+    fun insertSnippet(snippet: String) {
+        val cur = bodyField.text
+        val start = bodyField.selection.min.coerceIn(0, cur.length)
+        val end = bodyField.selection.max.coerceIn(0, cur.length)
+        val updated = buildString {
+            append(cur.substring(0, start))
+            append(snippet)
+            append(cur.substring(end))
+        }
+        bodyField = TextFieldValue(
+            text = updated,
+            selection = TextRange((start + snippet.length).coerceIn(0, updated.length))
+        )
+        errorMsg = null
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxSize()
+                .imePadding(),
+            color = MaterialTheme.colorScheme.background
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                // Header
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surface)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = "Close")
+                        }
+                        Text(
+                            text = "📝 Markdown Doc",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilterChip(
+                            selected = previewMode,
+                            onClick = { previewMode = !previewMode },
+                            label = { Text(if (previewMode) "Write" else "Preview") }
+                        )
+                        Button(
+                            enabled = !saving,
+                            onClick = {
+                                saving = true
+                                errorMsg = null
+                                scope.launch(Dispatchers.IO) {
+                                    val out = node.createDocumentToStack(title, summary, bodyField.text)
+                                    withContext(Dispatchers.Main) {
+                                        saving = false
+                                        if (out.ok) {
+                                            onSavedToStack(title.trim())
+                                        } else {
+                                            errorMsg = out.errorMessage ?: "Failed creating document"
+                                        }
+                                    }
+                                }
+                            }
+                        ) {
+                            Text("Save → Stack")
+                        }
+                    }
+                }
+                HorizontalDivider()
+
+                if (!errorMsg.isNullOrBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = errorMsg!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+
+                if (!localNotice.isNullOrBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = localNotice!!,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = title,
+                        onValueChange = {
+                            title = it
+                            errorMsg = null
+                        },
+                        label = { Text("Document Title") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = summary,
+                        onValueChange = { summary = it },
+                        label = { Text("Optional summary / excerpt") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    if (!previewMode) {
+                        val toolbarSnippets = listOf(
+                            "# H1" to "# ",
+                            "## H2" to "## ",
+                            "**B**" to "**bold**",
+                            "*I*" to "*italic*",
+                            "`Code`" to "`code`",
+                            "> Quote" to "> ",
+                            "- List" to "- ",
+                            "---" to "\n---\n"
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            toolbarSnippets.forEach { (lbl, snip) ->
+                                OutlinedButton(
+                                    onClick = { insertSnippet(snip) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    Text(
+                                        text = lbl,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                            }
+                        }
+
+                        if (stackSnippets.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Stack:",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                stackSnippets.forEach { (pill, snip) ->
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = { insertSnippet("\n$snip\n") },
+                                        label = {
+                                            Text(
+                                                text = "+ #${pill.index} ${pill.typeName}: ${pill.summary}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = bodyField,
+                            onValueChange = {
+                                bodyField = it
+                                errorMsg = null
+                            },
+                            placeholder = {
+                                Text(
+                                    "Write Markdown… Use ![Caption](subverse:<id>) for embeds and [Title](subverse:<id>) for citations.",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            },
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                fontFamily = FontFamily.Monospace
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                        )
+                    } else {
+                        val tree = previewTree
+                        val docKind = tree?.nodes?.getOrNull(tree.root.toInt())?.kind as? UiKind.Document
+                        if (tree == null || docKind == null || docKind.blocks.isEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Start typing Markdown to see live preview…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else {
+                            LazyColumn(
+                                state = previewListState,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                itemsIndexed(docKind.blocks) { _, block ->
+                                    MarkdownBlockView(
+                                        tree = tree,
+                                        block = block,
+                                        anchors = docKind.anchors,
+                                        callbacks = callbacks,
+                                        onScrollToBlock = { idx ->
+                                            scope.launch {
+                                                previewListState.animateScrollToItem(idx)
+                                            }
+                                        },
+                                        onAnchorNotFound = { a ->
+                                            localNotice = "Section #$a not found in document"
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun DocumentReaderDialog(
+    docId: String,
+    tree: UiTree,
+    relations: ItemRelationsView,
+    initialAnchor: String?,
+    callbacks: UiRenderCallbacks,
+    onDismiss: () -> Unit,
+    onBackInHistory: (() -> Unit)?
+) {
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+    var readerNotice by remember { mutableStateOf<String?>(null) }
+
+    val rootNode = tree.nodes.getOrNull(tree.root.toInt())
+    val doc = rootNode?.kind as? UiKind.Document
+    val respondHandle = rootNode?.itemHandle ?: docId
+
+    LaunchedEffect(docId, initialAnchor, doc?.blocks?.size) {
+        val frag = initialAnchor?.trim()?.takeIf { it.isNotEmpty() } ?: return@LaunchedEffect
+        val blocks = doc?.blocks ?: return@LaunchedEffect
+        if (blocks.isEmpty()) return@LaunchedEffect
+        val targetBlock = resolveMdAnchor(doc.anchors, frag)
+        if (targetBlock != null) {
+            // Item 0 is the document metadata header; blocks start at index 1.
+            listState.animateScrollToItem((targetBlock + 1).coerceIn(0, blocks.size))
+            readerNotice = null
+        } else {
+            readerNotice = "Section #$frag not found in document"
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxSize()
+                .imePadding(),
+            color = MaterialTheme.colorScheme.background
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surface)
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        if (onBackInHistory != null) {
+                            TextButton(
+                                onClick = onBackInHistory,
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text("← Back", style = MaterialTheme.typography.labelMedium)
+                            }
+                        } else {
+                            IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "Close")
+                            }
+                        }
+                        Text(
+                            text = "📖 ${doc?.title?.ifBlank { relations.targetTitle } ?: relations.targetTitle}",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (callbacks.onStartRespond != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    callbacks.onStartRespond.invoke(
+                                        respondHandle,
+                                        doc?.title?.ifBlank { relations.targetTitle } ?: relations.targetTitle
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text("↩ Respond", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        if (onBackInHistory != null) {
+                            IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "Close")
+                            }
+                        }
+                    }
+                }
+                HorizontalDivider()
+
+                if (!readerNotice.isNullOrBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = readerNotice!!,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+
+                LazyColumn(
+                    state = listState,
+                    contentPadding = PaddingValues(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
+                    item(key = "doc_header") {
+                        if (doc != null) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (rootNode.respondsTo != null) {
+                                    RespondsToChip(
+                                        parent = rootNode.respondsTo!!,
+                                        onOpenCitation = callbacks.onOpenCitation
+                                    )
+                                }
+                                Text(
+                                    text = doc.title.ifBlank { "Untitled Document" },
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                val meta = listOfNotNull(
+                                    doc.authorName.takeIf { it.isNotBlank() },
+                                    doc.publishedAtDisplay.takeIf { it.isNotBlank() },
+                                    "${max(doc.readingTimeMins.toInt(), 1)} min read"
+                                ).joinToString(" · ")
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = meta,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    rootNode.itemHandle?.let { h ->
+                                        PlusStackButton(
+                                            onStack = rootNode.onStack,
+                                            sealedInStream = rootNode.sealedInTosStream,
+                                            onClick = { callbacks.onTapHandle(h) }
+                                        )
+                                    }
+                                }
+                                HorizontalDivider()
+                            }
+                        } else if (rootNode != null) {
+                            UiTreeView(tree = tree, callbacks = callbacks)
+                        }
+                    }
+
+                    if (doc != null) {
+                        if (!doc.bodyLoaded && doc.blocks.isEmpty()) {
+                            item(key = "doc_syncing") {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "⏳ Syncing document sub-stream…",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(12.dp)
+                                    )
+                                }
+                            }
+                        } else {
+                            itemsIndexed(doc.blocks) { _, block ->
+                                MarkdownBlockView(
+                                    tree = tree,
+                                    block = block,
+                                    anchors = doc.anchors,
+                                    callbacks = callbacks,
+                                    onScrollToBlock = { idx ->
+                                        scope.launch {
+                                            listState.animateScrollToItem(
+                                                (idx + 1).coerceIn(0, doc.blocks.size)
+                                            )
+                                        }
+                                    },
+                                    onAnchorNotFound = { a ->
+                                        readerNotice = "Section #$a not found in document"
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    item(key = "responses_header") {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            HorizontalDivider(modifier = Modifier.padding(top = 6.dp))
+                            Text(
+                                text = "💬 Responses (${relations.responses.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (relations.responses.isEmpty()) {
+                                Text(
+                                    text = "No responses yet — tap ↩ Respond to reply with text or Stack ToS item.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    items(relations.responses, key = { "resp_${it.id}" }) { resp ->
+                        UiTreeView(tree = resp.content, callbacks = callbacks)
+                    }
+
+                    if (relations.citedBy.isNotEmpty()) {
+                        item(key = "cited_by_header") {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                HorizontalDivider(modifier = Modifier.padding(top = 6.dp))
+                                Text(
+                                    text = "🔗 Cited by (${relations.citedBy.size})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                        items(relations.citedBy, key = { "cite_${it.id}" }) { cited ->
+                            UiTreeView(tree = cited.content, callbacks = callbacks)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun RespondDialog(
+    targetSummary: String,
+    targets: List<ResponseTargetOption>,
+    hasStackTos: Boolean,
+    stackTosSummary: String?,
+    errorMessage: String?,
+    onDismiss: () -> Unit,
+    onSubmitText: (option: ResponseTargetOption, text: String) -> Unit,
+    onSubmitStackTos: (option: ResponseTargetOption) -> Unit
+) {
+    var selectedIdx by remember(targets) { mutableStateOf(0) }
+    var draftText by remember { mutableStateOf("") }
+    var localError by remember(errorMessage) { mutableStateOf(errorMessage) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 4.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "↩ Respond to: $targetSummary",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Default.Close, contentDescription = "Close")
+                    }
+                }
+
+                if (targets.isEmpty()) {
+                    Text(
+                        text = "No writable destination weave available for this item.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                } else {
+                    Text(
+                        text = "Publish destination:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        targets.forEachIndexed { idx, opt ->
+                            FilterChip(
+                                selected = idx == selectedIdx,
+                                onClick = {
+                                    selectedIdx = idx
+                                    localError = null
+                                },
+                                label = { Text(opt.label, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = draftText,
+                        onValueChange = {
+                            draftText = it
+                            localError = null
+                        },
+                        label = { Text("Response message") },
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    if (!localError.isNullOrBlank()) {
+                        Text(
+                            text = localError!!,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (hasStackTos) {
+                            OutlinedButton(
+                                onClick = {
+                                    val opt = targets.getOrNull(selectedIdx)
+                                    if (opt == null) {
+                                        localError = "No destination selected."
+                                    } else {
+                                        onSubmitStackTos(opt)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = "Send ToS (${stackTosSummary ?: "Stack"})",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                        Button(
+                            onClick = {
+                                val opt = targets.getOrNull(selectedIdx)
+                                if (opt == null) {
+                                    localError = "No destination selected."
+                                } else {
+                                    onSubmitText(opt, draftText)
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Send Reply", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ItemRelationsDialog(
+    view: ItemRelationsView,
+    targetTree: UiTree?,
+    callbacks: UiRenderCallbacks,
+    onDismiss: () -> Unit
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(12.dp),
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.background
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surface)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "💬 Thread & Citations — ${view.targetTitle}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Default.Close, contentDescription = "Close")
+                    }
+                }
+                HorizontalDivider()
+
+                LazyColumn(
+                    contentPadding = PaddingValues(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
+                    if (targetTree != null) {
+                        item(key = "rel_target") {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                UiTreeView(tree = targetTree, callbacks = callbacks)
+                                HorizontalDivider()
+                            }
+                        }
+                    }
+
+                    item(key = "rel_resp_hdr") {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "💬 Responses (${view.responses.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (view.responses.isEmpty()) {
+                                Text(
+                                    text = "No responses recorded yet.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    items(view.responses, key = { "rel_resp_${it.id}" }) { resp ->
+                        UiTreeView(tree = resp.content, callbacks = callbacks)
+                    }
+
+                    if (view.citedBy.isNotEmpty()) {
+                        item(key = "rel_cite_hdr") {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                HorizontalDivider()
+                                Text(
+                                    text = "🔗 Cited by (${view.citedBy.size})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                        items(view.citedBy, key = { "rel_cite_${it.id}" }) { cited ->
+                            UiTreeView(tree = cited.content, callbacks = callbacks)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ImageLightboxDialog(
+    title: String,
+    bytes: ByteArray,
+    onDismiss: () -> Unit
+) {
+    val bmp = rememberDecodedBitmap(bytes)
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offsetX by remember { mutableFloatStateOf(0f) }
+    var offsetY by remember { mutableFloatStateOf(0f) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = Color.Black.copy(alpha = 0.94f)
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp,
+                        contentDescription = title,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(Unit) {
+                                detectTransformGestures { _, pan, zoom, _ ->
+                                    val nextScale = (scale * zoom).coerceIn(1f, 5f)
+                                    scale = nextScale
+                                    if (nextScale > 1f) {
+                                        offsetX += pan.x
+                                        offsetY += pan.y
+                                    } else {
+                                        offsetX = 0f
+                                        offsetY = 0f
+                                    }
+                                }
+                            }
+                            .graphicsLayer(
+                                scaleX = scale,
+                                scaleY = scale,
+                                translationX = offsetX,
+                                translationY = offsetY
+                            )
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = title.ifBlank { "Image" },
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun formatBytesUi(bytes: Long): String {
+    return when {
+        bytes >= 1_048_576L -> String.format("%.1f MB", bytes.toDouble() / 1_048_576.0)
+        bytes >= 1024L -> String.format("%.1f KB", bytes.toDouble() / 1024.0)
+        else -> "$bytes B"
+    }
+}
