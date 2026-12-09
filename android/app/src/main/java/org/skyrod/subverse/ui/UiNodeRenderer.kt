@@ -71,6 +71,7 @@ fun UiTreeView(
     onPayInvoice: (String) -> Unit,
     onAcceptIntro: ((UiKind.IntroInvite) -> Unit)? = null,
     onIgnoreIntro: ((String) -> Unit)? = null,
+    onOpenWeave: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val rootIdx = tree.root.toInt()
@@ -82,6 +83,7 @@ fun UiTreeView(
             onPayInvoice = onPayInvoice,
             onAcceptIntro = onAcceptIntro,
             onIgnoreIntro = onIgnoreIntro,
+            onOpenWeave = onOpenWeave,
             modifier = modifier
         )
     }
@@ -96,6 +98,7 @@ fun UiNodeView(
     onPayInvoice: (String) -> Unit,
     onAcceptIntro: ((UiKind.IntroInvite) -> Unit)? = null,
     onIgnoreIntro: ((String) -> Unit)? = null,
+    onOpenWeave: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val accentColor = MaterialTheme.colorScheme.primary
@@ -395,7 +398,8 @@ fun UiNodeView(
                                 onTapHandle = onTapHandle,
                                 onPayInvoice = onPayInvoice,
                                 onAcceptIntro = onAcceptIntro,
-                                onIgnoreIntro = onIgnoreIntro
+                                onIgnoreIntro = onIgnoreIntro,
+                                onOpenWeave = onOpenWeave
                             )
                         }
                         if (k.sentAtDisplay.isNotBlank()) {
@@ -652,7 +656,22 @@ fun UiNodeView(
         }
 
         is UiKind.IntroInvite -> {
-            val isPending = k.status == "pending"
+            val isPending = k.status == "pending" && !k.isOwn
+            val headline = when {
+                k.isOwn -> "🔗 You introduced this contact to ${k.subjectDisplayName}"
+                k.status == "auto_accepted" -> "⚡ ${k.introducerName} introduced you to ${k.subjectDisplayName}"
+                k.status == "already_contact" -> "🔗 ${k.introducerName} introduced you to ${k.subjectDisplayName}"
+                else -> "🔗 ${k.introducerName} wants to introduce you to ${k.subjectDisplayName}"
+            }
+            val badgeText = when (k.status) {
+                "sent" -> "Sent"
+                "accepted" -> "✓ Accepted"
+                "auto_accepted" -> "⚡ Auto-added"
+                "already_contact" -> "Already a Contact"
+                "ignored" -> "Ignored"
+                else -> "Pending"
+            }
+            val positiveStatus = k.status == "accepted" || k.status == "auto_accepted"
             Card(
                 shape = RoundedCornerShape(16.dp),
                 border = BorderStroke(
@@ -674,26 +693,43 @@ fun UiNodeView(
                             size = 36.dp
                         )
                         Text(
-                            text = "🔗 ${k.introducerName} wants to introduce you to ${k.subjectDisplayName}",
+                            text = headline,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.weight(1f)
                         )
-                        val badgeText = when (k.status) {
-                            "accepted" -> "Accepted"
-                            "ignored" -> "Ignored"
-                            else -> "Pending"
-                        }
                         Surface(
                             shape = CircleShape,
-                            color = if (isPending) accentColor.copy(alpha = 0.15f) else MaterialTheme.colorScheme.surfaceVariant
+                            color = when {
+                                isPending -> accentColor.copy(alpha = 0.15f)
+                                positiveStatus -> MaterialTheme.colorScheme.primaryContainer
+                                else -> MaterialTheme.colorScheme.surfaceVariant
+                            }
                         ) {
                             Text(
                                 text = badgeText,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (isPending) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = when {
+                                    isPending -> accentColor
+                                    positiveStatus -> MaterialTheme.colorScheme.onPrimaryContainer
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    k.note?.takeIf { it.isNotBlank() }?.let { note ->
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "\"$note\"",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                             )
                         }
                     }
@@ -701,13 +737,26 @@ fun UiNodeView(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (onAcceptIntro != null) {
                                 Button(onClick = { onAcceptIntro(k) }) {
-                                    Text("Accept…")
+                                    Text("Add Contact…")
                                 }
                             }
                             if (onIgnoreIntro != null) {
                                 OutlinedButton(onClick = { onIgnoreIntro(k.inviteId) }) {
                                     Text("Ignore")
                                 }
+                            }
+                        }
+                    } else if (
+                        k.status in setOf("accepted", "auto_accepted", "already_contact", "sent") &&
+                            !k.subjectWeaveId.isNullOrBlank() &&
+                            onOpenWeave != null
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            OutlinedButton(onClick = { onOpenWeave(k.subjectWeaveId!!) }) {
+                                Text("Open Weave →")
                             }
                         }
                     }
@@ -892,7 +941,8 @@ fun UiNodeView(
                                                     onTapHandle = onTapHandle,
                                                     onPayInvoice = onPayInvoice,
                                                     onAcceptIntro = onAcceptIntro,
-                                                    onIgnoreIntro = onIgnoreIntro
+                                                    onIgnoreIntro = onIgnoreIntro,
+                                                    onOpenWeave = onOpenWeave
                                                 )
                                             }
                                         }
@@ -922,7 +972,8 @@ fun UiNodeView(
                                             onTapHandle = onTapHandle,
                                             onPayInvoice = onPayInvoice,
                                             onAcceptIntro = onAcceptIntro,
-                                            onIgnoreIntro = onIgnoreIntro
+                                            onIgnoreIntro = onIgnoreIntro,
+                                            onOpenWeave = onOpenWeave
                                         )
                                     }
                                 }
@@ -1087,7 +1138,8 @@ fun UiNodeView(
                                                 onTapHandle = onTapHandle,
                                                 onPayInvoice = onPayInvoice,
                                                 onAcceptIntro = onAcceptIntro,
-                                                onIgnoreIntro = onIgnoreIntro
+                                                onIgnoreIntro = onIgnoreIntro,
+                                                onOpenWeave = onOpenWeave
                                             )
                                         }
                                     }

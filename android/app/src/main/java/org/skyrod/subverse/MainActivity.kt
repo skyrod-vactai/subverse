@@ -101,10 +101,12 @@ import org.skyrod.subverse.ffi.ContactProvenance
 import org.skyrod.subverse.ffi.DeviceDelegationInfo
 import org.skyrod.subverse.ffi.HistoryEntry
 import org.skyrod.subverse.ffi.HostNetworkState
+import org.skyrod.subverse.ffi.IntroPolicy
 import org.skyrod.subverse.ffi.OnboardingStage
 import org.skyrod.subverse.ffi.OnboardingStatus
 import org.skyrod.subverse.ffi.PairDeviceStage
 import org.skyrod.subverse.ffi.PeerMeshStatus
+import org.skyrod.subverse.ffi.PendingIntroView
 import org.skyrod.subverse.ffi.PublicIdentity
 import org.skyrod.subverse.ffi.QrIntroStage
 import org.skyrod.subverse.ffi.StackPill
@@ -116,6 +118,8 @@ import org.skyrod.subverse.ffi.WeaveItem
 import org.skyrod.subverse.ffi.WeaveSummary
 import org.skyrod.subverse.ui.CopyIdChip
 import org.skyrod.subverse.ui.GettingStartedScreen
+import org.skyrod.subverse.ui.IntroPolicySelector
+import org.skyrod.subverse.ui.IntroduceContactsSheet
 import org.skyrod.subverse.ui.LinkNewDeviceSheet
 import org.skyrod.subverse.ui.OnlineIntroConfirmDialog
 import org.skyrod.subverse.ui.PersonaBadgeButton
@@ -248,12 +252,16 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var showLinkDeviceSheet by remember { mutableStateOf(false) }
     var showUpgradeDelegationDialog by remember { mutableStateOf(false) }
     var pendingOnlineInvite by remember { mutableStateOf<UiKind.IntroInvite?>(null) }
+    var showIntroduceContactsSheet by remember { mutableStateOf(false) }
+    var introInitialPartyA by remember { mutableStateOf<String?>(null) }
     var onboardingStatus by remember { mutableStateOf(node.onboardingStatus()) }
     var publicIdentity by remember { mutableStateOf(node.publicIdentity()) }
     var qrIntroStatus by remember { mutableStateOf(node.qrIntroStatus()) }
     var pairStage by remember { mutableStateOf(node.devicePairStatus()) }
     var delegationInfo by remember { mutableStateOf(node.deviceDelegationInfo()) }
     var activeProvenance by remember { mutableStateOf<ContactProvenance?>(null) }
+    var pendingIntros by remember { mutableStateOf<List<PendingIntroView>>(emptyList()) }
+    var trustedContacts by remember { mutableStateOf<List<ContactProvenance>>(emptyList()) }
     var shippingAddress by remember { mutableStateOf("") }
     var peerMesh by remember {
         mutableStateOf(
@@ -360,7 +368,9 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             val pairSt = node.devicePairStatus()
             val delInfo = node.deviceDelegationInfo()
             val prov = if (wid != null) node.contactProvenance(wid) else null
-            RefreshSnapshot(weaveList, items, pills, safeSlot, tree, words, hist, addr, mesh, onb, pubId, qrSt, pairSt, delInfo, prov)
+            val pending = node.pendingIntroductions()
+            val trusted = node.trustedContacts()
+            RefreshSnapshot(weaveList, items, pills, safeSlot, tree, words, hist, addr, mesh, onb, pubId, qrSt, pairSt, delInfo, prov, pending, trusted)
         }
         weaves = snapshot.weaves
         weaveItems = snapshot.items
@@ -380,6 +390,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         pairStage = snapshot.pairStage
         delegationInfo = snapshot.delegationInfo
         activeProvenance = snapshot.provenance
+        pendingIntros = snapshot.pendingIntros
+        trustedContacts = snapshot.trustedContacts
     }
 
     if (onboardingStatus.stage !is OnboardingStage.Ready) {
@@ -397,6 +409,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     if (activeWeaveId == null) {
         WeavesScreen(
             weaves = weaves,
+            pendingIntros = pendingIntros,
             identity = publicIdentity,
             netState = netState,
             peerCount = peerMesh.connectedPeers.size,
@@ -588,37 +601,45 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                     }
 
                                     activeProvenance?.let { prov ->
-                                        val viaLabel = when (prov.introducedByName) {
-                                            "You (in person)" -> "🤝 Introduced in person (QR)"
-                                            null -> "🤝 Trusted Contact"
-                                            else -> "🔗 Introduced by ${prov.introducedByName}"
+                                        val viaLabel = when {
+                                            prov.isSelfIntroduced -> "🤝 Self-introduced"
+                                            prov.introducedByName != null -> "🔗 Introduced by ${prov.introducedByName}"
+                                            else -> "🤝 Trusted Contact"
                                         }
-                                        Row(
+                                        Column(
                                             modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                                Text(
-                                                    text = viaLabel,
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = MaterialTheme.colorScheme.primary
-                                                )
-                                                Text(
-                                                    text = "Allow ${prov.localName} to introduce me to others",
-                                                    style = MaterialTheme.typography.bodySmall
-                                                )
-                                            }
-                                            Switch(
-                                                checked = prov.canIntroduce,
-                                                onCheckedChange = { allowed ->
+                                            Text(
+                                                text = viaLabel,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            Text(
+                                                text = "Allow ${prov.localName} to introduce me to others",
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                            IntroPolicySelector(
+                                                policy = prov.introPolicy,
+                                                compact = true,
+                                                onPolicyChange = { policy ->
                                                     scope.launch(Dispatchers.IO) {
-                                                        node.updateContactTrust(cidNonNull, "", allowed)
+                                                        node.updateContactTrust(cidNonNull, "", policy)
                                                         withContext(Dispatchers.Main) { refreshTick++ }
                                                     }
                                                 }
                                             )
+                                            OutlinedButton(
+                                                onClick = {
+                                                    introInitialPartyA = prov.address
+                                                    showContactInfo = false
+                                                    showIntroduceContactsSheet = true
+                                                },
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text("🔗 Introduce ${prov.localName} to…")
+                                            }
                                         }
                                     }
 
@@ -976,6 +997,11 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         node.ignoreIntroduction(invId)
                                         withContext(Dispatchers.Main) { refreshTick++ }
                                     }
+                                },
+                                onOpenWeave = { targetWid ->
+                                    showContactInfo = false
+                                    errorBanner = null
+                                    activeWeaveId = targetWid
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -1351,6 +1377,16 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 }
                 OutlinedButton(
                     onClick = {
+                        introInitialPartyA = null
+                        showPersonaSheet = false
+                        showIntroduceContactsSheet = true
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("🔗 Introduce Contacts")
+                }
+                OutlinedButton(
+                    onClick = {
                         showPersonaSheet = false
                         showLinkDeviceSheet = true
                     },
@@ -1461,16 +1497,29 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         OnlineIntroConfirmDialog(
             invite = invite,
             onDismiss = { pendingOnlineInvite = null },
-            onConfirm = { localName, canIntroduce ->
+            onConfirm = { localName, introPolicy ->
                 val invId = invite.inviteId
                 pendingOnlineInvite = null
                 scope.launch(Dispatchers.IO) {
-                    val out = node.acceptIntroduction(invId, localName, canIntroduce)
+                    val out = node.acceptIntroduction(invId, localName, introPolicy)
                     withContext(Dispatchers.Main) {
                         if (!out.ok) errorBanner = out.errorMessage
                         refreshTick++
                     }
                 }
+            }
+        )
+    }
+
+    if (showIntroduceContactsSheet) {
+        IntroduceContactsSheet(
+            node = node,
+            contacts = trustedContacts,
+            initialPartyAAddress = introInitialPartyA,
+            onDismiss = { showIntroduceContactsSheet = false },
+            onSent = {
+                showIntroduceContactsSheet = false
+                refreshTick++
             }
         )
     }
@@ -1526,12 +1575,15 @@ private data class RefreshSnapshot(
     val qrStage: QrIntroStage,
     val pairStage: PairDeviceStage,
     val delegationInfo: DeviceDelegationInfo,
-    val provenance: ContactProvenance?
+    val provenance: ContactProvenance?,
+    val pendingIntros: List<PendingIntroView>,
+    val trustedContacts: List<ContactProvenance>
 )
 
 @Composable
 private fun WeavesScreen(
     weaves: List<WeaveSummary>,
+    pendingIntros: List<PendingIntroView>,
     identity: PublicIdentity,
     netState: HostNetworkState,
     peerCount: Int,
@@ -1623,6 +1675,21 @@ private fun WeavesScreen(
                                         !w.notifyInherited -> Text(
                                             text = "⚡",
                                             style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                }
+                                val pendingCount = pendingIntros.count { it.introducerWeaveId == w.weaveId }
+                                if (pendingCount > 0) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.primaryContainer
+                                    ) {
+                                        Text(
+                                            text = "🔗 $pendingCount",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                         )
                                     }
                                 }
