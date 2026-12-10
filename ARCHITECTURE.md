@@ -28,7 +28,7 @@
 | `weaves.rs` | Workspace weave, custom weave spec parsing & launching, `apply_persisted_weave_item`, starter batteries, pause/resume/hide/delete, peer/group weave creation |
 | `weave_pumps.rs` | Outbound item append, receiver draining, weave input watchers, local input pumps, display pump, preview summaries |
 | `vault_sync.rs` | Vault stream/device/persona item builders & parsers, contacts/settings reconciliation, intro & identity-link gating, `hydrate_weave_inputs_sync` |
-| `mesh_watchers.rs` | DHT slot helpers, own/sibling/public profile watchers, device manifest sync, DM slot announce/poll, system & role stream watchers, relay dialer, background mesh worker |
+| `mesh_watchers.rs` | DHT slot helpers, own/sibling/public profile watchers, `Snippet` → `view:` stream materializer (`materialize_snippet_event_async`), device manifest sync, DM slot announce/poll, system & role stream watchers, relay dialer, background mesh worker |
 | `pairing_qr.rs` | Multi-device pairing offer/grant payloads & watcher, onboarding status snapshot, QR presenter/scanner handshakes, trusted intro commit & auto-intros |
 | `intro.rs` | Introduction / brokered-introduction protocol primitives & payload codecs |
 | `axioms.rs` | All `subverse` `kcats` builtins (`axiom_*`), `SUBVERSE_AXIOMS` table, persona & intro-party resolvers |

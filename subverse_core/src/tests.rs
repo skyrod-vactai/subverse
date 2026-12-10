@@ -7946,6 +7946,37 @@ END:VCARD\r\n";
             f.kind == ProfileFieldKind::Organization && f.value == "Acme" && f.publish_public
         }));
 
+        // Verify the patch Snippet emitted on work_profile_sid did NOT rebroadcast PhoneNumber/Organization,
+        // and that EmailAddress was updated in-place in view:{work_profile_sid} (still 1 live node).
+        {
+            let (raw_items, _) = read_stream_with_frontier(&node.db_path, &work_profile_sid);
+            assert!(
+                raw_items.len() >= 2,
+                "expected initial + patch Snippet on {work_profile_sid}, got {}",
+                raw_items.len()
+            );
+            let patch_code = extract_assoc_entries(raw_items.last().unwrap())
+                .and_then(|e| e.get("code").and_then(item_as_str))
+                .unwrap_or_default();
+            assert!(
+                patch_code.contains("lead@work.example") && patch_code.contains("Principal engineer"),
+                "patch snippet missing updated fields: {patch_code}"
+            );
+            assert!(
+                !patch_code.contains("PhoneNumber") && !patch_code.contains("Organization"),
+                "patch snippet must not rebroadcast unchanged phone/org sub-nodes: {patch_code}"
+            );
+        }
+        let email_q2 = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[e? EmailAddress]] [e?.address] graph-query 📏"#.to_string(),
+        );
+        assert!(email_q2.ok);
+        assert_eq!(node.stack_strip()[0].summary, "1");
+        while !node.stack_strip().is_empty() {
+            node.drop_slot(0);
+        }
+
         // 3. Clearing email via alias `update-profile` drops email while keeping phone + org
         let clear_out = node.eval_kcats(
             "workspace".to_string(),
@@ -7956,6 +7987,20 @@ END:VCARD\r\n";
             "update-profile clear email failed: {:?}",
             clear_out.error_message
         );
+        // Verify EmailAddress node was properly tombstoned in view:{work_profile_sid}
+        let email_q3 = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[e? EmailAddress]] [e?.address] graph-query 📏"#.to_string(),
+        );
+        assert!(email_q3.ok);
+        assert_eq!(
+            node.stack_strip()[0].summary,
+            "0",
+            "cleared EmailAddress must be tombstoned in materialized view"
+        );
+        while !node.stack_strip().is_empty() {
+            node.drop_slot(0);
+        }
         let draft3 = node.active_persona_profile_draft();
         assert!(!draft3
             .fields

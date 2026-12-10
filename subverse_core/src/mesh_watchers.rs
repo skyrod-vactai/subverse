@@ -798,6 +798,88 @@ pub(crate) async fn sync_profile_slots_async(node: &Arc<SubverseNode>) {
     }
 }
 
+/// Materializes a `Snippet` event from `source_stream_id` into the local derived view stream
+/// `view:{source_stream_id}` in `graph_store`, inheriting the source stream's `root_id`/`asserter`
+/// and propagating `persona_streams` visibility grants.
+///
+/// Returns `Ok(Some((view_stream_id, target_id)))` when `ev_item` was a `Snippet` node and was
+/// materialized, or `Ok(None)` if `ev_item` is not a `Snippet`.
+pub(crate) async fn materialize_snippet_event_async(
+    db_path: &Path,
+    source_stream_id: &str,
+    fallback_pk: [u8; 32],
+    ev_item: &Item,
+) -> Result<Option<(String, String)>, String> {
+    let Some(e) = extract_assoc_entries(ev_item) else {
+        return Ok(None);
+    };
+    if e.get("type").and_then(item_as_str).as_deref() != Some("Snippet") {
+        return Ok(None);
+    }
+    let target_id = e
+        .get("target")
+        .and_then(item_as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "root".to_string());
+    let code = e.get("code").and_then(item_as_str).unwrap_or_default();
+    let op = e.get("op").and_then(item_as_str);
+    let view_sid = format!("view:{source_stream_id}");
+    let ts = now_epoch_ms() / 1000;
+
+    let store_arc = kcats_db::open_shared_store(db_path)
+        .map_err(|err| format!("open_shared_store failed: {err:?}"))?;
+
+    // Hydrate current entity tree under short lock (never hold mutex across async eval)
+    let current = {
+        let store = store_arc.lock().unwrap();
+        store
+            .ensure_view_stream(&view_sid, Some(source_stream_id), &fallback_pk)
+            .map_err(|err| format!("ensure_view_stream({view_sid}) failed: {err:?}"))?;
+        let _ = store.sync_view_persona_grants(&view_sid, &[source_stream_id]);
+        if op.as_deref() == Some("tombstone") {
+            None
+        } else {
+            let snap = store
+                .load_view_entity_tree(&view_sid, &target_id)
+                .map_err(|err| format!("load_view_entity_tree({view_sid}, {target_id}) failed: {err:?}"))?;
+            kcats::types::container::pipe::materialize::hydrate_typed_item(&target_id, &snap)
+                .map_err(|err| format!("hydrate_typed_item failed: {err:?}"))?
+        }
+    };
+
+    let (nodes, edges) = if op.as_deref() == Some("tombstone") {
+        (Vec::new(), Vec::new())
+    } else {
+        let next_opt = kcats::types::container::pipe::materialize::eval_snippet_on_entity(
+            current,
+            &code,
+            kcats::types::container::pipe::materialize::DEFAULT_SNIPPET_MAX_STEPS,
+        )
+        .await
+        .map_err(|err| format!("eval_snippet_on_entity({view_sid}, {target_id}) failed: {err:?}"))?;
+        match next_opt {
+            None => (Vec::new(), Vec::new()),
+            Some(next_item) => kcats::types::container::pipe::materialize::flatten_typed_item(
+                &target_id,
+                &next_item,
+                kcats::types::container::pipe::materialize::DEFAULT_SNIPPET_MAX_NODES,
+            )
+            .map_err(|err| format!("flatten_typed_item({view_sid}, {target_id}) failed: {err:?}"))?,
+        }
+    };
+
+    let stats = {
+        let mut store = store_arc.lock().unwrap();
+        store
+            .apply_view_entity_diff(&view_sid, &target_id, &nodes, &edges, ts)
+            .map_err(|err| format!("apply_view_entity_diff({view_sid}, {target_id}) failed: {err:?}"))?
+    };
+    if stats.total_writes() > 0 {
+        kcats_db::notify_local_stream(db_path, &view_sid);
+    }
+    Ok(Some((view_sid, target_id)))
+}
+
 pub(crate) fn spawn_public_profile_slot_watcher(
     node: &Arc<SubverseNode>,
     peer_root: &str,
@@ -854,21 +936,59 @@ pub(crate) fn spawn_public_profile_slot_watcher(
             let Some(node_live) = weak_node.upgrade() else {
                 return;
             };
+            let mut avatar_sid_to_sync: Option<String> = None;
             if let Some(e) = extract_assoc_entries(&ev_item) {
-                if e.get("type").and_then(item_as_str).as_deref() == Some("SubverseIdentity") {
-                    if let Some(av_sid) = e.get("avatar_stream").and_then(item_as_str) {
-                        sync_capability_with_retry(
-                            &peer_assoc,
+                match e.get("type").and_then(item_as_str).as_deref() {
+                    Some("Snippet") => {
+                        if let Ok(Some((view_sid, target_id))) = materialize_snippet_event_async(
                             &node_live.db_path,
-                            av_sid,
+                            &stream_id,
                             peer_root_bytes,
-                            Some(peer_root_bytes),
-                            None,
-                            true,
+                            &ev_item,
                         )
-                        .await;
+                        .await
+                        {
+                            if let Ok(store_arc) = kcats_db::open_shared_store(&node_live.db_path) {
+                                let store = store_arc.lock().unwrap();
+                                if let Ok(snap) = store.load_view_entity_tree(&view_sid, &target_id) {
+                                    for n in &snap.nodes {
+                                        if n.node_type == "SubverseIdentity" {
+                                            if let Ok(val) =
+                                                serde_json::from_str::<serde_json::Value>(&n.properties)
+                                            {
+                                                if let Some(av) = val
+                                                    .get("avatar_stream")
+                                                    .and_then(|v| v.as_str())
+                                                    .filter(|s| !s.is_empty())
+                                                {
+                                                    avatar_sid_to_sync = Some(av.to_string());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
+                    Some("SubverseIdentity") => {
+                        if let Some(av_sid) = e.get("avatar_stream").and_then(item_as_str) {
+                            avatar_sid_to_sync = Some(av_sid);
+                        }
+                    }
+                    _ => {}
                 }
+            }
+            if let Some(av_sid) = avatar_sid_to_sync {
+                sync_capability_with_retry(
+                    &peer_assoc,
+                    &node_live.db_path,
+                    av_sid,
+                    peer_root_bytes,
+                    Some(peer_root_bytes),
+                    None,
+                    true,
+                )
+                .await;
             }
         }
     });

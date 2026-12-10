@@ -608,7 +608,7 @@ Update individual public profile fields later (unspecified fields like `phone` a
 [[email "lead@work.example"] [bio "Principal engineer"]] set-profile
 [[email ""]] update-profile
 ```
-Expected: seals a newer LWW `SubverseIdentity` + `Person` / `EmailAddress` / `PhoneNumber` / `Organization` vCard graph onto the active named persona's per-device public profile stream without touching private Vault `shipping_address` unless `[shipping_address "..."]` is provided.
+Expected: seals a compact delta `Snippet` onto the active named persona's per-device public profile stream (patching only changed fields like `email` / `bio` without rebroadcasting unchanged `PhoneNumber` / `Organization` sub-nodes) and materializes it into `view:<profile_stream>`, automatically tombstoning cleared sub-nodes (e.g. `EmailAddress`) without touching private Vault `shipping_address` unless `[shipping_address "..."]` is provided.
 
 ```kcats
 "shared_note"
@@ -627,4 +627,32 @@ Expected: emits `[[type IdentityLinkSent] [ok ✅] [current_address ...] [linked
 - **Public Profile Modal (`+ New Persona` & `✏️ Edit Public Profile`)**: Clicking **`+ New Persona`** opens the same Public Profile Stream modal used during initial onboarding (emoji glyph, avatar photo chooser, `.vcf` vCard import, Display Name, Bio, Phone/Email/Organization/Address fields with privacy-safe `Public` opt-in checkboxes, and private encrypted Vault shipping address). Clicking **`✏️ Edit Public Profile`** opens the modal pre-populated with the active named persona's current profile data.
 - **Auto-Switch & Read-Only Write-Gating**: Clicking a weave in the sidebar automatically switches Acting-As to that weave's owner while keeping your Global Stack intact; manually switching Acting-As via the top-right drawer keeps the current weave open in read-only mode (`🔒 Read-only while acting as ... — owned by ...` with a one-click `Act as <owner>` button) and blocks text submission, `+ Push weave-pipe`, drag-and-drop, and `↑ Weave`.
 - **Just-in-Time Anonymous Circles**: Use **`Introduce myself as:`** (`Existing`, `🕶️ Fresh Anonymous`, or `+ New Persona`) inside **`🤝 Introduce (QR / URI)`**, or click **`🕶️ Fresh Anon Chat`** in any 1:1 peer weave header.
+
+---
+
+## Materialized Views & Snippet Streams
+
+Subverse supports **delta/snippet streams** that materialize into local `kind = 'view'` streams inside `graph_store` with automatic diffing and tombstoning:
+
+- **Wire format**: Append `Snippet` nodes (`[[type "Snippet"] [target "<entity_id>"] [code "<kcats_patch>"]]`, or `[op "tombstone"]`) to a normal Merkle-verified stream `S_raw`.
+- **Zero-guessing typed projection**: Every node carries `[type "<NodeType>"]`. Nested typed associations (or keyed maps / lists of typed associations) become child nodes + edges; `[ref "<target_id>"]` emits an edge without asserting or tombstoning the target; all other keys stay inline JSON properties.
+- **O(1) per-entity materialization**: `S_view` (`view:<S_raw>`) acts as the backing `entity_id → typed_node` store. Only `target` (and owned `target/*` children) is hydrated, transformed in a step-limited `functional` sandbox, flattened, and atomically diffed into `S_view` (inheriting `S_raw`'s `_asserter` for 1:1 views).
+
+### `kcats` Builtins
+
+| Word | Stack Effect | Behavior |
+| :--- | :--- | :--- |
+| `graph-view-ensure` | `( view_id source_id_or_nil -- view_id )` | Registers/returns a local `kind = 'view'` stream, inheriting `_asserter` and `persona_streams` grants from `source_id` when provided. |
+| `graph-view-apply` | `( view_id target_id typed_item_or_nil -- stats )` | Flattens a typed association tree (or `🔳` to tombstone `target` and `target/*`) and atomically diffs it into `view_id`. |
+| `graph-view-step` | `( view_id snippet_assoc -- stats )` | Hydrates `target` from `view_id`, evaluates `code` in a step-limited `functional` sandbox, and atomically diffs the result into `view_id`. |
+
+Example:
+```kcats
+"view:contacts" 🔳 graph-view-ensure 🗑️
+"view:contacts" [[target "bob"] [code "[[type \"Person\"] [name \"Bob\"] [has_email [[work [[type \"EmailAddress\"] [address \"bob@old.com\"]]]]]]"]] graph-view-step
+"view:contacts" [[target "bob"] [code "[has_email work address] \"bob@new.com\" assign"]] graph-view-step
+"view:contacts" [[target "bob"] [code "[has_email work] unassign"]] graph-view-step
+```
+Expected: step 1 upserts `bob` + `bob/has_email/work` + edge; step 2 upserts only `bob/has_email/work` (1 write); step 3 tombstones `bob/has_email/work` and its edge cleanly.
+
 
