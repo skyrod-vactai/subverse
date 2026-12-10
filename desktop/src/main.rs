@@ -35,11 +35,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use subverse_core::{
     AvatarUpload, CollectionMode, ContactProvenance, DeviceDelegationInfo, HistoryEntry,
-    HostNetworkState, IntroPolicy, ItemRelationsView, NodeEvent, NotificationPayload,
-    OnboardingStage, PairDeviceStage, PeerMeshStatus, PendingIntroView, PlatformHost,
-    ProfileFieldItem, ProfileFieldKind, PublicIdentity, ResponseTargetOption, SchemaSummary,
-    StackPill, StarterWeaveInfo, SubverseNode, SuggestedWord, UiKind, UiTree, WeaveItem,
-    WeaveSummary, WordCompletion, WordModuleCount,
+    HostNetworkState, IntroIdentityChoice, IntroPolicy, ItemRelationsView, NodeEvent,
+    NotificationPayload, OnboardingStage, PairDeviceStage, PeerMeshStatus, PendingIntroView,
+    PersonaBadgeInfo, PersonaInfo, PlatformHost, ProfileFieldItem, ProfileFieldKind, PublicIdentity,
+    ResponseTargetOption, SchemaSummary, StackPill, StarterWeaveInfo, SubverseNode, SuggestedWord,
+    UiKind, UiTree, WeaveItem, WeavePersonaStatus, WeaveSummary, WordCompletion, WordModuleCount,
 };
 use theme::{
     card_box, chip_box, configure_emoji_fonts, drop_target_box, hue_to_color, panel_box,
@@ -392,7 +392,14 @@ enum Message {
     SchemaFilterChanged(String),
     FocusWorkbench,
     SelectWeave(String),
-    ToggleWeaveAnonymous(bool),
+    SwitchActivePersona(String),
+    ToggleNewPersonaForm,
+    NewPersonaNameChanged(String),
+    NewPersonaGlyphChanged(String),
+    CreateNamedPersonaSubmit,
+    CreateAnonymousPersona,
+    StartFreshAnonChat(String),
+    UnmaskWeaveAs(String),
     InputDraftChanged(String),
     SendToWeave,
     PushWeavePipe,
@@ -579,6 +586,13 @@ struct SubverseDesktop {
 
     // Live snapshots from SubverseNode
     identity: PublicIdentity,
+    personas: Vec<PersonaInfo>,
+    active_persona: PersonaInfo,
+    active_weave_persona_status: Option<WeavePersonaStatus>,
+    weave_persona_statuses: HashMap<String, WeavePersonaStatus>,
+    new_persona_form_open: bool,
+    new_persona_name: String,
+    new_persona_glyph: String,
     net_state: HostNetworkState,
     mesh: PeerMeshStatus,
     schemas: Vec<SchemaSummary>,
@@ -669,12 +683,24 @@ impl SubverseDesktop {
             )
         };
 
-        let onboarding_ui = OnboardingUiState::new(node.onboarding_status(), &device_name);
+        let mut onboarding_ui = OnboardingUiState::new(node.onboarding_status(), &device_name);
         let delegation_info = node.device_delegation_info();
         let identity = node.public_identity();
+        let personas = node.personas();
+        let active_persona = node.active_persona();
+        onboarding_ui.qr_personas = personas.clone();
+        onboarding_ui.qr_identity_choice = IntroIdentityChoice::Existing {
+            root_address: active_persona.root_address.clone(),
+        };
         let mesh = node.peer_mesh_status();
         let schemas = node.loaded_schemas();
         let weaves = node.weaves();
+        let mut weave_persona_statuses = HashMap::new();
+        for w in &weaves {
+            if let Some(st) = node.weave_persona_status(w.weave_id.clone()) {
+                weave_persona_statuses.insert(w.weave_id.clone(), st);
+            }
+        }
         let pending_intros = node.pending_introductions();
         let trusted_contacts = node.trusted_contacts();
         let starter_weaves = node.starter_weaves();
@@ -715,6 +741,13 @@ impl SubverseDesktop {
             schema_filter: String::new(),
             open_drawer: None,
             identity,
+            personas,
+            active_persona,
+            active_weave_persona_status: None,
+            weave_persona_statuses,
+            new_persona_form_open: false,
+            new_persona_name: String::new(),
+            new_persona_glyph: "🙂".to_string(),
             net_state,
             mesh,
             schemas,
@@ -1053,6 +1086,24 @@ impl SubverseDesktop {
         out
     }
 
+    fn refresh_personas(&mut self) {
+        self.personas = self.node.personas();
+        self.active_persona = self.node.active_persona();
+        self.identity = self.node.public_identity();
+        self.onboarding.qr_personas = self.personas.clone();
+        self.active_weave_persona_status = self
+            .active_weave_id
+            .as_ref()
+            .and_then(|wid| self.node.weave_persona_status(wid.clone()));
+        let mut map = HashMap::new();
+        for w in &self.weaves {
+            if let Some(st) = self.node.weave_persona_status(w.weave_id.clone()) {
+                map.insert(w.weave_id.clone(), st);
+            }
+        }
+        self.weave_persona_statuses = map;
+    }
+
     fn refresh_weaves(&mut self) {
         self.weaves = self.node.weaves();
         self.pending_intros = self.node.pending_introductions();
@@ -1072,6 +1123,7 @@ impl SubverseDesktop {
         } else {
             self.active_provenance = None;
         }
+        self.refresh_personas();
         self.refresh_open_modals_relations();
     }
 
@@ -1079,9 +1131,14 @@ impl SubverseDesktop {
         self.confirm_delete_weave = None;
         self.sidebar_tab = SidebarTab::Weaves;
         self.active_weave_id = Some(wid.clone());
+        if let Ok(st) = self.node.select_weave_and_act_as(wid.clone()) {
+            self.active_weave_persona_status = Some(st);
+        } else {
+            self.node.set_active_foreground_weave(Some(wid.clone()));
+        }
         self.active_provenance = self.node.contact_provenance(wid.clone());
-        self.node.set_active_foreground_weave(Some(wid.clone()));
         self.weave_items = self.node.weave_items(wid.clone());
+        self.refresh_personas();
         if self
             .active_notification
             .as_ref()
@@ -1089,7 +1146,7 @@ impl SubverseDesktop {
         {
             self.active_notification = None;
         }
-        self.refresh_draft_help();
+        self.refresh_stack_and_suggestions();
     }
 
     fn refresh_doc_composer_preview(&mut self) {
@@ -1394,9 +1451,11 @@ impl SubverseDesktop {
             Message::FocusWorkbench => {
                 self.active_weave_id = None;
                 self.active_provenance = None;
+                self.active_weave_persona_status = None;
                 self.confirm_delete_weave = None;
                 self.node.set_active_foreground_weave(None);
                 self.weave_items.clear();
+                self.refresh_personas();
                 self.refresh_draft_help();
             }
 
@@ -1404,9 +1463,101 @@ impl SubverseDesktop {
                 self.select_weave(wid);
             }
 
-            Message::ToggleWeaveAnonymous(anon) => {
+            Message::SwitchActivePersona(root) => {
+                match self.node.set_active_persona(root) {
+                    Ok(info) => {
+                        self.last_error = None;
+                        self.status_note = Some(format!(
+                            "Acting as {} {}",
+                            info.avatar_glyph, info.display_name
+                        ));
+                    }
+                    Err(msg) => {
+                        self.last_error = Some(msg);
+                    }
+                }
+                self.refresh_personas();
+                self.refresh_stack_and_suggestions();
+            }
+
+            Message::ToggleNewPersonaForm => {
+                self.new_persona_form_open = !self.new_persona_form_open;
+            }
+
+            Message::NewPersonaNameChanged(v) => {
+                self.new_persona_name = v;
+            }
+
+            Message::NewPersonaGlyphChanged(v) => {
+                self.new_persona_glyph = v;
+            }
+
+            Message::CreateNamedPersonaSubmit => {
+                let name = self.new_persona_name.trim().to_string();
+                let glyph = (!self.new_persona_glyph.trim().is_empty())
+                    .then(|| self.new_persona_glyph.trim().to_string());
+                match self.node.create_named_persona(name, glyph) {
+                    Ok(info) => {
+                        self.new_persona_form_open = false;
+                        self.new_persona_name.clear();
+                        self.new_persona_glyph = "🙂".to_string();
+                        self.last_error = None;
+                        self.status_note = Some(format!(
+                            "Created & switched to {} {}",
+                            info.avatar_glyph, info.display_name
+                        ));
+                    }
+                    Err(msg) => {
+                        self.last_error = Some(msg);
+                    }
+                }
+                self.refresh_weaves();
+                self.refresh_stack_and_suggestions();
+            }
+
+            Message::CreateAnonymousPersona => {
+                match self.node.create_anonymous_persona(None) {
+                    Ok(info) => {
+                        self.last_error = None;
+                        self.status_note = Some(format!(
+                            "Acting as lazy anonymous persona {}",
+                            info.display_name
+                        ));
+                    }
+                    Err(msg) => {
+                        self.last_error = Some(msg);
+                    }
+                }
+                self.refresh_weaves();
+                self.refresh_stack_and_suggestions();
+            }
+
+            Message::StartFreshAnonChat(existing_wid) => {
+                match self.node.start_fresh_anon_chat(existing_wid) {
+                    Ok(new_wid) => {
+                        self.last_error = None;
+                        self.status_note = Some(
+                            "Started fresh anonymous conversation — link it later only if you choose"
+                                .to_string(),
+                        );
+                        self.refresh_weaves();
+                        self.select_weave(new_wid);
+                    }
+                    Err(msg) => {
+                        self.last_error = Some(msg);
+                    }
+                }
+            }
+
+            Message::UnmaskWeaveAs(target_root) => {
                 if let Some(ref wid) = self.active_weave_id {
-                    self.node.set_persona_anonymous(wid.clone(), anon);
+                    let out = self.node.link_local_persona_in_weave(wid.clone(), target_root);
+                    if out.ok {
+                        self.last_error = None;
+                        self.status_note = Some("Sent counterparty-scoped identity link".to_string());
+                    } else {
+                        self.last_error = out.error_message;
+                    }
                     self.refresh_weaves();
                 }
             }
@@ -1417,11 +1568,29 @@ impl SubverseDesktop {
 
             Message::SendToWeave => {
                 if let Some(ref wid) = self.active_weave_id {
-                    let msg = self.input_draft.trim().to_string();
-                    if !msg.is_empty() {
-                        self.node.send_to_weave(wid.clone(), msg);
-                        self.input_draft.clear();
-                        self.refresh_weaves();
+                    let writable = self
+                        .active_weave_persona_status
+                        .as_ref()
+                        .map(|s| s.writable_by_active)
+                        .unwrap_or(true);
+                    if !writable {
+                        let owner_lbl = self
+                            .active_weave_persona_status
+                            .as_ref()
+                            .and_then(|s| s.owner.as_ref())
+                            .map(|o| o.display_name.clone())
+                            .unwrap_or_else(|| "another persona".to_string());
+                        self.last_error = Some(format!(
+                            "Read-only while acting as {} — owned by {}",
+                            self.active_persona.display_name, owner_lbl
+                        ));
+                    } else {
+                        let msg = self.input_draft.trim().to_string();
+                        if !msg.is_empty() {
+                            self.node.send_to_weave(wid.clone(), msg);
+                            self.input_draft.clear();
+                            self.refresh_weaves();
+                        }
                     }
                 }
             }
@@ -1585,7 +1754,12 @@ impl SubverseDesktop {
                         let accepts_input = self
                             .weaves
                             .iter()
-                            .any(|w| w.weave_id == wid && w.has_local_input);
+                            .any(|w| w.weave_id == wid && w.has_local_input)
+                            && self
+                                .weave_persona_statuses
+                                .get(&wid)
+                                .map(|s| s.writable_by_active)
+                                .unwrap_or(true);
                         let can_send = self
                             .stack
                             .get(drag.slot as usize)
@@ -2707,10 +2881,24 @@ impl SubverseDesktop {
             }
 
             Message::OpenIntroduceModal => {
-                let st = self.node.start_qr_introduction();
+                self.refresh_personas();
+                let choice = IntroIdentityChoice::Existing {
+                    root_address: self.active_persona.root_address.clone(),
+                };
+                self.onboarding.qr_identity_choice = choice.clone();
+                self.onboarding.qr_new_persona_name.clear();
+                self.onboarding.qr_new_persona_glyph = "🙂".to_string();
                 self.onboarding.qr_error = None;
                 self.onboarding.qr_modal_open = true;
-                self.onboarding.sync_qr_stage(st);
+                match self.node.start_qr_introduction_as(choice) {
+                    Ok(st) => self.onboarding.sync_qr_stage(st),
+                    Err(msg) => {
+                        self.onboarding.qr_error = Some(msg.clone());
+                        self.onboarding.sync_qr_stage(subverse_core::QrIntroStage::Failed {
+                            message: msg,
+                        });
+                    }
+                }
             }
 
             Message::OpenBrokerIntroModal(preselect) => {
@@ -3089,14 +3277,86 @@ impl SubverseDesktop {
                     self.onboarding.scan_uri_input = v;
                 }
                 OnboardingAction::SubmitScannedQr => {
+                    let choice = match &self.onboarding.qr_identity_choice {
+                        IntroIdentityChoice::NewNamed { .. }
+                            if !self.onboarding.qr_new_persona_name.trim().is_empty() =>
+                        {
+                            IntroIdentityChoice::NewNamed {
+                                display_name: self.onboarding.qr_new_persona_name.trim().to_string(),
+                                avatar_glyph: self.onboarding.qr_new_persona_glyph.trim().to_string(),
+                            }
+                        }
+                        other => other.clone(),
+                    };
                     let out = self
                         .node
-                        .submit_scanned_qr(self.onboarding.scan_uri_input.clone());
+                        .submit_scanned_qr_as(self.onboarding.scan_uri_input.clone(), choice);
                     if out.ok {
                         self.onboarding.qr_error = None;
                         self.onboarding.sync_qr_stage(self.node.qr_intro_status());
+                        self.refresh_weaves();
                     } else {
                         self.onboarding.qr_error = out.error_message;
+                    }
+                }
+                OnboardingAction::QrSelectExistingPersona(root) => {
+                    let choice = IntroIdentityChoice::Existing { root_address: root };
+                    self.onboarding.qr_identity_choice = choice.clone();
+                    match self.node.start_qr_introduction_as(choice) {
+                        Ok(st) => {
+                            self.onboarding.qr_error = None;
+                            self.onboarding.sync_qr_stage(st);
+                            self.refresh_weaves();
+                        }
+                        Err(msg) => self.onboarding.qr_error = Some(msg),
+                    }
+                }
+                OnboardingAction::QrSelectFreshAnon => {
+                    self.onboarding.qr_identity_choice = IntroIdentityChoice::FreshAnonymous;
+                    match self
+                        .node
+                        .start_qr_introduction_as(IntroIdentityChoice::FreshAnonymous)
+                    {
+                        Ok(st) => {
+                            self.onboarding.qr_error = None;
+                            let minted = self.node.active_persona().root_address;
+                            self.onboarding.qr_identity_choice =
+                                IntroIdentityChoice::Existing { root_address: minted };
+                            self.onboarding.sync_qr_stage(st);
+                            self.refresh_weaves();
+                        }
+                        Err(msg) => self.onboarding.qr_error = Some(msg),
+                    }
+                }
+                OnboardingAction::QrSelectNewNamedMode => {
+                    self.onboarding.qr_identity_choice = IntroIdentityChoice::NewNamed {
+                        display_name: self.onboarding.qr_new_persona_name.clone(),
+                        avatar_glyph: self.onboarding.qr_new_persona_glyph.clone(),
+                    };
+                    self.onboarding.qr_error = None;
+                }
+                OnboardingAction::QrNewPersonaNameChanged(v) => {
+                    self.onboarding.qr_new_persona_name = v;
+                }
+                OnboardingAction::QrNewPersonaGlyphChanged(v) => {
+                    self.onboarding.qr_new_persona_glyph = v;
+                }
+                OnboardingAction::QrCreateAndSelectNewNamed => {
+                    let choice = IntroIdentityChoice::NewNamed {
+                        display_name: self.onboarding.qr_new_persona_name.trim().to_string(),
+                        avatar_glyph: self.onboarding.qr_new_persona_glyph.trim().to_string(),
+                    };
+                    match self.node.start_qr_introduction_as(choice) {
+                        Ok(st) => {
+                            self.onboarding.qr_error = None;
+                            let minted = self.node.active_persona().root_address;
+                            self.onboarding.qr_identity_choice =
+                                IntroIdentityChoice::Existing { root_address: minted };
+                            self.onboarding.qr_new_persona_name.clear();
+                            self.onboarding.sync_qr_stage(st);
+                            self.refresh_weaves();
+                        }
+                        Err(msg) => self.onboarding.qr_error = Some(msg),
                     }
                 }
                 OnboardingAction::QrConfirmNameChanged(v) => {
@@ -4277,16 +4537,16 @@ impl SubverseDesktop {
         .style(subtle_button(dark, false, 8.0))
         .on_press(Message::RunWord("schemas".to_string()));
 
-        let active_weave_anon = self
-            .active_weave_summary()
-            .map(|w| w.is_anonymous)
-            .unwrap_or(false);
+        let linked_badges: &[PersonaBadgeInfo] = self
+            .active_weave_persona_status
+            .as_ref()
+            .map(|st| st.linked_personas.as_slice())
+            .unwrap_or(&[]);
 
-        let identity_content: Element<'_, Message> = if active_weave_anon {
-            text("🕶️ Anon Persona").size(12).into()
-        } else {
-            let avatar: Element<'_, Message> = self
-                .identity
+        let active_avatar: Element<'_, Message> = if self.active_persona.is_anonymous {
+            text("🕶️").size(16).font(EMOJI_FONT).into()
+        } else if self.identity.address == self.active_persona.root_address {
+            self.identity
                 .avatar_bytes
                 .as_ref()
                 .and_then(|b| ui_tree::cached_image_for_bytes(b))
@@ -4297,19 +4557,38 @@ impl SubverseDesktop {
                         .content_fit(ContentFit::Cover)
                         .into()
                 })
-                .unwrap_or_else(|| visual_hash::visual_hash_avatar(&self.identity.address, 22.0));
-
-            let display = if self.identity.display_name.trim().is_empty() {
-                "Profile"
-            } else {
-                self.identity.display_name.as_str()
-            };
-
-            row![avatar, text(display).size(12)]
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .into()
+                .unwrap_or_else(|| {
+                    visual_hash::visual_hash_avatar(&self.active_persona.root_address, 22.0)
+                })
+        } else {
+            visual_hash::visual_hash_avatar(&self.active_persona.root_address, 22.0)
         };
+
+        let display_lbl = if self.active_persona.display_name.trim().is_empty() {
+            "Profile"
+        } else {
+            self.active_persona.display_name.as_str()
+        };
+
+        let mut id_pill_row = row![active_avatar, text(display_lbl).size(12)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        if !linked_badges.is_empty() {
+            id_pill_row = id_pill_row.push(text("🔗").size(11).font(EMOJI_FONT).color(p.accent));
+            for lp in linked_badges.iter().take(3) {
+                let lp_av: Element<'_, Message> = if lp.is_anonymous {
+                    text("🕶️").size(12).font(EMOJI_FONT).into()
+                } else {
+                    visual_hash::visual_hash_avatar(&lp.root_address, 16.0)
+                };
+                id_pill_row = id_pill_row.push(
+                    row![lp_av, text(lp.display_name.as_str()).size(11).color(p.text_muted)]
+                        .spacing(3)
+                        .align_y(Alignment::Center),
+                );
+            }
+        }
+        let identity_content: Element<'_, Message> = id_pill_row.into();
 
         let identity_btn = button(identity_content)
             .padding([4, 10])
@@ -4497,27 +4776,124 @@ impl SubverseDesktop {
                     );
                 }
 
-                if let Some(ref wid) = self.active_weave_id {
-                    let is_anon = self
-                        .weaves
-                        .iter()
-                        .find(|w| &w.weave_id == wid)
-                        .map(|w| w.is_anonymous)
-                        .unwrap_or(false);
-                    row_actions = row_actions.push(
-                        button(
-                            text(if is_anon {
-                                "Switch Weave to Public Persona"
-                            } else {
-                                "Switch Weave to Anonymous Persona"
-                            })
-                            .size(12),
-                        )
-                        .padding([5, 10])
-                        .style(subtle_button(dark, is_anon, 6.0))
-                        .on_press(Message::ToggleWeaveAnonymous(!is_anon)),
-                    );
+                let mut acting_chips: Vec<Element<'_, Message>> = Vec::new();
+                for per in self
+                    .personas
+                    .iter()
+                    .filter(|per| !per.is_anonymous || per.is_active)
+                {
+                    let chip_lbl = if per.is_anonymous {
+                        format!("🕶️ {}", per.display_name)
+                    } else {
+                        format!("{} {}", per.avatar_glyph, per.display_name)
+                    };
+                    let chip_base = button(text(chip_lbl).size(11)).padding([4, 9]);
+                    let chip_btn = if per.is_active {
+                        chip_base.style(primary_button(dark, 6.0))
+                    } else {
+                        chip_base.style(subtle_button(dark, false, 6.0))
+                    }
+                    .on_press(Message::SwitchActivePersona(per.root_address.clone()));
+                    acting_chips.push(chip_btn.into());
                 }
+                acting_chips.push(
+                    button(text("+ New Persona").size(11))
+                        .padding([4, 9])
+                        .style(subtle_button(dark, self.new_persona_form_open, 6.0))
+                        .on_press(Message::ToggleNewPersonaForm)
+                        .into(),
+                );
+                acting_chips.push(
+                    button(text("🕶️ New Anonymous").size(11))
+                        .padding([4, 9])
+                        .style(subtle_button(dark, false, 6.0))
+                        .on_press(Message::CreateAnonymousPersona)
+                        .into(),
+                );
+                let acting_bar = row![
+                    text("Acting As:").size(12).color(p.text_muted),
+                    Row::with_children(acting_chips)
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                        .wrap(),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                let new_persona_row_opt: Option<Element<'_, Message>> = if self.new_persona_form_open {
+                    Some(
+                        row![
+                            text_input("🙂", &self.new_persona_glyph)
+                                .size(12)
+                                .width(Length::Fixed(48.0))
+                                .on_input(Message::NewPersonaGlyphChanged),
+                            text_input("New named persona label…", &self.new_persona_name)
+                                .size(12)
+                                .width(Length::Fixed(240.0))
+                                .on_input(Message::NewPersonaNameChanged)
+                                .on_submit(Message::CreateNamedPersonaSubmit),
+                            button(text("Create").size(11))
+                                .padding([5, 11])
+                                .style(primary_button(dark, 6.0))
+                                .on_press(Message::CreateNamedPersonaSubmit),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    )
+                } else {
+                    None
+                };
+
+                let unmask_row_opt: Option<Element<'_, Message>> = self
+                    .active_weave_persona_status
+                    .as_ref()
+                    .filter(|st| st.writable_by_active)
+                    .and_then(|st| {
+                        let owner = st.owner.as_ref()?;
+                        let candidates: Vec<&PersonaInfo> = self
+                            .personas
+                            .iter()
+                            .filter(|per| {
+                                !per.is_anonymous
+                                    && per.root_address != owner.root_address
+                                    && !st
+                                        .linked_personas
+                                        .iter()
+                                        .any(|lp| lp.root_address == per.root_address)
+                            })
+                            .collect();
+                        if candidates.is_empty() {
+                            return None;
+                        }
+                        let link_chips: Vec<Element<'_, Message>> = candidates
+                            .into_iter()
+                            .map(|per| {
+                                button(
+                                    text(format!("🔗 {} {}", per.avatar_glyph, per.display_name))
+                                        .size(11),
+                                )
+                                .padding([4, 9])
+                                .style(subtle_button(dark, false, 6.0))
+                                .on_press(Message::UnmaskWeaveAs(per.root_address.clone()))
+                                .into()
+                            })
+                            .collect();
+                        Some(
+                            row![
+                                text("Unmask / Link Persona in this Weave:")
+                                    .size(11)
+                                    .color(p.text_muted),
+                                Row::with_children(link_chips)
+                                    .spacing(6)
+                                    .align_y(Alignment::Center)
+                                    .wrap(),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center)
+                            .into(),
+                        )
+                    });
 
                 let mut profile_head = row![].spacing(10).align_y(Alignment::Center);
                 let photo_handle = self
@@ -4584,15 +4960,21 @@ impl SubverseDesktop {
                     );
                 }
 
-                column![
+                let mut drawer_col = column![
                     profile_head,
                     text(self.identity.bio.as_str())
                         .size(12)
                         .color(p.text_muted),
-                    row_actions,
+                    acting_bar,
                 ]
-                .spacing(6)
-                .into()
+                .spacing(6);
+                if let Some(form_row) = new_persona_row_opt {
+                    drawer_col = drawer_col.push(form_row);
+                }
+                if let Some(unmask_row) = unmask_row_opt {
+                    drawer_col = drawer_col.push(unmask_row);
+                }
+                drawer_col.push(row_actions).into()
             }
         };
 
@@ -4773,6 +5155,24 @@ impl SubverseDesktop {
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center);
+                        if self.personas.len() > 1 {
+                            if let Some(owner) = self
+                                .weave_persona_statuses
+                                .get(&w.weave_id)
+                                .and_then(|s| s.owner.as_ref())
+                            {
+                                let badge_lbl = if owner.is_anonymous {
+                                    format!("🕶️ {}", owner.display_name)
+                                } else {
+                                    format!("{} {}", owner.avatar_glyph, owner.display_name)
+                                };
+                                title_row = title_row.push(
+                                    container(text(badge_lbl).size(10).color(p.text_muted))
+                                        .padding([1, 5])
+                                        .style(chip_box(dark, 6.0)),
+                                );
+                            }
+                        }
                         if !w.is_running {
                             title_row = title_row.push(text("⏸").size(12).font(EMOJI_FONT));
                         }
@@ -5274,6 +5674,13 @@ impl SubverseDesktop {
             text(wid.to_string()).size(15).color(p.text_primary).into()
         };
         let has_local_input = summary_opt.map(|w| w.has_local_input).unwrap_or(false);
+        let writable_by_active = self
+            .active_weave_persona_status
+            .as_ref()
+            .filter(|st| st.weave_id == wid)
+            .map(|st| st.writable_by_active)
+            .unwrap_or(true);
+        let allow_local_write = has_local_input && writable_by_active;
         let io_badge = summary_opt
             .map(|w| format!("{} in · {} out", w.source_count, w.output_count))
             .unwrap_or_default();
@@ -5315,6 +5722,12 @@ impl SubverseDesktop {
                     .style(subtle_button(dark, false, 6.0))
                     .on_press(Message::OpenBrokerIntroModal(Some(prov.address.clone()))),
             );
+            header_actions = header_actions.push(
+                button(text("🕶️ Fresh Anon Chat").size(11))
+                    .padding([4, 9])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(Message::StartFreshAnonChat(wid.to_string())),
+            );
         }
         if !io_badge.is_empty() {
             header_actions = header_actions.push(
@@ -5336,7 +5749,7 @@ impl SubverseDesktop {
                     .on_press(Message::InspectWeaveProgram),
             );
         }
-        if has_local_input {
+        if allow_local_write {
             header_actions = header_actions.push(
                 button(text("+ Push weave-pipe").size(11).font(Font::MONOSPACE))
                     .padding([4, 9])
@@ -5491,7 +5904,7 @@ impl SubverseDesktop {
             .height(Length::Fill);
 
         if let Some(drag_pill) = active_drag_pill {
-            if has_local_input {
+            if allow_local_write {
                 let banner_text = if !drag_pill.can_send_to_weave {
                     format!(
                         "Stack #{} ({}) cannot be sent directly to a weave",
@@ -5529,7 +5942,7 @@ impl SubverseDesktop {
 
         weave_inner = weave_inner.push(items_body);
 
-        if has_local_input {
+        if allow_local_write {
             let input_dock = row![
                 with_tooltip(
                     button(text("📝").size(15).font(EMOJI_FONT))
@@ -5596,9 +6009,39 @@ impl SubverseDesktop {
             .spacing(8)
             .align_y(Alignment::Center);
             weave_inner = weave_inner.push(input_dock);
+        } else if has_local_input {
+            let owner_opt = self
+                .active_weave_persona_status
+                .as_ref()
+                .and_then(|st| st.owner.clone());
+            let owner_lbl = owner_opt
+                .as_ref()
+                .map(|o| o.display_name.as_str())
+                .unwrap_or("its owner");
+            let lock_msg = format!(
+                "🔒 Read-only while acting as {} — owned by {}",
+                self.active_persona.display_name, owner_lbl
+            );
+            let mut lock_row = row![text(lock_msg).size(12).color(p.warn), horizontal_space()]
+                .spacing(8)
+                .align_y(Alignment::Center);
+            if let Some(owner) = owner_opt {
+                lock_row = lock_row.push(
+                    button(text(format!("Act as {}", owner.display_name)).size(12))
+                        .padding([5, 11])
+                        .style(primary_button(dark, 6.0))
+                        .on_press(Message::SwitchActivePersona(owner.root_address)),
+                );
+            }
+            weave_inner = weave_inner.push(
+                container(lock_row)
+                    .padding([8, 12])
+                    .width(Length::Fill)
+                    .style(chip_box(dark, 7.0)),
+            );
         }
 
-        let weave_box = if active_drag_pill.is_some() && has_local_input {
+        let weave_box = if active_drag_pill.is_some() && allow_local_write {
             container(weave_inner)
                 .padding(12)
                 .width(Length::Fill)
@@ -5611,7 +6054,7 @@ impl SubverseDesktop {
                 .height(Length::Fill)
         };
 
-        if has_local_input {
+        if allow_local_write {
             mouse_area(weave_box)
                 .on_enter(Message::WeaveDropTargetEnter(wid.to_string()))
                 .on_exit(Message::WeaveDropTargetExit(wid.to_string()))
@@ -5827,7 +6270,12 @@ impl SubverseDesktop {
                     let active_accepts_input = self
                         .active_weave_summary()
                         .map(|w| w.has_local_input)
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                        && self
+                            .active_weave_persona_status
+                            .as_ref()
+                            .map(|s| s.writable_by_active)
+                            .unwrap_or(true);
                     if active_accepts_input && pill.can_send_to_weave {
                         edit_ops = edit_ops.push(with_tooltip(
                             button(text("↑ Weave").size(11))
@@ -8273,6 +8721,107 @@ mod tests {
             // 4. UiAction::OpenWeave navigates to target weave
             let _ = app.update(Message::UiTreeAction(UiAction::OpenWeave(room_wid.clone())));
             assert_eq!(app.active_weave_id.as_deref(), Some(room_wid.as_str()));
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn multi_persona_desktop_switcher_write_lock_and_global_stack() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_personas_ui_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let primary_root = app.active_persona.root_address.clone();
+
+            // 1. Push global item on ToS and create Primary-owned room weave
+            let _ = app.update(Message::RunWord(r#""global_item""#.to_string()));
+            assert_eq!(app.stack.len(), 1);
+            let _ = app.update(Message::RunWord(r#""room_alpha" join-room 🗑️"#.to_string()));
+            let room_wid = app
+                .weaves
+                .iter()
+                .find(|w| w.title == "room_alpha" || w.weave_id.contains("room_alpha"))
+                .expect("room_alpha weave")
+                .weave_id
+                .clone();
+            let _ = app.update(Message::SelectWeave(room_wid.clone()));
+            assert_eq!(app.active_weave_id.as_deref(), Some(room_wid.as_str()));
+            assert!(
+                app.active_weave_persona_status
+                    .as_ref()
+                    .is_some_and(|s| s.writable_by_active),
+                "Primary-owned room_alpha should be writable initially"
+            );
+
+            // 2. Create named persona "Work" via drawer UI messages while preserving Single Global Stack
+            let _ = app.update(Message::ToggleDrawer(TopDrawer::Identity));
+            assert_eq!(app.open_drawer, Some(TopDrawer::Identity));
+            let _ = app.update(Message::ToggleNewPersonaForm);
+            let _ = app.update(Message::NewPersonaGlyphChanged("💼".to_string()));
+            let _ = app.update(Message::NewPersonaNameChanged("Work".to_string()));
+            let _ = app.update(Message::CreateNamedPersonaSubmit);
+            assert_eq!(app.active_persona.display_name, "Work");
+            assert!(
+                !app.stack.is_empty() && app.stack[0].summary.contains("global_item"),
+                "Single Global Stack must be preserved when minting/switching personas"
+            );
+
+            // 3. room_alpha remains selected cleanly, but is read-only locked while acting as "Work"
+            assert_eq!(app.active_weave_id.as_deref(), Some(room_wid.as_str()));
+            assert!(
+                app.active_weave_persona_status
+                    .as_ref()
+                    .is_some_and(|s| !s.writable_by_active),
+                "Primary-owned room_alpha must become read-only while manually acting as Work"
+            );
+            let _ = app.view();
+
+            let before_count = app.weave_items.len();
+            let _ = app.update(Message::InputDraftChanged("blocked draft".to_string()));
+            let _ = app.update(Message::SendToWeave);
+            assert!(
+                app.last_error.as_ref().is_some_and(|e| e.contains("Read-only")),
+                "SendToWeave while acting as non-owner should set clear Read-only error, got {:?}",
+                app.last_error
+            );
+            assert_eq!(app.weave_items.len(), before_count);
+
+            // 4. Selecting room_alpha again auto-switches Acting-As back to Primary & restores writes
+            let _ = app.update(Message::SelectWeave(room_wid.clone()));
+            assert_eq!(app.active_persona.root_address, primary_root);
+            assert!(
+                app.active_weave_persona_status
+                    .as_ref()
+                    .is_some_and(|s| s.writable_by_active)
+            );
+            assert!(
+                !app.stack.is_empty() && app.stack[0].summary.contains("global_item"),
+                "Global Stack must still remain intact after weave auto-switch"
+            );
+
+            // 5. Lazy anonymous persona minting & QR Introduce modal picker
+            let _ = app.update(Message::CreateAnonymousPersona);
+            assert!(app.active_persona.is_anonymous);
+            assert!(!app.active_persona.root_published);
+            let _ = app.update(Message::OpenIntroduceModal);
+            assert!(app.onboarding.qr_modal_open);
+            let _ = app.update(Message::Onboarding(OnboardingAction::QrSelectFreshAnon));
+            let _ = app.view();
+            let _ = app.update(Message::Onboarding(OnboardingAction::CloseQrModal));
+            assert!(!app.onboarding.qr_modal_open);
+
+            // Render manual switch chip path back to Primary
+            let _ = app.update(Message::SwitchActivePersona(primary_root.clone()));
+            assert_eq!(app.active_persona.root_address, primary_root);
+            let _ = app.view();
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

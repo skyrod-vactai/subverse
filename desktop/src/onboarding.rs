@@ -4,15 +4,15 @@ use crate::theme::{
 use crate::visual_hash::{visual_hash_badge, IdBadgeAction};
 use iced::widget::{
     button, checkbox, column, container, horizontal_rule, horizontal_space, image as iced_image,
-    mouse_area, row, scrollable, text_input,
+    mouse_area, row, scrollable, text_input, Row,
 };
 use iced::{Alignment, Background, Color, ContentFit, Element, Font, Length};
 use qrcode::{EcLevel, QrCode};
 use std::time::Instant;
 use subverse_core::{
-    AvatarUpload, ContactProvenance, DeviceDelegationInfo, IntroPolicy, OnboardingStage,
-    OnboardingStatus, PairDeviceStage, ParsedProfileDraft, ProfileFieldItem, ProfileFieldKind,
-    QrIntroStage,
+    AvatarUpload, ContactProvenance, DeviceDelegationInfo, IntroIdentityChoice, IntroPolicy,
+    OnboardingStage, OnboardingStatus, PairDeviceStage, ParsedProfileDraft, PersonaInfo,
+    ProfileFieldItem, ProfileFieldKind, QrIntroStage,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +71,10 @@ pub struct OnboardingUiState {
     pub qr_confirm_name: String,
     pub qr_intro_policy: IntroPolicy,
     pub qr_error: Option<String>,
+    pub qr_personas: Vec<PersonaInfo>,
+    pub qr_identity_choice: IntroIdentityChoice,
+    pub qr_new_persona_name: String,
+    pub qr_new_persona_glyph: String,
 
     // Online introduction confirmation modal
     pub online_accept: Option<PendingOnlineAccept>,
@@ -140,6 +144,12 @@ impl OnboardingUiState {
             qr_confirm_name: String::new(),
             qr_intro_policy: IntroPolicy::Ask,
             qr_error: None,
+            qr_personas: Vec::new(),
+            qr_identity_choice: IntroIdentityChoice::Existing {
+                root_address: String::new(),
+            },
+            qr_new_persona_name: String::new(),
+            qr_new_persona_glyph: "🙂".to_string(),
             online_accept: None,
             broker_intro: BrokerIntroModalState::default(),
             pair_stage: PairDeviceStage::Idle,
@@ -301,6 +311,12 @@ pub enum OnboardingAction {
     CopyQrPayload(String),
     ScanUriChanged(String),
     SubmitScannedQr,
+    QrSelectExistingPersona(String),
+    QrSelectFreshAnon,
+    QrSelectNewNamedMode,
+    QrNewPersonaNameChanged(String),
+    QrNewPersonaGlyphChanged(String),
+    QrCreateAndSelectNewNamed,
     QrConfirmNameChanged(String),
     QrIntroPolicyChanged(IntroPolicy),
     ConfirmQrIntro(String),
@@ -1132,7 +1148,87 @@ pub fn view_qr_intro_modal<'a>(
         _ => text("Starting QR session…").size(13).into(),
     };
 
-    let mut outer = column![header, horizontal_rule(1), body].spacing(10);
+    let mut outer = column![header, horizontal_rule(1)].spacing(10);
+    if matches!(
+        ui.qr_stage,
+        QrIntroStage::WaitingForScan { .. } | QrIntroStage::Failed { .. } | QrIntroStage::Idle
+    ) {
+        let mut chip_els: Vec<Element<'a, OnboardingAction>> = Vec::new();
+        for persona in ui
+            .qr_personas
+            .iter()
+            .filter(|per| !per.is_anonymous || per.is_active)
+        {
+            let selected = matches!(
+                &ui.qr_identity_choice,
+                IntroIdentityChoice::Existing { root_address } if root_address == &persona.root_address
+            );
+            let lbl = if persona.is_anonymous {
+                format!("🕶️ {}", persona.display_name)
+            } else {
+                format!("{} {}", persona.avatar_glyph, persona.display_name)
+            };
+            let base = button(text(lbl).size(11)).padding([4, 9]);
+            let btn = if selected {
+                base.style(primary_button(dark, 6.0))
+            } else {
+                base.style(subtle_button(dark, false, 6.0))
+            }
+            .on_press(OnboardingAction::QrSelectExistingPersona(
+                persona.root_address.clone(),
+            ));
+            chip_els.push(btn.into());
+        }
+        let fresh_sel = matches!(ui.qr_identity_choice, IntroIdentityChoice::FreshAnonymous);
+        let fresh_base = button(text("🕶️ Fresh Anonymous").size(11)).padding([4, 9]);
+        let fresh_btn = if fresh_sel {
+            fresh_base.style(primary_button(dark, 6.0))
+        } else {
+            fresh_base.style(subtle_button(dark, false, 6.0))
+        }
+        .on_press(OnboardingAction::QrSelectFreshAnon);
+        chip_els.push(fresh_btn.into());
+        let new_named_sel = matches!(ui.qr_identity_choice, IntroIdentityChoice::NewNamed { .. });
+        let new_named_base = button(text("+ New Persona").size(11)).padding([4, 9]);
+        let new_named_btn = if new_named_sel {
+            new_named_base.style(primary_button(dark, 6.0))
+        } else {
+            new_named_base.style(subtle_button(dark, false, 6.0))
+        }
+        .on_press(OnboardingAction::QrSelectNewNamedMode);
+        chip_els.push(new_named_btn.into());
+        let mut picker_col = column![
+            text("Introduce myself as:").size(12).color(p.text_muted),
+            Row::with_children(chip_els)
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .wrap(),
+        ]
+        .spacing(6);
+        if new_named_sel {
+            picker_col = picker_col.push(
+                row![
+                    text_input("🙂", &ui.qr_new_persona_glyph)
+                        .size(12)
+                        .width(Length::Fixed(48.0))
+                        .on_input(OnboardingAction::QrNewPersonaGlyphChanged),
+                    text_input("New persona name…", &ui.qr_new_persona_name)
+                        .size(12)
+                        .width(Length::Fill)
+                        .on_input(OnboardingAction::QrNewPersonaNameChanged)
+                        .on_submit(OnboardingAction::QrCreateAndSelectNewNamed),
+                    button(text("Mint & Refresh QR").size(11))
+                        .padding([5, 10])
+                        .style(primary_button(dark, 6.0))
+                        .on_press(OnboardingAction::QrCreateAndSelectNewNamed),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+        outer = outer.push(picker_col).push(horizontal_rule(1));
+    }
+    outer = outer.push(body);
     if let Some(ref err) = ui.qr_error {
         outer = outer.push(text(err.as_str()).size(12).color(p.danger));
     }

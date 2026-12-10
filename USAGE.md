@@ -562,3 +562,54 @@ When importing a file from Desktop (`ingest_file_from_path`) or Android (`Subver
 - **Executable / Script Open Safety**:
   - Potentially executable files (`.exe`, `.msi`, `.sh`, `.bash`, `.ps1`, `.bat`, `.cmd`, `.desktop`, `.apk`, `.xapk`, `.jar`, `.dmg`, `.pkg`, `.deb`, `.rpm`, `.so`, `.dll`, `.js`, etc., and corresponding executable MIME types) are flagged `open_blocked = true`.
   - Direct **`📂 Open`** is replaced with **`⚠ Save only`** (`export_file_attachment(_, true)` refuses to launch them), while **`💾 Save Copy`** (`for_open = false`) stays enabled so you can still explicitly export a copy to disk.
+
+---
+
+## 7. Multi-Identity Personas ("Worlds"), Scoped Weaves & Deniable Unmasking
+
+Subverse supports multiple independent cryptographic identities ("personas" / "worlds") derived from a single 12-word recovery phrase, while keeping one unified local SQLite `subverse.db` (`graph_store`) and a single Global `kcats` Stack.
+
+### Key Hierarchy, Vault Sync & Lazy Anonymous Personas
+- **Index `0` Primary + HKDF Drawer Breadth**: Persona `0` preserves deterministic cold seed derivation (`derive_master_hierarchy`). Secondary named (`1..N`) and anonymous personas derive their root Ed25519 keys from on-device `persona_drawer_secret` via HKDF (`derive_drawer_persona_root_seed`), immediately zeroize `root_sk` after signing a 1-hop `delegate-chain`, and sync metadata across paired devices and 12-word recovery via the global `"personas"` vault role stream.
+- **Lazy Anonymous Roots**: Minting an anonymous persona (`🕶️ New Anonymous`, `🕶️ Fresh Anon Chat`, `🕶️ Fresh Anonymous` in `🤝 Introduce`, or `new-anon`) sets `root_published = false` (`stream_tree_size == 0`) with zero network or root-stream footprint until its first external action. When published, `root_assign` advertises only the X25519 `DiffieHellmanKey` (`dh-key`)—never `display_name`, `public_profile_stream`, local label, or OS `device_name`.
+
+### Unified `subverse.db` Confinement (`persona_streams` & Writer Guards)
+- **Display-only weaves (`0` outputs) & local REPL (`eval_kcats`)**: Run with `TASK_PERSONA_ROOT = None` so you retain your unified brain view across all local circles (`graph-query`, `cypher`, `graph-fts`, `graph-activate`), while REPL stream writes remain gated by `TASK_WRITER_ROOT = Some(active_root_address)`.
+- **External/output-capable weaves (`1+` outputs)**: Run strictly confined to `Some(owner_root)` across `graph-query`, `cypher`, `graph-fts`, `graph-activate`, `graph-watch`, anti-confused-deputy capability checks, and `TASK_WRITER_ROOT` writer guards so scripts owned by one identity cannot exfiltrate private streams belonging to your other personas.
+
+### `kcats` REPL Words & Examples
+
+| Word (Aliases) | Stack Spec | Behavior |
+| :--- | :--- | :--- |
+| `my-identities` (`personas`) | `[ -- list]` | Lists local persona associations (`type`, `index`, `address`, `label`, `display_name`, `glyph`, `anonymous?`, `cold_derived?`, `published?`, `active?`, `linked_roots`). |
+| `new-identity` (`new-persona`) | `[spec -- assoc]` | Mints, publishes, and activates a named persona from a label string or `[[name ...] [icon ...]]`. |
+| `new-anon` | `[ -- assoc]` | Mints and activates a fresh lazy anonymous persona (`published?` starts `🔳`). |
+| `act-as` | `[target -- assoc]` | Switches the active persona by root address or label while preserving the Global Stack. |
+| `unmask-as` (`prove-identity`) | `[weave-id target-persona -- assoc]` | Sends a counterparty-scoped deniable X25519 identity-link proof tying the weave owner to `target-persona` (`same_actor_as`), returning `[[type IdentityLinkSent] [ok ✅] [current_address ...] [linked_address ...]]`. |
+| `new-stream` | `[meta -- pipe]` | Opens an append-only stream signed under the active persona and grants it in `persona_streams`. |
+
+Examples in the Desktop Workbench or headless `subverse -p`:
+
+```kcats
+"Work" new-identity
+my-identities 📏
+```
+Expected: `[type Persona]` with `[label "Work"]` and `[active? ✅]` on ToS, then `2` after creating `"Work"`.
+
+```kcats
+"shared_note"
+new-anon [address] 🔍 "Anon" act-as
+```
+Expected: creates lazy anonymous persona, switches active persona while keeping `"shared_note"` intact on the stack; attempting to write into another persona's stream or weave via `weave-pipe`, `send-to`, or `📮` fails with a write-block error until switching back.
+
+```kcats
+"peer:<peer_prefix>:as:<anon_prefix>" "Work" unmask-as
+```
+Expected: emits `[[type IdentityLinkSent] [ok ✅] [current_address ...] [linked_address ...]]` over the encrypted peer channel without mutating the weave's cryptographic owner.
+
+### Desktop GUI Workflows
+- **Top-Right Acting-As Pill**: Displays the active persona's avatar and name (plus compact `🔗` badges for any personas you have unmasked inside the currently selected weave).
+- **Identity Drawer (`Acting As:`)**: Lists your named personas plus the currently active anonymous persona (without cluttering the menu with hundreds of prior anonymous identities), alongside `+ New Persona`, `🕶️ New Anonymous`, and `Unmask / Link Persona in this Weave:` chips when viewing a writable weave.
+- **Auto-Switch & Read-Only Write-Gating**: Clicking a weave in the sidebar automatically switches Acting-As to that weave's owner while keeping your Global Stack intact; manually switching Acting-As via the top-right drawer keeps the current weave open in read-only mode (`🔒 Read-only while acting as ... — owned by ...` with a one-click `Act as <owner>` button) and blocks text submission, `+ Push weave-pipe`, drag-and-drop, and `↑ Weave`.
+- **Just-in-Time Anonymous Circles**: Use **`Introduce myself as:`** (`Existing`, `🕶️ Fresh Anonymous`, or `+ New Persona`) inside **`🤝 Introduce (QR / URI)`**, or click **`🕶️ Fresh Anon Chat`** in any 1:1 peer weave header.
+

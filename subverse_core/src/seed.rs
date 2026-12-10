@@ -386,15 +386,120 @@ pub fn derive_device_working_seeds(
 /// Derives the shared persona-level X25519 encryption seed from `persona_drawer_secret`
 /// so all paired devices of a persona can read the single inbound DM stream per counterparty.
 pub fn derive_persona_dh_seed(persona_drawer_secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    derive_persona_dh_seed_for_index(persona_drawer_secret, 0)
+}
+
+/// Derives the cold root Ed25519 signing seed for persona `index` from `master_seed`
+/// (`index == 0` matches [`derive_master_hierarchy`]).
+pub fn derive_cold_persona_root_seed(
+    master_seed: &[u8; 32],
+    index: u32,
+) -> Zeroizing<[u8; 32]> {
+    let info = format!("persona/{index}");
+    Zeroizing::new(hkdf_derive_32(
+        master_seed,
+        b"subverse-root-ed25519-v1",
+        info.as_bytes(),
+    ))
+}
+
+/// Derives an on-device drawer persona root Ed25519 signing seed (`index >= 1`) from
+/// `persona_drawer_secret`, enabling unlimited named & anonymous breadth without touching `master_seed`.
+pub fn derive_drawer_persona_root_seed(
+    persona_drawer_secret: &[u8; 32],
+    index: u32,
+) -> Zeroizing<[u8; 32]> {
+    let info = format!("persona/{index}");
+    Zeroizing::new(hkdf_derive_32(
+        persona_drawer_secret,
+        b"subverse-persona-root-ed25519-v2",
+        info.as_bytes(),
+    ))
+}
+
+/// Derives per-device hot working signing & X25519 encryption seeds for persona `index`
+/// (`index == 0` matches [`derive_device_working_seeds`]).
+pub fn derive_persona_working_seeds_for_index(
+    persona_drawer_secret: &[u8; 32],
+    index: u32,
+    persona_slot_hex: &str,
+) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+    let info = format!("persona/{index}/device/{persona_slot_hex}");
+    let working_sk_seed = Zeroizing::new(hkdf_derive_32(
+        persona_drawer_secret,
+        b"subverse-working-ed25519-v1",
+        info.as_bytes(),
+    ));
+    let working_dh_seed = Zeroizing::new(hkdf_derive_32(
+        persona_drawer_secret,
+        b"subverse-working-x25519-v1",
+        info.as_bytes(),
+    ));
+    (working_sk_seed, working_dh_seed)
+}
+
+/// Derives the shared persona-level X25519 encryption seed for persona `index`
+/// (`index == 0` matches [`derive_persona_dh_seed`]).
+pub fn derive_persona_dh_seed_for_index(
+    persona_drawer_secret: &[u8; 32],
+    index: u32,
+) -> Zeroizing<[u8; 32]> {
+    let info = format!("persona/{index}");
     Zeroizing::new(hkdf_derive_32(
         persona_drawer_secret,
         b"subverse-persona-dh-v1",
-        b"persona/0",
+        info.as_bytes(),
     ))
+}
+
+/// Derives an unlinkable per-persona device slot from `base_device_slot_hex`.
+/// Index `0` keeps `base_device_slot_hex` verbatim for compatibility with `persona/0` recovery.
+pub fn derive_persona_device_slot(
+    persona_drawer_secret: &[u8; 32],
+    base_device_slot_hex: &str,
+    index: u32,
+) -> String {
+    if index == 0 || base_device_slot_hex.is_empty() {
+        return base_device_slot_hex.to_string();
+    }
+    let info = format!("persona/{index}/slot/{base_device_slot_hex}");
+    let digest = hkdf_derive_32(
+        persona_drawer_secret,
+        b"subverse-persona-slot-v1",
+        info.as_bytes(),
+    );
+    hex::encode(&digest[..8])
 }
 
 fn default_hop_depth() -> u32 {
     1
+}
+
+/// Per-persona persisted keystore record (hot working keys + 1- or 2-hop delegation bundle).
+#[derive(Clone, serde::Serialize, serde::Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct PersistedPersonaRecord {
+    pub index: u32,
+    pub is_anonymous: bool,
+    #[serde(default)]
+    pub cold_derived: bool,
+    pub label: String,
+    pub avatar_glyph: String,
+    #[serde(default)]
+    pub root_published: bool,
+    pub root_address: String,
+    pub root_id_bytes: [u8; 32],
+    pub root_pk: [u8; 32],
+    pub deleg_bundle_edn: String,
+    pub working_sk: [u8; 32],
+    pub working_pk: [u8; 32],
+    pub working_dh_sk: [u8; 32],
+    pub working_dh_pk: [u8; 32],
+    pub persona_dh_sk: [u8; 32],
+    pub persona_dh_pk: [u8; 32],
+    #[serde(default = "default_hop_depth")]
+    pub hop_depth: u32,
+    #[serde(default)]
+    pub child_hash: [u8; 32],
 }
 
 /// On-device persisted keystore record after Drawer-Split wipe (`master_seed` and `root_sk` omitted!).
@@ -422,6 +527,102 @@ pub struct PersistedDrawerStateV1 {
     pub known_device_slots: Vec<String>,
     #[serde(default)]
     pub child_hash: [u8; 32],
+    #[serde(default)]
+    pub personas: Vec<PersistedPersonaRecord>,
+    #[serde(default)]
+    pub next_persona_index: u32,
+    #[serde(default)]
+    pub active_root_address: String,
+}
+
+impl PersistedDrawerStateV1 {
+    /// Returns all persisted personas cleanly, synthesizing index `0` from top-level fields
+    /// if `personas` was omitted in a legacy `drawer_bundle_v1` record.
+    pub fn normalized_personas(&self) -> Vec<PersistedPersonaRecord> {
+        if !self.personas.is_empty() {
+            let mut list = self.personas.clone();
+            if !self.deleg_bundle_edn.is_empty() {
+                if let Some(p0) = list.iter_mut().find(|p| p.index == 0) {
+                    p0.deleg_bundle_edn = self.deleg_bundle_edn.clone();
+                    p0.hop_depth = if self.hop_depth > 0 { self.hop_depth } else { 1 };
+                    p0.child_hash = self.child_hash;
+                    if self.working_pk != [0u8; 32] {
+                        p0.working_sk = self.working_sk;
+                        p0.working_pk = self.working_pk;
+                    }
+                    if self.working_dh_pk != [0u8; 32] {
+                        p0.working_dh_sk = self.working_dh_sk;
+                        p0.working_dh_pk = self.working_dh_pk;
+                    }
+                }
+            }
+            return list;
+        }
+        vec![PersistedPersonaRecord {
+            index: 0,
+            is_anonymous: false,
+            cold_derived: true,
+            label: String::new(),
+            avatar_glyph: "🙂".to_string(),
+            root_published: true,
+            root_address: self.root_address.clone(),
+            root_id_bytes: self.root_id_bytes,
+            root_pk: self.root_pk,
+            deleg_bundle_edn: self.deleg_bundle_edn.clone(),
+            working_sk: self.working_sk,
+            working_pk: self.working_pk,
+            working_dh_sk: self.working_dh_sk,
+            working_dh_pk: self.working_dh_pk,
+            persona_dh_sk: self.persona_dh_sk,
+            persona_dh_pk: self.persona_dh_pk,
+            hop_depth: if self.hop_depth > 0 { self.hop_depth } else { 1 },
+            child_hash: self.child_hash,
+        }]
+    }
+
+    /// Ensures `next_persona_index`, `active_root_address`, and top-level legacy fields stay consistent.
+    pub fn sync_legacy_fields_from_active(&mut self) {
+        if self.personas.is_empty() {
+            return;
+        }
+        let max_next = self
+            .personas
+            .iter()
+            .map(|p| p.index.saturating_add(1))
+            .max()
+            .unwrap_or(1);
+        if self.next_persona_index < max_next {
+            self.next_persona_index = max_next;
+        }
+        if self.active_root_address.is_empty()
+            || !self
+                .personas
+                .iter()
+                .any(|p| p.root_address == self.active_root_address)
+        {
+            self.active_root_address = self.personas[0].root_address.clone();
+        }
+        if let Some(anchor) = self
+            .personas
+            .iter()
+            .find(|p| p.index == 0)
+            .or_else(|| self.personas.first())
+            .cloned()
+        {
+            self.root_address = anchor.root_address.clone();
+            self.root_id_bytes = anchor.root_id_bytes;
+            self.root_pk = anchor.root_pk;
+            self.deleg_bundle_edn = anchor.deleg_bundle_edn.clone();
+            self.working_sk = anchor.working_sk;
+            self.working_pk = anchor.working_pk;
+            self.working_dh_sk = anchor.working_dh_sk;
+            self.working_dh_pk = anchor.working_dh_pk;
+            self.persona_dh_sk = anchor.persona_dh_sk;
+            self.persona_dh_pk = anchor.persona_dh_pk;
+            self.hop_depth = anchor.hop_depth;
+            self.child_hash = anchor.child_hash;
+        }
+    }
 }
 
 #[cfg(test)]
