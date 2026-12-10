@@ -1,0 +1,5852 @@
+#[allow(unused_imports)]
+use crate::*;
+
+#[uniffi::export]
+impl SubverseNode {
+    #[uniffi::constructor]
+    pub fn new(
+        cache_path: String,
+        schemas_path: String,
+        db_path: String,
+        device_name: String,
+        host: Arc<dyn PlatformHost>,
+    ) -> Arc<Self> {
+        Self::init_internal(
+            cache_path,
+            schemas_path,
+            db_path,
+            device_name,
+            host,
+            InitMode::InteractiveWithWorkspace,
+        )
+    }
+
+    #[uniffi::constructor]
+    pub fn new_unprovisioned(
+        cache_path: String,
+        schemas_path: String,
+        db_path: String,
+        device_name: String,
+        host: Arc<dyn PlatformHost>,
+    ) -> Arc<Self> {
+        Self::init_internal(
+            cache_path,
+            schemas_path,
+            db_path,
+            device_name,
+            host,
+            InitMode::InteractiveIde,
+        )
+    }
+
+    #[uniffi::constructor]
+    pub fn new_clean(
+        cache_path: String,
+        schemas_path: String,
+        db_path: String,
+        device_name: String,
+        host: Arc<dyn PlatformHost>,
+    ) -> Arc<Self> {
+        Self::init_internal(
+            cache_path,
+            schemas_path,
+            db_path,
+            device_name,
+            host,
+            InitMode::HeadlessClean,
+        )
+    }
+
+    pub fn public_identity(&self) -> PublicIdentity {
+        self.inner.lock().unwrap().public_identity.clone()
+    }
+
+    pub fn loaded_schemas(&self) -> Vec<SchemaSummary> {
+        let mut query_env = self.inner.lock().unwrap().env.clone();
+        query_env.stack = Default::default();
+        if serialize::parse_input(&mut query_env, "schemas".to_string()).is_err() {
+            return Vec::new();
+        }
+        let evaluated = eval_with_scoped_db(&self.db_path, query_env);
+        let mut out = Vec::new();
+        if let Some(Item::List(rows)) = evaluated.stack.front() {
+            for row in rows.iter() {
+                if let Some(entries) = extract_assoc_entries(row) {
+                    let name = entries
+                        .get("name")
+                        .and_then(item_as_str)
+                        .unwrap_or_default();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let description = entries
+                        .get("description")
+                        .and_then(item_as_str)
+                        .unwrap_or_default();
+                    let stream_id = entries
+                        .get("stream")
+                        .and_then(item_as_str)
+                        .unwrap_or_default();
+                    out.push(SchemaSummary {
+                        name,
+                        description,
+                        stream_id,
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    pub fn set_app_foreground(&self, foreground: bool) {
+        let prev = self
+            .app_foreground
+            .swap(foreground, std::sync::atomic::Ordering::AcqRel);
+        if prev != foreground {
+            self.reconcile_power_and_multicast();
+            self.wake_mesh_worker();
+        }
+    }
+
+    pub fn notify_network_changed(&self, state: HostNetworkState) {
+        let prev_online = self.state_hub.latest_network().online;
+        self.state_hub.update_network(to_net_snapshot(&state));
+        self.state_hub
+            .update_power(to_power_snapshot(&self.host.power_state()));
+        self.reconcile_power_and_multicast();
+        self.wake_mesh_worker();
+        if state.online || prev_online {
+            let peer_assoc = {
+                let guard = self.inner.lock().unwrap();
+                guard.peer_assoc.clone()
+            };
+            TOKIO_RT.spawn(async move {
+                let _ = kcats_p2p::peer_refresh_network(peer_assoc)
+                    .into_future()
+                    .await;
+            });
+        }
+        self.host.on_event(NodeEvent::NetworkChanged { state });
+    }
+
+    pub fn notify_power_changed(&self, state: HostPowerState) {
+        self.state_hub.update_power(to_power_snapshot(&state));
+        self.reconcile_power_and_multicast();
+        self.wake_mesh_worker();
+    }
+
+    pub fn peer_mesh_status(&self) -> PeerMeshStatus {
+        let (peer_assoc, peer_id) = {
+            let guard = self.inner.lock().unwrap();
+            (guard.peer_assoc.clone(), guard.peer_id.clone())
+        };
+        if let Ok(info) =
+            block_on_tokio(kcats_p2p::peer_runtime_info(peer_assoc.clone()).into_future())
+        {
+            return PeerMeshStatus {
+                peer_id: info.peer_id,
+                listen_addrs: info.listen_addrs,
+                connected_peers: info.connected_peers,
+                nat_status: info.nat_status,
+                relay_role: info.relay_role,
+                known_peer_count: info.known_peer_count as u32,
+            };
+        }
+        let listen_addrs = extract_assoc_entries(&peer_assoc)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => {
+                    Some(l.iter().filter_map(item_as_str).collect::<Vec<String>>())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let connected_peers = match block_on_tokio(kcats_p2p::peer_peers(peer_assoc).into_future())
+        {
+            Ok(Item::List(l)) => l.iter().filter_map(item_as_str).collect(),
+            _ => Vec::new(),
+        };
+        PeerMeshStatus {
+            peer_id,
+            listen_addrs,
+            connected_peers,
+            nat_status: "unknown".to_string(),
+            relay_role: "client".to_string(),
+            known_peer_count: 0,
+        }
+    }
+
+    pub fn connect_relay(&self, multiaddr: String) -> EvalOutcome {
+        let clean = multiaddr.trim().to_string();
+        let keys = self.keys_snapshot();
+        let (peer_assoc, depth, needs_vault_sync, needs_root_sync) = {
+            let guard = self.inner.lock().unwrap();
+            let v_needed = keys.provisioned
+                && !keys.was_fresh_seed
+                && stream_tree_size_in_store(&self.db_path, &keys.vault_cap.stream_id) == 0;
+            let r_needed = keys.provisioned
+                && !keys.was_fresh_seed
+                && stream_tree_size_in_store(&self.db_path, &keys.root_address) == 0;
+            (
+                guard.peer_assoc.clone(),
+                guard.env.stack.len() as u32,
+                v_needed,
+                r_needed,
+            )
+        };
+        match block_on_tokio(
+            kcats_p2p::peer_relay(peer_assoc.clone(), clean.clone().fit()).into_future(),
+        ) {
+            Ok(_) => {
+                if needs_root_sync {
+                    let r_spec = assoc::Association::derive_iter([
+                        (fit!("id"), keys.root_address.clone().fit()),
+                        (fit!("root-id"), keys.root_id_bytes.to_vec().fit()),
+                        (fit!("script-hash"), keys.root_id_bytes.to_vec().fit()),
+                        (fit!("kind"), fit!("root")),
+                        (fit!("encrypted"), false.fit()),
+                        (fit!("timeout-ms"), Item::Int(2000)),
+                        (fit!("min-tree-size"), Item::Int(1)),
+                        (fit!("share"), true.fit()),
+                    ])
+                    .fit();
+                    let _ = block_on_tokio(
+                        kcats_p2p::stream_sync(peer_assoc.clone(), r_spec).into_future(),
+                    );
+                }
+                if needs_vault_sync {
+                    let vcap = &keys.vault_cap;
+                    let mut v_pairs = vec![
+                        (fit!("id"), vcap.stream_id.clone().fit()),
+                        (fit!("pubkey"), vcap.pubkey.to_vec().fit()),
+                        (fit!("key"), vcap.key.to_vec().fit()),
+                        (fit!("timeout-ms"), Item::Int(2000)),
+                        (fit!("min-tree-size"), Item::Int(1)),
+                        (fit!("share"), true.fit()),
+                    ];
+                    if let Some((_, _, rid)) = vcap.script_auth {
+                        v_pairs.push((fit!("script-hash"), rid.to_vec().fit()));
+                        v_pairs.push((fit!("root-id"), rid.to_vec().fit()));
+                    } else if let Some(rid) = vcap.root_id {
+                        v_pairs.push((fit!("root-id"), rid.to_vec().fit()));
+                    }
+                    let vault_spec = assoc::Association::derive_iter(v_pairs).fit();
+                    let _ = block_on_tokio(
+                        kcats_p2p::stream_sync(peer_assoc.clone(), vault_spec).into_future(),
+                    );
+                    let (vault_items, _) =
+                        read_stream_with_frontier(&self.db_path, &vcap.stream_id);
+                    if !vault_items.is_empty() {
+                        let mut guard = self.inner.lock().unwrap();
+                        for item in &vault_items {
+                            if let Some(entries) = extract_assoc_entries(item) {
+                                match entries.get("type").and_then(item_as_str).as_deref() {
+                                    Some("VaultStream") => {
+                                        if let Some(role) = entries.get("role").and_then(item_as_str) {
+                                            let expected_sid = keys.derive_role_cap(&role).stream_id;
+                                            let item_sid = entries
+                                                .get("stream_id")
+                                                .and_then(item_as_str)
+                                                .unwrap_or_default();
+                                            if item_sid == expected_sid {
+                                                guard.recorded_vault_roles.insert(role);
+                                            } else if let Some(cap) = StreamWriteCap::from_item(item) {
+                                                let _ =
+                                                    register_write_cap_in_store(&self.db_path, &cap);
+                                                guard.role_caps.insert(role.clone(), cap);
+                                                guard.recorded_vault_roles.insert(role);
+                                            }
+                                        }
+                                    }
+                                    Some("VaultDevice") => {
+                                        if let Some(rec) = parse_vault_device_entry(&entries) {
+                                            upsert_vault_device_record(&mut guard.vault_devices, rec);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let (settings_cap, needs_seed_sync) = {
+                    let guard = self.inner.lock().unwrap();
+                    let scap = guard
+                        .role_caps
+                        .get("settings")
+                        .cloned()
+                        .unwrap_or_else(|| keys.derive_role_cap("settings"));
+                    let sync_needed = keys.provisioned
+                        && !guard.saved_relays.contains(&clean)
+                        && !keys.was_fresh_seed
+                        && stream_tree_size_in_store(&self.db_path, &scap.stream_id) == 0;
+                    (scap, sync_needed)
+                };
+                if needs_seed_sync {
+                    let mut s_pairs = vec![
+                        (fit!("id"), settings_cap.stream_id.clone().fit()),
+                        (fit!("pubkey"), settings_cap.pubkey.to_vec().fit()),
+                        (fit!("key"), settings_cap.key.to_vec().fit()),
+                        (fit!("timeout-ms"), Item::Int(2000)),
+                        (fit!("min-tree-size"), Item::Int(1)),
+                        (fit!("share"), true.fit()),
+                    ];
+                    if let Some((_, _, rid)) = settings_cap.script_auth {
+                        s_pairs.push((fit!("script-hash"), rid.to_vec().fit()));
+                        s_pairs.push((fit!("root-id"), rid.to_vec().fit()));
+                    } else if let Some(rid) = settings_cap.root_id {
+                        s_pairs.push((fit!("root-id"), rid.to_vec().fit()));
+                    }
+                    let sync_spec = assoc::Association::derive_iter(s_pairs).fit();
+                    let _ = block_on_tokio(
+                        kcats_p2p::stream_sync(peer_assoc.clone(), sync_spec).into_future(),
+                    );
+                }
+
+                let (synced_items, _) =
+                    read_stream_with_frontier(&self.db_path, &settings_cap.stream_id);
+                let mut writes = Vec::new();
+                let self_arc_opt = {
+                    let mut guard = self.inner.lock().unwrap();
+                    let SessionInner {
+                        ref mut shipping_address,
+                        ref mut saved_relays,
+                        ref mut seeded_batteries,
+                        ..
+                    } = *guard;
+                    for item in &synced_items {
+                        let _ = apply_node_settings_item(
+                            item,
+                            shipping_address,
+                            saved_relays,
+                            seeded_batteries,
+                        );
+                    }
+                    if !clean.is_empty() && !guard.saved_relays.contains(&clean) {
+                        guard.saved_relays.push(clean.clone());
+                        if keys.provisioned {
+                            let settings_item = build_settings_item(
+                                &guard.shipping_address,
+                                &guard.saved_relays,
+                                &guard.seeded_batteries,
+                            );
+                            queue_role_write(
+                                &keys,
+                                &mut guard,
+                                "settings",
+                                settings_item,
+                                &mut writes,
+                            );
+                        }
+                    }
+                    guard.announced_dm_weaves.clear();
+                    guard.history.push(HistoryEntry {
+                        action_label: format!("Connected to Relay Hub {clean}"),
+                        kcats_source: format!("local-peer \"{clean}\" peer-relay"),
+                    });
+                    guard.self_ref.as_ref().and_then(Weak::upgrade)
+                };
+                flush_pending_writes_sync(&peer_assoc, writes);
+                if keys.provisioned {
+                    if let Some(node_arc) = self_arc_opt {
+                        block_on_tokio(async move {
+                            sync_device_manifest_async(&node_arc).await;
+                            sync_profile_slots_async(&node_arc).await;
+                            poll_peer_dm_slots_async(&node_arc).await;
+                            poll_contact_profile_slots_async(&node_arc).await;
+                        });
+                    }
+                }
+
+                EvalOutcome {
+                    ok: true,
+                    error_message: None,
+                    stack_depth: depth,
+                }
+            }
+            Err(e) => EvalOutcome {
+                ok: false,
+                error_message: Some(format!("{e:?}")),
+                stack_depth: depth,
+            },
+        }
+    }
+
+    pub fn connect_peer(&self, multiaddr: String) -> EvalOutcome {
+        let clean = multiaddr.trim().to_string();
+        let (peer_assoc, depth) = {
+            let guard = self.inner.lock().unwrap();
+            (guard.peer_assoc.clone(), guard.env.stack.len() as u32)
+        };
+        match block_on_tokio(kcats_p2p::peer_connect(peer_assoc, clean.clone().fit()).into_future())
+        {
+            Ok(_) => {
+                self.inner.lock().unwrap().history.push(HistoryEntry {
+                    action_label: format!("Dialed peer {clean}"),
+                    kcats_source: format!("local-peer \"{clean}\" peer-connect"),
+                });
+                EvalOutcome {
+                    ok: true,
+                    error_message: None,
+                    stack_depth: depth,
+                }
+            }
+            Err(e) => EvalOutcome {
+                ok: false,
+                error_message: Some(format!("{e:?}")),
+                stack_depth: depth,
+            },
+        }
+    }
+
+    /// Android Share Target (image MIME types): writes binary bytes into an encrypted `Blob` stream,
+    /// creates a schema-conforming `Image` node in `subverse.db`, and pushes it solo onto `ToS`!
+    pub fn ingest_shared_image(
+        &self,
+        filename: String,
+        mime_type: String,
+        width: u32,
+        height: u32,
+        image_bytes: Vec<u8>,
+    ) -> EvalOutcome {
+        let keys = self.keys_snapshot();
+        let (peer_assoc, media_pipe, author_label, media_vault_write) = {
+            let mut guard = self.inner.lock().unwrap();
+            let mut vault_writes = Vec::new();
+            if keys.provisioned && !guard.recorded_vault_roles.contains("media") {
+                if let Some(mcap) = guard.role_caps.get("media").cloned() {
+                    guard.recorded_vault_roles.insert("media".to_string());
+                    vault_writes.push((
+                        keys.vault_cap.clone(),
+                        vec![build_vault_stream_item("media", &mcap)],
+                    ));
+                }
+            }
+            let author_label = if !guard.public_identity.display_name.trim().is_empty()
+                && guard.public_identity.display_name != guard.device_name
+            {
+                guard.public_identity.display_name.clone()
+            } else if !keys.root_address.is_empty() {
+                keys.root_address.clone()
+            } else {
+                guard.public_identity.display_name.clone()
+            };
+            (
+                guard.peer_assoc.clone(),
+                guard.media_index_pipe.clone(),
+                author_label,
+                vault_writes,
+            )
+        };
+        flush_pending_writes_sync(&peer_assoc, media_vault_write);
+
+        let caption = filename
+            .rsplit_once('.')
+            .map(|(stem, _)| stem.to_string())
+            .unwrap_or_else(|| filename.clone());
+
+        match build_image_and_blob_stream(
+            &peer_assoc,
+            media_pipe.as_ref(),
+            &filename,
+            &caption,
+            &author_label,
+            None,
+            &mime_type,
+            width,
+            height,
+            true,
+            image_bytes,
+        ) {
+            Ok(img_item) => {
+                let depth = {
+                    let mut guard = self.inner.lock().unwrap();
+                    guard.env.stack.push_front(img_item);
+                    guard.history.push(HistoryEntry {
+                        action_label: format!("Shared image '{filename}' -> Stack"),
+                        kcats_source: format!(";; Shared Image ({filename})"),
+                    });
+                    guard.env.stack.len() as u32
+                };
+                self.host.on_event(NodeEvent::StackChanged { depth });
+                EvalOutcome {
+                    ok: true,
+                    error_message: None,
+                    stack_depth: depth,
+                }
+            }
+            Err(msg) => {
+                let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                }
+            }
+        }
+    }
+
+    /// Android Share Target (`text/x-vcard`): converts `.vcf` into native `graph_node` `Person`,
+    /// `PhoneNumber`, `EmailAddress`, `PostalAddress` nodes & edges in `subverse.db`, and pushes `Person` onto `ToS`!
+    pub fn ingest_shared_vcard(&self, vcf_text: String) -> EvalOutcome {
+        let parsed = vcard::parse_vcard_to_graph(&vcf_text);
+        if parsed.primary_persons.is_empty() {
+            let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("No valid vCard contacts found.".to_string()),
+                stack_depth: depth,
+            };
+        }
+
+        let keys = self.keys_snapshot();
+        let peer_assoc = self.inner.lock().unwrap().peer_assoc.clone();
+
+        // Seal all decomposed nodes & edges (`Person`, `PhoneNumber`, `EmailAddress`, `PostalAddress`, edges)
+        // into a verifiable contact sub-stream so both local `graph-query` and remote `stream-sync` get the full graph!
+        let (contact_sid, contact_pk, contact_key_opt) =
+            match create_populated_stream(&peer_assoc, true, &parsed.all_graph_events) {
+                Ok((_, sid, pk, k)) => (sid, pk, k),
+                Err(msg) => {
+                    let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(msg),
+                        stack_depth: depth,
+                    };
+                }
+            };
+
+        let mut enriched_persons = Vec::new();
+        for p in parsed.primary_persons {
+            if let Some(entries) = extract_assoc_entries(&p) {
+                let mut pairs: Vec<(assoc::KeyItem, Item)> = entries
+                    .into_iter()
+                    .filter_map(|(k, v)| assoc::KeyItem::try_derive(k.as_str()).ok().map(|ki| (ki, v)))
+                    .collect();
+                pairs.push((fit!("contact_stream_id"), contact_sid.clone().fit()));
+                pairs.push((fit!("contact_pubkey"), contact_pk.clone().fit()));
+                if let Some(ref k) = contact_key_opt {
+                    pairs.push((fit!("contact_key"), k.clone().fit()));
+                }
+                enriched_persons.push(assoc::Association::derive_iter(pairs).fit());
+            } else {
+                enriched_persons.push(p);
+            }
+        }
+
+        let mut contact_writes = Vec::new();
+        let depth = {
+            let mut guard = self.inner.lock().unwrap();
+            if keys.provisioned {
+                for ep in &enriched_persons {
+                    queue_role_write(
+                        &keys,
+                        &mut guard,
+                        "contacts",
+                        ep.clone(),
+                        &mut contact_writes,
+                    );
+                }
+            }
+            let count = enriched_persons.len();
+            if count == 1 {
+                guard.env.stack.push_front(enriched_persons.remove(0));
+            } else {
+                guard
+                    .env
+                    .stack
+                    .push_front(List::derive_iter(enriched_persons).fit());
+            }
+            guard.history.push(HistoryEntry {
+                action_label: format!("Imported {count} vCard contact(s) -> GraphStore & Stack"),
+                kcats_source: "contacts".to_string(),
+            });
+            guard.env.stack.len() as u32
+        };
+        flush_pending_writes_sync(&peer_assoc, contact_writes);
+        self.host.on_event(NodeEvent::StackChanged { depth });
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    /// Ingests an arbitrary MIME attachment onto `ToS` (`Stack`):
+    /// - Strictly UTF-8 `.md` (without NUL bytes) is imported as a Subverse `Document`.
+    /// - Everything else is stored as an encrypted CAS `Blob` + `File` association pushed onto `ToS`.
+    pub fn ingest_file_attachment(
+        &self,
+        filename: String,
+        mime_type: String,
+        file_bytes: Vec<u8>,
+    ) -> EvalOutcome {
+        let safe_name = sanitize_attachment_filename(&filename);
+        if let Some(md_text) = is_markdown_file_candidate(&safe_name, &file_bytes) {
+            let title = derive_markdown_title(&safe_name, &md_text);
+            return self.create_document_to_stack(title, String::new(), md_text);
+        }
+
+        let resolved_mime = infer_mime_type_from_filename(&safe_name, &mime_type);
+        let ext = extract_extension_lower(&safe_name);
+
+        let keys = self.keys_snapshot();
+        let (peer_assoc, media_pipe, author_id, author_label, media_vault_write) = {
+            let mut guard = self.inner.lock().unwrap();
+            let mut vault_writes = Vec::new();
+            if keys.provisioned && !guard.recorded_vault_roles.contains("media") {
+                if let Some(mcap) = guard.role_caps.get("media").cloned() {
+                    guard.recorded_vault_roles.insert("media".to_string());
+                    vault_writes.push((
+                        keys.vault_cap.clone(),
+                        vec![build_vault_stream_item("media", &mcap)],
+                    ));
+                }
+            }
+            let author_id = keys.root_address.clone();
+            let author_label = if !guard.public_identity.display_name.trim().is_empty()
+                && guard.public_identity.display_name != guard.device_name
+            {
+                guard.public_identity.display_name.clone()
+            } else if !author_id.is_empty() {
+                author_id.clone()
+            } else {
+                guard.public_identity.display_name.clone()
+            };
+            (
+                guard.peer_assoc.clone(),
+                guard.media_index_pipe.clone(),
+                author_id,
+                author_label,
+                vault_writes,
+            )
+        };
+        flush_pending_writes_sync(&peer_assoc, media_vault_write);
+
+        let blob_ref = match kcats_db::open_shared_store(&self.db_path) {
+            Ok(shared) => {
+                let put_res = {
+                    let store = shared.lock().unwrap();
+                    store.put_blob_bytes(
+                        &file_bytes,
+                        graph_store::BlobPutOpts {
+                            chunk_size: graph_store::DEFAULT_BLOB_CHUNK_SIZE,
+                            encrypted: true,
+                            key: None,
+                            mime_type: resolved_mime.clone(),
+                            filename: safe_name.clone(),
+                        },
+                    )
+                };
+                match put_res {
+                    Ok(br) => br,
+                    Err(e) => {
+                        let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                        return EvalOutcome {
+                            ok: false,
+                            error_message: Some(format!("Failed storing attachment blob: {e}")),
+                            stack_depth: depth,
+                        };
+                    }
+                }
+            }
+            Err(e) => {
+                let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(format!("Failed opening GraphStore: {e:?}")),
+                    stack_depth: depth,
+                };
+            }
+        };
+
+        let _ = block_on_tokio(kcats_db::with_scoped_db_path(
+            self.db_path.clone(),
+            kcats_p2p::blob_share(peer_assoc, kcats_db::blob_ref_to_item(&blob_ref)).into_future(),
+        ));
+
+        let sha_bytes: [u8; 32] = blob_ref
+            .sha256
+            .unwrap_or_else(|| Sha256::digest(&file_bytes).into());
+        let sha_hex = hex::encode(sha_bytes);
+        let short_sha = &sha_hex[..12];
+        let merkle_b64 = encode_b64(&blob_ref.merkle_root);
+        let modified_at = now_epoch_ms();
+
+        let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("type"), fit!("File")),
+            (fit!("id"), format!("file_{short_sha}").fit()),
+            (fit!("name"), safe_name.clone().fit()),
+            (fit!("filename"), safe_name.clone().fit()),
+            (fit!("extension"), ext.fit()),
+            (fit!("mime_type"), resolved_mime.fit()),
+            (fit!("byte_size"), Item::Int(blob_ref.byte_size as i64)),
+            (fit!("sha256"), sha_hex.fit()),
+            (fit!("author"), author_label.fit()),
+            (fit!("author_id"), author_id.fit()),
+            (fit!("modified_at"), Item::Int(modified_at)),
+            (fit!("merkle_root"), merkle_b64.fit()),
+            (fit!("chunk_size"), Item::Int(blob_ref.chunk_size as i64)),
+            (fit!("chunk_count"), Item::Int(blob_ref.chunk_count as i64)),
+            (fit!("encrypted"), true.fit()),
+            (fit!("reshare?"), true.fit()),
+        ];
+        if let Some(k) = blob_ref.key {
+            pairs.push((fit!("key"), k.to_vec().fit()));
+        }
+
+        let file_item: Item = assoc::Association::derive_iter(pairs).fit();
+        if let Some(Item::StreamIn(idx_pipe)) = media_pipe {
+            let _ = block_on_tokio(idx_pipe.put(file_item.clone()).into_future());
+        }
+
+        let depth = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.env.stack.push_front(file_item);
+            guard.history.push(HistoryEntry {
+                action_label: format!("Attached file '{safe_name}' -> Stack"),
+                kcats_source: format!(";; File ({safe_name})"),
+            });
+            guard.env.stack.len() as u32
+        };
+        self.host.on_event(NodeEvent::StackChanged { depth });
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    /// Syncs (if needed), verifies, decrypts, and exports a read-only friendly-named file for a
+    /// `File` / `Blob` attachment handle or ID. Enforces executable/script safety blocking when
+    /// `for_open == true`.
+    pub fn export_file_attachment(&self, item_handle: String, for_open: bool) -> ExportedFileResult {
+        let (target_opt, peer_assoc) = {
+            let guard = self.inner.lock().unwrap();
+            (
+                guard.handles.get(&item_handle).cloned(),
+                guard.peer_assoc.clone(),
+            )
+        };
+        let Some(raw_target) =
+            target_opt.or_else(|| mapper::lookup_item_in_store(&self.db_path, &item_handle))
+        else {
+            return ExportedFileResult {
+                ok: false,
+                path: None,
+                filename: "attachment.bin".to_string(),
+                mime_type: "application/octet-stream".to_string(),
+                byte_size: 0,
+                open_blocked: false,
+                open_block_reason: None,
+                error_message: Some(format!("Unknown file handle '{item_handle}'.")),
+            };
+        };
+
+        let target = {
+            if let Some(e) = extract_assoc_entries(&raw_target) {
+                let is_msg = e
+                    .get("type")
+                    .and_then(item_as_str)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("message") || t.eq_ignore_ascii_case("chatmessage"));
+                if is_msg {
+                    e.get("content")
+                        .or_else(|| e.get("payload"))
+                        .cloned()
+                        .unwrap_or_else(|| raw_target.clone())
+                } else {
+                    raw_target.clone()
+                }
+            } else {
+                raw_target.clone()
+            }
+        };
+
+        let entries = extract_assoc_entries(&target).unwrap_or_default();
+        let nested_blob = entries.get("blob").and_then(extract_assoc_entries);
+
+        let raw_name = entries
+            .get("filename")
+            .or_else(|| entries.get("name"))
+            .or_else(|| entries.get("title"))
+            .or_else(|| nested_blob.as_ref().and_then(|be| be.get("filename").or_else(|| be.get("name"))))
+            .and_then(item_as_str)
+            .unwrap_or_else(|| "attachment.bin".to_string());
+        let safe_name = sanitize_attachment_filename(&raw_name);
+
+        let raw_mime = entries
+            .get("mime_type")
+            .or_else(|| entries.get("mime-type"))
+            .or_else(|| nested_blob.as_ref().and_then(|be| be.get("mime_type").or_else(|| be.get("mime-type"))))
+            .and_then(item_as_str)
+            .unwrap_or_default();
+        let mime_type = infer_mime_type_from_filename(&safe_name, &raw_mime);
+        let expected_size = entries
+            .get("byte_size")
+            .or_else(|| entries.get("size_bytes"))
+            .or_else(|| nested_blob.as_ref().and_then(|be| be.get("byte_size").or_else(|| be.get("size_bytes"))))
+            .and_then(mapper::item_as_i64)
+            .map(|n| n.max(0) as u64)
+            .unwrap_or(0);
+
+        let block_reason = check_open_safety(&safe_name, &mime_type);
+        if for_open {
+            if let Some(ref reason) = block_reason {
+                return ExportedFileResult {
+                    ok: false,
+                    path: None,
+                    filename: safe_name,
+                    mime_type,
+                    byte_size: expected_size,
+                    open_blocked: true,
+                    open_block_reason: Some(reason.clone()),
+                    error_message: Some(reason.clone()),
+                };
+            }
+        }
+
+        let blob_dir = match kcats_db::open_shared_store(&self.db_path) {
+            Ok(shared) => shared.lock().unwrap().blob_dir().to_path_buf(),
+            Err(e) => {
+                return ExportedFileResult {
+                    ok: false,
+                    path: None,
+                    filename: safe_name,
+                    mime_type,
+                    byte_size: expected_size,
+                    open_blocked: block_reason.is_some(),
+                    open_block_reason: block_reason,
+                    error_message: Some(format!("Failed opening GraphStore: {e:?}")),
+                };
+            }
+        };
+
+        if let Ok(blob_ref_item) = resolve_blob_ref_item_for_open(&self.db_path, &target) {
+            let file_res = block_on_tokio(kcats_db::with_scoped_db_path(
+                self.db_path.clone(),
+                kcats_p2p::blob_file(peer_assoc, blob_ref_item).into_future(),
+            ));
+            match file_res {
+                Ok(file_item) => {
+                    let Some(src_str) = item_as_str(&file_item) else {
+                        return ExportedFileResult {
+                            ok: false,
+                            path: None,
+                            filename: safe_name,
+                            mime_type,
+                            byte_size: expected_size,
+                            open_blocked: block_reason.is_some(),
+                            open_block_reason: block_reason,
+                            error_message: Some("blob-file returned no export path".to_string()),
+                        };
+                    };
+                    let src_path = PathBuf::from(&src_str);
+                    let src_meta_len = std::fs::metadata(&src_path).map(|m| m.len()).unwrap_or(expected_size);
+                    let short_key = src_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.chars().take(16).collect::<String>())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "cas".to_string());
+                    let friendly_dir = blob_dir.join("friendly_exports").join(short_key);
+                    if let Err(e) = std::fs::create_dir_all(&friendly_dir) {
+                        return ExportedFileResult {
+                            ok: false,
+                            path: None,
+                            filename: safe_name,
+                            mime_type,
+                            byte_size: src_meta_len,
+                            open_blocked: block_reason.is_some(),
+                            open_block_reason: block_reason,
+                            error_message: Some(format!("Failed creating export directory: {e}")),
+                        };
+                    }
+                    let dst_path = friendly_dir.join(&safe_name);
+                    let already_ok = std::fs::metadata(&dst_path)
+                        .map(|m| m.is_file() && m.len() == src_meta_len)
+                        .unwrap_or(false);
+                    if !already_ok {
+                        if dst_path.exists() {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = std::fs::set_permissions(
+                                    &dst_path,
+                                    std::fs::Permissions::from_mode(0o644),
+                                );
+                            }
+                            #[cfg(not(unix))]
+                            if let Ok(mut p) = std::fs::metadata(&dst_path).map(|m| m.permissions()) {
+                                p.set_readonly(false);
+                                let _ = std::fs::set_permissions(&dst_path, p);
+                            }
+                            let _ = std::fs::remove_file(&dst_path);
+                        }
+                        if std::fs::hard_link(&src_path, &dst_path).is_err() {
+                            if let Err(e) = std::fs::copy(&src_path, &dst_path) {
+                                return ExportedFileResult {
+                                    ok: false,
+                                    path: None,
+                                    filename: safe_name,
+                                    mime_type,
+                                    byte_size: src_meta_len,
+                                    open_blocked: block_reason.is_some(),
+                                    open_block_reason: block_reason,
+                                    error_message: Some(format!("Failed exporting file: {e}")),
+                                };
+                            }
+                        }
+                    }
+                    let _ = set_strict_read_only(&dst_path);
+                    let final_len = std::fs::metadata(&dst_path).map(|m| m.len()).unwrap_or(src_meta_len);
+                    return ExportedFileResult {
+                        ok: true,
+                        path: Some(dst_path.to_string_lossy().to_string()),
+                        filename: safe_name,
+                        mime_type,
+                        byte_size: final_len,
+                        open_blocked: block_reason.is_some(),
+                        open_block_reason: block_reason,
+                        error_message: None,
+                    };
+                }
+                Err(e) => {
+                    return ExportedFileResult {
+                        ok: false,
+                        path: None,
+                        filename: safe_name,
+                        mime_type,
+                        byte_size: expected_size,
+                        open_blocked: block_reason.is_some(),
+                        open_block_reason: block_reason,
+                        error_message: Some(format!("File sync/export failed: {e:?}")),
+                    };
+                }
+            }
+        }
+
+        // Legacy fallback for inline/substream blobs without a CAS merkle_root
+        if let Some(bytes) = mapper::resolve_blob_bytes(&self.db_path, &entries) {
+            let sha_hex = hex::encode(Sha256::digest(&bytes));
+            let legacy_dir = blob_dir
+                .join("friendly_exports")
+                .join(format!("legacy_{}", &sha_hex[..12]));
+            if let Err(e) = std::fs::create_dir_all(&legacy_dir) {
+                return ExportedFileResult {
+                    ok: false,
+                    path: None,
+                    filename: safe_name,
+                    mime_type,
+                    byte_size: bytes.len() as u64,
+                    open_blocked: block_reason.is_some(),
+                    open_block_reason: block_reason,
+                    error_message: Some(format!("Failed creating legacy export dir: {e}")),
+                };
+            }
+            let dst_path = legacy_dir.join(&safe_name);
+            let already_ok = std::fs::metadata(&dst_path)
+                .map(|m| m.is_file() && m.len() == bytes.len() as u64)
+                .unwrap_or(false);
+            if !already_ok {
+                if dst_path.exists() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &dst_path,
+                            std::fs::Permissions::from_mode(0o644),
+                        );
+                    }
+                    #[cfg(not(unix))]
+                    if let Ok(mut p) = std::fs::metadata(&dst_path).map(|m| m.permissions()) {
+                        p.set_readonly(false);
+                        let _ = std::fs::set_permissions(&dst_path, p);
+                    }
+                    let _ = std::fs::remove_file(&dst_path);
+                }
+                if let Err(e) = std::fs::write(&dst_path, &bytes) {
+                    return ExportedFileResult {
+                        ok: false,
+                        path: None,
+                        filename: safe_name,
+                        mime_type,
+                        byte_size: bytes.len() as u64,
+                        open_blocked: block_reason.is_some(),
+                        open_block_reason: block_reason,
+                        error_message: Some(format!("Failed writing exported file: {e}")),
+                    };
+                }
+            }
+            let _ = set_strict_read_only(&dst_path);
+            return ExportedFileResult {
+                ok: true,
+                path: Some(dst_path.to_string_lossy().to_string()),
+                filename: safe_name,
+                mime_type,
+                byte_size: bytes.len() as u64,
+                open_blocked: block_reason.is_some(),
+                open_block_reason: block_reason,
+                error_message: None,
+            };
+        }
+
+        ExportedFileResult {
+            ok: false,
+            path: None,
+            filename: safe_name,
+            mime_type,
+            byte_size: expected_size,
+            open_blocked: block_reason.is_some(),
+            open_block_reason: block_reason,
+            error_message: Some("File payload is not synced locally yet or decryption key is withheld.".to_string()),
+        }
+    }
+
+    /// Desktop/Mobile rich viewer: creates a Markdown `Document` sealed inside a per-document sub-stream
+    /// (`share: true, provide: false`) + indexes its `cites` edges in `GraphStore`, and pushes the lightweight
+    /// `Document` capability association onto `ToS`.
+    pub fn create_document_to_stack(
+        &self,
+        title: String,
+        summary: String,
+        markdown_body: String,
+    ) -> EvalOutcome {
+        let clean_title = title.trim().to_string();
+        if clean_title.is_empty() {
+            let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("Document title cannot be empty.".to_string()),
+                stack_depth: depth,
+            };
+        }
+        let body = markdown_body.trim_end().to_string();
+        let (media_refs, citation_refs) = markdown_doc::extract_subverse_refs_from_markdown(&body);
+        let auto_summary = if summary.trim().is_empty() {
+            markdown_doc::summarize_markdown_excerpt(&body, 180)
+        } else {
+            summary.trim().to_string()
+        };
+        let read_mins = markdown_doc::estimate_reading_time_mins(&body) as i64;
+        let published_at_ms = now_epoch_ms();
+
+        let keys = self.keys_snapshot();
+        let (peer_assoc, media_pipe, author_id, author_label, attachments, citations, hero_image, vault_writes) = {
+            let mut guard = self.inner.lock().unwrap();
+            let mut vault_writes = Vec::new();
+            if keys.provisioned && !guard.recorded_vault_roles.contains("media") {
+                if let Some(mcap) = guard.role_caps.get("media").cloned() {
+                    guard.recorded_vault_roles.insert("media".to_string());
+                    vault_writes.push((
+                        keys.vault_cap.clone(),
+                        vec![build_vault_stream_item("media", &mcap)],
+                    ));
+                }
+            }
+            let author_id = keys.root_address.clone();
+            let author_label = if !guard.public_identity.display_name.trim().is_empty()
+                && guard.public_identity.display_name != guard.device_name
+            {
+                guard.public_identity.display_name.clone()
+            } else if !author_id.is_empty() {
+                author_id.clone()
+            } else {
+                guard.public_identity.display_name.clone()
+            };
+
+            let stack_vec = stack_to_vec(&guard.env);
+            let resolve_ref = |target_ref: &str| -> Option<Item> {
+                let matches = |it: &Item| -> bool {
+                    let Some(e) = extract_assoc_entries(it) else {
+                        return false;
+                    };
+                    let id_ok = e
+                        .get("id")
+                        .or_else(|| e.get("doc_id"))
+                        .or_else(|| e.get("audio_id"))
+                        .and_then(item_as_str)
+                        .is_some_and(|s| s == target_ref);
+                    let sid_ok = e
+                        .get("blob_stream_id")
+                        .or_else(|| e.get("doc_stream_id"))
+                        .or_else(|| e.get("stream_id"))
+                        .and_then(mapper::resolve_stream_id_field)
+                        .is_some_and(|s| s == target_ref);
+                    id_ok || sid_ok
+                };
+                if let Some(found) = stack_vec.iter().find(|it| matches(it)) {
+                    return Some(strip_private_keys_if_no_reshare(found));
+                }
+                if let Some(found) = guard.handles.values().find(|it| matches(it)) {
+                    return Some(strip_private_keys_if_no_reshare(found));
+                }
+                mapper::lookup_item_in_store(&self.db_path, target_ref)
+                    .map(|it| strip_private_keys_if_no_reshare(&it))
+            };
+
+            let mut attachments = Vec::new();
+            let mut hero_image = None;
+            for r in &media_refs {
+                if let Some(item) = resolve_ref(r) {
+                    if hero_image.is_none()
+                        && extract_assoc_entries(&item)
+                            .and_then(|e| e.get("type").and_then(item_as_str))
+                            .is_some_and(|t| {
+                                t.eq_ignore_ascii_case("image") || t.eq_ignore_ascii_case("photo")
+                            })
+                    {
+                        hero_image = Some(item.clone());
+                    }
+                    attachments.push(item);
+                }
+            }
+
+            let mut citations: Vec<Item> = Vec::new();
+            for c in &citation_refs {
+                if let Some(item) = resolve_ref(c) {
+                    if let Ok(ref_item) = build_item_ref_from_item(&item, &author_id) {
+                        citations.push(ref_item);
+                    } else {
+                        citations.push(c.clone().fit());
+                    }
+                } else {
+                    let fallback_ref = assoc::Association::derive_iter([
+                        (fit!("type"), fit!("ItemRef")),
+                        (fit!("target_id"), c.clone().fit()),
+                        (fit!("title"), c.clone().fit()),
+                    ])
+                    .fit();
+                    citations.push(fallback_ref);
+                }
+            }
+
+            (
+                guard.peer_assoc.clone(),
+                guard.media_index_pipe.clone(),
+                author_id,
+                author_label,
+                attachments,
+                citations,
+                hero_image,
+                vault_writes,
+            )
+        };
+        flush_pending_writes_sync(&peer_assoc, vault_writes);
+
+        let doc_hash = hex::encode(Sha256::digest(
+            format!("{author_id}:{published_at_ms}:{clean_title}:{body}").as_bytes(),
+        ));
+        let doc_id = format!("doc_{}", &doc_hash[..16]);
+
+        let stream_meta = assoc::Association::derive_iter([
+            (fit!("type"), fit!("StreamMeta")),
+            (fit!("kind"), fit!("document")),
+            (fit!("id"), doc_id.clone().fit()),
+            (fit!("title"), clean_title.clone().fit()),
+            (fit!("author_id"), author_id.clone().fit()),
+        ])
+        .fit();
+
+        let mut inner_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("type"), fit!("Document")),
+            (fit!("id"), doc_id.clone().fit()),
+            (fit!("title"), clean_title.clone().fit()),
+            (fit!("summary"), auto_summary.clone().fit()),
+            (fit!("format"), fit!("markdown")),
+            (fit!("body"), body.fit()),
+            (fit!("author_id"), author_id.clone().fit()),
+            (fit!("author"), author_label.clone().fit()),
+            (fit!("published_at"), Item::Int(published_at_ms)),
+            (fit!("reading_time_mins"), Item::Int(read_mins)),
+            (fit!("attachments"), List::derive_iter(attachments.clone()).fit()),
+            (fit!("citations"), List::derive_iter(citations.clone()).fit()),
+        ];
+        if let Some(ref hero) = hero_image {
+            inner_pairs.push((fit!("hero_image"), hero.clone()));
+        }
+        let inner_doc = assoc::Association::derive_iter(inner_pairs).fit();
+
+        let mut cites_edges: Vec<Item> = Vec::with_capacity(citation_refs.len());
+        for c in &citation_refs {
+            if c.is_empty() || c == &doc_id {
+                continue;
+            }
+            cites_edges.push(
+                assoc::Association::derive_iter([
+                    (fit!("edge_id"), format!("cites:{doc_id}:{c}").fit()),
+                    (fit!("source"), doc_id.clone().fit()),
+                    (fit!("relation"), fit!("cites")),
+                    (fit!("target"), c.clone().fit()),
+                ])
+                .fit(),
+            );
+        }
+
+        let mut substream_events = Vec::with_capacity(2 + cites_edges.len());
+        substream_events.push(stream_meta);
+        substream_events.push(inner_doc);
+        substream_events.extend(cites_edges.clone());
+
+        let (_doc_pipe, doc_sid, doc_pk, doc_key_opt) =
+            match create_populated_substream(&peer_assoc, true, false, &substream_events) {
+                Ok(ok) => ok,
+                Err(msg) => {
+                    let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(msg),
+                        stack_depth: depth,
+                    };
+                }
+            };
+
+        let mut outer_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("type"), fit!("DocumentSummary")),
+            (fit!("id"), doc_id.fit()),
+            (fit!("title"), clean_title.clone().fit()),
+            (fit!("summary"), auto_summary.fit()),
+            (fit!("format"), fit!("markdown")),
+            (fit!("author_id"), author_id.fit()),
+            (fit!("author"), author_label.fit()),
+            (fit!("published_at"), Item::Int(published_at_ms)),
+            (fit!("reading_time_mins"), Item::Int(read_mins)),
+            (fit!("doc_stream_id"), doc_sid.fit()),
+            (fit!("doc_pubkey"), doc_pk.fit()),
+            (fit!("reshare?"), true.fit()),
+            (fit!("citations"), List::derive_iter(citations).fit()),
+        ];
+        if let Some(k) = doc_key_opt {
+            outer_pairs.push((fit!("doc_key"), k.fit()));
+        }
+        if let Some(hero) = hero_image {
+            outer_pairs.push((fit!("hero_image"), hero));
+        }
+        let outer_doc: Item = assoc::Association::derive_iter(outer_pairs).fit();
+
+        if let Some(Item::StreamIn(idx_pipe)) = media_pipe {
+            let _ = block_on_tokio(async {
+                let _ = idx_pipe.put(outer_doc.clone()).into_future().await;
+                for edge in &cites_edges {
+                    let _ = idx_pipe.put(edge.clone()).into_future().await;
+                }
+            });
+        }
+
+        let depth = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.env.stack.push_front(outer_doc);
+            guard.history.push(HistoryEntry {
+                action_label: format!("Created Document '{clean_title}' -> Stack"),
+                kcats_source: format!(";; Document \"{clean_title}\""),
+            });
+            guard.env.stack.len() as u32
+        };
+        self.host.on_event(NodeEvent::StackChanged { depth });
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    /// Lazily syncs a per-document sub-stream (and its embedded media sub-streams) into local `GraphStore`
+    /// when a user opens a remote `Document` card.
+    pub fn ensure_document_synced(&self, doc_handle_or_stream_id: String) -> bool {
+        let base_key = doc_handle_or_stream_id
+            .split('#')
+            .next()
+            .unwrap_or(&doc_handle_or_stream_id)
+            .trim()
+            .to_string();
+        let (peer_assoc, raw_opt, citation_req) = {
+            let mut guard = self.inner.lock().unwrap();
+            let raw = guard
+                .handles
+                .get(&doc_handle_or_stream_id)
+                .cloned()
+                .or_else(|| {
+                    (base_key != doc_handle_or_stream_id)
+                        .then(|| guard.handles.get(&base_key).cloned())
+                        .flatten()
+                });
+            let cit = if raw.is_none() {
+                guard
+                    .weaves
+                    .values()
+                    .find_map(|w| {
+                        if w.kind != WeaveKind::Custom || !w.summary.has_local_input {
+                            return None;
+                        }
+                        let pfx = w.citation_prefix.as_deref()?;
+                        let head = base_key.get(..pfx.len())?;
+                        if !head.eq_ignore_ascii_case(pfx) {
+                            return None;
+                        }
+                        let tx = w.local_input_pipe.as_ref()?.sender.clone()?;
+                        let req_key = format!("{pfx}{}", &base_key[pfx.len()..]);
+                        Some((tx, req_key))
+                    })
+            } else {
+                None
+            };
+            if let Some((_, ref req_key)) = cit {
+                guard.citation_misses.remove(req_key);
+                guard.citation_misses.remove(&base_key);
+            }
+            (guard.peer_assoc.clone(), raw, cit)
+        };
+        let mut target_item = raw_opt
+            .or_else(|| mapper::lookup_item_in_store(&self.db_path, &doc_handle_or_stream_id))
+            .or_else(|| {
+                (base_key != doc_handle_or_stream_id)
+                    .then(|| mapper::lookup_item_in_store(&self.db_path, &base_key))
+                    .flatten()
+            });
+        if target_item.is_none() {
+            if let Some((tx, req_key)) = citation_req {
+                let _ = tx.send(req_key.clone().fit());
+                target_item = block_on_tokio(async {
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(5000);
+                    loop {
+                        {
+                            let mut guard = self.inner.lock().unwrap();
+                            if let Some(found) = guard
+                                .handles
+                                .get(&req_key)
+                                .cloned()
+                                .or_else(|| guard.handles.get(&base_key).cloned())
+                            {
+                                if req_key != base_key {
+                                    guard.handles.insert(base_key.clone(), found.clone());
+                                }
+                                break Some(found);
+                            }
+                            if guard.citation_misses.remove(&req_key)
+                                || guard.citation_misses.remove(&base_key)
+                            {
+                                break None;
+                            }
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            break None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                });
+            }
+        }
+        let Some(item) = target_item else {
+            return false;
+        };
+        let Some(entries) = extract_assoc_entries(&item) else {
+            return false;
+        };
+        let Some(doc_sid) = entries
+            .get("doc_stream_id")
+            .or_else(|| entries.get("stream_id"))
+            .and_then(mapper::resolve_stream_id_field)
+        else {
+            return true;
+        };
+        let Some(doc_pk) = entries
+            .get("doc_pubkey")
+            .or_else(|| entries.get("pubkey"))
+            .and_then(mapper::resolve_bytes_32_field)
+        else {
+            return read_stream_with_frontier(&self.db_path, &doc_sid).1 > 0;
+        };
+        let doc_key = entries
+            .get("doc_key")
+            .or_else(|| entries.get("key"))
+            .and_then(mapper::resolve_bytes_32_field);
+
+        let db_path = self.db_path.clone();
+        block_on_tokio(async move {
+            sync_capability_with_retry(&peer_assoc, &db_path, doc_sid.clone(), doc_pk, None, doc_key, true)
+                .await;
+            let items = if let Ok(shared) = kcats_db::open_shared_store(&db_path) {
+                shared
+                    .lock()
+                    .map(|g| kcats_db::read_stream_items_from_store(&g, &doc_sid))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            for sub in items {
+                sync_referenced_streams_recursively(&peer_assoc, &db_path, &sub, 0).await;
+            }
+            read_stream_with_frontier(&db_path, &doc_sid).1 > 0
+        })
+    }
+
+    /// Encodes captured mono `i16` PCM audio into pure-Rust FLAC (`16 kHz mono`) and ingests it
+    /// as an encrypted `Audio` sub-stream straight onto `ToS`.
+    pub fn ingest_voice_note_pcm(
+        &self,
+        title: String,
+        sample_rate: u32,
+        samples_i16: Vec<i16>,
+    ) -> EvalOutcome {
+        let clean_title = if title.trim().is_empty() {
+            "Voice Note".to_string()
+        } else {
+            title.trim().to_string()
+        };
+        match audio::encode_mono_i16_to_flac(&samples_i16, sample_rate) {
+            Ok((flac_bytes, waveform, duration_ms)) => self.ingest_audio_blob(
+                clean_title,
+                "audio/flac".to_string(),
+                duration_ms,
+                waveform,
+                flac_bytes,
+            ),
+            Err(msg) => {
+                let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                }
+            }
+        }
+    }
+
+    /// Seals encoded audio bytes into a granular `Blob` sub-stream (`share: true, provide: false`)
+    /// and pushes the compact `Audio` capability association onto `ToS`.
+    pub fn ingest_audio_blob(
+        &self,
+        title: String,
+        mime_type: String,
+        duration_ms: u64,
+        waveform: Vec<u8>,
+        audio_bytes: Vec<u8>,
+    ) -> EvalOutcome {
+        let clean_title = if title.trim().is_empty() {
+            "Voice Note".to_string()
+        } else {
+            title.trim().to_string()
+        };
+        let keys = self.keys_snapshot();
+        let (peer_assoc, media_pipe, author_label, author_id, vault_writes) = {
+            let mut guard = self.inner.lock().unwrap();
+            let mut vault_writes = Vec::new();
+            if keys.provisioned && !guard.recorded_vault_roles.contains("media") {
+                if let Some(mcap) = guard.role_caps.get("media").cloned() {
+                    guard.recorded_vault_roles.insert("media".to_string());
+                    vault_writes.push((
+                        keys.vault_cap.clone(),
+                        vec![build_vault_stream_item("media", &mcap)],
+                    ));
+                }
+            }
+            let author_id = keys.root_address.clone();
+            let author_label = if !guard.public_identity.display_name.trim().is_empty()
+                && guard.public_identity.display_name != guard.device_name
+            {
+                guard.public_identity.display_name.clone()
+            } else if !author_id.is_empty() {
+                author_id.clone()
+            } else {
+                guard.public_identity.display_name.clone()
+            };
+            (
+                guard.peer_assoc.clone(),
+                guard.media_index_pipe.clone(),
+                author_label,
+                author_id,
+                vault_writes,
+            )
+        };
+        flush_pending_writes_sync(&peer_assoc, vault_writes);
+
+        match build_audio_and_blob_stream(
+            &peer_assoc,
+            media_pipe.as_ref(),
+            &clean_title,
+            &author_label,
+            &author_id,
+            &mime_type,
+            duration_ms,
+            &waveform,
+            true,
+            audio_bytes,
+        ) {
+            Ok(audio_item) => {
+                let depth = {
+                    let mut guard = self.inner.lock().unwrap();
+                    guard.env.stack.push_front(audio_item);
+                    guard.history.push(HistoryEntry {
+                        action_label: format!("Recorded Voice Note '{clean_title}' -> Stack"),
+                        kcats_source: format!(";; Voice Note ({clean_title})"),
+                    });
+                    guard.env.stack.len() as u32
+                };
+                self.host.on_event(NodeEvent::StackChanged { depth });
+                EvalOutcome {
+                    ok: true,
+                    error_message: None,
+                    stack_depth: depth,
+                }
+            }
+            Err(msg) => {
+                let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                }
+            }
+        }
+    }
+
+    /// Reads raw decrypted audio bytes on demand from local `GraphStore` (syncing missing `blob_stream_id`
+    /// if a capability key is available).
+    pub fn read_audio_bytes(&self, item_handle: String) -> Option<Vec<u8>> {
+        let (peer_assoc, raw_opt) = {
+            let guard = self.inner.lock().unwrap();
+            (guard.peer_assoc.clone(), guard.handles.get(&item_handle).cloned())
+        };
+        let target = raw_opt
+            .or_else(|| mapper::lookup_item_in_store(&self.db_path, &item_handle))?;
+        let entries = extract_assoc_entries(&target)?;
+        if let Some(bytes) = mapper::resolve_blob_bytes(&self.db_path, &entries) {
+            return Some(bytes);
+        }
+        if let (Some(blob_sid), Some(blob_pk)) = (
+            entries
+                .get("blob_stream_id")
+                .or_else(|| entries.get("stream_id"))
+                .and_then(mapper::resolve_stream_id_field),
+            entries
+                .get("blob_pubkey")
+                .and_then(mapper::resolve_bytes_32_field),
+        ) {
+            let blob_key = entries
+                .get("blob_key")
+                .and_then(mapper::resolve_bytes_32_field);
+            let db_path = self.db_path.clone();
+            block_on_tokio(sync_capability_with_retry(
+                &peer_assoc,
+                &db_path,
+                blob_sid,
+                blob_pk,
+                None,
+                blob_key,
+                true,
+            ));
+            return mapper::resolve_blob_bytes(&self.db_path, &entries);
+        }
+        None
+    }
+
+    /// Computes ranked destination choices when responding (`responds_to`) to an item card or stack slot.
+    pub fn response_targets_for_handle(
+        &self,
+        item_handle: String,
+        active_weave_id: Option<String>,
+    ) -> Vec<ResponseTargetOption> {
+        let db_names = load_subverse_identity_names(&self.db_path);
+        let guard = self.inner.lock().unwrap();
+        let keys = self.keys_snapshot();
+        let author_names = build_known_author_names(db_names, &guard);
+        let mut opts: Vec<ResponseTargetOption> = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut push_opt = |kind: &str, target_id: String, label: String| {
+            if seen.insert((kind.to_string(), target_id.clone())) {
+                opts.push(ResponseTargetOption {
+                    kind: kind.to_string(),
+                    target_id,
+                    label,
+                });
+            }
+        };
+
+        // 1. Active writable weave (not workspace)
+        if let Some(ref wid) = active_weave_id {
+            if wid != "workspace" {
+                if let Some(w) = guard.weaves.get(wid) {
+                    if w.summary.has_local_input && is_weave_writable_by(w, &guard.active_root_address) {
+                        push_opt("weave", wid.clone(), format!("Current Weave · {}", w.summary.title));
+                    }
+                }
+            }
+        }
+
+        // Inspect target item to find optional attached `discussion_room` and `author_id`
+        let target_entries = guard
+            .handles
+            .get(&item_handle)
+            .and_then(extract_assoc_entries)
+            .or_else(|| {
+                mapper::lookup_item_in_store(&self.db_path, &item_handle)
+                    .and_then(|it| extract_assoc_entries(&it))
+            });
+
+        if let Some(ref te) = target_entries {
+            if let Some(sid) = te
+                .get("doc_stream_id")
+                .or_else(|| te.get("stream_id"))
+                .and_then(mapper::resolve_stream_id_field)
+            {
+                if let Some(room) = kcats_db::open_shared_store(&self.db_path)
+                    .ok()
+                    .and_then(|s| {
+                        s.lock()
+                            .ok()
+                            .and_then(|g| kcats_db::read_first_stream_item(&g, &sid))
+                    })
+                    .and_then(|meta| extract_assoc_entries(&meta))
+                    .and_then(|me| me.get("discussion_room").and_then(item_as_str))
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    push_opt("room", room.clone(), format!("Discussion Room · #{room}"));
+                }
+            }
+
+            if let Some(author_id) = te
+                .get("author_id")
+                .or_else(|| te.get("author"))
+                .and_then(item_as_str)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s != "anon"
+                        && *s != keys.root_address
+                        && !guard.personas_keys.contains_key(s)
+                })
+            {
+                if guard.contacts.contains_key(&author_id)
+                    || guard
+                        .weaves
+                        .values()
+                        .any(|w| w.peer_root.as_deref() == Some(author_id.as_str()))
+                {
+                    let name = author_names
+                        .get(&author_id)
+                        .cloned()
+                        .unwrap_or_else(|| author_id[..author_id.len().min(12)].to_string());
+                    push_opt("dm", author_id, format!("DM Author · {name}"));
+                }
+            }
+        }
+
+        // 4. Writable StreamIn pipes currently on the Stack
+        for (idx, it) in stack_to_vec(&guard.env).iter().enumerate() {
+            if let Item::StreamIn(_) = it {
+                let pill = mapper::summarize_stack_item(&self.db_path, idx as u32, it, &guard.handoff_labels);
+                push_opt(
+                    "stack_stream",
+                    idx.to_string(),
+                    format!("Stack #{} · Stream ({})", idx, pill.summary),
+                );
+            }
+        }
+
+        // 5. Other writable weaves
+        for wid in &guard.weave_order {
+            if wid == "workspace" {
+                continue;
+            }
+            if let Some(w) = guard.weaves.get(wid) {
+                if w.summary.has_local_input && is_weave_writable_by(w, &guard.active_root_address) {
+                    push_opt("weave", wid.clone(), format!("Weave · {}", w.summary.title));
+                }
+            }
+        }
+
+        // 6. Push to Personal Stack (ToS)
+        push_opt("stack", "workspace".to_string(), "Push onto Stack (ToS)".to_string());
+        opts
+    }
+
+    /// Publishes a text or stack-slot (`Audio`/`Document`/etc.) response carrying `responds_to`
+    /// to the chosen destination (`weave`, `room`, `dm`, `stack_stream`, or `stack`).
+    pub fn send_response(
+        &self,
+        target_handle: String,
+        dest_kind: String,
+        dest_id: String,
+        text: String,
+        stack_slot: Option<u32>,
+    ) -> EvalOutcome {
+        let keys = self.keys_snapshot();
+        if matches!(dest_kind.as_str(), "weave" | "room" | "dm") && keys.provisioned {
+            if let Err(msg) = self.ensure_persona_root_published(&keys.root_address) {
+                let d = self.inner.lock().unwrap().env.stack.len() as u32;
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: d,
+                };
+            }
+        }
+        enum RespDelivery {
+            None,
+            DirectToCustomWeave(flume::Sender<Item>, Item),
+            StreamWrite(Item, StreamWriteCap, Vec<Item>),
+            PutToStreamPipe(Item, Vec<Item>),
+            LocalOnly(String),
+        }
+
+        let mut delivery = RespDelivery::None;
+        let (ok, error_message, depth, touched_wid) = {
+            let mut guard = self.inner.lock().unwrap();
+            let peer_assoc = guard.peer_assoc.clone();
+            let target_item_opt = guard
+                .handles
+                .get(&target_handle)
+                .cloned()
+                .or_else(|| mapper::lookup_item_in_store(&self.db_path, &target_handle));
+            let Some(target_item) = target_item_opt else {
+                let d = guard.env.stack.len() as u32;
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some("Target item is no longer available.".to_string()),
+                    stack_depth: d,
+                };
+            };
+            let item_ref = match build_item_ref_from_item(&target_item, &keys.root_address) {
+                Ok(r) => r,
+                Err(e) => {
+                    let d = guard.env.stack.len() as u32;
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(e),
+                        stack_depth: d,
+                    };
+                }
+            };
+
+            let for_weave = matches!(dest_kind.as_str(), "weave" | "room" | "dm");
+            let author_id = keys.root_address.clone();
+            let author_label = guard.public_identity.display_name.clone();
+            let now_ms = now_epoch_ms();
+
+            let payload_res: Result<(Item, Option<usize>), String> = if let Some(slot) = stack_slot {
+                let idx = slot as usize;
+                let vec = stack_to_vec(&guard.env);
+                if idx >= vec.len() {
+                    Err("Selected response stack slot is invalid.".to_string())
+                } else {
+                    let raw = vec[idx].clone();
+                    match serialize_for_conversation(raw) {
+                        Err(e) => Err(e),
+                        Ok(wire) if !axiom::is_truthy(&wire) => {
+                            Err("Empty stack value cannot be sent as a response.".to_string())
+                        }
+                        Ok(wire) => {
+                            let with_ref = match extract_assoc_entries(&wire) {
+                                Some(entries) => {
+                                    let mut pairs: Vec<(assoc::KeyItem, Item)> = entries
+                                        .into_iter()
+                                        .filter(|(k, _)| k != "responds_to" && k != "reply_to")
+                                        .map(|(k, v)| (key_item_from_str(&k), v))
+                                        .collect();
+                                    pairs.push((fit!("responds_to"), item_ref.clone()));
+                                    assoc::Association::derive_iter(pairs).fit()
+                                }
+                                None => {
+                                    let mut rand_id = [0u8; 8];
+                                    let _ = getrandom::getrandom(&mut rand_id);
+                                    let cid = format!("resp_{}", hex::encode(rand_id));
+                                    assoc::Association::derive_iter([
+                                        (fit!("type"), fit!("Comment")),
+                                        (fit!("id"), cid.fit()),
+                                        (fit!("author_id"), author_id.clone().fit()),
+                                        (fit!("author"), author_label.clone().fit()),
+                                        (fit!("sent_at"), Item::Int(now_ms)),
+                                        (fit!("content"), wire),
+                                        (fit!("responds_to"), item_ref.clone()),
+                                    ])
+                                    .fit()
+                                }
+                            };
+                            Ok((with_ref, Some(idx)))
+                        }
+                    }
+                }
+            } else {
+                let clean = text.trim().to_string();
+                if clean.is_empty() {
+                    Err("Enter a response message or attach a stack item.".to_string())
+                } else if for_weave {
+                    Ok((
+                        assoc::Association::derive_iter([
+                            (fit!("type"), fit!("ReplyText")),
+                            (fit!("text"), clean.fit()),
+                            (fit!("responds_to"), item_ref.clone()),
+                        ])
+                        .fit(),
+                        None,
+                    ))
+                } else {
+                    let mut rand_id = [0u8; 8];
+                    let _ = getrandom::getrandom(&mut rand_id);
+                    let cid = format!("resp_{}", hex::encode(rand_id));
+                    Ok((
+                        assoc::Association::derive_iter([
+                            (fit!("type"), fit!("Comment")),
+                            (fit!("id"), cid.fit()),
+                            (fit!("author_id"), author_id.clone().fit()),
+                            (fit!("author"), author_label.clone().fit()),
+                            (fit!("sent_at"), Item::Int(now_ms)),
+                            (fit!("text"), clean.fit()),
+                            (fit!("responds_to"), item_ref.clone()),
+                        ])
+                        .fit(),
+                        None,
+                    ))
+                }
+            };
+
+            match payload_res {
+                Err(e) => (false, Some(e), guard.env.stack.len() as u32, None),
+                Ok((resp_item, consumed_slot)) => {
+                    let remove_slot_if_any = |g: &mut SessionInner| {
+                        if let Some(idx) = consumed_slot {
+                            let mut v = stack_to_vec(&g.env);
+                            if idx < v.len() {
+                                v.remove(idx);
+                                set_stack_from_vec(&mut g.env, v);
+                            }
+                        }
+                    };
+                    match dest_kind.as_str() {
+                        "stack" => {
+                            remove_slot_if_any(&mut guard);
+                            guard.env.stack.push_front(resp_item);
+                            guard.history.push(HistoryEntry {
+                                action_label: "Prepared response onto Stack".to_string(),
+                                kcats_source: "respond-to".to_string(),
+                            });
+                            (true, None, guard.env.stack.len() as u32, None)
+                        }
+                        "stack_stream" => {
+                            let s_slot = dest_id.parse::<usize>().ok();
+                            let vec = stack_to_vec(&guard.env);
+                            if let Some(stream_pipe @ Item::StreamIn(_)) =
+                                s_slot.and_then(|i| vec.get(i).cloned())
+                            {
+                                let edges = extract_relation_edges_from_item(&resp_item);
+                                let mut to_put = vec![resp_item];
+                                to_put.extend(edges);
+                                remove_slot_if_any(&mut guard);
+                                delivery = RespDelivery::PutToStreamPipe(stream_pipe, to_put);
+                                (true, None, guard.env.stack.len() as u32, None)
+                            } else {
+                                (
+                                    false,
+                                    Some("Target stream pipe is no longer in that stack slot.".to_string()),
+                                    guard.env.stack.len() as u32,
+                                    None,
+                                )
+                            }
+                        }
+                        "room" => {
+                            let mut writes = Vec::new();
+                            let (wid, _pipe, _created, _added, _w) = ensure_group_weave_locked(
+                                &self.db_path,
+                                &keys,
+                                &mut guard,
+                                &dest_id,
+                                None,
+                                &mut writes,
+                            );
+                            remove_slot_if_any(&mut guard);
+                            if let Some((out_cap, msg_item)) =
+                                append_outbound_item_to_weave(&self.db_path, &mut guard, &wid, resp_item)
+                            {
+                                let items = with_relation_edges(msg_item);
+                                delivery = RespDelivery::StreamWrite(peer_assoc, out_cap, items);
+                            } else {
+                                delivery = RespDelivery::LocalOnly(wid.clone());
+                            }
+                            (true, None, guard.env.stack.len() as u32, Some(wid))
+                        }
+                        "dm" => {
+                            let target_wid = guard
+                                .weaves
+                                .values()
+                                .find(|w| {
+                                    w.kind == WeaveKind::Peer
+                                        && is_weave_writable_by(w, &guard.active_root_address)
+                                        && (w.summary.weave_id == dest_id
+                                            || w.peer_root.as_deref() == Some(dest_id.as_str()))
+                                })
+                                .or_else(|| {
+                                    guard.weaves.values().find(|w| {
+                                        w.kind == WeaveKind::Peer
+                                            && (w.summary.weave_id == dest_id
+                                                || w.peer_root.as_deref() == Some(dest_id.as_str()))
+                                    })
+                                })
+                                .map(|w| w.summary.weave_id.clone());
+                            if let Some(wid) = target_wid {
+                                if let Err(msg) =
+                                    ensure_weave_writable_by_active(&guard, &guard.active_root_address, &wid)
+                                {
+                                    (false, Some(msg), guard.env.stack.len() as u32, None)
+                                } else {
+                                    remove_slot_if_any(&mut guard);
+                                    if let Some((out_cap, msg_item)) = append_outbound_item_to_weave(
+                                        &self.db_path,
+                                        &mut guard,
+                                        &wid,
+                                        resp_item,
+                                    ) {
+                                        let items = with_relation_edges(msg_item);
+                                        delivery = RespDelivery::StreamWrite(peer_assoc, out_cap, items);
+                                    } else {
+                                        delivery = RespDelivery::LocalOnly(wid.clone());
+                                    }
+                                    (true, None, guard.env.stack.len() as u32, Some(wid))
+                                }
+                            } else {
+                                (
+                                    false,
+                                    Some("No 1:1 DM weave open with this author yet.".to_string()),
+                                    guard.env.stack.len() as u32,
+                                    None,
+                                )
+                            }
+                        }
+                        _ => {
+                            let wid = dest_id.clone();
+                            let write_check = ensure_weave_writable_by_active(
+                                &guard,
+                                &guard.active_root_address,
+                                &wid,
+                            );
+                            let custom_tx = guard
+                                .weaves
+                                .get(&wid)
+                                .filter(|w| w.kind == WeaveKind::Custom && w.summary.has_local_input)
+                                .and_then(|w| p_sender(w));
+                            fn p_sender(w: &WeaveInstance) -> Option<flume::Sender<Item>> {
+                                w.local_input_pipe.as_ref().and_then(|p| p.sender.clone())
+                            }
+                            let writable = guard
+                                .weaves
+                                .get(&wid)
+                                .is_some_and(|w| w.summary.has_local_input);
+                            if let Err(msg) = write_check {
+                                (false, Some(msg), guard.env.stack.len() as u32, None)
+                            } else if !writable {
+                                (
+                                    false,
+                                    Some("Selected weave does not accept local input.".to_string()),
+                                    guard.env.stack.len() as u32,
+                                    None,
+                                )
+                            } else if let Some(tx) = custom_tx {
+                                remove_slot_if_any(&mut guard);
+                                delivery = RespDelivery::DirectToCustomWeave(tx, resp_item);
+                                (true, None, guard.env.stack.len() as u32, Some(wid))
+                            } else {
+                                remove_slot_if_any(&mut guard);
+                                if let Some((out_cap, msg_item)) = append_outbound_item_to_weave(
+                                    &self.db_path,
+                                    &mut guard,
+                                    &wid,
+                                    resp_item,
+                                ) {
+                                    let items = with_relation_edges(msg_item);
+                                    delivery = RespDelivery::StreamWrite(peer_assoc, out_cap, items);
+                                } else {
+                                    delivery = RespDelivery::LocalOnly(wid.clone());
+                                }
+                                (true, None, guard.env.stack.len() as u32, Some(wid))
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match delivery {
+            RespDelivery::None => {}
+            RespDelivery::DirectToCustomWeave(tx, item) => {
+                let _ = tx.send(item);
+            }
+            RespDelivery::StreamWrite(peer_assoc, out_cap, items) => {
+                flush_pending_writes_sync(&peer_assoc, vec![(out_cap, items)]);
+            }
+            RespDelivery::PutToStreamPipe(Item::StreamIn(pipe), items) => {
+                block_on_tokio(async move {
+                    for it in items {
+                        let _ = pipe.put(it).into_future().await;
+                    }
+                });
+            }
+            RespDelivery::PutToStreamPipe(_, _) => {}
+            RespDelivery::LocalOnly(wid) => {
+                self.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+            }
+        }
+
+        if ok {
+            self.host.on_event(NodeEvent::StackChanged { depth });
+            if let Some(wid) = touched_wid {
+                self.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+            }
+        }
+        EvalOutcome {
+            ok,
+            error_message,
+            stack_depth: depth,
+        }
+    }
+
+    /// Loads all trusted `responds_to` responses and `cites` backlinks for `target_id`.
+    pub fn inspect_item_relations(&self, target_id: String) -> ItemRelationsView {
+        let db_names = load_subverse_identity_names(&self.db_path);
+        let rel_counts = load_relation_counts(&self.db_path);
+        let mut guard = self.inner.lock().unwrap();
+        let stack_snapshot = stack_to_vec(&guard.env);
+        let local_ids = local_identity_list(&guard);
+        let author_names = build_known_author_names(db_names, &guard);
+        let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
+
+        let target_title = mapper::lookup_item_in_store(&self.db_path, &target_id)
+            .and_then(|it| extract_assoc_entries(&it))
+            .and_then(|e| {
+                e.get("title")
+                    .or_else(|| e.get("caption"))
+                    .or_else(|| e.get("name"))
+                    .or_else(|| e.get("summary"))
+                    .and_then(item_as_str)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| target_id.clone());
+
+        let (resp_items, cite_items) =
+            query_item_relations(&self.db_path, &target_id, &guard.weaves);
+
+        let db_path = &self.db_path;
+        let map_vec = |items: Vec<Item>, prefix: &str, g: &mut SessionInner| -> Vec<WeaveItem> {
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(idx, it)| {
+                    let SessionInner {
+                        ref mut handles,
+                        ref mut next_handle_seq,
+                        ref handoff_labels,
+                        ref intro_statuses,
+                        ref subverse_module_ns,
+                        ..
+                    } = *g;
+                    let mut builder = ArenaBuilder {
+                        db_path,
+                        nodes: Vec::new(),
+                        handle_registry: handles,
+                        next_handle_seq,
+                        stack_items: &stack_snapshot,
+                        handoff_labels,
+                        local_identities: &local_ids,
+                        author_names: &author_names,
+                        known_contact_addrs: &known_contact_addrs,
+                        intro_statuses,
+                        relation_counts: &rel_counts,
+                        shallow_drilldown: false,
+                        is_tos_slot: false,
+                        subverse_ns: subverse_module_ns.as_deref(),
+                    };
+                    let rid = mapper::canonical_target_id_for_item(&it)
+                        .unwrap_or_else(|| format!("{prefix}_{idx}"));
+                    WeaveItem {
+                        id: rid,
+                        content: builder.build_tree(&it, true),
+                    }
+                })
+                .collect()
+        };
+
+        let responses = map_vec(resp_items, "resp", &mut guard);
+        let cited_by = map_vec(cite_items, "cite", &mut guard);
+
+        ItemRelationsView {
+            target_id,
+            target_title,
+            responses,
+            cited_by,
+        }
+    }
+
+    /// Android Share Target (`text/plain`): pushes shared text/URL onto `ToS`.
+    pub fn ingest_shared_text(&self, text: String) -> EvalOutcome {
+        let clean = text.trim().to_string();
+        let depth = {
+            let mut guard = self.inner.lock().unwrap();
+            if !clean.is_empty() {
+                guard.env.stack.push_front(clean.fit());
+                guard.history.push(HistoryEntry {
+                    action_label: "Shared text -> Stack".to_string(),
+                    kcats_source: ";; Shared text".to_string(),
+                });
+            }
+            guard.env.stack.len() as u32
+        };
+        self.host.on_event(NodeEvent::StackChanged { depth });
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn weaves(&self) -> Vec<WeaveSummary> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .weave_order
+            .iter()
+            .filter_map(|id| {
+                guard.weaves.get(id).map(|w| {
+                    let mut s = build_weave_summary(w, &guard.category_defaults);
+                    if s.peer_root_address.is_none() && w.kind == WeaveKind::Peer {
+                        if let Some(prefix) = peer_prefix_from_weave_id(&w.summary.weave_id) {
+                            let search_contacts = w
+                                .owner_root
+                                .as_deref()
+                                .and_then(|r| guard.persona_contacts.get(r))
+                                .unwrap_or(&guard.contacts);
+                            s.peer_root_address = search_contacts
+                                .keys()
+                                .find(|addr| addr.starts_with(prefix))
+                                .cloned();
+                        }
+                    }
+                    s
+                })
+            })
+            .collect()
+    }
+
+    pub fn set_active_foreground_weave(&self, weave_id: Option<String>) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.active_foreground_weave = weave_id.filter(|s| !s.trim().is_empty());
+    }
+
+    pub fn set_weave_notify_policy(
+        &self,
+        weave_id: String,
+        predicate: Option<String>,
+    ) -> EvalOutcome {
+        let parsed_opt = match predicate {
+            Some(ref raw) => match parse_notify_predicate_quotation(raw) {
+                Ok((canon, _)) => Some(canon),
+                Err(msg) => {
+                    let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(msg),
+                        stack_depth: depth,
+                    };
+                }
+            },
+            None => None,
+        };
+
+        let keys = self.keys_snapshot();
+        let (peer_assoc, w_writes, prefs_bytes, depth, err_opt) = {
+            let mut guard = self.inner.lock().unwrap();
+            let depth = guard.env.stack.len() as u32;
+            let cat_defaults = guard.category_defaults.clone();
+            let mut writes = Vec::new();
+            let peer_assoc = guard.peer_assoc.clone();
+            enum PolicyUpdate {
+                NotFound,
+                WorkspaceFixed,
+                Updated,
+            }
+            let status = match guard.weaves.get_mut(&weave_id) {
+                None => PolicyUpdate::NotFound,
+                Some(w) if w.category == WeaveCategory::Workspace => PolicyUpdate::WorkspaceFixed,
+                Some(w) => {
+                    w.explicit_notify_policy = parsed_opt.clone();
+                    w.last_notify_error = None;
+                    sync_weave_notify_summary(w, &cat_defaults);
+                    PolicyUpdate::Updated
+                }
+            };
+            match status {
+                PolicyUpdate::NotFound => (
+                    peer_assoc,
+                    writes,
+                    None,
+                    depth,
+                    Some(format!("Unknown weave \"{weave_id}\"")),
+                ),
+                PolicyUpdate::WorkspaceFixed => (
+                    peer_assoc,
+                    writes,
+                    None,
+                    depth,
+                    Some("Personal Workspace notifications are always silent.".to_string()),
+                ),
+                PolicyUpdate::Updated => {
+                    let action_src = if let Some(ref canon) = parsed_opt {
+                        guard
+                            .persisted_weave_policies
+                            .insert(weave_id.clone(), canon.clone());
+                        format!("\"{weave_id}\" {canon} notify-when")
+                    } else {
+                        guard.persisted_weave_policies.remove(&weave_id);
+                        format!("\"{weave_id}\" reset-notify")
+                    };
+                    guard.history.push(HistoryEntry {
+                        action_label: if parsed_opt.is_some() {
+                            format!("Updated notification policy for {weave_id}")
+                        } else {
+                            format!("Reset notification policy for {weave_id}")
+                        },
+                        kcats_source: action_src,
+                    });
+                    if keys.provisioned {
+                        queue_weave_persist(&keys, &mut guard, &weave_id, &mut writes);
+                    }
+                    (
+                        peer_assoc,
+                        writes,
+                        serialize_notify_prefs_bytes(&guard),
+                        depth,
+                        None,
+                    )
+                }
+            }
+        };
+
+        if let Some(msg) = err_opt {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some(msg),
+                stack_depth: depth,
+            };
+        }
+        flush_pending_writes_sync(&peer_assoc, w_writes);
+        if let Some(bytes) = prefs_bytes {
+            let _ = self.host.secure_set(NOTIFY_PREFS_KEY.to_string(), bytes);
+        }
+        self.host.on_event(NodeEvent::WeaveUpdated { weave_id });
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn test_weave_notify_policy(
+        &self,
+        weave_id: String,
+        predicate: String,
+    ) -> NotifyTestReport {
+        let canonical = match parse_notify_predicate_quotation(&predicate) {
+            Ok((c, _)) => c,
+            Err(msg) => {
+                return NotifyTestReport {
+                    valid: false,
+                    canonical_predicate: predicate,
+                    matched_count: 0,
+                    total_tested: 0,
+                    error_message: Some(msg),
+                };
+            }
+        };
+
+        let db_names = load_subverse_identity_names(&self.db_path);
+        let (notify_dict, identity, title, category, is_anon, sample_items, author_names) = {
+            let guard = self.inner.lock().unwrap();
+            let local_ids = local_identity_list(&guard);
+            let author_names = build_known_author_names(db_names, &guard);
+            let Some(w) = guard.weaves.get(&weave_id) else {
+                return NotifyTestReport {
+                    valid: false,
+                    canonical_predicate: canonical,
+                    matched_count: 0,
+                    total_tested: 0,
+                    error_message: Some(format!("Unknown weave \"{weave_id}\"")),
+                };
+            };
+            let mut non_own: Vec<Item> = w
+                .items
+                .iter()
+                .filter(|rec| {
+                    let aid = extract_assoc_entries(&rec.item)
+                        .and_then(|e| e.get("author_id").and_then(item_as_str))
+                        .unwrap_or_default();
+                    aid.is_empty() || !local_ids.contains(&aid)
+                })
+                .map(|rec| rec.item.clone())
+                .collect();
+            if non_own.len() > 20 {
+                non_own = non_own.split_off(non_own.len() - 20);
+            }
+            (
+                guard.notify_dict.clone(),
+                guard.public_identity.clone(),
+                w.summary.title.clone(),
+                w.category,
+                w.summary.is_anonymous,
+                non_own,
+                author_names,
+            )
+        };
+
+        let net = self.host.network_state();
+        let pow = self.host.power_state();
+        let total_tested = sample_items.len() as u32;
+        let mut matched_count = 0u32;
+
+        for item in &sample_items {
+            let e_opt = extract_assoc_entries(item);
+            let aid = e_opt
+                .as_ref()
+                .and_then(|e| e.get("author_id").and_then(item_as_str))
+                .unwrap_or_default();
+            let wire_fb = e_opt.as_ref().and_then(|e| {
+                e.get("author_name")
+                    .or_else(|| e.get("author"))
+                    .or_else(|| e.get("sender"))
+                    .and_then(item_as_str)
+            });
+            let resolved = resolve_author_name_from_map(&author_names, &aid, wire_fb.as_deref());
+            match eval_notify_predicate_sync(
+                &self.db_path,
+                &notify_dict,
+                &identity,
+                &weave_id,
+                &title,
+                category,
+                is_anon,
+                &canonical,
+                item,
+                resolved.as_deref(),
+                &net,
+                &pow,
+            ) {
+                Ok(Some(_)) => matched_count += 1,
+                Ok(None) => {}
+                Err(err_msg) => {
+                    return NotifyTestReport {
+                        valid: false,
+                        canonical_predicate: canonical,
+                        matched_count,
+                        total_tested,
+                        error_message: Some(err_msg),
+                    };
+                }
+            }
+        }
+
+        NotifyTestReport {
+            valid: true,
+            canonical_predicate: canonical,
+            matched_count,
+            total_tested,
+            error_message: None,
+        }
+    }
+
+    pub fn sync_once_for_background(&self, wait_ms: u64) -> u32 {
+        let before = self.inner.lock().unwrap().total_notifications_emitted;
+        self.wake_mesh_worker();
+        let clamped_ms = wait_ms.clamp(250, 15_000);
+        block_on_tokio(tokio::time::sleep(Duration::from_millis(clamped_ms)));
+        let after = self.inner.lock().unwrap().total_notifications_emitted;
+        after.saturating_sub(before) as u32
+    }
+
+    pub fn set_persona_anonymous(&self, weave_id: String, anonymous: bool) {
+        let keys = self.keys_snapshot();
+        let (peer_assoc, writes) = {
+            let mut guard = self.inner.lock().unwrap();
+            let mut w_writes = Vec::new();
+            if let Some(w) = guard.weaves.get_mut(&weave_id) {
+                w.summary.is_anonymous = anonymous;
+                if keys.provisioned {
+                    queue_weave_persist(&keys, &mut guard, &weave_id, &mut w_writes);
+                }
+            }
+            (guard.peer_assoc.clone(), w_writes)
+        };
+        flush_pending_writes_sync(&peer_assoc, writes);
+        self.host.on_event(NodeEvent::WeaveUpdated { weave_id });
+    }
+
+    pub fn shipping_address(&self) -> String {
+        self.inner.lock().unwrap().shipping_address.clone()
+    }
+
+    pub fn set_shipping_address(&self, address: String) {
+        let keys = self.keys_snapshot();
+        let (peer_assoc, writes) = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.shipping_address = address;
+            let mut w = Vec::new();
+            if keys.provisioned {
+                let item = build_settings_item(
+                    &guard.shipping_address,
+                    &guard.saved_relays,
+                    &guard.seeded_batteries,
+                );
+                queue_role_write(&keys, &mut guard, "settings", item, &mut w);
+            }
+            (guard.peer_assoc.clone(), w)
+        };
+        flush_pending_writes_sync(&peer_assoc, writes);
+    }
+
+    pub fn weave_items(&self, weave_id: String) -> Vec<WeaveItem> {
+        let db_names = load_subverse_identity_names(&self.db_path);
+        let rel_counts = load_relation_counts(&self.db_path);
+        let mut guard = self.inner.lock().unwrap();
+        let stack_snapshot = stack_to_vec(&guard.env);
+        let local_ids = local_identity_list(&guard);
+        let author_names = build_known_author_names(db_names, &guard);
+        let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
+        let items = guard
+            .weaves
+            .get(&weave_id)
+            .map(|w| w.items.clone())
+            .unwrap_or_default();
+
+        let db_path = &self.db_path;
+        items
+            .into_iter()
+            .map(|rec| {
+                let SessionInner {
+                    ref mut handles,
+                    ref mut next_handle_seq,
+                    ref handoff_labels,
+                    ref intro_statuses,
+                    ref subverse_module_ns,
+                    ..
+                } = *guard;
+                let mut builder = ArenaBuilder {
+                    db_path,
+                    nodes: Vec::new(),
+                    handle_registry: handles,
+                    next_handle_seq,
+                    stack_items: &stack_snapshot,
+                    handoff_labels,
+                    local_identities: &local_ids,
+                    author_names: &author_names,
+                    known_contact_addrs: &known_contact_addrs,
+                    intro_statuses,
+                    relation_counts: &rel_counts,
+                    shallow_drilldown: false,
+                    is_tos_slot: false,
+                    subverse_ns: subverse_module_ns.as_deref(),
+                };
+                let tree = builder.build_tree(&rec.item, true);
+                WeaveItem {
+                    id: rec.id,
+                    content: tree,
+                }
+            })
+            .collect()
+    }
+
+    /// Returns the horizontal Stack Strip ordered ToS-first (`index = 0` on the left).
+    pub fn stack_strip(&self) -> Vec<StackPill> {
+        let guard = self.inner.lock().unwrap();
+        stack_to_vec(&guard.env)
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                mapper::summarize_stack_item(&self.db_path, idx as u32, item, &guard.handoff_labels)
+            })
+            .collect()
+    }
+
+    /// Projects stack slot `index` into a semantic `UiTree` for the expandable Stack Detail Canvas.
+    pub fn inspect_slot(&self, index: u32) -> Option<UiTree> {
+        let db_names = load_subverse_identity_names(&self.db_path);
+        let rel_counts = load_relation_counts(&self.db_path);
+        let mut guard = self.inner.lock().unwrap();
+        let stack_snapshot = stack_to_vec(&guard.env);
+        let local_ids = local_identity_list(&guard);
+        let author_names = build_known_author_names(db_names, &guard);
+        let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
+        let target = stack_snapshot.get(index as usize)?.clone();
+        let SessionInner {
+            ref mut handles,
+            ref mut next_handle_seq,
+            ref handoff_labels,
+            ref intro_statuses,
+            ref subverse_module_ns,
+            ..
+        } = *guard;
+        let mut builder = ArenaBuilder {
+            db_path: &self.db_path,
+            nodes: Vec::new(),
+            handle_registry: handles,
+            next_handle_seq,
+            stack_items: &stack_snapshot,
+            handoff_labels,
+            local_identities: &local_ids,
+            author_names: &author_names,
+            known_contact_addrs: &known_contact_addrs,
+            intro_statuses,
+            relation_counts: &rel_counts,
+            shallow_drilldown: true,
+            is_tos_slot: index == 0,
+            subverse_ns: subverse_module_ns.as_deref(),
+        };
+        Some(builder.build_tree(&target, true))
+    }
+
+    /// Inspects any handle (`h_...`) or canonical `GraphStore` id (`doc_...`, `aud_...`, `msg_...`),
+    /// unwrapping `Message.content` when pointing at an embedded `Document` or matching inner item id.
+    pub fn inspect_item_by_handle_or_id(&self, handle_or_id: String) -> Option<UiTree> {
+        let db_names = load_subverse_identity_names(&self.db_path);
+        let rel_counts = load_relation_counts(&self.db_path);
+        let mut guard = self.inner.lock().unwrap();
+        let stack_snapshot = stack_to_vec(&guard.env);
+        let local_ids = local_identity_list(&guard);
+        let author_names = build_known_author_names(db_names, &guard);
+        let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
+
+        let base_key = handle_or_id.split('#').next().unwrap_or(&handle_or_id);
+        let raw = guard
+            .handles
+            .get(&handle_or_id)
+            .cloned()
+            .or_else(|| {
+                (base_key != handle_or_id)
+                    .then(|| guard.handles.get(base_key).cloned())
+                    .flatten()
+            })
+            .or_else(|| mapper::lookup_item_in_store(&self.db_path, &handle_or_id))
+            .or_else(|| {
+                (base_key != handle_or_id)
+                    .then(|| mapper::lookup_item_in_store(&self.db_path, base_key))
+                    .flatten()
+            })?;
+
+        let target = if let Some(entries) = extract_assoc_entries(&raw) {
+            let outer_type = entries
+                .get("type")
+                .and_then(item_as_str)
+                .unwrap_or_default()
+                .to_lowercase();
+            let outer_id = entries.get("id").and_then(item_as_str).unwrap_or_default();
+            if matches!(outer_type.as_str(), "message" | "chatmessage") {
+                if let Some(content) = entries
+                    .get("content")
+                    .or_else(|| entries.get("payload"))
+                    .or_else(|| entries.get("text"))
+                {
+                    if let Some(inner_entries) = extract_assoc_entries(content) {
+                        let inner_type = inner_entries
+                            .get("type")
+                            .and_then(item_as_str)
+                            .unwrap_or_default()
+                            .to_lowercase();
+                        let inner_matches =
+                            mapper::canonical_target_id_for_entries(&inner_entries)
+                                .is_some_and(|cid| cid == handle_or_id);
+                        if matches!(
+                            inner_type.as_str(),
+                            "document" | "documentsummary" | "article" | "blogpost"
+                        ) || (inner_matches && outer_id != handle_or_id)
+                        {
+                            content.clone()
+                        } else {
+                            raw
+                        }
+                    } else {
+                        raw
+                    }
+                } else {
+                    raw
+                }
+            } else {
+                raw
+            }
+        } else {
+            raw
+        };
+
+        let SessionInner {
+            ref mut handles,
+            ref mut next_handle_seq,
+            ref handoff_labels,
+            ref intro_statuses,
+            ref subverse_module_ns,
+            ..
+        } = *guard;
+        let mut builder = ArenaBuilder {
+            db_path: &self.db_path,
+            nodes: Vec::new(),
+            handle_registry: handles,
+            next_handle_seq,
+            stack_items: &stack_snapshot,
+            handoff_labels,
+            local_identities: &local_ids,
+            author_names: &author_names,
+            known_contact_addrs: &known_contact_addrs,
+            intro_statuses,
+            relation_counts: &rel_counts,
+            shallow_drilldown: false,
+            is_tos_slot: false,
+            subverse_ns: subverse_module_ns.as_deref(),
+        };
+        Some(builder.build_tree(&target, true))
+    }
+
+    /// Formats a Stack slot as a Markdown `![caption](subverse:<id>)` embed or
+    /// `[title](subverse:<id>)` citation snippet for the Markdown Document Composer.
+    pub fn stack_slot_markdown_snippet(&self, index: u32) -> Option<String> {
+        let guard = self.inner.lock().unwrap();
+        let stack_vec = stack_to_vec(&guard.env);
+        let item = stack_vec.get(index as usize)?;
+        let entries = extract_assoc_entries(item)?;
+        let id = mapper::canonical_target_id_for_entries(&entries)
+            .or_else(|| {
+                entries
+                    .get("doc_stream_id")
+                    .or_else(|| entries.get("blob_stream_id"))
+                    .or_else(|| entries.get("stream_id"))
+                    .and_then(mapper::resolve_stream_id_field)
+            })
+            .filter(|s| !s.trim().is_empty())?;
+        let type_name = entries
+            .get("type")
+            .and_then(item_as_str)
+            .unwrap_or_else(|| "Item".to_string());
+        let raw_label = entries
+            .get("title")
+            .or_else(|| entries.get("caption"))
+            .or_else(|| entries.get("alt"))
+            .or_else(|| entries.get("name"))
+            .or_else(|| entries.get("file_name"))
+            .or_else(|| entries.get("summary"))
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| type_name.clone());
+        let clean_label: String = raw_label
+            .chars()
+            .filter(|&c| c != '[' && c != ']' && c != '\n' && c != '\r')
+            .collect();
+        let label = if clean_label.trim().is_empty() {
+            "item"
+        } else {
+            clean_label.trim()
+        };
+        let lower = type_name.to_lowercase();
+        if matches!(lower.as_str(), "image" | "photo" | "audio" | "voicenote" | "voice") {
+            Some(format!("![{label}](subverse:{id})"))
+        } else {
+            Some(format!("[{label}](subverse:{id})"))
+        }
+    }
+
+    /// Renders a transient Markdown document draft (`UiTree`) for the composer's live split preview,
+    /// resolving any referenced `subverse:<id>` media/citations from the current Stack or GraphStore.
+    pub fn preview_markdown_draft(
+        &self,
+        title: String,
+        summary: String,
+        markdown_body: String,
+    ) -> UiTree {
+        let db_names = load_subverse_identity_names(&self.db_path);
+        let rel_counts = load_relation_counts(&self.db_path);
+        let keys = self.keys_snapshot();
+        let (media_refs, citation_refs) =
+            markdown_doc::extract_subverse_refs_from_markdown(&markdown_body);
+
+        let mut guard = self.inner.lock().unwrap();
+        let stack_snapshot = stack_to_vec(&guard.env);
+        let local_ids = local_identity_list(&guard);
+        let author_names = build_known_author_names(db_names, &guard);
+        let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
+        let author_id = keys.root_address.clone();
+        let author_label = if !guard.public_identity.display_name.trim().is_empty()
+            && guard.public_identity.display_name != guard.device_name
+        {
+            guard.public_identity.display_name.clone()
+        } else if !author_id.is_empty() {
+            author_id.clone()
+        } else {
+            "You".to_string()
+        };
+
+        let resolve_ref = |target_ref: &str| -> Option<Item> {
+            let matches = |it: &Item| -> bool {
+                let Some(e) = extract_assoc_entries(it) else {
+                    return false;
+                };
+                let id_ok = e
+                    .get("id")
+                    .or_else(|| e.get("doc_id"))
+                    .or_else(|| e.get("audio_id"))
+                    .and_then(item_as_str)
+                    .is_some_and(|s| s == target_ref);
+                let sid_ok = e
+                    .get("blob_stream_id")
+                    .or_else(|| e.get("doc_stream_id"))
+                    .or_else(|| e.get("stream_id"))
+                    .and_then(mapper::resolve_stream_id_field)
+                    .is_some_and(|s| s == target_ref);
+                id_ok || sid_ok
+            };
+            stack_snapshot
+                .iter()
+                .find(|it| matches(it))
+                .cloned()
+                .or_else(|| guard.handles.values().find(|it| matches(it)).cloned())
+                .or_else(|| mapper::lookup_item_in_store(&self.db_path, target_ref))
+        };
+
+        let mut attachments = Vec::new();
+        let mut hero_image = None;
+        for r in &media_refs {
+            if let Some(it) = resolve_ref(r) {
+                if hero_image.is_none()
+                    && extract_assoc_entries(&it)
+                        .and_then(|e| e.get("type").and_then(item_as_str))
+                        .is_some_and(|t| {
+                            t.eq_ignore_ascii_case("image") || t.eq_ignore_ascii_case("photo")
+                        })
+                {
+                    hero_image = Some(it.clone());
+                }
+                attachments.push(it);
+            }
+        }
+        let mut citations = Vec::new();
+        for c in &citation_refs {
+            if let Some(it) = resolve_ref(c) {
+                if let Ok(ref_item) = build_item_ref_from_item(&it, &author_id) {
+                    citations.push(ref_item);
+                }
+            }
+        }
+
+        let clean_title = if title.trim().is_empty() {
+            "Untitled Document".to_string()
+        } else {
+            title.trim().to_string()
+        };
+        let auto_summary = if summary.trim().is_empty() {
+            markdown_doc::summarize_markdown_excerpt(&markdown_body, 180)
+        } else {
+            summary.trim().to_string()
+        };
+        let read_mins = markdown_doc::estimate_reading_time_mins(&markdown_body) as i64;
+        let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("type"), fit!("Document")),
+            (fit!("id"), fit!("draft_preview")),
+            (fit!("title"), clean_title.fit()),
+            (fit!("summary"), auto_summary.fit()),
+            (fit!("format"), fit!("markdown")),
+            (fit!("body"), markdown_body.fit()),
+            (fit!("author_id"), author_id.fit()),
+            (fit!("author"), author_label.fit()),
+            (fit!("published_at"), Item::Int(now_epoch_ms())),
+            (fit!("reading_time_mins"), Item::Int(read_mins)),
+            (fit!("attachments"), List::derive_iter(attachments).fit()),
+            (fit!("citations"), List::derive_iter(citations).fit()),
+        ];
+        if let Some(hero) = hero_image {
+            pairs.push((fit!("hero_image"), hero));
+        }
+        let draft_item: Item = assoc::Association::derive_iter(pairs).fit();
+
+        let SessionInner {
+            ref mut handles,
+            ref mut next_handle_seq,
+            ref handoff_labels,
+            ref intro_statuses,
+            ref subverse_module_ns,
+            ..
+        } = *guard;
+        let mut builder = ArenaBuilder {
+            db_path: &self.db_path,
+            nodes: Vec::new(),
+            handle_registry: handles,
+            next_handle_seq,
+            stack_items: &stack_snapshot,
+            handoff_labels,
+            local_identities: &local_ids,
+            author_names: &author_names,
+            known_contact_addrs: &known_contact_addrs,
+            intro_statuses,
+            relation_counts: &rel_counts,
+            shallow_drilldown: false,
+            is_tos_slot: false,
+            subverse_ns: subverse_module_ns.as_deref(),
+        };
+        builder.build_tree(&draft_item, false)
+    }
+
+    pub fn suggested_words(&self, weave_id: String) -> Vec<SuggestedWord> {
+        let guard = self.inner.lock().unwrap();
+        word_help::suggest_words_for_draft(
+            &guard.env,
+            &weave_id,
+            "",
+            guard.subverse_module_ns.as_deref(),
+            &guard.mru_words,
+        )
+        .words
+    }
+
+    pub fn suggest_words_for_draft(
+        &self,
+        weave_id: String,
+        draft_before_cursor: String,
+    ) -> WordSuggestionsResult {
+        let guard = self.inner.lock().unwrap();
+        word_help::suggest_words_for_draft(
+            &guard.env,
+            &weave_id,
+            &draft_before_cursor,
+            guard.subverse_module_ns.as_deref(),
+            &guard.mru_words,
+        )
+    }
+
+    pub fn complete_kcats_token(
+        &self,
+        weave_id: String,
+        prefix: String,
+        draft_before_cursor: String,
+    ) -> Vec<WordCompletion> {
+        let guard = self.inner.lock().unwrap();
+        word_help::complete_token(
+            &guard.env,
+            &prefix,
+            &draft_before_cursor,
+            &weave_id,
+            guard.subverse_module_ns.as_deref(),
+            &guard.mru_words,
+        )
+    }
+
+    pub fn command_history(&self) -> Vec<HistoryEntry> {
+        self.inner.lock().unwrap().history.clone()
+    }
+
+    pub fn inspect_weave_program(&self, weave_id: String) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .weaves
+            .get(&weave_id)
+            .and_then(|w| w.program_source.clone())
+    }
+
+    pub fn eval_kcats(&self, weave_id: String, code: String) -> EvalOutcome {
+        let _ = &weave_id;
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+            return EvalOutcome {
+                ok: true,
+                error_message: None,
+                stack_depth: depth,
+            };
+        }
+
+        let _eval_guard = self.eval_lock.lock().unwrap();
+        let active_writer = self.keys_snapshot();
+        let active_writer_opt = active_writer
+            .provisioned
+            .then(|| active_writer.root_address.clone());
+        let (mut env_val, self_weak, prev_running) = {
+            let guard = self.inner.lock().unwrap();
+            let pr: Vec<(String, bool)> = guard
+                .weaves
+                .iter()
+                .map(|(id, w)| (id.clone(), w.summary.is_running))
+                .collect();
+            (guard.env.clone(), guard.self_ref.clone(), pr)
+        };
+        let program_with_handler = format!("{trimmed} handle");
+        let parse_res = serialize::parse_input(&mut env_val, program_with_handler);
+
+        let (outcome, peer_assoc_out, msg_writes, updated_weaves) = match parse_res {
+            Ok(_) => {
+                env_val = eval_with_scoped_db_and_writer(
+                    &self.db_path,
+                    active_writer_opt,
+                    env_val,
+                );
+
+                // Unwrap top-of-stack Subverse axiom errors cleanly while preserving restored inputs
+                let mut unwrapped_subverse_err: Option<String> = None;
+                if let Some(Item::Error(err)) = env_val.stack.front().cloned() {
+                    let is_subverse = err
+                        .data
+                        .get(&fit!("asked"))
+                        .and_then(|v| match v {
+                            Item::List(l) => l.front().and_then(item_as_str),
+                            _ => None,
+                        })
+                        .is_some_and(|s| s == "subverse");
+                    if is_subverse {
+                        let reason = err
+                            .data
+                            .get(&fit!("reason"))
+                            .and_then(item_as_str)
+                            .unwrap_or_else(|| format!("{err:?}"));
+                        env_val.stack.pop_front();
+                        unwrapped_subverse_err = Some(reason);
+                    }
+                }
+
+                let mut guard = self.inner.lock().unwrap();
+                guard.env = env_val;
+                if unwrapped_subverse_err.is_none()
+                    && !matches!(guard.env.stack.front(), Some(Item::Error(_)))
+                {
+                    for canonical in word_help::extract_recognized_words(&guard.env, trimmed) {
+                        if let Some(pos) = guard.mru_words.iter().position(|x| x == &canonical) {
+                            guard.mru_words.remove(pos);
+                        }
+                        guard.mru_words.insert(0, canonical);
+                    }
+                    guard.mru_words.truncate(32);
+                }
+                guard.history.push(HistoryEntry {
+                    action_label: "Eval".to_string(),
+                    kcats_source: trimmed.to_string(),
+                });
+
+                let cat_defaults_snap = guard.category_defaults.clone();
+                let mut status_changed_weaves = Vec::new();
+                for (wid, was_running) in prev_running {
+                    if let Some(w) = guard.weaves.get_mut(&wid) {
+                        sync_weave_notify_summary(w, &cat_defaults_snap);
+                        if w.summary.is_running != was_running {
+                            status_changed_weaves.push(wid);
+                        }
+                    }
+                }
+
+                if let Some(job_err) = unwrapped_subverse_err {
+                    let depth = guard.env.stack.len() as u32;
+                    let peer_assoc = guard.peer_assoc.clone();
+                    (
+                        EvalOutcome {
+                            ok: false,
+                            error_message: Some(job_err),
+                            stack_depth: depth,
+                        },
+                        peer_assoc,
+                        Vec::new(),
+                        status_changed_weaves,
+                    )
+                } else {
+                    // Drain any items sent into weave local-input Handoff pipes via `📮`!
+                    let (mut touched, writes, blocked_errs) =
+                        drain_weave_receivers(&self.db_path, &mut guard);
+                    for wid in status_changed_weaves {
+                        if !touched.contains(&wid) {
+                            touched.push(wid);
+                        }
+                    }
+                    let err_msg = blocked_errs.into_iter().next().or_else(|| {
+                        match guard.env.stack.front() {
+                            Some(Item::Error(e)) => Some(format!("{e:?}")),
+                            _ => None,
+                        }
+                    });
+                    let depth = guard.env.stack.len() as u32;
+                    let peer_assoc = guard.peer_assoc.clone();
+                    (
+                        EvalOutcome {
+                            ok: err_msg.is_none(),
+                            error_message: err_msg,
+                            stack_depth: depth,
+                        },
+                        peer_assoc,
+                        writes,
+                        touched,
+                    )
+                }
+            }
+            Err(e) => {
+                let depth = env_val.stack.len() as u32;
+                let mut guard = self.inner.lock().unwrap();
+                guard.env = env_val;
+                let peer_assoc = guard.peer_assoc.clone();
+                (
+                    EvalOutcome {
+                        ok: false,
+                        error_message: Some(format!("{e:?}")),
+                        stack_depth: depth,
+                    },
+                    peer_assoc,
+                    Vec::new(),
+                    Vec::new(),
+                )
+            }
+        };
+
+        if !msg_writes.is_empty() {
+            let publish_root = self.keys_snapshot();
+            if publish_root.provisioned {
+                let _ = self.ensure_persona_root_published(&publish_root.root_address);
+            }
+        }
+        flush_pending_writes_sync(&peer_assoc_out, msg_writes);
+        if let Some(weak_node) = self_weak.and_then(|w| w.upgrade()) {
+            spawn_unwatched_contact_profiles(&weak_node);
+        }
+
+        self.host.on_event(NodeEvent::StackChanged {
+            depth: outcome.stack_depth,
+        });
+        for wid in updated_weaves {
+            self.host
+                .on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+        }
+        outcome
+    }
+
+    pub fn send_to_weave(&self, weave_id: String, text: String) {
+        let clean = text.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let active_keys = self.keys_snapshot();
+        if active_keys.provisioned {
+            let needs_pub = {
+                let g = self.inner.lock().unwrap();
+                g.weaves
+                    .get(&weave_id)
+                    .is_some_and(|w| {
+                        is_weave_writable_by(w, &g.active_root_address)
+                            && w.kind != WeaveKind::Custom
+                            && w.kind != WeaveKind::Workspace
+                    })
+            };
+            if needs_pub && self.ensure_persona_root_published(&active_keys.root_address).is_err() {
+                return;
+            }
+        }
+        let wire_item: Item = clean.to_string().fit();
+        enum Delivery {
+            DirectToCustomWeave(flume::Sender<Item>, Item),
+            StreamPublish(Item, StreamWriteCap, Item),
+            LocalOnly,
+            Rejected,
+        }
+        let delivery = {
+            let mut guard = self.inner.lock().unwrap();
+            let peer_assoc = guard.peer_assoc.clone();
+            let Some(w) = guard.weaves.get(&weave_id) else {
+                return;
+            };
+            if !w.summary.has_local_input || !is_weave_writable_by(w, &guard.active_root_address) {
+                Delivery::Rejected
+            } else if w.kind == WeaveKind::Custom {
+                if let Some(tx) = w.local_input_pipe.as_ref().and_then(|p| p.sender.clone()) {
+                    Delivery::DirectToCustomWeave(tx, wire_item)
+                } else {
+                    Delivery::Rejected
+                }
+            } else if let Some((out_cap, msg_item)) =
+                append_outbound_item_to_weave(&self.db_path, &mut guard, &weave_id, wire_item)
+            {
+                Delivery::StreamPublish(peer_assoc, out_cap, msg_item)
+            } else {
+                Delivery::LocalOnly
+            }
+        };
+
+        match delivery {
+            Delivery::Rejected => {}
+            Delivery::DirectToCustomWeave(tx, item) => {
+                let _ = tx.send(item);
+            }
+            Delivery::StreamPublish(peer_assoc, out_cap, msg_item) => {
+                flush_pending_writes_sync(&peer_assoc, vec![(out_cap, with_relation_edges(msg_item))]);
+            }
+            Delivery::LocalOnly => {
+                self.host
+                    .on_event(NodeEvent::WeaveUpdated { weave_id });
+            }
+        }
+    }
+
+    /// Sends stack slot `slot_idx` into `weave_id` (used when dragging a stack pill into a weave).
+    /// Rejects read-only weaves and non-stream pipes; serializes `StreamIn`/`StreamOut` capabilities for P2P sync!
+    pub fn send_stack_slot_to_weave(&self, slot_idx: u32, weave_id: String) -> EvalOutcome {
+        let active_keys = self.keys_snapshot();
+        if active_keys.provisioned {
+            let needs_pub = {
+                let g = self.inner.lock().unwrap();
+                g.weaves
+                    .get(&weave_id)
+                    .is_some_and(|w| {
+                        is_weave_writable_by(w, &g.active_root_address)
+                            && w.kind != WeaveKind::Custom
+                            && w.kind != WeaveKind::Workspace
+                    })
+            };
+            if needs_pub {
+                if let Err(msg) = self.ensure_persona_root_published(&active_keys.root_address) {
+                    let d = self.inner.lock().unwrap().env.stack.len() as u32;
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(msg),
+                        stack_depth: d,
+                    };
+                }
+            }
+        }
+        enum SlotDelivery {
+            None,
+            DirectToCustomWeave(flume::Sender<Item>, Item),
+            StreamPublish(Item, StreamWriteCap, Item),
+            LocalOnly,
+        }
+
+        let mut delivery = SlotDelivery::None;
+        let (depth, ok, error_message) = {
+            let mut guard = self.inner.lock().unwrap();
+            let peer_assoc = guard.peer_assoc.clone();
+            let write_err = ensure_weave_writable_by_active(&guard, &guard.active_root_address, &weave_id);
+            let accepts_input = guard
+                .weaves
+                .get(&weave_id)
+                .map(|w| w.summary.has_local_input)
+                .unwrap_or(false);
+            if let Err(msg) = write_err {
+                (guard.env.stack.len() as u32, false, Some(msg))
+            } else if !accepts_input {
+                (
+                    guard.env.stack.len() as u32,
+                    false,
+                    Some("This weave does not accept local input.".to_string()),
+                )
+            } else {
+                let idx = slot_idx as usize;
+                let mut vec = stack_to_vec(&guard.env);
+                if idx >= vec.len() {
+                    (
+                        vec.len() as u32,
+                        false,
+                        Some("Invalid stack slot.".to_string()),
+                    )
+                } else {
+                    match serialize_for_conversation(vec[idx].clone()) {
+                        Ok(wire_item) => {
+                            vec.remove(idx);
+                            set_stack_from_vec(&mut guard.env, vec);
+                            let custom_tx = guard
+                                .weaves
+                                .get(&weave_id)
+                                .filter(|w| w.kind == WeaveKind::Custom)
+                                .and_then(|w| {
+                                    w.local_input_pipe.as_ref().and_then(|p| p.sender.clone())
+                                });
+                            if let Some(tx) = custom_tx {
+                                delivery = SlotDelivery::DirectToCustomWeave(tx, wire_item);
+                            } else if let Some((out_cap, msg_item)) = append_outbound_item_to_weave(
+                                &self.db_path,
+                                &mut guard,
+                                &weave_id,
+                                wire_item,
+                            ) {
+                                delivery = SlotDelivery::StreamPublish(peer_assoc, out_cap, msg_item);
+                            } else {
+                                delivery = SlotDelivery::LocalOnly;
+                            }
+                            guard.history.push(HistoryEntry {
+                                action_label: format!("Sent stack item #{slot_idx} to {weave_id}"),
+                                kcats_source: format!("\"{weave_id}\" weave-pipe 🔀 📮 •🗑️"),
+                            });
+                            (guard.env.stack.len() as u32, true, None)
+                        }
+                        Err(msg) => (vec.len() as u32, false, Some(msg)),
+                    }
+                }
+            }
+        };
+
+        match delivery {
+            SlotDelivery::None => {}
+            SlotDelivery::DirectToCustomWeave(tx, item) => {
+                let _ = tx.send(item);
+            }
+            SlotDelivery::StreamPublish(peer_assoc, out_cap, msg_item) => {
+                flush_pending_writes_sync(&peer_assoc, vec![(out_cap, with_relation_edges(msg_item))]);
+            }
+            SlotDelivery::LocalOnly => {
+                self.host.on_event(NodeEvent::WeaveUpdated { weave_id });
+            }
+        }
+
+        if ok {
+            self.host.on_event(NodeEvent::StackChanged { depth });
+        }
+        EvalOutcome {
+            ok,
+            error_message,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn push_weave_pipe(&self, weave_id: String) {
+        let mut guard = self.inner.lock().unwrap();
+        let Some(pipe) = guard
+            .weaves
+            .get(&weave_id)
+            .filter(|w| w.summary.has_local_input && is_weave_writable_by(w, &guard.active_root_address))
+            .and_then(|w| w.local_input_pipe.clone())
+        else {
+            return;
+        };
+
+        guard.env.stack.push_front(Item::Handoff(Box::new(pipe)));
+        guard.history.push(HistoryEntry {
+            action_label: format!("Pushed {weave_id} local-input Pipe"),
+            kcats_source: format!("\"{weave_id}\" weave-pipe"),
+        });
+        let depth = guard.env.stack.len() as u32;
+        drop(guard);
+        self.host.on_event(NodeEvent::StackChanged { depth });
+    }
+
+    /// Pure `kcats` manual selection: tapping `+` on an item pushes that single `Item` solo onto `ToS`.
+    pub fn tap_item_handle(&self, handle: String) {
+        let depth = {
+            let mut guard = self.inner.lock().unwrap();
+            let Some(item) = guard.handles.get(&handle).cloned() else {
+                return;
+            };
+            guard.env.stack.push_front(item);
+            guard.history.push(HistoryEntry {
+                action_label: "Pushed item onto ToS".to_string(),
+                kcats_source: handle,
+            });
+            guard.env.stack.len() as u32
+        };
+        self.host.on_event(NodeEvent::StackChanged { depth });
+    }
+
+    pub fn drop_slot(&self, index: u32) {
+        let mut guard = self.inner.lock().unwrap();
+        let idx = index as usize;
+        let mut vec = stack_to_vec(&guard.env);
+        if idx < vec.len() {
+            vec.remove(idx);
+            set_stack_from_vec(&mut guard.env, vec);
+            guard.history.push(HistoryEntry {
+                action_label: format!("Dropped slot #{index}"),
+                kcats_source: if idx == 0 {
+                    "🗑️".to_string()
+                } else {
+                    "•🗑️".to_string()
+                },
+            });
+        }
+        let depth = guard.env.stack.len() as u32;
+        drop(guard);
+        self.host.on_event(NodeEvent::StackChanged { depth });
+    }
+
+    pub fn reorder_stack(&self, from_idx: u32, to_idx: u32) {
+        let mut guard = self.inner.lock().unwrap();
+        let f = from_idx as usize;
+        let t = to_idx as usize;
+        let mut vec = stack_to_vec(&guard.env);
+        if f < vec.len() && t <= vec.len() && f != t {
+            let item = vec.remove(f);
+            let insert_at = t.min(vec.len());
+            vec.insert(insert_at, item);
+            set_stack_from_vec(&mut guard.env, vec);
+            guard.history.push(HistoryEntry {
+                action_label: "Reordered stack".to_string(),
+                kcats_source: if (f == 0 && t == 1) || (f == 1 && t == 0) {
+                    "🔀".to_string()
+                } else {
+                    ";; stack reorder".to_string()
+                },
+            });
+        }
+        let depth = guard.env.stack.len() as u32;
+        drop(guard);
+        self.host.on_event(NodeEvent::StackChanged { depth });
+    }
+
+    pub fn put_into(&self, value_idx: u32, container_idx: u32) -> EvalOutcome {
+        let (prep_outcome, pre_stack_opt) = {
+            let mut guard = self.inner.lock().unwrap();
+            let v_i = value_idx as usize;
+            let c_i = container_idx as usize;
+            let mut vec = stack_to_vec(&guard.env);
+            let depth = vec.len() as u32;
+            if v_i >= vec.len() || c_i >= vec.len() || v_i == c_i {
+                (Err("Invalid stack slot.".to_string()), None)
+            } else {
+                let val = vec[v_i].clone();
+                let container = vec[c_i].clone();
+                if !mapper::is_put_target(&container) {
+                    (
+                        Err(
+                            "Target stack item is not a writable stream, pipe, or receptacle."
+                                .to_string(),
+                        ),
+                        None,
+                    )
+                } else if matches!(container, Item::StreamIn(_) | Item::Handoff(_))
+                    && is_non_stream_pipe(&val)
+                {
+                    (
+                        Err("Local pipes cannot be put into a stream or channel pipe.".to_string()),
+                        None,
+                    )
+                } else if matches!(container, Item::StreamIn(_) | Item::Handoff(_))
+                    && !axiom::is_truthy(&val)
+                {
+                    (
+                        Err(
+                            "Empty value (🔳 / \"\") cannot be appended by drag-and-drop (use 📮 in REPL to close a pipe)."
+                                .to_string(),
+                        ),
+                        None,
+                    )
+                } else {
+                    let val_res = if matches!(container, Item::StreamIn(_))
+                        && matches!(val, Item::StreamIn(_))
+                    {
+                        serialize_for_conversation(val)
+                    } else {
+                        Ok(val)
+                    };
+                    match val_res {
+                        Ok(val_to_put) => {
+                            let pre_stack = guard.env.stack.clone();
+                            if v_i > c_i {
+                                vec.remove(v_i);
+                                vec.remove(c_i);
+                            } else {
+                                vec.remove(c_i);
+                                vec.remove(v_i);
+                            }
+                            vec.insert(0, container);
+                            vec.insert(0, val_to_put);
+                            set_stack_from_vec(&mut guard.env, vec);
+                            (Ok(depth), Some(pre_stack))
+                        }
+                        Err(msg) => (Err(msg), None),
+                    }
+                }
+            }
+        };
+
+        match prep_outcome {
+            Err(msg) => {
+                let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                }
+            }
+            Ok(_) => {
+                let pending_edges = {
+                    let guard = self.inner.lock().unwrap();
+                    let stack_vec = stack_to_vec(&guard.env);
+                    match (stack_vec.first(), stack_vec.get(1)) {
+                        (Some(v), Some(Item::StreamIn(_))) => extract_relation_edges_from_item(v),
+                        _ => Vec::new(),
+                    }
+                };
+                let outcome = self.eval_kcats("workspace".to_string(), "📮".to_string());
+                if !outcome.ok {
+                    if let Some(pre_stack) = pre_stack_opt {
+                        let depth = {
+                            let mut guard = self.inner.lock().unwrap();
+                            guard.env.stack = pre_stack;
+                            guard.env.stack.len() as u32
+                        };
+                        self.host.on_event(NodeEvent::StackChanged { depth });
+                        return EvalOutcome {
+                            ok: false,
+                            error_message: outcome.error_message,
+                            stack_depth: depth,
+                        };
+                    }
+                } else if !pending_edges.is_empty() {
+                    let target_pipe = self.inner.lock().unwrap().env.stack.front().cloned();
+                    if let Some(Item::StreamIn(pipe)) = target_pipe {
+                        block_on_tokio(async move {
+                            for edge in pending_edges {
+                                let _ = pipe.put(edge).into_future().await;
+                            }
+                        });
+                    }
+                }
+                outcome
+            }
+        }
+    }
+
+    pub fn pay_invoice(&self, weave_id: String, invoice_id: String) -> bool {
+        let mut bolt11_uri = String::new();
+        {
+            let mut guard = self.inner.lock().unwrap();
+            if ensure_weave_writable_by_active(&guard, &guard.active_root_address, &weave_id).is_err() {
+                return false;
+            }
+            guard.next_msg_seq += 1;
+            let rcpt_id = format!("m_{}", guard.next_msg_seq);
+            let addr = guard.shipping_address.clone();
+
+            let Some(weave) = guard.weaves.get_mut(&weave_id) else {
+                return false;
+            };
+            for rec in weave.items.iter_mut() {
+                if let Some((updated_item, uri)) = mark_invoice_paid_if_matching(&rec.item, &invoice_id) {
+                    rec.item = updated_item;
+                    if !uri.is_empty() {
+                        bolt11_uri = uri;
+                    }
+                } else if let Some(msg_entries) = extract_assoc_entries(&rec.item) {
+                    let is_msg = msg_entries
+                        .get("type")
+                        .and_then(item_as_str)
+                        .map(|t| t.eq_ignore_ascii_case("message") || t.eq_ignore_ascii_case("chatmessage"))
+                        .unwrap_or(false);
+                    if is_msg {
+                        if let Some(inner) = msg_entries.get("content") {
+                            if let Some((updated_inner, uri)) =
+                                mark_invoice_paid_if_matching(inner, &invoice_id)
+                            {
+                                let mut rebuilt: Vec<(assoc::KeyItem, Item)> = msg_entries
+                                    .iter()
+                                    .filter(|(k, _)| k.as_str() != "content")
+                                    .filter_map(|(k, v)| {
+                                        assoc::KeyItem::try_derive(k.as_str())
+                                            .ok()
+                                            .map(|ki| (ki, v.clone()))
+                                    })
+                                    .collect();
+                                rebuilt.push((fit!("content"), updated_inner));
+                                rec.item = assoc::Association::derive_iter(rebuilt).fit();
+                                if !uri.is_empty() {
+                                    bolt11_uri = uri;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let sender_id = weave.summary.weave_id.clone();
+            let sender_name = weave.summary.title.clone();
+            let rcpt_ts = now_epoch_ms();
+            weave.items.push(WeaveRecord {
+                id: rcpt_id,
+                sent_at: rcpt_ts,
+                item: make_message_item(
+                    &sender_id,
+                    &sender_name,
+                    rcpt_ts,
+                    format!("Payment confirmed! Order #{invoice_id} shipping to {addr}.").fit(),
+                ),
+            });
+            guard.history.push(HistoryEntry {
+                action_label: format!("Paid invoice {invoice_id}"),
+                kcats_source: format!("\"{invoice_id}\" pay"),
+            });
+        }
+
+        if !bolt11_uri.is_empty() {
+            let _ = self.host.launch_payment_uri(bolt11_uri);
+        }
+        self.host
+            .on_event(NodeEvent::WeaveUpdated { weave_id });
+        true
+    }
+
+    pub fn onboarding_status(&self) -> OnboardingStatus {
+        let guard = self.inner.lock().unwrap();
+        build_onboarding_status_snapshot(&guard)
+    }
+
+    pub fn record_user_entropy(&self, event_bytes: Vec<u8>, timestamp_nanos: u64) -> OnboardingStatus {
+        let mut guard = self.inner.lock().unwrap();
+        guard
+            .entropy_collector
+            .record_event(&event_bytes, timestamp_nanos);
+        build_onboarding_status_snapshot(&guard)
+    }
+
+    pub fn suggest_mnemonic_words(&self, prefix: String, limit: u32) -> Vec<String> {
+        seed::suggest_bip39_words(&prefix, limit as usize)
+    }
+
+    pub fn generate_onboarding_seed(&self) -> EvalOutcome {
+        let host_ent = self.host.os_entropy(32);
+        let depth = {
+            let mut guard = self.inner.lock().unwrap();
+            let d = guard.env.stack.len() as u32;
+            let ent128 = match seed::extract_bip39_entropy_128(
+                &host_ent,
+                &guard.entropy_collector,
+                true,
+                &guard.device_name,
+            ) {
+                Ok(e) => e,
+                Err(msg) => {
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(msg),
+                        stack_depth: d,
+                    };
+                }
+            };
+            let quiz_rng = match seed::os_csprng_32() {
+                Ok(r) => r,
+                Err(msg) => {
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(msg),
+                        stack_depth: d,
+                    };
+                }
+            };
+            let idx_a = (quiz_rng[0] as u32) % 12;
+            let mut idx_b = (quiz_rng[1] as u32) % 11;
+            if idx_b >= idx_a {
+                idx_b += 1;
+            }
+            let (quiz_index_a, quiz_index_b) = if idx_a < idx_b {
+                (idx_a, idx_b)
+            } else {
+                (idx_b, idx_a)
+            };
+
+            let words = seed::entropy_to_mnemonic_12(&*ent128);
+            let bip39_seed = seed::mnemonic_to_bip39_seed(&words, "");
+            let master_seed = seed::master_seed_from_bip39(&*bip39_seed);
+            guard.onboarding = OnboardingInternalStage::AwaitingBackup(Box::new(
+                EphemeralOnboardingSeed {
+                    words: (*words).clone(),
+                    master_seed: *master_seed,
+                    quiz_index_a,
+                    quiz_index_b,
+                },
+            ));
+            guard.entropy_collector.reset();
+            d
+        };
+        self.host.on_event(NodeEvent::OnboardingChanged);
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn confirm_seed_backup(&self, word_a: String, word_b: String) -> EvalOutcome {
+        let (master_seed, depth) = {
+            let mut guard = self.inner.lock().unwrap();
+            let d = guard.env.stack.len() as u32;
+            let OnboardingInternalStage::AwaitingBackup(ref eph) = guard.onboarding else {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some("No pending seed backup to confirm.".to_string()),
+                    stack_depth: d,
+                };
+            };
+            let exp_a = &eph.words[eph.quiz_index_a as usize];
+            let exp_b = &eph.words[eph.quiz_index_b as usize];
+            if !word_a.trim().eq_ignore_ascii_case(exp_a)
+                || !word_b.trim().eq_ignore_ascii_case(exp_b)
+            {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(format!(
+                        "Word #{} or Word #{} didn't match — go back to view your 12 words, or confirm below if you accept starting over.",
+                        eph.quiz_index_a + 1,
+                        eph.quiz_index_b + 1
+                    )),
+                    stack_depth: d,
+                };
+            }
+            let ms = Zeroizing::new(eph.master_seed);
+            // Immediately zeroize and drop EphemeralOnboardingSeed (`words` + `master_seed`)
+            guard.onboarding = OnboardingInternalStage::Unprovisioned;
+            (ms, d)
+        };
+
+        self.finalize_pending_seed_backup(master_seed, depth)
+    }
+
+    pub fn skip_seed_backup_accepting_risk(&self) -> EvalOutcome {
+        let (master_seed, depth) = {
+            let mut guard = self.inner.lock().unwrap();
+            let d = guard.env.stack.len() as u32;
+            let OnboardingInternalStage::AwaitingBackup(ref eph) = guard.onboarding else {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some("No pending seed backup to skip.".to_string()),
+                    stack_depth: d,
+                };
+            };
+            let ms = Zeroizing::new(eph.master_seed);
+            // Immediately zeroize and drop EphemeralOnboardingSeed (`words` + `master_seed`)
+            guard.onboarding = OnboardingInternalStage::Unprovisioned;
+            (ms, d)
+        };
+
+        self.finalize_pending_seed_backup(master_seed, depth)
+    }
+
+    pub fn restore_from_mnemonic(&self, phrase: String, passphrase: String) -> EvalOutcome {
+        let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+        let (words, _ent) = match seed::validate_and_decode_mnemonic_12(&phrase) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                };
+            }
+        };
+        let bip39_seed = seed::mnemonic_to_bip39_seed(&words, &passphrase);
+        let master_seed = seed::master_seed_from_bip39(&*bip39_seed);
+        // Restoring an existing 12-word phrase marks `profile_completed = true` and `publish_default_if_empty = false`
+        // so the restored device never writes a competing genesis chunk that could fork an existing `root` stream
+        // before connecting to a relay!
+        let mut drawer = match provision_drawer_from_master_seed(&*master_seed, None, true) {
+            Ok(dr) => dr,
+            Err(msg) => {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                };
+            }
+        };
+
+        let peer_assoc = self.inner.lock().unwrap().peer_assoc.clone();
+        let r_spec = assoc::Association::derive_iter([
+            (fit!("id"), drawer.root_address.clone().fit()),
+            (fit!("root-id"), drawer.root_id_bytes.to_vec().fit()),
+            (fit!("script-hash"), drawer.root_id_bytes.to_vec().fit()),
+            (fit!("kind"), fit!("root")),
+            (fit!("encrypted"), false.fit()),
+            (fit!("timeout-ms"), Item::Int(1500)),
+            (fit!("min-tree-size"), Item::Int(1)),
+            (fit!("share"), true.fit()),
+        ])
+        .fit();
+        let _ = block_on_tokio(kcats_p2p::stream_sync(peer_assoc.clone(), r_spec).into_future());
+
+        // Best-effort sync of DHT device manifest + `"personas"` role streams to recover cold & drawer personas.
+        let anchor_rec_init = drawer.normalized_personas()[0].clone();
+        let anchor_keys_init = NodeKeys::from_drawer_and_persona(
+            &drawer,
+            &anchor_rec_init,
+            &anchor_rec_init,
+            false,
+        );
+        let (dht_key, aead_key) = device_manifest_dht_keys(&anchor_keys_init.vault_master_secret);
+        let remote_slots = block_on_tokio(dht_get_bytes_async(&peer_assoc, &dht_key))
+            .and_then(|ct| {
+                graph_store::aead_open(&aead_key, &[], b"subverse-device-manifest-v1", &ct).ok()
+            })
+            .and_then(|pt| serde_json::from_slice::<DhtSlotListV1>(&pt).ok())
+            .map(|p| sanitize_slot_list(p.slots))
+            .unwrap_or_default();
+        for slot in &remote_slots {
+            if !drawer.known_device_slots.contains(slot) {
+                drawer.known_device_slots.push(slot.clone());
+            }
+            let pcap = anchor_keys_init.derive_role_read_cap_for_slot("personas", slot);
+            let _ = register_read_cap_in_store(&self.db_path, &pcap);
+            let _ = block_on_tokio(
+                kcats_p2p::stream_sync(peer_assoc.clone(), pcap.to_watch_spec(0, true)).into_future(),
+            );
+            let (p_items, _) = read_stream_with_frontier(&self.db_path, &pcap.stream_id);
+            for p_item in &p_items {
+                let Some(e) = extract_assoc_entries(p_item) else {
+                    continue;
+                };
+                if e.get("type").and_then(item_as_str).as_deref() != Some("VaultPersona") {
+                    continue;
+                }
+                let Some(parsed) = parse_vault_persona_entry(&e) else {
+                    continue;
+                };
+                if parsed.index == 0
+                    || drawer
+                        .personas
+                        .iter()
+                        .any(|p| p.root_address == parsed.root_address)
+                {
+                    continue;
+                }
+                let eff_label = if !parsed.label.trim().is_empty() {
+                    parsed.label.clone()
+                } else if parsed.is_anonymous {
+                    format!("Anon #{}", parsed.index)
+                } else {
+                    format!("Persona #{}", parsed.index)
+                };
+                let rec_res = if parsed.cold_derived {
+                    reconstruct_cold_persona_record(
+                        &*master_seed,
+                        &drawer.persona_drawer_secret,
+                        &drawer.device_slot_hex,
+                        parsed.index,
+                        parsed.is_anonymous,
+                        eff_label,
+                        parsed.avatar_glyph.clone(),
+                    )
+                } else {
+                    mint_drawer_persona_record(
+                        &drawer.persona_drawer_secret,
+                        &drawer.device_slot_hex,
+                        parsed.index,
+                        parsed.is_anonymous,
+                        eff_label,
+                        parsed.avatar_glyph.clone(),
+                    )
+                };
+                if let Ok(mut nr) = rec_res {
+                    if nr.root_address == parsed.root_address {
+                        nr.root_published = parsed.root_published;
+                        if nr.root_published {
+                            let psync = assoc::Association::derive_iter([
+                                (fit!("id"), nr.root_address.clone().fit()),
+                                (fit!("root-id"), nr.root_id_bytes.to_vec().fit()),
+                                (fit!("script-hash"), nr.root_id_bytes.to_vec().fit()),
+                                (fit!("kind"), fit!("root")),
+                                (fit!("encrypted"), false.fit()),
+                                (fit!("timeout-ms"), Item::Int(800)),
+                                (fit!("min-tree-size"), Item::Int(1)),
+                                (fit!("share"), true.fit()),
+                            ])
+                            .fit();
+                            let _ = block_on_tokio(
+                                kcats_p2p::stream_sync(peer_assoc.clone(), psync).into_future(),
+                            );
+                        }
+                        drawer.personas.push(nr);
+                    }
+                }
+            }
+        }
+        drawer.sync_legacy_fields_from_active();
+        drop(master_seed);
+
+        if let Err(msg) = save_drawer_state(&self.host, &drawer) {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some(msg),
+                stack_depth: depth,
+            };
+        }
+
+        self.activate_provisioned_drawer(&drawer, false, false);
+        {
+            let mut rec_writes = Vec::new();
+            let pa = {
+                let mut g = self.inner.lock().unwrap();
+                let anchor_k = g
+                    .personas_order
+                    .first()
+                    .and_then(|r| g.personas_keys.get(r).cloned())
+                    .unwrap_or_else(|| self.keys_snapshot());
+                maybe_queue_own_vault_device_write(&anchor_k, &mut g, &mut rec_writes);
+                g.peer_assoc.clone()
+            };
+            flush_pending_writes_sync(&pa, rec_writes);
+        }
+        self.host.on_event(NodeEvent::OnboardingChanged);
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn parse_vcard_for_profile(&self, vcf_text: String) -> ParsedProfileDraft {
+        intro::build_profile_draft_from_vcard(&vcf_text)
+    }
+
+    pub fn complete_profile_setup(
+        &self,
+        display_name: String,
+        bio: String,
+        checked_fields: Vec<ProfileFieldItem>,
+        avatar: Option<AvatarUpload>,
+        private_shipping_address: Option<String>,
+    ) -> EvalOutcome {
+        let clean_name = display_name.trim().to_string();
+        let clean_bio = bio.trim().to_string();
+        let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+        if clean_name.is_empty() {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("Display Name cannot be empty.".to_string()),
+                stack_depth: depth,
+            };
+        }
+        let keys = self.keys_snapshot();
+        if !keys.provisioned {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("Identity keys have not been provisioned yet.".to_string()),
+                stack_depth: depth,
+            };
+        }
+        let peer_assoc = self.inner.lock().unwrap().peer_assoc.clone();
+        let Some(bundle_item) = serialize::parse(keys.deleg_bundle_edn.clone())
+            .ok()
+            .and_then(|mut l| l.pop_front())
+        else {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("Corrupt delegation bundle in keystore.".to_string()),
+                stack_depth: depth,
+            };
+        };
+
+        let root_stream = match block_on_tokio(
+            kcats_p2p::root_create(peer_assoc.clone(), bundle_item.clone()).into_future(),
+        ) {
+            Ok(Item::StreamIn(rs)) => rs,
+            other => {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(format!("Failed opening public root stream: {other:?}")),
+                    stack_depth: depth,
+                };
+            }
+        };
+
+        let mut avatar_sid_opt: Option<String> = None;
+        let mut avatar_bytes_opt: Option<Vec<u8>> = None;
+        if let Some(av) = avatar.filter(|a| !a.bytes.is_empty()) {
+            let sha_hex = hex::encode(Sha256::digest(&av.bytes));
+            let short_sha = &sha_hex[..12];
+            let blob_rec = assoc::Association::derive_iter([
+                (fit!("type"), fit!("Blob")),
+                (fit!("id"), format!("blob_{short_sha}").fit()),
+                (fit!("sha256"), sha_hex.clone().fit()),
+                (fit!("mime_type"), av.mime_type.clone().fit()),
+                (fit!("byte_size"), Item::Int(av.bytes.len() as i64)),
+                (fit!("data"), av.bytes.clone().fit()),
+            ])
+            .fit();
+            let img_rec = assoc::Association::derive_iter([
+                (fit!("type"), fit!("Image")),
+                (fit!("id"), format!("image_{short_sha}").fit()),
+                (fit!("name"), av.file_name.clone().fit()),
+                (fit!("filename"), av.file_name.clone().fit()),
+                (fit!("caption"), format!("{clean_name} avatar").fit()),
+                (fit!("width"), Item::Int(av.width as i64)),
+                (fit!("height"), Item::Int(av.height as i64)),
+                (fit!("byte_size"), Item::Int(av.bytes.len() as i64)),
+                (fit!("sha256"), sha_hex.fit()),
+                (fit!("author"), clean_name.clone().fit()),
+                (fit!("reshare?"), true.fit()),
+            ])
+            .fit();
+            match create_populated_public_script_stream(&peer_assoc, &keys, &[blob_rec, img_rec]) {
+                Ok((av_sid, _)) => {
+                    avatar_sid_opt = Some(av_sid);
+                    avatar_bytes_opt = Some(av.bytes);
+                }
+                Err(msg) => {
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(msg),
+                        stack_depth: depth,
+                    };
+                }
+            }
+        }
+
+        // Write genesis identity + persona DH + initial delegation ONLY once when root_address is empty!
+        if keys.was_fresh_seed && stream_tree_size_in_store(&self.db_path, &keys.root_address) == 0 {
+            let genesis_ident: Item = assoc::Association::derive_iter([
+                (fit!("type"), fit!("SubverseIdentity")),
+                (fit!("id"), format!("subverse_{}", keys.root_address).fit()),
+                (fit!("name"), clean_name.clone().fit()),
+                (fit!("display_name"), clean_name.clone().fit()),
+                (fit!("address"), keys.root_address.clone().fit()),
+                (fit!("status"), fit!("active")),
+                (fit!("updated_at_ms"), Item::Int(0)),
+                (fit!("public_profile_stream"), keys.root_address.clone().fit()),
+            ])
+            .fit();
+            let _ = block_on_tokio(root_stream.put(genesis_ident).into_future());
+            let dh_pub_item: Item = assoc::Association::derive_iter([
+                (fit!("type"), fit!("dh-key")),
+                (fit!("public"), keys.dh_public.to_vec().fit()),
+                (fit!("label"), fit!("dh-x25519")),
+            ])
+            .fit();
+            let _ = block_on_tokio(
+                kcats_p2p::root_assign(Item::StreamIn(root_stream.clone()), dh_pub_item)
+                    .into_future(),
+            );
+        }
+
+        // Mutable profile edits go into THIS device's own unencrypted public script-signed `profile(slot)` stream
+        // so editing profile offline on multiple devices NEVER forks `root_address`!
+        let profile_sid = derive_profile_stream_id_for_slot(&keys.root_id_bytes, &keys.device_slot_hex);
+        let lock_item = serialize::parse(keys.deleg_lock_edn.clone())
+            .ok()
+            .and_then(|mut l| l.pop_front())
+            .ok_or_else(|| "missing deleg_lock_edn".to_string());
+        let signer_item = serialize::parse(keys.deleg_signer_edn.clone())
+            .ok()
+            .and_then(|mut l| l.pop_front())
+            .ok_or_else(|| "missing deleg_signer_edn".to_string());
+        let profile_stream = match (lock_item, signer_item) {
+            (Ok(l), Ok(s)) => {
+                let p_opts = assoc::Association::derive_iter([
+                    (fit!("id"), profile_sid.clone().fit()),
+                    (fit!("encrypted"), false.fit()),
+                    (fit!("share"), true.fit()),
+                    (fit!("provide"), true.fit()),
+                    (fit!("lock"), l),
+                    (fit!("signer"), s),
+                    (fit!("script-hash"), keys.root_id_bytes.to_vec().fit()),
+                    (fit!("root-id"), keys.root_id_bytes.to_vec().fit()),
+                ])
+                .fit();
+                match block_on_tokio(kcats_p2p::stream_open(peer_assoc.clone(), p_opts).into_future()) {
+                    Ok(Item::StreamIn(ps)) => ps,
+                    other => {
+                        return EvalOutcome {
+                            ok: false,
+                            error_message: Some(format!("Failed opening public profile stream: {other:?}")),
+                            stack_depth: depth,
+                        };
+                    }
+                }
+            }
+            _ => root_stream.clone(),
+        };
+
+        let updated_ts = now_epoch_ms();
+        let mut ident_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("type"), fit!("SubverseIdentity")),
+            (fit!("id"), format!("subverse_{}", keys.root_address).fit()),
+            (fit!("name"), clean_name.clone().fit()),
+            (fit!("display_name"), clean_name.clone().fit()),
+            (fit!("address"), keys.root_address.clone().fit()),
+            (fit!("status"), fit!("active")),
+            (fit!("updated_at_ms"), Item::Int(updated_ts)),
+            (fit!("device_slot"), keys.device_slot_hex.clone().fit()),
+            (fit!("public_profile_stream"), profile_sid.fit()),
+        ];
+        if !clean_bio.is_empty() {
+            ident_pairs.push((fit!("bio"), clean_bio.clone().fit()));
+        }
+        if let Some(ref av_sid) = avatar_sid_opt {
+            ident_pairs.push((fit!("avatar_stream"), av_sid.clone().fit()));
+        }
+        let ident_item = assoc::Association::derive_iter(ident_pairs).fit();
+        if let Err(e) = block_on_tokio(profile_stream.put(ident_item).into_future()) {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some(format!("Failed writing SubverseIdentity: {e:?}")),
+                stack_depth: depth,
+            };
+        }
+
+        let vcf_text = intro::checked_fields_to_vcard(&clean_name, &clean_bio, &checked_fields);
+        let parsed_vcf = vcard::parse_vcard_to_graph(&vcf_text);
+        for ev in &parsed_vcf.all_graph_events {
+            let _ = block_on_tokio(profile_stream.put(ev.clone()).into_future());
+        }
+        if let Some(first_person) = parsed_vcf.primary_persons.first() {
+            if let Some(pe) = extract_assoc_entries(first_person) {
+                if let Some(pid) = pe.get("id").and_then(item_as_str) {
+                    let link_edge = assoc::Association::derive_iter([
+                        (fit!("source_id"), pid.fit()),
+                        (fit!("relation"), fit!("identifies_as")),
+                        (
+                            fit!("target_id"),
+                            format!("subverse_{}", keys.root_address).fit(),
+                        ),
+                    ])
+                    .fit();
+                    let _ = block_on_tokio(profile_stream.put(link_edge).into_future());
+                }
+            }
+        }
+        let self_arc = {
+            let g = self.inner.lock().unwrap();
+            g.self_ref.as_ref().and_then(Weak::upgrade)
+        };
+        if let Some(node_arc) = self_arc {
+            block_on_tokio(sync_profile_slots_async(&node_arc));
+        }
+
+        let mut vault_writes = Vec::new();
+        let mut battery_pumps = Vec::new();
+        let mut battery_wids = Vec::new();
+        let mut updated_rec_opt = None;
+        let self_arc_for_pumps = {
+            let mut guard = self.inner.lock().unwrap();
+            let (initials, handle) = compute_initials_and_handle(&clean_name);
+            let new_pub = PublicIdentity {
+                address: keys.root_address.clone(),
+                display_name: clean_name.clone(),
+                handle,
+                initials,
+                bio: clean_bio,
+                avatar_bytes: avatar_bytes_opt.or_else(|| guard.public_identity.avatar_bytes.take()),
+            };
+            guard.public_identity = new_pub.clone();
+            guard
+                .persona_profiles
+                .insert(keys.root_address.clone(), new_pub);
+            if let Some(rec) = guard.persona_records.get_mut(&keys.root_address) {
+                rec.label = clean_name.clone();
+                rec.root_published = true;
+                updated_rec_opt = Some(rec.clone());
+            }
+            if let Some(pk) = guard.personas_keys.get_mut(&keys.root_address) {
+                pk.root_published = true;
+            }
+            guard.onboarding = OnboardingInternalStage::Ready;
+
+            queue_role_write(
+                &keys,
+                &mut guard,
+                "contacts",
+                build_trusted_identity_node_item(&keys.root_address, &clean_name),
+                &mut vault_writes,
+            );
+            if let Some(ref updated_rec) = updated_rec_opt {
+                queue_role_write(
+                    &keys,
+                    &mut guard,
+                    "personas",
+                    build_vault_persona_item(updated_rec, now_epoch_ms()),
+                    &mut vault_writes,
+                );
+            }
+
+            let had_ship = if let Some(ship) = private_shipping_address
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                guard.shipping_address = ship;
+                true
+            } else {
+                false
+            };
+            let prev_seeded_len = guard.seeded_batteries.len();
+            if guard.auto_seed_batteries {
+                seed_default_batteries_locked(
+                    &self.db_path,
+                    &keys,
+                    &mut guard,
+                    &mut vault_writes,
+                    &mut battery_pumps,
+                    &mut battery_wids,
+                );
+            }
+            if had_ship && guard.seeded_batteries.len() == prev_seeded_len {
+                let s_item = build_settings_item(
+                    &guard.shipping_address,
+                    &guard.saved_relays,
+                    &guard.seeded_batteries,
+                );
+                queue_role_write(&keys, &mut guard, "settings", s_item, &mut vault_writes);
+            }
+            maybe_queue_own_vault_device_write(&keys, &mut guard, &mut vault_writes);
+            if let Some(ref mut dr) = guard.drawer_state {
+                dr.profile_completed = true;
+                if let Some(dp) = dr
+                    .personas
+                    .iter_mut()
+                    .find(|p| p.root_address == keys.root_address)
+                {
+                    dp.label = clean_name.clone();
+                    dp.root_published = true;
+                }
+                dr.sync_legacy_fields_from_active();
+            }
+            guard.self_ref.as_ref().and_then(Weak::upgrade)
+        };
+        flush_pending_writes_sync(&peer_assoc, vault_writes);
+        if let Some(node_arc) = self_arc_for_pumps {
+            for (wid, rx) in battery_pumps {
+                spawn_weave_display_pump(Arc::downgrade(&node_arc), wid, rx);
+            }
+        }
+
+        if let Some((mut drawer, _)) = load_or_migrate_drawer_state(&self.host) {
+            drawer.profile_completed = true;
+            if let Some(dp) = drawer
+                .personas
+                .iter_mut()
+                .find(|p| p.root_address == keys.root_address)
+            {
+                dp.label = clean_name.clone();
+                dp.root_published = true;
+            }
+            drawer.sync_legacy_fields_from_active();
+            let _ = save_drawer_state(&self.host, &drawer);
+        }
+
+        for wid in battery_wids {
+            self.host
+                .on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+        }
+        self.host.on_event(NodeEvent::OnboardingChanged);
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn qr_intro_status(&self) -> QrIntroStage {
+        self.inner.lock().unwrap().qr_session.stage.clone()
+    }
+
+    pub fn cancel_qr_introduction(&self) {
+        {
+            let mut guard = self.inner.lock().unwrap();
+            if let Some(ah) = guard.qr_session.watcher_abort.take() {
+                ah.abort();
+            }
+            if let Some(mut sk) = guard.qr_session.secret_k.take() {
+                sk.zeroize();
+            }
+            guard.qr_session = ActiveQrSession::default();
+        }
+        self.host.on_event(NodeEvent::QrIntroChanged);
+    }
+
+    pub fn start_qr_introduction(&self) -> QrIntroStage {
+        let keys = self.keys_snapshot();
+        if !keys.provisioned {
+            return QrIntroStage::Failed {
+                message: "Complete Getting Started key setup before introducing contacts."
+                    .to_string(),
+            };
+        }
+        if let Err(msg) = self.ensure_persona_root_published(&keys.root_address) {
+            return QrIntroStage::Failed { message: msg };
+        }
+        self.start_qr_introduction_with_keys(&keys)
+    }
+
+    pub fn submit_scanned_qr(&self, qr_payload: String) -> EvalOutcome {
+        let keys = self.keys_snapshot();
+        let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+        if !keys.provisioned {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some(
+                    "Complete Getting Started key setup before scanning an introduction QR."
+                        .to_string(),
+                ),
+                stack_depth: depth,
+            };
+        }
+        if let Err(msg) = self.ensure_persona_root_published(&keys.root_address) {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some(msg),
+                stack_depth: depth,
+            };
+        }
+        self.submit_scanned_qr_with_keys(qr_payload, &keys)
+    }
+
+    pub fn confirm_qr_introduction(
+        &self,
+        session_id: String,
+        local_name: String,
+        intro_policy: IntroPolicy,
+    ) -> EvalOutcome {
+        let acting_root_opt = {
+            let guard = self.inner.lock().unwrap();
+            guard.qr_session.acting_root.clone()
+        };
+        if let Some(ref ar) = acting_root_opt {
+            if let Err(msg) = self.ensure_persona_root_published(ar) {
+                let d = self.inner.lock().unwrap().env.stack.len() as u32;
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: d,
+                };
+            }
+        }
+        let keys = self.keys_snapshot();
+        let mut writes = Vec::new();
+        let mut watchers = Vec::new();
+        let (peer_assoc, peer_addr, weave_id, acting_root_used, self_weak, depth) = {
+            let mut guard = self.inner.lock().unwrap();
+            let d = guard.env.stack.len() as u32;
+            if guard.qr_session.session_id != session_id
+                || !matches!(guard.qr_session.stage, QrIntroStage::Confirming { .. })
+            {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some("No matching QR introduction awaiting confirmation.".to_string()),
+                    stack_depth: d,
+                };
+            }
+            let Some(peer_addr) = guard.qr_session.peer_address.clone() else {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some("Missing peer address in QR session.".to_string()),
+                    stack_depth: d,
+                };
+            };
+            let Some(peer_dh) = guard.qr_session.peer_dh_pub else {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some("Missing peer DH key in QR session.".to_string()),
+                    stack_depth: d,
+                };
+            };
+            let eff_name = if local_name.trim().is_empty() {
+                guard
+                    .qr_session
+                    .peer_display_name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("Peer {}", &peer_addr[..8.min(peer_addr.len())]))
+            } else {
+                local_name.trim().to_string()
+            };
+
+            let peer_slot = guard.qr_session.peer_device_slot.clone();
+            let peer_slots: Vec<String> = peer_slot.into_iter().collect();
+            let acting_keys = guard
+                .qr_session
+                .acting_root
+                .as_deref()
+                .and_then(|r| guard.personas_keys.get(r).cloned())
+                .unwrap_or_else(|| keys.clone());
+
+            let wid = commit_trusted_introduction_locked(
+                &self.db_path,
+                &acting_keys,
+                &mut guard,
+                &acting_keys.root_address,
+                &peer_addr,
+                &peer_dh,
+                &peer_slots,
+                &eff_name,
+                "self",
+                intro_policy,
+                &mut writes,
+                &mut watchers,
+            );
+
+            guard.qr_session.stage = QrIntroStage::Completed {
+                peer_address: peer_addr.clone(),
+                weave_id: wid.clone(),
+            };
+            (
+                guard.peer_assoc.clone(),
+                peer_addr,
+                wid,
+                acting_keys.root_address,
+                guard.self_ref.clone(),
+                d,
+            )
+        };
+        if self.inner.lock().unwrap().active_root_address != acting_root_used {
+            let _ = self.switch_active_persona_internal(&acting_root_used);
+        }
+
+        flush_pending_writes_sync(&peer_assoc, writes);
+        if let Some(node_arc) = self_weak.and_then(|w| w.upgrade()) {
+            spawn_weave_input_watchers(&node_arc, watchers);
+            spawn_weave_local_input_pumps(&node_arc);
+            spawn_public_profile_watcher(&node_arc, &peer_addr);
+            node_arc.wake_mesh_worker();
+            let node_poll = Arc::clone(&node_arc);
+            TOKIO_RT.spawn(async move {
+                poll_peer_dm_slots_async(&node_poll).await;
+            });
+        }
+        self.host.on_event(NodeEvent::QrIntroChanged);
+        self.host
+            .on_event(NodeEvent::WeaveUpdated { weave_id });
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn pending_introductions(&self) -> Vec<PendingIntroView> {
+        self.inner
+            .lock()
+            .unwrap()
+            .pending_intros
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn accept_introduction(
+        &self,
+        invite_id: String,
+        local_name: String,
+        intro_policy: IntroPolicy,
+    ) -> EvalOutcome {
+        let keys = self.keys_snapshot();
+        let mut writes = Vec::new();
+        let mut watchers = Vec::new();
+        let (peer_assoc, subject_addr, new_wid, introducer_wid_opt, self_weak, depth) = {
+            let mut guard = self.inner.lock().unwrap();
+            let d = guard.env.stack.len() as u32;
+            let Some(view) = guard.pending_intros.remove(&invite_id) else {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some("Introduction invite not found or already handled.".to_string()),
+                    stack_depth: d,
+                };
+            };
+            let Some(subject_dh) = guard.pending_intro_dh.remove(&invite_id) else {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some("Missing subject encryption key for introduction.".to_string()),
+                    stack_depth: d,
+                };
+            };
+            let subject_slots = guard
+                .pending_intro_slots
+                .remove(&invite_id)
+                .unwrap_or_default();
+            guard
+                .intro_statuses
+                .insert(invite_id.clone(), "accepted".to_string());
+            let owner_keys = guard
+                .weaves
+                .get(&view.introducer_weave_id)
+                .and_then(|w| w.owner_root.as_deref())
+                .and_then(|r| guard.personas_keys.get(r).cloned())
+                .unwrap_or_else(|| keys.clone());
+            queue_role_write(
+                &owner_keys,
+                &mut guard,
+                "contacts",
+                build_intro_decision_item(&invite_id, "accepted"),
+                &mut writes,
+            );
+
+            let eff_name = if local_name.trim().is_empty() {
+                view.subject_display_name.clone()
+            } else {
+                local_name.trim().to_string()
+            };
+
+            let wid = commit_trusted_introduction_locked(
+                &self.db_path,
+                &owner_keys,
+                &mut guard,
+                &view.introducer_address,
+                &view.subject_address,
+                &subject_dh,
+                &subject_slots,
+                &eff_name,
+                "brokered",
+                intro_policy,
+                &mut writes,
+                &mut watchers,
+            );
+            let intro_wid = find_peer_weave_id(
+                &guard.weaves,
+                &view.introducer_address,
+                &owner_keys.root_address,
+            )
+            .unwrap_or_else(|| {
+                peer_weave_id_for_persona(
+                    owner_keys.persona_index,
+                    &owner_keys.root_address,
+                    &view.introducer_address,
+                )
+            });
+            let intro_wid_opt = guard.weaves.contains_key(&intro_wid).then_some(intro_wid);
+            (
+                guard.peer_assoc.clone(),
+                view.subject_address,
+                wid,
+                intro_wid_opt,
+                guard.self_ref.clone(),
+                d,
+            )
+        };
+
+        flush_pending_writes_sync(&peer_assoc, writes);
+        if let Some(node_arc) = self_weak.and_then(|w| w.upgrade()) {
+            spawn_weave_input_watchers(&node_arc, watchers);
+            spawn_weave_local_input_pumps(&node_arc);
+            spawn_public_profile_watcher(&node_arc, &subject_addr);
+            node_arc.wake_mesh_worker();
+            let node_poll = Arc::clone(&node_arc);
+            TOKIO_RT.spawn(async move {
+                poll_peer_dm_slots_async(&node_poll).await;
+            });
+        }
+        if let Some(iwid) = introducer_wid_opt {
+            self.host.on_event(NodeEvent::WeaveUpdated { weave_id: iwid });
+        }
+        self.host
+            .on_event(NodeEvent::WeaveUpdated { weave_id: new_wid });
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn ignore_introduction(&self, invite_id: String) -> EvalOutcome {
+        let keys = self.keys_snapshot();
+        let mut writes = Vec::new();
+        let (peer_assoc, touched_wid, depth) = {
+            let mut guard = self.inner.lock().unwrap();
+            let d = guard.env.stack.len() as u32;
+            let view_opt = guard.pending_intros.remove(&invite_id);
+            guard.pending_intro_dh.remove(&invite_id);
+            guard
+                .intro_statuses
+                .insert(invite_id.clone(), "ignored".to_string());
+            let owner_keys = view_opt
+                .as_ref()
+                .and_then(|v| guard.weaves.get(&v.introducer_weave_id))
+                .and_then(|w| w.owner_root.as_deref())
+                .and_then(|r| guard.personas_keys.get(r).cloned())
+                .unwrap_or_else(|| keys.clone());
+            if owner_keys.provisioned {
+                queue_role_write(
+                    &owner_keys,
+                    &mut guard,
+                    "contacts",
+                    build_intro_decision_item(&invite_id, "ignored"),
+                    &mut writes,
+                );
+            }
+            let twid = view_opt.and_then(|v| {
+                let wid = find_peer_weave_id(
+                    &guard.weaves,
+                    &v.introducer_address,
+                    &owner_keys.root_address,
+                )
+                .unwrap_or_else(|| {
+                    peer_weave_id_for_persona(
+                        owner_keys.persona_index,
+                        &owner_keys.root_address,
+                        &v.introducer_address,
+                    )
+                });
+                if let Some(w) = guard.weaves.get_mut(&wid) {
+                    w.items.retain(|rec| {
+                        extract_assoc_entries(&rec.item)
+                            .and_then(|me| me.get("content").cloned())
+                            .and_then(|c| extract_assoc_entries(&c))
+                            .and_then(|ie| ie.get("id").or_else(|| ie.get("invite_id")).and_then(item_as_str))
+                            .as_deref()
+                            != Some(invite_id.as_str())
+                    });
+                    Some(wid)
+                } else {
+                    None
+                }
+            });
+            (guard.peer_assoc.clone(), twid, d)
+        };
+        flush_pending_writes_sync(&peer_assoc, writes);
+        if let Some(wid) = touched_wid {
+            self.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+        }
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn contact_provenance(&self, peer_address: String) -> Option<ContactProvenance> {
+        let active_keys = self.keys_snapshot();
+        if !active_keys.provisioned {
+            return None;
+        }
+        let (owner_keys, resolved_addr, contacts_sids, contacts) = {
+            let guard = self.inner.lock().unwrap();
+            let weave_owner = guard
+                .weaves
+                .get(&peer_address)
+                .and_then(|w| w.owner_root.as_deref())
+                .and_then(|r| guard.personas_keys.get(r).cloned());
+            let owner_keys = weave_owner.unwrap_or(active_keys);
+            let resolved_addr = guard
+                .weaves
+                .get(&peer_address)
+                .and_then(|w| w.peer_root.clone())
+                .unwrap_or(peer_address);
+            let owner_role_caps = guard
+                .persona_role_caps
+                .get(&owner_keys.root_address)
+                .unwrap_or(&guard.role_caps);
+            let owner_contacts = guard
+                .persona_contacts
+                .get(&owner_keys.root_address)
+                .unwrap_or(&guard.contacts)
+                .clone();
+            let contacts_sids = owner_keys.all_contacts_stream_ids(owner_role_caps);
+            (owner_keys, resolved_addr, contacts_sids, owner_contacts)
+        };
+        if contacts_sids.is_empty() {
+            return None;
+        }
+        let shared = kcats_db::open_shared_store(&self.db_path).ok()?;
+        let store = shared.lock().ok()?;
+        lookup_contact_provenance_in_store(
+            &store,
+            &owner_keys,
+            &contacts,
+            &contacts_sids,
+            &resolved_addr,
+        )
+    }
+
+    pub fn trusted_contacts(&self) -> Vec<ContactProvenance> {
+        let keys = self.keys_snapshot();
+        if !keys.provisioned {
+            return Vec::new();
+        }
+        let (addrs, contacts_sids, contacts) = {
+            let guard = self.inner.lock().unwrap();
+            let owner_role_caps = guard
+                .persona_role_caps
+                .get(&keys.root_address)
+                .unwrap_or(&guard.role_caps);
+            let owner_contacts = guard
+                .persona_contacts
+                .get(&keys.root_address)
+                .unwrap_or(&guard.contacts);
+            let contacts_sids = keys.all_contacts_stream_ids(owner_role_caps);
+            let addrs: Vec<String> = owner_contacts
+                .keys()
+                .filter(|a| *a != &keys.root_address)
+                .cloned()
+                .collect();
+            (addrs, contacts_sids, owner_contacts.clone())
+        };
+        if addrs.is_empty() || contacts_sids.is_empty() {
+            return Vec::new();
+        }
+        let Ok(shared) = kcats_db::open_shared_store(&self.db_path) else {
+            return Vec::new();
+        };
+        let Ok(store) = shared.lock() else {
+            return Vec::new();
+        };
+        let mut list: Vec<ContactProvenance> = addrs
+            .into_iter()
+            .filter_map(|addr| {
+                lookup_contact_provenance_in_store(&store, &keys, &contacts, &contacts_sids, &addr)
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            a.local_name
+                .to_lowercase()
+                .cmp(&b.local_name.to_lowercase())
+                .then_with(|| a.address.cmp(&b.address))
+        });
+        list
+    }
+
+    pub fn introduce_contacts(
+        &self,
+        party_a_address: String,
+        party_b_address: String,
+        note: Option<String>,
+    ) -> EvalOutcome {
+        let keys = self.keys_snapshot();
+        if !keys.provisioned {
+            let d = self.inner.lock().unwrap().env.stack.len() as u32;
+            return EvalOutcome {
+                ok: false,
+                error_message: Some(
+                    "Complete Getting Started key setup before introducing contacts.".to_string(),
+                ),
+                stack_depth: d,
+            };
+        }
+        let mut writes = Vec::new();
+        let mut watchers = Vec::new();
+        let mut touched_weaves = Vec::new();
+        let (peer_assoc, self_weak, depth) = {
+            let mut guard = self.inner.lock().unwrap();
+            let d = guard.env.stack.len() as u32;
+            let resolve_addr_or_wid = |raw: &str, weaves: &HashMap<String, WeaveInstance>| {
+                let trimmed = raw.trim().to_string();
+                weaves
+                    .get(&trimmed)
+                    .and_then(|w| w.peer_root.clone())
+                    .unwrap_or(trimmed)
+            };
+            let addr_a = resolve_addr_or_wid(&party_a_address, &guard.weaves);
+            let addr_b = resolve_addr_or_wid(&party_b_address, &guard.weaves);
+            let make_id_item = |addr: String| {
+                assoc::Association::derive_iter([
+                    (fit!("type"), fit!("SubverseIdentity")),
+                    (fit!("address"), addr.fit()),
+                ])
+                .fit()
+            };
+            let party_a = match resolve_intro_party_locked(
+                &self.db_path,
+                &keys,
+                &guard,
+                &make_id_item(addr_a),
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(e),
+                        stack_depth: d,
+                    };
+                }
+            };
+            let party_b = match resolve_intro_party_locked(
+                &self.db_path,
+                &keys,
+                &guard,
+                &make_id_item(addr_b),
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(e),
+                        stack_depth: d,
+                    };
+                }
+            };
+            if let Err(e) = send_brokered_introduction_locked(
+                &self.db_path,
+                &keys,
+                &mut guard,
+                &party_a,
+                &party_b,
+                note.as_deref(),
+                &mut writes,
+                &mut watchers,
+                &mut touched_weaves,
+            ) {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(e),
+                    stack_depth: d,
+                };
+            }
+            (guard.peer_assoc.clone(), guard.self_ref.clone(), d)
+        };
+
+        flush_pending_writes_sync(&peer_assoc, writes);
+        if let Some(node_arc) = self_weak.and_then(|w| w.upgrade()) {
+            spawn_weave_input_watchers(&node_arc, watchers);
+            spawn_weave_local_input_pumps(&node_arc);
+            spawn_unwatched_contact_profiles(&node_arc);
+            node_arc.wake_mesh_worker();
+        }
+        for wid in touched_weaves {
+            self.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+        }
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn update_contact_trust(
+        &self,
+        peer_address: String,
+        local_name: String,
+        intro_policy: IntroPolicy,
+    ) -> EvalOutcome {
+        let keys = self.keys_snapshot();
+        let Some(prov) = self.contact_provenance(peer_address) else {
+            let d = self.inner.lock().unwrap().env.stack.len() as u32;
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("Contact not found in trust graph.".to_string()),
+                stack_depth: d,
+            };
+        };
+        let target_addr = prov.address.clone();
+        let introducer_addr = prov
+            .introduced_by_address
+            .unwrap_or_else(|| keys.root_address.clone());
+        let eff_name = if local_name.trim().is_empty() {
+            prov.local_name
+        } else {
+            local_name.trim().to_string()
+        };
+
+        let mut writes = Vec::new();
+        let (peer_assoc, touched_wid, depth) = {
+            let mut guard = self.inner.lock().unwrap();
+            let d = guard.env.stack.len() as u32;
+            let edge_item = build_introduced_edge_item(
+                &introducer_addr,
+                &target_addr,
+                &prov.method,
+                intro_policy,
+                &eff_name,
+                now_epoch_ms(),
+            );
+            queue_role_write(&keys, &mut guard, "contacts", edge_item, &mut writes);
+
+            if let Some(c) = guard
+                .persona_contacts
+                .entry(keys.root_address.clone())
+                .or_default()
+                .get_mut(&target_addr)
+            {
+                c.device_name = eff_name.clone();
+                let c_item = build_peer_contact_item(c);
+                queue_role_write(&keys, &mut guard, "contacts", c_item, &mut writes);
+            }
+            if keys.root_address == guard.active_root_address {
+                if let Some(c) = guard.contacts.get_mut(&target_addr) {
+                    c.device_name = eff_name.clone();
+                }
+            }
+
+            let wid = find_peer_weave_id(&guard.weaves, &target_addr, &keys.root_address)
+                .unwrap_or_else(|| {
+                    peer_weave_id_for_persona(keys.persona_index, &keys.root_address, &target_addr)
+                });
+            let twid = if let Some(w) = guard.weaves.get_mut(&wid) {
+                w.summary.title = eff_name;
+                queue_weave_persist(&keys, &mut guard, &wid, &mut writes);
+                Some(wid)
+            } else {
+                None
+            };
+            (guard.peer_assoc.clone(), twid, d)
+        };
+
+        flush_pending_writes_sync(&peer_assoc, writes);
+        if let Some(wid) = touched_wid {
+            self.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+        }
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn device_pair_status(&self) -> PairDeviceStage {
+        self.inner.lock().unwrap().pair_session.stage.clone()
+    }
+
+    pub fn cancel_device_pairing(&self) {
+        {
+            let mut guard = self.inner.lock().unwrap();
+            guard.pair_session.abort_and_zeroize();
+            guard.pair_session = ActivePairSession::default();
+        }
+        self.host.on_event(NodeEvent::DevicePairChanged);
+    }
+
+    pub fn device_delegation_info(&self) -> DeviceDelegationInfo {
+        let keys = self.keys_snapshot();
+        let vault_len = self.inner.lock().unwrap().vault_devices.len();
+        DeviceDelegationInfo {
+            root_address: keys.root_address,
+            device_slot_hex: keys.device_slot_hex,
+            child_hash_b64: encode_b64(&keys.child_hash),
+            hop_depth: keys.hop_depth,
+            known_device_count: keys.known_device_slots.len().max(vault_len) as u32,
+            can_upgrade_to_direct: keys.provisioned
+                && (keys.hop_depth > 1 || !keys.supports_chain_delegation),
+            supports_chain_delegation: keys.supports_chain_delegation,
+        }
+    }
+
+    pub fn known_devices(&self) -> Vec<VaultDeviceInfo> {
+        let keys = self.keys_snapshot();
+        if !keys.provisioned {
+            return Vec::new();
+        }
+        let mut records: HashMap<String, VaultDeviceRecord> = {
+            let guard = self.inner.lock().unwrap();
+            let mut m = guard.vault_devices.clone();
+            if !keys.device_slot_hex.is_empty() && !m.contains_key(&keys.device_slot_hex) {
+                m.insert(
+                    keys.device_slot_hex.clone(),
+                    VaultDeviceRecord {
+                        device_slot_hex: keys.device_slot_hex.clone(),
+                        child_hash_b64: encode_b64(&keys.child_hash),
+                        device_name: guard.device_name.clone(),
+                        hop_depth: keys.hop_depth.max(1),
+                        updated_at_ms: 0,
+                    },
+                );
+            }
+            m
+        };
+        for slot in &keys.known_device_slots {
+            if !slot.is_empty() && !records.contains_key(slot) {
+                records.insert(
+                    slot.clone(),
+                    VaultDeviceRecord {
+                        device_slot_hex: slot.clone(),
+                        child_hash_b64: String::new(),
+                        device_name: format!("Device {}", &slot[..8.min(slot.len())]),
+                        hop_depth: 1,
+                        updated_at_ms: 0,
+                    },
+                );
+            }
+        }
+        let shared = kcats_db::open_shared_store(&self.db_path).ok();
+        let store_guard = shared.as_ref().and_then(|s| s.lock().ok());
+        let mut out: Vec<VaultDeviceInfo> = records
+            .into_values()
+            .map(|r| {
+                let is_revoked = store_guard
+                    .as_ref()
+                    .and_then(|st| {
+                        decode_digest_32(&r.child_hash_b64)
+                            .ok()
+                            .and_then(|ch| st.is_key_revoked(&keys.root_id_bytes, &ch).ok())
+                    })
+                    .unwrap_or(false);
+                VaultDeviceInfo {
+                    is_current_device: r.device_slot_hex == keys.device_slot_hex,
+                    device_slot_hex: r.device_slot_hex,
+                    child_hash_b64: r.child_hash_b64,
+                    device_name: r.device_name,
+                    hop_depth: r.hop_depth,
+                    is_revoked,
+                    updated_at_ms: r.updated_at_ms,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.is_current_device
+                .cmp(&a.is_current_device)
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                .then_with(|| a.device_slot_hex.cmp(&b.device_slot_hex))
+        });
+        out
+    }
+
+    pub fn start_pair_new_device(&self) -> PairDeviceStage {
+        let keys = self.keys_snapshot();
+        if keys.provisioned {
+            return PairDeviceStage::Failed {
+                message: "This device already has an active Subverse identity.".to_string(),
+            };
+        }
+        let secret_k = match seed::os_csprng_32() {
+            Ok(sk) => *sk,
+            Err(msg) => return PairDeviceStage::Failed { message: msg },
+        };
+        let ephem_seed = match seed::os_csprng_32() {
+            Ok(s) => s,
+            Err(msg) => return PairDeviceStage::Failed { message: msg },
+        };
+        let wk_seed = match seed::os_csprng_32() {
+            Ok(s) => s,
+            Err(msg) => return PairDeviceStage::Failed { message: msg },
+        };
+        let (ephem_dh_sk, ephem_dh_pk) = dh_keypair_from_seed(&*ephem_seed);
+        let (new_working_sk, new_working_pk) = signing_keypair_from_seed(&*wk_seed);
+        let new_device_slot = derive_device_slot_from_pubkey(&new_working_pk);
+
+        let session_id = hex::encode(&secret_k[..8]);
+        let expires_at_ms = now_epoch_ms() + intro::QR_TTL_MS;
+        let mesh = self.peer_mesh_status();
+        let mut dial_hints: Vec<String> = Vec::new();
+        {
+            let g = self.inner.lock().unwrap();
+            if let Some(r) = g.saved_relays.first() {
+                dial_hints.push(r.clone());
+            }
+        }
+        for addr in &mesh.listen_addrs {
+            if dial_hints.len() >= 2 {
+                break;
+            }
+            if addr.contains("/p2p-circuit") {
+                dial_hints.push(addr.clone());
+            } else if !mesh.peer_id.is_empty() && !addr.contains("/p2p/") {
+                dial_hints.push(format!("{addr}/p2p/{}", mesh.peer_id));
+            } else {
+                dial_hints.push(addr.clone());
+            }
+        }
+
+        let qr_payload =
+            intro::encode_pair_qr_payload(&new_working_pk, &ephem_dh_pk, &secret_k, &dial_hints);
+        let stage = PairDeviceStage::WaitingForExistingDevice {
+            session_id: session_id.clone(),
+            qr_payload,
+            expires_at_ms,
+        };
+
+        let self_weak = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.pair_session.abort_and_zeroize();
+            guard.pair_session = ActivePairSession {
+                session_id: session_id.clone(),
+                stage: stage.clone(),
+                secret_k: Some(secret_k),
+                ephemeral_dh_sk: Some(ephem_dh_sk),
+                new_working_sk: Some(new_working_sk),
+                new_working_pk: Some(new_working_pk),
+                new_device_slot: Some(new_device_slot),
+                peer_ephemeral_dh_pub: None,
+                watcher_abort: None,
+            };
+            guard.self_ref.clone()
+        };
+
+        if let Some(node_arc) = self_weak.and_then(|w| w.upgrade()) {
+            spawn_pair_new_device_watcher(&node_arc, session_id, secret_k);
+        }
+        self.host.on_event(NodeEvent::DevicePairChanged);
+        stage
+    }
+
+    pub fn submit_scanned_pair_qr(&self, qr_payload: String) -> EvalOutcome {
+        let keys = self.keys_snapshot();
+        let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+        if !keys.provisioned {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some(
+                    "Set up your identity on this device before authorizing another device."
+                        .to_string(),
+                ),
+                stack_depth: depth,
+            };
+        }
+        let decoded = match intro::decode_pair_qr_payload(&qr_payload) {
+            Ok(d) => d,
+            Err(msg) => {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                };
+            }
+        };
+        let ephem_seed = match seed::os_csprng_32() {
+            Ok(s) => s,
+            Err(msg) => {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                };
+            }
+        };
+        let (ephem_dh_sk, ephem_dh_pk) = dh_keypair_from_seed(&*ephem_seed);
+        let session_id = hex::encode(&decoded.secret_k[..8]);
+        let (sas_emoji, sas_code) = intro::derive_pair_sas(
+            &decoded.secret_k,
+            &keys.root_id_bytes,
+            &decoded.new_working_pk,
+        );
+        let stage = PairDeviceStage::Confirming {
+            session_id: session_id.clone(),
+            peer_device_name: "New Device".to_string(),
+            sas_emoji,
+            sas_code,
+            is_authorizer: true,
+        };
+
+        let (peer_assoc, auth_name, saved_relays) = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.pair_session.abort_and_zeroize();
+            guard.pair_session = ActivePairSession {
+                session_id,
+                stage,
+                secret_k: Some(decoded.secret_k),
+                ephemeral_dh_sk: Some(ephem_dh_sk),
+                new_working_sk: None,
+                new_working_pk: Some(decoded.new_working_pk),
+                new_device_slot: Some(derive_device_slot_from_pubkey(&decoded.new_working_pk)),
+                peer_ephemeral_dh_pub: Some(decoded.new_ephemeral_dh_pub),
+                watcher_abort: None,
+            };
+            (
+                guard.peer_assoc.clone(),
+                guard.device_name.clone(),
+                guard.saved_relays.clone(),
+            )
+        };
+
+        let offer_pt = serde_json::json!({
+            "root_address": keys.root_address,
+            "authorizer_device_name": auth_name,
+            "authorizer_slot": keys.device_slot_hex,
+            "saved_relays": saved_relays,
+        })
+        .to_string();
+        let ct = match intro::seal_qr_envelope(
+            &ephem_dh_sk,
+            &decoded.new_ephemeral_dh_pub,
+            &decoded.secret_k,
+            b"pair-offer-v1",
+            offer_pt.as_bytes(),
+        ) {
+            Ok(c) => c,
+            Err(msg) => {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                };
+            }
+        };
+
+        let db_path = self.db_path.clone();
+        let hints = decoded.dial_hints;
+        let rv_auth =
+            intro::derive_qr_rendezvous_channel(&decoded.secret_k, b"pair-auth-to-new");
+        let write_res = block_on_tokio(async move {
+            for hint in &hints {
+                if hint.contains("/p2p-circuit") || hint.contains("/p2p/") {
+                    let _ = kcats_p2p::peer_connect(peer_assoc.clone(), hint.clone().fit())
+                        .into_future()
+                        .await;
+                } else {
+                    let _ = kcats_p2p::peer_relay(peer_assoc.clone(), hint.clone().fit())
+                        .into_future()
+                        .await;
+                }
+            }
+            let cap =
+                derive_write_cap_from_parts(rv_auth.stream_secret, rv_auth.signing_sk, None);
+            let _ = register_write_cap_in_store(&db_path, &cap);
+            let offer_item = assoc::Association::derive_iter([
+                (fit!("type"), fit!("PairOffer")),
+                (fit!("authorizer_ephem_dh"), ephem_dh_pk.to_vec().fit()),
+                (fit!("ciphertext"), ct.fit()),
+            ])
+            .fit();
+            put_items_to_write_stream_async(&peer_assoc, &cap, &[offer_item]).await
+        });
+
+        if let Err(msg) = write_res {
+            self.inner.lock().unwrap().pair_session.stage = PairDeviceStage::Failed {
+                message: msg.clone(),
+            };
+            self.host.on_event(NodeEvent::DevicePairChanged);
+            return EvalOutcome {
+                ok: false,
+                error_message: Some(msg),
+                stack_depth: depth,
+            };
+        }
+
+        self.host.on_event(NodeEvent::DevicePairChanged);
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn confirm_device_pairing(&self, session_id: String) -> EvalOutcome {
+        let keys = {
+            let g = self.inner.lock().unwrap();
+            g.personas_order
+                .first()
+                .and_then(|r| g.personas_keys.get(r).cloned())
+                .unwrap_or_else(|| self.keys_snapshot())
+        };
+        if !keys.provisioned {
+            let d = self.inner.lock().unwrap().env.stack.len() as u32;
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("Identity is not provisioned.".to_string()),
+                stack_depth: d,
+            };
+        }
+        let (peer_assoc, ephem_sk, peer_ephem_dh, secret_k, new_working_pk, new_slot, saved_relays, disp_name, personas_list, next_idx, self_weak, depth) = {
+            let guard = self.inner.lock().unwrap();
+            let d = guard.env.stack.len() as u32;
+            if guard.pair_session.session_id != session_id
+                || !matches!(
+                    guard.pair_session.stage,
+                    PairDeviceStage::Confirming { is_authorizer: true, .. }
+                )
+            {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some("No matching device pairing awaiting approval.".to_string()),
+                    stack_depth: d,
+                };
+            }
+            let (Some(esk), Some(pepk), Some(sk), Some(nwpk), Some(nslot)) = (
+                guard.pair_session.ephemeral_dh_sk,
+                guard.pair_session.peer_ephemeral_dh_pub,
+                guard.pair_session.secret_k,
+                guard.pair_session.new_working_pk,
+                guard.pair_session.new_device_slot.clone(),
+            ) else {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some("Incomplete pairing session state.".to_string()),
+                    stack_depth: d,
+                };
+            };
+            let anchor_disp = guard
+                .persona_profiles
+                .get(&keys.root_address)
+                .map(|p| p.display_name.clone())
+                .unwrap_or_else(|| guard.public_identity.display_name.clone());
+            let plist: Vec<PairGrantPersonaMeta> = guard
+                .drawer_state
+                .as_ref()
+                .map(|d| {
+                    d.normalized_personas()
+                        .into_iter()
+                        .map(|p| PairGrantPersonaMeta {
+                            index: p.index,
+                            is_anonymous: p.is_anonymous,
+                            cold_derived: p.cold_derived,
+                            label: p.label.clone(),
+                            avatar_glyph: p.avatar_glyph.clone(),
+                            root_address: p.root_address.clone(),
+                            root_published: p.root_published,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let nidx = guard
+                .drawer_state
+                .as_ref()
+                .map(|d| d.next_persona_index)
+                .unwrap_or(1);
+            (
+                guard.peer_assoc.clone(),
+                esk,
+                pepk,
+                sk,
+                nwpk,
+                nslot,
+                guard.saved_relays.clone(),
+                anchor_disp,
+                plist,
+                nidx,
+                guard.self_ref.clone(),
+                d,
+            )
+        };
+
+        let (grant_edn, _child_hash, grant_hop_depth) =
+            match build_kcats_chain_grant(&keys.deleg_bundle_edn, &new_working_pk) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(msg),
+                        stack_depth: depth,
+                    };
+                }
+            };
+
+        // Best-effort sync of latest root head (e.g. prior delegations/revocations) before assigning child.
+        let cur_root_ts = stream_tree_size_in_store(&self.db_path, &keys.root_address);
+        let r_sync = assoc::Association::derive_iter([
+            (fit!("id"), keys.root_address.clone().fit()),
+            (fit!("root-id"), keys.root_id_bytes.to_vec().fit()),
+            (fit!("script-hash"), keys.root_id_bytes.to_vec().fit()),
+            (fit!("kind"), fit!("root")),
+            (fit!("encrypted"), false.fit()),
+            (fit!("timeout-ms"), Item::Int(400)),
+            (fit!("min-tree-size"), Item::Int((cur_root_ts + 1) as i64)),
+            (fit!("share"), true.fit()),
+        ])
+        .fit();
+        let _ = block_on_tokio(kcats_p2p::stream_sync(peer_assoc.clone(), r_sync).into_future());
+        let root_tree_size = stream_tree_size_in_store(&self.db_path, &keys.root_address).max(1);
+
+        let mut merged_slots = keys.base_known_device_slots.clone();
+        if !merged_slots.contains(&new_slot) {
+            merged_slots.push(new_slot.clone());
+        }
+
+        let payload = PairGrantPayload {
+            grant_edn,
+            root_pk: keys.root_pk,
+            vault_master_secret: keys.vault_master_secret,
+            persona_drawer_secret: keys.persona_drawer_secret,
+            persona_dh_sk: keys.dh_secret,
+            persona_dh_pk: keys.dh_public,
+            known_device_slots: merged_slots.clone(),
+            saved_relays,
+            display_name: disp_name,
+            root_tree_size,
+            personas: personas_list,
+            next_persona_index: next_idx,
+        };
+        let payload_json = match serde_json::to_vec(&payload) {
+            Ok(b) => b,
+            Err(e) => {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(format!("Failed serializing pair grant: {e}")),
+                    stack_depth: depth,
+                };
+            }
+        };
+        let ct = match intro::seal_qr_envelope(
+            &ephem_sk,
+            &peer_ephem_dh,
+            &secret_k,
+            b"pair-grant-v1",
+            &payload_json,
+        ) {
+            Ok(c) => c,
+            Err(msg) => {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                };
+            }
+        };
+
+        let rv_auth = intro::derive_qr_rendezvous_channel(&secret_k, b"pair-auth-to-new");
+        let grant_cap =
+            derive_write_cap_from_parts(rv_auth.stream_secret, rv_auth.signing_sk, None);
+        let _ = register_write_cap_in_store(&self.db_path, &grant_cap);
+        let grant_msg = assoc::Association::derive_iter([
+            (fit!("type"), fit!("PairGrant")),
+            (fit!("ciphertext"), ct.fit()),
+        ])
+        .fit();
+        if let Err(msg) =
+            block_on_tokio(put_items_to_write_stream_async(&peer_assoc, &grant_cap, &[grant_msg]))
+        {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some(msg),
+                stack_depth: depth,
+            };
+        }
+
+        if let Some((mut dr, _)) = load_or_migrate_drawer_state(&self.host) {
+            dr.known_device_slots = merged_slots.clone();
+            let _ = save_drawer_state(&self.host, &dr);
+        }
+        {
+            let mut kw = self.keys.write().unwrap();
+            kw.base_known_device_slots = merged_slots.clone();
+            let p_slot = seed::derive_persona_device_slot(
+                &kw.persona_drawer_secret,
+                &new_slot,
+                kw.persona_index,
+            );
+            if !p_slot.is_empty() && !kw.known_device_slots.contains(&p_slot) {
+                kw.known_device_slots.push(p_slot);
+            }
+        }
+        let own_vault_writes = {
+            let mut guard = self.inner.lock().unwrap();
+            if let Some(ref mut dr) = guard.drawer_state {
+                dr.known_device_slots = merged_slots.clone();
+            }
+            for pk in guard.personas_keys.values_mut() {
+                pk.base_known_device_slots = merged_slots.clone();
+                let ps = seed::derive_persona_device_slot(
+                    &pk.persona_drawer_secret,
+                    &new_slot,
+                    pk.persona_index,
+                );
+                if !ps.is_empty() && !pk.known_device_slots.contains(&ps) {
+                    pk.known_device_slots.push(ps);
+                }
+            }
+            let anchor_k = guard
+                .personas_order
+                .first()
+                .and_then(|r| guard.personas_keys.get(r).cloned())
+                .unwrap_or_else(|| keys.clone());
+            let mut vw = Vec::new();
+            maybe_queue_own_vault_device_write(&anchor_k, &mut guard, &mut vw);
+            guard.pair_session.abort_and_zeroize();
+            guard.pair_session.stage = PairDeviceStage::Completed {
+                root_address: keys.root_address.clone(),
+                hop_depth: grant_hop_depth,
+            };
+            vw
+        };
+        flush_pending_writes_sync(&peer_assoc, own_vault_writes);
+
+        if let Some(node_arc) = self_weak.and_then(|w| w.upgrade()) {
+            attach_sibling_device_slot(&node_arc, &new_slot);
+            block_on_tokio(sync_device_manifest_async(&node_arc));
+        }
+        self.host.on_event(NodeEvent::DevicePairChanged);
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn upgrade_delegation_with_mnemonic(&self, phrase: String, passphrase: String) -> EvalOutcome {
+        let keys = self.keys_snapshot();
+        let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+        if !keys.provisioned {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("Identity is not provisioned.".to_string()),
+                stack_depth: depth,
+            };
+        }
+        let (words, _ent) = match seed::validate_and_decode_mnemonic_12(&phrase) {
+            Ok(p) => p,
+            Err(msg) => {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                };
+            }
+        };
+        let bip39_seed = seed::mnemonic_to_bip39_seed(&words, &passphrase);
+        let master_seed = seed::master_seed_from_bip39(&*bip39_seed);
+        let hierarchy = seed::derive_master_hierarchy(&*master_seed);
+        let (raw_root_sk, root_pk) = signing_keypair_from_seed(&*hierarchy.root_sk_seed);
+        let root_sk = Zeroizing::new(raw_root_sk);
+
+        let (new_bundle_edn, new_lock_edn, new_signer_edn, derived_root_id, derived_child_hash) =
+            match build_kcats_delegated_bundle(&root_pk, &*root_sk, &keys.author_pk, &keys.author_sk)
+            {
+                Ok(v) => v,
+                Err(msg) => {
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(msg),
+                        stack_depth: depth,
+                    };
+                }
+            };
+        if derived_root_id != keys.root_id_bytes || root_pk != keys.root_pk {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some(
+                    "Recovery phrase does not match this Subverse identity.".to_string(),
+                ),
+                stack_depth: depth,
+            };
+        }
+        if keys.child_hash != [0u8; 32] {
+            let expected_matches = if keys.supports_chain_delegation {
+                derived_child_hash == keys.child_hash
+            } else {
+                let derived_inner_hash = serialize::parse(new_bundle_edn.clone())
+                    .ok()
+                    .and_then(|mut l| l.pop_front())
+                    .and_then(|it| extract_assoc_entries(&it))
+                    .and_then(|e| e.get("child-inner-hash").and_then(extract_bytes_32));
+                derived_child_hash == keys.child_hash
+                    || derived_inner_hash == Some(keys.child_hash)
+            };
+            if !expected_matches {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(
+                        "Upgraded child key hash mismatch for this device key.".to_string(),
+                    ),
+                    stack_depth: depth,
+                };
+            }
+        }
+
+        let peer_assoc = self.inner.lock().unwrap().peer_assoc.clone();
+        // Best-effort sync of latest root head (e.g. to pull prior revocations) before publishing 1-hop delegation
+        let cur_root_ts = stream_tree_size_in_store(&self.db_path, &keys.root_address);
+        let r_sync = assoc::Association::derive_iter([
+            (fit!("id"), keys.root_address.clone().fit()),
+            (fit!("root-id"), keys.root_id_bytes.to_vec().fit()),
+            (fit!("script-hash"), keys.root_id_bytes.to_vec().fit()),
+            (fit!("kind"), fit!("root")),
+            (fit!("encrypted"), false.fit()),
+            (fit!("timeout-ms"), Item::Int(600)),
+            (fit!("min-tree-size"), Item::Int((cur_root_ts + 1) as i64)),
+            (fit!("share"), true.fit()),
+        ])
+        .fit();
+        let _ = block_on_tokio(kcats_p2p::stream_sync(peer_assoc.clone(), r_sync).into_future());
+        drop(root_sk);
+        drop(master_seed);
+
+        if let Some((mut dr, _)) = load_or_migrate_drawer_state(&self.host) {
+            dr.deleg_bundle_edn = new_bundle_edn.clone();
+            dr.hop_depth = 1;
+            dr.child_hash = derived_child_hash;
+            dr.personas = dr.normalized_personas();
+            dr.sync_legacy_fields_from_active();
+            if let Err(msg) = save_drawer_state(&self.host, &dr) {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                };
+            }
+        }
+
+        // Upgrade in-place keystore & stream_keyring for ALL local writable script-authenticated streams!
+        let mut sids_to_update: Vec<String> = vec![
+            keys.vault_cap.stream_id.clone(),
+            derive_profile_stream_id_for_slot(&keys.root_id_bytes, &keys.device_slot_hex),
+        ];
+        {
+            let mut kw = self.keys.write().unwrap();
+            kw.deleg_bundle_edn = new_bundle_edn;
+            kw.deleg_lock_edn = new_lock_edn.clone();
+            kw.deleg_signer_edn = new_signer_edn.clone();
+            kw.hop_depth = 1;
+            kw.supports_chain_delegation = true;
+            kw.child_hash = derived_child_hash;
+            if let Some((_, _, rid)) = kw.vault_cap.script_auth {
+                kw.vault_cap.script_auth =
+                    Some((new_lock_edn.clone(), new_signer_edn.clone(), rid));
+            }
+        }
+        let mut upgraded_vault_writes = Vec::new();
+        {
+            let keys_after = self.keys_snapshot();
+            let mut guard = self.inner.lock().unwrap();
+            if let Some(ref mut gdr) = guard.drawer_state {
+                gdr.deleg_bundle_edn = keys_after.deleg_bundle_edn.clone();
+                gdr.hop_depth = 1;
+                gdr.child_hash = derived_child_hash;
+                gdr.personas = gdr.normalized_personas();
+            }
+            if let Some(pr) = guard.persona_records.get_mut(&keys_after.root_address) {
+                pr.deleg_bundle_edn = keys_after.deleg_bundle_edn.clone();
+                pr.hop_depth = 1;
+                pr.child_hash = derived_child_hash;
+            }
+            if let Some(pk) = guard.personas_keys.get_mut(&keys_after.root_address) {
+                pk.deleg_bundle_edn = keys_after.deleg_bundle_edn.clone();
+                pk.deleg_lock_edn = new_lock_edn.clone();
+                pk.deleg_signer_edn = new_signer_edn.clone();
+                pk.hop_depth = 1;
+                pk.supports_chain_delegation = true;
+                pk.child_hash = derived_child_hash;
+                if let Some((_, _, rid)) = pk.vault_cap.script_auth {
+                    pk.vault_cap.script_auth =
+                        Some((new_lock_edn.clone(), new_signer_edn.clone(), rid));
+                }
+            }
+            if let Some(rcaps) = guard.persona_role_caps.get_mut(&keys_after.root_address) {
+                for cap in rcaps.values_mut() {
+                    if let Some((_, _, rid)) = cap.script_auth {
+                        cap.script_auth = Some((new_lock_edn.clone(), new_signer_edn.clone(), rid));
+                    }
+                }
+            }
+            for cap in guard.role_caps.values_mut() {
+                sids_to_update.push(cap.stream_id.clone());
+                if let Some((_, _, rid)) = cap.script_auth {
+                    cap.script_auth = Some((new_lock_edn.clone(), new_signer_edn.clone(), rid));
+                }
+            }
+            for w in guard.weaves.values_mut() {
+                for ocap in &mut w.output_caps {
+                    sids_to_update.push(ocap.stream_id.clone());
+                    if let Some((_, _, rid)) = ocap.script_auth {
+                        ocap.script_auth = Some((new_lock_edn.clone(), new_signer_edn.clone(), rid));
+                    }
+                }
+            }
+            if let Some(mcap) = guard.role_caps.get("media").cloned() {
+                guard.media_index_pipe = block_on_tokio(
+                    kcats_p2p::stream_open(peer_assoc.clone(), mcap.to_open_opts()).into_future(),
+                )
+                .ok();
+            }
+            maybe_queue_own_vault_device_write(&keys_after, &mut guard, &mut upgraded_vault_writes);
+        }
+        flush_pending_writes_sync(&peer_assoc, upgraded_vault_writes);
+        if let Ok(shared) = kcats_db::open_shared_store(&self.db_path) {
+            if let Ok(store) = shared.lock() {
+                for (h, l_edn) in build_lock_preimage_map_from_bundle_edn(
+                    &self.keys_snapshot().deleg_bundle_edn,
+                ) {
+                    let _ = store.put_lock_script(&h, &l_edn);
+                }
+                for sid in &sids_to_update {
+                    if store.stream_info(sid).is_ok() {
+                        let _ = store.put_script_keyring(
+                            sid,
+                            Some(new_lock_edn.as_str()),
+                            Some(new_signer_edn.as_str()),
+                        );
+                    }
+                }
+            }
+        }
+
+        self.host.on_event(NodeEvent::DevicePairChanged);
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn revoke_device_with_mnemonic(
+        &self,
+        phrase: String,
+        passphrase: String,
+        target_child_hash_b64: String,
+        reason: Option<String>,
+    ) -> EvalOutcome {
+        let keys = self.keys_snapshot();
+        let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+        if !keys.provisioned {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("Identity is not provisioned.".to_string()),
+                stack_depth: depth,
+            };
+        }
+        let Ok(target_hash) = decode_digest_32(target_child_hash_b64.trim()) else {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("Invalid 32-byte target child hash.".to_string()),
+                stack_depth: depth,
+            };
+        };
+        let (words, _ent) = match seed::validate_and_decode_mnemonic_12(&phrase) {
+            Ok(p) => p,
+            Err(msg) => {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                };
+            }
+        };
+        let bip39_seed = seed::mnemonic_to_bip39_seed(&words, &passphrase);
+        let master_seed = seed::master_seed_from_bip39(&*bip39_seed);
+        let hierarchy = seed::derive_master_hierarchy(&*master_seed);
+        let (raw_root_sk, root_pk) = signing_keypair_from_seed(&*hierarchy.root_sk_seed);
+        let root_sk = Zeroizing::new(raw_root_sk);
+
+        if root_pk != keys.root_pk {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("Recovery phrase does not match this Subverse root.".to_string()),
+                stack_depth: depth,
+            };
+        }
+
+        let peer_assoc = self.inner.lock().unwrap().peer_assoc.clone();
+        // Best-effort sync of latest root head before appending a revocation so we never fork root_address.
+        let cur_root_ts = stream_tree_size_in_store(&self.db_path, &keys.root_address);
+        let r_sync = assoc::Association::derive_iter([
+            (fit!("id"), keys.root_address.clone().fit()),
+            (fit!("root-id"), keys.root_id_bytes.to_vec().fit()),
+            (fit!("script-hash"), keys.root_id_bytes.to_vec().fit()),
+            (fit!("kind"), fit!("root")),
+            (fit!("encrypted"), false.fit()),
+            (fit!("timeout-ms"), Item::Int(600)),
+            (fit!("min-tree-size"), Item::Int((cur_root_ts + 1) as i64)),
+            (fit!("share"), true.fit()),
+        ])
+        .fit();
+        let _ = block_on_tokio(kcats_p2p::stream_sync(peer_assoc.clone(), r_sync).into_future());
+
+        let root_kp: Item = assoc::Association::derive_iter([
+            (fit!("type"), fit!("elliptic-curve-key")),
+            (fit!("public"), root_pk.to_vec().fit()),
+            (fit!("secret"), root_sk.to_vec().fit()),
+        ])
+        .fit();
+        let mut target_pairs = vec![
+            (fit!("child-hash"), target_hash.to_vec().fit()),
+        ];
+        if let Some(r) = reason.filter(|s| !s.trim().is_empty()) {
+            target_pairs.push((fit!("reason"), r.fit()));
+        }
+        let target_item = assoc::Association::derive_iter(target_pairs).fit();
+        let revoke_res = block_on_tokio(async move {
+            let rs = kcats_p2p::root_create(peer_assoc, root_kp)
+                .into_future()
+                .await
+                .map_err(|e| format!("root-create failed: {e:?}"))?;
+            kcats_p2p::root_revoke(rs, target_item, Item::Nothing)
+                .into_future()
+                .await
+                .map_err(|e| format!("root-revoke failed: {e:?}"))
+        });
+        drop(root_sk);
+        drop(master_seed);
+
+        match revoke_res {
+            Ok(_) => EvalOutcome {
+                ok: true,
+                error_message: None,
+                stack_depth: depth,
+            },
+            Err(msg) => EvalOutcome {
+                ok: false,
+                error_message: Some(msg),
+                stack_depth: depth,
+            },
+        }
+    }
+
+    pub fn send_identity_link(
+        &self,
+        weave_id: String,
+        other_root_address: String,
+        other_dh_secret: Vec<u8>,
+    ) -> EvalOutcome {
+        let keys = self.keys_snapshot();
+        let other_clean = other_root_address.trim().to_string();
+        let other_dh_arr: [u8; 32] = match other_dh_secret.as_slice().try_into() {
+            Ok(a) => a,
+            Err(_) => {
+                let d = self.inner.lock().unwrap().env.stack.len() as u32;
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some("other_dh_secret must be 32 bytes.".to_string()),
+                    stack_depth: d,
+                };
+            }
+        };
+        if keys.provisioned {
+            if let Err(msg) = self.ensure_persona_root_published(&keys.root_address) {
+                let d = self.inner.lock().unwrap().env.stack.len() as u32;
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: d,
+                };
+            }
+            let other_is_local = self.inner.lock().unwrap().personas_keys.contains_key(&other_clean);
+            if other_is_local {
+                if let Err(msg) = self.ensure_persona_root_published(&other_clean) {
+                    let d = self.inner.lock().unwrap().env.stack.len() as u32;
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(msg),
+                        stack_depth: d,
+                    };
+                }
+            }
+        }
+        let mut writes = Vec::new();
+        let (peer_assoc, resolved_wid, depth) = {
+            let mut guard = self.inner.lock().unwrap();
+            let d = guard.env.stack.len() as u32;
+            let Some(wid) = lookup_weave_id_for_active(&guard, &weave_id) else {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(format!("Unknown weave: \"{weave_id}\"")),
+                    stack_depth: d,
+                };
+            };
+            if let Err(msg) = ensure_weave_writable_by_active(&guard, &guard.active_root_address, &wid)
+            {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: d,
+                };
+            }
+            let (peer_root, peer_dh_pub) = {
+                let w = guard.weaves.get(&wid).unwrap();
+                if w.kind != WeaveKind::Peer {
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some("Identity links can only be sent in a 1:1 peer DM weave.".to_string()),
+                        stack_depth: d,
+                    };
+                }
+                let (Some(pr), Some(pdh)) = (w.peer_root.clone(), w.peer_dh_pub) else {
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some("Peer weave is missing peer identity/DH key.".to_string()),
+                        stack_depth: d,
+                    };
+                };
+                (pr, pdh)
+            };
+
+            let proof = intro::compute_dh_link_proof(
+                &other_dh_arr,
+                &peer_dh_pub,
+                &keys.root_address,
+                &other_clean,
+                &peer_root,
+            );
+            let link_id = format!("link_{}", hex::encode(&proof[..8]));
+            let link_item: Item = assoc::Association::derive_iter([
+                (fit!("type"), fit!("IdentityLinkProof")),
+                (fit!("id"), link_id.fit()),
+                (fit!("current_address"), keys.root_address.clone().fit()),
+                (fit!("linked_address"), other_clean.clone().fit()),
+                (fit!("peer_address"), peer_root.fit()),
+                (fit!("proof"), proof.to_vec().fit()),
+                (fit!("sent_at"), Item::Int(now_epoch_ms())),
+            ])
+            .fit();
+            if let Some((out_cap, msg_item)) =
+                append_outbound_item_to_weave(&self.db_path, &mut guard, &wid, link_item)
+            {
+                writes.push((out_cap, vec![msg_item]));
+            }
+            let is_local_linked = guard.personas_keys.contains_key(&other_clean);
+            if is_local_linked {
+                if let Some(w) = guard.weaves.get_mut(&wid) {
+                    if !w.linked_local_roots.contains(&other_clean) {
+                        w.linked_local_roots.push(other_clean);
+                    }
+                }
+                queue_weave_persist(&keys, &mut guard, &wid, &mut writes);
+            }
+            (guard.peer_assoc.clone(), wid, d)
+        };
+        flush_pending_writes_sync(&peer_assoc, writes);
+        self.host
+            .on_event(NodeEvent::WeaveUpdated { weave_id: resolved_wid });
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn linked_identities(&self) -> Vec<LinkedIdentityView> {
+        let keys = self.keys_snapshot();
+        if !keys.provisioned {
+            return Vec::new();
+        }
+        let contacts_sids = {
+            let guard = self.inner.lock().unwrap();
+            keys.all_contacts_stream_ids(&guard.role_caps)
+        };
+        if contacts_sids.is_empty() {
+            return Vec::new();
+        }
+        let Ok(shared) = kcats_db::open_shared_store(&self.db_path) else {
+            return Vec::new();
+        };
+        let Ok(store) = shared.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = store.connection().prepare(
+            "SELECT e._stream_id, e.source_id, e.target_id, COALESCE(json_extract(e.properties, '$.verified_at_ms'), e.timestamp * 1000)
+             FROM current_edges e
+             WHERE e.relation = 'same_actor_as'
+             ORDER BY e.timestamp DESC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3).unwrap_or(0),
+            ))
+        }) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for (sid, src, dst, ts) in rows.flatten() {
+            if !contacts_sids.contains(&sid) {
+                continue;
+            }
+            let s_addr = src.strip_prefix("subverse_").unwrap_or(&src).to_string();
+            let t_addr = dst.strip_prefix("subverse_").unwrap_or(&dst).to_string();
+            if seen.insert((s_addr.clone(), t_addr.clone())) {
+                out.push(LinkedIdentityView {
+                    source_address: s_addr,
+                    target_address: t_addr,
+                    verified_at_ms: ts,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn starter_weaves(&self) -> Vec<StarterWeaveInfo> {
+        let guard = self.inner.lock().unwrap();
+        build_starter_weaves_list(&guard)
+    }
+
+    pub fn enable_battery_weave(&self, battery_id: String) -> EvalOutcome {
+        self.run_weave_lifecycle_op(|keys, guard, writes, pumps, _watchers, touched, _pd| {
+            enable_battery_weave_locked(
+                &self.db_path,
+                keys,
+                guard,
+                &battery_id,
+                writes,
+                pumps,
+                touched,
+            )
+        })
+    }
+
+    pub fn pause_weave(&self, weave_id: String) -> EvalOutcome {
+        self.run_weave_lifecycle_op(|keys, guard, writes, _pumps, _watchers, touched, _pd| {
+            pause_weave_locked(keys, guard, &weave_id, writes, touched)
+        })
+    }
+
+    pub fn resume_weave(&self, weave_id: String) -> EvalOutcome {
+        self.run_weave_lifecycle_op(|keys, guard, writes, pumps, watchers, touched, _pd| {
+            resume_weave_locked(
+                &self.db_path,
+                keys,
+                guard,
+                &weave_id,
+                writes,
+                pumps,
+                watchers,
+                touched,
+            )
+        })
+    }
+
+    pub fn set_weave_hidden(&self, weave_id: String, hidden: bool) -> EvalOutcome {
+        self.run_weave_lifecycle_op(|keys, guard, writes, _pumps, _watchers, touched, _pd| {
+            set_weave_hidden_locked(keys, guard, &weave_id, hidden, writes, touched)
+        })
+    }
+
+    pub fn delete_weave(&self, weave_id: String) -> EvalOutcome {
+        self.run_weave_lifecycle_op(|keys, guard, writes, _pumps, _watchers, touched, prefs_dirty| {
+            delete_weave_locked(keys, guard, &weave_id, writes, touched, prefs_dirty)
+        })
+    }
+}

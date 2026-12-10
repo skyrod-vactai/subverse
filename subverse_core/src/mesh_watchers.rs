@@ -1,0 +1,2341 @@
+#[allow(unused_imports)]
+use crate::*;
+
+
+pub(crate) async fn dht_get_bytes_async(peer_assoc: &Item, key: &[u8; 32]) -> Option<Vec<u8>> {
+    match kcats_p2p::dht_get(peer_assoc.clone(), key.to_vec().fit())
+        .into_future()
+        .await
+    {
+        Ok(Item::Bytes(b)) => Some(b.to_vec()),
+        _ => None,
+    }
+}
+
+pub(crate) async fn dht_put_bytes_async(peer_assoc: &Item, key: &[u8; 32], val: &[u8]) {
+    let _ = kcats_p2p::dht_put(peer_assoc.clone(), key.to_vec().fit(), val.to_vec().fit())
+        .into_future()
+        .await;
+}
+
+#[derive(Serialize, Deserialize, Default)]
+pub(crate) struct DhtSlotListV1 {
+    #[serde(default)]
+    pub(crate) slots: Vec<String>,
+}
+
+pub(crate) fn sanitize_slot_list(slots: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for s in slots {
+        let clean = s.trim().to_ascii_lowercase();
+        if !clean.is_empty() && clean.len() <= 64 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
+            set.insert(clean);
+        }
+    }
+    set.into_iter().collect()
+}
+
+pub(crate) fn spawn_own_profile_slot_watcher(node: &Arc<SubverseNode>, slot_hex: &str) {
+    let keys = {
+        let g = node.inner.lock().unwrap();
+        g.personas_order
+            .first()
+            .and_then(|r| g.personas_keys.get(r).cloned())
+            .unwrap_or_else(|| node.keys_snapshot())
+    };
+    if !keys.provisioned || slot_hex.trim().is_empty() {
+        return;
+    }
+    let prof_sid = derive_profile_stream_id_for_slot(&keys.root_id_bytes, slot_hex);
+    let already_watched = node
+        .inner
+        .lock()
+        .unwrap()
+        .watched_system_streams
+        .contains_key(&prof_sid);
+    if already_watched {
+        return;
+    }
+    let cap = StreamReadCap {
+        stream_id: prof_sid.clone(),
+        pubkey: keys.root_id_bytes,
+        script_hash: Some(keys.root_id_bytes),
+        root_id: Some(keys.root_id_bytes),
+        key: None,
+        secret: None,
+    };
+    let from_seq = register_read_cap_in_store(&node.db_path, &cap);
+    let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+    let weak_node = Arc::downgrade(node);
+    let root_id_bytes = keys.root_id_bytes;
+    let sid_key = prof_sid.clone();
+    let stream_id = prof_sid.clone();
+    let db_path = node.db_path.clone();
+    let join = TOKIO_RT.spawn(async move {
+        let spec = assoc::Association::derive_iter([
+            (fit!("id"), prof_sid.clone().fit()),
+            (fit!("pubkey"), root_id_bytes.to_vec().fit()),
+            (fit!("script-hash"), root_id_bytes.to_vec().fit()),
+            (fit!("root-id"), root_id_bytes.to_vec().fit()),
+            (fit!("encrypted"), false.fit()),
+            (fit!("from-seq"), Item::Int(from_seq as i64)),
+            (fit!("share"), true.fit()),
+        ])
+        .fit();
+        let Ok(stream_out) =
+            follow_and_watch_stream_nodes(&db_path, peer_assoc.clone(), spec, &stream_id, from_seq)
+                .await
+        else {
+            return;
+        };
+        while let Ok(ev_item) = stream_out.receiver.recv_async().await {
+            let Some(node_live) = weak_node.upgrade() else {
+                return;
+            };
+            if let Some(e) = extract_assoc_entries(&ev_item) {
+                if e.get("type").and_then(item_as_str).as_deref() == Some("SubverseIdentity") {
+                    apply_own_profile_event(&node_live, &peer_assoc, root_id_bytes, &e).await;
+                }
+            }
+        }
+    });
+    let ah = join.abort_handle();
+    let mut g = node.inner.lock().unwrap();
+    if g.watched_system_streams.contains_key(&sid_key) {
+        ah.abort();
+    } else {
+        g.watched_system_streams.insert(sid_key, ah);
+    }
+}
+
+pub(crate) async fn apply_own_profile_event(
+    node_live: &Arc<SubverseNode>,
+    pa: &Item,
+    root_id_bytes: [u8; 32],
+    e: &BTreeMap<String, Item>,
+) {
+    let av_sid_opt = e.get("avatar_stream").and_then(item_as_str);
+    if let Some(ref av_sid) = av_sid_opt {
+        sync_capability_with_retry(
+            pa,
+            &node_live.db_path,
+            av_sid.clone(),
+            root_id_bytes,
+            Some(root_id_bytes),
+            None,
+            true,
+        )
+        .await;
+    }
+    let av_bytes = av_sid_opt
+        .as_deref()
+        .and_then(|s| resolve_avatar_bytes_from_store(&node_live.db_path, s));
+    let target_root = encode_b64(&root_id_bytes);
+    let ts = parse_subverse_identity_timestamp(e);
+    let mut onboarding_promoted = false;
+    {
+        let mut g = node_live.inner.lock().unwrap();
+        let is_anchor = g
+            .personas_order
+            .first()
+            .is_some_and(|r| r == &target_root);
+        let existing_dn = g
+            .persona_profiles
+            .get(&target_root)
+            .map(|p| p.display_name.clone())
+            .unwrap_or_default();
+        let is_genesis_shadow = ts == 0
+            && !existing_dn.is_empty()
+            && (!is_anchor || !matches!(g.onboarding, OnboardingInternalStage::AwaitingProfile { .. }));
+        if !is_genesis_shadow {
+            let mut updated_prof = g.persona_profiles.get(&target_root).cloned().unwrap_or_else(|| PublicIdentity {
+                address: target_root.clone(),
+                display_name: existing_dn,
+                handle: "@subverse".to_string(),
+                initials: "🙂".to_string(),
+                bio: String::new(),
+                avatar_bytes: None,
+            });
+            if let Some(dn) = e
+                .get("display_name")
+                .or_else(|| e.get("name"))
+                .and_then(item_as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                let (initials, handle) = compute_initials_and_handle(&dn);
+                updated_prof.display_name = dn;
+                updated_prof.initials = initials;
+                updated_prof.handle = handle;
+            }
+            if let Some(b) = e.get("bio").and_then(item_as_str) {
+                updated_prof.bio = b;
+            }
+            if av_bytes.is_some() {
+                updated_prof.avatar_bytes = av_bytes;
+            }
+            g.persona_profiles.insert(target_root.clone(), updated_prof.clone());
+            if g.active_root_address == target_root {
+                g.public_identity = updated_prof;
+            }
+        }
+        if is_anchor && matches!(g.onboarding, OnboardingInternalStage::AwaitingProfile { .. }) {
+            g.onboarding = OnboardingInternalStage::Ready;
+            onboarding_promoted = true;
+        }
+    }
+    if onboarding_promoted {
+        if let Some((mut dr, _)) = load_or_migrate_drawer_state(&node_live.host) {
+            dr.profile_completed = true;
+            let _ = save_drawer_state(&node_live.host, &dr);
+        }
+        node_live.host.on_event(NodeEvent::OnboardingChanged);
+    }
+}
+
+pub(crate) fn spawn_sibling_vault_watcher(node: &Arc<SubverseNode>, v_cap: StreamReadCap, from_seq: u64) {
+    let v_sid_key = v_cap.stream_id.clone();
+    if node
+        .inner
+        .lock()
+        .unwrap()
+        .watched_system_streams
+        .contains_key(&v_sid_key)
+    {
+        return;
+    }
+    let weak_v = Arc::downgrade(node);
+    let pa = node.inner.lock().unwrap().peer_assoc.clone();
+    let db_path = node.db_path.clone();
+    let join = TOKIO_RT.spawn(async move {
+        let spec = v_cap.to_watch_spec(from_seq, true);
+        let Ok(stream_out) = follow_and_watch_stream_nodes(
+            &db_path,
+            pa.clone(),
+            spec,
+            &v_cap.stream_id,
+            from_seq,
+        )
+        .await
+        else {
+            return;
+        };
+        while let Ok(ev_item) = stream_out.receiver.recv_async().await {
+            let Some(node_live) = weak_v.upgrade() else {
+                return;
+            };
+            let Some(e) = extract_assoc_entries(&ev_item) else {
+                continue;
+            };
+            match e.get("type").and_then(item_as_str).as_deref() {
+                Some("VaultStream") => {
+                    let (Some(role), Some(cap)) = (
+                        e.get("role").and_then(item_as_str),
+                        StreamReadCap::from_item(&ev_item),
+                    ) else {
+                        continue;
+                    };
+                    let f = register_read_cap_in_store(&node_live.db_path, &cap);
+                    spawn_role_stream_watcher(&node_live, &role, cap, f, true, None);
+                }
+                Some("VaultDevice") => {
+                    if let Some(rec) = parse_vault_device_entry(&e) {
+                        {
+                            let mut g = node_live.inner.lock().unwrap();
+                            upsert_vault_device_record(&mut g.vault_devices, rec);
+                        }
+                        node_live.host.on_event(NodeEvent::DevicePairChanged);
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    let ah = join.abort_handle();
+    let mut g = node.inner.lock().unwrap();
+    if g.watched_system_streams.contains_key(&v_sid_key) {
+        ah.abort();
+    } else {
+        g.watched_system_streams.insert(v_sid_key, ah);
+    }
+}
+
+/// Synchronously registers and hydrates any already-persisted role streams
+/// (`settings`, `contacts`, `weaves`) for `sibling_slot` in read-only mode.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hydrate_sibling_role_streams_sync(
+    db_path: &Path,
+    keys: &NodeKeys,
+    sibling_slot: &str,
+    guard: &mut SessionInner,
+    watchers_out: &mut Vec<(String, StreamReadCap, u64)>,
+    display_pumps_out: &mut Vec<(String, flume::Receiver<Item>)>,
+    links_out: &mut Vec<(String, String, i64)>,
+    auto_intros_out: &mut Vec<PendingAutoIntro>,
+) -> Vec<(String, StreamReadCap, u64, Option<String>)> {
+    let mut role_caps_frontiers: Vec<(String, StreamReadCap, u64, Option<String>)> = Vec::new();
+
+    // 1. Global `"personas"` FIRST so any secondary personas exist before contacts/weaves hydrate.
+    {
+        let pcap = keys.derive_role_read_cap_for_slot("personas", sibling_slot);
+        let pf = register_read_cap_in_store(db_path, &pcap);
+        let (p_items, _) = read_stream_with_frontier(db_path, &pcap.stream_id);
+        for item in &p_items {
+            if let Some(e) = extract_assoc_entries(item) {
+                if e.get("type").and_then(item_as_str).as_deref() == Some("VaultPersona") {
+                    if let Some(parsed) = parse_vault_persona_entry(&e) {
+                        let _ = reconcile_vault_persona_locked(db_path, &parsed, guard);
+                    }
+                }
+            }
+        }
+        role_caps_frontiers.push(("personas".to_string(), pcap, pf, None));
+    }
+
+    // 2. Global `"settings"`.
+    {
+        let scap = keys.derive_role_read_cap_for_slot("settings", sibling_slot);
+        let sf = register_read_cap_in_store(db_path, &scap);
+        let (items, _) = read_stream_with_frontier(db_path, &scap.stream_id);
+        for item in &items {
+            let _ = apply_node_settings_item(
+                item,
+                &mut guard.shipping_address,
+                &mut guard.saved_relays,
+                &mut guard.seeded_batteries,
+            );
+        }
+        role_caps_frontiers.push(("settings".to_string(), scap, sf, None));
+    }
+
+    // 3. Per-persona `"contacts"` & `"media"` across ALL registered personas.
+    let persona_keys_list: Vec<NodeKeys> = guard
+        .personas_order
+        .iter()
+        .filter_map(|r| guard.personas_keys.get(r).cloned())
+        .collect();
+    let persona_keys_list = if persona_keys_list.is_empty() {
+        vec![keys.clone()]
+    } else {
+        persona_keys_list
+    };
+    for pkeys in persona_keys_list {
+        let p_sib_slot = seed::derive_persona_device_slot(
+            &pkeys.persona_drawer_secret,
+            sibling_slot,
+            pkeys.persona_index,
+        );
+        if p_sib_slot.is_empty() {
+            continue;
+        }
+        let ccap = pkeys.derive_role_read_cap_for_slot("contacts", &p_sib_slot);
+        let cf = register_read_cap_in_store(db_path, &ccap);
+        grant_stream_to_persona(db_path, &pkeys.root_address, &ccap.stream_id);
+        let (c_items, _) = read_stream_with_frontier(db_path, &ccap.stream_id);
+        let p_contacts = guard
+            .persona_contacts
+            .entry(pkeys.root_address.clone())
+            .or_default();
+        apply_contacts_role_items(&c_items, p_contacts, &mut guard.intro_statuses);
+        if pkeys.root_address == guard.active_root_address {
+            guard.contacts = p_contacts.clone();
+        }
+        role_caps_frontiers.push((
+            "contacts".to_string(),
+            ccap,
+            cf,
+            Some(pkeys.root_address.clone()),
+        ));
+
+        let mcap = pkeys.derive_role_read_cap_for_slot("media", &p_sib_slot);
+        let mf = register_read_cap_in_store(db_path, &mcap);
+        grant_stream_to_persona(db_path, &pkeys.root_address, &mcap.stream_id);
+        role_caps_frontiers.push(("media".to_string(), mcap, mf, Some(pkeys.root_address)));
+    }
+
+    // 4. Global `"weaves"` LAST so every weave resolves its `owner_root` and per-persona contacts cleanly.
+    {
+        let wcap = keys.derive_role_read_cap_for_slot("weaves", sibling_slot);
+        let wf = register_read_cap_in_store(db_path, &wcap);
+        let (items, _) = read_stream_with_frontier(db_path, &wcap.stream_id);
+        for item in &items {
+            if let Some((_wid, ws, p_opt, links, autos)) =
+                apply_persisted_weave_item(db_path, keys, true, guard, item)
+            {
+                watchers_out.extend(ws);
+                if let Some(p) = p_opt {
+                    display_pumps_out.push(p);
+                }
+                links_out.extend(links);
+                auto_intros_out.extend(autos);
+            }
+        }
+        role_caps_frontiers.push(("weaves".to_string(), wcap, wf, None));
+    }
+
+    role_caps_frontiers
+}
+
+/// Mounts a paired sibling device's Vault, role streams, profile stream, and weave outputs
+/// **strictly read-only** so offline history & updates converge without ever sharing write keys.
+pub(crate) fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot: &str) {
+    let clean_slot = sibling_slot.trim().to_ascii_lowercase();
+    if clean_slot.is_empty() {
+        return;
+    }
+    let anchor_keys = {
+        let mut g = node.inner.lock().unwrap();
+        let ak = g
+            .personas_order
+            .first()
+            .and_then(|r| g.personas_keys.get(r).cloned())
+            .unwrap_or_else(|| node.keys_snapshot());
+        if !ak.provisioned || clean_slot == ak.base_device_slot_hex {
+            return;
+        }
+        if !g.attached_sibling_slots.insert(clean_slot.clone()) {
+            return;
+        }
+        if let Some(ref mut dr) = g.drawer_state {
+            if !dr.known_device_slots.contains(&clean_slot) {
+                dr.known_device_slots.push(clean_slot.clone());
+            }
+        }
+        for pk in g.personas_keys.values_mut() {
+            if !pk.base_known_device_slots.contains(&clean_slot) {
+                pk.base_known_device_slots.push(clean_slot.clone());
+            }
+            let ps = seed::derive_persona_device_slot(
+                &pk.persona_drawer_secret,
+                &clean_slot,
+                pk.persona_index,
+            );
+            if !ps.is_empty() && !pk.known_device_slots.contains(&ps) {
+                pk.known_device_slots.push(ps);
+            }
+        }
+        ak
+    };
+    {
+        let mut kw = node.keys.write().unwrap();
+        if !kw.base_known_device_slots.contains(&clean_slot) {
+            kw.base_known_device_slots.push(clean_slot.clone());
+        }
+        let ps = seed::derive_persona_device_slot(
+            &kw.persona_drawer_secret,
+            &clean_slot,
+            kw.persona_index,
+        );
+        if !ps.is_empty() && !kw.known_device_slots.contains(&ps) {
+            kw.known_device_slots.push(ps);
+        }
+    }
+    let keys = anchor_keys;
+
+    let v_cap = keys.derive_vault_read_cap_for_slot(&clean_slot);
+    let _ = register_read_cap_in_store(&node.db_path, &v_cap);
+    let (v_items, vf) = read_stream_with_frontier(&node.db_path, &v_cap.stream_id);
+    spawn_sibling_vault_watcher(node, v_cap, vf);
+
+    let (
+        role_caps_frontiers,
+        watchers_to_spawn,
+        pump_list,
+        updated_wids,
+        pending_links,
+        pending_autos,
+        contact_roots,
+        drawer_to_save,
+        peer_assoc,
+    ) = {
+        let mut guard = node.inner.lock().unwrap();
+        for v_item in &v_items {
+            if let Some(e) = extract_assoc_entries(v_item) {
+                if e.get("type").and_then(item_as_str).as_deref() == Some("VaultDevice") {
+                    if let Some(rec) = parse_vault_device_entry(&e) {
+                        upsert_vault_device_record(&mut guard.vault_devices, rec);
+                    }
+                }
+            }
+        }
+        let mut new_watchers = Vec::new();
+        let mut pump_list = Vec::new();
+        let mut all_links = Vec::new();
+        let mut all_auto_intros = Vec::new();
+        let role_caps_frontiers = hydrate_sibling_role_streams_sync(
+            &node.db_path,
+            &keys,
+            &clean_slot,
+            &mut guard,
+            &mut new_watchers,
+            &mut pump_list,
+            &mut all_links,
+            &mut all_auto_intros,
+        );
+        let mut contact_roots_set: HashSet<String> = guard.contacts.keys().cloned().collect();
+        for cmap in guard.persona_contacts.values() {
+            for r in cmap.keys() {
+                contact_roots_set.insert(r.clone());
+            }
+        }
+        let contact_roots: Vec<String> = contact_roots_set.into_iter().collect();
+
+        let active_keys_now = guard
+            .personas_keys
+            .get(&guard.active_root_address)
+            .cloned()
+            .unwrap_or_else(|| keys.clone());
+        {
+            let mut kw = node.keys.write().unwrap();
+            *kw = active_keys_now.clone();
+        }
+        guard.role_caps = guard
+            .persona_role_caps
+            .get(&guard.active_root_address)
+            .cloned()
+            .unwrap_or_else(|| guard.role_caps.clone());
+
+        let (touched_wids, peer_assoc_out) = {
+            let SessionInner {
+                ref mut weaves,
+                ref personas_keys,
+                ref persona_role_caps,
+                ref contacts,
+                ref persona_contacts,
+                ref mut pending_intros,
+                ref mut pending_intro_dh,
+                ref mut pending_intro_slots,
+                ref mut intro_statuses,
+                ref role_caps,
+                ref peer_assoc,
+                ref mut env,
+                ref mut notify_dict,
+                ref mut weave_dict,
+                ref mut subverse_module_ns,
+                ref mut extra_module_ns,
+                ref extra_modules,
+                ..
+            } = *guard;
+
+            let (new_env, new_subverse_ns, new_extra_ns) = install_subverse_module(
+                env.clone(),
+                peer_assoc,
+                &active_keys_now,
+                role_caps,
+                subverse_module_ns.as_deref(),
+                extra_module_ns,
+                extra_modules,
+            );
+            *notify_dict = build_notify_dictionary(&new_env, &new_extra_ns);
+            *weave_dict = build_weave_dictionary(&new_env, &new_extra_ns);
+            *env = new_env;
+            *subverse_module_ns = new_subverse_ns;
+            *extra_module_ns = new_extra_ns;
+
+            let mut touched_wids = Vec::new();
+            for (wid, weave) in weaves.iter_mut() {
+                let wkeys = weave
+                    .owner_root
+                    .as_deref()
+                    .and_then(|r| personas_keys.get(r))
+                    .unwrap_or(&keys);
+                let p_sib_slot = seed::derive_persona_device_slot(
+                    &wkeys.persona_drawer_secret,
+                    &clean_slot,
+                    wkeys.persona_index,
+                );
+                if p_sib_slot.is_empty() {
+                    continue;
+                }
+                let mut added_cap = false;
+                match weave.kind {
+                    WeaveKind::Peer => {
+                        if let (Some(pr), Some(pdh)) = (weave.peer_root.clone(), weave.peer_dh_pub)
+                        {
+                            let rcap = wkeys.derive_my_dm_read_cap_for_slot(&pr, &pdh, &p_sib_slot);
+                            grant_stream_to_persona(&node.db_path, &wkeys.root_address, &rcap.stream_id);
+                            if !weave
+                                .input_caps
+                                .iter()
+                                .any(|c| c.stream_id == rcap.stream_id)
+                            {
+                                weave.input_caps.push(rcap);
+                                added_cap = true;
+                            }
+                        }
+                    }
+                    WeaveKind::Group => {
+                        let rkey = weave.room_id.as_deref().unwrap_or(wid);
+                        let rcap = wkeys.derive_group_read_cap_for_slot(rkey, &p_sib_slot);
+                        grant_stream_to_persona(&node.db_path, &wkeys.root_address, &rcap.stream_id);
+                        if !weave
+                            .input_caps
+                            .iter()
+                            .any(|c| c.stream_id == rcap.stream_id)
+                        {
+                            weave.input_caps.push(rcap);
+                            added_cap = true;
+                        }
+                    }
+                    _ => {}
+                }
+                if added_cap {
+                    let w_roles = persona_role_caps
+                        .get(&wkeys.root_address)
+                        .unwrap_or(role_caps);
+                    let w_contacts = persona_contacts
+                        .get(&wkeys.root_address)
+                        .unwrap_or(contacts);
+                    let w_csids = wkeys.all_contacts_stream_ids(w_roles);
+                    let mut ictx = HydrateIntroContext {
+                        self_root: &wkeys.root_address,
+                        self_dh_sk: &wkeys.dh_secret,
+                        contacts_sids: w_csids,
+                        contacts: w_contacts,
+                        pending_intros,
+                        pending_intro_dh,
+                        pending_intro_slots,
+                        intro_statuses,
+                        pending_links: Vec::new(),
+                        pending_auto_intros: Vec::new(),
+                    };
+                    for (c, f) in hydrate_weave_inputs_sync(&node.db_path, weave, Some(&mut ictx))
+                    {
+                        new_watchers.push((wid.clone(), c, f));
+                    }
+                    all_links.extend(ictx.pending_links);
+                    all_auto_intros.extend(ictx.pending_auto_intros);
+                    touched_wids.push(wid.clone());
+                }
+            }
+            (touched_wids, peer_assoc.clone())
+        };
+        let drawer_snap = guard.drawer_state.clone();
+        (
+            role_caps_frontiers,
+            new_watchers,
+            pump_list,
+            touched_wids,
+            all_links,
+            all_auto_intros,
+            contact_roots,
+            drawer_snap,
+            peer_assoc_out,
+        )
+    };
+    if let Some(ref dr) = drawer_to_save {
+        let _ = save_drawer_state(&node.host, dr);
+    }
+
+    for (role, rcap, rf, owner_opt) in role_caps_frontiers {
+        spawn_role_stream_watcher(node, &role, rcap, rf, true, owner_opt);
+    }
+    spawn_own_profile_slot_watcher(node, &clean_slot);
+    for c_root in contact_roots {
+        spawn_public_profile_watcher(node, &c_root);
+    }
+    for (pwid, rx) in pump_list {
+        spawn_weave_display_pump(Arc::downgrade(node), pwid, rx);
+    }
+    let mut final_watchers = watchers_to_spawn;
+    let mut extra_wids = updated_wids;
+    if !pending_links.is_empty() || !pending_autos.is_empty() {
+        let mut writes = Vec::new();
+        {
+            let mut guard = node.inner.lock().unwrap();
+            queue_verified_links_locked(&node.db_path, &keys, &mut guard, pending_links, &mut writes);
+            let added = queue_auto_intros_locked(
+                &node.db_path,
+                &keys,
+                &mut guard,
+                pending_autos,
+                &mut writes,
+                &mut final_watchers,
+            );
+            for (awid, iwid, _) in added {
+                if !extra_wids.contains(&awid) {
+                    extra_wids.push(awid);
+                }
+                if guard.weaves.contains_key(&iwid) && !extra_wids.contains(&iwid) {
+                    extra_wids.push(iwid);
+                }
+            }
+        }
+        flush_pending_writes_sync(&peer_assoc, writes);
+        spawn_unwatched_contact_profiles(node);
+    }
+    if !final_watchers.is_empty() {
+        spawn_weave_input_watchers(node, final_watchers);
+        spawn_weave_local_input_pumps(node);
+    }
+    for wid in extra_wids {
+        node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+    }
+}
+
+pub(crate) async fn sync_device_manifest_async(node: &Arc<SubverseNode>) {
+    let keys = {
+        let g = node.inner.lock().unwrap();
+        g.personas_order
+            .first()
+            .and_then(|r| g.personas_keys.get(r).cloned())
+            .unwrap_or_else(|| node.keys_snapshot())
+    };
+    if !keys.provisioned {
+        return;
+    }
+    let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+    let (dht_key, aead_key) = device_manifest_dht_keys(&keys.vault_master_secret);
+    let aad = b"subverse-device-manifest-v1";
+
+    let mut remote_slots: Vec<String> = Vec::new();
+    let had_remote = if let Some(ct) = dht_get_bytes_async(&peer_assoc, &dht_key).await {
+        if let Ok(pt) = graph_store::aead_open(&aead_key, &[], aad, &ct) {
+            if let Ok(parsed) = serde_json::from_slice::<DhtSlotListV1>(&pt) {
+                remote_slots = sanitize_slot_list(parsed.slots);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let mut local_plus = keys.base_known_device_slots.clone();
+    if !keys.base_device_slot_hex.is_empty() {
+        local_plus.push(keys.base_device_slot_hex.clone());
+    }
+    local_plus.extend(remote_slots.iter().cloned());
+    let merged = sanitize_slot_list(local_plus);
+
+    if !had_remote || merged != remote_slots {
+        if let Ok(pt) = serde_json::to_vec(&DhtSlotListV1 {
+            slots: merged.clone(),
+        }) {
+            if let Ok(ct) = graph_store::aead_seal(&aead_key, &[], aad, &pt) {
+                dht_put_bytes_async(&peer_assoc, &dht_key, &ct).await;
+            }
+        }
+    }
+
+    let prev_sorted = sanitize_slot_list(keys.base_known_device_slots.clone());
+    if merged != prev_sorted {
+        {
+            let mut kw = node.keys.write().unwrap();
+            kw.base_known_device_slots = merged.clone();
+            let mut pk_slots = Vec::new();
+            for bs in &merged {
+                let ps = seed::derive_persona_device_slot(&kw.persona_drawer_secret, bs, kw.persona_index);
+                if !ps.is_empty() && !pk_slots.contains(&ps) {
+                    pk_slots.push(ps);
+                }
+            }
+            if !kw.device_slot_hex.is_empty() && !pk_slots.contains(&kw.device_slot_hex) {
+                pk_slots.push(kw.device_slot_hex.clone());
+            }
+            kw.known_device_slots = pk_slots;
+        }
+        {
+            let mut g = node.inner.lock().unwrap();
+            for pk in g.personas_keys.values_mut() {
+                pk.base_known_device_slots = merged.clone();
+                let mut pk_slots = Vec::new();
+                for bs in &merged {
+                    let ps = seed::derive_persona_device_slot(&pk.persona_drawer_secret, bs, pk.persona_index);
+                    if !ps.is_empty() && !pk_slots.contains(&ps) {
+                        pk_slots.push(ps);
+                    }
+                }
+                if !pk.device_slot_hex.is_empty() && !pk_slots.contains(&pk.device_slot_hex) {
+                    pk_slots.push(pk.device_slot_hex.clone());
+                }
+                pk.known_device_slots = pk_slots;
+            }
+            if let Some(ref mut dr) = g.drawer_state {
+                dr.known_device_slots = merged.clone();
+            }
+        }
+        if let Some((mut dr, _)) = load_or_migrate_drawer_state(&node.host) {
+            dr.known_device_slots = merged.clone();
+            let _ = save_drawer_state(&node.host, &dr);
+        }
+    }
+
+    for slot in &merged {
+        if slot != &keys.base_device_slot_hex {
+            attach_sibling_device_slot(node, slot);
+        }
+    }
+}
+
+pub(crate) async fn sync_profile_slots_async(node: &Arc<SubverseNode>) {
+    let keys = node.keys_snapshot();
+    if !keys.provisioned || keys.device_slot_hex.is_empty() {
+        return;
+    }
+    let my_prof_sid = derive_profile_stream_id_for_slot(&keys.root_id_bytes, &keys.device_slot_hex);
+    if stream_tree_size_in_store(&node.db_path, &my_prof_sid) == 0 {
+        return;
+    }
+    let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+    let dht_key = profile_slots_dht_key(&keys.root_id_bytes);
+    let remote_slots = dht_get_bytes_async(&peer_assoc, &dht_key)
+        .await
+        .and_then(|b| serde_json::from_slice::<DhtSlotListV1>(&b).ok())
+        .map(|p| sanitize_slot_list(p.slots))
+        .unwrap_or_default();
+
+    let mut combined = remote_slots.clone();
+    combined.push(keys.device_slot_hex.clone());
+    let merged = sanitize_slot_list(combined);
+
+    if merged != remote_slots {
+        if let Ok(raw) = serde_json::to_vec(&DhtSlotListV1 { slots: merged }) {
+            dht_put_bytes_async(&peer_assoc, &dht_key, &raw).await;
+        }
+    }
+}
+
+pub(crate) fn spawn_public_profile_slot_watcher(
+    node: &Arc<SubverseNode>,
+    peer_root: &str,
+    peer_root_bytes: [u8; 32],
+    slot_hex: &str,
+) {
+    let clean_slot = slot_hex.trim().to_ascii_lowercase();
+    if clean_slot.is_empty() {
+        return;
+    }
+    let prof_sid = derive_profile_stream_id_for_slot(&peer_root_bytes, &clean_slot);
+    if node
+        .inner
+        .lock()
+        .unwrap()
+        .watched_system_streams
+        .contains_key(&prof_sid)
+    {
+        return;
+    }
+    let cap = StreamReadCap {
+        stream_id: prof_sid.clone(),
+        pubkey: peer_root_bytes,
+        script_hash: Some(peer_root_bytes),
+        root_id: Some(peer_root_bytes),
+        key: None,
+        secret: None,
+    };
+    let from_seq = register_read_cap_in_store(&node.db_path, &cap);
+    let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+    let weak_node = Arc::downgrade(node);
+    let _peer_root_owned = peer_root.to_string();
+    let sid_key = prof_sid.clone();
+    let stream_id = prof_sid.clone();
+    let db_path = node.db_path.clone();
+    let join = TOKIO_RT.spawn(async move {
+        let spec = assoc::Association::derive_iter([
+            (fit!("id"), prof_sid.fit()),
+            (fit!("pubkey"), peer_root_bytes.to_vec().fit()),
+            (fit!("script-hash"), peer_root_bytes.to_vec().fit()),
+            (fit!("root-id"), peer_root_bytes.to_vec().fit()),
+            (fit!("encrypted"), false.fit()),
+            (fit!("from-seq"), Item::Int(from_seq as i64)),
+            (fit!("share"), true.fit()),
+        ])
+        .fit();
+        let Ok(stream_out) =
+            follow_and_watch_stream_nodes(&db_path, peer_assoc.clone(), spec, &stream_id, from_seq)
+                .await
+        else {
+            return;
+        };
+        while let Ok(ev_item) = stream_out.receiver.recv_async().await {
+            let Some(node_live) = weak_node.upgrade() else {
+                return;
+            };
+            if let Some(e) = extract_assoc_entries(&ev_item) {
+                if e.get("type").and_then(item_as_str).as_deref() == Some("SubverseIdentity") {
+                    if let Some(av_sid) = e.get("avatar_stream").and_then(item_as_str) {
+                        sync_capability_with_retry(
+                            &peer_assoc,
+                            &node_live.db_path,
+                            av_sid,
+                            peer_root_bytes,
+                            Some(peer_root_bytes),
+                            None,
+                            true,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    });
+    let ah = join.abort_handle();
+    let mut g = node.inner.lock().unwrap();
+    if g.watched_system_streams.contains_key(&sid_key) {
+        ah.abort();
+    } else {
+        g.watched_system_streams.insert(sid_key, ah);
+    }
+}
+
+pub(crate) async fn poll_contact_profile_slots_async(node: &Arc<SubverseNode>) {
+    let (peer_assoc, contacts_list) = {
+        let g = node.inner.lock().unwrap();
+        let mut by_root: HashMap<String, Vec<String>> = HashMap::new();
+        for (r, c) in &g.contacts {
+            by_root.entry(r.clone()).or_default().extend(c.known_device_slots.iter().cloned());
+        }
+        for cmap in g.persona_contacts.values() {
+            for (r, c) in cmap {
+                by_root.entry(r.clone()).or_default().extend(c.known_device_slots.iter().cloned());
+            }
+        }
+        let list: Vec<(String, Vec<String>)> = by_root
+            .into_iter()
+            .map(|(r, slots)| (r, sanitize_slot_list(slots)))
+            .collect();
+        (g.peer_assoc.clone(), list)
+    };
+    for (root_addr, existing_slots) in contacts_list {
+        let Ok(root_bytes) = decode_digest_32(&root_addr) else {
+            continue;
+        };
+        let dht_key = profile_slots_dht_key(&root_bytes);
+        let remote_slots = dht_get_bytes_async(&peer_assoc, &dht_key)
+            .await
+            .and_then(|b| serde_json::from_slice::<DhtSlotListV1>(&b).ok())
+            .map(|p| sanitize_slot_list(p.slots))
+            .unwrap_or_default();
+        let mut combined = existing_slots.clone();
+        combined.extend(remote_slots);
+        let merged = sanitize_slot_list(combined);
+        if merged != existing_slots {
+            let mut g = node.inner.lock().unwrap();
+            if let Some(c) = g.contacts.get_mut(&root_addr) {
+                c.known_device_slots = merged.clone();
+            }
+            for cmap in g.persona_contacts.values_mut() {
+                if let Some(c) = cmap.get_mut(&root_addr) {
+                    c.known_device_slots = merged.clone();
+                }
+            }
+        }
+        for slot in &merged {
+            spawn_public_profile_slot_watcher(node, &root_addr, root_bytes, slot);
+        }
+    }
+}
+
+pub(crate) async fn announce_dm_slot_async(
+    node: &Arc<SubverseNode>,
+    owner_root_opt: Option<String>,
+    peer_root: &str,
+    peer_dh_pub: [u8; 32],
+) {
+    let keys = {
+        let g = node.inner.lock().unwrap();
+        owner_root_opt
+            .as_deref()
+            .and_then(|r| g.personas_keys.get(r).cloned())
+            .unwrap_or_else(|| node.keys_snapshot())
+    };
+    if !keys.provisioned || keys.device_slot_hex.is_empty() {
+        return;
+    }
+    let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+    let shared = dh_shared_secret(&keys.dh_secret, &peer_dh_pub);
+    let (dht_key, aead_key) = dm_slots_dht_keys(&shared, &keys.root_address, peer_root);
+    let aad = format!("subverse-dm-slots-v1:{}->{peer_root}", keys.root_address);
+
+    let remote_slots = match dht_get_bytes_async(&peer_assoc, &dht_key).await {
+        Some(ct) => graph_store::aead_open(&aead_key, &[], aad.as_bytes(), &ct)
+            .ok()
+            .and_then(|pt| serde_json::from_slice::<DhtSlotListV1>(&pt).ok())
+            .map(|p| sanitize_slot_list(p.slots))
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let mut combined = remote_slots.clone();
+    combined.push(keys.device_slot_hex.clone());
+    let merged = sanitize_slot_list(combined);
+    if !merged.is_empty() && merged != remote_slots {
+        if let Ok(pt) = serde_json::to_vec(&DhtSlotListV1 { slots: merged }) {
+            if let Ok(ct) = graph_store::aead_seal(&aead_key, &[], aad.as_bytes(), &pt) {
+                dht_put_bytes_async(&peer_assoc, &dht_key, &ct).await;
+            }
+        }
+    }
+}
+
+pub(crate) async fn poll_peer_dm_slots_async(node: &Arc<SubverseNode>) {
+    let active_keys = node.keys_snapshot();
+    if !active_keys.provisioned {
+        return;
+    }
+    let (peer_assoc, peers) = {
+        let g = node.inner.lock().unwrap();
+        let list: Vec<(String, String, [u8; 32], Option<[u8; 32]>, Option<String>)> = g
+            .weaves
+            .iter()
+            .filter_map(|(wid, w)| {
+                if w.kind == WeaveKind::Peer {
+                    Some((
+                        wid.clone(),
+                        w.peer_root.clone()?,
+                        w.peer_dh_pub?,
+                        w.peer_author_pk,
+                        w.owner_root.clone(),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        (g.peer_assoc.clone(), list)
+    };
+
+    let mut all_watchers: Vec<(String, StreamReadCap, u64)> = Vec::new();
+    let mut all_links: Vec<(String, String, i64)> = Vec::new();
+    let mut all_auto_intros: Vec<PendingAutoIntro> = Vec::new();
+    let mut updated_wids: Vec<String> = Vec::new();
+
+    for (wid, peer_root, peer_dh_pub, peer_author_pk, owner_root_opt) in peers {
+        let keys = {
+            let g = node.inner.lock().unwrap();
+            owner_root_opt
+                .as_deref()
+                .and_then(|r| g.personas_keys.get(r).cloned())
+                .unwrap_or_else(|| active_keys.clone())
+        };
+        if !keys.provisioned || (keys.is_anonymous && !keys.root_published) {
+            continue;
+        }
+        let shared = dh_shared_secret(&keys.dh_secret, &peer_dh_pub);
+        let (in_dht_key, in_aead_key) = dm_slots_dht_keys(&shared, &peer_root, &keys.root_address);
+        let in_aad = format!("subverse-dm-slots-v1:{peer_root}->{}", keys.root_address);
+        let peer_slots = match dht_get_bytes_async(&peer_assoc, &in_dht_key).await {
+            Some(ct) => graph_store::aead_open(&in_aead_key, &[], in_aad.as_bytes(), &ct)
+                .ok()
+                .and_then(|pt| serde_json::from_slice::<DhtSlotListV1>(&pt).ok())
+                .map(|p| sanitize_slot_list(p.slots))
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+
+        let (out_dht_key, out_aead_key) = dm_slots_dht_keys(&shared, &keys.root_address, &peer_root);
+        let out_aad = format!("subverse-dm-slots-v1:{}->{peer_root}", keys.root_address);
+        let own_remote_slots = match dht_get_bytes_async(&peer_assoc, &out_dht_key).await {
+            Some(ct) => graph_store::aead_open(&out_aead_key, &[], out_aad.as_bytes(), &ct)
+                .ok()
+                .and_then(|pt| serde_json::from_slice::<DhtSlotListV1>(&pt).ok())
+                .map(|p| sanitize_slot_list(p.slots))
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+
+        let my_out_sid = keys.derive_my_dm_out_cap(&peer_root, &peer_dh_pub).stream_id;
+        let should_announce = stream_tree_size_in_store(&node.db_path, &my_out_sid) > 0
+            && (!own_remote_slots.contains(&keys.device_slot_hex)
+                || !node.inner.lock().unwrap().announced_dm_weaves.contains(&wid));
+        if should_announce {
+            node.inner.lock().unwrap().announced_dm_weaves.insert(wid.clone());
+            announce_dm_slot_async(node, owner_root_opt.clone(), &peer_root, peer_dh_pub).await;
+        }
+
+        let mut g = node.inner.lock().unwrap();
+        let owner_roles = g
+            .persona_role_caps
+            .get(&keys.root_address)
+            .unwrap_or(&g.role_caps)
+            .clone();
+        let contacts_sids = keys.all_contacts_stream_ids(&owner_roles);
+        if let Some(c) = g
+            .persona_contacts
+            .entry(keys.root_address.clone())
+            .or_default()
+            .get_mut(&peer_root)
+        {
+            let mut merged = c.known_device_slots.clone();
+            merged.extend(peer_slots.iter().cloned());
+            c.known_device_slots = sanitize_slot_list(merged);
+        }
+        if keys.root_address == g.active_root_address {
+            if let Some(c) = g.contacts.get_mut(&peer_root) {
+                let mut merged = c.known_device_slots.clone();
+                merged.extend(peer_slots.iter().cloned());
+                c.known_device_slots = sanitize_slot_list(merged);
+            }
+        }
+        let SessionInner {
+            ref mut weaves,
+            ref contacts,
+            ref persona_contacts,
+            ref mut pending_intros,
+            ref mut pending_intro_dh,
+            ref mut pending_intro_slots,
+            ref mut intro_statuses,
+            ..
+        } = *g;
+        let owner_contacts = persona_contacts.get(&keys.root_address).unwrap_or(contacts);
+        if let Some(w) = weaves.get_mut(&wid) {
+            let mut added = false;
+            for slot in &peer_slots {
+                let rcap = keys.derive_peer_in_cap_for_slot(
+                    &peer_root,
+                    &peer_dh_pub,
+                    peer_author_pk.as_ref(),
+                    Some(slot),
+                );
+                grant_stream_to_persona(&node.db_path, &keys.root_address, &rcap.stream_id);
+                if !w.input_caps.iter().any(|c| c.stream_id == rcap.stream_id) {
+                    w.input_caps.push(rcap);
+                    added = true;
+                }
+            }
+            for slot in &own_remote_slots {
+                let rcap = keys.derive_my_dm_read_cap_for_slot(&peer_root, &peer_dh_pub, slot);
+                grant_stream_to_persona(&node.db_path, &keys.root_address, &rcap.stream_id);
+                if !w.input_caps.iter().any(|c| c.stream_id == rcap.stream_id) {
+                    w.input_caps.push(rcap);
+                    added = true;
+                }
+            }
+            if added {
+                let mut ictx = HydrateIntroContext {
+                    self_root: &keys.root_address,
+                    self_dh_sk: &keys.dh_secret,
+                    contacts_sids,
+                    contacts: owner_contacts,
+                    pending_intros,
+                    pending_intro_dh,
+                    pending_intro_slots,
+                    intro_statuses,
+                    pending_links: Vec::new(),
+                    pending_auto_intros: Vec::new(),
+                };
+                for (c, f) in hydrate_weave_inputs_sync(&node.db_path, w, Some(&mut ictx)) {
+                    all_watchers.push((wid.clone(), c, f));
+                }
+                all_links.extend(ictx.pending_links);
+                all_auto_intros.extend(ictx.pending_auto_intros);
+                updated_wids.push(wid);
+            }
+        }
+    }
+
+    if !all_links.is_empty() || !all_auto_intros.is_empty() {
+        let mut writes = Vec::new();
+        let mut auto_added = Vec::new();
+        {
+            let mut g = node.inner.lock().unwrap();
+            let mut by_owner_links: HashMap<String, Vec<(String, String, i64)>> = HashMap::new();
+            for (c, l, ts) in all_links {
+                let ok = g
+                    .weaves
+                    .values()
+                    .find(|w| w.peer_root.as_deref() == Some(c.as_str()))
+                    .and_then(|w| w.owner_root.clone())
+                    .unwrap_or_else(|| active_keys.root_address.clone());
+                by_owner_links.entry(ok).or_default().push((c, l, ts));
+            }
+            for (oroot, links) in by_owner_links {
+                let okeys = g
+                    .personas_keys
+                    .get(&oroot)
+                    .cloned()
+                    .unwrap_or_else(|| active_keys.clone());
+                queue_verified_links_locked(&node.db_path, &okeys, &mut g, links, &mut writes);
+            }
+            if !all_auto_intros.is_empty() {
+                let mut by_owner_autos: HashMap<String, Vec<PendingAutoIntro>> = HashMap::new();
+                for ai in all_auto_intros {
+                    let ok = g
+                        .weaves
+                        .get(&ai.view.introducer_weave_id)
+                        .and_then(|w| w.owner_root.clone())
+                        .unwrap_or_else(|| active_keys.root_address.clone());
+                    by_owner_autos.entry(ok).or_default().push(ai);
+                }
+                for (oroot, autos) in by_owner_autos {
+                    let okeys = g
+                        .personas_keys
+                        .get(&oroot)
+                        .cloned()
+                        .unwrap_or_else(|| active_keys.clone());
+                    let added_batch = queue_auto_intros_locked(
+                        &node.db_path,
+                        &okeys,
+                        &mut g,
+                        autos,
+                        &mut writes,
+                        &mut all_watchers,
+                    );
+                    auto_added.extend(added_batch);
+                }
+                for (awid, iwid, _) in &auto_added {
+                    if !updated_wids.contains(awid) {
+                        updated_wids.push(awid.clone());
+                    }
+                    if g.weaves.contains_key(iwid) && !updated_wids.contains(iwid) {
+                        updated_wids.push(iwid.clone());
+                    }
+                }
+            }
+        }
+        flush_pending_writes_async(&peer_assoc, writes).await;
+        if !auto_added.is_empty() {
+            spawn_unwatched_contact_profiles(node);
+            spawn_weave_local_input_pumps(node);
+            node.wake_mesh_worker();
+        }
+    }
+    if !all_watchers.is_empty() {
+        spawn_weave_input_watchers(node, all_watchers);
+    }
+    for wid in updated_wids {
+        node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+    }
+}
+
+pub(crate) fn spawn_system_stream_watchers(
+    node: &Arc<SubverseNode>,
+    root_frontier: u64,
+    vault_frontier: u64,
+    settings_frontier: u64,
+    contacts_frontier: u64,
+    weaves_frontier: u64,
+) {
+    let weak_node = Arc::downgrade(node);
+    let (peer_assoc, anchor_keys, persona_entries) = {
+        let g = node.inner.lock().unwrap();
+        let ak = g
+            .personas_order
+            .first()
+            .and_then(|r| g.personas_keys.get(r).cloned())
+            .unwrap_or_else(|| node.keys_snapshot());
+        let entries: Vec<(NodeKeys, HashMap<String, StreamWriteCap>)> = if g.personas_order.is_empty() {
+            vec![(ak.clone(), g.role_caps.clone())]
+        } else {
+            g.personas_order
+                .iter()
+                .filter_map(|r| {
+                    let k = g.personas_keys.get(r)?.clone();
+                    let rc = g.persona_role_caps.get(r).cloned().unwrap_or_default();
+                    Some((k, rc))
+                })
+                .collect()
+        };
+        (g.peer_assoc.clone(), ak, entries)
+    };
+    if !anchor_keys.provisioned {
+        return;
+    }
+
+    // 1. Root Public Identity Stream watcher (anchor + any additional published non-anon roots)
+    for (pkeys, proles) in &persona_entries {
+        if !pkeys.is_anonymous && (pkeys.persona_index == 0 || pkeys.root_published) {
+            let root_sid = pkeys.root_address.clone();
+            let already_root = node
+                .inner
+                .lock()
+                .unwrap()
+                .watched_system_streams
+                .contains_key(&root_sid);
+            if !already_root {
+                let r_front = if pkeys.persona_index == 0 {
+                    root_frontier
+                } else {
+                    read_stream_with_frontier(&node.db_path, &root_sid).1
+                };
+                let root_id_bytes = pkeys.root_id_bytes;
+                let weak_r = Weak::clone(&weak_node);
+                let pa = peer_assoc.clone();
+                let rsid_key = root_sid.clone();
+                let stream_id = root_sid.clone();
+                let db_path = node.db_path.clone();
+                let join = TOKIO_RT.spawn(async move {
+                    let spec = assoc::Association::derive_iter([
+                        (fit!("id"), root_sid.fit()),
+                        (fit!("script-hash"), root_id_bytes.to_vec().fit()),
+                        (fit!("root-id"), root_id_bytes.to_vec().fit()),
+                        (fit!("kind"), fit!("root")),
+                        (fit!("encrypted"), false.fit()),
+                        (fit!("from-seq"), Item::Int(r_front as i64)),
+                        (fit!("share"), true.fit()),
+                    ])
+                    .fit();
+                    let Ok(stream_out) = follow_and_watch_stream_nodes(
+                        &db_path,
+                        pa.clone(),
+                        spec,
+                        &stream_id,
+                        r_front,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    while let Ok(ev_item) = stream_out.receiver.recv_async().await {
+                        let Some(node_live) = weak_r.upgrade() else {
+                            return;
+                        };
+                        if let Some(e) = extract_assoc_entries(&ev_item) {
+                            if e.get("type").and_then(item_as_str).as_deref() == Some("SubverseIdentity") {
+                                apply_own_profile_event(&node_live, &pa, root_id_bytes, &e).await;
+                            }
+                        }
+                    }
+                });
+                let ah = join.abort_handle();
+                let mut g = node.inner.lock().unwrap();
+                if g.watched_system_streams.contains_key(&rsid_key) {
+                    ah.abort();
+                } else {
+                    g.watched_system_streams.insert(rsid_key, ah);
+                }
+            }
+        }
+
+        // Per-persona private `"contacts"` & `"media"` watchers
+        if let Some(ccap) = proles.get("contacts").cloned() {
+            let cf = if pkeys.persona_index == 0 && contacts_frontier > 0 {
+                contacts_frontier
+            } else {
+                read_stream_with_frontier(&node.db_path, &ccap.stream_id).1
+            };
+            spawn_role_stream_watcher(
+                node,
+                "contacts",
+                ccap.to_read_cap(),
+                cf,
+                false,
+                Some(pkeys.root_address.clone()),
+            );
+        }
+        if let Some(mcap) = proles.get("media").cloned() {
+            let mf = read_stream_with_frontier(&node.db_path, &mcap.stream_id).1;
+            spawn_role_stream_watcher(
+                node,
+                "media",
+                mcap.to_read_cap(),
+                mf,
+                false,
+                Some(pkeys.root_address.clone()),
+            );
+        }
+    }
+
+    // 1b. Anchor per-device profile(slot) watcher
+    spawn_own_profile_slot_watcher(node, &anchor_keys.base_device_slot_hex);
+
+    // 2. Private Vault Stream watcher (own device write slot on anchor)
+    {
+        let v_cap = anchor_keys.vault_cap.to_read_cap();
+        let v_sid_key = v_cap.stream_id.clone();
+        let already_v = node
+            .inner
+            .lock()
+            .unwrap()
+            .watched_system_streams
+            .contains_key(&v_sid_key);
+        if !already_v {
+            let weak_v = Weak::clone(&weak_node);
+            let pa = peer_assoc.clone();
+            let db_path = node.db_path.clone();
+            let join = TOKIO_RT.spawn(async move {
+                let spec = v_cap.to_watch_spec(vault_frontier, true);
+                let Ok(stream_out) = follow_and_watch_stream_nodes(
+                    &db_path,
+                    pa.clone(),
+                    spec,
+                    &v_cap.stream_id,
+                    vault_frontier,
+                )
+                .await
+                else {
+                    return;
+                };
+                while let Ok(ev_item) = stream_out.receiver.recv_async().await {
+                    let Some(node_live) = weak_v.upgrade() else {
+                        return;
+                    };
+                    let Some(e) = extract_assoc_entries(&ev_item) else {
+                        continue;
+                    };
+                    match e.get("type").and_then(item_as_str).as_deref() {
+                        Some("VaultStream") => {
+                            let (Some(role), Some(cap)) = (
+                                e.get("role").and_then(item_as_str),
+                                StreamWriteCap::from_item(&ev_item),
+                            ) else {
+                                continue;
+                            };
+                            let _ = register_write_cap_in_store(&node_live.db_path, &cap);
+                            let (prev_sid, owner_opt) = {
+                                let mut g = node_live.inner.lock().unwrap();
+                                g.recorded_vault_roles.insert(role.clone());
+                                let ak_root = g
+                                    .personas_order
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or_else(|| g.active_root_address.clone());
+                                let prev = if let Some(amap) = g.persona_role_caps.get_mut(&ak_root) {
+                                    amap.insert(role.clone(), cap.clone()).map(|c| c.stream_id)
+                                } else {
+                                    g.role_caps.insert(role.clone(), cap.clone()).map(|c| c.stream_id)
+                                };
+                                if g.active_root_address == ak_root {
+                                    g.role_caps.insert(role.clone(), cap.clone());
+                                }
+                                let owner = if is_global_vault_role(&role) {
+                                    None
+                                } else {
+                                    Some(ak_root)
+                                };
+                                (prev, owner)
+                            };
+                            if prev_sid.as_deref() != Some(cap.stream_id.as_str()) {
+                                spawn_role_stream_watcher(
+                                    &node_live,
+                                    &role,
+                                    cap.to_read_cap(),
+                                    0,
+                                    false,
+                                    owner_opt,
+                                );
+                            }
+                        }
+                        Some("VaultDevice") => {
+                            if let Some(rec) = parse_vault_device_entry(&e) {
+                                {
+                                    let mut g = node_live.inner.lock().unwrap();
+                                    upsert_vault_device_record(&mut g.vault_devices, rec);
+                                }
+                                node_live.host.on_event(NodeEvent::DevicePairChanged);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let ah = join.abort_handle();
+            let mut g = node.inner.lock().unwrap();
+            if g.watched_system_streams.contains_key(&v_sid_key) {
+                ah.abort();
+            } else {
+                g.watched_system_streams.insert(v_sid_key, ah);
+            }
+        }
+    }
+
+    // 3. Global own-device role substream watchers (`personas`, `weaves`, `settings`) on anchor
+    let anchor_roles = {
+        let g = node.inner.lock().unwrap();
+        g.persona_role_caps
+            .get(&anchor_keys.root_address)
+            .cloned()
+            .unwrap_or_else(|| g.role_caps.clone())
+    };
+    if let Some(pcap) = anchor_roles.get("personas").cloned() {
+        let pf = read_stream_with_frontier(&node.db_path, &pcap.stream_id).1;
+        spawn_role_stream_watcher(node, "personas", pcap.to_read_cap(), pf, false, None);
+    }
+    if let Some(wcap) = anchor_roles.get("weaves").cloned() {
+        spawn_role_stream_watcher(
+            node,
+            "weaves",
+            wcap.to_read_cap(),
+            weaves_frontier,
+            false,
+            None,
+        );
+    }
+    if let Some(scap) = anchor_roles.get("settings").cloned() {
+        spawn_role_stream_watcher(
+            node,
+            "settings",
+            scap.to_read_cap(),
+            settings_frontier,
+            false,
+            None,
+        );
+    }
+
+    // 4. Strictly read-only watchers for all paired sibling device slots
+    for slot in &anchor_keys.base_known_device_slots {
+        if slot != &anchor_keys.base_device_slot_hex {
+            attach_sibling_device_slot(node, slot);
+        }
+    }
+}
+
+pub(crate) fn spawn_role_stream_watcher(
+    node: &Arc<SubverseNode>,
+    role: &str,
+    read_cap: StreamReadCap,
+    from_seq: u64,
+    from_sibling: bool,
+    owner_root_opt: Option<String>,
+) {
+    let already_watched = node
+        .inner
+        .lock()
+        .unwrap()
+        .watched_system_streams
+        .contains_key(&read_cap.stream_id);
+    if already_watched {
+        return;
+    }
+    let weak_node = Arc::downgrade(node);
+    let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+    let role_name = role.to_string();
+    let sid_key = read_cap.stream_id.clone();
+    let db_path = node.db_path.clone();
+
+    let join = TOKIO_RT.spawn(async move {
+        let spec = read_cap.to_watch_spec(from_seq, true);
+        let Ok(stream_out) = follow_and_watch_stream_nodes(
+            &db_path,
+            peer_assoc.clone(),
+            spec,
+            &read_cap.stream_id,
+            from_seq,
+        )
+        .await
+        else {
+            return;
+        };
+        while let Ok(ev_item) = stream_out.receiver.recv_async().await {
+            let Some(node_live) = weak_node.upgrade() else {
+                return;
+            };
+            match role_name.as_str() {
+                "personas" => {
+                    if let Some(e) = extract_assoc_entries(&ev_item) {
+                        if e.get("type").and_then(item_as_str).as_deref() == Some("VaultPersona") {
+                            if let Some(parsed) = parse_vault_persona_entry(&e) {
+                                let (new_info, drawer_to_save) = {
+                                    let mut g = node_live.inner.lock().unwrap();
+                                    let res = reconcile_vault_persona_locked(
+                                        &node_live.db_path,
+                                        &parsed,
+                                        &mut g,
+                                    );
+                                    (res, g.drawer_state.clone())
+                                };
+                                if let Some(ref dr) = drawer_to_save {
+                                    let _ = save_drawer_state(&node_live.host, dr);
+                                }
+                                if let Some((_rec, new_pkeys, new_proles, _)) = new_info {
+                                    if let Some(ccap) = new_proles.get("contacts").cloned() {
+                                        let cf = read_stream_with_frontier(&node_live.db_path, &ccap.stream_id).1;
+                                        spawn_role_stream_watcher(
+                                            &node_live,
+                                            "contacts",
+                                            ccap.to_read_cap(),
+                                            cf,
+                                            false,
+                                            Some(new_pkeys.root_address.clone()),
+                                        );
+                                    }
+                                    if let Some(mcap) = new_proles.get("media").cloned() {
+                                        let mf = read_stream_with_frontier(&node_live.db_path, &mcap.stream_id).1;
+                                        spawn_role_stream_watcher(
+                                            &node_live,
+                                            "media",
+                                            mcap.to_read_cap(),
+                                            mf,
+                                            false,
+                                            Some(new_pkeys.root_address.clone()),
+                                        );
+                                    }
+                                    for bslot in &new_pkeys.base_known_device_slots {
+                                        if bslot != &new_pkeys.base_device_slot_hex {
+                                            let p_sib_slot = seed::derive_persona_device_slot(
+                                                &new_pkeys.persona_drawer_secret,
+                                                bslot,
+                                                new_pkeys.persona_index,
+                                            );
+                                            for role_sub in ["contacts", "media"] {
+                                                let rcap = new_pkeys.derive_role_read_cap_for_slot(role_sub, &p_sib_slot);
+                                                let rf = register_read_cap_in_store(&node_live.db_path, &rcap);
+                                                grant_stream_to_persona(&node_live.db_path, &new_pkeys.root_address, &rcap.stream_id);
+                                                spawn_role_stream_watcher(
+                                                    &node_live,
+                                                    role_sub,
+                                                    rcap,
+                                                    rf,
+                                                    true,
+                                                    Some(new_pkeys.root_address.clone()),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                node_live.host.on_event(NodeEvent::OnboardingChanged);
+                            }
+                        }
+                    }
+                }
+                "weaves" => {
+                    let (res, anchor_keys) = {
+                        let mut g = node_live.inner.lock().unwrap();
+                        let ak = g
+                            .personas_order
+                            .first()
+                            .and_then(|r| g.personas_keys.get(r).cloned())
+                            .unwrap_or_else(|| node_live.keys_snapshot());
+                        let r = apply_persisted_weave_item(
+                            &node_live.db_path,
+                            &ak,
+                            from_sibling,
+                            &mut g,
+                            &ev_item,
+                        );
+                        (r, ak)
+                    };
+                    if let Some((wid, mut watchers, pump_opt, pending_links, pending_auto)) = res {
+                        let mut touched = vec![wid.clone()];
+                        if !pending_links.is_empty() || !pending_auto.is_empty() {
+                            let mut link_writes = Vec::new();
+                            let auto_added = {
+                                let mut g = node_live.inner.lock().unwrap();
+                                let w_keys = g
+                                    .weaves
+                                    .get(&wid)
+                                    .and_then(|w| w.owner_root.as_deref())
+                                    .and_then(|r| g.personas_keys.get(r).cloned())
+                                    .unwrap_or(anchor_keys);
+                                queue_verified_links_locked(
+                                    &node_live.db_path,
+                                    &w_keys,
+                                    &mut g,
+                                    pending_links,
+                                    &mut link_writes,
+                                );
+                                let added = queue_auto_intros_locked(
+                                    &node_live.db_path,
+                                    &w_keys,
+                                    &mut g,
+                                    pending_auto,
+                                    &mut link_writes,
+                                    &mut watchers,
+                                );
+                                for (awid, iwid, _) in &added {
+                                    if !touched.contains(awid) {
+                                        touched.push(awid.clone());
+                                    }
+                                    if g.weaves.contains_key(iwid) && !touched.contains(iwid) {
+                                        touched.push(iwid.clone());
+                                    }
+                                }
+                                added
+                            };
+                            flush_pending_writes_async(&peer_assoc, link_writes).await;
+                            if !auto_added.is_empty() {
+                                spawn_unwatched_contact_profiles(&node_live);
+                                node_live.wake_mesh_worker();
+                            }
+                        }
+                        if let Some((pwid, rx)) = pump_opt {
+                            spawn_weave_display_pump(Arc::downgrade(&node_live), pwid, rx);
+                        }
+                        spawn_weave_input_watchers(&node_live, watchers);
+                        spawn_weave_local_input_pumps(&node_live);
+                        for twid in touched {
+                            node_live.host.on_event(NodeEvent::WeaveUpdated { weave_id: twid });
+                        }
+                    }
+                }
+                "settings" => {
+                    let new_relays = {
+                        let mut g = node_live.inner.lock().unwrap();
+                        let inner = &mut *g;
+                        apply_node_settings_item(
+                            &ev_item,
+                            &mut inner.shipping_address,
+                            &mut inner.saved_relays,
+                            &mut inner.seeded_batteries,
+                        )
+                    };
+                    for r in new_relays {
+                        let _ = kcats_p2p::peer_relay(peer_assoc.clone(), r.fit())
+                            .into_future()
+                            .await;
+                    }
+                }
+                "contacts" => {
+                    if let Some(e) = extract_assoc_entries(&ev_item) {
+                        match e.get("type").and_then(item_as_str).as_deref() {
+                            Some("PeerContact") => {
+                                if let (Some(root_addr), Some(dev), Some(dh_pk)) = (
+                                    e.get("root_address").and_then(item_as_str),
+                                    e.get("device_name").and_then(item_as_str),
+                                    e.get("dh_pubkey").and_then(extract_bytes_32),
+                                ) {
+                                    let auth_pk = e.get("author_pubkey").and_then(extract_bytes_32);
+                                    let item_slots = match e.get("device_slots") {
+                                        Some(Item::List(l)) => {
+                                            sanitize_slot_list(l.iter().filter_map(item_as_str))
+                                        }
+                                        _ => Vec::new(),
+                                    };
+                                    let last_seen = e
+                                        .get("last_seen_ms")
+                                        .and_then(mapper::item_as_i64)
+                                        .unwrap_or(0);
+                                    let mut extra_watchers = Vec::new();
+                                    let mut auto_writes = Vec::new();
+                                    let mut added_autos = Vec::new();
+                                    let peer_wid = {
+                                        let mut g = node_live.inner.lock().unwrap();
+                                        let owner_keys = owner_root_opt
+                                            .as_deref()
+                                            .and_then(|r| g.personas_keys.get(r).cloned())
+                                            .unwrap_or_else(|| node_live.keys_snapshot());
+                                        let pwid = peer_weave_id_for_persona(
+                                            owner_keys.persona_index,
+                                            &owner_keys.root_address,
+                                            &root_addr,
+                                        );
+                                        let p_contacts = g
+                                            .persona_contacts
+                                            .entry(owner_keys.root_address.clone())
+                                            .or_default();
+                                        let mut merged_slots = p_contacts
+                                            .get(&root_addr)
+                                            .map(|c| c.known_device_slots.clone())
+                                            .unwrap_or_default();
+                                        merged_slots.extend(item_slots.iter().cloned());
+                                        let merged_slots = sanitize_slot_list(merged_slots);
+                                        let c_info = PeerContactInfo {
+                                            root_address: root_addr.clone(),
+                                            device_name: dev,
+                                            dh_pubkey: dh_pk,
+                                            author_pubkey: auth_pk,
+                                            known_device_slots: merged_slots.clone(),
+                                            last_seen_ms: last_seen,
+                                        };
+                                        p_contacts.insert(root_addr.clone(), c_info.clone());
+                                        if owner_keys.root_address == g.active_root_address {
+                                            g.contacts.insert(root_addr.clone(), c_info);
+                                        }
+                                        let owner_roles = g
+                                            .persona_role_caps
+                                            .get(&owner_keys.root_address)
+                                            .unwrap_or(&g.role_caps);
+                                        let contacts_sids = owner_keys.all_contacts_stream_ids(owner_roles);
+                                        let mut pending_auto: Vec<PendingAutoIntro> = Vec::new();
+                                        {
+                                            let SessionInner {
+                                                ref mut weaves,
+                                                ref contacts,
+                                                ref persona_contacts,
+                                                ref mut pending_intros,
+                                                ref mut pending_intro_dh,
+                                                ref mut pending_intro_slots,
+                                                ref mut intro_statuses,
+                                                ..
+                                            } = *g;
+                                            let owner_c = persona_contacts
+                                                .get(&owner_keys.root_address)
+                                                .unwrap_or(contacts);
+                                            if let Some(w) = weaves.get_mut(&pwid) {
+                                                let mut added = false;
+                                                for slot in &merged_slots {
+                                                    let rcap = owner_keys.derive_peer_in_cap_for_slot(
+                                                        &root_addr,
+                                                        &dh_pk,
+                                                        auth_pk.as_ref(),
+                                                        Some(slot),
+                                                    );
+                                                    grant_stream_to_persona(
+                                                        &node_live.db_path,
+                                                        &owner_keys.root_address,
+                                                        &rcap.stream_id,
+                                                    );
+                                                    if !w
+                                                        .input_caps
+                                                        .iter()
+                                                        .any(|c| c.stream_id == rcap.stream_id)
+                                                    {
+                                                        w.input_caps.push(rcap);
+                                                        added = true;
+                                                    }
+                                                }
+                                                if added {
+                                                    let mut ictx = HydrateIntroContext {
+                                                        self_root: &owner_keys.root_address,
+                                                        self_dh_sk: &owner_keys.dh_secret,
+                                                        contacts_sids,
+                                                        contacts: owner_c,
+                                                        pending_intros,
+                                                        pending_intro_dh,
+                                                        pending_intro_slots,
+                                                        intro_statuses,
+                                                        pending_links: Vec::new(),
+                                                        pending_auto_intros: Vec::new(),
+                                                    };
+                                                    for (c, f) in hydrate_weave_inputs_sync(
+                                                        &node_live.db_path,
+                                                        w,
+                                                        Some(&mut ictx),
+                                                    ) {
+                                                        extra_watchers.push((pwid.clone(), c, f));
+                                                    }
+                                                    pending_auto.extend(ictx.pending_auto_intros);
+                                                }
+                                            }
+                                        }
+                                        if !pending_auto.is_empty() {
+                                            added_autos = queue_auto_intros_locked(
+                                                &node_live.db_path,
+                                                &owner_keys,
+                                                &mut g,
+                                                pending_auto,
+                                                &mut auto_writes,
+                                                &mut extra_watchers,
+                                            );
+                                        }
+                                        pwid
+                                    };
+                                    if !auto_writes.is_empty() {
+                                        flush_pending_writes_async(&peer_assoc, auto_writes).await;
+                                    }
+                                    spawn_public_profile_watcher(&node_live, &root_addr);
+                                    if !added_autos.is_empty() {
+                                        spawn_unwatched_contact_profiles(&node_live);
+                                        spawn_weave_local_input_pumps(&node_live);
+                                        node_live.wake_mesh_worker();
+                                        for (awid, _, _) in added_autos {
+                                            node_live.host.on_event(NodeEvent::WeaveUpdated {
+                                                weave_id: awid,
+                                            });
+                                        }
+                                    }
+                                    if !extra_watchers.is_empty() {
+                                        spawn_weave_input_watchers(&node_live, extra_watchers);
+                                        node_live
+                                            .host
+                                            .on_event(NodeEvent::WeaveUpdated { weave_id: peer_wid });
+                                    }
+                                }
+                            }
+                            Some("IntroDecision") => {
+                                if let (Some(inv_id), Some(st)) = (
+                                    e.get("invite_id").and_then(item_as_str),
+                                    e.get("status").and_then(item_as_str),
+                                ) {
+                                    let mut g = node_live.inner.lock().unwrap();
+                                    g.pending_intros.remove(&inv_id);
+                                    g.pending_intro_dh.remove(&inv_id);
+                                    g.pending_intro_slots.remove(&inv_id);
+                                    g.intro_statuses.insert(inv_id, st);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let ah = join.abort_handle();
+    let mut g = node.inner.lock().unwrap();
+    if g.watched_system_streams.contains_key(&sid_key) {
+        ah.abort();
+    } else {
+        g.watched_system_streams.insert(sid_key, ah);
+    }
+}
+
+/// Watches a trusted contact's public root + per-device `profile(slot)` streams so their
+/// `SubverseIdentity`, `Person`, checked public contact endpoints, `DiffieHellmanKey` rotations,
+/// and `avatar_stream` automatically sync into `subverse.db` (`_asserter = peer_root`).
+pub(crate) fn spawn_public_profile_watcher(node: &Arc<SubverseNode>, peer_root: &str) {
+    let clean_root = peer_root.trim();
+    if clean_root.is_empty() || clean_root == node.keys_snapshot().root_address {
+        return;
+    }
+    let Ok(peer_root_bytes) = decode_digest_32(clean_root) else {
+        return;
+    };
+
+    let known_slots = {
+        let g = node.inner.lock().unwrap();
+        g.contacts
+            .get(clean_root)
+            .or_else(|| g.persona_contacts.values().find_map(|m| m.get(clean_root)))
+            .map(|c| c.known_device_slots.clone())
+            .unwrap_or_default()
+    };
+    for slot in &known_slots {
+        spawn_public_profile_slot_watcher(node, clean_root, peer_root_bytes, slot);
+    }
+
+    let already_root_watched = node
+        .inner
+        .lock()
+        .unwrap()
+        .watched_public_profiles
+        .contains_key(clean_root);
+    if already_root_watched {
+        return;
+    }
+
+    let from_seq = read_stream_with_frontier(&node.db_path, clean_root).1;
+    let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+    let weak_node = Arc::downgrade(node);
+    let root_str = clean_root.to_string();
+    let root_key = clean_root.to_string();
+    let db_path = node.db_path.clone();
+
+    let join = TOKIO_RT.spawn(async move {
+        // Also check DHT `subverse-profile-slots-v1` immediately so contact device profile edits sync ASAP.
+        let dht_slots = dht_get_bytes_async(&peer_assoc, &profile_slots_dht_key(&peer_root_bytes))
+            .await
+            .and_then(|b| serde_json::from_slice::<DhtSlotListV1>(&b).ok())
+            .map(|p| sanitize_slot_list(p.slots))
+            .unwrap_or_default();
+        if !dht_slots.is_empty() {
+            if let Some(nl) = weak_node.upgrade() {
+                {
+                    let mut g = nl.inner.lock().unwrap();
+                    if let Some(c) = g.contacts.get_mut(&root_str) {
+                        let mut combined = c.known_device_slots.clone();
+                        combined.extend(dht_slots.iter().cloned());
+                        c.known_device_slots = sanitize_slot_list(combined);
+                    }
+                }
+                for slot in &dht_slots {
+                    spawn_public_profile_slot_watcher(&nl, &root_str, peer_root_bytes, slot);
+                }
+            }
+        }
+
+        let spec = assoc::Association::derive_iter([
+            (fit!("id"), root_str.clone().fit()),
+            (fit!("script-hash"), peer_root_bytes.to_vec().fit()),
+            (fit!("root-id"), peer_root_bytes.to_vec().fit()),
+            (fit!("kind"), fit!("root")),
+            (fit!("encrypted"), false.fit()),
+            (fit!("from-seq"), Item::Int(from_seq as i64)),
+            (fit!("share"), true.fit()),
+        ])
+        .fit();
+        let Ok(stream_out) = follow_and_watch_stream_nodes(
+            &db_path,
+            peer_assoc.clone(),
+            spec,
+            &root_str,
+            from_seq,
+        )
+        .await
+        else {
+            return;
+        };
+        while let Ok(ev_item) = stream_out.receiver.recv_async().await {
+            let Some(node_live) = weak_node.upgrade() else {
+                return;
+            };
+            if let Some(e) = extract_assoc_entries(&ev_item) {
+                match e.get("type").and_then(item_as_str).as_deref() {
+                    Some("SubverseIdentity") => {
+                        if let Some(av_sid) = e.get("avatar_stream").and_then(item_as_str) {
+                            sync_capability_with_retry(
+                                &peer_assoc,
+                                &node_live.db_path,
+                                av_sid,
+                                peer_root_bytes,
+                                Some(peer_root_bytes),
+                                None,
+                                true,
+                            )
+                            .await;
+                        }
+                    }
+                    Some("DiffieHellmanKey") => {
+                        if let Some(new_dh) = e.get("pubkey").and_then(extract_bytes_32) {
+                            let mut g = node_live.inner.lock().unwrap();
+                            if let Some(c) = g.contacts.get_mut(&root_str) {
+                                c.dh_pubkey = new_dh;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let ah = join.abort_handle();
+    let mut g = node.inner.lock().unwrap();
+    if g.watched_public_profiles.contains_key(&root_key) {
+        ah.abort();
+    } else {
+        g.watched_public_profiles.insert(root_key, ah);
+    }
+}
+
+pub(crate) fn spawn_unwatched_contact_profiles(node: &Arc<SubverseNode>) {
+    let contact_roots: Vec<String> = {
+        let g = node.inner.lock().unwrap();
+        g.contacts.keys().cloned().collect()
+    };
+    for root in contact_roots {
+        spawn_public_profile_watcher(node, &root);
+    }
+}
+
+pub const DEFAULT_RELAY_MULTIADDR: &str = "/dns6/home.jweiss.com/tcp/41017";
+
+pub(crate) async fn dial_configured_relays_async(
+    peer_assoc: &Item,
+    saved_relays: &[String],
+    online: bool,
+    use_default_relay: bool,
+) {
+    if online || cfg!(test) {
+        for r in saved_relays {
+            let _ = kcats_p2p::peer_relay(peer_assoc.clone(), r.clone().fit())
+                .into_future()
+                .await;
+        }
+        if use_default_relay
+            && !cfg!(test)
+            && !saved_relays.iter().any(|r| r == DEFAULT_RELAY_MULTIADDR)
+        {
+            let _ = kcats_p2p::peer_relay(
+                peer_assoc.clone(),
+                DEFAULT_RELAY_MULTIADDR.to_string().fit(),
+            )
+            .into_future()
+            .await;
+        }
+        #[cfg(all(target_os = "android", target_arch = "x86_64", not(test)))]
+        {
+            let _ = kcats_p2p::peer_relay(
+                peer_assoc.clone(),
+                "/ip4/10.0.2.2/tcp/41017".to_string().fit(),
+            )
+            .into_future()
+            .await;
+        }
+    }
+    #[cfg(all(target_os = "android", not(test)))]
+    {
+        let usb_tunnel_up = tokio::task::spawn_blocking(|| {
+            std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], 41017)),
+                Duration::from_millis(80),
+            )
+            .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if usb_tunnel_up {
+            let _ = kcats_p2p::peer_relay(
+                peer_assoc.clone(),
+                "/ip4/127.0.0.1/tcp/41017".to_string().fit(),
+            )
+            .into_future()
+            .await;
+        }
+    }
+}
+
+pub(crate) async fn run_slot_sync_async(node: &Arc<SubverseNode>) {
+    sync_profile_slots_async(node).await;
+    sync_device_manifest_async(node).await;
+    poll_peer_dm_slots_async(node).await;
+    poll_contact_profile_slots_async(node).await;
+}
+
+pub(crate) fn compute_bg_worker_wait(
+    prev_count: usize,
+    online: bool,
+    ac: bool,
+    fg: bool,
+    relay_backoff_secs: u64,
+) -> Duration {
+    if prev_count == 0 {
+        if !online && !cfg!(test) {
+            Duration::from_secs(3600)
+        } else {
+            Duration::from_secs(relay_backoff_secs.clamp(10, 300))
+        }
+    } else if cfg!(test) {
+        Duration::from_secs(3)
+    } else if cfg!(all(not(target_os = "android"), not(test))) {
+        Duration::from_secs(60)
+    } else if !ac && !fg {
+        Duration::from_secs(1800)
+    } else {
+        Duration::from_secs(300)
+    }
+}
+
+/// Event-driven background Tokio mesh task:
+/// - Connects saved relays and the default IPv6 relay hub (with exponential backoff when offline/disconnected).
+/// - Subscribes to `peer_subscribe_count` so peer count changes and initial slot syncs run instantaneously with zero polling.
+/// - Runs periodic slot polling infrequently on AC/foreground (5m) and minimally on battery background (30m).
+pub(crate) fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
+    TOKIO_RT.spawn(async move {
+        let Some(node_init) = weak_node.upgrade() else {
+            return;
+        };
+        let (pa_init, relays_init, online_init, use_default_relay) = {
+            let g = node_init.inner.lock().unwrap();
+            (
+                g.peer_assoc.clone(),
+                g.saved_relays.clone(),
+                node_init.state_hub.latest_network().online,
+                node_init.use_default_relay,
+            )
+        };
+        let Ok(mut peer_count_rx) = kcats_p2p::peer_subscribe_count(pa_init.clone()) else {
+            return;
+        };
+        let mut wake_rx = node_init.mesh_wake_tx.subscribe();
+        drop(node_init);
+
+        dial_configured_relays_async(&pa_init, &relays_init, online_init, use_default_relay).await;
+
+        let mut prev_count = *peer_count_rx.borrow_and_update();
+        let mut last_slot_sync: Option<Instant> = None;
+        let mut relay_backoff_secs: u64 = 10;
+        #[cfg(all(not(target_os = "android"), not(test)))]
+        let mut last_desktop_refresh: Option<Instant> = None;
+
+        if prev_count > 0 {
+            if let Some(node) = weak_node.upgrade() {
+                let changed = {
+                    let mut g = node.inner.lock().unwrap();
+                    if prev_count != g.last_peer_count {
+                        g.last_peer_count = prev_count;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    node.host.on_event(NodeEvent::PeersChanged {
+                        count: prev_count as u32,
+                    });
+                }
+                if node.keys_snapshot().provisioned {
+                    last_slot_sync = Some(Instant::now());
+                    run_slot_sync_async(&node).await;
+                }
+            } else {
+                return;
+            }
+        }
+
+        let init_wait = {
+            let Some(node) = weak_node.upgrade() else {
+                return;
+            };
+            let net = node.state_hub.latest_network();
+            let pow = node.state_hub.latest_power();
+            let fg = node
+                .app_foreground
+                .load(std::sync::atomic::Ordering::Relaxed);
+            compute_bg_worker_wait(
+                prev_count,
+                net.online,
+                is_ac_power_snapshot(&pow),
+                fg,
+                relay_backoff_secs,
+            )
+        };
+        let timer = tokio::time::sleep(init_wait);
+        tokio::pin!(timer);
+
+        loop {
+            tokio::select! {
+                res = peer_count_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    let count = *peer_count_rx.borrow_and_update();
+                    let Some(node) = weak_node.upgrade() else {
+                        return;
+                    };
+                    let changed = {
+                        let mut g = node.inner.lock().unwrap();
+                        if count != g.last_peer_count {
+                            g.last_peer_count = count;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        node.host.on_event(NodeEvent::PeersChanged {
+                            count: count as u32,
+                        });
+                    }
+                    let dropped_to_zero = prev_count > 0 && count == 0;
+                    if count > 0 || dropped_to_zero {
+                        relay_backoff_secs = 10;
+                    }
+                    #[cfg(all(not(target_os = "android"), not(test)))]
+                    if dropped_to_zero {
+                        let prev_net = node.state_hub.latest_network();
+                        let new_net_host = node.host.network_state();
+                        let new_net_snap = to_net_snapshot(&new_net_host);
+                        if new_net_snap != prev_net {
+                            last_desktop_refresh = Some(Instant::now());
+                            node.notify_network_changed(new_net_host);
+                        } else if new_net_host.online
+                            && last_desktop_refresh
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+                        {
+                            last_desktop_refresh = Some(Instant::now());
+                            let pa = {
+                                let g = node.inner.lock().unwrap();
+                                g.peer_assoc.clone()
+                            };
+                            TOKIO_RT.spawn(async move {
+                                let _ = kcats_p2p::peer_refresh_network(pa)
+                                    .into_future()
+                                    .await;
+                            });
+                        }
+                    }
+                    if count > prev_count
+                        && node.keys_snapshot().provisioned
+                        && (prev_count == 0
+                            || last_slot_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)))
+                    {
+                        last_slot_sync = Some(Instant::now());
+                        run_slot_sync_async(&node).await;
+                    }
+                    prev_count = count;
+
+                    let net = node.state_hub.latest_network();
+                    let pow = node.state_hub.latest_power();
+                    let fg = node
+                        .app_foreground
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    let next_wait = if dropped_to_zero && (net.online || cfg!(test)) {
+                        Duration::from_secs(2)
+                    } else {
+                        compute_bg_worker_wait(
+                            prev_count,
+                            net.online,
+                            is_ac_power_snapshot(&pow),
+                            fg,
+                            relay_backoff_secs,
+                        )
+                    };
+                    timer.as_mut().reset(tokio::time::Instant::now() + next_wait);
+                }
+                res = wake_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    let _ = wake_rx.borrow_and_update();
+                    let Some(node) = weak_node.upgrade() else {
+                        return;
+                    };
+                    let net = node.state_hub.latest_network();
+                    let pow = node.state_hub.latest_power();
+                    let ac = is_ac_power_snapshot(&pow);
+                    let fg = node
+                        .app_foreground
+                        .load(std::sync::atomic::Ordering::Relaxed);
+
+                    if prev_count == 0 && (net.online || cfg!(test)) {
+                        relay_backoff_secs = 10;
+                        let (pa, relays) = {
+                            let g = node.inner.lock().unwrap();
+                            (g.peer_assoc.clone(), g.saved_relays.clone())
+                        };
+                        dial_configured_relays_async(&pa, &relays, net.online, node.use_default_relay).await;
+                    } else if prev_count > 0
+                        && node.keys_snapshot().provisioned
+                        && (fg || ac)
+                        && last_slot_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                    {
+                        last_slot_sync = Some(Instant::now());
+                        run_slot_sync_async(&node).await;
+                    }
+
+                    let next_wait = compute_bg_worker_wait(
+                        prev_count,
+                        net.online,
+                        ac,
+                        fg,
+                        relay_backoff_secs,
+                    );
+                    timer.as_mut().reset(tokio::time::Instant::now() + next_wait);
+                }
+                _ = &mut timer => {
+                    let Some(node) = weak_node.upgrade() else {
+                        return;
+                    };
+                    #[cfg(all(not(target_os = "android"), not(test)))]
+                    {
+                        let prev_net = node.state_hub.latest_network();
+                        let new_net_host = node.host.network_state();
+                        let new_net_snap = to_net_snapshot(&new_net_host);
+                        if new_net_snap != prev_net {
+                            last_desktop_refresh = Some(Instant::now());
+                            node.notify_network_changed(new_net_host);
+                        } else {
+                            node.state_hub
+                                .update_power(to_power_snapshot(&node.host.power_state()));
+                            node.reconcile_power_and_multicast();
+                        }
+                    }
+                    let net = node.state_hub.latest_network();
+                    let pow = node.state_hub.latest_power();
+                    let ac = is_ac_power_snapshot(&pow);
+                    let fg = node
+                        .app_foreground
+                        .load(std::sync::atomic::Ordering::Relaxed);
+
+                    if prev_count == 0 {
+                        if net.online || cfg!(test) {
+                            let (pa, relays) = {
+                                let g = node.inner.lock().unwrap();
+                                (g.peer_assoc.clone(), g.saved_relays.clone())
+                            };
+                            dial_configured_relays_async(&pa, &relays, net.online, node.use_default_relay).await;
+                            relay_backoff_secs = (relay_backoff_secs * 2).min(300);
+                        }
+                    } else if node.keys_snapshot().provisioned {
+                        let slot_interval = if cfg!(test) {
+                            Duration::from_secs(3)
+                        } else if !ac && !fg {
+                            Duration::from_secs(1800)
+                        } else {
+                            Duration::from_secs(300)
+                        };
+                        if last_slot_sync.is_none_or(|t| t.elapsed() >= slot_interval) {
+                            last_slot_sync = Some(Instant::now());
+                            run_slot_sync_async(&node).await;
+                        }
+                    }
+
+                    let next_wait = compute_bg_worker_wait(
+                        prev_count,
+                        net.online,
+                        ac,
+                        fg,
+                        relay_backoff_secs,
+                    );
+                    timer.as_mut().reset(tokio::time::Instant::now() + next_wait);
+                }
+            }
+        }
+    });
+}
+

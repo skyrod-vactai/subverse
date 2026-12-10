@@ -1,0 +1,942 @@
+#[allow(unused_imports)]
+use crate::*;
+
+
+pub(crate) fn mark_invoice_paid_if_matching(item: &Item, invoice_id: &str) -> Option<(Item, String)> {
+    let entries = extract_assoc_entries(item)?;
+    let is_inv = entries
+        .get("type")
+        .and_then(item_as_str)
+        .map(|t| t.eq_ignore_ascii_case("invoice"))
+        .unwrap_or(false);
+    let id_matches = entries.get("id").and_then(item_as_str).as_deref() == Some(invoice_id);
+    if !is_inv || !id_matches {
+        return None;
+    }
+    let b11 = entries
+        .get("bolt11")
+        .and_then(item_as_str)
+        .unwrap_or_default();
+    let uri = if b11.is_empty() {
+        String::new()
+    } else {
+        format!("lightning:{b11}")
+    };
+    let mut updated: Vec<(assoc::KeyItem, Item)> = entries
+        .iter()
+        .filter(|(k, _)| k.as_str() != "paid?")
+        .filter_map(|(k, v)| assoc::KeyItem::try_derive(k.as_str()).ok().map(|ki| (ki, v.clone())))
+        .collect();
+    updated.push((fit!("paid?"), true.fit()));
+    Some((assoc::Association::derive_iter(updated).fit(), uri))
+}
+
+pub(crate) fn intro_invite_subject_and_sender(entries: &BTreeMap<String, Item>) -> Option<(String, String)> {
+    let raw_t = entries.get("type").and_then(item_as_str).unwrap_or_default();
+    if raw_t.eq_ignore_ascii_case("introductioninvite") || raw_t.eq_ignore_ascii_case("introinvite")
+    {
+        let subj = entries
+            .get("subject_display_name")
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "a contact".to_string());
+        let introducer = entries
+            .get("introducer_address")
+            .and_then(item_as_str)
+            .unwrap_or_default();
+        Some((subj, introducer))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn preview_summary_for_weave_record(db_path: &Path, w: &WeaveInstance, item: &Item) -> String {
+    if w.kind == WeaveKind::Peer {
+        if let Some(entries) = extract_assoc_entries(item) {
+            let intro_entries = entries
+                .get("content")
+                .and_then(extract_assoc_entries)
+                .filter(|ce| intro_invite_subject_and_sender(ce).is_some())
+                .unwrap_or(entries);
+            if let Some((subj, introducer)) = intro_invite_subject_and_sender(&intro_entries) {
+                let is_from_peer = w.peer_root.as_deref() == Some(introducer.as_str());
+                return if is_from_peer {
+                    format!("🔗 Introduction to {subj}")
+                } else {
+                    format!("🔗 Sent introduction to {subj}")
+                };
+            }
+        }
+    }
+    preview_summary_for_item(db_path, item)
+}
+
+pub(crate) fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
+    match item {
+        Item::String(s) => (**s).clone(),
+        other => {
+            if let Some(entries) = extract_assoc_entries(other) {
+                let raw_t = entries
+                    .get("type")
+                    .and_then(item_as_str)
+                    .unwrap_or_default();
+                if let Some((subj, _)) = intro_invite_subject_and_sender(&entries) {
+                    format!("🔗 Introduction to {subj}")
+                } else if raw_t.eq_ignore_ascii_case("stream") {
+                    let sid = entries
+                        .get("id")
+                        .and_then(mapper::resolve_stream_id_field)
+                        .unwrap_or_default();
+                    let (title, _, _, _) =
+                        mapper::inspect_stream_contents(db_path, &sid, None, None);
+                    format!("Shared stream: {title}")
+                } else if raw_t.eq_ignore_ascii_case("image") || raw_t.eq_ignore_ascii_case("photo")
+                {
+                    let label = entries
+                        .get("caption")
+                        .or_else(|| entries.get("title"))
+                        .or_else(|| entries.get("filename"))
+                        .or_else(|| {
+                            entries
+                                .get("name")
+                                .filter(|v| item_as_str(v).as_deref() != Some(""))
+                        })
+                        .and_then(item_as_str)
+                        .unwrap_or_else(|| "Image".to_string());
+                    format!("🖼️ {label}")
+                } else if raw_t.eq_ignore_ascii_case("document")
+                    || raw_t.eq_ignore_ascii_case("documentsummary")
+                    || raw_t.eq_ignore_ascii_case("article")
+                    || raw_t.eq_ignore_ascii_case("blogpost")
+                {
+                    let label = entries
+                        .get("title")
+                        .or_else(|| entries.get("name"))
+                        .and_then(item_as_str)
+                        .unwrap_or_else(|| "Document".to_string());
+                    format!("📄 {label}")
+                } else if raw_t.eq_ignore_ascii_case("audio")
+                    || raw_t.eq_ignore_ascii_case("voice")
+                    || raw_t.eq_ignore_ascii_case("voicenote")
+                {
+                    let label = entries
+                        .get("title")
+                        .or_else(|| entries.get("name"))
+                        .and_then(item_as_str)
+                        .unwrap_or_else(|| "Voice Note".to_string());
+                    format!("🎙️ {label}")
+                } else if raw_t.eq_ignore_ascii_case("message")
+                    || raw_t.eq_ignore_ascii_case("chatmessage")
+                {
+                    entries
+                        .get("content")
+                        .or_else(|| entries.get("payload"))
+                        .or_else(|| entries.get("text"))
+                        .map(|c| preview_summary_for_item(db_path, c))
+                        .unwrap_or_default()
+                } else {
+                    other.emit()
+                }
+            } else {
+                other.emit()
+            }
+        }
+    }
+}
+
+pub(crate) fn append_outbound_item_to_weave(
+    db_path: &Path,
+    guard: &mut SessionInner,
+    weave_id: &str,
+    item: Item,
+) -> Option<(StreamWriteCap, Item)> {
+    guard.next_msg_seq += 1;
+    let seq_num = guard.next_msg_seq;
+    let sent_at_ms = now_epoch_ms();
+    let preview_str = extract_assoc_entries(&item)
+        .and_then(|e| intro_invite_subject_and_sender(&e))
+        .map(|(subj, _)| format!("🔗 Sent introduction to {subj}"))
+        .unwrap_or_else(|| preview_summary_for_item(db_path, &item));
+
+    let (is_anon, out_cap_opt, peer_announce, owner_root_for_weave) = {
+        let Some(weave) = guard.weaves.get_mut(weave_id) else {
+            return None;
+        };
+        weave.preview_update(&preview_str);
+        let ann = if weave.kind == WeaveKind::Peer {
+            weave.peer_root.clone().zip(weave.peer_dh_pub)
+        } else {
+            None
+        };
+        (
+            weave.summary.is_anonymous,
+            weave.output_caps.first().cloned(),
+            ann,
+            weave.owner_root.clone(),
+        )
+    };
+    if let Some((peer_root, peer_dh_pub)) = peer_announce {
+        if guard.announced_dm_weaves.insert(weave_id.to_string()) {
+            if let Some(weak) = guard.self_ref.clone() {
+                let owner_opt = owner_root_for_weave.clone();
+                TOKIO_RT.spawn(async move {
+                    if let Some(node_arc) = weak.upgrade() {
+                        announce_dm_slot_async(&node_arc, owner_opt, &peer_root, peer_dh_pub).await;
+                    }
+                });
+            }
+        }
+    }
+
+    let owner_is_anon_persona = owner_root_for_weave
+        .as_deref()
+        .and_then(|r| guard.persona_records.get(r))
+        .is_some_and(|rec| rec.is_anonymous);
+    let author_id = if is_anon && !owner_is_anon_persona {
+        "anon".to_string()
+    } else {
+        owner_root_for_weave.unwrap_or_else(|| guard.public_identity.address.clone())
+    };
+
+    // Unpack optional `[type ReplyText]` wrapper and hoist `[responds_to ...]` onto Message envelope
+    let (content_item, responds_to_opt) = if let Some(ie) = extract_assoc_entries(&item) {
+        let itype = ie.get("type").and_then(item_as_str).unwrap_or_default();
+        let rto = ie.get("responds_to").or_else(|| ie.get("reply_to")).cloned();
+        if itype.eq_ignore_ascii_case("replytext") {
+            let txt = ie.get("text").cloned().unwrap_or_else(|| item.clone());
+            (txt, rto)
+        } else {
+            (item, rto)
+        }
+    } else {
+        (item, None)
+    };
+
+    if let Some(out_cap) = out_cap_opt {
+        let mut rand_id = [0u8; 16];
+        if getrandom::getrandom(&mut rand_id).is_err() {
+            let fb = Sha256::digest(
+                format!("{}:{}:{}", out_cap.stream_id, sent_at_ms, seq_num).as_bytes(),
+            );
+            rand_id.copy_from_slice(&fb[..16]);
+        }
+        let msg_id = format!("msg_{}", hex::encode(rand_id));
+        let mut msg_pairs = vec![
+            (fit!("type"), fit!("Message")),
+            (fit!("id"), msg_id.fit()),
+            (fit!("author_id"), author_id.fit()),
+            (fit!("sent_at"), Item::Int(sent_at_ms)),
+            (fit!("content"), content_item),
+        ];
+        if let Some(rto) = responds_to_opt {
+            msg_pairs.push((fit!("responds_to"), rto));
+        }
+        let msg_item: Item = assoc::Association::derive_iter(msg_pairs).fit();
+        return Some((out_cap, msg_item));
+    }
+
+    // Local-only weaves without a backing output stream
+    let mut local_msg = make_message_item(&author_id, "You", sent_at_ms, content_item);
+    if let Some(rto) = responds_to_opt {
+        if let Some(me) = extract_assoc_entries(&local_msg) {
+            let mut pairs: Vec<(assoc::KeyItem, Item)> = me
+                .into_iter()
+                .map(|(k, v)| (key_item_from_str(&k), v))
+                .collect();
+            pairs.push((fit!("responds_to"), rto));
+            local_msg = assoc::Association::derive_iter(pairs).fit();
+        }
+    }
+    if let Some(weave) = guard.weaves.get_mut(weave_id) {
+        weave.items.push(WeaveRecord {
+            id: format!("m_{seq_num}"),
+            sent_at: sent_at_ms,
+            item: local_msg,
+        });
+    }
+    None
+}
+
+pub(crate) fn drain_weave_receivers(
+    db_path: &Path,
+    guard: &mut SessionInner,
+) -> (Vec<String>, Vec<(StreamWriteCap, Vec<Item>)>, Vec<String>) {
+    let mut pending: Vec<(String, Item)> = Vec::new();
+    let mut blocked: Vec<String> = Vec::new();
+    for (wid, weave) in guard.weaves.iter() {
+        let writable = is_weave_writable_by(weave, &guard.active_root_address);
+        if let Some(ref rx) = weave.local_input_rx {
+            while let Ok(raw_item) = rx.try_recv() {
+                if !writable {
+                    if let Err(msg) =
+                        ensure_weave_writable_by_active(guard, &guard.active_root_address, wid)
+                    {
+                        blocked.push(msg);
+                    }
+                    continue;
+                }
+                if let Ok(wire_item) = serialize_for_conversation(raw_item) {
+                    pending.push((wid.clone(), wire_item));
+                }
+            }
+        }
+    }
+    let mut touched = Vec::new();
+    let mut stream_writes: Vec<(StreamWriteCap, Vec<Item>)> = Vec::new();
+    for (wid, wire_item) in pending {
+        if let Some((out_cap, msg_item)) =
+            append_outbound_item_to_weave(db_path, guard, &wid, wire_item)
+        {
+            stream_writes.push((out_cap, with_relation_edges(msg_item)));
+        } else if !touched.contains(&wid) {
+            touched.push(wid);
+        }
+    }
+    (touched, stream_writes, blocked)
+}
+
+pub(crate) fn spawn_weave_input_watchers(
+    node: &Arc<SubverseNode>,
+    watchers: Vec<(String, StreamReadCap, u64)>,
+) {
+    let weak_node = Arc::downgrade(node);
+    for (wid, cap, from_seq) in watchers {
+        let should_spawn = {
+            let g = node.inner.lock().unwrap();
+            g.weaves
+                .get(&wid)
+                .is_some_and(|w| !w.watched_inputs.contains_key(&cap.stream_id))
+        };
+        if !should_spawn {
+            continue;
+        }
+        let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+        let db_path = node.db_path.clone();
+        let weak_w = Weak::clone(&weak_node);
+        let wid_task = wid.clone();
+        let cap_sid = cap.stream_id.clone();
+        let sid_task = cap.stream_id.clone();
+
+        let join = TOKIO_RT.spawn(async move {
+            let _ = register_read_cap_in_store(&db_path, &cap);
+            let spec = cap.to_watch_spec(from_seq, true);
+            if kcats_p2p::stream_follow(peer_assoc.clone(), spec)
+                .into_future()
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let Ok(stream_out) = watch_stream_nodes_at(&db_path, &sid_task, from_seq, false)
+            else {
+                return;
+            };
+
+            let mut notified_cursor: u64 = kcats_db::open_shared_store(&db_path)
+                .ok()
+                .and_then(|s| {
+                    s.lock()
+                        .ok()
+                        .and_then(|g| g.get_cursor(NOTIFY_CURSOR_CONSUMER, &sid_task).ok())
+                })
+                .unwrap_or(0);
+            let mut local_seq = from_seq;
+            while let Ok(row_item) = stream_out.receiver.recv_async().await {
+                let Some(row_entries) = extract_assoc_entries(&row_item) else {
+                    continue;
+                };
+                let Some(ev_item) = row_entries.get("item").cloned() else {
+                    continue;
+                };
+                let cur_seq_u64 = match row_entries.get("seq") {
+                    Some(Item::Int(n)) if *n >= 0 => *n as u64,
+                    _ => local_seq,
+                };
+                let seq_idx = cur_seq_u64 as usize;
+                local_seq = cur_seq_u64.saturating_add(1);
+                let Some(node_live) = weak_w.upgrade() else {
+                    return;
+                };
+                let is_unseen = cur_seq_u64 >= notified_cursor;
+                if local_seq > notified_cursor {
+                    notified_cursor = local_seq;
+                    if let Ok(shared) = kcats_db::open_shared_store(&db_path) {
+                        if let Ok(store_guard) = shared.lock() {
+                            let _ = store_guard.set_cursor(
+                                NOTIFY_CURSOR_CONSUMER,
+                                &sid_task,
+                                notified_cursor,
+                            );
+                        }
+                    }
+                }
+                let Some((msg_id, sent_at, msg_item)) =
+                    parse_message_from_stream_item(&ev_item, &sid_task, seq_idx)
+                else {
+                    continue;
+                };
+
+                // Gate incoming IntroductionInvite messages against authenticated stream owner & trust path!
+                let (owner_keys, contacts_sids, contacts_snap) = {
+                    let g = node_live.inner.lock().unwrap();
+                    let ok = g
+                        .weaves
+                        .get(&wid_task)
+                        .and_then(|w| w.owner_root.as_deref())
+                        .and_then(|r| g.personas_keys.get(r).cloned())
+                        .unwrap_or_else(|| node_live.keys_snapshot());
+                    let role_caps = g.persona_role_caps.get(&ok.root_address).unwrap_or(&g.role_caps);
+                    let csids = ok.all_contacts_stream_ids(role_caps);
+                    let cmap = g
+                        .persona_contacts
+                        .get(&ok.root_address)
+                        .unwrap_or(&g.contacts)
+                        .clone();
+                    (ok, csids, cmap)
+                };
+                let self_root = owner_keys.root_address.clone();
+                let self_dh_sk = owner_keys.dh_secret;
+                match evaluate_incoming_intro_invite(
+                    &node_live.db_path,
+                    &self_root,
+                    &contacts_sids,
+                    &contacts_snap,
+                    &cap,
+                    &msg_item,
+                    sent_at,
+                ) {
+                    IntroGateOutcome::NotIntro => {}
+                    IntroGateOutcome::DropSilently => {
+                        let mut g = node_live.inner.lock().unwrap();
+                        if let Some(w) = g.weaves.get_mut(&wid_task) {
+                            w.seen_msg_ids.insert(msg_id);
+                        }
+                        continue;
+                    }
+                    IntroGateOutcome::OwnSentIntro { invite_id } => {
+                        let mut g = node_live.inner.lock().unwrap();
+                        g.intro_statuses
+                            .entry(invite_id)
+                            .or_insert_with(|| "sent".to_string());
+                    }
+                    IntroGateOutcome::Ask {
+                        mut view,
+                        subject_dh,
+                        subject_slots,
+                    } => {
+                        view.introducer_weave_id = peer_weave_id_for_persona(
+                            owner_keys.persona_index,
+                            &owner_keys.root_address,
+                            &view.introducer_address,
+                        );
+                        let mut drop_ignored = false;
+                        let mut need_already_decision = false;
+                        {
+                            let mut g = node_live.inner.lock().unwrap();
+                            let existing_st = g.intro_statuses.get(&view.invite_id).cloned();
+                            if existing_st.as_deref() == Some("ignored") {
+                                if let Some(w) = g.weaves.get_mut(&wid_task) {
+                                    w.seen_msg_ids.insert(msg_id.clone());
+                                }
+                                drop_ignored = true;
+                            } else if let Some(st) = existing_st {
+                                view.status = st;
+                            } else if g
+                                .persona_contacts
+                                .get(&owner_keys.root_address)
+                                .unwrap_or(&g.contacts)
+                                .contains_key(&view.subject_address)
+                            {
+                                g.intro_statuses
+                                    .insert(view.invite_id.clone(), "already_contact".to_string());
+                                need_already_decision = true;
+                            } else {
+                                g.intro_statuses
+                                    .insert(view.invite_id.clone(), "pending".to_string());
+                                g.pending_intro_dh
+                                    .insert(view.invite_id.clone(), subject_dh);
+                                if !subject_slots.is_empty() {
+                                    g.pending_intro_slots
+                                        .insert(view.invite_id.clone(), subject_slots);
+                                }
+                                g.pending_intros.insert(view.invite_id.clone(), view.clone());
+                            }
+                        }
+                        if need_already_decision && owner_keys.provisioned {
+                            let mut writes = Vec::new();
+                            {
+                                let mut g = node_live.inner.lock().unwrap();
+                                queue_role_write(
+                                    &owner_keys,
+                                    &mut g,
+                                    "contacts",
+                                    build_intro_decision_item(&view.invite_id, "already_contact"),
+                                    &mut writes,
+                                );
+                            }
+                            flush_pending_writes_async(&peer_assoc, writes).await;
+                        }
+                        if drop_ignored {
+                            continue;
+                        }
+                    }
+                    IntroGateOutcome::AutoAccept {
+                        mut view,
+                        subject_dh,
+                        subject_slots,
+                    } => {
+                        view.introducer_weave_id = peer_weave_id_for_persona(
+                            owner_keys.persona_index,
+                            &owner_keys.root_address,
+                            &view.introducer_address,
+                        );
+                        let mut drop_ignored = false;
+                        let mut auto_writes = Vec::new();
+                        let mut auto_watchers = Vec::new();
+                        let mut auto_added = Vec::new();
+                        {
+                            let mut g = node_live.inner.lock().unwrap();
+                            let existing_st = g.intro_statuses.get(&view.invite_id).cloned();
+                            if existing_st.as_deref() == Some("ignored") {
+                                if let Some(w) = g.weaves.get_mut(&wid_task) {
+                                    w.seen_msg_ids.insert(msg_id.clone());
+                                }
+                                drop_ignored = true;
+                            } else if existing_st.is_none() {
+                                auto_added = queue_auto_intros_locked(
+                                    &node_live.db_path,
+                                    &owner_keys,
+                                    &mut g,
+                                    vec![PendingAutoIntro {
+                                        view,
+                                        subject_dh,
+                                        subject_slots,
+                                    }],
+                                    &mut auto_writes,
+                                    &mut auto_watchers,
+                                );
+                            }
+                        }
+                        if drop_ignored {
+                            continue;
+                        }
+                        if !auto_writes.is_empty() {
+                            flush_pending_writes_async(&peer_assoc, auto_writes).await;
+                        }
+                        if !auto_watchers.is_empty() {
+                            spawn_weave_input_watchers(&node_live, auto_watchers);
+                            spawn_weave_local_input_pumps(&node_live);
+                        }
+                        if !auto_added.is_empty() {
+                            node_live.wake_mesh_worker();
+                            let node_poll = Arc::clone(&node_live);
+                            TOKIO_RT.spawn(async move {
+                                poll_peer_dm_slots_async(&node_poll).await;
+                            });
+                            for (new_wid, _intro_wid, subj_addr) in auto_added {
+                                spawn_public_profile_watcher(&node_live, &subj_addr);
+                                node_live
+                                    .host
+                                    .on_event(NodeEvent::WeaveUpdated { weave_id: new_wid });
+                            }
+                        }
+                    }
+                }
+
+                // If this message carries a deniable cross-persona IdentityLinkProof and we haven't
+                // synced the linked root stream yet, best-effort sync its public root stream first!
+                if let Some(linked_addr) = extract_assoc_entries(&msg_item)
+                    .and_then(|me| me.get("content").cloned())
+                    .and_then(|c| extract_assoc_entries(&c))
+                    .filter(|ce| {
+                        ce.get("type")
+                            .and_then(item_as_str)
+                            .map(|t| t.eq_ignore_ascii_case("identitylinkproof"))
+                            .unwrap_or(false)
+                    })
+                    .and_then(|ce| ce.get("linked_address").and_then(item_as_str))
+                {
+                    if !contacts_snap.contains_key(&linked_addr)
+                        && stream_tree_size_in_store(&node_live.db_path, &linked_addr) == 0
+                    {
+                        if let Ok(lbytes) = decode_digest_32(&linked_addr) {
+                            let r_spec = assoc::Association::derive_iter([
+                                (fit!("id"), linked_addr.fit()),
+                                (fit!("root-id"), lbytes.to_vec().fit()),
+                                (fit!("script-hash"), lbytes.to_vec().fit()),
+                                (fit!("kind"), fit!("root")),
+                                (fit!("encrypted"), false.fit()),
+                                (fit!("timeout-ms"), Item::Int(1000)),
+                                (fit!("min-tree-size"), Item::Int(1)),
+                                (fit!("share"), true.fit()),
+                            ])
+                            .fit();
+                            let _ = kcats_p2p::stream_sync(peer_assoc.clone(), r_spec)
+                                .into_future()
+                                .await;
+                        }
+                    }
+                }
+
+                match evaluate_incoming_identity_link(
+                    &node_live.db_path,
+                    &self_root,
+                    &self_dh_sk,
+                    &contacts_snap,
+                    &cap,
+                    &msg_item,
+                    sent_at,
+                ) {
+                    IdentityLinkOutcome::NotLink => {}
+                    IdentityLinkOutcome::DropSilently => {
+                        let mut g = node_live.inner.lock().unwrap();
+                        if let Some(w) = g.weaves.get_mut(&wid_task) {
+                            w.seen_msg_ids.insert(msg_id);
+                        }
+                        continue;
+                    }
+                    IdentityLinkOutcome::Accept {
+                        current_address,
+                        linked_address,
+                        verified_at_ms,
+                    } => {
+                        let mut link_writes = Vec::new();
+                        {
+                            let mut g = node_live.inner.lock().unwrap();
+                            queue_verified_links_locked(
+                                &node_live.db_path,
+                                &owner_keys,
+                                &mut g,
+                                vec![(current_address, linked_address, verified_at_ms)],
+                                &mut link_writes,
+                            );
+                        }
+                        flush_pending_writes_async(&peer_assoc, link_writes).await;
+                    }
+                }
+
+                let mut unresolved_blobs = Vec::new();
+                if let Some(entries) = extract_assoc_entries(&msg_item) {
+                    if let Some(content) = entries.get("content") {
+                        sync_referenced_streams_recursively(
+                            &peer_assoc,
+                            &node_live.db_path,
+                            content,
+                            0,
+                        )
+                        .await;
+                        collect_unresolved_blob_streams(
+                            &node_live.db_path,
+                            content,
+                            &mut unresolved_blobs,
+                            0,
+                        );
+                    }
+                }
+                let msg_author_id = extract_assoc_entries(&msg_item)
+                    .and_then(|e| e.get("author_id").and_then(item_as_str))
+                    .unwrap_or_default();
+                let db_author_names = load_subverse_identity_names(&node_live.db_path);
+                let msg_for_notify = msg_item.clone();
+                let (notif_body, inserted, watch_sender_root) = {
+                    let mut g = node_live.inner.lock().unwrap();
+                    let mut author_names = db_author_names;
+                    author_names.insert(self_root.clone(), g.public_identity.display_name.clone());
+                    for (addr, info) in &g.contacts {
+                        if !info.device_name.trim().is_empty() {
+                            author_names.insert(addr.clone(), info.device_name.clone());
+                        }
+                    }
+                    let nb = message_body_for_notification(
+                        &node_live.db_path,
+                        &msg_item,
+                        Some(&author_names),
+                        Some(&g.intro_statuses),
+                    );
+                    let need_profile = !msg_author_id.is_empty()
+                        && msg_author_id != "anon"
+                        && !local_identity_list(&g).contains(&msg_author_id)
+                        && decode_digest_32(&msg_author_id).is_ok()
+                        && !g.watched_public_profiles.contains_key(&msg_author_id);
+                    let ins = if let Some(w) = g.weaves.get_mut(&wid_task) {
+                        insert_weave_record_ordered(&node_live.db_path, w, msg_id, sent_at, msg_item)
+                    } else {
+                        false
+                    };
+                    (nb, ins, if need_profile { Some(msg_author_id) } else { None })
+                };
+                if let Some(sender_root) = watch_sender_root {
+                    spawn_public_profile_watcher(&node_live, &sender_root);
+                }
+                if inserted {
+                    node_live.host.on_event(NodeEvent::WeaveUpdated {
+                        weave_id: wid_task.clone(),
+                    });
+                    if is_unseen {
+                        let node_eval = Arc::clone(&node_live);
+                        let wid_eval = wid_task.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            maybe_evaluate_and_emit_notification(
+                                &node_eval,
+                                &wid_eval,
+                                &msg_for_notify,
+                                &notif_body,
+                                sent_at,
+                            );
+                        })
+                        .await;
+                    }
+                    for blob_sid in unresolved_blobs {
+                        let weak_late = Weak::clone(&weak_w);
+                        let db_late = node_live.db_path.clone();
+                        let wid_late = wid_task.clone();
+                        TOKIO_RT.spawn(async move {
+                            let mut rx = kcats_db::subscribe_local_stream(&db_late, &blob_sid);
+                            let deadline =
+                                tokio::time::Instant::now() + Duration::from_secs(60);
+                            loop {
+                                let has_items = kcats_db::open_shared_store(&db_late)
+                                    .ok()
+                                    .and_then(|s| {
+                                        s.lock().ok().map(|g| {
+                                            !kcats_db::read_stream_items_from_store(&g, &blob_sid)
+                                                .is_empty()
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                                if has_items {
+                                    if let Some(node_ref) = weak_late.upgrade() {
+                                        let depth =
+                                            node_ref.inner.lock().unwrap().env.stack.len() as u32;
+                                        node_ref.host.on_event(NodeEvent::WeaveUpdated {
+                                            weave_id: wid_late,
+                                        });
+                                        node_ref
+                                            .host
+                                            .on_event(NodeEvent::StackChanged { depth });
+                                    }
+                                    break;
+                                }
+                                let now = tokio::time::Instant::now();
+                                if now >= deadline {
+                                    break;
+                                }
+                                let wait = (deadline - now).min(Duration::from_secs(2));
+                                let _ = tokio::time::timeout(wait, rx.changed()).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        let ah = join.abort_handle();
+        let mut g = node.inner.lock().unwrap();
+        if let Some(w) = g.weaves.get_mut(&wid) {
+            if w.watched_inputs.contains_key(&cap_sid) {
+                ah.abort();
+            } else {
+                w.watched_inputs.insert(cap_sid, ah);
+            }
+        } else {
+            ah.abort();
+        }
+    }
+}
+
+pub(crate) fn spawn_weave_local_input_pumps(node: &Arc<SubverseNode>) {
+    let weak_node = Arc::downgrade(node);
+    let to_spawn: Vec<(String, flume::Receiver<Item>)> = {
+        let g = node.inner.lock().unwrap();
+        g.weaves
+            .iter()
+            .filter_map(|(wid, w)| {
+                if w.is_paused || g.watched_local_inputs.contains_key(wid) {
+                    None
+                } else {
+                    w.local_input_rx.as_ref().map(|rx| (wid.clone(), rx.clone()))
+                }
+            })
+            .collect()
+    };
+    for (wid, rx) in to_spawn {
+        let weak_w = Weak::clone(&weak_node);
+        let wid_task = wid.clone();
+        let join = TOKIO_RT.spawn(async move {
+            while let Ok(raw_item) = rx.recv_async().await {
+                let Ok(wire_item) = serialize_for_conversation(raw_item) else {
+                    continue;
+                };
+                let Some(node_live) = weak_w.upgrade() else {
+                    return;
+                };
+                let (peer_assoc, outbound, allowed) = {
+                    let mut g = node_live.inner.lock().unwrap();
+                    let writable = g
+                        .weaves
+                        .get(&wid_task)
+                        .is_some_and(|w| is_weave_writable_by(w, &g.active_root_address));
+                    if !writable {
+                        (g.peer_assoc.clone(), None, false)
+                    } else {
+                        let out = append_outbound_item_to_weave(
+                            &node_live.db_path,
+                            &mut g,
+                            &wid_task,
+                            wire_item,
+                        );
+                        (g.peer_assoc.clone(), out, true)
+                    }
+                };
+                if !allowed {
+                    continue;
+                }
+                if let Some((out_cap, msg_item)) = outbound {
+                    let active_r = node_live.keys_snapshot().root_address;
+                    if !active_r.is_empty() {
+                        let _ = node_live.ensure_persona_root_published(&active_r);
+                    }
+                    flush_pending_writes_async(&peer_assoc, vec![(out_cap, with_relation_edges(msg_item))]).await;
+                } else {
+                    node_live.host.on_event(NodeEvent::WeaveUpdated {
+                        weave_id: wid_task.clone(),
+                    });
+                }
+            }
+        });
+        let ah = join.abort_handle();
+        let mut g = node.inner.lock().unwrap();
+        if !g.weaves.contains_key(&wid) || g.watched_local_inputs.contains_key(&wid) {
+            ah.abort();
+        } else {
+            g.watched_local_inputs.insert(wid, ah);
+        }
+    }
+}
+
+pub(crate) fn spawn_weave_display_pump(
+    weak_node: Weak<SubverseNode>,
+    weave_id: String,
+    display_rx: flume::Receiver<Item>,
+) {
+    TOKIO_RT.spawn(async move {
+        let display_cursor_key = format!("weave_display:{weave_id}");
+        let mut notified_display_seq: Option<u64> = None;
+        let mut display_seq: u64 = 0;
+
+        while let Ok(item) = display_rx.recv_async().await {
+            let Some(node) = weak_node.upgrade() else {
+                return;
+            };
+            if let Some(entries) = extract_assoc_entries(&item) {
+                if entries
+                    .get("type")
+                    .and_then(item_as_str)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("CitationNotFound"))
+                {
+                    let mut g = node.inner.lock().unwrap();
+                    if !g.weaves.contains_key(&weave_id) {
+                        return;
+                    }
+                    if let Some(req_id) = entries
+                        .get("requested_id")
+                        .and_then(item_as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        g.citation_misses.insert(req_id);
+                    }
+                    continue;
+                }
+            }
+            let cur_seq = display_seq;
+            display_seq = display_seq.saturating_add(1);
+            let preview_str = preview_summary_for_item(&node.db_path, &item);
+            let notif_body = message_body_for_notification(&node.db_path, &item, None, None);
+            let item_for_notify = item.clone();
+            let sent_at = extract_assoc_entries(&item)
+                .and_then(|e| e.get("sent_at").and_then(mapper::item_as_i64))
+                .unwrap_or_else(now_epoch_ms);
+            let should_track = {
+                let mut g = node.inner.lock().unwrap();
+                if let Some(entries) = extract_assoc_entries(&item) {
+                    for key_field in ["id", "requested_id"] {
+                        if let Some(key_val) = entries
+                            .get(key_field)
+                            .and_then(item_as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                        {
+                            g.handles.insert(key_val, item.clone());
+                        }
+                    }
+                }
+                g.next_msg_seq += 1;
+                let rec_id = format!("wv_{}", g.next_msg_seq);
+                if let Some(w) = g.weaves.get_mut(&weave_id) {
+                    let track_cursor = !w.input_caps.is_empty()
+                        || (w.kind == WeaveKind::Custom
+                            && !w.summary.has_local_input
+                            && !w.program_item.as_ref().is_some_and(contains_ephemeral_item));
+                    w.preview_update(&preview_str);
+                    w.items.push(WeaveRecord {
+                        id: rec_id,
+                        sent_at,
+                        item,
+                    });
+                    track_cursor
+                } else {
+                    return;
+                }
+            };
+            node.host.on_event(NodeEvent::WeaveUpdated {
+                weave_id: weave_id.clone(),
+            });
+
+            let should_notify = if should_track {
+                let prev = *notified_display_seq.get_or_insert_with(|| {
+                    kcats_db::open_shared_store(&node.db_path)
+                        .ok()
+                        .and_then(|s| {
+                            s.lock()
+                                .ok()
+                                .and_then(|g| g.get_cursor(NOTIFY_CURSOR_CONSUMER, &display_cursor_key).ok())
+                        })
+                        .unwrap_or(0)
+                });
+                if cur_seq >= prev {
+                    notified_display_seq = Some(display_seq);
+                    if let Ok(shared) = kcats_db::open_shared_store(&node.db_path) {
+                        if let Ok(sg) = shared.lock() {
+                            let _ = sg.set_cursor(
+                                NOTIFY_CURSOR_CONSUMER,
+                                &display_cursor_key,
+                                display_seq,
+                            );
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+
+            if should_notify {
+                let node_eval = Arc::clone(&node);
+                let wid_eval = weave_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    maybe_evaluate_and_emit_notification(
+                        &node_eval,
+                        &wid_eval,
+                        &item_for_notify,
+                        &notif_body,
+                        sent_at,
+                    );
+                })
+                .await;
+            }
+        }
+    });
+}

@@ -1,0 +1,2312 @@
+#[allow(unused_imports)]
+use crate::*;
+
+
+pub(crate) fn ensure_workspace_weave(guard: &mut SessionInner) {
+    if guard.weaves.contains_key("workspace") {
+        return;
+    }
+    let base_ts = now_epoch_ms();
+    let mut workspace = WeaveInstance {
+        summary: WeaveSummary {
+            weave_id: "workspace".to_string(),
+            title: "Personal Workspace".to_string(),
+            avatar_glyph: "🗂️".to_string(),
+            peer_root_address: None,
+            has_local_input: false,
+            is_anonymous: false,
+            provenance: "Private kcats REPL over local subverse.db (schemas loaded)".to_string(),
+            preview: "Try: schemas, vault, photos, contacts, identity, peers".to_string(),
+            source_count: 1,
+            output_count: 0,
+            is_running: false,
+            is_paused: false,
+            is_hidden: false,
+            is_deletable: false,
+            battery_id: None,
+            category: WeaveCategory::Workspace,
+            notify_predicate: "[silent]".to_string(),
+            notify_inherited: false,
+            is_muted: true,
+            last_notify_error: None,
+        },
+        kind: WeaveKind::Workspace,
+        category: WeaveCategory::Workspace,
+        owner_root: None,
+        linked_local_roots: Vec::new(),
+        is_paused: false,
+        is_hidden: false,
+        battery_id: None,
+        explicit_notify_policy: Some("[silent]".to_string()),
+        last_notify_error: None,
+        room_id: None,
+        peer_root: None,
+        peer_dh_pub: None,
+        peer_author_pk: None,
+        input_caps: Vec::new(),
+        output_caps: Vec::new(),
+        watched_inputs: HashMap::new(),
+        seen_msg_ids: HashSet::new(),
+        program_item: None,
+        program_source: None,
+        items: vec![WeaveRecord {
+            id: "w_0".to_string(),
+            sent_at: base_ts - 200_000,
+            item: "REPL over subverse.db (schemas loaded). Try `schemas`, `vault`, `photos`, `contacts`, `identity`, `peers`, or introduce contacts via QR!"
+                .to_string()
+                .fit(),
+        }],
+        local_input_pipe: None,
+        local_input_rx: None,
+        task_handle: None,
+        citation_prefix: None,
+    };
+    sync_weave_notify_summary(&mut workspace, &guard.category_defaults);
+    guard.weaves.insert("workspace".to_string(), workspace);
+    guard.weave_order.insert(0, "workspace".to_string());
+}
+
+
+pub(crate) fn build_stream_nodes_constraints(stream_id: &str, from_seq: u64) -> Result<Item, String> {
+    let sid_escaped = serde_json::to_string(stream_id)
+        .unwrap_or_else(|_| format!("\"{}\"", stream_id.replace('"', "")));
+    let src = if from_seq > 0 {
+        format!("[[n? [[_stream_id {sid_escaped}] [_seq [{from_seq} >=]]]]]")
+    } else {
+        format!("[[n? [[_stream_id {sid_escaped}]]]]")
+    };
+    let mut list = serialize::parse(src)
+        .map_err(|e| format!("parse stream constraints failed: {e:?}"))?;
+    list.pop_front()
+        .ok_or_else(|| "empty stream constraints".to_string())
+}
+
+pub(crate) fn watch_stream_nodes_at(
+    db_path: &Path,
+    stream_id: &str,
+    from_seq: u64,
+    unwrap_single: bool,
+) -> Result<Arc<kcats_db::GraphWatchOut>, String> {
+    let constraints = build_stream_nodes_constraints(stream_id, from_seq)?;
+    let ret_src = if unwrap_single {
+        "[n?]"
+    } else {
+        "[[item n?] [seq n?._seq]]"
+    };
+    let mut ret_list = serialize::parse(ret_src.to_string())
+        .map_err(|e| format!("parse stream returns failed: {e:?}"))?;
+    let returns = ret_list
+        .pop_front()
+        .ok_or_else(|| "empty stream returns".to_string())?;
+    kcats_db::graph_watch_at(db_path, constraints, returns, unwrap_single)
+        .map_err(|e| format!("graph_watch_at({stream_id}) failed: {e:?}"))
+}
+
+pub(crate) async fn follow_and_watch_stream_nodes(
+    db_path: &Path,
+    peer_assoc: Item,
+    spec: Item,
+    stream_id: &str,
+    from_seq: u64,
+) -> Result<Arc<kcats_db::GraphWatchOut>, String> {
+    kcats_p2p::stream_follow(peer_assoc, spec)
+        .into_future()
+        .await
+        .map_err(|e| format!("stream_follow({stream_id}) failed: {e:?}"))?;
+    watch_stream_nodes_at(db_path, stream_id, from_seq, true)
+}
+
+pub(crate) struct ParsedCustomWeaveMeta {
+    pub(crate) spec: BTreeMap<String, Item>,
+    pub(crate) title: String,
+    pub(crate) weave_id: String,
+    pub(crate) icon: String,
+    pub(crate) has_local_input: bool,
+    pub(crate) is_anonymous: bool,
+    pub(crate) citation_prefix: Option<String>,
+    pub(crate) is_hidden: bool,
+    pub(crate) battery_id: Option<String>,
+    pub(crate) raw_prog: Item,
+    pub(crate) program_source: String,
+    pub(crate) explicit_notify: Option<String>,
+    pub(crate) provenance_override: Option<String>,
+}
+
+pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCustomWeaveMeta, String> {
+    let Some(spec) = extract_assoc_entries(spec_item) else {
+        return Err(
+            "new-weave expects a spec association ([[title ...] [program [ ... ]]]).".to_string(),
+        );
+    };
+    let Some(title) = spec
+        .get("title")
+        .or_else(|| spec.get("name"))
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Err("new-weave spec requires a non-empty [title \"...\"]".to_string());
+    };
+    let weave_id = spec
+        .get("weave_id")
+        .or_else(|| spec.get("id"))
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("weave_{}", slugify_weave_id(&title)));
+    let icon = spec
+        .get("icon")
+        .or_else(|| spec.get("avatar_glyph"))
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "🧶".to_string());
+    let has_local_input = spec
+        .get("local-input?")
+        .or_else(|| spec.get("local_input?"))
+        .map(mapper::item_as_bool)
+        .unwrap_or(false);
+    let is_anonymous = spec
+        .get("anonymous?")
+        .map(mapper::item_as_bool)
+        .unwrap_or(false);
+    let citation_prefix = spec
+        .get("citation-prefix")
+        .or_else(|| spec.get("citation_prefix"))
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let is_hidden = spec
+        .get("hidden?")
+        .map(mapper::item_as_bool)
+        .unwrap_or(false);
+    let battery_id = spec
+        .get("battery_id")
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty());
+    let raw_prog = spec
+        .get("program")
+        .cloned()
+        .filter(|p| matches!(p, Item::Program(_) | Item::List(_)))
+        .ok_or_else(|| "new-weave spec requires a [program [ ... ]] quotation".to_string())?;
+    let explicit_notify = if let Some(raw_notify) = spec.get("notify") {
+        let raw_src = item_to_predicate_source(raw_notify);
+        let (canon, _) = parse_notify_predicate_quotation(&raw_src)?;
+        Some(canon)
+    } else if let Some(np_str) = spec.get("notify_policy").and_then(item_as_str) {
+        parse_notify_predicate_quotation(&np_str)
+            .ok()
+            .map(|(c, _)| c)
+    } else {
+        None
+    };
+    let program_source = raw_prog.emit();
+    let provenance_override = spec.get("provenance").and_then(item_as_str);
+    Ok(ParsedCustomWeaveMeta {
+        spec,
+        title,
+        weave_id,
+        icon,
+        has_local_input,
+        is_anonymous,
+        citation_prefix,
+        is_hidden,
+        battery_id,
+        raw_prog,
+        program_source,
+        explicit_notify,
+        provenance_override,
+    })
+}
+
+pub(crate) fn build_paused_custom_weave_instance(
+    db_path: &Path,
+    spec_item: &Item,
+) -> Result<WeaveInstance, String> {
+    let meta = parse_custom_weave_spec_meta(spec_item)?;
+    let mut input_caps: Vec<StreamReadCap> = Vec::new();
+    let mut raw_input_count = 0u32;
+    for inp in extract_spec_list(meta.spec.get("inputs")) {
+        raw_input_count += 1;
+        if let Some(cap) = StreamReadCap::from_item(&inp) {
+            input_caps.push(cap);
+        } else {
+            let norm = normalize_pairlist_spec(inp);
+            if let Some(cap) = resolve_read_cap_from_spec(db_path, &norm) {
+                input_caps.push(cap);
+            }
+        }
+    }
+    let mut output_caps: Vec<StreamWriteCap> = Vec::new();
+    let mut raw_output_count = 0u32;
+    for outp in extract_spec_list(meta.spec.get("outputs")) {
+        raw_output_count += 1;
+        if let Some(cap) = StreamWriteCap::from_item(&outp) {
+            output_caps.push(cap);
+        } else if let Some(sid) = item_as_str(&outp) {
+            if let Some(cap) = extract_write_cap_from_store(db_path, &sid) {
+                output_caps.push(cap);
+            }
+        }
+    }
+    let provenance = meta.provenance_override.unwrap_or_else(|| {
+        format!(
+            "Custom Weave · {} source{}, {} output{}",
+            raw_input_count,
+            if raw_input_count == 1 { "" } else { "s" },
+            raw_output_count,
+            if raw_output_count == 1 { "" } else { "s" }
+        )
+    });
+    let explicit_notify = meta.explicit_notify;
+    let owner_root = if raw_output_count > 0 {
+        meta.spec
+            .get("owner_root")
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+    let linked_local_roots: Vec<String> = match meta.spec.get("linked_roots") {
+        Some(Item::List(l)) => l.iter().filter_map(item_as_str).collect(),
+        _ => Vec::new(),
+    };
+    Ok(WeaveInstance {
+        summary: WeaveSummary {
+            weave_id: meta.weave_id,
+            title: meta.title,
+            avatar_glyph: meta.icon,
+            peer_root_address: None,
+            has_local_input: meta.has_local_input,
+            is_anonymous: meta.is_anonymous,
+            provenance,
+            preview: "Paused".to_string(),
+            source_count: raw_input_count,
+            output_count: raw_output_count,
+            is_running: false,
+            is_paused: true,
+            is_hidden: meta.is_hidden,
+            is_deletable: true,
+            battery_id: meta.battery_id.clone(),
+            category: WeaveCategory::Custom,
+            notify_predicate: "[silent]".to_string(),
+            notify_inherited: explicit_notify.is_none(),
+            is_muted: explicit_notify
+                .as_deref()
+                .is_none_or(is_predicate_trivially_silent),
+            last_notify_error: None,
+        },
+        kind: WeaveKind::Custom,
+        category: WeaveCategory::Custom,
+        owner_root,
+        linked_local_roots,
+        is_paused: true,
+        is_hidden: meta.is_hidden,
+        battery_id: meta.battery_id,
+        explicit_notify_policy: explicit_notify,
+        last_notify_error: None,
+        room_id: None,
+        peer_root: None,
+        peer_dh_pub: None,
+        peer_author_pk: None,
+        input_caps,
+        output_caps,
+        watched_inputs: HashMap::new(),
+        seen_msg_ids: HashSet::new(),
+        program_item: Some(meta.raw_prog),
+        program_source: Some(meta.program_source),
+        items: Vec::new(),
+        local_input_pipe: None,
+        local_input_rx: None,
+        task_handle: None,
+        citation_prefix: meta.citation_prefix,
+    })
+}
+
+pub(crate) fn launch_custom_weave_instance(
+    db_path: &Path,
+    peer_assoc: &Item,
+    weave_dict: &Dictionary,
+    handoff_labels: &mut HashMap<usize, String>,
+    spec_item: &Item,
+    owner_candidate: Option<&str>,
+) -> Result<(WeaveInstance, flume::Receiver<Item>), String> {
+    block_on_tokio(launch_custom_weave_instance_async(
+        db_path,
+        peer_assoc,
+        weave_dict,
+        handoff_labels,
+        spec_item,
+        owner_candidate,
+    ))
+}
+
+pub(crate) async fn launch_custom_weave_instance_async(
+    db_path: &Path,
+    peer_assoc: &Item,
+    weave_dict: &Dictionary,
+    handoff_labels: &mut HashMap<usize, String>,
+    spec_item: &Item,
+    owner_candidate: Option<&str>,
+) -> Result<(WeaveInstance, flume::Receiver<Item>), String> {
+    let meta = parse_custom_weave_spec_meta(spec_item)?;
+    let spec = meta.spec;
+    let title = meta.title;
+    let weave_id = meta.weave_id;
+    let icon = meta.icon;
+    let has_local_input = meta.has_local_input;
+    let is_anonymous = meta.is_anonymous;
+    let citation_prefix = meta.citation_prefix;
+    let is_hidden = meta.is_hidden;
+    let battery_id = meta.battery_id;
+    let raw_prog = meta.raw_prog;
+    let explicit_notify = meta.explicit_notify;
+    let program_source = meta.program_source;
+    let resolved_prog = raw_prog.clone();
+
+    let raw_outputs = extract_spec_list(spec.get("outputs"));
+    let owner_from_spec = spec
+        .get("owner_root")
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty());
+    let effective_owner: Option<String> = if !raw_outputs.is_empty() {
+        owner_from_spec.or_else(|| owner_candidate.map(ToString::to_string))
+    } else {
+        None
+    };
+    let linked_local_roots: Vec<String> = match spec.get("linked_roots") {
+        Some(Item::List(l)) => l.iter().filter_map(item_as_str).collect(),
+        _ => Vec::new(),
+    };
+
+    let (
+        resolved_inputs,
+        input_caps,
+        resolved_outputs,
+        output_caps,
+        display_rx,
+        ui_sink_opt,
+        task_item,
+    ) = kcats_db::with_scoped_persona_root(
+        effective_owner.clone(),
+        kcats_p2p::with_scoped_writer_root(effective_owner.clone(), async {
+            let mut resolved_inputs: Vec<Item> = Vec::new();
+            let mut input_caps: Vec<StreamReadCap> = Vec::new();
+            for inp in extract_spec_list(spec.get("inputs")) {
+                match inp {
+                    Item::Handoff(_)
+                    | Item::Watch(_)
+                    | Item::Time
+                    | Item::Timer(_)
+                    | Item::GraphWatch(_) => {
+                        resolved_inputs.push(inp);
+                    }
+                    Item::StreamIn(ref s_in) => {
+                        if let Some(cap) =
+                            extract_read_cap_from_pipe(db_path, &inp, &s_in.stream_id)
+                        {
+                            input_caps.push(cap);
+                        }
+                        let watched = follow_and_watch_stream_nodes(
+                            db_path,
+                            peer_assoc.clone(),
+                            s_in.stream_id.clone().fit(),
+                            &s_in.stream_id,
+                            0,
+                        )
+                        .await
+                        .map_err(|e| format!("new-weave input follow/watch failed: {e}"))?;
+                        if let Some(ref own) = effective_owner {
+                            grant_stream_to_persona(db_path, own, &s_in.stream_id);
+                        }
+                        resolved_inputs.push(Item::GraphWatch(watched));
+                    }
+                    other => {
+                        if let Some(cap) = StreamReadCap::from_item(&other) {
+                            let sid = cap.stream_id.clone();
+                            if effective_owner.is_none() {
+                                let _ = register_read_cap_in_store(db_path, &cap);
+                            }
+                            let watch_spec = cap.to_watch_spec(0, true);
+                            let watched = follow_and_watch_stream_nodes(
+                                db_path,
+                                peer_assoc.clone(),
+                                watch_spec,
+                                &sid,
+                                0,
+                            )
+                            .await
+                            .map_err(|e| format!("new-weave input follow/watch failed: {e}"))?;
+                            if let Some(ref own) = effective_owner {
+                                grant_stream_to_persona(db_path, own, &sid);
+                            }
+                            input_caps.push(cap);
+                            resolved_inputs.push(Item::GraphWatch(watched));
+                        } else {
+                            let norm = normalize_pairlist_spec(other);
+                            kcats_p2p::stream_follow(peer_assoc.clone(), norm.clone())
+                                .into_future()
+                                .await
+                                .map_err(|e| format!("new-weave input stream-follow failed: {e:?}"))?;
+                            if let Some(cap) = resolve_read_cap_from_spec(db_path, &norm) {
+                                if let Some(ref own) = effective_owner {
+                                    grant_stream_to_persona(db_path, own, &cap.stream_id);
+                                }
+                                input_caps.push(cap);
+                            }
+                            let constraints =
+                                kcats::types::container::pipe::structural_query::stream_clauses(
+                                    norm,
+                                )
+                                .map_err(|e| {
+                                    format!("new-weave input stream-clauses failed: {e:?}")
+                                })?;
+                            let returns = serialize::parse("[n?]".to_string())
+                                .ok()
+                                .and_then(|mut l| l.pop_front())
+                                .ok_or_else(|| "failed parsing [n?]".to_string())?;
+                            let watched =
+                                kcats_db::graph_watch_at(db_path, constraints, returns, true)
+                                    .map_err(|e| {
+                                        format!("new-weave input graph-watch failed: {e:?}")
+                                    })?;
+                            resolved_inputs.push(Item::GraphWatch(watched));
+                        }
+                    }
+                }
+            }
+
+            let mut resolved_outputs: Vec<Item> = Vec::new();
+            let mut output_caps: Vec<StreamWriteCap> = Vec::new();
+            for outp in raw_outputs {
+                match outp {
+                    Item::StreamIn(ref s_in) => {
+                        if let Some(cap) = extract_write_cap_from_store(db_path, &s_in.stream_id) {
+                            output_caps.push(cap);
+                        }
+                        resolved_outputs.push(outp);
+                    }
+                    Item::Handoff(_) => {
+                        resolved_outputs.push(outp);
+                    }
+                    other => {
+                        let open_opts = if let Some(cap) = StreamWriteCap::from_item(&other) {
+                            if effective_owner.is_none() {
+                                let _ = register_write_cap_in_store(db_path, &cap);
+                            }
+                            output_caps.push(cap.clone());
+                            cap.to_open_opts()
+                        } else {
+                            normalize_pairlist_spec(other)
+                        };
+                        let opened = kcats_p2p::stream_open(peer_assoc.clone(), open_opts)
+                            .into_future()
+                            .await
+                            .map_err(|e| format!("new-weave output stream-open failed: {e:?}"))?;
+                        if let Item::StreamIn(ref s_in) = opened {
+                            if let Some(ref own) = effective_owner {
+                                grant_stream_to_persona(db_path, own, &s_in.stream_id);
+                            }
+                            if !output_caps.iter().any(|c| c.stream_id == s_in.stream_id) {
+                                if let Some(cap) =
+                                    extract_write_cap_from_store(db_path, &s_in.stream_id)
+                                {
+                                    output_caps.push(cap);
+                                }
+                            }
+                        }
+                        resolved_outputs.push(opened);
+                    }
+                }
+            }
+
+            let (display_sink, display_rx) = Handoff::unbounded_sink();
+            handoff_labels.insert(display_sink.id, format!("{title} display"));
+
+            let (ui_sink_opt, prog_src_opt) = if has_local_input {
+                let (ui_sink, li_rx) = Handoff::unbounded_sink();
+                let (id_alloc, _) = Handoff::unbounded_sink();
+                let prog_src = Handoff {
+                    receiver: Some(li_rx),
+                    sender: None,
+                    bidirectional: false,
+                    id: id_alloc.id,
+                };
+                handoff_labels.insert(ui_sink.id, title.clone());
+                handoff_labels.insert(prog_src.id, format!("{title} local-input"));
+                (Some(ui_sink), Some(prog_src))
+            } else {
+                (None, None)
+            };
+
+            let mut ctx_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+                (fit!("inputs"), List::derive_iter(resolved_inputs.clone()).fit()),
+                (fit!("outputs"), List::derive_iter(resolved_outputs.clone()).fit()),
+                (fit!("display"), Item::Handoff(Box::new(display_sink))),
+            ];
+            if let Some(prog_src) = prog_src_opt {
+                ctx_pairs.push((fit!("local-input"), Item::Handoff(Box::new(prog_src))));
+            }
+            let ctx_assoc = assoc::Association::derive_iter(ctx_pairs).fit();
+
+            let mut launch_env = Environment {
+                stack: Default::default(),
+                program: Default::default(),
+                dictionary: weave_dict.clone(),
+            };
+            launch_env.stack.push_front(ctx_assoc);
+            launch_env.stack.push_front(resolved_prog);
+            let _ = serialize::parse_input(&mut launch_env, "future".to_string());
+            launch_env =
+                kcats_db::with_scoped_db_path(db_path.to_path_buf(), axiom::eval(launch_env))
+                    .await;
+            let task_item = match launch_env.stack.pop_front() {
+                Some(Item::Task(t)) => Item::Task(t),
+                other => {
+                    return Err(format!("Failed launching weave \"{title}\": {:?}", other));
+                }
+            };
+
+            Ok::<_, String>((
+                resolved_inputs,
+                input_caps,
+                resolved_outputs,
+                output_caps,
+                display_rx,
+                ui_sink_opt,
+                task_item,
+            ))
+        }),
+    )
+    .await?;
+
+    let source_count = resolved_inputs.len() as u32;
+    let output_count = resolved_outputs.len() as u32;
+    let provenance = meta.provenance_override.unwrap_or_else(|| {
+        format!(
+            "Custom Weave · {} source{}, {} output{}",
+            source_count,
+            if source_count == 1 { "" } else { "s" },
+            output_count,
+            if output_count == 1 { "" } else { "s" }
+        )
+    });
+
+    let instance = WeaveInstance {
+        summary: WeaveSummary {
+            weave_id,
+            title,
+            avatar_glyph: icon,
+            peer_root_address: None,
+            has_local_input,
+            is_anonymous,
+            provenance,
+            preview: if has_local_input {
+                "Interactive weave running".to_string()
+            } else {
+                "Live weave running".to_string()
+            },
+            source_count,
+            output_count,
+            is_running: true,
+            is_paused: false,
+            is_hidden,
+            is_deletable: true,
+            battery_id: battery_id.clone(),
+            category: WeaveCategory::Custom,
+            notify_predicate: "[silent]".to_string(),
+            notify_inherited: explicit_notify.is_none(),
+            is_muted: explicit_notify.as_deref().is_none_or(is_predicate_trivially_silent),
+            last_notify_error: None,
+        },
+        kind: WeaveKind::Custom,
+        category: WeaveCategory::Custom,
+        owner_root: effective_owner,
+        linked_local_roots,
+        is_paused: false,
+        is_hidden,
+        battery_id,
+        explicit_notify_policy: explicit_notify,
+        last_notify_error: None,
+        room_id: None,
+        peer_root: None,
+        peer_dh_pub: None,
+        peer_author_pk: None,
+        input_caps,
+        output_caps,
+        watched_inputs: HashMap::new(),
+        seen_msg_ids: HashSet::new(),
+        program_item: Some(raw_prog),
+        program_source: Some(program_source),
+        items: Vec::new(),
+        local_input_pipe: ui_sink_opt,
+        local_input_rx: None,
+        task_handle: Some(task_item),
+        citation_prefix,
+    };
+    Ok((instance, display_rx))
+}
+
+pub(crate) fn extract_read_cap_from_pipe(db_path: &Path, pipe_item: &Item, stream_id: &str) -> Option<StreamReadCap> {
+    if let Ok(info) = kcats_p2p::stream_info(pipe_item.clone()) {
+        if let Some(cap) = StreamReadCap::from_item(&info) {
+            return Some(cap);
+        }
+    }
+    resolve_read_cap_from_spec(db_path, &stream_id.to_string().fit())
+}
+
+pub(crate) fn resolve_read_cap_from_spec(db_path: &Path, spec: &Item) -> Option<StreamReadCap> {
+    if let Some(cap) = StreamReadCap::from_item(spec) {
+        return Some(cap);
+    }
+    let sid = item_as_str(spec)?;
+    let shared = kcats_db::open_shared_store(db_path).ok()?;
+    let store = shared.lock().ok()?;
+    let info = store.stream_info(&sid).ok()?;
+    let kr = store.get_keyring(&sid).ok().flatten().unwrap_or_default();
+    let sh = if info.auth_mode == "script" {
+        Some(info.pubkey)
+    } else {
+        None
+    };
+    let root_id = info.root_id.or(sh);
+    Some(StreamReadCap {
+        stream_id: info.stream_id,
+        pubkey: info.pubkey,
+        script_hash: sh,
+        root_id,
+        key: kr.stream_key,
+        secret: kr.stream_secret,
+    })
+}
+
+pub(crate) fn extract_write_cap_from_store(db_path: &Path, stream_id: &str) -> Option<StreamWriteCap> {
+    let shared = kcats_db::open_shared_store(db_path).ok()?;
+    let store = shared.lock().ok()?;
+    let info = store.stream_info(stream_id).ok()?;
+    let kr = store.get_keyring(stream_id).ok().flatten()?;
+    let root_id = info.root_id;
+    if info.auth_mode == "script" {
+        let lock_edn = kr.auth_script?;
+        let signer_edn = kr.signer_prog?;
+        let rid = root_id.unwrap_or(info.pubkey);
+        Some(StreamWriteCap {
+            stream_id: info.stream_id,
+            pubkey: info.pubkey,
+            key: kr.stream_key?,
+            secret: kr.stream_secret?,
+            signing_secret: [0u8; 32],
+            root_id: Some(rid),
+            script_auth: Some((lock_edn, signer_edn, rid)),
+        })
+    } else {
+        Some(StreamWriteCap {
+            stream_id: info.stream_id,
+            pubkey: info.pubkey,
+            key: kr.stream_key?,
+            secret: kr.stream_secret?,
+            signing_secret: kr.signing_secret?,
+            root_id,
+            script_auth: None,
+        })
+    }
+}
+
+/// Applies a single `[type Weave]` item into `guard.weaves`, returns `(weave_id, new_input_watchers, new_display_pump_opt, verified_links)`.
+/// Enforces the single-writer anti-fork invariant: NEVER adopts a sibling device's `outputs` as local
+/// writable outputs; converts incoming outputs into read-only `input_caps` and computes THIS device's own
+/// `device_slot_hex`-scoped `output_cap`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn apply_persisted_weave_item(
+    db_path: &Path,
+    keys: &NodeKeys,
+    from_sibling: bool,
+    guard: &mut SessionInner,
+    spec_item: &Item,
+) -> Option<(
+    String,
+    Vec<(String, StreamReadCap, u64)>,
+    Option<(String, flume::Receiver<Item>)>,
+    Vec<(String, String, i64)>,
+    Vec<PendingAutoIntro>,
+)> {
+    let entries = extract_assoc_entries(spec_item)?;
+    let t = entries
+        .get("type")
+        .and_then(item_as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    if t != "weave" {
+        if entries.get("op").and_then(item_as_str).as_deref() == Some("tombstone") {
+            if let Some(wid) = entries.get("id").and_then(item_as_str) {
+                if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
+                    ah.abort();
+                }
+                if let Some(mut prev) = guard.weaves.remove(&wid) {
+                    for (_, ah) in prev.watched_inputs.drain() {
+                        ah.abort();
+                    }
+                    if let Some(Item::Task(t)) = prev.task_handle.take() {
+                        t.halt();
+                    }
+                }
+                guard.weave_order.retain(|id| id != &wid);
+            }
+        }
+        return None;
+    }
+
+    let wid = entries
+        .get("id")
+        .or_else(|| entries.get("weave_id"))
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())?;
+
+    let status = entries
+        .get("status")
+        .and_then(item_as_str)
+        .unwrap_or_else(|| "active".to_string());
+    if status.eq_ignore_ascii_case("archived") {
+        guard.archived_weaves.insert(wid.clone());
+        if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
+            ah.abort();
+        }
+        if let Some(mut prev) = guard.weaves.remove(&wid) {
+            for (_, ah) in prev.watched_inputs.drain() {
+                ah.abort();
+            }
+            if let Some(Item::Task(t)) = prev.task_handle.take() {
+                t.halt();
+            }
+        }
+        guard.weave_order.retain(|id| id != &wid);
+        return Some((wid, Vec::new(), None, Vec::new(), Vec::new()));
+    }
+    guard.archived_weaves.remove(&wid);
+
+    let is_paused = status.eq_ignore_ascii_case("paused");
+    let is_hidden = entries
+        .get("hidden?")
+        .map(mapper::item_as_bool)
+        .unwrap_or(false);
+    let battery_id = entries
+        .get("battery_id")
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty());
+
+    let kind_str = entries
+        .get("weave_kind")
+        .and_then(item_as_str)
+        .unwrap_or_else(|| "group".to_string());
+    let kind = WeaveKind::from_str(&kind_str);
+    let title = entries
+        .get("title")
+        .or_else(|| entries.get("name"))
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| wid.clone());
+    let icon = entries
+        .get("icon")
+        .or_else(|| entries.get("avatar_glyph"))
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| match kind {
+            WeaveKind::Peer => "📱".to_string(),
+            WeaveKind::Group if wid == "party" => "🎉".to_string(),
+            WeaveKind::Group => "👥".to_string(),
+            WeaveKind::Custom => "🧶".to_string(),
+            WeaveKind::Workspace => "🗂️".to_string(),
+        });
+    let spec_owner_root = entries
+        .get("owner_root")
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty());
+    let linked_local_roots: Vec<String> = extract_spec_list(entries.get("linked_roots"))
+        .into_iter()
+        .filter_map(|i| item_as_str(&i))
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    let owner_keys_owned = spec_owner_root
+        .as_deref()
+        .and_then(|r| guard.personas_keys.get(r).cloned());
+    let owner_keys: &NodeKeys = owner_keys_owned.as_ref().unwrap_or(keys);
+    let effective_owner_root: Option<String> = spec_owner_root.or_else(|| {
+        if kind != WeaveKind::Workspace {
+            Some(owner_keys.root_address.clone())
+        } else {
+            None
+        }
+    });
+
+    let has_local_input = entries
+        .get("local-input?")
+        .or_else(|| entries.get("local_input?"))
+        .map(mapper::item_as_bool)
+        .unwrap_or(kind != WeaveKind::Custom);
+    let is_anonymous = entries
+        .get("anonymous?")
+        .map(mapper::item_as_bool)
+        .unwrap_or(owner_keys.is_anonymous);
+    let raw_provenance = entries
+        .get("provenance")
+        .and_then(item_as_str)
+        .unwrap_or_else(|| "Subverse Stream Weave".to_string());
+    let provenance = if raw_provenance == "Introduced in person (QR)" {
+        "Self-introduced".to_string()
+    } else {
+        raw_provenance
+    };
+    let room_id = entries.get("room_id").and_then(item_as_str);
+    let mut peer_root = entries
+        .get("peer_root")
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty());
+    if peer_root.is_none() && kind == WeaveKind::Peer {
+        if let Some(prefix) = peer_prefix_from_weave_id(&wid) {
+            let search_contacts = guard
+                .persona_contacts
+                .get(&owner_keys.root_address)
+                .unwrap_or(&guard.contacts);
+            peer_root = search_contacts
+                .keys()
+                .find(|addr| addr.starts_with(prefix))
+                .cloned();
+        }
+    }
+    let peer_dh_pub = entries.get("peer_dh_pub").and_then(extract_bytes_32);
+    let peer_author_pk = entries.get("peer_author_pk").and_then(extract_bytes_32);
+
+    if kind == WeaveKind::Custom {
+        if from_sibling {
+            // Never launch or take over writing to a sibling's custom weave outputs.
+            return None;
+        }
+        let incoming_prog_src = entries.get("program").map(|p| p.emit());
+        if is_paused {
+            if let Ok(mut inst) = build_paused_custom_weave_instance(db_path, spec_item) {
+                if inst.owner_root.is_none() {
+                    inst.owner_root = effective_owner_root.clone();
+                }
+                for lr in &linked_local_roots {
+                    if !inst.linked_local_roots.contains(lr) {
+                        inst.linked_local_roots.push(lr.clone());
+                    }
+                }
+                if let Some(prev) = guard.weaves.get(&wid) {
+                    inst.items = prev.items.clone();
+                    inst.seen_msg_ids = prev.seen_msg_ids.clone();
+                    if inst.explicit_notify_policy.is_none() {
+                        inst.explicit_notify_policy = prev.explicit_notify_policy.clone();
+                    }
+                }
+                if inst.explicit_notify_policy.is_none() {
+                    inst.explicit_notify_policy = guard.persisted_weave_policies.get(&wid).cloned();
+                }
+                sync_weave_notify_summary(&mut inst, &guard.category_defaults);
+                if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
+                    ah.abort();
+                }
+                if let Some(mut prev) = guard.weaves.insert(wid.clone(), inst) {
+                    for (_, ah) in prev.watched_inputs.drain() {
+                        ah.abort();
+                    }
+                    if let Some(Item::Task(old_t)) = prev.task_handle.take() {
+                        old_t.halt();
+                    }
+                }
+                if !guard.weave_order.contains(&wid) {
+                    guard.weave_order.push(wid.clone());
+                }
+                return Some((wid, Vec::new(), None, Vec::new(), Vec::new()));
+            }
+            return None;
+        }
+        if let Some(ex) = guard.weaves.get_mut(&wid) {
+            if ex.kind == WeaveKind::Custom
+                && ex.program_source == incoming_prog_src
+                && !ex.is_paused
+                && ex.task_handle.is_some()
+            {
+                ex.summary.title = title;
+                ex.summary.avatar_glyph = icon;
+                ex.summary.is_anonymous = is_anonymous;
+                ex.is_hidden = is_hidden;
+                if ex.owner_root.is_none() {
+                    ex.owner_root = effective_owner_root.clone();
+                }
+                for lr in &linked_local_roots {
+                    if !ex.linked_local_roots.contains(lr) {
+                        ex.linked_local_roots.push(lr.clone());
+                    }
+                }
+                if battery_id.is_some() {
+                    ex.battery_id = battery_id;
+                }
+                if let Some(np) = entries
+                    .get("notify_policy")
+                    .and_then(item_as_str)
+                    .and_then(|s| parse_notify_predicate_quotation(&s).ok().map(|(c, _)| c))
+                {
+                    if ex.explicit_notify_policy.is_none() {
+                        ex.explicit_notify_policy = Some(np);
+                    }
+                }
+                sync_weave_notify_summary(ex, &guard.category_defaults);
+                return Some((wid, Vec::new(), None, Vec::new(), Vec::new()));
+            }
+        }
+        let weave_dict = guard.weave_dict.clone();
+        let peer_assoc = guard.peer_assoc.clone();
+        let mut new_labels: HashMap<usize, String> = HashMap::new();
+        let res = launch_custom_weave_instance(
+            db_path,
+            &peer_assoc,
+            &weave_dict,
+            &mut new_labels,
+            spec_item,
+            effective_owner_root.as_deref(),
+        );
+        if let Ok((mut inst, display_rx)) = res {
+            guard.handoff_labels.extend(new_labels);
+            inst.is_hidden = is_hidden;
+            for lr in &linked_local_roots {
+                if !inst.linked_local_roots.contains(lr) {
+                    inst.linked_local_roots.push(lr.clone());
+                }
+            }
+            if inst.battery_id.is_none() {
+                inst.battery_id = battery_id;
+            }
+            if inst.explicit_notify_policy.is_none() {
+                inst.explicit_notify_policy = guard.persisted_weave_policies.get(&wid).cloned();
+            }
+            sync_weave_notify_summary(&mut inst, &guard.category_defaults);
+            if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
+                ah.abort();
+            }
+            if let Some(mut prev) = guard.weaves.insert(wid.clone(), inst) {
+                for (_, ah) in prev.watched_inputs.drain() {
+                    ah.abort();
+                }
+                if let Some(Item::Task(old_t)) = prev.task_handle.take() {
+                    old_t.halt();
+                }
+            }
+            if !guard.weave_order.contains(&wid) {
+                guard.weave_order.push(wid.clone());
+            }
+            return Some((wid.clone(), Vec::new(), Some((wid, display_rx)), Vec::new(), Vec::new()));
+        }
+        return None;
+    }
+
+    let mut input_caps: Vec<StreamReadCap> = extract_spec_list(entries.get("inputs"))
+        .iter()
+        .filter_map(StreamReadCap::from_item)
+        .collect();
+    // Anti-fork: convert every incoming `outputs` cap into a read-only input cap so sibling devices are watched cleanly.
+    for raw_out in extract_spec_list(entries.get("outputs")) {
+        if let Some(rcap) = StreamReadCap::from_item(&raw_out) {
+            if !input_caps.iter().any(|c| c.stream_id == rcap.stream_id) {
+                input_caps.push(rcap);
+            }
+        }
+    }
+    let output_caps: Vec<StreamWriteCap> = match kind {
+        WeaveKind::Peer => {
+            if let (Some(ref pr), Some(ref pdh)) = (&peer_root, &peer_dh_pub) {
+                for slot in &owner_keys.known_device_slots {
+                    let sread = owner_keys.derive_my_dm_read_cap_for_slot(pr, pdh, slot);
+                    if !input_caps.iter().any(|c| c.stream_id == sread.stream_id) {
+                        input_caps.push(sread);
+                    }
+                }
+                let my_out = owner_keys.derive_my_dm_out_cap(pr, pdh);
+                let my_read = my_out.to_read_cap();
+                if !input_caps.iter().any(|c| c.stream_id == my_read.stream_id) {
+                    input_caps.push(my_read);
+                }
+                vec![my_out]
+            } else {
+                Vec::new()
+            }
+        }
+        WeaveKind::Group => {
+            let rkey = room_id.as_deref().unwrap_or(&wid);
+            for slot in &owner_keys.known_device_slots {
+                let sread = owner_keys.derive_group_read_cap_for_slot(rkey, slot);
+                if !input_caps.iter().any(|c| c.stream_id == sread.stream_id) {
+                    input_caps.push(sread);
+                }
+            }
+            let my_out = owner_keys.derive_group_room_cap(rkey);
+            let my_read = my_out.to_read_cap();
+            if !input_caps.iter().any(|c| c.stream_id == my_read.stream_id) {
+                input_caps.push(my_read);
+            }
+            vec![my_out]
+        }
+        _ => {
+            if from_sibling {
+                Vec::new()
+            } else {
+                extract_spec_list(entries.get("outputs"))
+                    .iter()
+                    .filter_map(StreamWriteCap::from_item)
+                    .collect()
+            }
+        }
+    };
+    for cap in &input_caps {
+        grant_stream_to_persona(db_path, &owner_keys.root_address, &cap.stream_id);
+    }
+    for cap in &output_caps {
+        grant_stream_to_persona(db_path, &owner_keys.root_address, &cap.stream_id);
+    }
+    let prog_item = entries.get("program").cloned();
+    let cat = category_for_weave(&wid, kind);
+    let spec_policy = entries
+        .get("notify_policy")
+        .and_then(item_as_str)
+        .and_then(|s| parse_notify_predicate_quotation(&s).ok().map(|(c, _)| c));
+    let persisted_policy = guard.persisted_weave_policies.get(&wid).cloned();
+    let effective_explicit_policy = if cat == WeaveCategory::Workspace {
+        Some("[silent]".to_string())
+    } else {
+        persisted_policy.or(spec_policy)
+    };
+    let cat_defaults_copy = guard.category_defaults.clone();
+    let owner_role_caps = guard
+        .persona_role_caps
+        .get(&owner_keys.root_address)
+        .unwrap_or(&guard.role_caps);
+    let contacts_sids = owner_keys.all_contacts_stream_ids(owner_role_caps);
+    let owner_root_str = owner_keys.root_address.clone();
+
+    if guard.weaves.contains_key(&wid) {
+        let (watchers, pending_links, pending_auto): (
+            Vec<(String, StreamReadCap, u64)>,
+            Vec<(String, String, i64)>,
+            Vec<PendingAutoIntro>,
+        ) = {
+            let SessionInner {
+                ref mut weaves,
+                ref mut pending_intros,
+                ref mut pending_intro_dh,
+                ref mut pending_intro_slots,
+                ref mut intro_statuses,
+                ref contacts,
+                ref persona_contacts,
+                ..
+            } = *guard;
+            let owner_contacts = persona_contacts.get(&owner_root_str).unwrap_or(contacts);
+            let existing = weaves.get_mut(&wid).unwrap();
+            existing.summary.title = title;
+            existing.summary.avatar_glyph = icon;
+            existing.summary.has_local_input = has_local_input;
+            existing.summary.is_anonymous = is_anonymous;
+            existing.summary.provenance = provenance;
+            if existing.owner_root.is_none() {
+                existing.owner_root = effective_owner_root.clone();
+            }
+            for lr in &linked_local_roots {
+                if !existing.linked_local_roots.contains(lr) {
+                    existing.linked_local_roots.push(lr.clone());
+                }
+            }
+            existing.category = cat;
+            existing.is_paused = is_paused;
+            existing.is_hidden = is_hidden;
+            if battery_id.is_some() {
+                existing.battery_id = battery_id;
+            }
+            if is_paused {
+                for (_, ah) in existing.watched_inputs.drain() {
+                    ah.abort();
+                }
+            }
+            if let Some(p) = effective_explicit_policy {
+                existing.explicit_notify_policy = Some(p);
+            }
+            existing.room_id = room_id;
+            if peer_root.is_some() {
+                existing.peer_root = peer_root.clone();
+            }
+            existing.peer_dh_pub = peer_dh_pub;
+            existing.peer_author_pk = peer_author_pk;
+            for cap in input_caps {
+                if !existing.input_caps.iter().any(|c| c.stream_id == cap.stream_id) {
+                    existing.input_caps.push(cap);
+                }
+            }
+            if !from_sibling {
+                for ocap in output_caps {
+                    if !existing.output_caps.iter().any(|c| c.stream_id == ocap.stream_id) {
+                        existing.output_caps.push(ocap);
+                    }
+                }
+            } else if existing.output_caps.is_empty() && !output_caps.is_empty() {
+                existing.output_caps = output_caps;
+            }
+            sync_weave_notify_summary(existing, &cat_defaults_copy);
+            let mut ictx = HydrateIntroContext {
+                self_root: &owner_keys.root_address,
+                self_dh_sk: &owner_keys.dh_secret,
+                contacts_sids,
+                contacts: owner_contacts,
+                pending_intros,
+                pending_intro_dh,
+                pending_intro_slots,
+                intro_statuses,
+                pending_links: Vec::new(),
+                pending_auto_intros: Vec::new(),
+            };
+            let watchers: Vec<(String, StreamReadCap, u64)> =
+                hydrate_weave_inputs_sync(db_path, existing, Some(&mut ictx))
+                    .into_iter()
+                    .filter(|_| !is_paused)
+                    .map(|(c, f)| (wid.clone(), c, f))
+                    .collect();
+            (watchers, ictx.pending_links, ictx.pending_auto_intros)
+        };
+        return Some((wid, watchers, None, pending_links, pending_auto));
+    }
+
+    let (pipe, rx) = Handoff::unbounded_sink();
+    guard.handoff_labels.insert(pipe.id, title.clone());
+    let mut inst = WeaveInstance {
+        summary: WeaveSummary {
+            weave_id: wid.clone(),
+            title,
+            avatar_glyph: icon,
+            peer_root_address: peer_root.clone(),
+            has_local_input,
+            is_anonymous,
+            provenance,
+            preview: match kind {
+                WeaveKind::Peer => "E2EE Peer Weave ready".to_string(),
+                WeaveKind::Group => "Mesh group room ready".to_string(),
+                _ => "Stream weave ready".to_string(),
+            },
+            source_count: input_caps.len().max(1) as u32,
+            output_count: output_caps.len().max(1) as u32,
+            is_running: !is_paused,
+            is_paused,
+            is_hidden,
+            is_deletable: kind != WeaveKind::Workspace,
+            battery_id: battery_id.clone(),
+            category: cat,
+            notify_predicate: default_predicate_for_category(cat).to_string(),
+            notify_inherited: true,
+            is_muted: cat == WeaveCategory::Workspace || cat == WeaveCategory::Custom,
+            last_notify_error: None,
+        },
+        kind,
+        category: cat,
+        is_paused,
+        is_hidden,
+        battery_id,
+        explicit_notify_policy: effective_explicit_policy,
+        last_notify_error: None,
+        room_id,
+        peer_root,
+        peer_dh_pub,
+        peer_author_pk,
+        input_caps,
+        output_caps,
+        watched_inputs: HashMap::new(),
+        seen_msg_ids: HashSet::new(),
+        program_source: prog_item.as_ref().map(|p| p.emit()),
+        program_item: prog_item,
+        items: Vec::new(),
+        local_input_pipe: Some(pipe),
+        local_input_rx: Some(rx),
+        task_handle: None,
+        citation_prefix: None,
+        owner_root: effective_owner_root,
+        linked_local_roots,
+    };
+    sync_weave_notify_summary(&mut inst, &cat_defaults_copy);
+    let (watchers, links, pending_auto): (
+        Vec<(String, StreamReadCap, u64)>,
+        Vec<(String, String, i64)>,
+        Vec<PendingAutoIntro>,
+    ) = {
+        let owner_contacts = guard
+            .persona_contacts
+            .get(&owner_root_str)
+            .unwrap_or(&guard.contacts);
+        let mut ictx = HydrateIntroContext {
+            self_root: &owner_keys.root_address,
+            self_dh_sk: &owner_keys.dh_secret,
+            contacts_sids,
+            contacts: owner_contacts,
+            pending_intros: &mut guard.pending_intros,
+            pending_intro_dh: &mut guard.pending_intro_dh,
+            pending_intro_slots: &mut guard.pending_intro_slots,
+            intro_statuses: &mut guard.intro_statuses,
+            pending_links: Vec::new(),
+            pending_auto_intros: Vec::new(),
+        };
+        let w = hydrate_weave_inputs_sync(db_path, &mut inst, Some(&mut ictx))
+            .into_iter()
+            .filter(|_| !is_paused)
+            .map(|(c, f)| (wid.clone(), c, f))
+            .collect();
+        (w, ictx.pending_links, ictx.pending_auto_intros)
+    };
+    guard.weaves.insert(wid.clone(), inst);
+    if !guard.weave_order.contains(&wid) {
+        if kind == WeaveKind::Peer || kind == WeaveKind::Group {
+            let pos = if guard.weave_order.first().map(String::as_str) == Some("workspace") {
+                1
+            } else {
+                0
+            };
+            guard.weave_order.insert(pos, wid.clone());
+        } else {
+            guard.weave_order.push(wid.clone());
+        }
+    }
+    Some((wid, watchers, None, links, pending_auto))
+}
+
+pub(crate) fn build_battery_spec_item(b: &BatteryTemplate) -> Item {
+    assoc::Association::derive_iter([
+        (fit!("weave_id"), b.weave_id.clone().fit()),
+        (fit!("title"), b.title.clone().fit()),
+        (fit!("icon"), b.icon.clone().fit()),
+        (fit!("battery_id"), b.battery_id.clone().fit()),
+        (
+            fit!("provenance"),
+            format!("Starter Weave · {}", b.battery_id).fit(),
+        ),
+        (fit!("program"), b.program_item.clone()),
+    ])
+    .fit()
+}
+
+pub(crate) fn find_battery_template(query: &str) -> Option<&'static BatteryTemplate> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let templates = load_battery_templates();
+    let q_low = q.to_lowercase();
+    templates
+        .iter()
+        .find(|b| b.battery_id == q || b.weave_id == q)
+        .or_else(|| {
+            templates.iter().find(|b| {
+                b.battery_id.eq_ignore_ascii_case(&q_low)
+                    || b.weave_id.eq_ignore_ascii_case(&q_low)
+                    || b.title.eq_ignore_ascii_case(&q_low)
+            })
+        })
+}
+
+pub(crate) fn enable_battery_weave_locked(
+    db_path: &Path,
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    battery_id_or_query: &str,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+    display_pumps: &mut Vec<(String, flume::Receiver<Item>)>,
+    touched_weaves: &mut Vec<String>,
+) -> Result<String, String> {
+    let Some(tpl) = find_battery_template(battery_id_or_query) else {
+        return Err(format!("Unknown starter weave: \"{battery_id_or_query}\""));
+    };
+    let wid = tpl.weave_id.clone();
+    guard.archived_weaves.remove(&wid);
+    let mut settings_dirty = false;
+    if !guard.seeded_batteries.contains(&tpl.battery_id) {
+        guard.seeded_batteries.push(tpl.battery_id.clone());
+        settings_dirty = true;
+    }
+
+    if let Some(existing) = guard.weaves.get_mut(&wid) {
+        let needs_relaunch = existing.is_paused
+            || existing
+                .task_handle
+                .as_ref()
+                .is_none_or(|t| !matches!(t, Item::Task(tp) if tp.status_str() == "running"));
+        let was_hidden = existing.is_hidden;
+        if !needs_relaunch {
+            if was_hidden {
+                existing.is_hidden = false;
+                sync_weave_notify_summary(existing, &guard.category_defaults);
+                if keys.provisioned {
+                    queue_weave_persist(keys, guard, &wid, pending_writes);
+                }
+                if !touched_weaves.contains(&wid) {
+                    touched_weaves.push(wid.clone());
+                }
+            }
+            if settings_dirty && keys.provisioned {
+                let s_item = build_settings_item(
+                    &guard.shipping_address,
+                    &guard.saved_relays,
+                    &guard.seeded_batteries,
+                );
+                queue_role_write(keys, guard, "settings", s_item, pending_writes);
+            }
+            return Ok(wid);
+        }
+    }
+
+    let spec_item = build_battery_spec_item(tpl);
+    let peer_assoc = guard.peer_assoc.clone();
+    let weave_dict = guard.weave_dict.clone();
+    let mut new_labels: HashMap<usize, String> = HashMap::new();
+    let (mut inst, rx) = launch_custom_weave_instance(
+        db_path,
+        &peer_assoc,
+        &weave_dict,
+        &mut new_labels,
+        &spec_item,
+        keys.provisioned.then_some(keys.root_address.as_str()),
+    )?;
+    guard.handoff_labels.extend(new_labels);
+    if let Some(prev) = guard.weaves.get(&wid) {
+        if inst.explicit_notify_policy.is_none() {
+            inst.explicit_notify_policy = prev.explicit_notify_policy.clone();
+        }
+    }
+    if inst.explicit_notify_policy.is_none() {
+        inst.explicit_notify_policy = guard.persisted_weave_policies.get(&wid).cloned();
+    }
+    sync_weave_notify_summary(&mut inst, &guard.category_defaults);
+
+    if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
+        ah.abort();
+    }
+    if let Some(mut prev) = guard.weaves.insert(wid.clone(), inst) {
+        for (_, ah) in prev.watched_inputs.drain() {
+            ah.abort();
+        }
+        if let Some(Item::Task(old_t)) = prev.task_handle.take() {
+            old_t.halt();
+        }
+    }
+    if !guard.weave_order.contains(&wid) {
+        guard.weave_order.push(wid.clone());
+    }
+    if keys.provisioned {
+        queue_weave_persist(keys, guard, &wid, pending_writes);
+        if settings_dirty {
+            let s_item = build_settings_item(
+                &guard.shipping_address,
+                &guard.saved_relays,
+                &guard.seeded_batteries,
+            );
+            queue_role_write(keys, guard, "settings", s_item, pending_writes);
+        }
+    }
+    display_pumps.push((wid.clone(), rx));
+    if !touched_weaves.contains(&wid) {
+        touched_weaves.push(wid.clone());
+    }
+    Ok(wid)
+}
+
+pub(crate) fn seed_default_batteries_locked(
+    db_path: &Path,
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+    display_pumps: &mut Vec<(String, flume::Receiver<Item>)>,
+    touched_weaves: &mut Vec<String>,
+) {
+    let mut settings_dirty = false;
+    for tpl in load_battery_templates() {
+        if !tpl.default_enabled {
+            continue;
+        }
+        if guard.seeded_batteries.contains(&tpl.battery_id) {
+            continue;
+        }
+        guard.seeded_batteries.push(tpl.battery_id.clone());
+        settings_dirty = true;
+        if guard.weaves.contains_key(&tpl.weave_id) || guard.archived_weaves.contains(&tpl.weave_id)
+        {
+            continue;
+        }
+        let spec_item = build_battery_spec_item(tpl);
+        let peer_assoc = guard.peer_assoc.clone();
+        let weave_dict = guard.weave_dict.clone();
+        let mut new_labels: HashMap<usize, String> = HashMap::new();
+        if let Ok((mut inst, rx)) = launch_custom_weave_instance(
+            db_path,
+            &peer_assoc,
+            &weave_dict,
+            &mut new_labels,
+            &spec_item,
+            keys.provisioned.then_some(keys.root_address.as_str()),
+        ) {
+            guard.handoff_labels.extend(new_labels);
+            if inst.explicit_notify_policy.is_none() {
+                inst.explicit_notify_policy =
+                    guard.persisted_weave_policies.get(&tpl.weave_id).cloned();
+            }
+            sync_weave_notify_summary(&mut inst, &guard.category_defaults);
+            guard.weaves.insert(tpl.weave_id.clone(), inst);
+            if !guard.weave_order.contains(&tpl.weave_id) {
+                guard.weave_order.push(tpl.weave_id.clone());
+            }
+            if keys.provisioned {
+                queue_weave_persist(keys, guard, &tpl.weave_id, pending_writes);
+            }
+            display_pumps.push((tpl.weave_id.clone(), rx));
+            if !touched_weaves.contains(&tpl.weave_id) {
+                touched_weaves.push(tpl.weave_id.clone());
+            }
+        }
+    }
+    if settings_dirty && keys.provisioned {
+        let s_item = build_settings_item(
+            &guard.shipping_address,
+            &guard.saved_relays,
+            &guard.seeded_batteries,
+        );
+        queue_role_write(keys, guard, "settings", s_item, pending_writes);
+    }
+}
+
+pub(crate) fn build_starter_weaves_list(guard: &SessionInner) -> Vec<StarterWeaveInfo> {
+    load_battery_templates()
+        .iter()
+        .map(|tpl| StarterWeaveInfo {
+            battery_id: tpl.battery_id.clone(),
+            weave_id: tpl.weave_id.clone(),
+            title: tpl.title.clone(),
+            icon: tpl.icon.clone(),
+            description: tpl.description.clone(),
+            default_enabled: tpl.default_enabled,
+            installed: guard.weaves.contains_key(&tpl.weave_id),
+            program_source: tpl.program_source.clone(),
+        })
+        .collect()
+}
+
+pub(crate) fn pause_weave_locked(
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    query: &str,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+    touched_weaves: &mut Vec<String>,
+) -> Result<String, String> {
+    let wid = lookup_weave_id_flexible(&guard.weaves, query)
+        .ok_or_else(|| format!("Unknown weave: \"{query}\""))?;
+    if wid == "workspace"
+        || guard
+            .weaves
+            .get(&wid)
+            .is_some_and(|w| w.kind == WeaveKind::Workspace)
+    {
+        return Err("Personal Workspace cannot be paused.".to_string());
+    }
+    if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
+        ah.abort();
+    }
+    let cat_defaults = guard.category_defaults.clone();
+    if let Some(w) = guard.weaves.get_mut(&wid) {
+        w.is_paused = true;
+        if let Some(Item::Task(t)) = w.task_handle.take() {
+            t.halt();
+        }
+        for (_, ah) in w.watched_inputs.drain() {
+            ah.abort();
+        }
+        sync_weave_notify_summary(w, &cat_defaults);
+    }
+    if keys.provisioned {
+        queue_weave_persist(keys, guard, &wid, pending_writes);
+    }
+    if !touched_weaves.contains(&wid) {
+        touched_weaves.push(wid.clone());
+    }
+    Ok(wid)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resume_weave_locked(
+    db_path: &Path,
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    query: &str,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+    display_pumps: &mut Vec<(String, flume::Receiver<Item>)>,
+    new_watchers: &mut Vec<(String, StreamReadCap, u64)>,
+    touched_weaves: &mut Vec<String>,
+) -> Result<String, String> {
+    let wid = lookup_weave_id_flexible(&guard.weaves, query)
+        .ok_or_else(|| format!("Unknown weave: \"{query}\""))?;
+    let Some((kind, already_running_custom, spec_item, w_owner_opt, old_state)) =
+        guard.weaves.get(&wid).map(|w| {
+            let running_custom = !w.is_paused
+                && w.task_handle
+                    .as_ref()
+                    .is_some_and(|t| matches!(t, Item::Task(tp) if tp.status_str() == "running"));
+            let spec = if w.kind == WeaveKind::Custom {
+                Some(build_weave_spec_from_instance(w))
+            } else {
+                None
+            };
+            let saved = (
+                w.items.clone(),
+                w.seen_msg_ids.clone(),
+                w.explicit_notify_policy.clone(),
+                w.is_hidden,
+                w.battery_id.clone(),
+            );
+            (w.kind, running_custom, spec, w.owner_root.clone(), saved)
+        })
+    else {
+        return Err(format!("Unknown weave: \"{query}\""));
+    };
+
+    match kind {
+        WeaveKind::Workspace => Ok(wid),
+        WeaveKind::Custom => {
+            if already_running_custom {
+                return Ok(wid);
+            }
+            let spec_item = spec_item
+                .ok_or_else(|| format!("Custom weave \"{wid}\" has no spec to relaunch."))?;
+            let peer_assoc = guard.peer_assoc.clone();
+            let weave_dict = guard.weave_dict.clone();
+            let mut new_labels: HashMap<usize, String> = HashMap::new();
+            let (mut inst, rx) = launch_custom_weave_instance(
+                db_path,
+                &peer_assoc,
+                &weave_dict,
+                &mut new_labels,
+                &spec_item,
+                w_owner_opt.as_deref().or_else(|| keys.provisioned.then_some(keys.root_address.as_str())),
+            )?;
+            guard.handoff_labels.extend(new_labels);
+            let (old_items, old_seen, old_explicit, old_hidden, old_battery) = old_state;
+            inst.items = old_items;
+            inst.seen_msg_ids = old_seen;
+            if inst.explicit_notify_policy.is_none() {
+                inst.explicit_notify_policy = old_explicit
+                    .or_else(|| guard.persisted_weave_policies.get(&wid).cloned());
+            }
+            inst.is_paused = false;
+            inst.is_hidden = old_hidden;
+            if inst.battery_id.is_none() {
+                inst.battery_id = old_battery;
+            }
+            sync_weave_notify_summary(&mut inst, &guard.category_defaults);
+            if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
+                ah.abort();
+            }
+            if let Some(mut prev) = guard.weaves.insert(wid.clone(), inst) {
+                for (_, ah) in prev.watched_inputs.drain() {
+                    ah.abort();
+                }
+                if let Some(Item::Task(old_t)) = prev.task_handle.take() {
+                    old_t.halt();
+                }
+            }
+            if keys.provisioned {
+                queue_weave_persist(keys, guard, &wid, pending_writes);
+            }
+            display_pumps.push((wid.clone(), rx));
+            if !touched_weaves.contains(&wid) {
+                touched_weaves.push(wid.clone());
+            }
+            Ok(wid)
+        }
+        WeaveKind::Peer | WeaveKind::Group => {
+            let owner_keys = w_owner_opt
+                .as_deref()
+                .and_then(|r| guard.personas_keys.get(r).cloned())
+                .unwrap_or_else(|| keys.clone());
+            let owner_role_caps = guard
+                .persona_role_caps
+                .get(&owner_keys.root_address)
+                .unwrap_or(&guard.role_caps);
+            let contacts_sids = owner_keys.all_contacts_stream_ids(owner_role_caps);
+            let cat_defaults = guard.category_defaults.clone();
+            let owner_root_str = owner_keys.root_address.clone();
+            let (pending_links, pending_auto) = {
+                let SessionInner {
+                    ref mut weaves,
+                    ref contacts,
+                    ref persona_contacts,
+                    ref mut pending_intros,
+                    ref mut pending_intro_dh,
+                    ref mut pending_intro_slots,
+                    ref mut intro_statuses,
+                    ..
+                } = *guard;
+                let owner_contacts = persona_contacts.get(&owner_root_str).unwrap_or(contacts);
+                let w = weaves.get_mut(&wid).unwrap();
+                w.is_paused = false;
+                sync_weave_notify_summary(w, &cat_defaults);
+                let (ws, links, autos) = if kind == WeaveKind::Peer {
+                    let mut ictx = HydrateIntroContext {
+                        self_root: &owner_keys.root_address,
+                        self_dh_sk: &owner_keys.dh_secret,
+                        contacts_sids,
+                        contacts: owner_contacts,
+                        pending_intros,
+                        pending_intro_dh,
+                        pending_intro_slots,
+                        intro_statuses,
+                        pending_links: Vec::new(),
+                        pending_auto_intros: Vec::new(),
+                    };
+                    let ws = hydrate_weave_inputs_sync(db_path, w, Some(&mut ictx));
+                    (ws, ictx.pending_links, ictx.pending_auto_intros)
+                } else {
+                    (
+                        hydrate_weave_inputs_sync(db_path, w, None),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                };
+                for (c, f) in ws {
+                    new_watchers.push((wid.clone(), c, f));
+                }
+                (links, autos)
+            };
+            queue_verified_links_locked(db_path, &owner_keys, guard, pending_links, pending_writes);
+            let auto_added = queue_auto_intros_locked(
+                db_path,
+                &owner_keys,
+                guard,
+                pending_auto,
+                pending_writes,
+                new_watchers,
+            );
+            for (awid, iwid, _) in auto_added {
+                if !touched_weaves.contains(&awid) {
+                    touched_weaves.push(awid);
+                }
+                if guard.weaves.contains_key(&iwid) && !touched_weaves.contains(&iwid) {
+                    touched_weaves.push(iwid);
+                }
+            }
+            if owner_keys.provisioned {
+                queue_weave_persist(&owner_keys, guard, &wid, pending_writes);
+            }
+            if !touched_weaves.contains(&wid) {
+                touched_weaves.push(wid.clone());
+            }
+            Ok(wid)
+        }
+    }
+}
+
+pub(crate) fn set_weave_hidden_locked(
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    query: &str,
+    hidden: bool,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+    touched_weaves: &mut Vec<String>,
+) -> Result<String, String> {
+    let wid = lookup_weave_id_flexible(&guard.weaves, query)
+        .ok_or_else(|| format!("Unknown weave: \"{query}\""))?;
+    if hidden
+        && (wid == "workspace"
+            || guard
+                .weaves
+                .get(&wid)
+                .is_some_and(|w| w.kind == WeaveKind::Workspace))
+    {
+        return Err("Personal Workspace cannot be hidden.".to_string());
+    }
+    let cat_defaults = guard.category_defaults.clone();
+    if let Some(w) = guard.weaves.get_mut(&wid) {
+        w.is_hidden = hidden;
+        sync_weave_notify_summary(w, &cat_defaults);
+    }
+    if keys.provisioned {
+        queue_weave_persist(keys, guard, &wid, pending_writes);
+    }
+    if !touched_weaves.contains(&wid) {
+        touched_weaves.push(wid.clone());
+    }
+    Ok(wid)
+}
+
+pub(crate) fn delete_weave_locked(
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    query: &str,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+    touched_weaves: &mut Vec<String>,
+    prefs_dirty: &mut bool,
+) -> Result<String, String> {
+    let wid = lookup_weave_id_flexible(&guard.weaves, query)
+        .ok_or_else(|| format!("Unknown weave: \"{query}\""))?;
+    if wid == "workspace"
+        || guard
+            .weaves
+            .get(&wid)
+            .is_some_and(|w| w.kind == WeaveKind::Workspace)
+    {
+        return Err("Personal Workspace cannot be deleted.".to_string());
+    }
+    if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
+        ah.abort();
+    }
+    let Some(mut removed) = guard.weaves.remove(&wid) else {
+        return Err(format!("Unknown weave: \"{query}\""));
+    };
+    guard.weave_order.retain(|id| id != &wid);
+    guard.archived_weaves.insert(wid.clone());
+    if guard.persisted_weave_policies.remove(&wid).is_some() {
+        *prefs_dirty = true;
+    }
+    for (_, ah) in removed.watched_inputs.drain() {
+        ah.abort();
+    }
+    if let Some(Item::Task(t)) = removed.task_handle.take() {
+        t.halt();
+    }
+    if keys.provisioned {
+        let arch_item = build_archived_weave_item(&removed);
+        queue_role_write(keys, guard, "weaves", arch_item, pending_writes);
+    }
+    drop(removed);
+    if !touched_weaves.contains(&wid) {
+        touched_weaves.push(wid.clone());
+    }
+    Ok(wid)
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ensure_peer_weave_locked(
+    db_path: &Path,
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    remote_root_addr: &str,
+    remote_name: &str,
+    remote_dh_pk: &[u8; 32],
+    remote_author_pk: Option<&[u8; 32]>,
+    explicit_provenance: Option<&str>,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+) -> (String, bool, Vec<(String, StreamReadCap, u64)>) {
+    let weave_id = peer_weave_id_for_persona(keys.persona_index, &keys.root_address, remote_root_addr);
+    let display_name = remote_name.to_string();
+    let provenance = explicit_provenance
+        .map(str::to_string)
+        .unwrap_or_else(|| "E2EE P2P Peer".to_string());
+    let my_out_cap = keys.derive_my_dm_out_cap(remote_root_addr, remote_dh_pk);
+    let legacy_peer_in_cap =
+        keys.derive_peer_in_cap_for_slot(remote_root_addr, remote_dh_pk, remote_author_pk, None);
+    let my_own_reads: Vec<StreamReadCap> = keys
+        .known_device_slots
+        .iter()
+        .map(|slot| keys.derive_my_dm_read_cap_for_slot(remote_root_addr, remote_dh_pk, slot))
+        .collect();
+    let mut peer_in_caps: Vec<StreamReadCap> = vec![legacy_peer_in_cap];
+    let remote_slots = guard
+        .persona_contacts
+        .get(&keys.root_address)
+        .and_then(|m| m.get(remote_root_addr))
+        .or_else(|| guard.contacts.get(remote_root_addr))
+        .map(|c| c.known_device_slots.clone())
+        .unwrap_or_default();
+    for slot in &remote_slots {
+        let cap = keys.derive_peer_in_cap_for_slot(
+            remote_root_addr,
+            remote_dh_pk,
+            remote_author_pk,
+            Some(slot),
+        );
+        if !peer_in_caps.iter().any(|x| x.stream_id == cap.stream_id) {
+            peer_in_caps.push(cap);
+        }
+    }
+    let owner_role_caps = guard
+        .persona_role_caps
+        .get(&keys.root_address)
+        .unwrap_or(&guard.role_caps);
+    let contacts_sids = keys.all_contacts_stream_ids(owner_role_caps);
+
+    if guard.weaves.contains_key(&weave_id) {
+        let changed = {
+            let SessionInner {
+                ref mut weaves,
+                ref mut handoff_labels,
+                ..
+            } = *guard;
+            let existing = weaves.get_mut(&weave_id).unwrap();
+            let mut ch = false;
+            if existing.owner_root.as_deref() != Some(keys.root_address.as_str()) {
+                existing.owner_root = Some(keys.root_address.clone());
+                ch = true;
+            }
+            if existing.summary.is_anonymous != keys.is_anonymous {
+                existing.summary.is_anonymous = keys.is_anonymous;
+                ch = true;
+            }
+            if existing.summary.title != display_name {
+                existing.summary.title = display_name.clone();
+                ch = true;
+            }
+            if explicit_provenance.is_some() && existing.summary.provenance != provenance {
+                existing.summary.provenance = provenance.clone();
+                ch = true;
+            }
+            if existing.peer_root.as_deref() != Some(remote_root_addr) {
+                existing.peer_root = Some(remote_root_addr.to_string());
+                existing.summary.peer_root_address = Some(remote_root_addr.to_string());
+                ch = true;
+            }
+            if existing.peer_dh_pub.as_ref() != Some(remote_dh_pk)
+                || existing.peer_author_pk.as_ref() != remote_author_pk
+            {
+                existing.peer_dh_pub = Some(*remote_dh_pk);
+                existing.peer_author_pk = remote_author_pk.copied();
+                ch = true;
+            }
+            let my_read = my_out_cap.to_read_cap();
+            if !existing
+                .input_caps
+                .iter()
+                .any(|c| c.stream_id == my_read.stream_id)
+            {
+                existing.input_caps.push(my_read);
+                ch = true;
+            }
+            for sr in &my_own_reads {
+                if !existing
+                    .input_caps
+                    .iter()
+                    .any(|c| c.stream_id == sr.stream_id)
+                {
+                    existing.input_caps.push(sr.clone());
+                    ch = true;
+                }
+            }
+            for pic in &peer_in_caps {
+                if !existing
+                    .input_caps
+                    .iter()
+                    .any(|c| c.stream_id == pic.stream_id)
+                {
+                    existing.input_caps.push(pic.clone());
+                    ch = true;
+                }
+            }
+            if existing
+                .output_caps
+                .first()
+                .is_none_or(|o| o.stream_id != my_out_cap.stream_id)
+            {
+                existing.output_caps = vec![my_out_cap];
+                ch = true;
+            }
+            for cap in &existing.input_caps {
+                grant_stream_to_persona(db_path, &keys.root_address, &cap.stream_id);
+            }
+            for ocap in &existing.output_caps {
+                grant_stream_to_persona(db_path, &keys.root_address, &ocap.stream_id);
+            }
+            if let Some(ref pipe) = existing.local_input_pipe {
+                handoff_labels.insert(pipe.id, display_name);
+            }
+            ch
+        };
+        let (mut watchers, pending_links, pending_autos): (
+            Vec<(String, StreamReadCap, u64)>,
+            Vec<(String, String, i64)>,
+            Vec<PendingAutoIntro>,
+        ) = {
+            let SessionInner {
+                ref mut weaves,
+                ref contacts,
+                ref persona_contacts,
+                ref mut pending_intros,
+                ref mut pending_intro_dh,
+                ref mut pending_intro_slots,
+                ref mut intro_statuses,
+                ..
+            } = *guard;
+            let owner_contacts = persona_contacts.get(&keys.root_address).unwrap_or(contacts);
+            let existing = weaves.get_mut(&weave_id).unwrap();
+            let needs_hydrate = changed
+                || existing
+                    .input_caps
+                    .iter()
+                    .any(|c| !existing.watched_inputs.contains_key(&c.stream_id));
+            if needs_hydrate {
+                let mut ictx = HydrateIntroContext {
+                    self_root: &keys.root_address,
+                    self_dh_sk: &keys.dh_secret,
+                    contacts_sids,
+                    contacts: owner_contacts,
+                    pending_intros,
+                    pending_intro_dh,
+                    pending_intro_slots,
+                    intro_statuses,
+                    pending_links: Vec::new(),
+                    pending_auto_intros: Vec::new(),
+                };
+                let ws = hydrate_weave_inputs_sync(db_path, existing, Some(&mut ictx))
+                    .into_iter()
+                    .map(|(c, f)| (weave_id.clone(), c, f))
+                    .collect();
+                (ws, ictx.pending_links, ictx.pending_auto_intros)
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            }
+        };
+        queue_verified_links_locked(db_path, keys, guard, pending_links, pending_writes);
+        if !pending_autos.is_empty() {
+            let _ = queue_auto_intros_locked(
+                db_path,
+                keys,
+                guard,
+                pending_autos,
+                pending_writes,
+                &mut watchers,
+            );
+        }
+        if changed {
+            queue_weave_persist(keys, guard, &weave_id, pending_writes);
+        }
+        return (weave_id, changed, watchers);
+    }
+
+    let _ = register_write_cap_in_store(db_path, &my_out_cap);
+    grant_stream_to_persona(db_path, &keys.root_address, &my_out_cap.stream_id);
+    let mut input_caps = vec![my_out_cap.to_read_cap()];
+    for sr in my_own_reads {
+        grant_stream_to_persona(db_path, &keys.root_address, &sr.stream_id);
+        if !input_caps.iter().any(|c| c.stream_id == sr.stream_id) {
+            input_caps.push(sr);
+        }
+    }
+    for pic in peer_in_caps {
+        let _ = register_read_cap_in_store(db_path, &pic);
+        grant_stream_to_persona(db_path, &keys.root_address, &pic.stream_id);
+        if !input_caps.iter().any(|c| c.stream_id == pic.stream_id) {
+            input_caps.push(pic);
+        }
+    }
+    let (dm_pipe, dm_rx) = Handoff::unbounded_sink();
+    guard.handoff_labels.insert(dm_pipe.id, display_name.clone());
+    let explicit_policy = guard.persisted_weave_policies.get(&weave_id).cloned();
+
+    let mut inst = WeaveInstance {
+        summary: WeaveSummary {
+            weave_id: weave_id.clone(),
+            title: display_name,
+            avatar_glyph: "📱".to_string(),
+            peer_root_address: Some(remote_root_addr.to_string()),
+            has_local_input: true,
+            is_anonymous: keys.is_anonymous,
+            provenance,
+            preview: "Connected via Subverse P2P".to_string(),
+            source_count: input_caps.len() as u32,
+            output_count: 1,
+            is_running: true,
+            is_paused: false,
+            is_hidden: false,
+            is_deletable: true,
+            battery_id: None,
+            category: WeaveCategory::Dm,
+            notify_predicate: "[all]".to_string(),
+            notify_inherited: true,
+            is_muted: false,
+            last_notify_error: None,
+        },
+        kind: WeaveKind::Peer,
+        category: WeaveCategory::Dm,
+        is_paused: false,
+        is_hidden: false,
+        battery_id: None,
+        explicit_notify_policy: explicit_policy,
+        last_notify_error: None,
+        room_id: None,
+        peer_root: Some(remote_root_addr.to_string()),
+        peer_dh_pub: Some(*remote_dh_pk),
+        peer_author_pk: remote_author_pk.copied(),
+        input_caps,
+        output_caps: vec![my_out_cap],
+        watched_inputs: HashMap::new(),
+        seen_msg_ids: HashSet::new(),
+        program_item: Some(default_chat_weaver_program()),
+        program_source: Some(
+            ";; E2EE 1:1 Peer weave\n;; inputs: [my_out_stream ...slots peer_in_streams]\n;; outputs: [my_out_stream]\n;; local-input: enabled"
+                .to_string(),
+        ),
+        items: Vec::new(),
+        local_input_pipe: Some(dm_pipe),
+        local_input_rx: Some(dm_rx),
+        task_handle: None,
+        citation_prefix: None,
+        owner_root: Some(keys.root_address.clone()),
+        linked_local_roots: Vec::new(),
+    };
+    sync_weave_notify_summary(&mut inst, &guard.category_defaults);
+    let (mut watchers, pending_links, pending_autos): (
+        Vec<(String, StreamReadCap, u64)>,
+        Vec<(String, String, i64)>,
+        Vec<PendingAutoIntro>,
+    ) = {
+        let SessionInner {
+            ref contacts,
+            ref persona_contacts,
+            ref mut pending_intros,
+            ref mut pending_intro_dh,
+            ref mut pending_intro_slots,
+            ref mut intro_statuses,
+            ..
+        } = *guard;
+        let owner_contacts = persona_contacts.get(&keys.root_address).unwrap_or(contacts);
+        let mut ictx = HydrateIntroContext {
+            self_root: &keys.root_address,
+            self_dh_sk: &keys.dh_secret,
+            contacts_sids,
+            contacts: owner_contacts,
+            pending_intros,
+            pending_intro_dh,
+            pending_intro_slots,
+            intro_statuses,
+            pending_links: Vec::new(),
+            pending_auto_intros: Vec::new(),
+        };
+        let ws = hydrate_weave_inputs_sync(db_path, &mut inst, Some(&mut ictx))
+            .into_iter()
+            .map(|(c, f)| (weave_id.clone(), c, f))
+            .collect();
+        (ws, ictx.pending_links, ictx.pending_auto_intros)
+    };
+    guard.archived_weaves.remove(&weave_id);
+    guard.weaves.insert(weave_id.clone(), inst);
+    if !guard.weave_order.contains(&weave_id) {
+        let pos = if guard.weave_order.first().map(String::as_str) == Some("workspace") {
+            1
+        } else {
+            0
+        };
+        guard.weave_order.insert(pos, weave_id.clone());
+    }
+    queue_verified_links_locked(db_path, keys, guard, pending_links, pending_writes);
+    if !pending_autos.is_empty() {
+        let _ = queue_auto_intros_locked(
+            db_path,
+            keys,
+            guard,
+            pending_autos,
+            pending_writes,
+            &mut watchers,
+        );
+    }
+    queue_weave_persist(keys, guard, &weave_id, pending_writes);
+    (weave_id, true, watchers)
+}
+
+pub(crate) fn ensure_group_weave_locked(
+    db_path: &Path,
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    raw_room: &str,
+    peer_room_cap: Option<&StreamReadCap>,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+) -> (String, Handoff<Item>, bool, bool, Vec<(String, StreamReadCap, u64)>) {
+    let (base_wid, title, glyph) = parse_room_slug(raw_room);
+    let existing_for_persona = guard
+        .weaves
+        .iter()
+        .find(|(_, w)| {
+            w.kind == WeaveKind::Group
+                && w.room_id.as_deref() == Some(base_wid.as_str())
+                && w.owner_root.as_deref() == Some(keys.root_address.as_str())
+        })
+        .map(|(id, _)| id.clone());
+    let weave_id = if let Some(found) = existing_for_persona {
+        found
+    } else if let Some(ex) = guard.weaves.get(&base_wid) {
+        if ex.owner_root.as_deref() == Some(keys.root_address.as_str()) {
+            base_wid.clone()
+        } else {
+            format!(
+                "{base_wid}:as:{}",
+                &keys.root_address[..8.min(keys.root_address.len())]
+            )
+        }
+    } else {
+        base_wid.clone()
+    };
+
+    if let Some(existing) = guard.weaves.get_mut(&weave_id) {
+        let mut cap_added = false;
+        let rkey = existing.room_id.as_deref().unwrap_or(&base_wid);
+        for slot in &keys.known_device_slots {
+            let sread = keys.derive_group_read_cap_for_slot(rkey, slot);
+            grant_stream_to_persona(db_path, &keys.root_address, &sread.stream_id);
+            if !existing
+                .input_caps
+                .iter()
+                .any(|c| c.stream_id == sread.stream_id)
+            {
+                existing.input_caps.push(sread);
+                cap_added = true;
+            }
+        }
+        if let Some(rcap) = peer_room_cap {
+            grant_stream_to_persona(db_path, &keys.root_address, &rcap.stream_id);
+            if !existing
+                .input_caps
+                .iter()
+                .any(|c| c.stream_id == rcap.stream_id)
+            {
+                existing.input_caps.push(rcap.clone());
+                cap_added = true;
+            }
+        }
+        for ocap in &existing.output_caps {
+            grant_stream_to_persona(db_path, &keys.root_address, &ocap.stream_id);
+        }
+        let needs_hydrate = cap_added
+            || existing
+                .input_caps
+                .iter()
+                .any(|c| !existing.watched_inputs.contains_key(&c.stream_id));
+        let watchers: Vec<(String, StreamReadCap, u64)> = if needs_hydrate {
+            hydrate_weave_inputs_sync(db_path, existing, None)
+                .into_iter()
+                .map(|(c, f)| (weave_id.clone(), c, f))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let pipe = existing
+            .local_input_pipe
+            .clone()
+            .unwrap_or_else(|| Handoff::unbounded_sink().0);
+        if cap_added {
+            queue_weave_persist(keys, guard, &weave_id, pending_writes);
+        }
+        return (weave_id, pipe, false, cap_added, watchers);
+    }
+
+    let my_room_cap = keys.derive_group_room_cap(&base_wid);
+    let _ = register_write_cap_in_store(db_path, &my_room_cap);
+    grant_stream_to_persona(db_path, &keys.root_address, &my_room_cap.stream_id);
+    let mut input_caps = vec![my_room_cap.to_read_cap()];
+    for slot in &keys.known_device_slots {
+        let sread = keys.derive_group_read_cap_for_slot(&base_wid, slot);
+        grant_stream_to_persona(db_path, &keys.root_address, &sread.stream_id);
+        if !input_caps.iter().any(|c| c.stream_id == sread.stream_id) {
+            input_caps.push(sread);
+        }
+    }
+    if let Some(rcap) = peer_room_cap {
+        grant_stream_to_persona(db_path, &keys.root_address, &rcap.stream_id);
+        if !input_caps.iter().any(|c| c.stream_id == rcap.stream_id) {
+            input_caps.push(rcap.clone());
+        }
+    }
+
+    let (pipe, rx) = Handoff::unbounded_sink();
+    guard.handoff_labels.insert(pipe.id, title.clone());
+    let explicit_policy = guard.persisted_weave_policies.get(&weave_id).cloned();
+    let mut inst = WeaveInstance {
+        summary: WeaveSummary {
+            weave_id: weave_id.clone(),
+            title,
+            avatar_glyph: glyph,
+            peer_root_address: None,
+            has_local_input: true,
+            is_anonymous: keys.is_anonymous,
+            provenance: "Live Mesh Group Room · Explicit capability group weave".to_string(),
+            preview: "Mesh group room ready".to_string(),
+            source_count: input_caps.len() as u32,
+            output_count: 1,
+            is_running: true,
+            is_paused: false,
+            is_hidden: false,
+            is_deletable: true,
+            battery_id: None,
+            category: WeaveCategory::Group,
+            notify_predicate: "[all]".to_string(),
+            notify_inherited: true,
+            is_muted: false,
+            last_notify_error: None,
+        },
+        kind: WeaveKind::Group,
+        category: WeaveCategory::Group,
+        is_paused: false,
+        is_hidden: false,
+        battery_id: None,
+        explicit_notify_policy: explicit_policy,
+        last_notify_error: None,
+        room_id: Some(base_wid),
+        peer_root: None,
+        peer_dh_pub: None,
+        peer_author_pk: None,
+        input_caps,
+        output_caps: vec![my_room_cap],
+        watched_inputs: HashMap::new(),
+        seen_msg_ids: HashSet::new(),
+        program_item: Some(default_chat_weaver_program()),
+        program_source: Some(
+            ";; Persistent mesh group weave\n;; inputs: [my_room_stream ...peers]\n;; outputs: [my_room_stream]\n;; local-input: enabled"
+                .to_string(),
+        ),
+        items: Vec::new(),
+        local_input_pipe: Some(pipe.clone()),
+        local_input_rx: Some(rx),
+        task_handle: None,
+        citation_prefix: None,
+        owner_root: Some(keys.root_address.clone()),
+        linked_local_roots: Vec::new(),
+    };
+    sync_weave_notify_summary(&mut inst, &guard.category_defaults);
+    let watchers: Vec<(String, StreamReadCap, u64)> =
+        hydrate_weave_inputs_sync(db_path, &mut inst, None)
+            .into_iter()
+            .map(|(c, f)| (weave_id.clone(), c, f))
+            .collect();
+    guard.archived_weaves.remove(&weave_id);
+    guard.weaves.insert(weave_id.clone(), inst);
+    if !guard.weave_order.contains(&weave_id) {
+        let pos = if guard.weave_order.first().map(String::as_str) == Some("workspace") {
+            1
+        } else {
+            0
+        };
+        guard.weave_order.insert(pos, weave_id.clone());
+    }
+    queue_weave_persist(keys, guard, &weave_id, pending_writes);
+    (weave_id, pipe, true, false, watchers)
+}
+
+pub(crate) fn lookup_weave_id_flexible(
+    weaves: &HashMap<String, WeaveInstance>,
+    query: &str,
+) -> Option<String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    if weaves.contains_key(q) {
+        return Some(q.to_string());
+    }
+    let q_low = q.to_lowercase();
+    for (wid, w) in weaves.iter() {
+        if w.summary.title.to_lowercase() == q_low {
+            return Some(wid.clone());
+        }
+    }
+    for (wid, w) in weaves.iter() {
+        if w.summary.title.to_lowercase().contains(&q_low) || wid.to_lowercase().contains(&q_low) {
+            return Some(wid.clone());
+        }
+    }
+    None
+}
+impl WeaveInstance {
+    pub(crate) fn preview_update(&mut self, text: &str) {
+        self.summary.preview = text.chars().take(52).collect();
+    }
+}
+
