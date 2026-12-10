@@ -1328,18 +1328,13 @@ pub(crate) fn open_and_hydrate_root_identity(
                                     {
                                         display_name = dn;
                                     }
-                                    if let Some(b) = e.get("bio").and_then(item_as_str) {
-                                        bio = b;
-                                    }
-                                    if let Some(av_sid) =
-                                        e.get("avatar_stream").and_then(item_as_str)
-                                    {
-                                        if let Some(bytes) =
+                                    bio = e.get("bio").and_then(item_as_str).unwrap_or_default();
+                                    avatar_bytes = e
+                                        .get("avatar_stream")
+                                        .and_then(item_as_str)
+                                        .and_then(|av_sid| {
                                             resolve_avatar_bytes_from_store(db_path, &av_sid)
-                                        {
-                                            avatar_bytes = Some(bytes);
-                                        }
-                                    }
+                                        });
                                 }
                             }
                         }
@@ -1400,16 +1395,11 @@ pub(crate) fn open_and_hydrate_root_identity(
                             {
                                 display_name = dn;
                             }
-                            if let Some(b) = e.get("bio").and_then(item_as_str) {
-                                bio = b;
-                            }
-                            if let Some(av_sid) = e.get("avatar_stream").and_then(item_as_str) {
-                                if let Some(bytes) =
-                                    resolve_avatar_bytes_from_store(db_path, &av_sid)
-                                {
-                                    avatar_bytes = Some(bytes);
-                                }
-                            }
+                            bio = e.get("bio").and_then(item_as_str).unwrap_or_default();
+                            avatar_bytes = e
+                                .get("avatar_stream")
+                                .and_then(item_as_str)
+                                .and_then(|av_sid| resolve_avatar_bytes_from_store(db_path, &av_sid));
                         }
                     }
                 }

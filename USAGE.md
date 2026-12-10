@@ -581,8 +581,9 @@ Subverse supports multiple independent cryptographic identities ("personas" / "w
 
 | Word (Aliases) | Stack Spec | Behavior |
 | :--- | :--- | :--- |
-| `my-identities` (`personas`) | `[ -- list]` | Lists local persona associations (`type`, `index`, `address`, `label`, `display_name`, `glyph`, `anonymous?`, `cold_derived?`, `published?`, `active?`, `linked_roots`). |
-| `new-identity` (`new-persona`) | `[spec -- assoc]` | Mints, publishes, and activates a named persona from a label string or `[[name ...] [icon ...]]`. |
+| `my-identities` (`personas`) | `[ -- list]` | Lists local persona associations (`type`, `index`, `address`, `label`, `display_name`, `glyph`, `bio`, `public_profile_stream`, `anonymous?`, `cold_derived?`, `published?`, `active?`, `linked_roots`). |
+| `new-identity` (`new-persona`) | `[spec -- assoc]` | Mints, publishes, and activates a named persona from a label string, vCard string, or spec association (`[[name ...] [icon ...] [bio ...] [email ...] [phone ...] [org ...] [address ...] [vcard ...] [fields [...]] [shipping_address ...]]`) and seals any supplied profile fields. |
+| `set-profile` (`update-profile`, `edit-profile`) | `[spec -- assoc]` | Updates and seals the active named persona's public profile stream (from a vCard string, display name string, or profile association; `email`/`phone`/`org`/`address` accept a string or list of strings, with `""` clearing that field kind; `shipping_address` stays in private encrypted Vault only). Rejected when acting as an anonymous persona. |
 | `new-anon` | `[ -- assoc]` | Mints and activates a fresh lazy anonymous persona (`published?` starts `🔳`). |
 | `act-as` | `[target -- assoc]` | Switches the active persona by root address or label while preserving the Global Stack. |
 | `unmask-as` (`prove-identity`) | `[weave-id target-persona -- assoc]` | Sends a counterparty-scoped deniable X25519 identity-link proof tying the weave owner to `target-persona` (`same_actor_as`), returning `[[type IdentityLinkSent] [ok ✅] [current_address ...] [linked_address ...]]`. |
@@ -591,10 +592,23 @@ Subverse supports multiple independent cryptographic identities ("personas" / "w
 Examples in the Desktop Workbench or headless `subverse -p`:
 
 ```kcats
-"Work" new-identity
+[[name "Work"]
+ [icon "💼"]
+ [bio "Distributed systems"]
+ [email "alice@work.example"]
+ [phone "+1-555-0100"]
+ [org "Acme"]] new-identity
 my-identities 📏
 ```
-Expected: `[type Persona]` with `[label "Work"]` and `[active? ✅]` on ToS, then `2` after creating `"Work"`.
+Expected: `[type Persona]` with `[label "Work"]`, `[bio "Distributed systems"]`, `[public_profile_stream "..."]`, and `[active? ✅]` on ToS, then `2` after creating `"Work"`.
+
+Update individual public profile fields later (unspecified fields like `phone` and `org` are preserved; pass `""` to clear a field kind):
+
+```kcats
+[[email "lead@work.example"] [bio "Principal engineer"]] set-profile
+[[email ""]] update-profile
+```
+Expected: seals a newer LWW `SubverseIdentity` + `Person` / `EmailAddress` / `PhoneNumber` / `Organization` vCard graph onto the active named persona's per-device public profile stream without touching private Vault `shipping_address` unless `[shipping_address "..."]` is provided.
 
 ```kcats
 "shared_note"
@@ -609,7 +623,8 @@ Expected: emits `[[type IdentityLinkSent] [ok ✅] [current_address ...] [linked
 
 ### Desktop GUI Workflows
 - **Top-Right Acting-As Pill**: Displays the active persona's avatar and name (plus compact `🔗` badges for any personas you have unmasked inside the currently selected weave).
-- **Identity Drawer (`Acting As:`)**: Lists your named personas plus the currently active anonymous persona (without cluttering the menu with hundreds of prior anonymous identities), alongside `+ New Persona`, `🕶️ New Anonymous`, and `Unmask / Link Persona in this Weave:` chips when viewing a writable weave.
+- **Identity Drawer (`Acting As:`)**: Lists your named personas plus the currently active anonymous persona (without cluttering the menu with hundreds of prior anonymous identities), alongside `+ New Persona`, `🕶️ New Anonymous`, `✏️ Edit Public Profile` (for named personas), and `Unmask / Link Persona in this Weave:` chips when viewing a writable weave.
+- **Public Profile Modal (`+ New Persona` & `✏️ Edit Public Profile`)**: Clicking **`+ New Persona`** opens the same Public Profile Stream modal used during initial onboarding (emoji glyph, avatar photo chooser, `.vcf` vCard import, Display Name, Bio, Phone/Email/Organization/Address fields with privacy-safe `Public` opt-in checkboxes, and private encrypted Vault shipping address). Clicking **`✏️ Edit Public Profile`** opens the modal pre-populated with the active named persona's current profile data.
 - **Auto-Switch & Read-Only Write-Gating**: Clicking a weave in the sidebar automatically switches Acting-As to that weave's owner while keeping your Global Stack intact; manually switching Acting-As via the top-right drawer keeps the current weave open in read-only mode (`🔒 Read-only while acting as ... — owned by ...` with a one-click `Act as <owner>` button) and blocks text submission, `+ Push weave-pipe`, drag-and-drop, and `↑ Weave`.
 - **Just-in-Time Anonymous Circles**: Use **`Introduce myself as:`** (`Existing`, `🕶️ Fresh Anonymous`, or `+ New Persona`) inside **`🤝 Introduce (QR / URI)`**, or click **`🕶️ Fresh Anon Chat`** in any 1:1 peer weave header.
 

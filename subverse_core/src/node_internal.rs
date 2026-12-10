@@ -1,6 +1,47 @@
 #[allow(unused_imports)]
 use crate::*;
 
+#[derive(Debug, Clone, Default)]
+pub struct PersonaProfilePatch {
+    pub display_name: Option<String>,
+    pub avatar_glyph: Option<String>,
+    pub bio: Option<String>,
+    pub checked_fields: Option<Vec<ProfileFieldItem>>,
+    pub avatar: Option<AvatarUpload>,
+    pub clear_avatar: bool,
+    pub private_shipping_address: Option<String>,
+}
+
+fn ensure_default_blank_profile_rows(fields: &mut Vec<ProfileFieldItem>) {
+    if !fields.iter().any(|f| f.kind == ProfileFieldKind::Phone) {
+        fields.push(ProfileFieldItem {
+            kind: ProfileFieldKind::Phone,
+            label: "Phone".to_string(),
+            value: String::new(),
+            publish_public: false,
+        });
+    }
+    if !fields.iter().any(|f| f.kind == ProfileFieldKind::Email) {
+        fields.push(ProfileFieldItem {
+            kind: ProfileFieldKind::Email,
+            label: "Email".to_string(),
+            value: String::new(),
+            publish_public: false,
+        });
+    }
+    if !fields
+        .iter()
+        .any(|f| f.kind == ProfileFieldKind::Organization)
+    {
+        fields.push(ProfileFieldItem {
+            kind: ProfileFieldKind::Organization,
+            label: "Organization".to_string(),
+            value: String::new(),
+            publish_public: false,
+        });
+    }
+}
+
 impl SubverseNode {
     pub(crate) fn keys_snapshot(&self) -> NodeKeys {
         self.keys.read().unwrap().clone()
@@ -2099,6 +2140,582 @@ impl SubverseNode {
             error_message: None,
             stack_depth: depth,
         }
+    }
+
+    fn collect_persona_profile_stream_ids(keys: &NodeKeys) -> Vec<String> {
+        let mut sids = vec![keys.root_address.clone()];
+        let mut seen: HashSet<String> = HashSet::from([keys.root_address.clone()]);
+        for slot in keys
+            .known_device_slots
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(keys.device_slot_hex.as_str()))
+        {
+            if slot.trim().is_empty() {
+                continue;
+            }
+            let psid = derive_profile_stream_id_for_slot(&keys.root_id_bytes, slot);
+            if seen.insert(psid.clone()) {
+                sids.push(psid);
+            }
+        }
+        sids
+    }
+
+    fn latest_subverse_identity_entries(&self, keys: &NodeKeys) -> Option<BTreeMap<String, Item>> {
+        let mut best_ts: i64 = -1;
+        let mut best_entries: Option<BTreeMap<String, Item>> = None;
+        for sid in Self::collect_persona_profile_stream_ids(keys) {
+            let (items, _) = read_stream_with_frontier(&self.db_path, &sid);
+            for item in &items {
+                let Some(e) = extract_assoc_entries(item) else {
+                    continue;
+                };
+                if e.get("type").and_then(item_as_str).as_deref() != Some("SubverseIdentity") {
+                    continue;
+                }
+                let addr_ok = e
+                    .get("address")
+                    .and_then(item_as_str)
+                    .is_none_or(|a| a == keys.root_address);
+                if !addr_ok {
+                    continue;
+                }
+                let ts = parse_subverse_identity_timestamp(&e);
+                if ts >= best_ts {
+                    best_ts = ts;
+                    best_entries = Some(e);
+                }
+            }
+        }
+        best_entries
+    }
+
+    pub fn active_persona_avatar_stream_id(&self) -> Option<String> {
+        let keys = self.keys_snapshot();
+        if !keys.provisioned || keys.is_anonymous {
+            return None;
+        }
+        self.latest_subverse_identity_entries(&keys)
+            .and_then(|e| e.get("avatar_stream").and_then(item_as_str))
+    }
+
+    pub fn active_persona_profile_draft(&self) -> ParsedProfileDraft {
+        let keys = self.keys_snapshot();
+        let (pub_ident, shipping) = {
+            let g = self.inner.lock().unwrap();
+            (g.public_identity.clone(), g.shipping_address.clone())
+        };
+        if !keys.provisioned || keys.is_anonymous {
+            let mut fields = Vec::new();
+            ensure_default_blank_profile_rows(&mut fields);
+            return ParsedProfileDraft {
+                display_name: String::new(),
+                bio: String::new(),
+                fields,
+                private_shipping_address: shipping,
+                save_shipping_privately: true,
+            };
+        }
+
+        let latest = self.latest_subverse_identity_entries(&keys);
+        let best_name = latest
+            .as_ref()
+            .and_then(|e| {
+                e.get("display_name")
+                    .or_else(|| e.get("name"))
+                    .and_then(item_as_str)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| pub_ident.display_name.clone());
+        let best_bio = latest
+            .as_ref()
+            .map(|e| e.get("bio").and_then(item_as_str).unwrap_or_default())
+            .unwrap_or_else(|| pub_ident.bio.clone());
+
+        let mut fields: Vec<ProfileFieldItem> = if let Some(vcf) = latest
+            .as_ref()
+            .and_then(|e| e.get("vcard").and_then(item_as_str))
+            .filter(|s| !s.trim().is_empty())
+        {
+            let mut parsed = intro::build_profile_draft_from_vcard(&vcf);
+            for f in &mut parsed.fields {
+                f.publish_public = true;
+            }
+            parsed.fields
+        } else {
+            let mut fallback = Vec::new();
+            let mut seen_fields: HashSet<(u8, String)> = HashSet::new();
+            if let Ok(shared) = kcats_db::open_shared_store(&self.db_path) {
+                if let Ok(store) = shared.lock() {
+                    let ident_id = format!("subverse_{}", keys.root_address);
+                    for sid in Self::collect_persona_profile_stream_ids(&keys) {
+                        let mut person_ids = Vec::new();
+                        if let Ok(mut ps) = store.connection().prepare(
+                            "SELECT DISTINCT e.source_id
+                             FROM current_edges e
+                             WHERE e._stream_id = ?1 AND e.relation = 'identifies_as' AND e.target_id = ?2",
+                        ) {
+                            if let Ok(rows) = ps.query_map([sid.as_str(), ident_id.as_str()], |r| r.get::<_, String>(0)) {
+                                person_ids.extend(rows.flatten());
+                            }
+                        }
+                        for pid in person_ids {
+                            if let Ok(mut fs) = store.connection().prepare(
+                                "SELECT e.relation, n.type,
+                                        COALESCE(json_extract(n.properties, '$.e164'), ''),
+                                        COALESCE(json_extract(n.properties, '$.address'), ''),
+                                        n.name
+                                 FROM current_edges e
+                                 JOIN current_nodes n ON n.id = e.target_id AND n._stream_id = e._stream_id
+                                 WHERE e._stream_id = ?1 AND e.source_id = ?2
+                                 ORDER BY e._row_id ASC",
+                            ) {
+                                if let Ok(rows) = fs.query_map([sid.as_str(), pid.as_str()], |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, String>(1)?,
+                                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                                        r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                                        r.get::<_, String>(4)?,
+                                    ))
+                                }) {
+                                    for (rel, ntype, e164, email_addr, name) in rows.flatten() {
+                                        let entry = match (rel.as_str(), ntype.as_str()) {
+                                            ("reachable_by", "PhoneNumber") => {
+                                                let v = if e164.trim().is_empty() { name } else { e164 };
+                                                Some((ProfileFieldKind::Phone, "Phone", v, 1u8))
+                                            }
+                                            ("reachable_by", "EmailAddress") => {
+                                                let v = if email_addr.trim().is_empty() { name } else { email_addr };
+                                                Some((ProfileFieldKind::Email, "Email", v, 2u8))
+                                            }
+                                            ("employed_by", "Organization") => {
+                                                Some((ProfileFieldKind::Organization, "Organization", name, 3u8))
+                                            }
+                                            ("has_address", "PostalAddress") => {
+                                                Some((ProfileFieldKind::Address, "Address", name, 4u8))
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some((kind, label, val, tag)) = entry {
+                                            let clean_val = val.trim().to_string();
+                                            if !clean_val.is_empty() && seen_fields.insert((tag, clean_val.clone())) {
+                                                fallback.push(ProfileFieldItem {
+                                                    kind,
+                                                    label: label.to_string(),
+                                                    value: clean_val,
+                                                    publish_public: true,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            fallback
+        };
+
+        ensure_default_blank_profile_rows(&mut fields);
+        ParsedProfileDraft {
+            display_name: best_name,
+            bio: best_bio,
+            fields,
+            private_shipping_address: shipping,
+            save_shipping_privately: true,
+        }
+    }
+
+    pub fn apply_active_persona_profile_patch(
+        &self,
+        patch: PersonaProfilePatch,
+    ) -> Result<PublicIdentity, String> {
+        let mut keys = self.keys_snapshot();
+        if !keys.provisioned {
+            return Err("Identity keys have not been provisioned yet.".to_string());
+        }
+        if keys.is_anonymous {
+            return Err(
+                "Anonymous personas do not publish a public profile stream; switch to or create a named persona first."
+                    .to_string(),
+            );
+        }
+
+        let existing_draft = self.active_persona_profile_draft();
+        let existing_av_sid = self.active_persona_avatar_stream_id();
+        let existing_pub = self.public_identity();
+
+        let clean_name = match patch.display_name {
+            Some(dn) => {
+                let s = dn.trim().to_string();
+                if s.is_empty() {
+                    return Err("Display Name cannot be empty.".to_string());
+                }
+                s
+            }
+            None => {
+                let candidate = if !existing_draft.display_name.trim().is_empty() {
+                    existing_draft.display_name.trim().to_string()
+                } else {
+                    existing_pub.display_name.trim().to_string()
+                };
+                if candidate.is_empty() {
+                    return Err("Display Name cannot be empty.".to_string());
+                }
+                candidate
+            }
+        };
+        let clean_bio = patch
+            .bio
+            .map(|b| b.trim().to_string())
+            .unwrap_or_else(|| existing_draft.bio.trim().to_string());
+        let clean_glyph_opt = patch
+            .avatar_glyph
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty());
+        let public_fields: Vec<ProfileFieldItem> = patch
+            .checked_fields
+            .unwrap_or(existing_draft.fields)
+            .into_iter()
+            .filter(|f| f.publish_public && !f.value.trim().is_empty())
+            .collect();
+
+        let peer_assoc = self.inner.lock().unwrap().peer_assoc.clone();
+        let bundle_item = serialize::parse(keys.deleg_bundle_edn.clone())
+            .ok()
+            .and_then(|mut l| l.pop_front())
+            .ok_or_else(|| "Corrupt delegation bundle in keystore.".to_string())?;
+
+        let root_stream = {
+            let peer_cloned = peer_assoc.clone();
+            let bundle_cloned = bundle_item.clone();
+            match block_on_tokio(kcats_p2p::with_scoped_writer_root(
+                Some(keys.root_address.clone()),
+                async move { kcats_p2p::root_create(peer_cloned, bundle_cloned).into_future().await },
+            )) {
+                Ok(Item::StreamIn(rs)) => rs,
+                other => {
+                    return Err(format!("Failed opening public root stream: {other:?}"));
+                }
+            }
+        };
+        grant_stream_to_persona(&self.db_path, &keys.root_address, &keys.root_address);
+
+        let mut avatar_sid_opt: Option<String> = None;
+        let mut avatar_bytes_opt: Option<Vec<u8>> = None;
+        if let Some(av) = patch.avatar.filter(|a| !a.bytes.is_empty()) {
+            let sha_hex = hex::encode(Sha256::digest(&av.bytes));
+            let short_sha = &sha_hex[..12];
+            let blob_rec = assoc::Association::derive_iter([
+                (fit!("type"), fit!("Blob")),
+                (fit!("id"), format!("blob_{short_sha}").fit()),
+                (fit!("sha256"), sha_hex.clone().fit()),
+                (fit!("mime_type"), av.mime_type.clone().fit()),
+                (fit!("byte_size"), Item::Int(av.bytes.len() as i64)),
+                (fit!("data"), av.bytes.clone().fit()),
+            ])
+            .fit();
+            let img_rec = assoc::Association::derive_iter([
+                (fit!("type"), fit!("Image")),
+                (fit!("id"), format!("image_{short_sha}").fit()),
+                (fit!("name"), av.file_name.clone().fit()),
+                (fit!("filename"), av.file_name.clone().fit()),
+                (fit!("caption"), format!("{clean_name} avatar").fit()),
+                (fit!("width"), Item::Int(av.width as i64)),
+                (fit!("height"), Item::Int(av.height as i64)),
+                (fit!("byte_size"), Item::Int(av.bytes.len() as i64)),
+                (fit!("sha256"), sha_hex.fit()),
+                (fit!("author"), clean_name.clone().fit()),
+                (fit!("reshare?"), true.fit()),
+            ])
+            .fit();
+            let (av_sid, _) =
+                create_populated_public_script_stream(&peer_assoc, &keys, &[blob_rec, img_rec])?;
+            grant_stream_to_persona(&self.db_path, &keys.root_address, &av_sid);
+            avatar_sid_opt = Some(av_sid);
+            avatar_bytes_opt = Some(av.bytes);
+        } else if !patch.clear_avatar {
+            avatar_sid_opt = existing_av_sid;
+            avatar_bytes_opt = existing_pub
+                .avatar_bytes
+                .filter(|b| !b.is_empty())
+                .or_else(|| {
+                    avatar_sid_opt
+                        .as_deref()
+                        .and_then(|sid| resolve_avatar_bytes_from_store(&self.db_path, sid))
+                });
+        }
+
+        // Write genesis identity + persona DH + initial delegation ONLY once when root_address is empty!
+        if (keys.was_fresh_seed || !keys.root_published)
+            && stream_tree_size_in_store(&self.db_path, &keys.root_address) == 0
+        {
+            let genesis_ident: Item = assoc::Association::derive_iter([
+                (fit!("type"), fit!("SubverseIdentity")),
+                (fit!("id"), format!("subverse_{}", keys.root_address).fit()),
+                (fit!("name"), clean_name.clone().fit()),
+                (fit!("display_name"), clean_name.clone().fit()),
+                (fit!("address"), keys.root_address.clone().fit()),
+                (fit!("status"), fit!("active")),
+                (fit!("updated_at_ms"), Item::Int(0)),
+                (fit!("public_profile_stream"), keys.root_address.clone().fit()),
+            ])
+            .fit();
+            let dh_pub_item: Item = assoc::Association::derive_iter([
+                (fit!("type"), fit!("dh-key")),
+                (fit!("public"), keys.dh_public.to_vec().fit()),
+                (fit!("label"), fit!("dh-x25519")),
+            ])
+            .fit();
+            let root_stream_cloned = root_stream.clone();
+            let _ = block_on_tokio(kcats_p2p::with_scoped_writer_root(
+                Some(keys.root_address.clone()),
+                async move {
+                    let _ = root_stream_cloned.put(genesis_ident).into_future().await;
+                    let _ = kcats_p2p::root_assign(Item::StreamIn(root_stream_cloned), dh_pub_item)
+                        .into_future()
+                        .await;
+                },
+            ));
+        }
+
+        // Mutable profile edits go into THIS device's own unencrypted public script-signed `profile(slot)` stream
+        // so editing profile offline on multiple devices NEVER forks `root_address`!
+        let profile_sid =
+            derive_profile_stream_id_for_slot(&keys.root_id_bytes, &keys.device_slot_hex);
+        let lock_item = serialize::parse(keys.deleg_lock_edn.clone())
+            .ok()
+            .and_then(|mut l| l.pop_front())
+            .ok_or_else(|| "missing deleg_lock_edn".to_string());
+        let signer_item = serialize::parse(keys.deleg_signer_edn.clone())
+            .ok()
+            .and_then(|mut l| l.pop_front())
+            .ok_or_else(|| "missing deleg_signer_edn".to_string());
+        let profile_stream = match (lock_item, signer_item) {
+            (Ok(l), Ok(s)) => {
+                let p_opts = assoc::Association::derive_iter([
+                    (fit!("id"), profile_sid.clone().fit()),
+                    (fit!("encrypted"), false.fit()),
+                    (fit!("share"), true.fit()),
+                    (fit!("provide"), true.fit()),
+                    (fit!("lock"), l),
+                    (fit!("signer"), s),
+                    (fit!("script-hash"), keys.root_id_bytes.to_vec().fit()),
+                    (fit!("root-id"), keys.root_id_bytes.to_vec().fit()),
+                ])
+                .fit();
+                let peer_cloned = peer_assoc.clone();
+                match block_on_tokio(kcats_p2p::with_scoped_writer_root(
+                    Some(keys.root_address.clone()),
+                    async move { kcats_p2p::stream_open(peer_cloned, p_opts).into_future().await },
+                )) {
+                    Ok(Item::StreamIn(ps)) => ps,
+                    other => {
+                        return Err(format!("Failed opening public profile stream: {other:?}"));
+                    }
+                }
+            }
+            _ => root_stream.clone(),
+        };
+        grant_stream_to_persona(&self.db_path, &keys.root_address, &profile_sid);
+
+        let vcf_text = intro::checked_fields_to_vcard(&clean_name, &clean_bio, &public_fields);
+        let updated_ts = now_epoch_ms();
+        let mut ident_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("type"), fit!("SubverseIdentity")),
+            (fit!("id"), format!("subverse_{}", keys.root_address).fit()),
+            (fit!("name"), clean_name.clone().fit()),
+            (fit!("display_name"), clean_name.clone().fit()),
+            (fit!("address"), keys.root_address.clone().fit()),
+            (fit!("status"), fit!("active")),
+            (fit!("updated_at_ms"), Item::Int(updated_ts)),
+            (fit!("device_slot"), keys.device_slot_hex.clone().fit()),
+            (fit!("public_profile_stream"), profile_sid.fit()),
+            (fit!("vcard"), vcf_text.clone().fit()),
+        ];
+        if !clean_bio.is_empty() {
+            ident_pairs.push((fit!("bio"), clean_bio.clone().fit()));
+        }
+        if let Some(ref av_sid) = avatar_sid_opt {
+            ident_pairs.push((fit!("avatar_stream"), av_sid.clone().fit()));
+        }
+        let ident_item = assoc::Association::derive_iter(ident_pairs).fit();
+        let parsed_vcf = vcard::parse_vcard_to_graph(&vcf_text);
+        let mut profile_events = vec![ident_item];
+        profile_events.extend(parsed_vcf.all_graph_events);
+        if let Some(first_person) = parsed_vcf.primary_persons.first() {
+            if let Some(pe) = extract_assoc_entries(first_person) {
+                if let Some(pid) = pe.get("id").and_then(item_as_str) {
+                    profile_events.push(
+                        assoc::Association::derive_iter([
+                            (fit!("source_id"), pid.fit()),
+                            (fit!("relation"), fit!("identifies_as")),
+                            (
+                                fit!("target_id"),
+                                format!("subverse_{}", keys.root_address).fit(),
+                            ),
+                        ])
+                        .fit(),
+                    );
+                }
+            }
+        }
+        block_on_tokio(kcats_p2p::with_scoped_writer_root(
+            Some(keys.root_address.clone()),
+            async {
+                for (idx, ev) in profile_events.into_iter().enumerate() {
+                    let res = profile_stream.put(ev).into_future().await;
+                    if idx == 0 {
+                        if let Err(e) = res {
+                            return Err(format!("Failed writing SubverseIdentity: {e:?}"));
+                        }
+                    }
+                }
+                Ok::<(), String>(())
+            },
+        ))?;
+
+        let self_arc = {
+            let g = self.inner.lock().unwrap();
+            g.self_ref.as_ref().and_then(Weak::upgrade)
+        };
+        if let Some(node_arc) = self_arc {
+            block_on_tokio(sync_profile_slots_async(&node_arc));
+        }
+
+        keys.root_published = true;
+        {
+            let mut k_guard = self.keys.write().unwrap();
+            if k_guard.root_address == keys.root_address {
+                k_guard.root_published = true;
+            }
+        }
+
+        let mut vault_writes = Vec::new();
+        let mut battery_pumps = Vec::new();
+        let mut battery_wids = Vec::new();
+        let mut updated_rec_opt = None;
+        let (new_pub, self_arc_for_pumps) = {
+            let mut guard = self.inner.lock().unwrap();
+            let (initials, handle) = compute_initials_and_handle(&clean_name);
+            let new_pub = PublicIdentity {
+                address: keys.root_address.clone(),
+                display_name: clean_name.clone(),
+                handle,
+                initials,
+                bio: clean_bio,
+                avatar_bytes: avatar_bytes_opt,
+            };
+            guard.public_identity = new_pub.clone();
+            guard
+                .persona_profiles
+                .insert(keys.root_address.clone(), new_pub.clone());
+            if let Some(rec) = guard.persona_records.get_mut(&keys.root_address) {
+                rec.label = clean_name.clone();
+                if let Some(ref g) = clean_glyph_opt {
+                    rec.avatar_glyph = g.clone();
+                }
+                rec.root_published = true;
+                updated_rec_opt = Some(rec.clone());
+            }
+            if let Some(pk) = guard.personas_keys.get_mut(&keys.root_address) {
+                pk.root_published = true;
+            }
+            guard.onboarding = OnboardingInternalStage::Ready;
+
+            queue_role_write(
+                &keys,
+                &mut guard,
+                "contacts",
+                build_trusted_identity_node_item(&keys.root_address, &clean_name),
+                &mut vault_writes,
+            );
+            if let Some(ref updated_rec) = updated_rec_opt {
+                queue_role_write(
+                    &keys,
+                    &mut guard,
+                    "personas",
+                    build_vault_persona_item(updated_rec, now_epoch_ms()),
+                    &mut vault_writes,
+                );
+            }
+
+            let had_ship_update = if let Some(ship_raw) = patch.private_shipping_address {
+                guard.shipping_address = ship_raw.trim().to_string();
+                true
+            } else {
+                false
+            };
+            let prev_seeded_len = guard.seeded_batteries.len();
+            if guard.auto_seed_batteries {
+                seed_default_batteries_locked(
+                    &self.db_path,
+                    &keys,
+                    &mut guard,
+                    &mut vault_writes,
+                    &mut battery_pumps,
+                    &mut battery_wids,
+                );
+            }
+            if had_ship_update && guard.seeded_batteries.len() == prev_seeded_len {
+                let s_item = build_settings_item(
+                    &guard.shipping_address,
+                    &guard.saved_relays,
+                    &guard.seeded_batteries,
+                );
+                queue_role_write(&keys, &mut guard, "settings", s_item, &mut vault_writes);
+            }
+            maybe_queue_own_vault_device_write(&keys, &mut guard, &mut vault_writes);
+            if let Some(ref mut dr) = guard.drawer_state {
+                dr.profile_completed = true;
+                if let Some(dp) = dr
+                    .personas
+                    .iter_mut()
+                    .find(|p| p.root_address == keys.root_address)
+                {
+                    dp.label = clean_name.clone();
+                    if let Some(ref g) = clean_glyph_opt {
+                        dp.avatar_glyph = g.clone();
+                    }
+                    dp.root_published = true;
+                }
+                dr.sync_legacy_fields_from_active();
+            }
+            (new_pub, guard.self_ref.as_ref().and_then(Weak::upgrade))
+        };
+        flush_pending_writes_sync(&peer_assoc, vault_writes);
+        if let Some(node_arc) = self_arc_for_pumps {
+            for (wid, rx) in battery_pumps {
+                spawn_weave_display_pump(Arc::downgrade(&node_arc), wid, rx);
+            }
+        }
+
+        if let Some((mut drawer, _)) = load_or_migrate_drawer_state(&self.host) {
+            drawer.profile_completed = true;
+            if let Some(dp) = drawer
+                .personas
+                .iter_mut()
+                .find(|p| p.root_address == keys.root_address)
+            {
+                dp.label = clean_name;
+                if let Some(ref g) = clean_glyph_opt {
+                    dp.avatar_glyph = g.clone();
+                }
+                dp.root_published = true;
+            }
+            drawer.sync_legacy_fields_from_active();
+            let _ = save_drawer_state(&self.host, &drawer);
+        }
+
+        for wid in battery_wids {
+            self.host
+                .on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+        }
+        self.host.on_event(NodeEvent::OnboardingChanged);
+        Ok(new_pub)
     }
 
 }

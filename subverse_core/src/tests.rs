@@ -7823,3 +7823,170 @@ END:VCARD\r\n";
         let _ = std::fs::remove_file(&db_a);
         let _ = std::fs::remove_file(&db_b);
     }
+
+    #[test]
+    fn repl_set_profile_and_rich_new_identity_publish_and_preserve_fields() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_a = std::env::temp_dir().join(format!("subverse_repl_prof_{unique_ns}.db"));
+        let ks_a = Arc::new(Mutex::new(HashMap::new()));
+
+        let (node, _phrase) = provision_via_onboarding(
+            &cache_dir,
+            &schemas_dir,
+            &db_a,
+            ks_a,
+            "AliceDevice",
+            "Alice",
+            "Initial Bio",
+        );
+
+        // 1. Mint named persona "Work" with rich public profile fields & private shipping_address via REPL
+        let create_out = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[name "Work"] [icon "💼"] [bio "Distributed systems"] [email "alice@work.example"] [phone "+1-555-0100"] [org "Acme"] [shipping_address "742 Evergreen Terrace"]] new-identity"#.to_string(),
+        );
+        assert!(
+            create_out.ok,
+            "rich new-identity failed: {:?}",
+            create_out.error_message
+        );
+        let work = node.active_persona();
+        assert_eq!(work.display_name, "Work");
+        assert_eq!(work.avatar_glyph, "💼");
+        assert!(!work.is_anonymous);
+        assert_eq!(node.public_identity().bio, "Distributed systems");
+
+        let work_profile_sid = {
+            let keys = node.keys_snapshot();
+            derive_profile_stream_id_for_slot(&keys.root_id_bytes, &keys.device_slot_hex)
+        };
+        assert!(
+            kcats_db::open_shared_store(&node.db_path)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .persona_has_stream(&work.root_address, &work_profile_sid)
+                .unwrap(),
+            "Work's profile_sid must be granted to persona_streams immediately"
+        );
+
+        let draft = node.active_persona_profile_draft();
+        assert_eq!(draft.display_name, "Work");
+        assert_eq!(draft.bio, "Distributed systems");
+        assert_eq!(draft.private_shipping_address, "742 Evergreen Terrace");
+        assert!(draft.fields.iter().any(|f| {
+            f.kind == ProfileFieldKind::Email
+                && f.value == "alice@work.example"
+                && f.publish_public
+        }));
+        assert!(draft.fields.iter().any(|f| {
+            f.kind == ProfileFieldKind::Phone
+                && f.value == "+1-555-0100"
+                && f.publish_public
+        }));
+        assert!(draft.fields.iter().any(|f| {
+            f.kind == ProfileFieldKind::Organization && f.value == "Acme" && f.publish_public
+        }));
+
+        // Verify private shipping address NEVER leaks onto Work's public root or profile stream
+        for sid in [&work.root_address, &work_profile_sid] {
+            for item in read_stream_with_frontier(&node.db_path, sid).0 {
+                let emitted = item.emit();
+                assert!(
+                    !emitted.contains("742 Evergreen Terrace"),
+                    "private shipping_address must never appear on public stream {sid}: {emitted}"
+                );
+            }
+        }
+
+        // Verify EmailAddress node is queryable in Work's own GraphStore scope
+        let email_q = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[e? EmailAddress]] [e?.address] graph-query 📏"#.to_string(),
+        );
+        assert!(email_q.ok, "email graph-query failed: {:?}", email_q.error_message);
+        assert_eq!(node.stack_strip()[0].summary, "1");
+        while !node.stack_strip().is_empty() {
+            node.drop_slot(0);
+        }
+
+        // 2. Partial update via `set-profile` updates email & bio while preserving phone + org
+        let patch_out = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[email "lead@work.example"] [bio "Principal engineer"]] set-profile"#.to_string(),
+        );
+        assert!(
+            patch_out.ok,
+            "set-profile partial update failed: {:?}",
+            patch_out.error_message
+        );
+        assert_eq!(node.public_identity().bio, "Principal engineer");
+        let draft2 = node.active_persona_profile_draft();
+        assert_eq!(draft2.bio, "Principal engineer");
+        assert!(draft2.fields.iter().any(|f| {
+            f.kind == ProfileFieldKind::Email
+                && f.value == "lead@work.example"
+                && f.publish_public
+        }));
+        assert!(!draft2.fields.iter().any(|f| f.value == "alice@work.example"));
+        assert!(draft2.fields.iter().any(|f| {
+            f.kind == ProfileFieldKind::Phone
+                && f.value == "+1-555-0100"
+                && f.publish_public
+        }));
+        assert!(draft2.fields.iter().any(|f| {
+            f.kind == ProfileFieldKind::Organization && f.value == "Acme" && f.publish_public
+        }));
+
+        // 3. Clearing email via alias `update-profile` drops email while keeping phone + org
+        let clear_out = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[email ""]] update-profile"#.to_string(),
+        );
+        assert!(
+            clear_out.ok,
+            "update-profile clear email failed: {:?}",
+            clear_out.error_message
+        );
+        let draft3 = node.active_persona_profile_draft();
+        assert!(!draft3
+            .fields
+            .iter()
+            .any(|f| f.kind == ProfileFieldKind::Email && !f.value.is_empty()));
+        assert!(draft3.fields.iter().any(|f| {
+            f.kind == ProfileFieldKind::Phone
+                && f.value == "+1-555-0100"
+                && f.publish_public
+        }));
+        assert!(draft3.fields.iter().any(|f| {
+            f.kind == ProfileFieldKind::Organization && f.value == "Acme" && f.publish_public
+        }));
+
+        // 4. Reject `set-profile` while acting as an anonymous persona (never leak public identity!)
+        let anon = node
+            .create_anonymous_persona(None)
+            .expect("create anonymous persona");
+        let anon_out = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[bio "oops"]] set-profile"#.to_string(),
+        );
+        assert!(
+            !anon_out.ok,
+            "set-profile must fail when acting as an anonymous persona"
+        );
+        assert_eq!(
+            stream_tree_size_in_store(&node.db_path, &anon.root_address),
+            0,
+            "rejected anonymous set-profile must keep lazy anon root unpublished"
+        );
+
+        let _ = std::fs::remove_file(&db_a);
+    }

@@ -30,15 +30,29 @@ pub(crate) fn create_populated_public_script_stream(
         (fit!("root-id"), keys.root_id_bytes.to_vec().fit()),
     ])
     .fit();
-    let pipe_item = block_on_tokio(kcats_p2p::stream_open(peer_assoc.clone(), opts).into_future())
-        .map_err(|e| format!("public stream_open failed: {e:?}"))?;
-    let Item::StreamIn(ref stream_in) = pipe_item else {
-        return Err("expected StreamIn pipe".to_string());
-    };
-    for it in items {
-        block_on_tokio(stream_in.put(it.clone()).into_future())
-            .map_err(|e| format!("public stream put failed: {e:?}"))?;
-    }
+    let writer_root = keys.root_address.clone();
+    let peer_cloned = peer_assoc.clone();
+    let items_vec = items.to_vec();
+    block_on_tokio(kcats_p2p::with_scoped_writer_root(
+        Some(writer_root),
+        async move {
+            let pipe_item = kcats_p2p::stream_open(peer_cloned, opts)
+                .into_future()
+                .await
+                .map_err(|e| format!("public stream_open failed: {e:?}"))?;
+            let Item::StreamIn(ref stream_in) = pipe_item else {
+                return Err("expected StreamIn pipe".to_string());
+            };
+            for it in items_vec {
+                stream_in
+                    .put(it)
+                    .into_future()
+                    .await
+                    .map_err(|e| format!("public stream put failed: {e:?}"))?;
+            }
+            Ok::<(), String>(())
+        },
+    ))?;
     Ok((stream_id, keys.root_id_bytes))
 }
 

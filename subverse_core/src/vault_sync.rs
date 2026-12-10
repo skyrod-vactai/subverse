@@ -840,10 +840,15 @@ pub(crate) fn queue_role_write(
             .cloned()
             .unwrap_or_else(|| keys.clone());
         let cap = guard
-            .role_caps
+            .persona_role_caps
+            .entry(anchor_keys.root_address.clone())
+            .or_default()
             .entry(role.to_string())
             .or_insert_with(|| anchor_keys.derive_role_cap(role))
             .clone();
+        if guard.active_root_address == anchor_keys.root_address {
+            guard.role_caps.insert(role.to_string(), cap.clone());
+        }
         if guard.recorded_vault_roles.insert(role.to_string()) {
             writes.push((
                 anchor_keys.vault_cap.clone(),

@@ -491,18 +491,67 @@ impl SubverseDesktop {
             }
 
             Message::ToggleNewPersonaForm => {
-                self.new_persona_form_open = !self.new_persona_form_open;
+                if self.onboarding.profile_modal_open
+                    && self.onboarding.profile_modal_mode == ProfileModalMode::CreateNew
+                {
+                    self.onboarding.profile_modal_open = false;
+                    self.onboarding.error = None;
+                } else {
+                    let draft = self.node.active_persona_profile_draft();
+                    self.onboarding.open_create_persona_modal(
+                        &self.new_persona_name,
+                        &self.new_persona_glyph,
+                        draft.private_shipping_address,
+                    );
+                }
+                self.new_persona_form_open = false;
+            }
+
+            Message::OpenEditProfileModal => {
+                if self.active_persona.is_anonymous {
+                    self.last_error =
+                        Some("Anonymous personas do not publish a public profile.".to_string());
+                } else {
+                    let draft = self.node.active_persona_profile_draft();
+                    let preview = self
+                        .identity
+                        .avatar_bytes
+                        .as_ref()
+                        .and_then(|b| crate::ui_tree::cached_image_for_bytes(b))
+                        .map(|(h, _)| h);
+                    self.onboarding.open_edit_persona_modal(
+                        draft,
+                        &self.active_persona.avatar_glyph,
+                        preview,
+                    );
+                    self.new_persona_form_open = false;
+                }
             }
 
             Message::NewPersonaNameChanged(v) => {
+                if self.onboarding.profile_modal_open
+                    && self.onboarding.profile_modal_mode == ProfileModalMode::CreateNew
+                {
+                    self.onboarding.profile_display_name = v.clone();
+                }
                 self.new_persona_name = v;
             }
 
             Message::NewPersonaGlyphChanged(v) => {
+                if self.onboarding.profile_modal_open
+                    && self.onboarding.profile_modal_mode == ProfileModalMode::CreateNew
+                {
+                    self.onboarding.profile_avatar_glyph = v.clone();
+                }
                 self.new_persona_glyph = v;
             }
 
             Message::CreateNamedPersonaSubmit => {
+                if self.onboarding.profile_modal_open
+                    && self.onboarding.profile_modal_mode == ProfileModalMode::CreateNew
+                {
+                    return self.update(Message::Onboarding(OnboardingAction::CompleteProfile));
+                }
                 let name = self.new_persona_name.trim().to_string();
                 let glyph = (!self.new_persona_glyph.trim().is_empty())
                     .then(|| self.new_persona_glyph.trim().to_string());
@@ -1988,6 +2037,7 @@ impl SubverseDesktop {
                                         height: thumb.height(),
                                         bytes: buf,
                                     });
+                                    self.onboarding.profile_avatar_cleared = false;
                                     self.onboarding.error = None;
                                 }
                             } else {
@@ -2212,9 +2262,13 @@ impl SubverseDesktop {
                 OnboardingAction::ClearAvatar => {
                     self.onboarding.avatar_upload = None;
                     self.onboarding.avatar_preview = None;
+                    self.onboarding.profile_avatar_cleared = true;
                 }
                 OnboardingAction::DisplayNameChanged(v) => {
                     self.onboarding.profile_display_name = v;
+                }
+                OnboardingAction::ProfileGlyphChanged(g) => {
+                    self.onboarding.profile_avatar_glyph = g;
                 }
                 OnboardingAction::BioChanged(v) => {
                     self.onboarding.profile_bio = v;
@@ -2249,29 +2303,92 @@ impl SubverseDesktop {
                 OnboardingAction::SaveShippingPrivatelyToggled(b) => {
                     self.onboarding.save_shipping_privately = b;
                 }
+                OnboardingAction::CloseProfileModal => {
+                    self.onboarding.profile_modal_open = false;
+                    self.onboarding.error = None;
+                }
                 OnboardingAction::CompleteProfile => {
-                    let priv_ship = if self.onboarding.save_shipping_privately
-                        && !self.onboarding.private_shipping.trim().is_empty()
-                    {
-                        Some(self.onboarding.private_shipping.clone())
-                    } else {
-                        None
-                    };
-                    let out = self.node.complete_profile_setup(
-                        self.onboarding.profile_display_name.clone(),
-                        self.onboarding.profile_bio.clone(),
-                        self.onboarding.profile_fields.clone(),
-                        self.onboarding.avatar_upload.clone(),
-                        priv_ship,
-                    );
-                    if out.ok {
-                        self.onboarding.error = None;
-                        self.onboarding.status = self.node.onboarding_status();
-                        self.identity = self.node.public_identity();
-                        self.refresh_stack_and_suggestions();
-                        self.refresh_weaves();
-                    } else {
-                        self.onboarding.error = out.error_message;
+                    if self.onboarding.status.stage != OnboardingStage::Ready {
+                        let priv_ship = if self.onboarding.save_shipping_privately
+                            && !self.onboarding.private_shipping.trim().is_empty()
+                        {
+                            Some(self.onboarding.private_shipping.clone())
+                        } else {
+                            None
+                        };
+                        let out = self.node.complete_profile_setup(
+                            self.onboarding.profile_display_name.clone(),
+                            self.onboarding.profile_bio.clone(),
+                            self.onboarding.profile_fields.clone(),
+                            self.onboarding.avatar_upload.clone(),
+                            priv_ship,
+                        );
+                        if out.ok {
+                            self.onboarding.error = None;
+                            self.onboarding.status = self.node.onboarding_status();
+                            self.identity = self.node.public_identity();
+                            self.refresh_stack_and_suggestions();
+                            self.refresh_weaves();
+                        } else {
+                            self.onboarding.error = out.error_message;
+                        }
+                    } else if self.onboarding.profile_modal_open {
+                        let clean_name = self.onboarding.profile_display_name.trim().to_string();
+                        if clean_name.is_empty() {
+                            self.onboarding.error =
+                                Some("Display Name cannot be empty.".to_string());
+                            return Task::none();
+                        }
+                        let glyph_opt = (!self.onboarding.profile_avatar_glyph.trim().is_empty())
+                            .then(|| self.onboarding.profile_avatar_glyph.trim().to_string());
+                        let priv_ship = Some(if self.onboarding.save_shipping_privately {
+                            self.onboarding.private_shipping.trim().to_string()
+                        } else {
+                            String::new()
+                        });
+                        if self.onboarding.profile_modal_mode == ProfileModalMode::CreateNew {
+                            if let Err(msg) = self
+                                .node
+                                .create_named_persona(clean_name.clone(), glyph_opt.clone())
+                            {
+                                self.onboarding.error = Some(msg);
+                                return Task::none();
+                            }
+                        }
+                        match self.node.apply_active_persona_profile_patch(
+                            subverse_core::PersonaProfilePatch {
+                                display_name: Some(clean_name.clone()),
+                                avatar_glyph: glyph_opt.clone(),
+                                bio: Some(self.onboarding.profile_bio.clone()),
+                                checked_fields: Some(self.onboarding.profile_fields.clone()),
+                                avatar: self.onboarding.avatar_upload.clone(),
+                                clear_avatar: self.onboarding.profile_avatar_cleared,
+                                private_shipping_address: priv_ship,
+                            },
+                        ) {
+                            Ok(new_ident) => {
+                                let created = self.onboarding.profile_modal_mode
+                                    == ProfileModalMode::CreateNew;
+                                self.onboarding.profile_modal_open = false;
+                                self.onboarding.error = None;
+                                self.new_persona_form_open = false;
+                                self.new_persona_name.clear();
+                                self.new_persona_glyph = "🙂".to_string();
+                                self.identity = new_ident;
+                                self.last_error = None;
+                                self.refresh_weaves();
+                                self.refresh_stack_and_suggestions();
+                                let verb = if created { "Created & sealed" } else { "Updated" };
+                                self.status_note = Some(format!(
+                                    "{verb} public profile for {} {}",
+                                    self.active_persona.avatar_glyph,
+                                    self.active_persona.display_name
+                                ));
+                            }
+                            Err(msg) => {
+                                self.onboarding.error = Some(msg);
+                            }
+                        }
                     }
                 }
                 OnboardingAction::CloseQrModal => {

@@ -175,7 +175,7 @@ pub(crate) fn persona_info_to_item_with_guard(guard: &SessionInner, info: &Perso
         }
     }
     let linked_list: List = linked_roots.into_iter().map(|s| s.fit()).collect();
-    assoc::Association::derive_iter([
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
         (fit!("type"), fit!("Persona")),
         (fit!("index"), Item::Int(info.index as i64)),
         (fit!("address"), info.root_address.clone().fit()),
@@ -187,8 +187,19 @@ pub(crate) fn persona_info_to_item_with_guard(guard: &SessionInner, info: &Perso
         (fit!("published?"), info.root_published.fit()),
         (fit!("active?"), info.is_active.fit()),
         (fit!("linked_roots"), linked_list.fit()),
-    ])
-    .fit()
+    ];
+    if !info.is_anonymous {
+        if let Some(prof) = guard.persona_profiles.get(&info.root_address) {
+            if !prof.bio.trim().is_empty() {
+                pairs.push((fit!("bio"), prof.bio.clone().fit()));
+            }
+        }
+        if let Some(pk) = guard.personas_keys.get(&info.root_address) {
+            let prof_sid = derive_profile_stream_id_for_slot(&pk.root_id_bytes, &pk.device_slot_hex);
+            pairs.push((fit!("public_profile_stream"), prof_sid.fit()));
+        }
+    }
+    assoc::Association::derive_iter(pairs).fit()
 }
 
 pub(crate) fn build_weave_persona_status_locked(guard: &SessionInner, wid: &str) -> Option<WeavePersonaStatus> {
@@ -2725,9 +2736,261 @@ pub(crate) fn axiom_my_identities(env: &mut Environment) -> StepResult {
     StepResult::Done
 }
 
+fn extract_string_or_list(item: &Item) -> Result<Vec<String>, String> {
+    match item {
+        Item::String(s) => {
+            let t = s.trim().to_string();
+            Ok(if t.is_empty() { Vec::new() } else { vec![t] })
+        }
+        Item::List(list) => {
+            let mut out = Vec::new();
+            for el in list.iter() {
+                let s = item_as_str(el).ok_or_else(|| {
+                    "Expected string values in profile contact field list.".to_string()
+                })?;
+                let t = s.trim().to_string();
+                if !t.is_empty() {
+                    out.push(t);
+                }
+            }
+            Ok(out)
+        }
+        other => item_as_str(other)
+            .map(|s| {
+                let t = s.trim().to_string();
+                if t.is_empty() { Vec::new() } else { vec![t] }
+            })
+            .ok_or_else(|| "Expected a string or list of strings for profile field.".to_string()),
+    }
+}
+
+fn parse_profile_field_kind(raw: &str) -> Result<(ProfileFieldKind, &'static str), String> {
+    match raw.trim().to_lowercase().as_str() {
+        "phone" | "tel" | "phonenumber" | "phone_number" => Ok((ProfileFieldKind::Phone, "Phone")),
+        "email" | "emailaddress" | "email_address" => Ok((ProfileFieldKind::Email, "Email")),
+        "org" | "organization" | "company" => {
+            Ok((ProfileFieldKind::Organization, "Organization"))
+        }
+        "address" | "postal_address" | "postaladdress" | "adr" => {
+            Ok((ProfileFieldKind::Address, "Address"))
+        }
+        other => Err(format!(
+            "Unsupported profile field kind \"{other}\" (expected phone, email, org, or address)."
+        )),
+    }
+}
+
+fn parse_persona_profile_spec(
+    node: &SubverseNode,
+    spec: &Item,
+    is_new_identity: bool,
+) -> Result<(Option<String>, Option<String>, PersonaProfilePatch, bool), String> {
+    if let Some(raw_str) = item_as_str(spec) {
+        let trimmed = raw_str.trim();
+        if trimmed.is_empty() {
+            return Err("Profile label / vCard string cannot be empty.".to_string());
+        }
+        if trimmed.to_ascii_uppercase().contains("BEGIN:VCARD") {
+            let mut draft = intro::build_profile_draft_from_vcard(trimmed);
+            for f in &mut draft.fields {
+                f.publish_public = true;
+            }
+            let name_opt = (!draft.display_name.trim().is_empty())
+                .then(|| draft.display_name.trim().to_string());
+            if is_new_identity && name_opt.is_none() {
+                return Err("vCard for new-identity must include FN or N display name.".to_string());
+            }
+            let bio_opt = (!draft.bio.trim().is_empty()).then(|| draft.bio.trim().to_string());
+            let ship_opt = (!draft.private_shipping_address.trim().is_empty())
+                .then(|| draft.private_shipping_address.trim().to_string());
+            let patch = PersonaProfilePatch {
+                display_name: name_opt.clone(),
+                avatar_glyph: None,
+                bio: bio_opt,
+                checked_fields: Some(draft.fields),
+                avatar: None,
+                clear_avatar: false,
+                private_shipping_address: ship_opt,
+            };
+            return Ok((name_opt, None, patch, true));
+        }
+        let name = trimmed.to_string();
+        let patch = PersonaProfilePatch {
+            display_name: Some(name.clone()),
+            ..Default::default()
+        };
+        return Ok((Some(name), None, patch, false));
+    }
+
+    let Some(e) = extract_assoc_entries(spec) else {
+        return Err(
+            "Expected a label string, vCard string, or [[name ...] [icon ...] [bio ...] [email ...] [phone ...] [org ...] [address ...]] association."
+                .to_string(),
+        );
+    };
+
+    let mut name_opt = e
+        .get("name")
+        .or_else(|| e.get("display_name"))
+        .or_else(|| e.get("label"))
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let glyph_opt = e
+        .get("icon")
+        .or_else(|| e.get("avatar"))
+        .or_else(|| e.get("glyph"))
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut bio_opt = e
+        .get("bio")
+        .or_else(|| e.get("note"))
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string());
+    let clear_avatar = e
+        .get("clear_avatar")
+        .or_else(|| e.get("clear_avatar?"))
+        .map(mapper::item_as_bool)
+        .unwrap_or(false);
+    let mut ship_opt = e
+        .get("shipping_address")
+        .or_else(|| e.get("private_shipping_address"))
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string());
+
+    let vcard_str = e
+        .get("vcard")
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let has_vcard = vcard_str.is_some();
+    let fields_item = e.get("fields");
+    let email_item = e.get("email").or_else(|| e.get("emails"));
+    let phone_item = e.get("phone").or_else(|| e.get("phones")).or_else(|| e.get("tel"));
+    let org_item = e.get("org").or_else(|| e.get("organization"));
+    let addr_item = e.get("address").or_else(|| e.get("postal_address"));
+    let replace_flag = e
+        .get("replace")
+        .or_else(|| e.get("replace?"))
+        .or_else(|| e.get("clear_fields"))
+        .or_else(|| e.get("clear_fields?"))
+        .map(mapper::item_as_bool)
+        .unwrap_or(false);
+
+    let checked_fields = if has_vcard
+        || fields_item.is_some()
+        || email_item.is_some()
+        || phone_item.is_some()
+        || org_item.is_some()
+        || addr_item.is_some()
+        || replace_flag
+    {
+        let mut base_fields: Vec<ProfileFieldItem> =
+            if is_new_identity || replace_flag || has_vcard || fields_item.is_some() {
+                Vec::new()
+            } else {
+                node.active_persona_profile_draft()
+                    .fields
+                    .into_iter()
+                    .filter(|f| f.publish_public && !f.value.trim().is_empty())
+                    .collect()
+            };
+
+        if let Some(ref vcf) = vcard_str {
+            let draft = intro::build_profile_draft_from_vcard(vcf);
+            if name_opt.is_none() && !draft.display_name.trim().is_empty() {
+                name_opt = Some(draft.display_name.trim().to_string());
+            }
+            if bio_opt.is_none() && !draft.bio.trim().is_empty() {
+                bio_opt = Some(draft.bio.trim().to_string());
+            }
+            if ship_opt.is_none() && !draft.private_shipping_address.trim().is_empty() {
+                ship_opt = Some(draft.private_shipping_address.trim().to_string());
+            }
+            for mut f in draft.fields {
+                f.publish_public = true;
+                base_fields.push(f);
+            }
+        }
+
+        if let Some(f_item) = fields_item {
+            let Item::List(flist) = f_item else {
+                return Err("[fields] must be a list of [[kind ...] [value ...]] associations.".to_string());
+            };
+            for elem in flist.iter() {
+                let fe = extract_assoc_entries(elem).ok_or_else(|| {
+                    "Each [fields] entry must be an association with [kind ...] and [value ...].".to_string()
+                })?;
+                let raw_kind = fe
+                    .get("kind")
+                    .or_else(|| fe.get("type"))
+                    .and_then(item_as_str)
+                    .ok_or_else(|| "Profile field entry is missing [kind].".to_string())?;
+                let (kind, lbl) = parse_profile_field_kind(&raw_kind)?;
+                let val = fe
+                    .get("value")
+                    .and_then(item_as_str)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let pub_flag = fe
+                    .get("public")
+                    .or_else(|| fe.get("public?"))
+                    .map(mapper::item_as_bool)
+                    .unwrap_or(true);
+                if !val.is_empty() {
+                    base_fields.push(ProfileFieldItem {
+                        kind,
+                        label: lbl.to_string(),
+                        value: val,
+                        publish_public: pub_flag,
+                    });
+                }
+            }
+        }
+
+        let overrides = [
+            (email_item, ProfileFieldKind::Email, "Email"),
+            (phone_item, ProfileFieldKind::Phone, "Phone"),
+            (org_item, ProfileFieldKind::Organization, "Organization"),
+            (addr_item, ProfileFieldKind::Address, "Address"),
+        ];
+        for (item_opt, kind, lbl) in overrides {
+            let Some(item) = item_opt else {
+                continue;
+            };
+            base_fields.retain(|f| f.kind != kind);
+            for val in extract_string_or_list(item)? {
+                base_fields.push(ProfileFieldItem {
+                    kind,
+                    label: lbl.to_string(),
+                    value: val,
+                    publish_public: true,
+                });
+            }
+        }
+        Some(base_fields)
+    } else {
+        None
+    };
+
+    let has_profile_details =
+        bio_opt.is_some() || checked_fields.is_some() || ship_opt.is_some() || clear_avatar;
+    let patch = PersonaProfilePatch {
+        display_name: name_opt.clone(),
+        avatar_glyph: glyph_opt.clone(),
+        bio: bio_opt,
+        checked_fields,
+        avatar: None,
+        clear_avatar,
+        private_shipping_address: ship_opt,
+    };
+    Ok((name_opt, glyph_opt, patch, has_profile_details))
+}
+
 pub(crate) fn axiom_new_identity(env: &mut Environment) -> StepResult {
     let Some(spec) = pop_tos(env) else {
-        subverse_axiom_err(env, "new-identity", Vec::new(), "new-identity requires a label string or spec association");
+        subverse_axiom_err(env, "new-identity", Vec::new(), "new-identity requires a label string, vCard, or spec association");
         return StepResult::Done;
     };
     let node = match lookup_current_node() {
@@ -2737,26 +3000,31 @@ pub(crate) fn axiom_new_identity(env: &mut Environment) -> StepResult {
             return StepResult::Done;
         }
     };
-    let parsed = if let Some(s) = item_as_str(&spec) {
-        (s, None)
-    } else if let Some(e) = extract_assoc_entries(&spec) {
-        let label = e
-            .get("name")
-            .or_else(|| e.get("label"))
-            .and_then(item_as_str)
-            .unwrap_or_default();
-        let glyph = e
-            .get("icon")
-            .or_else(|| e.get("avatar"))
-            .or_else(|| e.get("glyph"))
-            .and_then(item_as_str);
-        (label, glyph)
-    } else {
-        subverse_axiom_err(env, "new-identity", vec![spec], "new-identity expects a string label or [[name ...] [icon ...]]");
-        return StepResult::Done;
+    let (name_opt, glyph_opt, mut patch, has_profile_details) =
+        match parse_persona_profile_spec(&node, &spec, true) {
+            Ok(parsed) => parsed,
+            Err(msg) => {
+                subverse_axiom_err(env, "new-identity", vec![spec], &msg);
+                return StepResult::Done;
+            }
+        };
+    let label = match name_opt {
+        Some(l) if !l.trim().is_empty() => l,
+        _ => {
+            subverse_axiom_err(env, "new-identity", vec![spec], "Persona label cannot be empty.");
+            return StepResult::Done;
+        }
     };
-    match node.create_named_persona(parsed.0, parsed.1) {
-        Ok(info) => {
+    patch.display_name = Some(label.clone());
+    match node.create_named_persona(label, glyph_opt) {
+        Ok(mut info) => {
+            if has_profile_details {
+                if let Err(msg) = node.apply_active_persona_profile_patch(patch) {
+                    subverse_axiom_err(env, "new-identity", vec![spec], &msg);
+                    return StepResult::Done;
+                }
+                info = node.active_persona();
+            }
             let (new_dict, item) = {
                 let guard = node.inner.lock().unwrap();
                 (
@@ -2768,6 +3036,44 @@ pub(crate) fn axiom_new_identity(env: &mut Environment) -> StepResult {
             env.stack.push_front(item);
         }
         Err(msg) => subverse_axiom_err(env, "new-identity", vec![spec], &msg),
+    }
+    StepResult::Done
+}
+
+pub(crate) fn axiom_set_profile(env: &mut Environment) -> StepResult {
+    let Some(spec) = pop_tos(env) else {
+        subverse_axiom_err(
+            env,
+            "set-profile",
+            Vec::new(),
+            "set-profile requires a vCard, display name string, or profile association on ToS",
+        );
+        return StepResult::Done;
+    };
+    let node = match lookup_current_node() {
+        Ok(n) => n,
+        Err(msg) => {
+            subverse_axiom_err(env, "set-profile", vec![spec], &msg);
+            return StepResult::Done;
+        }
+    };
+    let (_, _, patch, _) = match parse_persona_profile_spec(&node, &spec, false) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            subverse_axiom_err(env, "set-profile", vec![spec], &msg);
+            return StepResult::Done;
+        }
+    };
+    match node.apply_active_persona_profile_patch(patch) {
+        Ok(_) => {
+            let info = node.active_persona();
+            let item = {
+                let guard = node.inner.lock().unwrap();
+                persona_info_to_item_with_guard(&guard, &info)
+            };
+            env.stack.push_front(item);
+        }
+        Err(msg) => subverse_axiom_err(env, "set-profile", vec![spec], &msg),
     }
     StepResult::Done
 }
@@ -2906,6 +3212,7 @@ pub(crate) static AXIOM_WEAVE_ITEMS: Builtin = Builtin { f: &axiom_weave_items, 
 pub(crate) static AXIOM_NEW_STREAM: Builtin = Builtin { f: &axiom_new_stream, name: "new-stream" };
 pub(crate) static AXIOM_MY_IDENTITIES: Builtin = Builtin { f: &axiom_my_identities, name: "my-identities" };
 pub(crate) static AXIOM_NEW_IDENTITY: Builtin = Builtin { f: &axiom_new_identity, name: "new-identity" };
+pub(crate) static AXIOM_SET_PROFILE: Builtin = Builtin { f: &axiom_set_profile, name: "set-profile" };
 pub(crate) static AXIOM_NEW_ANON: Builtin = Builtin { f: &axiom_new_anon, name: "new-anon" };
 pub(crate) static AXIOM_ACT_AS: Builtin = Builtin { f: &axiom_act_as, name: "act-as" };
 pub(crate) static AXIOM_UNMASK_AS: Builtin = Builtin { f: &axiom_unmask_as, name: "unmask-as" };
@@ -2946,6 +3253,7 @@ pub(crate) static SUBVERSE_AXIOMS: &[(&'static str, &'static Builtin)] = &[
     ("new-stream", &AXIOM_NEW_STREAM),
     ("my-identities", &AXIOM_MY_IDENTITIES),
     ("new-identity", &AXIOM_NEW_IDENTITY),
+    ("set-profile", &AXIOM_SET_PROFILE),
     ("new-anon", &AXIOM_NEW_ANON),
     ("act-as", &AXIOM_ACT_AS),
     ("unmask-as", &AXIOM_UNMASK_AS),

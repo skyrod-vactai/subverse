@@ -36,6 +36,7 @@ use axioms::*;
 #[cfg(test)]
 mod tests;
 
+pub use node_internal::PersonaProfilePatch;
 pub use ui_model::*;
 pub use visual_hash::{visual_hash_portrait, VisualHashPortrait};
 

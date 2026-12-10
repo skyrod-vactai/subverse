@@ -93,6 +93,17 @@ impl SubverseDesktop {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
+        } else if self.onboarding.profile_modal_open {
+            let overlay = view_persona_profile_modal(
+                &self.onboarding,
+                &self.active_persona.root_address,
+                dark,
+            )
+            .map(Message::Onboarding);
+            stack![base_root, opaque(overlay)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
         } else if self.onboarding.qr_modal_open {
             let overlay = view_qr_intro_modal(&self.onboarding, dark).map(Message::Onboarding);
             stack![base_root, opaque(overlay)]
@@ -637,6 +648,15 @@ impl SubverseDesktop {
                 .spacing(8)
                 .align_y(Alignment::Center);
 
+                if !self.active_persona.is_anonymous {
+                    row_actions = row_actions.push(
+                        button(text("✏️ Edit Public Profile").size(12))
+                            .padding([5, 12])
+                            .style(subtle_button(dark, false, 6.0))
+                            .on_press(Message::OpenEditProfileModal),
+                    );
+                }
+
                 if let Some(first_pending) = self.pending_intros.first() {
                     row_actions = row_actions.push(
                         button(
@@ -673,7 +693,12 @@ impl SubverseDesktop {
                 acting_chips.push(
                     button(text("+ New Persona").size(11))
                         .padding([4, 9])
-                        .style(subtle_button(dark, self.new_persona_form_open, 6.0))
+                        .style(subtle_button(
+                            dark,
+                            self.onboarding.profile_modal_open
+                                && self.onboarding.profile_modal_mode == ProfileModalMode::CreateNew,
+                            6.0,
+                        ))
                         .on_press(Message::ToggleNewPersonaForm)
                         .into(),
                 );

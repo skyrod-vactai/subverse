@@ -30,9 +30,9 @@ use iced::{
 };
 use onboarding::{
     view_broker_intro_modal, view_intro_policy_picker, view_link_device_modal,
-    view_onboarding_overlay, view_online_accept_modal, view_qr_intro_modal,
-    view_upgrade_delegation_modal, BrokerIntroModalState, OnboardingAction, OnboardingUiState,
-    PendingOnlineAccept, WelcomeChoice,
+    view_onboarding_overlay, view_online_accept_modal, view_persona_profile_modal,
+    view_qr_intro_modal, view_upgrade_delegation_modal, BrokerIntroModalState, OnboardingAction,
+    OnboardingUiState, PendingOnlineAccept, ProfileModalMode, WelcomeChoice,
 };
 use platform::{
     default_device_name, resolve_desktop_data_dir, resolve_kcats_cache_dir, resolve_schemas_dir,
@@ -94,6 +94,7 @@ enum Message {
     SelectWeave(String),
     SwitchActivePersona(String),
     ToggleNewPersonaForm,
+    OpenEditProfileModal,
     NewPersonaNameChanged(String),
     NewPersonaGlyphChanged(String),
     CreateNamedPersonaSubmit,

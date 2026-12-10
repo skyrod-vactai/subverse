@@ -1780,3 +1780,120 @@
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn new_named_persona_opens_public_profile_modal_and_edit_modal_roundtrips() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_prof_modal_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let _ = app.update(Message::RunWord(r#""keep-me""#.to_string()));
+            assert_eq!(app.personas.len(), 1);
+
+            // 1. Clicking + New Persona opens the Public Profile modal in CreateNew mode
+            let _ = app.update(Message::ToggleNewPersonaForm);
+            assert!(app.onboarding.profile_modal_open);
+            assert_eq!(
+                app.onboarding.profile_modal_mode,
+                ProfileModalMode::CreateNew
+            );
+            let _ = app.view();
+
+            // Canceling must close the modal and mint nothing
+            let _ = app.update(Message::Onboarding(OnboardingAction::CloseProfileModal));
+            assert!(!app.onboarding.profile_modal_open);
+            assert_eq!(app.personas.len(), 1);
+
+            // 2. Re-open, fill glyph + Display Name + Bio + Email (Public) + Phone (unchecked), and seal
+            let _ = app.update(Message::ToggleNewPersonaForm);
+            let _ = app.update(Message::Onboarding(OnboardingAction::ProfileGlyphChanged(
+                "💼".to_string(),
+            )));
+            let _ = app.update(Message::Onboarding(OnboardingAction::DisplayNameChanged(
+                "Work".to_string(),
+            )));
+            let _ = app.update(Message::Onboarding(OnboardingAction::BioChanged(
+                "Builder".to_string(),
+            )));
+            let email_idx = app
+                .onboarding
+                .profile_fields
+                .iter()
+                .position(|f| f.kind == ProfileFieldKind::Email)
+                .expect("default Email field");
+            let phone_idx = app
+                .onboarding
+                .profile_fields
+                .iter()
+                .position(|f| f.kind == ProfileFieldKind::Phone)
+                .expect("default Phone field");
+            let _ = app.update(Message::Onboarding(OnboardingAction::FieldValueChanged(
+                email_idx,
+                "alice@work.example".to_string(),
+            )));
+            let _ = app.update(Message::Onboarding(OnboardingAction::FieldPublicToggled(
+                email_idx, true,
+            )));
+            let _ = app.update(Message::Onboarding(OnboardingAction::FieldValueChanged(
+                phone_idx,
+                "+1-555-0199".to_string(),
+            )));
+            let _ = app.update(Message::Onboarding(OnboardingAction::FieldPublicToggled(
+                phone_idx, false,
+            )));
+            let _ = app.update(Message::Onboarding(OnboardingAction::CompleteProfile));
+
+            assert!(!app.onboarding.profile_modal_open);
+            assert_eq!(app.personas.len(), 2);
+            assert_eq!(app.active_persona.display_name, "Work");
+            assert_eq!(app.active_persona.avatar_glyph, "💼");
+            assert_eq!(app.identity.bio, "Builder");
+            assert!(
+                !app.stack.is_empty() && app.stack[0].summary.contains("keep-me"),
+                "Global Stack must be preserved after modal persona creation"
+            );
+
+            let saved_draft = app.node.active_persona_profile_draft();
+            assert!(saved_draft.fields.iter().any(|f| {
+                f.kind == ProfileFieldKind::Email
+                    && f.value == "alice@work.example"
+                    && f.publish_public
+            }));
+            assert!(
+                !saved_draft.fields.iter().any(|f| f.value == "+1-555-0199"),
+                "Unchecked Phone field must stay off Work's public profile stream"
+            );
+
+            // 3. Edit Public Profile pre-populates Work's saved email/bio and seals updates cleanly
+            let _ = app.update(Message::OpenEditProfileModal);
+            assert!(app.onboarding.profile_modal_open);
+            assert_eq!(
+                app.onboarding.profile_modal_mode,
+                ProfileModalMode::EditActive
+            );
+            assert_eq!(app.onboarding.profile_display_name, "Work");
+            assert_eq!(app.onboarding.profile_bio, "Builder");
+            assert!(app.onboarding.profile_fields.iter().any(|f| {
+                f.kind == ProfileFieldKind::Email
+                    && f.value == "alice@work.example"
+                    && f.publish_public
+            }));
+            let _ = app.view();
+
+            let _ = app.update(Message::Onboarding(OnboardingAction::BioChanged(
+                "Updated Bio".to_string(),
+            )));
+            let _ = app.update(Message::Onboarding(OnboardingAction::CompleteProfile));
+            assert!(!app.onboarding.profile_modal_open);
+            assert_eq!(app.identity.bio, "Updated Bio");
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }

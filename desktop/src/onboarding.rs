@@ -23,6 +23,12 @@ pub enum WelcomeChoice {
     PairingNewDevice,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileModalMode {
+    CreateNew,
+    EditActive,
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingOnlineAccept {
     pub invite_id: String,
@@ -61,6 +67,10 @@ pub struct OnboardingUiState {
     pub save_shipping_privately: bool,
     pub avatar_upload: Option<AvatarUpload>,
     pub avatar_preview: Option<iced_image::Handle>,
+    pub profile_modal_open: bool,
+    pub profile_modal_mode: ProfileModalMode,
+    pub profile_avatar_glyph: String,
+    pub profile_avatar_cleared: bool,
     pub error: Option<String>,
 
     // QR Introduction modal state
@@ -112,30 +122,15 @@ impl OnboardingUiState {
             restore_suggestions: Vec::new(),
             profile_display_name: default_name.to_string(),
             profile_bio: String::new(),
-            profile_fields: vec![
-                ProfileFieldItem {
-                    kind: ProfileFieldKind::Phone,
-                    label: "Phone".to_string(),
-                    value: String::new(),
-                    publish_public: false,
-                },
-                ProfileFieldItem {
-                    kind: ProfileFieldKind::Email,
-                    label: "Email".to_string(),
-                    value: String::new(),
-                    publish_public: false,
-                },
-                ProfileFieldItem {
-                    kind: ProfileFieldKind::Organization,
-                    label: "Organization".to_string(),
-                    value: String::new(),
-                    publish_public: false,
-                },
-            ],
+            profile_fields: Self::default_blank_profile_fields(),
             private_shipping: String::new(),
             save_shipping_privately: true,
             avatar_upload: None,
             avatar_preview: None,
+            profile_modal_open: false,
+            profile_modal_mode: ProfileModalMode::CreateNew,
+            profile_avatar_glyph: "🙂".to_string(),
+            profile_avatar_cleared: false,
             error: None,
             qr_modal_open: false,
             qr_stage: QrIntroStage::Idle,
@@ -164,6 +159,81 @@ impl OnboardingUiState {
         };
         s.sync_qr_cache();
         s
+    }
+
+    pub fn default_blank_profile_fields() -> Vec<ProfileFieldItem> {
+        vec![
+            ProfileFieldItem {
+                kind: ProfileFieldKind::Phone,
+                label: "Phone".to_string(),
+                value: String::new(),
+                publish_public: false,
+            },
+            ProfileFieldItem {
+                kind: ProfileFieldKind::Email,
+                label: "Email".to_string(),
+                value: String::new(),
+                publish_public: false,
+            },
+            ProfileFieldItem {
+                kind: ProfileFieldKind::Organization,
+                label: "Organization".to_string(),
+                value: String::new(),
+                publish_public: false,
+            },
+        ]
+    }
+
+    pub fn open_create_persona_modal(
+        &mut self,
+        initial_name: &str,
+        initial_glyph: &str,
+        private_shipping: String,
+    ) {
+        self.profile_modal_open = true;
+        self.profile_modal_mode = ProfileModalMode::CreateNew;
+        self.profile_display_name = initial_name.to_string();
+        self.profile_avatar_glyph = if initial_glyph.trim().is_empty() {
+            "🙂".to_string()
+        } else {
+            initial_glyph.trim().to_string()
+        };
+        self.profile_bio.clear();
+        self.profile_fields = Self::default_blank_profile_fields();
+        self.private_shipping = private_shipping;
+        self.save_shipping_privately = true;
+        self.avatar_upload = None;
+        self.avatar_preview = None;
+        self.profile_avatar_cleared = false;
+        self.error = None;
+    }
+
+    pub fn open_edit_persona_modal(
+        &mut self,
+        draft: ParsedProfileDraft,
+        glyph: &str,
+        avatar_preview: Option<iced_image::Handle>,
+    ) {
+        self.profile_modal_open = true;
+        self.profile_modal_mode = ProfileModalMode::EditActive;
+        self.profile_display_name = draft.display_name;
+        self.profile_avatar_glyph = if glyph.trim().is_empty() {
+            "🙂".to_string()
+        } else {
+            glyph.trim().to_string()
+        };
+        self.profile_bio = draft.bio;
+        self.profile_fields = if draft.fields.is_empty() {
+            Self::default_blank_profile_fields()
+        } else {
+            draft.fields
+        };
+        self.private_shipping = draft.private_shipping_address;
+        self.save_shipping_privately = draft.save_shipping_privately;
+        self.avatar_upload = None;
+        self.avatar_preview = avatar_preview;
+        self.profile_avatar_cleared = false;
+        self.error = None;
     }
 
     pub fn apply_vcard_draft(&mut self, draft: ParsedProfileDraft) {
@@ -298,6 +368,7 @@ pub enum OnboardingAction {
     PickAvatarFile,
     ClearAvatar,
     DisplayNameChanged(String),
+    ProfileGlyphChanged(String),
     BioChanged(String),
     FieldValueChanged(usize, String),
     FieldPublicToggled(usize, bool),
@@ -305,6 +376,7 @@ pub enum OnboardingAction {
     PrivateShippingChanged(String),
     SaveShippingPrivatelyToggled(bool),
     CompleteProfile,
+    CloseProfileModal,
 
     // QR Introduce modal
     CloseQrModal,
@@ -817,137 +889,17 @@ pub fn view_onboarding_overlay<'a>(
             }
         }
 
-        OnboardingStage::AwaitingProfile { root_address } => {
-            let mut fields_col = column![].spacing(6);
-            for (idx, f) in ui.profile_fields.iter().enumerate() {
-                fields_col = fields_col.push(
-                    row![
-                        container(
-                            text(f.label.as_str())
-                                .size(12)
-                                .font(Font::MONOSPACE)
-                                .color(p.text_muted)
-                        )
-                        .width(Length::Fixed(96.0)),
-                        text_input(&format!("{} (optional)", f.label), &f.value)
-                            .size(13)
-                            .on_input(move |v| OnboardingAction::FieldValueChanged(idx, v))
-                            .width(Length::Fill),
-                        checkbox("Public", f.publish_public)
-                            .size(14)
-                            .text_size(12)
-                            .on_toggle(move |b| OnboardingAction::FieldPublicToggled(idx, b)),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                );
-            }
-
-            let mut avatar_row = row![
-                button(text("📷 Choose Photo…").size(12))
-                    .padding([5, 10])
-                    .style(subtle_button(dark, false, 6.0))
-                    .on_press(OnboardingAction::PickAvatarFile),
-                button(text("📇 Import vCard (.vcf)…").size(12))
-                    .padding([5, 10])
-                    .style(subtle_button(dark, false, 6.0))
-                    .on_press(OnboardingAction::PickVcardFile),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-
-            if let Some(ref handle) = ui.avatar_preview {
-                avatar_row = avatar_row.push(
-                    iced_image(handle.clone())
-                        .width(Length::Fixed(38.0))
-                        .height(Length::Fixed(38.0))
-                        .content_fit(ContentFit::Cover),
-                );
-                avatar_row = avatar_row.push(
-                    button(text("✕ Remove").size(11))
-                        .padding([3, 7])
-                        .style(subtle_button(dark, false, 5.0))
-                        .on_press(OnboardingAction::ClearAvatar),
-                );
-            }
-
-            column![
-                text("Step 3 of 3 · Public Profile Stream")
-                    .size(20)
-                    .color(p.text_primary),
-                row![
-                    visual_hash_badge(
-                        root_address,
-                        "Root Identity",
-                        36.0,
-                        dark,
-                        OnboardingAction::IdBadge
-                    ),
-                    column![
-                        text("Your Identity Badge").size(12).color(p.text_primary),
-                        text("Click to copy Root ID · Hold or right-click to inspect")
-                            .size(11)
-                            .color(p.text_muted),
-                    ]
-                    .spacing(1),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                text(
-                    "Choose what goes into your public profile stream. Sensitive contact fields \
-                     default to unchecked so they stay off your public stream unless you opt in."
-                )
-                .size(12)
-                .color(p.text_muted),
-                avatar_row,
-                row![
-                    text_input("Display Name (public)", &ui.profile_display_name)
-                        .size(14)
-                        .on_input(OnboardingAction::DisplayNameChanged)
-                        .width(Length::FillPortion(1)),
-                    text_input("Short bio / note (optional, public)", &ui.profile_bio)
-                        .size(13)
-                        .on_input(OnboardingAction::BioChanged)
-                        .width(Length::FillPortion(1)),
-                ]
-                .spacing(8),
-                fields_col,
-                row![
-                    button(text("+ Phone").size(11))
-                        .padding([3, 8])
-                        .style(subtle_button(dark, false, 5.0))
-                        .on_press(OnboardingAction::AddContactField(ProfileFieldKind::Phone)),
-                    button(text("+ Email").size(11))
-                        .padding([3, 8])
-                        .style(subtle_button(dark, false, 5.0))
-                        .on_press(OnboardingAction::AddContactField(ProfileFieldKind::Email)),
-                ]
-                .spacing(6),
-                horizontal_rule(1),
-                checkbox(
-                    "Save shipping address to Private Encrypted Vault only (never public)",
-                    ui.save_shipping_privately,
-                )
-                .size(14)
-                .text_size(12)
-                .on_toggle(OnboardingAction::SaveShippingPrivatelyToggled),
-                text_input(
-                    "Private shipping address (stored only in your encrypted Vault)",
-                    &ui.private_shipping,
-                )
-                .size(12)
-                .on_input(OnboardingAction::PrivateShippingChanged),
-                row![
-                    horizontal_space(),
-                    button(text("Seal Public Profile & Enter Subverse →").size(13))
-                        .padding([8, 16])
-                        .style(primary_button(dark, 8.0))
-                        .on_press(OnboardingAction::CompleteProfile),
-                ],
-            ]
-            .spacing(10)
-            .into()
-        }
+        OnboardingStage::AwaitingProfile { root_address } => render_profile_form_body(
+            ui,
+            Some(root_address.as_str()),
+            false,
+            "Step 3 of 3 · Public Profile Stream",
+            "Choose what goes into your public profile stream. Sensitive contact fields \
+             default to unchecked so they stay off your public stream unless you opt in.",
+            "Seal Public Profile & Enter Subverse →",
+            false,
+            dark,
+        ),
 
         OnboardingStage::Ready => text("Ready").size(14).into(),
     };
@@ -1716,4 +1668,259 @@ pub fn view_upgrade_delegation_modal<'a>(
         ..Default::default()
     })
     .into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_profile_form_body<'a>(
+    ui: &'a OnboardingUiState,
+    root_address_opt: Option<&'a str>,
+    show_glyph_input: bool,
+    title: &'a str,
+    subtitle: &'a str,
+    cta_label: &'a str,
+    show_cancel: bool,
+    dark: bool,
+) -> Element<'a, OnboardingAction> {
+    let p = Palette::for_theme(dark);
+
+    let mut fields_col = column![].spacing(6);
+    for (idx, f) in ui.profile_fields.iter().enumerate() {
+        fields_col = fields_col.push(
+            row![
+                container(
+                    text(f.label.as_str())
+                        .size(12)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_muted)
+                )
+                .width(Length::Fixed(96.0)),
+                text_input(&format!("{} (optional)", f.label), &f.value)
+                    .size(13)
+                    .on_input(move |v| OnboardingAction::FieldValueChanged(idx, v))
+                    .width(Length::Fill),
+                checkbox("Public", f.publish_public)
+                    .size(14)
+                    .text_size(12)
+                    .on_toggle(move |b| OnboardingAction::FieldPublicToggled(idx, b)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    let mut avatar_row = row![
+        button(text("📷 Choose Photo…").size(12))
+            .padding([5, 10])
+            .style(subtle_button(dark, false, 6.0))
+            .on_press(OnboardingAction::PickAvatarFile),
+        button(text("📇 Import vCard (.vcf)…").size(12))
+            .padding([5, 10])
+            .style(subtle_button(dark, false, 6.0))
+            .on_press(OnboardingAction::PickVcardFile),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if let Some(ref handle) = ui.avatar_preview {
+        avatar_row = avatar_row.push(
+            iced_image(handle.clone())
+                .width(Length::Fixed(38.0))
+                .height(Length::Fixed(38.0))
+                .content_fit(ContentFit::Cover),
+        );
+        avatar_row = avatar_row.push(
+            button(text("✕ Remove").size(11))
+                .padding([3, 7])
+                .style(subtle_button(dark, false, 5.0))
+                .on_press(OnboardingAction::ClearAvatar),
+        );
+    }
+
+    let header_row = if show_cancel {
+        row![
+            text(title).size(20).color(p.text_primary),
+            horizontal_space(),
+            button(text("✕ Cancel").size(12))
+                .padding([4, 10])
+                .style(subtle_button(dark, false, 6.0))
+                .on_press(OnboardingAction::CloseProfileModal),
+        ]
+        .align_y(Alignment::Center)
+    } else {
+        row![text(title).size(20).color(p.text_primary)]
+    };
+
+    let mut col = column![header_row].spacing(10);
+
+    if let Some(root_address) = root_address_opt {
+        col = col.push(
+            row![
+                visual_hash_badge(
+                    root_address,
+                    "Root Identity",
+                    36.0,
+                    dark,
+                    OnboardingAction::IdBadge
+                ),
+                column![
+                    text("Your Identity Badge").size(12).color(p.text_primary),
+                    text("Click to copy Root ID · Hold or right-click to inspect")
+                        .size(11)
+                        .color(p.text_muted),
+                ]
+                .spacing(1),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    let mut identity_row = row![].spacing(8).align_y(Alignment::Center);
+    if show_glyph_input {
+        identity_row = identity_row.push(
+            text_input("🙂", &ui.profile_avatar_glyph)
+                .size(14)
+                .width(Length::Fixed(52.0))
+                .on_input(OnboardingAction::ProfileGlyphChanged),
+        );
+    }
+    identity_row = identity_row
+        .push(
+            text_input("Display Name (public)", &ui.profile_display_name)
+                .size(14)
+                .on_input(OnboardingAction::DisplayNameChanged)
+                .width(Length::FillPortion(1)),
+        )
+        .push(
+            text_input("Short bio / note (optional, public)", &ui.profile_bio)
+                .size(13)
+                .on_input(OnboardingAction::BioChanged)
+                .width(Length::FillPortion(1)),
+        );
+
+    let mut footer_row = row![horizontal_space()].spacing(8).align_y(Alignment::Center);
+    if show_cancel {
+        footer_row = footer_row.push(
+            button(text("✕ Cancel").size(12))
+                .padding([8, 14])
+                .style(subtle_button(dark, false, 8.0))
+                .on_press(OnboardingAction::CloseProfileModal),
+        );
+    }
+    footer_row = footer_row.push(
+        button(text(cta_label).size(13))
+            .padding([8, 16])
+            .style(primary_button(dark, 8.0))
+            .on_press(OnboardingAction::CompleteProfile),
+    );
+
+    col = col
+        .push(text(subtitle).size(12).color(p.text_muted))
+        .push(avatar_row)
+        .push(identity_row)
+        .push(fields_col)
+        .push(
+            row![
+                button(text("+ Phone").size(11))
+                    .padding([3, 8])
+                    .style(subtle_button(dark, false, 5.0))
+                    .on_press(OnboardingAction::AddContactField(ProfileFieldKind::Phone)),
+                button(text("+ Email").size(11))
+                    .padding([3, 8])
+                    .style(subtle_button(dark, false, 5.0))
+                    .on_press(OnboardingAction::AddContactField(ProfileFieldKind::Email)),
+                button(text("+ Org").size(11))
+                    .padding([3, 8])
+                    .style(subtle_button(dark, false, 5.0))
+                    .on_press(OnboardingAction::AddContactField(
+                        ProfileFieldKind::Organization
+                    )),
+                button(text("+ Address").size(11))
+                    .padding([3, 8])
+                    .style(subtle_button(dark, false, 5.0))
+                    .on_press(OnboardingAction::AddContactField(ProfileFieldKind::Address)),
+            ]
+            .spacing(6),
+        )
+        .push(horizontal_rule(1))
+        .push(
+            checkbox(
+                "Save shipping address to Private Encrypted Vault only (never public)",
+                ui.save_shipping_privately,
+            )
+            .size(14)
+            .text_size(12)
+            .on_toggle(OnboardingAction::SaveShippingPrivatelyToggled),
+        )
+        .push(
+            text_input(
+                "Private shipping address (stored only in your encrypted Vault)",
+                &ui.private_shipping,
+            )
+            .size(12)
+            .on_input(OnboardingAction::PrivateShippingChanged),
+        )
+        .push(footer_row);
+
+    col.into()
+}
+
+pub fn view_persona_profile_modal<'a>(
+    ui: &'a OnboardingUiState,
+    active_root_address: &'a str,
+    dark: bool,
+) -> Element<'a, OnboardingAction> {
+    let p = Palette::for_theme(dark);
+    let (root_opt, title, subtitle, cta_label) = match ui.profile_modal_mode {
+        ProfileModalMode::CreateNew => (
+            None,
+            "New Named Persona · Public Profile Stream",
+            "Derives an independent named identity from your drawer key. Sensitive contact fields \
+             default to unchecked so they stay off your public stream unless you opt in.",
+            "Create Persona & Seal Public Profile →",
+        ),
+        ProfileModalMode::EditActive => (
+            Some(active_root_address),
+            "Edit Public Profile Stream",
+            "Update what is published on this persona's public profile stream. Only fields checked \
+             Public are shared.",
+            "Save & Seal Public Profile →",
+        ),
+    };
+
+    let card_body = render_profile_form_body(
+        ui,
+        root_opt,
+        true,
+        title,
+        subtitle,
+        cta_label,
+        true,
+        dark,
+    );
+    let mut outer = column![card_body].spacing(10);
+    if let Some(ref err) = ui.error {
+        outer = outer.push(
+            container(text(err.as_str()).size(12).color(p.danger))
+                .padding([8, 10])
+                .width(Length::Fill)
+                .style(chip_box(dark, 6.0)),
+        );
+    }
+
+    let modal = container(scrollable(outer))
+        .padding(24)
+        .max_width(640.0)
+        .style(card_box(dark, true, 14.0));
+
+    container(modal)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.02, 0.03, 0.06, 0.84))),
+            ..Default::default()
+        })
+        .into()
 }
