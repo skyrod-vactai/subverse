@@ -1,0 +1,1782 @@
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn desktop_boots_inside_tokio_runtime_with_empty_weaves_and_core_schemas() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            assert!(
+                app.weaves
+                    .iter()
+                    .all(|w| w.weave_id.starts_with("peer:")),
+                "no mock demo weaves should be seeded"
+            );
+            assert!(!app.schemas.is_empty());
+            assert!(!app.identity.display_name.is_empty());
+            assert!(!app.identity.address.is_empty());
+
+            let _ = app.update(Message::RunWord("\"SubverseIdentity\" schema".to_string()));
+            assert_eq!(app.stack.len(), 1);
+            assert!(app.inspected_tree.is_some());
+
+            // Also exercise full view tree construction without panic
+            let _element = app.view();
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn ingested_and_dropped_images_render_cached_handles_and_open_lightbox() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_img_test_{ns}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let png_path = tmp_dir.join("drop_test.png");
+        let img = ::image::RgbaImage::from_fn(24, 24, |x, y| {
+            ::image::Rgba([(x * 10) as u8, (y * 10) as u8, 180, 255])
+        });
+        img.save(&png_path).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let _ = app.update(Message::ImageFileDropped(png_path.clone()));
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.stack.len(), 1);
+
+            let tree = app
+                .inspected_tree
+                .as_ref()
+                .expect("dropped image should inspect on ToS");
+            let root = &tree.nodes[tree.root as usize];
+            let bytes = match &root.kind {
+                subverse_core::UiKind::Image {
+                    preview_bytes: Some(ref b),
+                    ..
+                } => b.clone(),
+                other => panic!("expected UiKind::Image with preview_bytes, got {other:?}"),
+            };
+            assert!(!bytes.is_empty());
+
+            let (h1, dims1) = ui_tree::cached_image_for_bytes(&bytes).expect("cached image 1");
+            let (h2, dims2) = ui_tree::cached_image_for_bytes(&bytes).expect("cached image 2");
+            assert_eq!(dims1, (24, 24));
+            assert_eq!(dims2, (24, 24));
+            assert_eq!(h1.id(), h2.id(), "cached image handles must reuse GPU id");
+
+            let _ = app.update(Message::UiTreeAction(UiAction::OpenImage {
+                title: "drop_test".to_string(),
+                bytes,
+            }));
+            assert!(app.lightbox.is_some());
+            {
+                let _modal_view = app.view();
+            }
+
+            let _ = app.update(Message::CloseLightbox);
+            assert!(app.lightbox.is_none());
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn emoji_buttons_and_spec_glyphs_rasterize_to_non_empty_pixels() {
+        use iced::advanced::graphics::text::{cosmic_text, font_system};
+
+        configure_emoji_fonts();
+
+        let colrv1_path =
+            std::path::Path::new("/usr/share/fonts/google-noto-color-emoji-fonts/Noto-COLRv1.ttf");
+        if colrv1_path.is_file() {
+            let colrv1_bytes = std::fs::read(colrv1_path).unwrap();
+            assert!(
+                theme::is_unrenderable_colrv1_face(&colrv1_bytes, 0),
+                "expected system Noto-COLRv1.ttf to be detected as unrenderable COLRv1"
+            );
+        }
+
+        let mut fs = font_system().write().unwrap();
+        let raw = fs.raw();
+        for face in raw.db().faces() {
+            let id = face.id;
+            let unrenderable = raw
+                .db()
+                .with_face_data(id, theme::is_unrenderable_colrv1_face)
+                .unwrap_or(false);
+            assert!(
+                !unrenderable,
+                "unrenderable COLRv1 face should have been pruned from fontdb: {:?}",
+                face.families
+            );
+        }
+
+        const TEST_GLYPHS: &[&str] = &[
+            "🔳", "📮", "📤", "▶️", "🔀", "🗑️", "🔍", "🚜", "🛡️", "⚖️", "🎒", "✅", "☯️",
+            "👥", "🎤", "🖼️", "📍", "☑", "▶",
+        ];
+        let glyphs_to_test: Vec<&str> = TEST_GLYPHS.to_vec();
+
+        let mut swash_cache = cosmic_text::SwashCache::new();
+        for glyph in &glyphs_to_test {
+            let mut buffer =
+                cosmic_text::Buffer::new(raw, cosmic_text::Metrics::new(18.0, 22.0));
+            buffer.set_size(raw, Some(200.0), Some(40.0));
+            buffer.set_text(
+                raw,
+                glyph,
+                cosmic_text::Attrs::new().family(cosmic_text::Family::Name("Noto Color Emoji")),
+                cosmic_text::Shaping::Advanced,
+            );
+            buffer.shape_until_scroll(raw, false);
+
+            let cache_keys: Vec<_> = buffer
+                .layout_runs()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .map(|g| g.physical((0.0, 0.0), 1.0).cache_key)
+                })
+                .collect();
+
+            let rendered_color = cache_keys.into_iter().any(|key| {
+                swash_cache
+                    .get_image_uncached(raw, key)
+                    .is_some_and(|img| {
+                        img.content == cosmic_text::SwashContent::Color
+                            && img.placement.width > 0
+                            && img.placement.height > 0
+                            && img.data.iter().any(|&b| b > 0)
+                    })
+            });
+
+            assert!(
+                rendered_color,
+                "glyph {glyph:?} failed to rasterize in full RGBA color under EMOJI_FONT"
+            );
+        }
+
+        for glyph in &glyphs_to_test {
+            let mut buffer =
+                cosmic_text::Buffer::new(raw, cosmic_text::Metrics::new(14.0, 18.0));
+            buffer.set_size(raw, Some(200.0), Some(40.0));
+            buffer.set_text(
+                raw,
+                glyph,
+                cosmic_text::Attrs::new().family(cosmic_text::Family::Monospace),
+                cosmic_text::Shaping::Advanced,
+            );
+            buffer.shape_until_scroll(raw, false);
+
+            let cache_keys: Vec<_> = buffer
+                .layout_runs()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .map(|g| g.physical((0.0, 0.0), 1.0).cache_key)
+                })
+                .collect();
+
+            let rendered = cache_keys.into_iter().any(|key| {
+                swash_cache
+                    .get_image_uncached(raw, key)
+                    .is_some_and(|img| {
+                        img.placement.width > 0
+                            && img.placement.height > 0
+                            && img.data.iter().any(|&b| b > 0)
+                    })
+            });
+
+            assert!(
+                rendered,
+                "glyph {glyph:?} failed to rasterize non-empty pixels under family Monospace"
+            );
+        }
+
+        // Chat message & general SansSerif text must render face emojis and BMP kcats emojis
+        // in full RGBA color (not hijacked by monochrome DejaVu Sans / FreeSans / Noto Emoji).
+        let sans_color_emojis = [
+            "😱", "😀", "🔥", "❤️", "☑", "🗑️", "👥", "✅", "🔳", "⚖️", "☯️", "🛡️",
+        ];
+        for glyph in &sans_color_emojis {
+            let mut buffer =
+                cosmic_text::Buffer::new(raw, cosmic_text::Metrics::new(16.0, 20.0));
+            buffer.set_size(raw, Some(200.0), Some(40.0));
+            buffer.set_text(
+                raw,
+                glyph,
+                cosmic_text::Attrs::new().family(cosmic_text::Family::SansSerif),
+                cosmic_text::Shaping::Advanced,
+            );
+            buffer.shape_until_scroll(raw, false);
+
+            let cache_keys: Vec<_> = buffer
+                .layout_runs()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .map(|g| g.physical((0.0, 0.0), 1.0).cache_key)
+                })
+                .collect();
+
+            let rendered_color = cache_keys.into_iter().any(|key| {
+                swash_cache
+                    .get_image_uncached(raw, key)
+                    .is_some_and(|img| {
+                        img.content == cosmic_text::SwashContent::Color
+                            && img.placement.width > 0
+                            && img.placement.height > 0
+                            && img.data.iter().any(|&b| b > 0)
+                    })
+            });
+
+            assert!(
+                rendered_color,
+                "glyph {glyph:?} failed to rasterize in full RGBA color under Family::SansSerif"
+            );
+        }
+
+        // Non-emoji UI symbols must still rasterize to non-empty pixels after pruning
+        // monochrome emoji-stealing fallback fonts.
+        let ui_symbols = ["→", "←", "↳", "✕", "✓", "✎", "●", "⇄", "↻", "×", "☾", "…"];
+        for sym in &ui_symbols {
+            let mut buffer =
+                cosmic_text::Buffer::new(raw, cosmic_text::Metrics::new(14.0, 18.0));
+            buffer.set_size(raw, Some(200.0), Some(40.0));
+            buffer.set_text(
+                raw,
+                sym,
+                cosmic_text::Attrs::new().family(cosmic_text::Family::SansSerif),
+                cosmic_text::Shaping::Advanced,
+            );
+            buffer.shape_until_scroll(raw, false);
+
+            let cache_keys: Vec<_> = buffer
+                .layout_runs()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .map(|g| g.physical((0.0, 0.0), 1.0).cache_key)
+                })
+                .collect();
+
+            let rendered = cache_keys.into_iter().any(|key| {
+                swash_cache
+                    .get_image_uncached(raw, key)
+                    .is_some_and(|img| {
+                        img.placement.width > 0
+                            && img.placement.height > 0
+                            && img.data.iter().any(|&b| b > 0)
+                    })
+            });
+
+            assert!(
+                rendered,
+                "UI symbol {sym:?} failed to rasterize under Family::SansSerif"
+            );
+        }
+
+        let resolve_family_name = |raw_fs: &mut cosmic_text::FontSystem, attrs: cosmic_text::Attrs<'_>| -> String {
+            let mut buf =
+                cosmic_text::Buffer::new(raw_fs, cosmic_text::Metrics::new(14.0, 18.0));
+            buf.set_size(raw_fs, Some(400.0), Some(60.0));
+            buf.set_text(
+                raw_fs,
+                "Frequent bouts of forgetfulness",
+                attrs,
+                cosmic_text::Shaping::Advanced,
+            );
+            buf.shape_until_scroll(raw_fs, false);
+            let font_id = buf
+                .layout_runs()
+                .flat_map(|r| r.glyphs.iter())
+                .map(|g| g.font_id)
+                .next()
+                .expect("shaped glyphs");
+            raw_fs
+                .db()
+                .face(font_id)
+                .and_then(|f| f.families.first())
+                .map(|(n, _)| n.clone())
+                .unwrap_or_default()
+        };
+
+        let sans_reg = resolve_family_name(
+            raw,
+            cosmic_text::Attrs::new().family(cosmic_text::Family::SansSerif),
+        );
+        let sans_bold = resolve_family_name(
+            raw,
+            cosmic_text::Attrs::new()
+                .family(cosmic_text::Family::SansSerif)
+                .weight(cosmic_text::Weight::BOLD),
+        );
+        let sans_ital = resolve_family_name(
+            raw,
+            cosmic_text::Attrs::new()
+                .family(cosmic_text::Family::SansSerif)
+                .style(cosmic_text::Style::Italic),
+        );
+        let sans_bold_ital = resolve_family_name(
+            raw,
+            cosmic_text::Attrs::new()
+                .family(cosmic_text::Family::SansSerif)
+                .weight(cosmic_text::Weight::BOLD)
+                .style(cosmic_text::Style::Italic),
+        );
+        assert_eq!(
+            sans_reg, sans_bold,
+            "SansSerif Bold drifted to fallback {sans_bold}"
+        );
+        assert_eq!(
+            sans_reg, sans_ital,
+            "SansSerif Italic drifted to fallback {sans_ital}"
+        );
+        assert_eq!(
+            sans_reg, sans_bold_ital,
+            "SansSerif Bold+Italic drifted to fallback {sans_bold_ital}"
+        );
+        for bad in ["Comfortaa", "Source Code Pro", "DejaVu Sans", "FreeSans"] {
+            assert_ne!(sans_reg, bad, "SansSerif must not resolve to {bad}");
+        }
+
+        let mono_reg = resolve_family_name(
+            raw,
+            cosmic_text::Attrs::new().family(cosmic_text::Family::Monospace),
+        );
+        let mono_bold = resolve_family_name(
+            raw,
+            cosmic_text::Attrs::new()
+                .family(cosmic_text::Family::Monospace)
+                .weight(cosmic_text::Weight::BOLD),
+        );
+        assert_eq!(
+            mono_reg, mono_bold,
+            "Monospace Bold drifted to fallback {mono_bold}"
+        );
+    }
+
+    #[test]
+    fn kcats_emoji_highlighter_isolates_bmp_and_color_emojis() {
+        let sample = "[[☑] [🗑️ 👥 [inputs] 🔍 [📤] 🚜 ▶ [display] 🔍 🔀 [📮]";
+        let ranges = theme::find_emoji_ranges(sample);
+        let slices: Vec<&str> = ranges.iter().map(|r| &sample[r.clone()]).collect();
+        assert_eq!(
+            slices,
+            vec!["☑", "🗑️", "👥", "🔍", "📤", "🚜", "▶", "🔍", "🔀", "📮"]
+        );
+    }
+
+    #[test]
+    fn stack_drag_state_activates_after_threshold_and_clears_on_release() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_drag_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let _ = app.update(Message::RunWord("\"hello\" ".to_string()));
+            assert_eq!(app.stack.len(), 1);
+
+            let _ = app.update(Message::StackPillPressed(0));
+            assert!(app.stack_drag.as_ref().is_some_and(|d| !d.active));
+
+            let _ = app.update(Message::StackDragMoved(Point::new(100.0, 500.0)));
+            assert!(app.stack_drag.as_ref().is_some_and(|d| !d.active));
+
+            let _ = app.update(Message::StackDragMoved(Point::new(100.0, 480.0)));
+            assert!(app.stack_drag.as_ref().is_some_and(|d| d.active));
+
+            let _ = app.update(Message::WeaveDropTargetEnter("peer:test".to_string()));
+            assert_eq!(app.weave_drop_target.as_deref(), Some("peer:test"));
+
+            // Exercise view() while drag ghost is active
+            let _ = app.view();
+
+            let _ = app.update(Message::StackDragReleased);
+            assert!(app.stack_drag.is_none());
+            assert!(app.weave_drop_target.is_none());
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn stack_drag_onto_stream_pipe_puts_item_and_preserves_inspector_on_press() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_stream_drag_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let _ = app.update(Message::RunWord(
+                r#""My Blog" new-stream 👥 view-stream"#.to_string(),
+            ));
+            assert!(app.last_error.is_none(), "setup error: {:?}", app.last_error);
+            let _ = app.update(Message::RunWord(r#"🗑️ "Hello Blog""#.to_string()));
+            assert!(app.last_error.is_none(), "post push error: {:?}", app.last_error);
+            assert_eq!(app.stack.len(), 2);
+            assert_eq!(app.stack[0].type_name, "Text");
+            assert_eq!(app.stack[1].type_name, "Stream");
+            assert!(app.stack[1].is_container);
+
+            // Click slot #1 (the Stream) -> selects slot 1 in inspector
+            let _ = app.update(Message::StackPillPressed(1));
+            let _ = app.update(Message::StackDragReleased);
+            assert_eq!(app.selected_slot, 1);
+
+            // Begin dragging slot #0: pressing slot #0 must NOT clobber the inspected Stream at #1!
+            let _ = app.update(Message::StackPillPressed(0));
+            assert_eq!(app.selected_slot, 1);
+            let _ = app.update(Message::StackDragMoved(Point::new(50.0, 500.0)));
+            let _ = app.update(Message::StackDragMoved(Point::new(150.0, 500.0)));
+            assert!(app.stack_drag.as_ref().is_some_and(|d| d.active));
+
+            // Hover and render while targeting slot #1
+            let _ = app.update(Message::StackSlotDropTargetEnter(1));
+            assert_eq!(app.stack_slot_drop_target, Some(1));
+            let _ = app.view();
+
+            // Release drops "Hello Blog" into the Stream pipe via `put_into`
+            let _ = app.update(Message::StackDragReleased);
+            assert!(app.last_error.is_none(), "drop error: {:?}", app.last_error);
+            assert_eq!(app.stack.len(), 1);
+            assert_eq!(app.stack[0].type_name, "Stream");
+            assert!(app
+                .status_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("My Blog"));
+
+            let blog_weave_id = app
+                .weaves
+                .iter()
+                .find(|w| w.title == "My Blog")
+                .map(|w| w.weave_id.clone())
+                .expect("view-stream weave registered");
+            let mut delivered = false;
+            for _ in 0..30 {
+                if !app.node.weave_items(blog_weave_id.clone()).is_empty() {
+                    delivered = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+            assert!(delivered, "expected dropped post to stream into My Blog weave");
+
+            // Dragging a non-stream local pipe onto the Stream pipe rejects cleanly and keeps stack intact
+            let _ = app.update(Message::RunWord("timestamps".to_string()));
+            assert_eq!(app.stack.len(), 2);
+            let _ = app.update(Message::StackPillPressed(0));
+            let _ = app.update(Message::StackDragMoved(Point::new(50.0, 500.0)));
+            let _ = app.update(Message::StackDragMoved(Point::new(150.0, 500.0)));
+            let _ = app.update(Message::StackSlotDropTargetEnter(1));
+            let _ = app.view();
+            let _ = app.update(Message::StackDragReleased);
+            assert!(app.last_error.is_some());
+            assert_eq!(app.stack.len(), 2);
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn stack_drag_onto_generic_receptacles_and_kcats_error_recovery() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_receptacle_drag_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+
+            // 1. Drag \o (#0) onto "fo" (#1) -> "foo"
+            let _ = app.update(Message::RunWord(r#""fo" \o"#.to_string()));
+            assert!(app.last_error.is_none());
+            assert_eq!(app.stack.len(), 2);
+            assert!(app.stack[1].is_container);
+            let _ = app.update(Message::StackPillPressed(0));
+            let _ = app.update(Message::StackDragMoved(Point::new(50.0, 500.0)));
+            let _ = app.update(Message::StackDragMoved(Point::new(150.0, 500.0)));
+            let _ = app.update(Message::StackSlotDropTargetEnter(1));
+            let _ = app.view();
+            let _ = app.update(Message::StackDragReleased);
+            assert!(app.last_error.is_none(), "drop Char->String error: {:?}", app.last_error);
+            assert_eq!(app.stack.len(), 1);
+            assert_eq!(app.stack[0].summary, "\"foo\"");
+
+            // 2. Drag 42 (#0) onto [[a 1]] association (#1) -> kcats raises error, stack preserved intact
+            let _ = app.update(Message::RunWord("🗑️ [[a 1]] association 42".to_string()));
+            assert!(app.last_error.is_none());
+            assert_eq!(app.stack.len(), 2);
+            assert!(app.stack[1].is_container);
+            let _ = app.update(Message::StackPillPressed(0));
+            let _ = app.update(Message::StackDragMoved(Point::new(50.0, 500.0)));
+            let _ = app.update(Message::StackDragMoved(Point::new(150.0, 500.0)));
+            let _ = app.update(Message::StackSlotDropTargetEnter(1));
+            let _ = app.view();
+            let _ = app.update(Message::StackDragReleased);
+            assert!(app.last_error.is_some(), "expected kcats error when putting Int into Assoc");
+            assert_eq!(app.stack.len(), 2);
+            assert_eq!(app.stack[0].summary, "42");
+            assert_eq!(app.stack[1].summary, "1 fields");
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn onboarding_overlays_and_qr_introduce_modal_render_cleanly() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_onb_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            assert_eq!(app.sidebar_tab, SidebarTab::Weaves);
+
+            // Exercise QR Introduce modal + QR RGBA rasterization
+            let _ = app.update(Message::OpenIntroduceModal);
+            assert!(app.onboarding.qr_modal_open);
+            assert!(app.onboarding.qr_image.is_some());
+            let _ = app.view();
+            let _ = app.update(Message::Onboarding(OnboardingAction::CloseQrModal));
+            assert!(!app.onboarding.qr_modal_open);
+
+            // Exercise Getting Started overlays across stages
+            app.onboarding.status.stage = OnboardingStage::Unprovisioned;
+            let _ = app.view();
+            let _ = app.update(Message::Onboarding(OnboardingAction::ChooseCreateNew));
+            let _ = app.view();
+            let _ = app.update(Message::Onboarding(OnboardingAction::ChooseRestore));
+            let _ = app.update(Message::Onboarding(OnboardingAction::RestorePhraseChanged(
+                "ab".to_string(),
+            )));
+            assert!(!app.onboarding.restore_suggestions.is_empty());
+            let _ = app.view();
+
+            // Exercise 2-step backup flow: view 12 words -> hidden quiz -> caught failure -> back -> accept risk
+            app.onboarding.status.stage = OnboardingStage::AwaitingBackup {
+                words: vec![
+                    "abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract",
+                    "absurd", "abuse", "access", "accident",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                quiz_index_a: 0,
+                quiz_index_b: 5,
+            };
+            assert!(!app.onboarding.backup_quiz_step);
+            let _ = app.view();
+
+            let _ = app.update(Message::Onboarding(OnboardingAction::ProceedToBackupQuiz));
+            assert!(app.onboarding.backup_quiz_step);
+            assert!(!app.onboarding.backup_quiz_failed);
+            let _ = app.view();
+
+            let _ = app.update(Message::Onboarding(OnboardingAction::QuizWordAChanged(
+                "wrong".to_string(),
+            )));
+            let _ = app.update(Message::Onboarding(OnboardingAction::ConfirmBackup));
+            assert!(app.onboarding.backup_quiz_failed);
+            let _ = app.view();
+
+            let _ = app.update(Message::Onboarding(OnboardingAction::BackToBackupWords));
+            assert!(!app.onboarding.backup_quiz_step);
+            assert!(!app.onboarding.backup_quiz_failed);
+            assert!(!app.onboarding.accept_lost_key_risk);
+            let _ = app.view();
+
+            let _ = app.update(Message::Onboarding(OnboardingAction::ProceedToBackupQuiz));
+            let _ = app.update(Message::Onboarding(OnboardingAction::RevealBackupRiskEscape));
+            assert!(app.onboarding.backup_quiz_failed);
+            let _ = app.update(Message::Onboarding(
+                OnboardingAction::AcceptLostKeyRiskToggled(true),
+            ));
+            assert!(app.onboarding.accept_lost_key_risk);
+            let _ = app.view();
+
+            // Exercise Device Pairing onboarding view + Link New Device modal + Upgrade Delegation modal
+            app.onboarding.status.stage = OnboardingStage::Unprovisioned;
+            let _ = app.update(Message::Onboarding(OnboardingAction::ChoosePairDevice));
+            let _ = app.view();
+            let _ = app.update(Message::Onboarding(OnboardingAction::BackToLanding));
+
+            app.onboarding.status.stage = OnboardingStage::Ready;
+            let _ = app.update(Message::Onboarding(OnboardingAction::OpenLinkDeviceModal));
+            assert!(app.onboarding.pair_modal_open);
+            let _ = app.view();
+            let _ = app.update(Message::Onboarding(OnboardingAction::CloseLinkDeviceModal));
+            assert!(!app.onboarding.pair_modal_open);
+
+            let _ = app.update(Message::Onboarding(OnboardingAction::OpenUpgradeModal));
+            assert!(app.onboarding.upgrade_modal_open);
+            let _ = app.view();
+            let _ = app.update(Message::Onboarding(OnboardingAction::CloseUpgradeModal));
+            assert!(!app.onboarding.upgrade_modal_open);
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn utf8_draft_slice_balanced_brackets_and_insert_word() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_ide_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        assert_eq!(clamp_char_boundary("🔍+", 0), 0);
+        assert_eq!(clamp_char_boundary("🔍+", 1), 0);
+        assert_eq!(clamp_char_boundary("🔍+", 4), 4);
+        assert_eq!(clamp_char_boundary("🔍+", 99), 5);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+
+            // `InsertWord` inserts canonical word with trailing space and NEVER auto-evaluates
+            let _ = app.update(Message::InsertWord("dictionary".to_string()));
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "dictionary ");
+            assert!(app.stack.is_empty(), "InsertWord must not evaluate onto stack");
+
+            let _ = app.update(Message::InsertWord("🔍".to_string()));
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "dictionary 🔍 ");
+            assert!(app.stack.is_empty());
+
+            // `draft_before_cursor` handles multi-byte emoji safely
+            assert_eq!(draft_before_cursor(&app.editor), "dictionary 🔍 ");
+
+            // Balanced `[` / `]` / `Backspace` outside strings
+            let _ = app.update(Message::ClearEditor);
+            let _ = app.update(Message::EditorOpenBracket);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "[]");
+            assert_eq!(draft_before_cursor(&app.editor), "[");
+            assert_eq!(char_after_cursor(&app.editor), Some(']'));
+
+            // Typing `]` over existing closing `]` skips right
+            let _ = app.update(Message::EditorCloseBracket);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "[]");
+            assert_eq!(draft_before_cursor(&app.editor), "[]");
+
+            // Inside `[]`, Backspace deletes the empty pair together
+            let _ = app.update(Message::ClearEditor);
+            let _ = app.update(Message::EditorOpenBracket);
+            let _ = app.update(Message::EditorBackspace);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "");
+
+            // Inside string literal `"..."` or `;;` comment, `[` does NOT auto-pair
+            let _ = app.update(Message::LoadEditorText("\"".to_string()));
+            app.editor.perform(text_editor::Action::Move(
+                text_editor::Motion::DocumentEnd,
+            ));
+            let _ = app.update(Message::EditorOpenBracket);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "\"[");
+
+            let _ = app.update(Message::LoadEditorText(";; ".to_string()));
+            app.editor.perform(text_editor::Action::Move(
+                text_editor::Motion::DocumentEnd,
+            ));
+            let _ = app.update(Message::EditorOpenBracket);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), ";; [");
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn desktop_completion_alias_multibyte_replacement_and_repl_history() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_comp_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+
+            // Type `[1 2] map` character-by-character or via Paste and inspect completions
+            let _ = app.update(Message::LoadEditorText("[1 2] map".to_string()));
+            app.editor.perform(text_editor::Action::Move(
+                text_editor::Motion::DocumentEnd,
+            ));
+            app.refresh_draft_help();
+            assert!(
+                app.completions
+                    .iter()
+                    .any(|c| c.word == "🚜" && c.matched_alias.as_deref() == Some("map")),
+                "expected `map` completion to surface `🚜` with matched_alias"
+            );
+            let idx = app
+                .completions
+                .iter()
+                .position(|c| c.word == "🚜")
+                .unwrap();
+            app.completion_index = idx;
+            let _ = app.update(Message::AcceptSelectedCompletion);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "[1 2] 🚜 ");
+            assert!(app.completions.is_empty());
+
+            // Multi-byte emoji prefix replacement: `🔍` prefix -> `"🔍"` / `accept_completion_str`
+            let _ = app.update(Message::LoadEditorText("1 🔍".to_string()));
+            app.editor.perform(text_editor::Action::Move(
+                text_editor::Motion::DocumentEnd,
+            ));
+            let _ = app.update(Message::AcceptCompletion("➕".to_string()));
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "1 ➕ ");
+
+            // Expanded module filter & right-click toggle + view render smoke check
+            let _ = app.update(Message::ToggleWordsExpanded);
+            assert!(app.words_expanded);
+            let _ = app.view();
+            let _ = app.update(Message::ToggleWordsExpanded);
+            assert!(!app.words_expanded);
+
+            // REPL history cycling (`HistoryPrev` / `HistoryNext` + stashed draft restoration)
+            let _ = app.update(Message::RunWord("1".to_string()));
+            let _ = app.update(Message::RunWord("2 +".to_string()));
+            let _ = app.update(Message::LoadEditorText("in-progress".to_string()));
+            app.editor.perform(text_editor::Action::Move(
+                text_editor::Motion::DocumentEnd,
+            ));
+
+            let _ = app.update(Message::HistoryPrev);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "2 +");
+            let _ = app.update(Message::HistoryPrev);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "1");
+            let _ = app.update(Message::HistoryNext);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "2 +");
+            let _ = app.update(Message::HistoryNext);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "in-progress");
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn workbench_preserves_editor_focus_and_right_click_opens_browser() {
+        use iced::advanced::widget::tree::{State, Tag, Tree};
+        use iced::{Event, Point, Rectangle, Size};
+
+        fn collect_editor_state_ptrs(tree: &Tree, tag: Tag, out: &mut Vec<usize>) {
+            if tree.tag == tag {
+                if let State::Some(ref b) = tree.state {
+                    out.push(&**b as *const dyn std::any::Any as *const () as usize);
+                }
+            }
+            for child in &tree.children {
+                collect_editor_state_ptrs(child, tag, out);
+            }
+        }
+
+        fn find_mouse_areas_right_click_count(tree: &Tree) -> usize {
+            let ma_el: Element<'_, Message> =
+                mouse_area(Space::new(0, 0))
+                    .on_right_press(Message::ToggleWordsExpanded)
+                    .into();
+            let ma_tag = ma_el.as_widget().tag();
+            fn count(t: &Tree, ma_tag: Tag) -> usize {
+                let mut n = usize::from(t.tag == ma_tag);
+                for c in &t.children {
+                    n += count(c, ma_tag);
+                }
+                n
+            }
+            count(tree, ma_tag)
+        }
+
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_focus_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            app.onboarding.status.stage = OnboardingStage::Ready;
+
+            let editor_tag = {
+                let editor_el: Element<'_, Message> = text_editor(&app.editor)
+                    .highlight_with::<KcatsEmojiHighlighter>((), |_, _| {
+                        highlighter::Format::default()
+                    })
+                    .into();
+                editor_el.as_widget().tag()
+            };
+            let (mut tree, editor_ptr) = {
+                let initial_el = app.view();
+                let tree = Tree::new(&initial_el);
+                let mut initial_ptrs = Vec::new();
+                collect_editor_state_ptrs(&tree, editor_tag, &mut initial_ptrs);
+                assert_eq!(initial_ptrs.len(), 1, "expected exactly 1 TextEditor in workbench");
+                assert!(find_mouse_areas_right_click_count(&tree) >= 1);
+                (tree, initial_ptrs[0])
+            };
+
+            // 1. Typing 's' opens completions bar: TextEditor state MUST NOT be recreated!
+            let _ = app.update(Message::EditorAction(text_editor::Action::Edit(
+                text_editor::Edit::Insert('s'),
+            )));
+            assert!(!app.completions.is_empty());
+            tree.diff(&app.view());
+            let mut ptrs_after_s = Vec::new();
+            collect_editor_state_ptrs(&tree, editor_tag, &mut ptrs_after_s);
+            assert_eq!(
+                ptrs_after_s,
+                vec![editor_ptr],
+                "typing 's' to open completions must NOT recreate TextEditor widget state"
+            );
+
+            // 2. Accepting completion closes completions bar: TextEditor state MUST remain intact!
+            let _ = app.update(Message::AcceptSelectedCompletion);
+            assert!(app.completions.is_empty());
+            tree.diff(&app.view());
+            let mut ptrs_after_tab = Vec::new();
+            collect_editor_state_ptrs(&tree, editor_tag, &mut ptrs_after_tab);
+            assert_eq!(
+                ptrs_after_tab,
+                vec![editor_ptr],
+                "Tab completion must NOT recreate TextEditor widget state"
+            );
+
+            // 3. Expanding [spec] grid + inspecting word chip + opening top drawer all preserve editor state!
+            let _ = app.update(Message::ToggleWordsExpanded);
+            assert!(app.words_expanded);
+            tree.diff(&app.view());
+            let mut ptrs_expanded = Vec::new();
+            collect_editor_state_ptrs(&tree, editor_tag, &mut ptrs_expanded);
+            assert_eq!(ptrs_expanded, vec![editor_ptr]);
+
+            let first_word = app.suggested_words.first().map(|w| w.word.clone()).unwrap();
+            let _ = app.update(Message::InspectWord(first_word.clone()));
+            assert_eq!(app.inspected_word.as_deref(), Some(first_word.as_str()));
+            tree.diff(&app.view());
+            let mut ptrs_inspect = Vec::new();
+            collect_editor_state_ptrs(&tree, editor_tag, &mut ptrs_inspect);
+            assert_eq!(ptrs_inspect, vec![editor_ptr]);
+
+            let _ = app.update(Message::ToggleDrawer(TopDrawer::Mesh));
+            tree.diff(&app.view());
+            let mut ptrs_drawer = Vec::new();
+            collect_editor_state_ptrs(&tree, editor_tag, &mut ptrs_drawer);
+            assert_eq!(ptrs_drawer, vec![editor_ptr]);
+
+            // 4. Evaluating when active weave transitions inspected_tree None -> Some & toggling inspector preserve editor state!
+            app.active_weave_id = Some("workspace".to_string());
+            let _ = app.update(Message::RunWord("1".to_string()));
+            assert!(app.inspected_tree.is_some());
+            tree.diff(&app.view());
+            let mut ptrs_insp_tree = Vec::new();
+            collect_editor_state_ptrs(&tree, editor_tag, &mut ptrs_insp_tree);
+            assert_eq!(
+                ptrs_insp_tree,
+                vec![editor_ptr],
+                "opening workbench inspector pane after RunWord must NOT recreate TextEditor widget state"
+            );
+
+            let _ = app.update(Message::ToggleWorkbenchInspector);
+            tree.diff(&app.view());
+            let mut ptrs_toggle_insp = Vec::new();
+            collect_editor_state_ptrs(&tree, editor_tag, &mut ptrs_toggle_insp);
+            assert_eq!(
+                ptrs_toggle_insp,
+                vec![editor_ptr],
+                "ToggleWorkbenchInspector must NOT recreate TextEditor widget state"
+            );
+
+            // Clicking same inspected word toggles it closed
+            let _ = app.update(Message::InspectWord(first_word));
+            assert_eq!(app.inspected_word, None);
+
+            // MouseArea wrapping TextEditor captures ButtonPressed(Right) cleanly
+            let bounds = Rectangle::new(Point::ORIGIN, Size::new(300.0, 120.0));
+            let mut ma_el: iced::advanced::graphics::core::Element<'_, Message, Theme, ()> =
+                mouse_area(Space::new(300, 120))
+                    .on_right_press(Message::ToggleWordsExpanded)
+                    .into();
+            let mut ma_tree = Tree::new(&ma_el);
+            let ma_node = iced::advanced::layout::Node::new(bounds.size());
+            let mut msgs = Vec::new();
+            let mut shell = iced::advanced::Shell::new(&mut msgs);
+            let mut dummy_clip = iced::advanced::clipboard::Null;
+            let status = ma_el.as_widget_mut().on_event(
+                &mut ma_tree,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+                iced::advanced::Layout::new(&ma_node),
+                mouse::Cursor::Available(Point::new(50.0, 50.0)),
+                &(),
+                &mut dummy_clip,
+                &mut shell,
+                &bounds,
+            );
+            assert_eq!(status, iced::event::Status::Captured);
+            assert!(matches!(msgs.as_slice(), [Message::ToggleWordsExpanded]));
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn audio_player_single_lockout_speed_seek_and_no_auto_advance() {
+        let mut player = AudioPlayer::new_simulated_for_test();
+        assert!(!player.is_active());
+        assert!(player.active_view().is_none());
+        assert!((player.playback_speed() - 1.0).abs() < 0.01);
+
+        // Speed can be cycled even while idle and sticks across subsequent clips
+        player.cycle_speed();
+        assert!((player.playback_speed() - 1.5).abs() < 0.05);
+        player.cycle_speed();
+        assert!((player.playback_speed() - 2.0).abs() < 0.05);
+
+        // Start clip A -> inherits sticky 2.0x speed
+        player
+            .play_or_toggle("clip_a".to_string(), vec![1, 2, 3], 4_000)
+            .unwrap();
+        assert!(player.is_active());
+        let view_a = player.active_view().expect("clip_a active");
+        assert_eq!(view_a.audio_id, "clip_a");
+        assert!((view_a.speed - 2.0).abs() < 0.05);
+
+        // Starting clip B enforces strict single-player lockout and keeps sticky 2.0x speed
+        player
+            .play_or_toggle("clip_b".to_string(), vec![4, 5, 6], 6_000)
+            .unwrap();
+        let view_b = player.active_view().expect("clip_b active");
+        assert_eq!(view_b.audio_id, "clip_b");
+        assert!(view_b.playing);
+        assert!((view_b.speed - 2.0).abs() < 0.05);
+
+        // Speed cycles live mid-playback 2x -> 1x -> 1.5x
+        player.cycle_speed();
+        assert!((player.playback_speed() - 1.0).abs() < 0.05);
+        assert!((player.active_view().unwrap().speed - 1.0).abs() < 0.05);
+        player.cycle_speed();
+        assert!((player.playback_speed() - 1.5).abs() < 0.05);
+        assert!((player.active_view().unwrap().speed - 1.5).abs() < 0.05);
+
+        // Seek to 50% (3_000 ms) preserves sticky speed
+        player
+            .seek_fraction("clip_b".to_string(), None, 6_000, 0.5)
+            .unwrap();
+        let after_seek = player.active_view().unwrap();
+        assert_eq!(after_seek.position_ms, 3_000);
+        assert!((after_seek.progress - 0.5).abs() < 0.02);
+        assert!((after_seek.speed - 1.5).abs() < 0.05);
+
+        // Advancing past EOF stops cleanly without auto-advancing, keeping sticky speed
+        player.advance_for_test(std::time::Duration::from_millis(4_000));
+        assert!(!player.is_active());
+        assert!(player.active_view().is_none());
+        assert!((player.playback_speed() - 1.5).abs() < 0.05);
+
+        // Seeking into unloaded clip C inherits sticky 1.5x speed
+        player
+            .seek_fraction("clip_c".to_string(), Some(vec![7, 8, 9]), 2_000, 0.25)
+            .unwrap();
+        let view_c = player.active_view().expect("clip_c active");
+        assert_eq!(view_c.audio_id, "clip_c");
+        assert_eq!(view_c.position_ms, 500);
+        assert!((view_c.speed - 1.5).abs() < 0.05);
+
+        // Explicit stop preserves sticky speed
+        player.stop();
+        assert!(!player.is_active());
+        assert!(player.active_view().is_none());
+        assert!((player.playback_speed() - 1.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn doc_anchor_jump_finds_offset_through_modal_opaque_and_scrollable() {
+        use iced::advanced::layout::Limits;
+        use iced::advanced::widget::tree::Tree;
+        use iced::Size;
+
+        let scroll_id = DocScope::Reader.scrollable_id();
+        let target_id = md_anchor_container_id(DocScope::Reader, "doc_anchor_test", 7);
+
+        let el: iced::advanced::graphics::core::Element<'_, Message, Theme, ()> = stack![
+            Space::new(400.0, 300.0),
+            opaque(
+                scrollable(
+                    self::column![
+                        Space::new(300.0, 600.0),
+                        container(Space::new(300.0, 40.0)).id(target_id.clone()),
+                        Space::new(300.0, 400.0),
+                    ]
+                    .width(Length::Fill),
+                )
+                .id(scroll_id.clone())
+                .height(Length::Fixed(300.0)),
+            ),
+        ]
+        .into();
+
+        let mut tree = Tree::new(&el);
+        let limits = Limits::new(Size::ZERO, Size::new(400.0, 300.0));
+        let layout_node = el.as_widget().layout(&mut tree, &(), &limits);
+
+        let mut op = FindDocAnchorOffset::new(scroll_id.clone().into(), target_id.into());
+        el.as_widget().operate(
+            &mut tree,
+            iced::advanced::Layout::new(&layout_node),
+            &(),
+            &mut operation::black_box(&mut op),
+        );
+
+        let offset_y = match op.finish() {
+            operation::Outcome::Some(Some(y)) => y,
+            other => panic!("expected Some(Some(y)) anchor offset, got {:?}", other),
+        };
+        assert!(
+            (offset_y - 592.0).abs() < 1.0,
+            "expected anchor offset ~592.0 (600 - 8 margin), got {offset_y}"
+        );
+
+        let mut scroll_op = operation::scrollable::scroll_to::<()>(
+            scroll_id.into(),
+            scrollable::AbsoluteOffset { x: 0.0, y: offset_y },
+        );
+        el.as_widget().operate(
+            &mut tree,
+            iced::advanced::Layout::new(&layout_node),
+            &(),
+            &mut operation::black_box(&mut scroll_op),
+        );
+
+        // Exercise JumpToDocAnchor in SubverseDesktop::update for found & missing anchors
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_anchor_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let _task_found = app.update(Message::UiTreeAction(UiAction::JumpToDocAnchor {
+                scope: DocScope::Reader,
+                doc_id: "doc_anchor_test".to_string(),
+                anchor: "org74a729c".to_string(),
+                target_block_idx: Some(7),
+            }));
+            assert_eq!(app.status_note, None);
+
+            let _task_missing = app.update(Message::UiTreeAction(UiAction::JumpToDocAnchor {
+                scope: DocScope::Reader,
+                doc_id: "doc_anchor_test".to_string(),
+                anchor: "missing-sec".to_string(),
+                target_block_idx: None,
+            }));
+            assert!(app
+                .status_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("missing-sec"));
+        });
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn desktop_document_composer_reader_voice_note_stack_and_responds_to_flow() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_rich_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+
+            // 1. Open Document Composer, test live Split Preview & save Document -> Stack (ToS)
+            let _ = app.update(Message::OpenDocComposer);
+            assert!(app.doc_composer.is_some());
+            let _ = app.update(Message::DocComposerTitleChanged("Field Notes".to_string()));
+            let _ = app.update(Message::DocComposerInsertSnippet(
+                "# Field Notes\n\nCopy link [Site](https://example.org) and ![Track](https://evil.example/a.png)"
+                    .to_string(),
+            ));
+            let _ = app.view();
+
+            let _ = app.update(Message::SaveDocumentToStack);
+            assert!(app.doc_composer.is_none());
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.stack.len(), 1);
+            assert_eq!(app.stack[0].type_name, "Document");
+
+            // 2. Create "My Blog" stream + view-stream weave, drop Document into it, toggle Full Posts
+            let _ = app.update(Message::RunWord(
+                r#""My Blog" new-stream 👥 view-stream"#.to_string(),
+            ));
+            assert_eq!(app.last_error, None);
+            let _ = app.update(Message::DropStackSlot(0));
+            assert_eq!(app.stack.len(), 2);
+            let _ = app.update(Message::MoveStackSlot { from: 1, to: 0 });
+            let _ = app.update(Message::PutTosInto(1));
+            assert_eq!(app.last_error, None);
+
+            let blog_wid = app
+                .weaves
+                .iter()
+                .find(|w| w.title == "My Blog")
+                .expect("My Blog weave")
+                .weave_id
+                .clone();
+            for _ in 0..30 {
+                if !app.node.weave_items(blog_wid.clone()).is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            }
+            let _ = app.update(Message::SelectWeave(blog_wid.clone()));
+            assert_eq!(app.weave_items.len(), 1);
+            let _ = app.view();
+
+            let _ = app.update(Message::ToggleWeaveDocExpand(blog_wid.clone()));
+            assert!(app.expanded_doc_weaves.contains(&blog_wid));
+            let _ = app.view();
+
+            // 3. Open Document Reader modal & test copy-only external link action
+            let doc_root = &app.weave_items[0].content.nodes[app.weave_items[0].content.root as usize];
+            let (doc_id, doc_handle) = match &doc_root.kind {
+                UiKind::Document { doc_id, .. } => (doc_id.clone(), doc_root.item_handle.clone()),
+                other => panic!("expected Document in blog weave, got {other:?}"),
+            };
+            let _ = app.update(Message::UiTreeAction(UiAction::OpenDocumentReader {
+                item_handle: doc_handle.clone(),
+                doc_id: doc_id.clone(),
+            }));
+            assert!(app.doc_reader.is_some());
+            let _ = app.view();
+
+            let _ = app.update(Message::UiTreeAction(UiAction::CopyExternalUrl(
+                "https://example.org".to_string(),
+            )));
+            assert!(app
+                .status_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("clipboard"));
+
+            // 4. Ingest synthetic voice note straight to ToS & send Stack #0 as response to Document
+            let pcm: Vec<i16> = (0..4_000)
+                .map(|i| ((i as f32 * 0.1).sin() * 8_000.0) as i16)
+                .collect();
+            assert!(app
+                .node
+                .ingest_voice_note_pcm("Reply Audio".to_string(), 16_000, pcm)
+                .ok);
+            app.refresh_stack_and_suggestions();
+            assert_eq!(app.stack[0].type_name, "Audio");
+
+            let _ = app.update(Message::UiTreeAction(UiAction::StartRespond {
+                item_handle: doc_handle.expect("doc handle"),
+                summary: "Field Notes".to_string(),
+            }));
+            assert!(app.response_draft.is_some());
+            let stream_idx = app
+                .response_draft
+                .as_ref()
+                .unwrap()
+                .targets
+                .iter()
+                .position(|t| t.kind == "stack_stream")
+                .expect("stack_stream response target");
+            let _ = app.update(Message::SelectResponseTarget(stream_idx));
+            let _ = app.view();
+            let _ = app.update(Message::SubmitStackTosResponse);
+            assert!(app.response_draft.is_none());
+            assert_eq!(app.last_error, None);
+
+            // 5. Open Relations modal and render cleanly
+            let _ = app.update(Message::UiTreeAction(UiAction::OpenRelationsModal {
+                target_id: doc_id,
+                target_title: "Field Notes".to_string(),
+            }));
+            assert!(app.relations_modal.is_some());
+            assert_eq!(app.relations_modal.as_ref().unwrap().view.responses.len(), 1);
+            let _ = app.view();
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn shared_stream_capability_renders_plus_stack_and_taps_to_stack() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_stream_tap_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+
+            let _ = app.update(Message::RunWord(r#""party" join-room"#.to_string()));
+            assert_eq!(app.last_error, None);
+            let _ = app.update(Message::DropStackSlot(0));
+            let _ = app.update(Message::RunWord(r#""Alice Blog" new-stream"#.to_string()));
+            assert_eq!(app.last_error, None);
+            let send_res = app.node.send_stack_slot_to_weave(0, "party".to_string());
+            assert!(
+                send_res.ok,
+                "send_stack_slot_to_weave failed: {:?}",
+                send_res.error_message
+            );
+            app.refresh_stack_and_suggestions();
+            assert!(app.stack.is_empty());
+
+            let mut cap_handle: Option<String> = None;
+            for _ in 0..30 {
+                let items = app.node.weave_items("party".to_string());
+                if let Some(last) = items.last() {
+                    let t = &last.content;
+                    if let UiKind::Message { content_node, .. } = &t.nodes[t.root as usize].kind {
+                        let inner = &t.nodes[*content_node as usize];
+                        if matches!(inner.kind, UiKind::StreamView { .. }) {
+                            cap_handle = inner.item_handle.clone();
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            }
+            let handle = cap_handle.expect("StreamView node must carry item_handle");
+            let _ = app.update(Message::SelectWeave("party".to_string()));
+            let _ = app.view();
+
+            let _ = app.update(Message::UiTreeAction(UiAction::TapHandle(handle)));
+            assert_eq!(app.stack.len(), 1);
+            assert_eq!(app.stack[0].type_name, "Stream");
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn dropped_ods_and_md_route_to_file_attachment_and_document() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_files_test_{ns}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let ods_path = tmp_dir.join("budget.ods");
+        std::fs::write(&ods_path, b"PK\x03\x04desktop-ods-test").unwrap();
+
+        let md_path = tmp_dir.join("notes.md");
+        std::fs::write(&md_path, b"# Notes Heading\n\nBody text.\n").unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+
+            let _ = app.update(Message::ImageFileDropped(ods_path.clone()));
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.stack.len(), 1);
+            assert_eq!(app.stack[0].type_name, "File");
+            let tree = app.inspected_tree.as_ref().expect("inspect budget.ods");
+            assert!(matches!(
+                tree.nodes[tree.root as usize].kind,
+                UiKind::FileAttachment {
+                    ref filename,
+                    open_blocked: false,
+                    ..
+                } if filename == "budget.ods"
+            ));
+            let _ = app.view();
+
+            let _ = app.update(Message::ImageFileDropped(md_path.clone()));
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.stack.len(), 2);
+            assert_eq!(app.stack[0].type_name, "Document");
+            let doc_tree = app.inspected_tree.as_ref().expect("inspect notes.md");
+            assert!(matches!(
+                doc_tree.nodes[doc_tree.root as usize].kind,
+                UiKind::Document { ref title, .. } if title == "Notes Heading"
+            ));
+            let _ = app.view();
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn starter_weaves_and_lifecycle_ui_flow() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_lifecycle_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+
+            assert!(app.weaves.is_empty());
+            assert!(!app.starter_weaves.is_empty());
+            assert!(!app.show_starter_weaves);
+
+            // Toggle Starter Weaves catalog open and install Blog Posts.
+            let _ = app.update(Message::ToggleStarterWeaves);
+            assert!(app.show_starter_weaves);
+            let _ = app.view();
+
+            let _ = app.update(Message::EnableBatteryWeave("blog_posts".to_string()));
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.active_weave_id.as_deref(), Some("battery_blog_posts"));
+            let w = app
+                .weaves
+                .iter()
+                .find(|w| w.weave_id == "battery_blog_posts")
+                .expect("battery_blog_posts added");
+            assert!(w.is_running);
+            assert!(w.is_deletable);
+            assert!(!w.is_hidden);
+            assert!(app
+                .starter_weaves
+                .iter()
+                .any(|s| s.battery_id == "blog_posts" && s.installed));
+            let _ = app.view();
+
+            // Hide weave: moves to hidden section while keeping it running.
+            let _ = app.update(Message::SetWeaveHidden(
+                "battery_blog_posts".to_string(),
+                true,
+            ));
+            assert_eq!(app.last_error, None);
+            let w_hidden = app
+                .weaves
+                .iter()
+                .find(|w| w.weave_id == "battery_blog_posts")
+                .unwrap();
+            assert!(w_hidden.is_hidden);
+            assert!(w_hidden.is_running);
+            let _ = app.update(Message::ToggleHiddenWeaves);
+            assert!(app.show_hidden_weaves);
+            let _ = app.view();
+
+            let _ = app.update(Message::SetWeaveHidden(
+                "battery_blog_posts".to_string(),
+                false,
+            ));
+            assert!(!app
+                .weaves
+                .iter()
+                .find(|w| w.weave_id == "battery_blog_posts")
+                .unwrap()
+                .is_hidden);
+
+            // Halt via REPL `weave-task halt` -> `!is_running`, then restart via UI `ResumeWeave`.
+            let _ = app.update(Message::RunWord(
+                r#""battery_blog_posts" weave-task halt"#.to_string(),
+            ));
+            assert_eq!(app.last_error, None);
+            let _ = app.update(Message::DropStackSlot(0));
+            assert!(!app
+                .weaves
+                .iter()
+                .find(|w| w.weave_id == "battery_blog_posts")
+                .unwrap()
+                .is_running);
+            let _ = app.view();
+
+            let _ = app.update(Message::ResumeWeave("battery_blog_posts".to_string()));
+            assert_eq!(app.last_error, None);
+            assert!(
+                app.weaves
+                    .iter()
+                    .find(|w| w.weave_id == "battery_blog_posts")
+                    .unwrap()
+                    .is_running
+            );
+
+            // Two-step Delete confirmation: request -> cancel preserves; request -> confirm deletes.
+            let _ = app.update(Message::RequestDeleteWeave("battery_blog_posts".to_string()));
+            assert_eq!(
+                app.confirm_delete_weave.as_deref(),
+                Some("battery_blog_posts")
+            );
+            let _ = app.view();
+            let _ = app.update(Message::CancelDeleteWeave);
+            assert_eq!(app.confirm_delete_weave, None);
+            assert!(app
+                .weaves
+                .iter()
+                .any(|w| w.weave_id == "battery_blog_posts"));
+
+            let _ = app.update(Message::RequestDeleteWeave("battery_blog_posts".to_string()));
+            let _ = app.update(Message::ConfirmDeleteWeave("battery_blog_posts".to_string()));
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.confirm_delete_weave, None);
+            assert_eq!(app.active_weave_id, None);
+            assert!(!app
+                .weaves
+                .iter()
+                .any(|w| w.weave_id == "battery_blog_posts"));
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn id_badge_click_long_press_cancel_and_right_click_behave_cleanly() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_id_badge_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let sample_id = "sv_root_k9XmP2qR7vL4nW8yB3jT6cF1dH5zA0eN".to_string();
+
+            // 1. Short click copies without opening peek modal
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressStart {
+                label: "Subverse Root ID".to_string(),
+                raw_id: sample_id.clone(),
+                show_portrait: true,
+            }));
+            assert!(app.active_id_press.is_some());
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressRelease));
+            assert!(app.active_id_press.is_none());
+            assert_eq!(app.peek_id, None);
+            assert_eq!(
+                app.status_note.as_deref(),
+                Some("✓ Copied Subverse Root ID")
+            );
+            assert_eq!(
+                app.copy_toast.as_ref().map(|(_, s)| s.as_str()),
+                Some("✓ Copied Subverse Root ID")
+            );
+            let _ = app.view();
+
+            let toast_seq = app.copy_toast.as_ref().unwrap().0;
+            let _ = app.update(Message::ClearCopyToast(toast_seq));
+            assert_eq!(app.copy_toast, None);
+
+            // 2. Long press opens peek modal, subsequent PressRelease does not dismiss or overwrite
+            app.status_note = None;
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressStart {
+                label: "Subverse Root ID".to_string(),
+                raw_id: sample_id.clone(),
+                show_portrait: true,
+            }));
+            let press_seq = app.id_press_seq;
+            let _ = app.update(Message::IdBadgeLongPressFired(press_seq));
+            assert!(app.active_id_press.is_none());
+            assert_eq!(
+                app.peek_id,
+                Some(PeekIdState {
+                    label: "Subverse Root ID".to_string(),
+                    raw_id: sample_id.clone(),
+                    show_portrait: true,
+                })
+            );
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressRelease));
+            assert!(app.peek_id.is_some());
+            assert_eq!(app.status_note, None);
+            let _ = app.view();
+
+            // Copy from peek modal and close via Esc (CloseLightbox)
+            let _ = app.update(Message::CopyPeekId);
+            assert_eq!(
+                app.status_note.as_deref(),
+                Some("✓ Copied Subverse Root ID")
+            );
+            let _ = app.update(Message::CloseLightbox);
+            assert_eq!(app.peek_id, None);
+
+            // 3. Drag-off cancel suppresses both copy and long press
+            app.status_note = None;
+            app.copy_toast = None;
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressStart {
+                label: "Stream ID".to_string(),
+                raw_id: "stream_abc123".to_string(),
+                show_portrait: false,
+            }));
+            let canceled_seq = app.id_press_seq;
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::PressCancel));
+            assert!(app.active_id_press.is_none());
+            let _ = app.update(Message::IdBadgeLongPressFired(canceled_seq));
+            assert_eq!(app.peek_id, None);
+            assert_eq!(app.status_note, None);
+
+            // 4. Right-click opens peek modal immediately and ClosePeekId dismisses it
+            let _ = app.update(Message::IdBadge(visual_hash::IdBadgeAction::RightClick {
+                label: "Local PeerId".to_string(),
+                raw_id: "12D3KooWR8qM4nP7xT2vL".to_string(),
+                show_portrait: false,
+            }));
+            assert_eq!(
+                app.peek_id,
+                Some(PeekIdState {
+                    label: "Local PeerId".to_string(),
+                    raw_id: "12D3KooWR8qM4nP7xT2vL".to_string(),
+                    show_portrait: false,
+                })
+            );
+            let _ = app.view();
+            let _ = app.update(Message::ClosePeekId);
+            assert_eq!(app.peek_id, None);
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn broker_intro_modal_and_clickable_notification_flow() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_broker_ui_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let _ = app.update(Message::RunWord(r#""room1" join-room"#.to_string()));
+            let room_wid = app
+                .weaves
+                .iter()
+                .find(|w| w.title == "room1" || w.weave_id.contains("room1"))
+                .map(|w| w.weave_id.clone())
+                .unwrap_or_else(|| "room1".to_string());
+
+            // 1. OpenBrokerIntroModal with preselect sets party_a_address cleanly and clears party_b if same
+            let _ = app.update(Message::OpenBrokerIntroModal(Some("addr_alice".to_string())));
+            assert!(app.onboarding.broker_intro.open);
+            assert_eq!(
+                app.onboarding.broker_intro.party_a_address.as_deref(),
+                Some("addr_alice")
+            );
+            let _ = app.update(Message::Onboarding(OnboardingAction::BrokerSelectPartyB(
+                "addr_bob".to_string(),
+            )));
+            assert_eq!(
+                app.onboarding.broker_intro.party_b_address.as_deref(),
+                Some("addr_bob")
+            );
+            let _ = app.update(Message::Onboarding(OnboardingAction::BrokerSelectPartyA(
+                "addr_bob".to_string(),
+            )));
+            assert_eq!(
+                app.onboarding.broker_intro.party_a_address.as_deref(),
+                Some("addr_bob")
+            );
+            assert_eq!(app.onboarding.broker_intro.party_b_address, None);
+            let _ = app.view();
+            let _ = app.update(Message::Onboarding(OnboardingAction::CloseBrokerIntroModal));
+            assert!(!app.onboarding.broker_intro.open);
+
+            // 2. NodeEvent::Notify sets active_notification and OpenNotificationWeave selects + clears
+            let _ = app.update(Message::NodeEvent(NodeEvent::Notify {
+                notification: NotificationPayload {
+                    weave_id: room_wid.clone(),
+                    weave_title: "room1".to_string(),
+                    avatar_glyph: "💬".to_string(),
+                    category: subverse_core::WeaveCategory::Group,
+                    sender_name: Some("Alice".to_string()),
+                    title: "Alice".to_string(),
+                    body: "🔗 Alice wants to introduce you to Carol".to_string(),
+                    urgent: false,
+                    timestamp_ms: 1,
+                },
+            }));
+            assert!(app.active_notification.is_some());
+            let _ = app.view();
+            let _ = app.update(Message::OpenNotificationWeave(room_wid.clone()));
+            assert_eq!(app.active_weave_id.as_deref(), Some(room_wid.as_str()));
+            assert!(app.active_notification.is_none());
+
+            // 3. DismissNotification clears active_notification without navigating
+            let _ = app.update(Message::FocusWorkbench);
+            let _ = app.update(Message::NodeEvent(NodeEvent::Notify {
+                notification: NotificationPayload {
+                    weave_id: room_wid.clone(),
+                    weave_title: "room1".to_string(),
+                    avatar_glyph: "💬".to_string(),
+                    category: subverse_core::WeaveCategory::Group,
+                    sender_name: None,
+                    title: "Notice".to_string(),
+                    body: "Hello".to_string(),
+                    urgent: false,
+                    timestamp_ms: 2,
+                },
+            }));
+            assert!(app.active_notification.is_some());
+            let _ = app.update(Message::DismissNotification);
+            assert!(app.active_notification.is_none());
+
+            // 4. UiAction::OpenWeave navigates to target weave
+            let _ = app.update(Message::UiTreeAction(UiAction::OpenWeave(room_wid.clone())));
+            assert_eq!(app.active_weave_id.as_deref(), Some(room_wid.as_str()));
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn multi_persona_desktop_switcher_write_lock_and_global_stack() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_personas_ui_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let primary_root = app.active_persona.root_address.clone();
+
+            // 1. Push global item on ToS and create Primary-owned room weave
+            let _ = app.update(Message::RunWord(r#""global_item""#.to_string()));
+            assert_eq!(app.stack.len(), 1);
+            let _ = app.update(Message::RunWord(r#""room_alpha" join-room 🗑️"#.to_string()));
+            let room_wid = app
+                .weaves
+                .iter()
+                .find(|w| w.title == "room_alpha" || w.weave_id.contains("room_alpha"))
+                .expect("room_alpha weave")
+                .weave_id
+                .clone();
+            let _ = app.update(Message::SelectWeave(room_wid.clone()));
+            assert_eq!(app.active_weave_id.as_deref(), Some(room_wid.as_str()));
+            assert!(
+                app.active_weave_persona_status
+                    .as_ref()
+                    .is_some_and(|s| s.writable_by_active),
+                "Primary-owned room_alpha should be writable initially"
+            );
+
+            // 2. Create named persona "Work" via drawer UI messages while preserving Single Global Stack
+            let _ = app.update(Message::ToggleDrawer(TopDrawer::Identity));
+            assert_eq!(app.open_drawer, Some(TopDrawer::Identity));
+            let _ = app.update(Message::ToggleNewPersonaForm);
+            let _ = app.update(Message::NewPersonaGlyphChanged("💼".to_string()));
+            let _ = app.update(Message::NewPersonaNameChanged("Work".to_string()));
+            let _ = app.update(Message::CreateNamedPersonaSubmit);
+            assert_eq!(app.active_persona.display_name, "Work");
+            assert!(
+                !app.stack.is_empty() && app.stack[0].summary.contains("global_item"),
+                "Single Global Stack must be preserved when minting/switching personas"
+            );
+
+            // 3. room_alpha remains selected cleanly, but is read-only locked while acting as "Work"
+            assert_eq!(app.active_weave_id.as_deref(), Some(room_wid.as_str()));
+            assert!(
+                app.active_weave_persona_status
+                    .as_ref()
+                    .is_some_and(|s| !s.writable_by_active),
+                "Primary-owned room_alpha must become read-only while manually acting as Work"
+            );
+            let _ = app.view();
+
+            let before_count = app.weave_items.len();
+            let _ = app.update(Message::InputDraftChanged("blocked draft".to_string()));
+            let _ = app.update(Message::SendToWeave);
+            assert!(
+                app.last_error.as_ref().is_some_and(|e| e.contains("Read-only")),
+                "SendToWeave while acting as non-owner should set clear Read-only error, got {:?}",
+                app.last_error
+            );
+            assert_eq!(app.weave_items.len(), before_count);
+
+            // 4. Selecting room_alpha again auto-switches Acting-As back to Primary & restores writes
+            let _ = app.update(Message::SelectWeave(room_wid.clone()));
+            assert_eq!(app.active_persona.root_address, primary_root);
+            assert!(
+                app.active_weave_persona_status
+                    .as_ref()
+                    .is_some_and(|s| s.writable_by_active)
+            );
+            assert!(
+                !app.stack.is_empty() && app.stack[0].summary.contains("global_item"),
+                "Global Stack must still remain intact after weave auto-switch"
+            );
+
+            // 5. Lazy anonymous persona minting & QR Introduce modal picker
+            let _ = app.update(Message::CreateAnonymousPersona);
+            assert!(app.active_persona.is_anonymous);
+            assert!(!app.active_persona.root_published);
+            let _ = app.update(Message::OpenIntroduceModal);
+            assert!(app.onboarding.qr_modal_open);
+            let _ = app.update(Message::Onboarding(OnboardingAction::QrSelectFreshAnon));
+            let _ = app.view();
+            let _ = app.update(Message::Onboarding(OnboardingAction::CloseQrModal));
+            assert!(!app.onboarding.qr_modal_open);
+
+            // Render manual switch chip path back to Primary
+            let _ = app.update(Message::SwitchActivePersona(primary_root.clone()));
+            assert_eq!(app.active_persona.root_address, primary_root);
+            let _ = app.view();
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
