@@ -1,0 +1,118 @@
+# `subverse` Architecture & Codebase Map
+
+> **Keep this file concise (~150–200 lines) and up to date.** Whenever you add, split, rename, or move modules, or change cross-platform wiring, update the relevant entry here so future sessions can jump straight to the right file without grepping.
+
+## Repository Layout
+
+| Directory | Role |
+|---|---|
+| `subverse_core/` | Shared Rust core library (kcats VM, crypto/identities, P2P streams, weaves, UI model, UniFFI boundary) |
+| `desktop/` | Native desktop GUI built with `iced` (links `subverse_core` directly) |
+| `android/` | Android Jetpack Compose app (talks to `subverse_core` via UniFFI Kotlin bindings) |
+| `headless/` | CLI/headless node binary for automation, relays, and scripted peers |
+| `connectors/` | External knowledge connectors (`wikipedia.rs`, `wikidata.rs`, `gutenberg.rs`, `connectors.kcats`) |
+| `scripts/` | Dev/build helpers (`run_desktop.sh`, `run_relay_hub.sh`, `sync_android.sh`) |
+| `.cargo/config.toml` | Shared Rust build config (`sccache` wrapper + bundled `lld` linker) |
+
+---
+
+## `subverse_core/src/` Module Map
+
+| File | Responsibility |
+|---|---|
+| `lib.rs` | Crate root, `uniffi::setup_scaffolding!()`, `PlatformHost` trait, `SubverseNode` struct, core session/weave/persona state types (`SessionInner`, `WeaveInstance`, `HeadlessNodeConfig`), `TOKIO_RT` & `block_on_tokio` |
+| `node_api.rs` | **`#[uniffi::export] impl SubverseNode`** — the entire FFI public API surface (keep signatures ABI-stable!) |
+| `node_internal.rs` | Non-UniFFI `impl SubverseNode` methods (`init_internal`, persona/workspace helpers, `Drop`) |
+| `keys.rs` | `StreamReadCap`, `StreamWriteCap`, `NodeKeys`, HKDF/DM-slot derivation, `delegate-chain` bundles, drawer provisioning & root identity hydration |
+| `seed.rs` | BIP-39 mnemonic generation/recovery, `PersistedDrawerStateV1`, deterministic master-seed derivation |
+| `weaves.rs` | Workspace weave, custom weave spec parsing & launching, `apply_persisted_weave_item`, starter batteries, pause/resume/hide/delete, peer/group weave creation |
+| `weave_pumps.rs` | Outbound item append, receiver draining, weave input watchers, local input pumps, display pump, preview summaries |
+| `vault_sync.rs` | Vault stream/device/persona item builders & parsers, contacts/settings reconciliation, intro & identity-link gating, `hydrate_weave_inputs_sync` |
+| `mesh_watchers.rs` | DHT slot helpers, own/sibling/public profile watchers, device manifest sync, DM slot announce/poll, system & role stream watchers, relay dialer, background mesh worker |
+| `pairing_qr.rs` | Multi-device pairing offer/grant payloads & watcher, onboarding status snapshot, QR presenter/scanner handshakes, trusted intro commit & auto-intros |
+| `intro.rs` | Introduction / brokered-introduction protocol primitives & payload codecs |
+| `axioms.rs` | All `subverse` `kcats` builtins (`axiom_*`), `SUBVERSE_AXIOMS` table, persona & intro-party resolvers |
+| `blobs.rs` | Blob/image/audio/file stream builders, attachment filename/MIME/open-safety checks, recursive stream sync, read/write cap store registration |
+| `relations.rs` | Author identity name lookup, relation counts, item refs, reply/citation edge extraction & queries |
+| `notifications.rs` | `install_subverse_module`, sandbox revoked-word lists, notify policy prefs & predicate evaluation |
+| `ui_model.rs` | Platform-neutral `UiNode` / `UiAction` / snapshot types exported over UniFFI to Desktop & Android |
+| `mapper.rs` | Maps `kcats` `Item`s and weave records into `UiNode` trees (`ui_model.rs`) |
+| `markdown_doc.rs` | Markdown document parsing, anchor extraction, and `UiNode` rendering |
+| `word_help.rs` | `kcats` word completion, dictionary docs, and contextual stack suggestions |
+| `audio.rs` | Audio waveform/metadata helpers |
+| `vcard.rs` | vCard import/export helpers |
+| `visual_hash.rs` | Deterministic visual-hash / avatar generation for IDs and roots |
+| `*.kcats` | Embedded scripts: `subverse.kcats`, `batteries.kcats`, `chat_weaver.kcats`, `notify.kcats` |
+| `tests.rs` | Unit & P2P integration tests (`#[cfg(test)] mod tests`) |
+
+---
+
+## `desktop/src/` Module Map
+
+| File | Responsibility |
+|---|---|
+| `main.rs` | Entry point (`main()`), `SubverseDesktop` state struct, `Message` enum, `boot()` |
+| `update.rs` | `SubverseDesktop::update`, `subscription`, event handling, and state mutation helpers |
+| `views_chrome.rs` | Top-level `view()`, top bar, collapsible top drawers (settings/contacts/identities/etc.), left sidebar |
+| `views_workspace.rs` | Stack inspector canvas, active weave + inspector view, kcats workbench/REPL |
+| `views_modals.rs` | Doc composer, doc reader, relations, and response modals + `modal_backdrop` |
+| `ui_tree.rs` | Renders `subverse_core::ui_model::UiNode` trees into `iced` widgets |
+| `tooltips.rs` | Word chips, rich completion tooltips, drag-drop checks, `FindDocAnchorOffset` |
+| `file_io.rs` | Image/file ingestion from disk, save-file chooser, external viewer spawning |
+| `onboarding.rs` | Onboarding / restore / pairing screens |
+| `platform.rs` | Desktop `PlatformHost` implementation & data-dir resolution |
+| `audio_io.rs` | Desktop audio recording & playback |
+| `theme.rs` | Light/dark `Palette`, card/chip styles, `KcatsEmojiHighlighter`, emoji font setup |
+| `visual_hash.rs` | `iced` canvas renderer for `subverse_core::visual_hash` |
+| `tests.rs` | Desktop UI & helper unit tests |
+
+---
+
+## `android/` Key Files
+
+Root package: `android/app/src/main/java/org/skyrod/subverse/`
+
+| File | Responsibility |
+|---|---|
+| `ffi/subverse_core.kt` | **Generated** UniFFI Kotlin bindings (regenerate via `scripts/sync_android.sh`, never hand-edit) |
+| `MainActivity.kt` | Top-level Compose scaffold, navigation, modals, event wiring |
+| `SubverseRuntime.kt` | Singleton lifecycle wrapper around `SubverseNode` |
+| `AndroidPlatformHost.kt` | Android implementation of `PlatformHost` (network/power/multicast/prefs) |
+| `SubverseMeshService.kt` / `SubverseSyncJobService.kt` / `SubverseBootReceiver.kt` | Background mesh foreground service & periodic sync |
+| `SubverseNotifications.kt` | Android notification channels & delivery |
+| `audio/AndroidAudioController.kt` | Android audio record/play |
+| `ui/UiNodeRenderer.kt` | Renders `UiNode` trees in Jetpack Compose |
+| `ui/WorkbenchComponents.kt` | Compose kcats workbench, stack pills, completions |
+| `ui/RichViewerComponents.kt` | Rich media / document / file attachment viewers |
+| `ui/OnboardingAndIntroSheets.kt` | Onboarding, QR pairing, and brokered-intro sheets |
+| `ui/VisualHashBadge.kt` | Compose visual-hash avatar badge |
+
+---
+
+## Cross-Cutting Checklists
+
+### Adding a UI / State Feature Across Core + Desktop + Android
+1. **Core data & logic**: Implement in the relevant `subverse_core/src/` domain module (`weaves.rs`, `vault_sync.rs`, `pairing_qr.rs`, etc.).
+2. **UI model (if rendered in trees)**: Add/update `UiNode` or snapshot structs in `subverse_core/src/ui_model.rs` and mapping in `subverse_core/src/mapper.rs`.
+3. **FFI surface (only if explicitly requested)**: Add/update exported methods in `subverse_core/src/node_api.rs`, then regenerate Kotlin bindings with `scripts/sync_android.sh`.
+4. **Desktop**: Wire `Message` in `desktop/src/main.rs`, handler in `desktop/src/update.rs`, UI in `views_chrome.rs` / `views_workspace.rs` / `views_modals.rs` (or `ui_tree.rs` for `UiNode`s).
+5. **Android**: Wire state/actions in `MainActivity.kt` and Compose UI in `ui/UiNodeRenderer.kt`, `ui/OnboardingAndIntroSheets.kt`, `ui/RichViewerComponents.kt`, or `ui/WorkbenchComponents.kt`.
+
+### Adding a `kcats` Axiom
+1. Implement `axiom_<name>` and register it in `SUBVERSE_AXIOMS` in `subverse_core/src/axioms.rs`.
+2. Expose or wrap it in `subverse_core/src/subverse.kcats` if it needs a user-facing word/alias.
+3. Add completion/help metadata in `subverse_core/src/word_help.rs`.
+4. Add a unit test in `subverse_core/src/tests.rs`.
+
+---
+
+## Fast Verification Workflow
+
+Always prefix Rust commands with the local toolchain:
+```bash
+export RUSTUP_HOME="/home/v/.rustup" CARGO_HOME="/home/v/.cargo" PATH="/home/v/.cargo/bin:${PATH}"
+```
+- **Tight edit loop** (fast, no linking): `timeout 120s cargo check --tests` inside `subverse_core/` or `desktop/`.
+- **Targeted tests**: `timeout 120s cargo test --lib <filter> -- --test-threads=4` inside `subverse_core/`; `timeout 120s cargo test` inside `desktop/`.
+- **Android unit tests / compile**: `cd android && timeout 180s ./gradlew :app:testDebugUnitTest`.
+- **Shared build cache**: `.cargo/config.toml` enables `sccache` (`/home/v/.cargo/bin/sccache`) so new `git worktree`s reuse compiled dependencies automatically.
