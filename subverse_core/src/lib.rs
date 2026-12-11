@@ -591,6 +591,9 @@ struct SessionInner {
     auto_seed_batteries: bool,
     history: Vec<HistoryEntry>,
     handles: HashMap<String, Item>,
+    /// Ephemeral slot-based drilldown handles `(slot_index, drill_kcats)` — stores no `Item`/`Arc`
+    /// clones so RAII pipes (`Task`, `Handoff`, etc.) are never kept alive by UI inspection.
+    slot_drills: HashMap<String, (usize, String)>,
     citation_misses: HashSet<String>,
     next_handle_seq: u64,
     next_msg_seq: u64,

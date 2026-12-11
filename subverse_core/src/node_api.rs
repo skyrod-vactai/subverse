@@ -2041,6 +2041,7 @@ impl SubverseNode {
                         db_path,
                         nodes: Vec::new(),
                         handle_registry: handles,
+                        slot_drills: None,
                         next_handle_seq,
                         stack_items: &stack_snapshot,
                         handoff_labels,
@@ -2051,6 +2052,7 @@ impl SubverseNode {
                         relation_counts: &rel_counts,
                         shallow_drilldown: false,
                         is_tos_slot: false,
+                        inspected_slot_index: None,
                         subverse_ns: subverse_module_ns.as_deref(),
                     };
                     let rid = mapper::canonical_target_id_for_item(&it)
@@ -2427,6 +2429,7 @@ impl SubverseNode {
                     db_path,
                     nodes: Vec::new(),
                     handle_registry: handles,
+                    slot_drills: None,
                     next_handle_seq,
                     stack_items: &stack_snapshot,
                     handoff_labels,
@@ -2437,6 +2440,7 @@ impl SubverseNode {
                     relation_counts: &rel_counts,
                     shallow_drilldown: false,
                     is_tos_slot: false,
+                    inspected_slot_index: None,
                     subverse_ns: subverse_module_ns.as_deref(),
                 };
                 let tree = builder.build_tree(&rec.item, true);
@@ -2472,6 +2476,7 @@ impl SubverseNode {
         let target = stack_snapshot.get(index as usize)?.clone();
         let SessionInner {
             ref mut handles,
+            ref mut slot_drills,
             ref mut next_handle_seq,
             ref handoff_labels,
             ref intro_statuses,
@@ -2482,6 +2487,7 @@ impl SubverseNode {
             db_path: &self.db_path,
             nodes: Vec::new(),
             handle_registry: handles,
+            slot_drills: Some(slot_drills),
             next_handle_seq,
             stack_items: &stack_snapshot,
             handoff_labels,
@@ -2492,6 +2498,7 @@ impl SubverseNode {
             relation_counts: &rel_counts,
             shallow_drilldown: true,
             is_tos_slot: index == 0,
+            inspected_slot_index: Some(index as usize),
             subverse_ns: subverse_module_ns.as_deref(),
         };
         Some(builder.build_tree(&target, true))
@@ -2581,6 +2588,7 @@ impl SubverseNode {
             db_path: &self.db_path,
             nodes: Vec::new(),
             handle_registry: handles,
+            slot_drills: None,
             next_handle_seq,
             stack_items: &stack_snapshot,
             handoff_labels,
@@ -2591,6 +2599,7 @@ impl SubverseNode {
             relation_counts: &rel_counts,
             shallow_drilldown: false,
             is_tos_slot: false,
+            inspected_slot_index: None,
             subverse_ns: subverse_module_ns.as_deref(),
         };
         Some(builder.build_tree(&target, true))
@@ -2767,6 +2776,7 @@ impl SubverseNode {
             db_path: &self.db_path,
             nodes: Vec::new(),
             handle_registry: handles,
+            slot_drills: None,
             next_handle_seq,
             stack_items: &stack_snapshot,
             handoff_labels,
@@ -2777,6 +2787,7 @@ impl SubverseNode {
             relation_counts: &rel_counts,
             shallow_drilldown: false,
             is_tos_slot: false,
+            inspected_slot_index: None,
             subverse_ns: subverse_module_ns.as_deref(),
         };
         builder.build_tree(&draft_item, false)
@@ -3216,15 +3227,54 @@ impl SubverseNode {
 
     /// Pure `kcats` manual selection: tapping `+` on an item pushes that single `Item` solo onto `ToS`.
     pub fn tap_item_handle(&self, handle: String) {
+        let slot_drill_job = {
+            let mut guard = self.inner.lock().unwrap();
+            if let Some(item) = guard.handles.get(&handle).cloned() {
+                guard.env.stack.push_front(item);
+                guard.history.push(HistoryEntry {
+                    action_label: "Pushed item onto ToS".to_string(),
+                    kcats_source: handle,
+                });
+                let depth = guard.env.stack.len() as u32;
+                drop(guard);
+                self.host.on_event(NodeEvent::StackChanged { depth });
+                return;
+            }
+            if let Some((slot_idx, drill_expr)) = guard.slot_drills.get(&handle).cloned() {
+                let slot_item = guard.env.stack.get(slot_idx).cloned();
+                let dict = guard.env.dictionary.clone();
+                slot_item.map(|it| (slot_idx, drill_expr, it, dict))
+            } else {
+                None
+            }
+        };
+
+        let Some((slot_idx, drill_expr, slot_item, dict)) = slot_drill_job else {
+            return;
+        };
+
+        let mut temp_env = Environment::default();
+        temp_env.dictionary = dict;
+        temp_env.stack.push_front(slot_item);
+        if serialize::parse_input(&mut temp_env, drill_expr.clone()).is_err() {
+            return;
+        }
+        temp_env = eval_with_scoped_db(&self.db_path, temp_env);
+        let extracted = if temp_env.stack.len() >= 2 {
+            temp_env.stack.front().cloned()
+        } else {
+            None
+        };
+        let Some(item) = extracted.filter(|it| !matches!(it, Item::Error(_))) else {
+            return;
+        };
+
         let depth = {
             let mut guard = self.inner.lock().unwrap();
-            let Some(item) = guard.handles.get(&handle).cloned() else {
-                return;
-            };
             guard.env.stack.push_front(item);
             guard.history.push(HistoryEntry {
-                action_label: "Pushed item onto ToS".to_string(),
-                kcats_source: handle,
+                action_label: format!("Drilled slot #{slot_idx}"),
+                kcats_source: drill_expr,
             });
             guard.env.stack.len() as u32
         };

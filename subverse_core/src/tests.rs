@@ -4530,6 +4530,7 @@ END:VCARD\r\n";
                 db_path: &db_bob,
                 nodes: Vec::new(),
                 handle_registry: handles,
+                slot_drills: None,
                 next_handle_seq,
                 stack_items: &[],
                 handoff_labels,
@@ -4540,6 +4541,7 @@ END:VCARD\r\n";
                 relation_counts: &HashMap::new(),
                 shallow_drilldown: false,
                 is_tos_slot: false,
+                inspected_slot_index: None,
                 subverse_ns: None,
             };
             builder.build_tree(&legacy_leaked_msg, false)
@@ -5797,6 +5799,80 @@ END:VCARD\r\n";
             &err_tree.nodes[err_tree.root as usize].kind,
             UiKind::KeyValueCard { type_label, is_error: true, .. } if type_label == "Error"
         ));
+    }
+
+    #[test]
+    fn node_assoc_non_tos_drilldown_and_clickable_pipe_views() {
+        let node = boot_ide_test_node("node_drill_pipes");
+
+        // 1. Put `node` assoc on ToS (#0) and drill into `personas` via ToS drill_kcats.
+        assert!(node.eval_kcats("workspace".to_string(), "node".to_string()).ok);
+        let node_tree = node.inspect_slot(0).expect("inspect node on ToS");
+        let personas_expr = match &node_tree.nodes[node_tree.root as usize].kind {
+            UiKind::KeyValueCard { rows, .. } => {
+                let r = rows.iter().find(|r| r.key == "personas").expect("personas row");
+                match &node_tree.nodes[r.value_node as usize].kind {
+                    UiKind::DrilldownRef { drill_kcats, .. } => drill_kcats.clone().unwrap(),
+                    other => panic!("expected DrilldownRef for personas, got {other:?}"),
+                }
+            }
+            other => panic!("expected KeyValueCard for node, got {other:?}"),
+        };
+        assert!(node.eval_kcats("workspace".to_string(), personas_expr).ok);
+        assert_eq!(node.stack_strip().len(), 2);
+
+        // 2. Go back to the original `node` assoc (now at slot #1) and click `streams`.
+        let node_slot1 = node.inspect_slot(1).expect("inspect node on slot 1");
+        let streams_handle = match &node_slot1.nodes[node_slot1.root as usize].kind {
+            UiKind::KeyValueCard { rows, .. } => {
+                let r = rows.iter().find(|r| r.key == "streams").expect("streams row");
+                let vnode = &node_slot1.nodes[r.value_node as usize];
+                match &vnode.kind {
+                    UiKind::DrilldownRef { drill_kcats, .. } => {
+                        assert_eq!(*drill_kcats, None, "non-ToS slot must use handle drill");
+                    }
+                    other => panic!("expected DrilldownRef for streams, got {other:?}"),
+                }
+                vnode
+                    .item_handle
+                    .clone()
+                    .expect("streams on slot #1 must have a slot-drill handle")
+            }
+            other => panic!("expected KeyValueCard for node at slot 1, got {other:?}"),
+        };
+        node.tap_item_handle(streams_handle);
+        assert_eq!(node.stack_strip().len(), 3, "streams must be pushed onto ToS");
+
+        // 3. Inspect `streams` on ToS (#0): its PipeView fields (`open`, `roles`) must be clickable.
+        let streams_tree = node.inspect_slot(0).expect("inspect streams on ToS");
+        let open_handle = match &streams_tree.nodes[streams_tree.root as usize].kind {
+            UiKind::KeyValueCard { rows, .. } => {
+                let r = rows.iter().find(|r| r.key == "open").expect("open pipe row");
+                let vnode = &streams_tree.nodes[r.value_node as usize];
+                match &vnode.kind {
+                    UiKind::PipeView { direction, .. } => {
+                        assert_eq!(direction, "in", "channel sink pipe must show direction 'in'");
+                    }
+                    other => panic!("expected PipeView for open, got {other:?}"),
+                }
+                vnode
+                    .item_handle
+                    .clone()
+                    .expect("nested PipeView must carry a clickable slot-drill handle")
+            }
+            other => panic!("expected KeyValueCard for streams, got {other:?}"),
+        };
+        node.tap_item_handle(open_handle);
+        assert_eq!(node.stack_strip().len(), 4, "clicking PipeView must push pipe onto ToS");
+
+        // 4. Inspecting the pushed pipe itself (depth 0) must NOT attach a handle (no Arc leak).
+        let pipe_tree = node.inspect_slot(0).expect("inspect open pipe on ToS");
+        let root_node = &pipe_tree.nodes[pipe_tree.root as usize];
+        assert!(matches!(
+            &root_node.kind,
+            UiKind::PipeView { direction, .. } if direction == "in"
+        ));
+        assert_eq!(root_node.item_handle, None, "top-level PipeView must not attach handle");
     }
 
     #[test]

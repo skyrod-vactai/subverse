@@ -1100,22 +1100,38 @@ fn render_ui_node<'a>(
             label,
             direction,
             hint,
-        } => container(
-            column![
-                row![
-                    text(format!("⇄ Pipe ({direction}) · {label}"))
-                        .size(14)
-                        .color(p.accent),
-                ]
-                .spacing(6),
+        } => {
+            let mut header = row![
+                text(format!("⇄ Pipe ({direction}) · {label}"))
+                    .size(14)
+                    .color(p.accent),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            if node.item_handle.is_some() {
+                header = header.push(text("↗").size(12).color(p.accent));
+            }
+            let body = column![
+                header,
                 text(hint.as_str()).size(12).color(p.text_muted),
             ]
-            .spacing(4),
-        )
-        .padding(10)
-        .width(Length::Fill)
-        .style(card_box(dark, true, 10.0))
-        .into(),
+            .spacing(4);
+
+            if let Some(ref handle) = node.item_handle {
+                let btn = button(body)
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(subtle_button(dark, true, 10.0))
+                    .on_press(UiAction::TapHandle(handle.clone()));
+                with_tooltip(btn, "Push pipe onto stack".to_string(), dark)
+            } else {
+                container(body)
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(card_box(dark, true, 10.0))
+                    .into()
+            }
+        }
 
         UiKind::StreamView {
             stream_id,

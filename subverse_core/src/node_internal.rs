@@ -524,6 +524,7 @@ impl SubverseNode {
             auto_seed_batteries: mode != InitMode::HeadlessClean,
             history: Vec::new(),
             handles: HashMap::new(),
+            slot_drills: HashMap::new(),
             citation_misses: HashSet::new(),
             next_handle_seq: 1,
             next_msg_seq: 100,

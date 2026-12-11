@@ -1075,6 +1075,7 @@ pub struct ArenaBuilder<'a> {
     pub db_path: &'a Path,
     pub nodes: Vec<UiNode>,
     pub handle_registry: &'a mut HashMap<String, Item>,
+    pub slot_drills: Option<&'a mut HashMap<String, (usize, String)>>,
     pub next_handle_seq: &'a mut u64,
     pub stack_items: &'a [Item],
     pub handoff_labels: &'a HashMap<usize, String>,
@@ -1085,6 +1086,7 @@ pub struct ArenaBuilder<'a> {
     pub relation_counts: &'a HashMap<String, (u32, u32)>,
     pub shallow_drilldown: bool,
     pub is_tos_slot: bool,
+    pub inspected_slot_index: Option<usize>,
     pub subverse_ns: Option<&'a [u8]>,
 }
 
@@ -1427,6 +1429,19 @@ impl<'a> ArenaBuilder<'a> {
         }
     }
 
+    fn alloc_slot_drill_handle(&mut self, drill_kcats: Option<&str>) -> Option<String> {
+        let slot_idx = self.inspected_slot_index?;
+        let expr = drill_kcats?;
+        let drills = self.slot_drills.as_deref_mut()?;
+        if drills.len() > 2048 {
+            drills.clear();
+        }
+        let h = format!("sd_{}", *self.next_handle_seq);
+        *self.next_handle_seq += 1;
+        drills.insert(h.clone(), (slot_idx, expr.to_string()));
+        Some(h)
+    }
+
     fn build_node_at_depth(
         &mut self,
         item: &Item,
@@ -1438,8 +1453,12 @@ impl<'a> ArenaBuilder<'a> {
 
         if self.shallow_drilldown && depth >= 1 {
             if let Some((type_name, summary)) = self.collapse_nested_summary(item) {
-                let kcats_expr = if self.is_tos_slot { drill_kcats } else { None };
-                return self.alloc(
+                let kcats_expr = if self.is_tos_slot {
+                    drill_kcats.clone()
+                } else {
+                    None
+                };
+                let id = self.alloc(
                     UiKind::DrilldownRef {
                         type_hue: hash_type_hue(&type_name),
                         type_name,
@@ -1448,6 +1467,11 @@ impl<'a> ArenaBuilder<'a> {
                     },
                     Some(item),
                 );
+                if self.nodes[id as usize].item_handle.is_none() {
+                    self.nodes[id as usize].item_handle =
+                        self.alloc_slot_drill_handle(drill_kcats.as_deref());
+                }
+                return id;
             }
         }
 
@@ -1548,23 +1572,37 @@ impl<'a> ArenaBuilder<'a> {
                     raw_opt,
                 )
             }
-            Item::GraphWatch(g) => self.alloc(
-                UiKind::PipeView {
-                    label: format!("graph-watch #{}", g.id),
-                    direction: "out".to_string(),
-                    hint: truncate_str(&g.cypher.replace('\n', " "), 80),
-                },
-                None,
-            ),
-            Item::Watch(w) => self.alloc(
-                UiKind::PipeView {
-                    label: format!("platform/{}", w.topic),
-                    direction: "out".to_string(),
-                    hint: "Take (📤) yields OS snapshot; subsequent takes await changes."
-                        .to_string(),
-                },
-                None,
-            ),
+            Item::GraphWatch(g) => {
+                let id = self.alloc(
+                    UiKind::PipeView {
+                        label: format!("graph-watch #{}", g.id),
+                        direction: "out".to_string(),
+                        hint: truncate_str(&g.cypher.replace('\n', " "), 80),
+                    },
+                    None,
+                );
+                if depth >= 1 {
+                    self.nodes[id as usize].item_handle =
+                        self.alloc_slot_drill_handle(drill_kcats.as_deref());
+                }
+                id
+            }
+            Item::Watch(w) => {
+                let id = self.alloc(
+                    UiKind::PipeView {
+                        label: format!("platform/{}", w.topic),
+                        direction: "out".to_string(),
+                        hint: "Take (📤) yields OS snapshot; subsequent takes await changes."
+                            .to_string(),
+                    },
+                    None,
+                );
+                if depth >= 1 {
+                    self.nodes[id as usize].item_handle =
+                        self.alloc_slot_drill_handle(drill_kcats.as_deref());
+                }
+                id
+            }
             Item::Task(t) => {
                 let st = t.status_str();
                 let err_suffix = t
@@ -1573,7 +1611,7 @@ impl<'a> ArenaBuilder<'a> {
                     .ok()
                     .and_then(|g| g.as_ref().map(|e| format!(" · Error: {}", e.emit())))
                     .unwrap_or_default();
-                self.alloc(
+                let id = self.alloc(
                     UiKind::PipeView {
                         label: format!("Task #{} ({st}) · {}", t.id, t.label),
                         direction: "out".to_string(),
@@ -1582,7 +1620,12 @@ impl<'a> ArenaBuilder<'a> {
                         ),
                     },
                     None,
-                )
+                );
+                if depth >= 1 {
+                    self.nodes[id as usize].item_handle =
+                        self.alloc_slot_drill_handle(drill_kcats.as_deref());
+                }
+                id
             }
             Item::Handoff(h) => {
                 let target = self
@@ -1607,14 +1650,19 @@ impl<'a> ArenaBuilder<'a> {
                     ),
                     (false, false) => ("closed", format!("This Pipe to {target} is closed.")),
                 };
-                self.alloc(
+                let id = self.alloc(
                     UiKind::PipeView {
                         label: target,
                         direction: direction.to_string(),
                         hint,
                     },
                     None,
-                )
+                );
+                if depth >= 1 {
+                    self.nodes[id as usize].item_handle =
+                        self.alloc_slot_drill_handle(drill_kcats.as_deref());
+                }
+                id
             }
             other => {
                 if let Some(entries) = extract_assoc_entries(other) {

@@ -511,15 +511,21 @@ fun UiNodeView(
         }
 
         is UiKind.PipeView -> {
+            val handle = node.itemHandle
+            val cardModifier = if (handle != null) {
+                modifier.fillMaxWidth().clickable { onTapHandle(handle) }
+            } else {
+                modifier.fillMaxWidth()
+            }
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f)),
                 color = accentColor.copy(alpha = 0.08f),
-                modifier = modifier.fillMaxWidth()
+                modifier = cardModifier
             ) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = "Pipe → ${k.label}",
+                        text = if (handle != null) "⇄ Pipe (${k.direction}) · ${k.label} ↗" else "⇄ Pipe (${k.direction}) · ${k.label}",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
