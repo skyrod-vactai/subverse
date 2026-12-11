@@ -1024,7 +1024,7 @@ impl SubverseDesktop {
                             column![
                                 text("No weaves yet").size(14).color(p.text_primary),
                                 text(
-                                    "Weaves start empty with zero mockups. Connect a Subverse peer over LAN (mDNS) or a Relay Hub, add a Starter Weave above, or run `new-weave` in the Workbench."
+                                    "Weaves start empty with zero mockups. Connect a Subverse peer over LAN (mDNS) or a Relay Hub, add a Starter Weave above, or run `weave` in the Workbench."
                                 )
                                 .size(12)
                                 .color(p.text_muted),

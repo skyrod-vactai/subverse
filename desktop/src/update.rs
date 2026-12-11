@@ -672,7 +672,10 @@ impl SubverseDesktop {
 
             Message::EditWeaveNotifyPolicy => {
                 if let Some(w) = self.active_weave_summary() {
-                    let cmd = format!("\"{}\" {} notify-when", w.weave_id, w.notify_predicate);
+                    let cmd = format!(
+                        "node [notify set] 🔍 [\"{}\" {}] ask 📤 •🗑️",
+                        w.weave_id, w.notify_predicate
+                    );
                     self.editor = text_editor::Content::with_text(&cmd);
                 }
             }

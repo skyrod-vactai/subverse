@@ -20,6 +20,7 @@ mod pairing_qr;
 mod weave_pumps;
 mod mesh_watchers;
 mod axioms;
+mod node_actor;
 
 #[allow(unused_imports)]
 use keys::*;
@@ -32,6 +33,7 @@ use pairing_qr::*;
 use weave_pumps::*;
 use mesh_watchers::*;
 use axioms::*;
+use node_actor::*;
 
 #[cfg(test)]
 mod tests;
@@ -125,7 +127,8 @@ const NOTIFY_CURSOR_CONSUMER: &str = "subverse_notify_v1";
 const NOTIFY_PREFS_KEY: &str = "notify_prefs_v1";
 const NOTIFY_STEP_LIMIT: usize = 100_000;
 
-const SUBVERSE_MODULE_TEMPLATE: &str = include_str!("subverse.kcats");
+const SUBVERSE_MODULE_SRC: &str = include_str!("subverse.kcats");
+const SUBVERSE_REPL_MODULE_SRC: &str = include_str!("subverse_repl.kcats");
 const DEFAULT_CHAT_WEAVER_SRC: &str = include_str!("chat_weaver.kcats");
 const BATTERIES_SRC: &str = include_str!("batteries.kcats");
 
@@ -600,6 +603,9 @@ struct SessionInner {
     extra_modules: Vec<(String, Vec<(&'static str, &'static Builtin)>)>,
     mru_words: Vec<String>,
     self_ref: Option<Weak<SubverseNode>>,
+    node_cap_assoc: Option<Item>,
+    weave_node_cap_assoc: Option<Item>,
+    node_actor_aborts: Vec<AbortHandle>,
 }
 
 fn local_identity_list(guard: &SessionInner) -> Vec<String> {

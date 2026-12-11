@@ -316,12 +316,12 @@ fn eval_edn_tos(node: &SubverseNode, code: &str) -> String {
 fn wait_for_weave_items_len(node: &SubverseNode, weave_id: &str, min_len: usize) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
-        let len_str = eval_text_on_tos(node, &format!("\"{weave_id}\" weave-items 📏 string"));
+        let len_str = eval_text_on_tos(node, &format!("node [weaves items] 🔍 \"{weave_id}\" ask liberator collect •🗑️ 📏 string"));
         let len = len_str.parse::<usize>().unwrap_or(0);
         if len >= min_len {
             return (0..len)
                 .map(|i| {
-                    eval_text_on_tos(node, &format!("\"{weave_id}\" weave-items [{i}] 🔍 emit"))
+                    eval_text_on_tos(node, &format!("node [weaves items] 🔍 \"{weave_id}\" ask liberator collect •🗑️ [{i}] 🔍 emit"))
                 })
                 .collect();
         }
@@ -468,7 +468,7 @@ fn e2e_wikidata_and_gutenberg_pure_kcats_p2p_selective_sync_slice_and_sandbox() 
 
     let conn_res = node_b.eval_kcats(
         "workspace".to_string(),
-        format!("local-peer \"{pub_dial}\" peer-connect 🗑️"),
+        format!("node [peer] 🔍 \"{pub_dial}\" peer-connect 🗑️"),
     );
     assert!(conn_res.ok, "peer-connect failed: {:?}", conn_res.error_message);
     std::thread::sleep(Duration::from_millis(120));
@@ -479,7 +479,7 @@ fn e2e_wikidata_and_gutenberg_pure_kcats_p2p_selective_sync_slice_and_sandbox() 
     // Wait for both published `[type Weave]` items to appear in `weaves-db` on Consumer Node B
     let weaves_deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let cnt_str = eval_text_on_tos(&node_b, "weaves-db 📏 string");
+        let cnt_str = eval_text_on_tos(&node_b, "weaves trusted graph-query 📏 string");
         if cnt_str.parse::<usize>().unwrap_or(0) >= 2 {
             break;
         }
@@ -491,7 +491,7 @@ fn e2e_wikidata_and_gutenberg_pure_kcats_p2p_selective_sync_slice_and_sandbox() 
     }
 
     // Verify `handle_is_weave` on an inert `[type Weave]` handle before and after launching
-    let first_handle_r = node_b.eval_kcats("workspace".to_string(), "weaves-db first".to_string());
+    let first_handle_r = node_b.eval_kcats("workspace".to_string(), "weaves trusted graph-query first [w] 🔍".to_string());
     assert!(first_handle_r.ok);
     let tree0 = node_b.inspect_slot(0).expect("inspect_slot(0)");
     let h0 = tree0.nodes[tree0.root as usize]
@@ -504,12 +504,12 @@ fn e2e_wikidata_and_gutenberg_pure_kcats_p2p_selective_sync_slice_and_sandbox() 
     // Launch all discovered weaves via pure kcats `weaves-db [new-weave] 🚜 ▶️ 🗑️`
     let launch_res = node_b.eval_kcats(
         "workspace".to_string(),
-        "weaves-db [new-weave] 🚜 ▶️ 🗑️".to_string(),
+        "weaves trusted graph-query [[w] 🔍 weave] 🚜 ▶️ 🗑️".to_string(),
     );
     assert!(launch_res.ok, "launching weaves failed: {:?}", launch_res.error_message);
 
     // Verify `handle_is_weave` now reports running weave ID
-    let check_handle_r = node_b.eval_kcats("workspace".to_string(), "weaves-db first".to_string());
+    let check_handle_r = node_b.eval_kcats("workspace".to_string(), "weaves trusted graph-query first [w] 🔍".to_string());
     assert!(check_handle_r.ok);
     let tree0_run = node_b.inspect_slot(0).expect("inspect_slot(0)");
     let h0_run = tree0_run.nodes[tree0_run.root as usize]
@@ -522,7 +522,7 @@ fn e2e_wikidata_and_gutenberg_pure_kcats_p2p_selective_sync_slice_and_sandbox() 
     // 4. Selective Prefix + Bucket Sync inside the self-contained Wikidata Weave ("Jane Austen")
     assert!(
         node_b
-            .eval_kcats("workspace".to_string(), "\"weave_wikidata\" \"Jane Austen\" send-to".to_string())
+            .eval_kcats("workspace".to_string(), "node [weaves input] 🔍 \"weave_wikidata\" ask 📤 •🗑️ \"Jane Austen\" 📮 🗑️".to_string())
             .ok
     );
     let ja_items = wait_for_weave_items_len(&node_b, "weave_wikidata", 1);
@@ -549,7 +549,7 @@ fn e2e_wikidata_and_gutenberg_pure_kcats_p2p_selective_sync_slice_and_sandbox() 
     // 5. Direct Q-ID Bucket Sync (`Q170583`), leaving unrelated London `bucket_4` unsynced
     assert!(
         node_b
-            .eval_kcats("workspace".to_string(), "\"weave_wikidata\" \"Q170583\" send-to".to_string())
+            .eval_kcats("workspace".to_string(), "node [weaves input] 🔍 \"weave_wikidata\" ask 📤 •🗑️ \"Q170583\" 📮 🗑️".to_string())
             .ok
     );
     let pp_items = wait_for_weave_items_len(&node_b, "weave_wikidata", 2);
@@ -576,7 +576,7 @@ fn e2e_wikidata_and_gutenberg_pure_kcats_p2p_selective_sync_slice_and_sandbox() 
         node_b
             .eval_kcats(
                 "workspace".to_string(),
-                "\"weave_gutenberg\" \"Pride and Prejudice\" send-to".to_string(),
+                "node [weaves input] 🔍 \"weave_gutenberg\" ask 📤 •🗑️ \"Pride and Prejudice\" 📮 🗑️".to_string(),
             )
             .ok
     );
@@ -588,7 +588,7 @@ fn e2e_wikidata_and_gutenberg_pure_kcats_p2p_selective_sync_slice_and_sandbox() 
     );
     assert!(
         node_b
-            .eval_kcats("workspace".to_string(), "\"weave_gutenberg\" weave-items first".to_string())
+            .eval_kcats("workspace".to_string(), "node [weaves items] 🔍 \"weave_gutenberg\" ask liberator collect •🗑️ first".to_string())
             .ok
     );
     let book_tree = node_b.inspect_slot(0).expect("inspect_slot(0) Book");
@@ -601,7 +601,7 @@ fn e2e_wikidata_and_gutenberg_pure_kcats_p2p_selective_sync_slice_and_sandbox() 
 
     let expected_slice_item: Item = expected_epub[300_000..304_096].to_vec().fit();
     let slice_code = format!(
-        "local-peer \"weave_gutenberg\" weave-items first 300000 4096 blob-slice {} =",
+        "node [peer] 🔍 node [weaves items] 🔍 \"weave_gutenberg\" ask liberator collect •🗑️ first 300000 4096 blob-slice {} =",
         kcats::serialize::Emit::emit(&expected_slice_item)
     );
     let slice_res = eval_edn_tos(&node_b, &slice_code);
@@ -619,7 +619,7 @@ fn e2e_wikidata_and_gutenberg_pure_kcats_p2p_selective_sync_slice_and_sandbox() 
         assert!(!st.complete);
     }
 
-    let exported_path_str = eval_text_on_tos(&node_b, "\"weave_gutenberg\" weave-items first book-open");
+    let exported_path_str = eval_text_on_tos(&node_b, "node [os open] 🔍 node [weaves items] 🔍 \"weave_gutenberg\" ask liberator collect •🗑️ first ask 📤 •🗑️");
     let exported_path = PathBuf::from(&exported_path_str);
     assert_eq!(
         std::fs::read(&exported_path).expect("exported epub must be readable"),
@@ -660,11 +660,11 @@ fn e2e_wikidata_and_gutenberg_pure_kcats_p2p_selective_sync_slice_and_sandbox() 
                [[["/tmp/subverse_probe.txt" file-out] [[reason] 🔍] 🩹 ▶️]
                 [[vault] [[reason] 🔍] 🩹 ▶️]
                 [[my-dh] [[reason] 🔍] 🩹 ▶️]
-                [["x" new-stream] [[reason] 🔍] 🩹 ▶️]
-                [["x" book-open] [[reason] 🔍] 🩹 ▶️]]
+                [["x" stream] [[reason] 🔍] 🩹 ▶️]
+                [[node [os open] 🔍 "x" ask 📤 •🗑️] [[reason] 🔍] 🩹 ▶️]]
                [▶️] 🚜 ▶️
                📮 🗑️]]]
-    new-weave 🗑️
+    weave 🗑️
     "#;
     let probe_launch = node_b.eval_kcats("workspace".to_string(), sandbox_probe.to_string());
     assert!(
@@ -674,10 +674,11 @@ fn e2e_wikidata_and_gutenberg_pure_kcats_p2p_selective_sync_slice_and_sandbox() 
     );
     let probe_items = wait_for_weave_items_len(&node_b, "weave_sandbox_probe", 1);
     let reasons = &probe_items[0];
-    let match_count = reasons.matches("word is not defined").count();
+    let match_count = reasons.matches("word is not defined").count()
+        + reasons.matches("type mismatch").count();
     assert_eq!(
         match_count, 5,
-        "all 5 revoked words inside Weave sandbox must report `word is not defined`, got: {reasons}"
+        "all 5 revoked capabilities inside Weave sandbox must fail, got: {reasons}"
     );
 
     drop(node_b);

@@ -536,6 +536,9 @@ impl SubverseNode {
             extra_modules: Vec::new(),
             mru_words: Vec::new(),
             self_ref: None,
+            node_cap_assoc: None,
+            weave_node_cap_assoc: None,
+            node_actor_aborts: Vec::new(),
         };
 
         let mut pending_watchers: Vec<(String, StreamReadCap, u64)> = Vec::new();
@@ -638,7 +641,14 @@ impl SubverseNode {
             inner: Mutex::new(inner),
         });
         register_node_in_registry(&node);
-        node.inner.lock().unwrap().self_ref = Some(Arc::downgrade(&node));
+        let (full_node_cap, weave_node_cap, actor_aborts) = spawn_node_actor(&node);
+        {
+            let mut g = node.inner.lock().unwrap();
+            g.self_ref = Some(Arc::downgrade(&node));
+            g.node_cap_assoc = Some(full_node_cap);
+            g.weave_node_cap_assoc = Some(weave_node_cap);
+            g.node_actor_aborts = actor_aborts;
+        }
         node.reconcile_power_and_multicast();
 
         if is_provisioned {
@@ -1290,6 +1300,9 @@ impl Drop for SubverseNode {
                 ah.abort();
             }
             for (_wid, ah) in std::mem::take(&mut guard.watched_local_inputs) {
+                ah.abort();
+            }
+            for ah in std::mem::take(&mut guard.node_actor_aborts) {
                 ah.abort();
             }
             for (_name, j_item) in std::mem::take(&mut guard.jobs) {

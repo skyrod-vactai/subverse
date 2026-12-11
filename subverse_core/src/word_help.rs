@@ -1103,7 +1103,7 @@ fn try_pure_tos_conversions(slot: &ProjectedSlot) -> Vec<(&'static str, &'static
                         && entries.contains_key("id");
                     if is_stream_cap {
                         out.push((
-                            "local-peer over stream-follow 🗑️ stream-query graph-watch",
+                            "node [peer] 🔍 over stream-follow 🗑️ stream-query graph-watch",
                             "Follow stream capability and watch its nodes via graph-watch",
                             vec![ProjectedSlot::Abstract("pipe".to_string())],
                         ));

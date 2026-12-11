@@ -27,7 +27,7 @@
             assert!(!app.identity.display_name.is_empty());
             assert!(!app.identity.address.is_empty());
 
-            let _ = app.update(Message::RunWord("\"SubverseIdentity\" schema".to_string()));
+            let _ = app.update(Message::RunWord("\"SubverseIdentity\" schema graph-query".to_string()));
             assert_eq!(app.stack.len(), 1);
             assert!(app.inspected_tree.is_some());
 
@@ -438,7 +438,7 @@
         rt.block_on(async {
             let (mut app, _task) = SubverseDesktop::boot();
             let _ = app.update(Message::RunWord(
-                r#""My Blog" new-stream 👥 view-stream"#.to_string(),
+                r#""My Blog" stream 👥 weave"#.to_string(),
             ));
             assert!(app.last_error.is_none(), "setup error: {:?}", app.last_error);
             let _ = app.update(Message::RunWord(r#"🗑️ "Hello Blog""#.to_string()));
@@ -1157,7 +1157,7 @@
 
             // 2. Create "My Blog" stream + view-stream weave, drop Document into it, toggle Full Posts
             let _ = app.update(Message::RunWord(
-                r#""My Blog" new-stream 👥 view-stream"#.to_string(),
+                r#""My Blog" stream 👥 weave"#.to_string(),
             ));
             assert_eq!(app.last_error, None);
             let _ = app.update(Message::DropStackSlot(0));
@@ -1266,10 +1266,12 @@
         rt.block_on(async {
             let (mut app, _task) = SubverseDesktop::boot();
 
-            let _ = app.update(Message::RunWord(r#""party" join-room"#.to_string()));
+            let _ = app.update(Message::RunWord(
+                r#"node [weaves room] 🔍 "party" ask 📤 •🗑️"#.to_string(),
+            ));
             assert_eq!(app.last_error, None);
             let _ = app.update(Message::DropStackSlot(0));
-            let _ = app.update(Message::RunWord(r#""Alice Blog" new-stream"#.to_string()));
+            let _ = app.update(Message::RunWord(r#""Alice Blog" stream"#.to_string()));
             assert_eq!(app.last_error, None);
             let send_res = app.node.send_stack_slot_to_weave(0, "party".to_string());
             assert!(
@@ -1428,7 +1430,7 @@
 
             // Halt via REPL `weave-task halt` -> `!is_running`, then restart via UI `ResumeWeave`.
             let _ = app.update(Message::RunWord(
-                r#""battery_blog_posts" weave-task halt"#.to_string(),
+                r#"node [weaves task] 🔍 "battery_blog_posts" ask 📤 •🗑️ halt"#.to_string(),
             ));
             assert_eq!(app.last_error, None);
             let _ = app.update(Message::DropStackSlot(0));
@@ -1599,7 +1601,9 @@
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let (mut app, _task) = SubverseDesktop::boot();
-            let _ = app.update(Message::RunWord(r#""room1" join-room"#.to_string()));
+            let _ = app.update(Message::RunWord(
+                r#"node [weaves room] 🔍 "room1" ask 📤 •🗑️"#.to_string(),
+            ));
             let room_wid = app
                 .weaves
                 .iter()
@@ -1698,7 +1702,9 @@
             // 1. Push global item on ToS and create Primary-owned room weave
             let _ = app.update(Message::RunWord(r#""global_item""#.to_string()));
             assert_eq!(app.stack.len(), 1);
-            let _ = app.update(Message::RunWord(r#""room_alpha" join-room 🗑️"#.to_string()));
+            let _ = app.update(Message::RunWord(
+                r#"node [weaves room] 🔍 "room_alpha" ask 📤 •🗑️ 🗑️"#.to_string(),
+            ));
             let room_wid = app
                 .weaves
                 .iter()

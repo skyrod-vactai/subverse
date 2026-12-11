@@ -1415,7 +1415,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                 val outcome = node.evalKcats(cidNonNull, w)
                                 withContext(Dispatchers.Main) {
                                     errorBanner = if (outcome.ok) null else outcome.errorMessage
-                                    if (w in setOf("photos", "images", "contacts", "schemas", "peers", "jobs", "launch", "new-stream")) {
+                                    if (w in setOf("node", "peers", "launch", "stream", "weave")) {
                                         stackExpanded = true
                                         selectedSlot = 0
                                     }

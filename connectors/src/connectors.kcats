@@ -12,7 +12,7 @@
                                    👥 [pair "{} {}" format] 🪄
                                    •🔀 pair "{}:{}" format 🔀
                                    [[key 2️⃣] [title 1️⃣] [encrypted 🔳] [batch-size 256] [skip-unchanged ✅] [share ✅]] 🎒
-                                   ensure-stream]]]]
+                                   node [streams open] 🔍 🔀 ask 📤 •🗑️]]]]
   [ensure-shard-pipe [[spec [[[string shard] [association pipes] [sized opts]] [pipe association sized]]]
                       [doc "Looks up or opens the StreamIn pipe for shard in pipes cache."]
                       [definition [over over 🎁 🔍
@@ -28,7 +28,7 @@
                                          [[encrypted 🔳] [mime_type 2️⃣] [filename 1️⃣]] 🎒]
                                         🤹 •🗑️
                                         blob-put
-                                        👥 local-peer 🔀 blob-share 🗑️
+                                        👥 node [peer] 🔍 🔀 blob-share 🗑️
                                         [[record] 🔍] 🪄
                                         👥 [merkle_root] 🔍 "blob:" 🔀 🔗 [id] 🔀 assign
                                         👥 [type] unassign [id] unassign
@@ -71,7 +71,7 @@
                                        [[stream-prefix dataset title-prefix catalog-title]
                                         [[[or "dataset" or] 🪄 🔀 or " Catalog" 🔗] 🪄 🔀 or] 🤹 •🗑️] 🪄
                                        [[key 1️⃣] [title 2️⃣] [encrypted 🔳] [batch-size 256] [skip-unchanged ✅] [share ✅]] 🎒
-                                       ensure-stream] 🪄
+                                       node [streams open] 🔍 🔀 ask 📤 •🗑️] 🪄
                                       flip
                                       [[over] 🪄
                                        [2️⃣ 1️⃣] #️⃣⛏️
@@ -118,11 +118,11 @@
                    [sync-cap
                     [[[[id] 🔍 stream-info [readable-seq] 🔍 positive?] [🔳] 🩹 ▶️] 🛡️
                      [🗑️ 🗑️]
-                     [[local-peer 🔀 stream-sync 🗑️] [🗑️ 🗑️] 🩹 ▶️]
+                     [[node [peer] 🔍 🔀 stream-sync 🗑️] [🗑️ 🗑️] 🩹 ▶️]
                      ⚖️ ▶️]]]
                   [[[ensure-catalog
                      [[ds-name [[s? DatasetShard [[dataset 1️⃣]]] [limit 1]] 🎒 [s?] graph-query 📏 zero?] 🛡️
-                      [🗑️ [local-peer cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️]
+                      [🗑️ [node [peer] 🔍 cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️]
                       when ▶️]]
                     [lookup-shard-cap
                      [ds-name 🔀 [[s? DatasetShard [[dataset 2️⃣] [shard_key 1️⃣]]] [limit 1]] 🎒 [s?] graph-query]]
@@ -134,7 +134,7 @@
                    [[[sync-shard
                       [👥 lookup-shard-cap
                        [📏 zero?] 🛡️
-                       [🗑️ 🗑️ [local-peer cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️ lookup-shard-cap]
+                       [🗑️ 🗑️ [node [peer] 🔍 cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️ lookup-shard-cap]
                        [•🗑️]
                        ⚖️ ▶️
                        [📏 positive?] 🛡️
@@ -218,11 +218,11 @@
                    [sync-cap
                     [[[[id] 🔍 stream-info [readable-seq] 🔍 positive?] [🔳] 🩹 ▶️] 🛡️
                      [🗑️ 🗑️]
-                     [[local-peer 🔀 stream-sync 🗑️] [🗑️ 🗑️] 🩹 ▶️]
+                     [[node [peer] 🔍 🔀 stream-sync 🗑️] [🗑️ 🗑️] 🩹 ▶️]
                      ⚖️ ▶️]]]
                   [[[ensure-catalog
                      [[ds-name [[s? DatasetShard [[dataset 1️⃣]]] [limit 1]] 🎒 [s?] graph-query 📏 zero?] 🛡️
-                      [🗑️ [local-peer cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️]
+                      [🗑️ [node [peer] 🔍 cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️]
                       when ▶️]]
                     [lookup-shard-cap
                      [ds-name 🔀 [[s? DatasetShard [[dataset 2️⃣] [shard_key 1️⃣]]] [limit 1]] 🎒 [s?] graph-query]]
@@ -234,7 +234,7 @@
                    [[[sync-shard
                       [👥 lookup-shard-cap
                        [📏 zero?] 🛡️
-                       [🗑️ 🗑️ [local-peer cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️ lookup-shard-cap]
+                       [🗑️ 🗑️ [node [peer] 🔍 cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️ lookup-shard-cap]
                        [•🗑️]
                        ⚖️ ▶️
                        [📏 positive?] 🛡️
@@ -281,7 +281,7 @@
                  [program] 🔀 assign]]]]
   [publish-wikidata
    [[spec [[[item opts]] [association]]]
-    [doc "Streams a Wikidata dump into parallel shard streams, seals its catalog, builds the interactive Wikidata Weave, and appends it to public-stream."]
+    [doc "Streams a Wikidata dump into parallel shard streams, seals its catalog, builds the interactive Wikidata Weave, and appends it to the public profile stream."]
     [definition [[string?] 🛡️ [🗑️ [[path 1️⃣]] 🎒 association] when ▶️
                  [[dataset "wikidata"] [stream-prefix "wikidata"] [title-prefix "Wikidata"]
                   [id "weave_wikidata"] [title "Wikidata"] [icon "🌐"]] association 🔀 🔗
@@ -290,10 +290,10 @@
                  👥 [seal-dataset-catalog] 🪄
                  🔀 [catalog-cap] 🔀 assign
                  wikidata-weave
-                 👥 public-stream 🔀 📮 🗑️]]]]
+                 👥 node [streams open] 🔍 [[role "public"]] ask 📤 •🗑️ 🔀 📮 🗑️]]]]
   [publish-gutenberg
    [[spec [[[item opts]] [association]]]
-    [doc "Streams a Project Gutenberg RDF catalog (+ optional EPUB blobs) into parallel shard streams, seals its catalog, builds the interactive Project Gutenberg Weave, and appends it to public-stream."]
+    [doc "Streams a Project Gutenberg RDF catalog (+ optional EPUB blobs) into parallel shard streams, seals its catalog, builds the interactive Project Gutenberg Weave, and appends it to the public profile stream."]
     [definition [[string?] 🛡️ [🗑️ [[path 1️⃣]] 🎒 association] when ▶️
                  [[dataset "gutenberg"] [stream-prefix "gutenberg"] [title-prefix "Project Gutenberg"]
                   [id "weave_gutenberg"] [title "Project Gutenberg"] [icon "📚"]] association 🔀 🔗
@@ -302,7 +302,7 @@
                  👥 [seal-dataset-catalog] 🪄
                  🔀 [catalog-cap] 🔀 assign
                  gutenberg-weave
-                 👥 public-stream 🔀 📮 🗑️]]]]
+                 👥 node [streams open] 🔍 [[role "public"]] ask 📤 •🗑️ 🔀 📮 🗑️]]]]
   [ensure-catalog-stream
    [[spec [[[item opts]] [pipe]]]
     [doc "Idempotently opens or resumes the unencrypted batched catalog stream for dataset opts."]
@@ -311,7 +311,7 @@
                  [[stream-prefix dataset title-prefix catalog-title]
                   [[[or "dataset" or] 🪄 🔀 or " Catalog" 🔗] 🪄 🔀 or] 🤹 •🗑️] 🪄
                  [[key 1️⃣] [title 2️⃣] [encrypted 🔳] [batch-size 256] [skip-unchanged ✅] [share ✅]] 🎒
-                 ensure-stream]]]]
+                 node [streams open] 🔍 🔀 ask 📤 •🗑️]]]]
   [serve-dataset
    [[spec [[[item opts]] [item]]]
     [doc "Idempotently resumes and re-shares all shard streams, CAS blob packs, and catalog stream for an already-ingested dataset; returns catalog stream-cap or 🔳."]
@@ -322,8 +322,8 @@
                  [🗑️ 🗑️ 🗑️ 🗑️ 🔳]
                  [•🔀 [•👥 [s shard_key] 🔍 open-shard-stream 🗑️] 🪜 ▶️
                   🔀 [[p? WikiBlobPack [[dataset 1️⃣]]]] 🎒 [p?] graph-query
-                  [local-peer 🔀 [p blob_ref] 🔍 blob-share 🗑️] 🪜 ▶️
-                  public-stream 🗑️
+                  [node [peer] 🔍 🔀 [p blob_ref] 🔍 blob-share 🗑️] 🪜 ▶️
+                  node [streams open] 🔍 [[role "public"]] ask 📤 •🗑️ 🗑️
                   ensure-catalog-stream 🔳 📮 stream-cap]
                  ⚖️ ▶️]]]]
   [wikipedia-weave
@@ -397,7 +397,7 @@
                    [sync-cap
                     [[[[id] 🔍 stream-info [readable-seq] 🔍 positive?] [🔳] 🩹 ▶️] 🛡️
                      [🗑️ 🗑️]
-                     [[local-peer 🔀 stream-sync 🗑️] [🗑️ 🗑️] 🩹 ▶️]
+                     [[node [peer] 🔍 🔀 stream-sync 🗑️] [🗑️ 🗑️] 🩹 ▶️]
                      ⚖️ ▶️]]]
                   [[[pct-decode
                      [["" encode 🔀 encode
@@ -425,7 +425,7 @@
                       [🗑️ 5 0 slice ✅] [🔳] ⚖️ ▶️]]
                     [ensure-catalog
                      [[ds-name [[s? DatasetShard [[dataset 1️⃣]]] [limit 1]] 🎒 [s?] graph-query 📏 zero?] 🛡️
-                      [🗑️ [local-peer cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️]
+                      [🗑️ [node [peer] 🔍 cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️]
                       when ▶️]]
                     [lookup-shard-cap
                      [ds-name 🔀 [[s? DatasetShard [[dataset 2️⃣] [shard_key 1️⃣]]] [limit 1]] 🎒 [s?] graph-query]]
@@ -449,7 +449,7 @@
                      [sync-shard
                       [👥 lookup-shard-cap
                        [📏 zero?] 🛡️
-                       [🗑️ 🗑️ [local-peer cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️ lookup-shard-cap]
+                       [🗑️ 🗑️ [node [peer] 🔍 cat-cap stream-sync 🗑️] [🗑️] 🩹 ▶️ lookup-shard-cap]
                        [•🗑️]
                        ⚖️ ▶️
                        [📏 positive?] 🛡️
@@ -465,7 +465,7 @@
                        ⚖️ ▶️]]]
                     [[[slice-pack
                        [🛟 lookup-pack-ref
-                        [[⚓ pair local-peer ⚓ 🍫 blob-slice] [🗑️ 🗑️ 🗑️ 🗑️ 🗑️ 🔳] 🩹 ▶️]
+                        [[⚓ pair node [peer] 🔍 ⚓ 🍫 blob-slice] [🗑️ 🗑️ 🗑️ 🗑️ 🗑️ 🔳] 🩹 ▶️]
                         [🗑️ 🗑️ 🔳]
                         ↔️]]]
                      [[[slice-json
@@ -554,7 +554,7 @@
                  [program] 🔀 assign]]]]
   [publish-wikipedia
    [[spec [[[item opts]] [association]]]
-    [doc "Prepares or resumes an English Wikipedia dump into sharded title substreams + 64-KiB CAS blob packs, seals its catalog, builds the interactive Wikipedia Weave, and appends it to public-stream."]
+    [doc "Prepares or resumes an English Wikipedia dump into sharded title substreams + 64-KiB CAS blob packs, seals its catalog, builds the interactive Wikipedia Weave, and appends it to the public profile stream."]
     [definition [[string?] 🛡️ [🗑️ [[path 1️⃣]] 🎒 association] when ▶️
                  [[dataset "wikipedia"] [stream-prefix "wikipedia"] [title-prefix "Wikipedia"]
                   [id "weave_wikipedia"] [title "Wikipedia"] [icon "📖"]] association 🔀 🔗
@@ -571,7 +571,7 @@
                   [🗑️]
                   ⚖️ ▶️
                   wikipedia-weave
-                  👥 public-stream 🔀 📮 🗑️]
+                  👥 node [streams open] 🔍 [[role "public"]] ask 📤 •🗑️ 🔀 📮 🗑️]
                  [👥 wikipedia-prepare
                   👥 [title_shards] 🔍 •🔀 [title_shards] 🔀 assign 🔀
                   👥 [exact_buckets] 🔍 •🔀 [exact_buckets] 🔀 assign
@@ -580,7 +580,7 @@
                   [[key filename mime_type path]
                    [[[[encrypted 🔳] [chunk-size 65536] [mime-type 2️⃣] [filename 1️⃣]] 🎒
                      blob-put
-                     👥 local-peer 🔀 blob-share 🗑️] 🪄
+                     👥 node [peer] 🔍 🔀 blob-share 🗑️] 🪄
                     👥 "wiki:pack:" 🔀 🔗
                     [[id 1️⃣] [type WikiBlobPack] [name 2️⃣] [dataset 5️⃣] [pack_key 2️⃣] [blob_ref 3️⃣]] 🎒 association]
                    🤹]
@@ -600,5 +600,5 @@
                   👥 [seal-dataset-catalog] 🪄
                   🔀 [catalog-cap] 🔀 assign
                   wikipedia-weave
-                  👥 public-stream 🔀 📮 🗑️]
+                  👥 node [streams open] 🔍 [[role "public"]] ask 📤 •🗑️ 🔀 📮 🗑️]
                  ↔️]]]]]

@@ -185,12 +185,12 @@ fn eval_text_on_tos(node: &SubverseNode, code: &str) -> String {
 fn wait_for_weave_items_len(node: &SubverseNode, weave_id: &str, min_len: usize) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let len_str = eval_text_on_tos(node, &format!("\"{weave_id}\" weave-items 📏 string"));
+        let len_str = eval_text_on_tos(node, &format!("node [weaves items] 🔍 \"{weave_id}\" ask liberator collect •🗑️ 📏 string"));
         let len = len_str.parse::<usize>().unwrap_or(0);
         if len >= min_len {
             return (0..len)
                 .map(|i| {
-                    eval_text_on_tos(node, &format!("\"{weave_id}\" weave-items [{i}] 🔍 emit"))
+                    eval_text_on_tos(node, &format!("node [weaves items] 🔍 \"{weave_id}\" ask liberator collect •🗑️ [{i}] 🔍 emit"))
                 })
                 .collect();
         }
@@ -330,7 +330,7 @@ fn e2e_wikipedia_p2p_selective_sync_redirects_citations_and_redlinks() {
 
     let conn_res = node_b.eval_kcats(
         "workspace".to_string(),
-        format!("local-peer \"{pub_dial}\" peer-connect 🗑️"),
+        format!("node [peer] 🔍 \"{pub_dial}\" peer-connect 🗑️"),
     );
     assert!(conn_res.ok, "peer-connect failed: {:?}", conn_res.error_message);
     std::thread::sleep(Duration::from_millis(120));
@@ -340,7 +340,7 @@ fn e2e_wikipedia_p2p_selective_sync_redirects_citations_and_redlinks() {
 
     let weaves_deadline = Instant::now() + Duration::from_secs(12);
     loop {
-        let cnt_str = eval_text_on_tos(&node_b, "weaves-db 📏 string");
+        let cnt_str = eval_text_on_tos(&node_b, "weaves trusted graph-query 📏 string");
         if cnt_str.parse::<usize>().unwrap_or(0) >= 1 {
             break;
         }
@@ -353,7 +353,7 @@ fn e2e_wikipedia_p2p_selective_sync_redirects_citations_and_redlinks() {
 
     let launch_res = node_b.eval_kcats(
         "workspace".to_string(),
-        "weaves-db [new-weave] 🚜 ▶️ 🗑️".to_string(),
+        "weaves trusted graph-query [[w] 🔍 weave] 🚜 ▶️ 🗑️".to_string(),
     );
     assert!(
         launch_res.ok,
@@ -364,7 +364,7 @@ fn e2e_wikipedia_p2p_selective_sync_redirects_citations_and_redlinks() {
     // 4. Search `"einstein"` -> returns Albert Einstein `[type Document]` with infobox + wiki links + selective sync
     let q1 = node_b.eval_kcats(
         "workspace".to_string(),
-        "\"weave_wikipedia\" \"einstein\" send-to".to_string(),
+        "node [weaves input] 🔍 \"weave_wikipedia\" ask 📤 •🗑️ \"einstein\" 📮 🗑️".to_string(),
     );
     assert!(q1.ok, "sending 'einstein' failed: {:?}", q1.error_message);
     let items1 = wait_for_weave_items_len(&node_b, "weave_wikipedia", 1);
@@ -373,7 +373,7 @@ fn e2e_wikipedia_p2p_selective_sync_redirects_citations_and_redlinks() {
         "expected Albert Einstein Document, got: {}",
         items1[0]
     );
-    let body1 = eval_text_on_tos(&node_b, "\"weave_wikipedia\" weave-items [0] 🔍 [body] 🔍");
+    let body1 = eval_text_on_tos(&node_b, "node [weaves items] 🔍 \"weave_wikipedia\" ask liberator collect •🗑️ [0] 🔍 [body] 🔍");
     assert!(
         body1.contains("subverse:wiki:General_relativity"),
         "expected General relativity link, got: {body1}"
@@ -408,7 +408,7 @@ fn e2e_wikipedia_p2p_selective_sync_redirects_citations_and_redlinks() {
     // 5. Redirect lookup `"USA"` -> follows `#REDIRECT [[United States]]`
     let q2 = node_b.eval_kcats(
         "workspace".to_string(),
-        "\"weave_wikipedia\" \"USA\" send-to".to_string(),
+        "node [weaves input] 🔍 \"weave_wikipedia\" ask 📤 •🗑️ \"USA\" 📮 🗑️".to_string(),
     );
     assert!(q2.ok, "sending 'USA' failed: {:?}", q2.error_message);
     let items2 = wait_for_weave_items_len(&node_b, "weave_wikipedia", 2);
@@ -455,7 +455,7 @@ fn e2e_wikipedia_p2p_selective_sync_redirects_citations_and_redlinks() {
     }
 
     // 7. Missing citation redlink returns false quickly without polluting weave items
-    let items_before = eval_text_on_tos(&node_b, "\"weave_wikipedia\" weave-items 📏 string")
+    let items_before = eval_text_on_tos(&node_b, "node [weaves items] 🔍 \"weave_wikipedia\" ask liberator collect •🗑️ 📏 string")
         .parse::<usize>()
         .unwrap();
     let t0 = Instant::now();
@@ -467,7 +467,7 @@ fn e2e_wikipedia_p2p_selective_sync_redirects_citations_and_redlinks() {
         "redlink fast-fail took too long: {miss_elapsed:?}"
     );
     std::thread::sleep(Duration::from_millis(120));
-    let items_after = eval_text_on_tos(&node_b, "\"weave_wikipedia\" weave-items 📏 string")
+    let items_after = eval_text_on_tos(&node_b, "node [weaves items] 🔍 \"weave_wikipedia\" ask liberator collect •🗑️ 📏 string")
         .parse::<usize>()
         .unwrap();
     assert_eq!(

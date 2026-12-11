@@ -193,7 +193,7 @@
         let plain_hub_addr = hub_addr.split("/p2p/").next().unwrap().to_string();
 
         // Verify core `graph_node` schemas loaded into `subverse.db` and are inspectable from REPL!
-        let sch_res = node_a.eval_kcats("workspace".to_string(), "\"Image\" schema".to_string());
+        let sch_res = node_a.eval_kcats("workspace".to_string(), "\"Image\" schema graph-query [[t] 🔍] 🚜 ▶️".to_string());
         assert!(sch_res.ok, "schema query failed: {:?}", sch_res.error_message);
         assert_eq!(node_a.stack_strip()[0].type_name, "List");
         assert_eq!(node_a.stack_strip()[0].summary, "1 item");
@@ -243,7 +243,7 @@ END:VCARD\r\n";
         // Stack currently has `[Image Person]` (`Person` at 0, `Image` at 1)
         let weave_res = node_a.eval_kcats(
             "workspace".to_string(),
-            "\"Phone Share Stream\" new-stream 🔀 📮 🔀 📮".to_string(),
+            "\"Phone Share Stream\" stream 🔀 📮 🔀 📮".to_string(),
         );
         assert!(weave_res.ok, "weave failed: {:?}", weave_res.error_message);
         assert_eq!(node_a.stack_strip().len(), 1);
@@ -375,17 +375,18 @@ END:VCARD\r\n";
         node.drop_slot(0);
 
         // 3. Workspace named background job (`bg`, `jobs`, `stop`) publishing live to `"party"`!
-        assert!(node.eval_kcats("workspace".to_string(), r#""party" join-room"#.to_string()).ok);
+        assert!(node.eval_kcats("workspace".to_string(), r#"node [weaves room] 🔍 "party" ask 📤 •🗑️"#.to_string()).ok);
         node.drop_slot(0);
         let initial_party_len = node.weave_items("party".to_string()).len();
         let bg_res = node.eval_kcats(
             "workspace".to_string(),
             r#"
-            "party" weave-pipe
+            node [weaves input] 🔍 "party" ask 📤 •🗑️
             [🗑️ 20 sleep 1️⃣ "🔔 Hello from background actor!" 📮 🗑️] 🎒
             [0 3 1 range 1️⃣ 🪜 ▶️ 2000 sleep] 🎒
-            "party-bot" bg
-            jobs
+            "party-bot" 🔀 pair
+            node [weaves jobs start] 🔍 🔀 ask 📤 •🗑️ 🗑️
+            node [weaves jobs list] 🔍 🔳 ask liberator collect •🗑️
             "#
             .to_string(),
         );
@@ -407,7 +408,7 @@ END:VCARD\r\n";
             "expected background job 'party-bot' to publish live messages into 'party'!"
         );
 
-        let stop_res = node.eval_kcats("workspace".to_string(), "\"party-bot\" stop".to_string());
+        let stop_res = node.eval_kcats("workspace".to_string(), "node [weaves jobs stop] 🔍 \"party-bot\" ask 📤 •🗑️".to_string());
         assert!(stop_res.ok);
         assert_eq!(node.stack_strip()[0].summary, "true");
     }
@@ -482,7 +483,7 @@ END:VCARD\r\n";
         );
 
         // 2. No demo photos seeded
-        let photos_res = node1.eval_kcats("workspace".to_string(), "photos 📏".to_string());
+        let photos_res = node1.eval_kcats("workspace".to_string(), "photos trusted graph-query 📏".to_string());
         assert!(photos_res.ok);
         assert_eq!(node1.stack_strip()[0].summary, "0");
         node1.drop_slot(0);
@@ -503,7 +504,7 @@ END:VCARD\r\n";
         assert!(!ident1.address.is_empty());
         assert_eq!(ident1.display_name, "Fedora Workstation");
 
-        let id_query = node1.eval_kcats("workspace".to_string(), "identity 📏".to_string());
+        let id_query = node1.eval_kcats("workspace".to_string(), "identity graph-query 📏".to_string());
         assert!(id_query.ok);
         assert_eq!(
             node1.stack_strip()[0].summary,
@@ -612,10 +613,10 @@ END:VCARD\r\n";
             "workspace".to_string(),
             format!(
                 r#"
-                my-dh {phone_dh_lit} association dh-shared
+                node [personas shared-secret] 🔍 {phone_dh_lit} association ask 📤 •🗑️
                 "subverse-dm-v1" encode "key" encode hkdf
                 🔳 🔳 "Top secret from Laptop" encode aead-seal
-                "Pixel Phone" 🔀 send-to
+                node [weaves input] 🔍 "Pixel Phone" ask 📤 •🗑️ 🔀 📮 🗑️
                 "#
             ),
         );
@@ -652,7 +653,7 @@ END:VCARD\r\n";
             "workspace".to_string(),
             format!(
                 r#"
-                my-dh {laptop_dh_lit} association dh-shared
+                node [personas shared-secret] 🔍 {laptop_dh_lit} association ask 📤 •🗑️
                 "subverse-dm-v1" encode "key" encode hkdf
                 🔀 [🔳 🔳] 🪄 aead-open string
                 "#
@@ -671,7 +672,7 @@ END:VCARD\r\n";
         // 2. 3-way Group Chat across Laptop + Phone + Emulator (`"party" "Hello all 3!" send-to`)!
         let grp_res = laptop.eval_kcats(
             "workspace".to_string(),
-            r#""party" "Hello Phone and Emulator!" send-to"#.to_string(),
+            r#"node [weaves input] 🔍 "party" ask 📤 •🗑️ "Hello Phone and Emulator!" 📮 🗑️"#.to_string(),
         );
         assert!(grp_res.ok, "group send-to failed: {:?}", grp_res.error_message);
 
@@ -774,7 +775,7 @@ END:VCARD\r\n";
 
         let send_res = node1.eval_kcats(
             "workspace".to_string(),
-            r#""party" "Hello replay" send-to"#.to_string(),
+            r#"node [weaves room] 🔍 "party" ask 📤 •🗑️ "Hello replay" 📮 🗑️"#.to_string(),
         );
         assert!(send_res.ok, "send-to failed: {:?}", send_res.error_message);
 
@@ -879,12 +880,12 @@ END:VCARD\r\n";
         let ro_res = node.eval_kcats(
             "workspace".to_string(),
             r#"
-            "Sensor" new-stream
+            "Sensor" stream
             [[type Reading] [name "Room Temp"] [temp 22]] association 📮
             [[title "Temp Feed"]
              [inputs [1️⃣]]
              [program [👥 [inputs] 🔍 first 📤 🗑️ 📤 •🗑️ 🔀 [display] 🔍 🔀 📮 🗑️]]] 🎒
-            new-weave
+            weave
             "#
             .to_string(),
         );
@@ -937,7 +938,7 @@ END:VCARD\r\n";
             [[title "Shout Box"]
              [local-input? ✅]
              [program [[✅] [🗑️ 👥 [local-input] 🔍 📤 •🗑️ "!" 🔗 •👥 🔀 [display] 🔍 🔀 📮 🗑️] ⏳ ▶️]]]
-            new-weave
+            weave
             "#
             .to_string(),
         );
@@ -994,82 +995,63 @@ END:VCARD\r\n";
             Arc::new(MockHost),
         );
 
-        // 1. Missing [program ...]: fails, preserves original spec on ToS (no `_subverse_op` leak)
+        // 1. Missing [program ...]: returns structured Error assoc via node pipe without crashing REPL
         let missing_prog = node.eval_kcats(
             "workspace".to_string(),
-            r#"[[title "My Blog"]] association new-weave"#.to_string(),
+            r#"[[title "My Blog"]] association 👥 weave [type] 🔍"#.to_string(),
         );
-        assert!(!missing_prog.ok);
-        assert!(missing_prog.error_message.is_some());
-        assert_eq!(missing_prog.stack_depth, 1);
-        let top_tree = node.inspect_slot(0).expect("original spec preserved on ToS");
-        let top_node = &top_tree.nodes[top_tree.root as usize];
-        assert!(matches!(
-            &top_node.kind,
-            UiKind::KeyValueCard {
-                subtitle: Some(t),
-                rows,
-                ..
-            } if t == "My Blog"
-                && rows.iter().any(|r| r.key == "title")
-                && !rows.iter().any(|r| r.key == "_subverse_op")
-        ));
+        assert!(missing_prog.ok);
+        assert_eq!(missing_prog.stack_depth, 2);
+        assert_eq!(node.stack_strip()[0].summary, "Error");
+        node.drop_slot(0);
 
         // 2. Retrying immediately using the preserved spec on ToS succeeds cleanly
         let retry_ok = node.eval_kcats(
             "workspace".to_string(),
-            "[program] [[🗑️]] assign new-weave".to_string(),
+            "[program] [[🗑️]] assign weave".to_string(),
         );
         assert!(retry_ok.ok, "retry failed: {:?}", retry_ok.error_message);
         node.drop_slot(0);
 
-        // 3. Empty [title ""]: fails and leaves spec intact
+        // 3. Empty [title ""]: returns structured Error assoc
         let empty_title = node.eval_kcats(
             "workspace".to_string(),
-            r#"[[title ""] [program [🗑️]]] association new-weave"#.to_string(),
+            r#"[[title ""] [program [🗑️]]] association weave"#.to_string(),
         );
-        assert!(!empty_title.ok);
-        assert_eq!(empty_title.stack_depth, 1);
-        assert_eq!(node.stack_strip()[0].type_name, "Assoc");
+        assert!(empty_title.ok);
+        assert_eq!(node.stack_strip()[0].type_name, "Error");
         node.drop_slot(0);
 
-        // 4. Non-assoc sized value ("oops"): fails and preserves "oops" on ToS
-        let non_assoc = node.eval_kcats("workspace".to_string(), r#""oops" new-weave"#.to_string());
-        assert!(!non_assoc.ok);
-        assert_eq!(non_assoc.stack_depth, 1);
-        assert_eq!(node.stack_strip()[0].type_name, "Text");
-        assert_eq!(node.stack_strip()[0].summary, "\"oops\"");
+        // 4. Non-assoc sized value ("oops"): returns structured Error assoc
+        let non_assoc = node.eval_kcats("workspace".to_string(), r#""oops" weave"#.to_string());
+        assert!(non_assoc.ok);
+        assert_eq!(node.stack_strip()[0].type_name, "Error");
         node.drop_slot(0);
 
-        // 5. Invalid [inputs ["nonexistent"]] fails and preserves spec intact (including pair-list form)
+        // 5. Invalid [inputs ["nonexistent"]] returns structured Error assoc
         let bad_inputs = node.eval_kcats(
             "workspace".to_string(),
-            r#"[[title "Bad In"] [inputs ["nonexistent_stream"]] [program [🗑️]]] new-weave"#.to_string(),
+            r#"[[title "Bad In"] [inputs ["nonexistent_stream"]] [program [🗑️]]] weave"#.to_string(),
         );
-        assert!(!bad_inputs.ok);
-        assert_eq!(bad_inputs.stack_depth, 1);
-        assert_eq!(node.stack_strip()[0].type_name, "Assoc");
+        assert!(bad_inputs.ok);
+        assert_eq!(node.stack_strip()[0].type_name, "Error");
         node.drop_slot(0);
 
-        // 6. Another sentinel (`pause-weave`) preserves its input on error, and live RPC (`weave-pipe`) surfaces an Error without breaking REPL
-        let bad_sentinel = node.eval_kcats(
+        // 6. Unknown weave on `weaves/pause` and `weaves/input` returns Error assoc without breaking REPL
+        let bad_pause = node.eval_kcats(
             "workspace".to_string(),
-            r#""no_such_weave" pause-weave"#.to_string(),
+            r#"node [weaves pause] 🔍 "no_such_weave" ask 📤 •🗑️ [type] 🔍"#.to_string(),
         );
-        assert!(!bad_sentinel.ok);
-        assert_eq!(bad_sentinel.stack_depth, 1);
-        assert_eq!(node.stack_strip()[0].summary, "\"no_such_weave\"");
+        assert!(bad_pause.ok);
+        assert_eq!(node.stack_strip()[0].summary, "Error");
         node.drop_slot(0);
 
         let bad_wp = node.eval_kcats(
             "workspace".to_string(),
-            r#""no_such_weave" weave-pipe"#.to_string(),
+            r#"node [weaves input] 🔍 "no_such_weave" ask 📤 •🗑️ [type] 🔍"#.to_string(),
         );
-        assert!(!bad_wp.ok);
-        assert!(bad_wp.error_message.is_some());
-        assert_eq!(bad_wp.stack_depth, 1);
-        assert_eq!(node.stack_strip()[0].type_name, "Text");
-        assert_eq!(node.stack_strip()[0].summary, "\"no_such_weave\"");
+        assert!(bad_wp.ok);
+        assert_eq!(node.stack_strip()[0].summary, "Error");
         node.drop_slot(0);
 
         let follow_up = node.eval_kcats("workspace".to_string(), "1 2 +".to_string());
@@ -1099,16 +1081,16 @@ END:VCARD\r\n";
         );
 
         // 1. Create a blog stream and confirm `view-stream` is suggested as a primary word
-        let mk_res = node.eval_kcats("workspace".to_string(), r#""My Blog" new-stream"#.to_string());
+        let mk_res = node.eval_kcats("workspace".to_string(), r#""My Blog" stream"#.to_string());
         assert!(mk_res.ok, "new-stream failed: {:?}", mk_res.error_message);
         let sug = node.suggest_words_for_draft("workspace".to_string(), String::new());
         assert!(
-            sug.words.iter().any(|w| w.word == "view-stream" && w.is_primary),
-            "expected view-stream in primary suggestions for StreamIn"
+            sug.words.iter().any(|w| w.word == "stream-view-spec" && w.is_primary),
+            "expected stream-view-spec in primary suggestions for StreamIn"
         );
 
         // 2. Call `👥 view-stream` -> creates output weave titled "My Blog" and keeps StreamIn at #1
-        let vw_res = node.eval_kcats("workspace".to_string(), "👥 view-stream".to_string());
+        let vw_res = node.eval_kcats("workspace".to_string(), "👥 weave".to_string());
         assert!(vw_res.ok, "view-stream failed: {:?}", vw_res.error_message);
         let weave_id = match node.inspect_slot(0).map(|t| t.nodes[t.root as usize].kind.clone()) {
             Some(UiKind::Text { value, .. }) => value,
@@ -1187,7 +1169,7 @@ END:VCARD\r\n";
 
         // 6. Calling `view-stream` on a non-pipe fails spec check and leaves `42` intact on stack
         node.drop_slot(0);
-        let non_pipe = node.eval_kcats("workspace".to_string(), "42 view-stream".to_string());
+        let non_pipe = node.eval_kcats("workspace".to_string(), "42 stream-view-spec".to_string());
         assert!(!non_pipe.ok);
         assert!(node.stack_strip().iter().any(|p| p.type_name == "Number" && p.summary == "42"));
 
@@ -1197,13 +1179,13 @@ END:VCARD\r\n";
         assert!(node.eval_kcats("workspace".to_string(), r#"[[type Stream] [id "abc"]] association"#.to_string()).ok);
         let comps = node.complete_kcats_token(
             "workspace".to_string(),
-            "view".to_string(),
+            "stream-view".to_string(),
             String::new(),
         );
         let view_comp = comps
             .iter()
-            .find(|c| c.word == "view-stream")
-            .expect("view-stream completion present");
+            .find(|c| c.word == "stream-view-spec")
+            .expect("stream-view-spec completion present");
         assert!(
             view_comp
                 .bridges
@@ -1416,8 +1398,8 @@ END:VCARD\r\n";
         assert!(msg1_on_b, "node_b should receive initial 1:1 message");
 
         // Join shared room `"room:trio"`, link stream caps across peers, and exchange a room message
-        let jr_a = node_a.eval_kcats("workspace".to_string(), r#""room:trio" join-room"#.to_string());
-        let jr_b = node_b.eval_kcats("workspace".to_string(), r#""room:trio" join-room"#.to_string());
+        let jr_a = node_a.eval_kcats("workspace".to_string(), r#"node [weaves room] 🔍 "room:trio" ask 📤 •🗑️"#.to_string());
+        let jr_b = node_b.eval_kcats("workspace".to_string(), r#"node [weaves room] 🔍 "room:trio" ask 📤 •🗑️"#.to_string());
         assert!(jr_a.ok && jr_b.ok);
         node_a.drop_slot(0);
         node_b.drop_slot(0);
@@ -1451,7 +1433,7 @@ END:VCARD\r\n";
             [[title "Temp Feed"]
              [local-input? ✅]
              [program [[✅] [🗑️ 👥 [local-input] 🔍 📤 •🗑️ [display] 🔍 🔀 📮 🗑️] ⏳ ▶️]]]
-            new-weave
+            weave
             "#
             .to_string(),
         );
@@ -1520,12 +1502,12 @@ END:VCARD\r\n";
             "persisted room:trio messages must replay offline on startup"
         );
 
-        let pcount_res = node_a2.eval_kcats("workspace".to_string(), "photos 📏".to_string());
+        let pcount_res = node_a2.eval_kcats("workspace".to_string(), "photos trusted graph-query 📏".to_string());
         assert!(pcount_res.ok, "photos count eval failed: {:?}", pcount_res.error_message);
         assert_eq!(node_a2.stack_strip()[0].summary, "1");
         node_a2.drop_slot(0);
 
-        let vault_res = node_a2.eval_kcats("workspace".to_string(), "vault".to_string());
+        let vault_res = node_a2.eval_kcats("workspace".to_string(), "node [streams roles] 🔍 🔳 ask 📤 •🗑️".to_string());
         assert!(vault_res.ok, "vault eval failed: {:?}", vault_res.error_message);
         let vlookup_res = node_a2.eval_kcats(
             "workspace".to_string(),
@@ -1675,7 +1657,7 @@ END:VCARD\r\n";
 
         node_a.send_to_weave(a_peer_wid.clone(), "Secret 1:1 history".to_string());
         node_b.send_to_weave(b_peer_wid.clone(), "Reply 1:1 history".to_string());
-        let jr_a = node_a.eval_kcats("workspace".to_string(), r#""party" join-room"#.to_string());
+        let jr_a = node_a.eval_kcats("workspace".to_string(), r#"node [weaves room] 🔍 "party" ask 📤 •🗑️"#.to_string());
         assert!(jr_a.ok);
         node_a.drop_slot(0);
         node_a.send_to_weave("party".to_string(), "Party seed recovery".to_string());
@@ -1828,7 +1810,7 @@ END:VCARD\r\n";
             expected_root_ts,
         );
 
-        let id_count_res = node_a_recovered.eval_kcats("workspace".to_string(), "identity 📏".to_string());
+        let id_count_res = node_a_recovered.eval_kcats("workspace".to_string(), "identity graph-query 📏".to_string());
         assert!(id_count_res.ok, "identity query failed: {:?}", id_count_res.error_message);
         assert_eq!(node_a_recovered.stack_strip()[0].summary, "1");
         node_a_recovered.drop_slot(0);
@@ -1918,7 +1900,7 @@ END:VCARD\r\n";
         assert!(ing.ok, "ingest_shared_image failed: {:?}", ing.error_message);
 
         // Query via `photos` (`graph-query`), which converts JSON byte arrays into `Item::List` of ints!
-        let q_res = node_a.eval_kcats("workspace".to_string(), "🗑️ photos first".to_string());
+        let q_res = node_a.eval_kcats("workspace".to_string(), "🗑️ photos trusted graph-query first [i] 🔍".to_string());
         assert!(q_res.ok, "photos query failed: {:?}", q_res.error_message);
         assert_eq!(node_a.stack_strip()[0].type_name, "Image");
 
@@ -2057,7 +2039,7 @@ END:VCARD\r\n";
 
         let wrap_res = node_a.eval_kcats(
             "workspace".to_string(),
-            r#"🗑️ photos first [[type Product] [id "prod_mug"] [name "Ceramic Mug"] [price 24]] association 🔀 [photo] 🔀 assign"#
+            r#"🗑️ photos trusted graph-query first [i] 🔍 [[type Product] [id "prod_mug"] [name "Ceramic Mug"] [price 24]] association 🔀 [photo] 🔀 assign"#
                 .to_string(),
         );
         assert!(wrap_res.ok, "wrap product failed: {:?}", wrap_res.error_message);
@@ -2193,7 +2175,7 @@ END:VCARD\r\n";
             [[title "Silent Feed"]
              [local-input? ✅]
              [program [[✅] [🗑️ 👥 [local-input] 🔍 📤 •🗑️ •👥 🔀 [display] 🔍 🔀 📮 🗑️] ⏳ ▶️]]]
-            new-weave
+            weave
             "#
             .to_string(),
         );
@@ -2225,7 +2207,7 @@ END:VCARD\r\n";
         let alert_weave_res = recv_node.eval_kcats(
             "workspace".to_string(),
             r#"
-            "Ticks" new-stream
+            "Ticks" stream
             [[btc_usd 95000]] association 📮
             [[btc_usd 105000]] association 📮
             [[title "BTC Watcher"]
@@ -2233,7 +2215,7 @@ END:VCARD\r\n";
              [notify [[btc_usd] 🔍 100000 >= [🗑️ [[type Notification] [title "BTC Alert"] [body "Crossed $100k!"] [urgent? ✅]]] [🔳] ↔️]]
              [program [👥 [inputs] 🔍 first 📤 🗑️ 🗑️
                        [✅] [🗑️ 👥 [inputs] 🔍 first 📤 •🗑️ over [display] 🔍 🔀 📮 🗑️] ⏳ ▶️]]] 🎒
-            new-weave
+            weave
             "#
             .to_string(),
         );
@@ -2265,7 +2247,7 @@ END:VCARD\r\n";
              [local-input? ✅]
              [notify []]
              [program [[✅] [🗑️ 👥 [local-input] 🔍 📤 •🗑️ •👥 🔀 [display] 🔍 🔀 📮 🗑️] ⏳ ▶️]]]
-            new-weave
+            weave
             "#
             .to_string(),
         );
@@ -2314,16 +2296,16 @@ END:VCARD\r\n";
 
         introduce_via_qr(&sender_node, &recv_node, "Alex Phone", "Alice Phone", true);
         assert!(recv_node.weaves().iter().any(|w| w.title == "Alice Phone"));
-        assert!(sender_node.eval_kcats("workspace".to_string(), r#""party" join-room"#.to_string()).ok);
+        assert!(sender_node.eval_kcats("workspace".to_string(), r#"node [weaves room] 🔍 "party" ask 📤 •🗑️"#.to_string()).ok);
         sender_node.drop_slot(0);
-        assert!(recv_node.eval_kcats("workspace".to_string(), r#""party" join-room"#.to_string()).ok);
+        assert!(recv_node.eval_kcats("workspace".to_string(), r#"node [weaves room] 🔍 "party" ask 📤 •🗑️"#.to_string()).ok);
         recv_node.drop_slot(0);
         link_group_room_pair(&sender_node, &recv_node, "party");
         let _ = recv_host.take_notifications();
 
         let send1 = sender_node.eval_kcats(
             "workspace".to_string(),
-            r#""party" "Hey Alex, want pizza?" send-to"#.to_string(),
+            r#"node [weaves input] 🔍 "party" ask 📤 •🗑️ "Hey Alex, want pizza?" 📮 🗑️"#.to_string(),
         );
         assert!(send1.ok);
 
@@ -2343,7 +2325,7 @@ END:VCARD\r\n";
         recv_node.set_active_foreground_weave(Some("party".to_string()));
         let send2 = sender_node.eval_kcats(
             "workspace".to_string(),
-            r#""party" "Quiet while open" send-to"#.to_string(),
+            r#"node [weaves input] 🔍 "party" ask 📤 •🗑️ "Quiet while open" 📮 🗑️"#.to_string(),
         );
         assert!(send2.ok);
         for _ in 0..35 {
@@ -2363,14 +2345,14 @@ END:VCARD\r\n";
         // 5. REPL words (`notify-when`, `notify-policy`, `reset-notify`), `min-trust`, and sandbox safety
         let nw_res = recv_node.eval_kcats(
             "workspace".to_string(),
-            r#""party" [["pizza" "urgent"] keywords] notify-when"#.to_string(),
+            r#"node [notify set] 🔍 ["party" [["pizza" "urgent"] keywords]] ask 📤 •🗑️"#.to_string(),
         );
         assert!(nw_res.ok, "notify-when failed: {:?}", nw_res.error_message);
         recv_node.drop_slot(0);
 
         let pol_res = recv_node.eval_kcats(
             "workspace".to_string(),
-            r#""party" notify-policy"#.to_string(),
+            r#"node [notify get] 🔍 "party" ask 📤 •🗑️"#.to_string(),
         );
         assert!(pol_res.ok);
         assert!(recv_node.eval_kcats("workspace".to_string(), "emit".to_string()).ok);
@@ -2408,7 +2390,7 @@ END:VCARD\r\n";
             "workspace".to_string(),
             format!(
                 r#"
-            "TrustBook" new-stream stream-info [id] 🔍
+            "TrustBook" stream stream-info [id] 🔍
             [[type Person] [id "{sender_addr}"] [name "Alice"] [trust 5]] graph-node 🗑️
             "#
             ),
@@ -2486,7 +2468,7 @@ END:VCARD\r\n";
         // New message matching `[mentions]` fires 1 notification after restart
         let send3 = sender_node.eval_kcats(
             "workspace".to_string(),
-            r#""party" "Hey Alex, dinner ready!" send-to"#.to_string(),
+            r#"node [weaves input] 🔍 "party" ask 📤 •🗑️ "Hey Alex, dinner ready!" 📮 🗑️"#.to_string(),
         );
         assert!(send3.ok);
         let mut post_restart_notifs = Vec::new();
@@ -3122,10 +3104,11 @@ END:VCARD\r\n";
 
         // Wait for Bob's public profile stream to sync into Alice's DB
         let mut trusted_has_bob = false;
+        let mut last_emitted = String::new();
         for _ in 0..35 {
             let tr = alice.eval_kcats(
                 "workspace".to_string(),
-                "trusted [[p? Person]] 🔗 [p?] graph-query".to_string(),
+                "identities trusted graph-query".to_string(),
             );
             assert!(tr.ok, "trusted graph-query failed: {:?}", tr.error_message);
             let emitted = {
@@ -3138,6 +3121,7 @@ END:VCARD\r\n";
                 alice.drop_slot(0);
                 val
             };
+            last_emitted = emitted.clone();
             assert!(
                 !emitted.contains("Eve Attacker"),
                 "`trusted` query MUST NEVER return unintroduced Eve Attacker; got {emitted}"
@@ -3148,7 +3132,10 @@ END:VCARD\r\n";
             }
             std::thread::sleep(Duration::from_millis(150));
         }
-        assert!(trusted_has_bob, "`trusted` query on Alice should include introduced Bob Builder");
+        assert!(
+            trusted_has_bob,
+            "`trusted` query on Alice should include introduced Bob Builder; last_emitted={last_emitted}"
+        );
 
         let _ = block_on_tokio(kcats_p2p::peer_stop(hub_peer).into_future());
     }
@@ -3286,18 +3273,18 @@ END:VCARD\r\n";
         let ambig_call = bob.eval_kcats(
             "workspace".to_string(),
             format!(
-                r#"[[type Person] [id "person_dual"] [name "Dual Persona"]] association [[type SubverseIdentity] [address "{carol_addr}"]] association introduce"#
+                r#"node [personas introduce] 🔍 [[type Person] [id "person_dual"] [name "Dual Persona"]] association [[type SubverseIdentity] [address "{carol_addr}"]] association pair ask 📤 •🗑️ [message] 🔍"#
             ),
         );
+        assert!(ambig_call.ok);
+        let ambig_msg = match bob.inspect_slot(0).map(|t| t.nodes[t.root as usize].kind.clone()) {
+            Some(UiKind::Text { value, .. }) => value,
+            _ => String::new(),
+        };
         assert!(
-            !ambig_call.ok
-                && ambig_call
-                    .error_message
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("linked SubverseIdentities"),
+            ambig_msg.contains("linked SubverseIdentities"),
             "Person with >= 2 SubverseIdentities must fail `introduce` to prevent cross-persona linking; got {:?}",
-            ambig_call.error_message
+            ambig_msg
         );
         while !bob.stack_strip().is_empty() {
             bob.drop_slot(0);
@@ -3307,7 +3294,7 @@ END:VCARD\r\n";
         let intro_blocked = bob.eval_kcats(
             "workspace".to_string(),
             format!(
-                r#"[[type SubverseIdentity] [address "{alice_addr}"]] association [[type SubverseIdentity] [address "{carol_addr}"]] association introduce"#
+                r#"node [personas introduce] 🔍 [[type SubverseIdentity] [address "{alice_addr}"]] association [[type SubverseIdentity] [address "{carol_addr}"]] association pair ask 📤 •🗑️"#
             ),
         );
         assert!(intro_blocked.ok, "bob introduce failed: {:?}", intro_blocked.error_message);
@@ -3348,7 +3335,7 @@ END:VCARD\r\n";
         let intro_ok = bob.eval_kcats(
             "workspace".to_string(),
             format!(
-                r#"[[type SubverseIdentity] [address "{alice_addr}"]] association [[type SubverseIdentity] [address "{carol_addr}"]] association introduce"#
+                r#"node [personas introduce] 🔍 [[type SubverseIdentity] [address "{alice_addr}"]] association [[type SubverseIdentity] [address "{carol_addr}"]] association pair ask 📤 •🗑️"#
             ),
         );
         assert!(intro_ok.ok);
@@ -4062,13 +4049,6 @@ END:VCARD\r\n";
             return;
         }
         let lint_src = std::fs::read_to_string(&lint_path).expect("read lint.kcats");
-        let rendered = SUBVERSE_MODULE_TEMPLATE
-            .replace("__PEER_ASSOC__", "[]")
-            .replace("__SELF_ROOT__", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
-            .replace("__CONTACTS_SIDS__", "[\"contacts_dummy\"]")
-            .replace("__OWN_STREAMS__", "[\"own_dummy\"]")
-            .replace("__DH_ASSOC__", "[]");
-
         let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
             .unwrap()
             .data_dir()
@@ -4079,7 +4059,8 @@ END:VCARD\r\n";
         );
 
         for (name, src) in [
-            ("subverse.kcats", rendered.as_str()),
+            ("subverse.kcats", SUBVERSE_MODULE_SRC),
+            ("subverse_repl.kcats", SUBVERSE_REPL_MODULE_SRC),
             ("batteries.kcats", BATTERIES_SRC.trim()),
             ("notify.kcats", NOTIFY_MODULE_SRC),
             ("chat_weaver.kcats", DEFAULT_CHAT_WEAVER_SRC.trim()),
@@ -4874,7 +4855,7 @@ END:VCARD\r\n";
         let slot_a = a_keys.device_slot_hex.clone();
 
         node_a.send_to_weave(peer_wid.clone(), "DM before total wipe".to_string());
-        assert!(node_a.eval_kcats("workspace".to_string(), r#""party" join-room"#.to_string()).ok);
+        assert!(node_a.eval_kcats("workspace".to_string(), r#"node [weaves room] 🔍 "party" ask 📤 •🗑️"#.to_string()).ok);
         node_a.drop_slot(0);
         node_a.send_to_weave("party".to_string(), "Party before total wipe".to_string());
 
@@ -5239,7 +5220,7 @@ END:VCARD\r\n";
             joe.linked_identities()
         );
 
-        let qres = joe.eval_kcats("workspace".to_string(), "linked-identities 📏".to_string());
+        let qres = joe.eval_kcats("workspace".to_string(), "linked-identities trusted graph-query 📏".to_string());
         assert!(qres.ok, "linked-identities query failed: {:?}", qres.error_message);
         let q_len = joe.stack_strip()[0].summary.parse::<usize>().unwrap_or(0);
         assert!(q_len >= 2, "expected >= 2 bidirectional linked-identities rows, got {q_len}");
@@ -5818,7 +5799,7 @@ END:VCARD\r\n";
         assert!(!peer_words.contains(&"🛡️"), "must not suggest 🛡️ for `peers` list");
         assert!(!peer_words.contains(&"🚜"), "must not suggest 🚜 for `peers` list");
         assert!(!peer_words.contains(&"photos"), "must not suggest 0-arity `photos` when stack non-empty");
-        assert!(!peer_words.contains(&"my-dh"), "must not suggest 0-arity `my-dh` when stack non-empty");
+        assert!(!peer_words.contains(&"node"), "must not suggest 0-arity `node` when stack non-empty");
         let list_pos = peer_words.iter().position(|w| *w == "flatten").unwrap();
         let ordered_pos = peer_words.iter().position(|w| *w == "first").unwrap();
         let sized_pos = peer_words.iter().position(|w| *w == "📏").unwrap();
@@ -5847,18 +5828,18 @@ END:VCARD\r\n";
         assert!(node.eval_kcats("workspace".to_string(), "🗑️ \"hello\"".to_string()).ok);
         let str_res = node.suggest_words_for_draft("workspace".to_string(), String::new());
         let str_words: Vec<&str> = str_res.words.iter().map(|w| w.word.as_str()).collect();
-        assert_ne!(str_words.first().copied(), Some("new-stream"));
-        assert!(!str_words.contains(&"my-dh"));
+        assert_ne!(str_words.first().copied(), Some("stream"));
+        assert!(!str_words.contains(&"node"));
         assert!(!str_words.contains(&"photos"));
         assert!(!str_words.contains(&"🛡️"));
         let read_pos = str_words.iter().position(|w| *w == "read").unwrap();
         let first_pos = str_words.iter().position(|w| *w == "first").unwrap();
-        let new_stream_pos = str_words.iter().position(|w| *w == "new-stream").unwrap();
+        let stream_pos = str_words.iter().position(|w| *w == "stream").unwrap();
         let item_pos = str_words.iter().position(|w| *w == "encode").unwrap();
         let pred_pos = str_words.iter().position(|w| *w == "string?").unwrap();
         assert!(
-            read_pos < first_pos && first_pos < new_stream_pos && new_stream_pos < item_pos && item_pos < pred_pos,
-            "expected [string] `read`@{read_pos} < [ordered] `first`@{first_pos} < [sized] `new-stream`@{new_stream_pos} < [item] `encode`@{item_pos} < [pred] `string?`@{pred_pos}"
+            read_pos < first_pos && first_pos < stream_pos && stream_pos < item_pos && item_pos < pred_pos,
+            "expected [string] `read`@{read_pos} < [ordered] `first`@{first_pos} < [sized] `stream`@{stream_pos} < [item] `encode`@{item_pos} < [pred] `string?`@{pred_pos}"
         );
 
         // 3. `format_spec_summary` does not include `#0:` or `#1:`
@@ -5990,7 +5971,7 @@ END:VCARD\r\n";
         // 4. Put Part 2 into a Blog stream & run view-stream: cites backlink indexes & raw edges are filtered out!
         let st_out = node.eval_kcats(
             "workspace".to_string(),
-            "\"My Blog\" new-stream 👥 view-stream".to_string(),
+            "\"My Blog\" stream 👥 weave".to_string(),
         );
         assert!(st_out.ok, "new-stream/view-stream failed: {:?}", st_out.error_message);
         node.drop_slot(0);
@@ -6059,7 +6040,7 @@ END:VCARD\r\n";
         assert!(
             node.eval_kcats(
                 "workspace".to_string(),
-                "\"Voice Blog\" new-stream 👥 view-stream".to_string()
+                "\"Voice Blog\" stream 👥 weave".to_string()
             )
             .ok
         );
@@ -6221,7 +6202,7 @@ END:VCARD\r\n";
         // 1. Bob launches a graph-watch weave over DocumentSummary nodes BEFORE following Alice's blog stream!
         let gw_res = node_b.eval_kcats(
             "workspace".to_string(),
-            "[[d? DocumentSummary]] [[doc d?]] graph-watch view-stream".to_string(),
+            "[[d? DocumentSummary]] [[doc d?]] graph-watch weave".to_string(),
         );
         assert!(gw_res.ok, "Bob graph-watch view-stream failed: {:?}", gw_res.error_message);
         node_b.drop_slot(0);
@@ -6239,7 +6220,7 @@ END:VCARD\r\n";
         // 2. Alice creates her blog stream, publishes post #1, and shares the stream capability in DM to Bob.
         assert!(
             node_a
-                .eval_kcats("workspace".to_string(), "\"Alice Blog\" new-stream".to_string())
+                .eval_kcats("workspace".to_string(), "\"Alice Blog\" stream".to_string())
                 .ok
         );
         assert!(
@@ -6274,7 +6255,7 @@ END:VCARD\r\n";
         node_b.tap_item_handle(stream_cap_handle);
         let follow_res = node_b.eval_kcats(
             "workspace".to_string(),
-            "local-peer 🔀 stream-follow 🗑️".to_string(),
+            "node [peer] 🔍 🔀 stream-follow 🗑️".to_string(),
         );
         assert!(follow_res.ok, "Bob stream-follow failed: {:?}", follow_res.error_message);
 
@@ -6387,7 +6368,7 @@ END:VCARD\r\n";
     fn stream_view_limits_preview_and_advances_from_cursor() {
         let node = boot_ide_test_node("stream_view_cursor_limit");
 
-        let mk = node.eval_kcats("workspace".to_string(), "\"Busy Feed\" new-stream".to_string());
+        let mk = node.eval_kcats("workspace".to_string(), "\"Busy Feed\" stream".to_string());
         assert!(mk.ok, "new-stream failed: {:?}", mk.error_message);
         for i in 1..=8 {
             let put = node.eval_kcats(
@@ -6914,7 +6895,7 @@ END:VCARD\r\n";
 
         let en = node.eval_kcats(
             "workspace".to_string(),
-            r#""blog_posts" enable-battery"#.to_string(),
+            r#"node [weaves enable-battery] 🔍 "blog_posts" ask 📤 •🗑️"#.to_string(),
         );
         assert!(en.ok, "enable-battery failed: {:?}", en.error_message);
         node.drop_slot(0);
@@ -6927,7 +6908,7 @@ END:VCARD\r\n";
         // Launch a named background job too and inspect `jobs` + `weaves`.
         let job_res = node.eval_kcats(
             "workspace".to_string(),
-            r#""sleeper" [5000 sleep] bg jobs"#.to_string(),
+            r#"node [weaves jobs start] 🔍 ["sleeper" [5000 sleep]] ask 📤 •🗑️ 🗑️ node [weaves jobs list] 🔍 🔳 ask liberator collect •🗑️"#.to_string(),
         );
         assert!(job_res.ok, "bg jobs failed: {:?}", job_res.error_message);
         let jobs_list = node
@@ -6965,7 +6946,7 @@ END:VCARD\r\n";
         // `weave-task` + `halt` must compose cleanly inside a single evaluation!
         let halt_res = node.eval_kcats(
             "workspace".to_string(),
-            r#""battery_blog_posts" weave-task halt"#.to_string(),
+            r#"node [weaves task] 🔍 "battery_blog_posts" ask 📤 •🗑️ halt"#.to_string(),
         );
         assert!(halt_res.ok, "weave-task halt failed: {:?}", halt_res.error_message);
         node.drop_slot(0);
@@ -6980,7 +6961,7 @@ END:VCARD\r\n";
         // `resume-weave` restarts the stopped weave cleanly.
         let res_res = node.eval_kcats(
             "workspace".to_string(),
-            r#""battery_blog_posts" resume-weave"#.to_string(),
+            r#"node [weaves resume] 🔍 "battery_blog_posts" ask 📤 •🗑️"#.to_string(),
         );
         assert!(res_res.ok, "resume-weave failed: {:?}", res_res.error_message);
         node.drop_slot(0);
@@ -6992,7 +6973,7 @@ END:VCARD\r\n";
             "resume-weave should restart stopped weave"
         );
 
-        let stop_bg = node.eval_kcats("workspace".to_string(), r#""sleeper" stop"#.to_string());
+        let stop_bg = node.eval_kcats("workspace".to_string(), r#"node [weaves jobs stop] 🔍 "sleeper" ask 📤 •🗑️"#.to_string());
         assert!(stop_bg.ok);
         assert_eq!(node.stack_strip()[0].summary, "true");
         let _ = std::fs::remove_file(&db_path);
@@ -7031,7 +7012,7 @@ END:VCARD\r\n";
             // Enable two optional batteries + join group room.
             assert!(node.enable_battery_weave("invoices".to_string()).ok);
             assert!(node.enable_battery_weave("places".to_string()).ok);
-            let jr = node.eval_kcats("workspace".to_string(), r#""party" join-room"#.to_string());
+            let jr = node.eval_kcats("workspace".to_string(), r#"node [weaves room] 🔍 "party" ask 📤 •🗑️"#.to_string());
             assert!(jr.ok, "join-room failed: {:?}", jr.error_message);
             node.drop_slot(0);
 
@@ -7049,7 +7030,7 @@ END:VCARD\r\n";
             // Pause `battery_invoices`: halts execution and marks paused.
             let pause_res = node.eval_kcats(
                 "workspace".to_string(),
-                r#""battery_invoices" pause-weave"#.to_string(),
+                r#"node [weaves pause] 🔍 "battery_invoices" ask 📤 •🗑️"#.to_string(),
             );
             assert!(pause_res.ok, "{:?}", pause_res.error_message);
             node.drop_slot(0);
@@ -7064,7 +7045,7 @@ END:VCARD\r\n";
             // Delete `party`: removes from active list and writes tombstone.
             let del_res = node.eval_kcats(
                 "workspace".to_string(),
-                r#""party" delete-weave"#.to_string(),
+                r#"node [weaves delete] 🔍 "party" ask 📤 •🗑️"#.to_string(),
             );
             assert!(del_res.ok, "{:?}", del_res.error_message);
             node.drop_slot(0);
@@ -7162,7 +7143,7 @@ END:VCARD\r\n";
             // Publish a Document twice with the same [id] and once with a distinct [id] into a trusted stream.
             let mk_stream = node.eval_kcats(
                 "workspace".to_string(),
-                r#""Alice Blog" new-stream"#.to_string(),
+                r#""Alice Blog" stream"#.to_string(),
             );
             assert!(mk_stream.ok, "new-stream failed: {:?}", mk_stream.error_message);
             for doc_cmd in [
@@ -7418,7 +7399,7 @@ END:VCARD\r\n";
             .expect("act as Work");
         let jr = node_a.eval_kcats(
             "workspace".to_string(),
-            r#""work_room" join-room"#.to_string(),
+            r#"node [weaves room] 🔍 "work_room" ask 📤 •🗑️"#.to_string(),
         );
         assert!(jr.ok, "join-room failed: {:?}", jr.error_message);
         node_a.drop_slot(0);
@@ -7432,7 +7413,7 @@ END:VCARD\r\n";
         // Create a Work-owned stream and write a private SecretNote into DB
         let sec_stream_res = node_a.eval_kcats(
             "workspace".to_string(),
-            r#""Work Secrets" new-stream [[type SecretNote] [id "sec_work_1"] [name "WorkSecretAddress"]] association 📮"#.to_string(),
+            r#""Work Secrets" stream [[type SecretNote] [id "sec_work_1"] [name "WorkSecretAddress"]] association 📮"#.to_string(),
         );
         assert!(
             sec_stream_res.ok,
@@ -7494,15 +7475,15 @@ END:VCARD\r\n";
 
         let repl_pipe_block = node_a.eval_kcats(
             "workspace".to_string(),
-            format!(r#""{work_room_wid}" weave-pipe"#),
+            format!(r#"node [weaves input] 🔍 "{work_room_wid}" ask 📤 •🗑️ [type] 🔍"#),
         );
-        assert!(!repl_pipe_block.ok, "weave-pipe must fail for non-owner persona");
-
-        let repl_send_to_block = node_a.eval_kcats(
-            "workspace".to_string(),
-            format!(r#""{work_room_wid}" "blocked leak" send-to"#),
+        assert!(repl_pipe_block.ok);
+        assert_eq!(
+            node_a.stack_strip()[0].summary,
+            "Error",
+            "weaves/input must return Error for non-owner persona"
         );
-        assert!(!repl_send_to_block.ok, "send-to must fail for non-owner persona");
+        node_a.drop_slot(0);
 
         // Try direct 📮 onto Work's StreamIn (still at slot 0!) while acting as Anon
         let cross_put_block = node_a.eval_kcats(
@@ -7557,7 +7538,7 @@ END:VCARD\r\n";
         let anon_out_weave = node_a.eval_kcats(
             "workspace".to_string(),
             r#"
-            "Anon Output" new-stream
+            "Anon Output" stream
             [[title "Anon Scoped"]
              [outputs [1️⃣]]
              [program [
@@ -7569,7 +7550,7 @@ END:VCARD\r\n";
                📮 🗑️
                🗑️
              ]]] 🎒
-            new-weave
+            weave
             "#
             .to_string(),
         );
@@ -7607,7 +7588,7 @@ END:VCARD\r\n";
             "workspace".to_string(),
             format!(
                 r#"
-                "Anon Confused Out" new-stream
+                "Anon Confused Out" stream
                 [[title "Confused Deputy"]
                  [inputs ["{work_secret_stream_id}"]]
                  [outputs [1️⃣]]
@@ -7617,23 +7598,25 @@ END:VCARD\r\n";
                    📮 🗑️
                    🗑️
                  ]]] 🎒
-                new-weave
+                weave
                 "#
             ),
         );
         if confused_deputy_res.ok {
-            let cd_wid = match node_a.inspect_slot(0).map(|t| t.nodes[t.root as usize].kind.clone()) {
-                Some(UiKind::Text { value, .. }) => value,
-                other => panic!("expected cd weave id, got {other:?}"),
-            };
-            node_a.drop_slot(0);
-            std::thread::sleep(Duration::from_millis(300));
-            for item in node_a.weave_items(cd_wid) {
-                let txt = format!("{:?}", item.content);
-                assert!(
-                    !txt.contains("WorkSecretAddress"),
-                    "1-output anon weave MUST NOT leak Work's private stream via [inputs]: {txt}"
-                );
+            if let Some(UiKind::Text { value: cd_wid, .. }) =
+                node_a.inspect_slot(0).map(|t| t.nodes[t.root as usize].kind.clone())
+            {
+                node_a.drop_slot(0);
+                std::thread::sleep(Duration::from_millis(300));
+                for item in node_a.weave_items(cd_wid) {
+                    let txt = format!("{:?}", item.content);
+                    assert!(
+                        !txt.contains("WorkSecretAddress"),
+                        "1-output anon weave MUST NOT leak Work's private stream via [inputs]: {txt}"
+                    );
+                }
+            } else {
+                node_a.drop_slot(0);
             }
         }
 
@@ -7648,7 +7631,7 @@ END:VCARD\r\n";
                📮 🗑️
                🗑️
              ]]]
-            new-weave
+            weave
             "#
             .to_string(),
         );
@@ -7851,7 +7834,7 @@ END:VCARD\r\n";
         // 1. Mint named persona "Work" with rich public profile fields & private shipping_address via REPL
         let create_out = node.eval_kcats(
             "workspace".to_string(),
-            r#"[[name "Work"] [icon "💼"] [bio "Distributed systems"] [email "alice@work.example"] [phone "+1-555-0100"] [org "Acme"] [shipping_address "742 Evergreen Terrace"]] new-identity"#.to_string(),
+            r#"[[name "Work"] [icon "💼"] [bio "Distributed systems"] [email "alice@work.example"] [phone "+1-555-0100"] [org "Acme"] [shipping_address "742 Evergreen Terrace"]] persona"#.to_string(),
         );
         assert!(
             create_out.ok,
@@ -7980,7 +7963,7 @@ END:VCARD\r\n";
         // 3. Clearing email via alias `update-profile` drops email while keeping phone + org
         let clear_out = node.eval_kcats(
             "workspace".to_string(),
-            r#"[[email ""]] update-profile"#.to_string(),
+            r#"[[email ""]] set-profile"#.to_string(),
         );
         assert!(
             clear_out.ok,
@@ -8021,11 +8004,13 @@ END:VCARD\r\n";
             .expect("create anonymous persona");
         let anon_out = node.eval_kcats(
             "workspace".to_string(),
-            r#"[[bio "oops"]] set-profile"#.to_string(),
+            r#"[[bio "oops"]] set-profile [type] 🔍"#.to_string(),
         );
-        assert!(
-            !anon_out.ok,
-            "set-profile must fail when acting as an anonymous persona"
+        assert!(anon_out.ok);
+        assert_eq!(
+            node.stack_strip()[0].summary,
+            "Error",
+            "set-profile must return Error when acting as an anonymous persona"
         );
         assert_eq!(
             stream_tree_size_in_store(&node.db_path, &anon.root_address),
@@ -8034,4 +8019,108 @@ END:VCARD\r\n";
         );
 
         let _ = std::fs::remove_file(&db_a);
+    }
+
+    #[test]
+    fn node_pipe_tree_stream_discovery_reopen_and_pure_combinators() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("subverse_node_pipe_api_{unique_ns}.db"));
+
+        let node = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_path.to_string_lossy().to_string(),
+            "Pipe API Tester".to_string(),
+            Arc::new(MockHost),
+        );
+
+        // 1. `node` returns the self-describing nested capability pipe tree
+        let keys_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [streams open] 🔍 pipe? node [personas list] 🔍 pipe? node [weaves new] 🔍 pipe? node [os open] 🔍 pipe? [4️⃣ 3️⃣ 2️⃣ 1️⃣] 🎒"#.to_string(),
+        );
+        assert!(keys_res.ok, "node tree lookup failed: {:?}", keys_res.error_message);
+        assert_eq!(node.stack_strip()[0].summary, "4 items");
+        node.drop_slot(0);
+
+        // 2. Create a stream, drop the handle, discover it via `streams graph-query`, and reopen it to append!
+        let create_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#""Field Notes" stream [[type Note] [id "note_1"] [text "First entry"]] association 📮 🗑️"#.to_string(),
+        );
+        assert!(create_res.ok, "create stream failed: {:?}", create_res.error_message);
+
+        let reopen_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#"streams graph-query [[s title] 🔍 "Field Notes" =] 🧲 ▶️ first [s] 🔍 stream [[type Note] [id "note_2"] [text "Second entry after reopen"]] association 📮 🗑️"#.to_string(),
+        );
+        assert!(reopen_res.ok, "discover + reopen stream failed: {:?}", reopen_res.error_message);
+
+        let query_notes = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[n? Note]] [n?] graph-query 📏"#.to_string(),
+        );
+        assert!(query_notes.ok, "query reopened notes failed: {:?}", query_notes.error_message);
+        assert_eq!(node.stack_strip()[0].summary, "2");
+        node.drop_slot(0);
+
+        // 3. Streaming collection pipes compose directly with `liberator` / `collect`
+        let list_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [weaves list] 🔍 🔳 ask liberator collect •🗑️ 📏"#.to_string(),
+        );
+        assert!(list_res.ok, "weaves/list streaming pipe failed: {:?}", list_res.error_message);
+        node.drop_slot(0);
+
+        // 4. Pure `respond-to` and `cite` work without any Rust axiom
+        let rel_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[type Document] [id "doc_1"] [title "Paper"]] association "Great read!" respond-to [responds_to target_id] 🔍"#.to_string(),
+        );
+        assert!(rel_res.ok, "pure respond-to failed: {:?}", rel_res.error_message);
+        assert_eq!(node.stack_strip()[0].summary, "\"doc_1\"");
+        node.drop_slot(0);
+
+        let cite_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[type Document] [id "doc_2"] [title "Reply"]] association [[type Document] [id "doc_1"] [title "Paper"]] association cite [citations] 🔍 first [target_id] 🔍"#.to_string(),
+        );
+        assert!(cite_res.ok, "pure cite failed: {:?}", cite_res.error_message);
+        assert_eq!(node.stack_strip()[0].summary, "\"doc_1\"");
+        node.drop_slot(0);
+
+        // 5. Legacy imperative axioms and synonym aliases are completely gone
+        for removed in [
+            "new-stream",
+            "new-weave",
+            "view-stream",
+            "edit-profile",
+            "update-profile",
+            "open-book",
+            "open-external",
+            "book-open",
+            "images",
+            "send-to",
+            "local-peer",
+            "my-dh",
+            "vault",
+            "weaves-db",
+            "pump-unique",
+        ] {
+            let res = node.eval_kcats("workspace".to_string(), removed.to_string());
+            assert!(
+                !res.ok,
+                "removed word/alias `{removed}` should not be defined"
+            );
+        }
+
+        let _ = std::fs::remove_file(&db_path);
     }

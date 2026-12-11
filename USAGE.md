@@ -26,7 +26,7 @@ For protocol architecture and dataset design notes, see [republishing.org](repub
    ```
    Then evaluate:
    ```kcats
-   weaves-db
+   weaves trusted graph-query [[w] 🔍] 🚜 ▶️
    ```
 3. On the **`📖 Wikipedia`** card (`weave_wikipedia`), click **`[▶ Run Weave]`** (it switches to **`[Open Weave]`**), open it, and send a query:
    - Exact title: `"Quantum mechanics"`
@@ -41,7 +41,7 @@ From `/home/v/workspace/subverse_republish` (build first if needed: `export RUST
 rm -rf /tmp/subverse_wiki_test
 ./headless/target/debug/subverse \
   --data-dir /tmp/subverse_wiki_test \
-  -p '3000 sleep "moZZPse466PNNvWj8QJ65VZZj9kKcNCMH3otS-09zgs" follow 🗑️ 3000 sleep weaves-db [new-weave] 🚜 ▶️ 🗑️ 1500 sleep "weave_wikipedia" "Matrix mechanics" send-to "weave_wikipedia" "USA" send-to "weave_wikipedia" "wiki:Rust_%28programming_language%29" send-to 20000 sleep "weave_wikipedia" weave-items [[body] unassign] 🚜 ▶️'
+  -p '3000 sleep "moZZPse466PNNvWj8QJ65VZZj9kKcNCMH3otS-09zgs" follow 🗑️ 3000 sleep weaves trusted graph-query [[w] 🔍 weave] 🚜 ▶️ 🗑️ 1500 sleep node [weaves input] 🔍 "weave_wikipedia" ask 📤 •🗑️ "Matrix mechanics" 📮 "USA" 📮 "wiki:Rust_%28programming_language%29" 📮 🗑️ 20000 sleep node [weaves items] 🔍 "weave_wikipedia" ask liberator collect •🗑️ [[body] unassign] 🚜 ▶️'
 du -sh /tmp/subverse_wiki_test
 rm -rf /tmp/subverse_wiki_test
 ```
@@ -116,7 +116,7 @@ Wait a few seconds for `"READY"` and copy the **`Root Address:`** line printed a
    ```
    Then evaluate:
    ```kcats
-   weaves-db
+   weaves trusted graph-query [[w] 🔍] 🚜 ▶️
    ```
 3. On the **Wikidata** card, click **`[▶ Run Weave]`** (it changes to **`[Open Weave]`**), open it, and send `"Douglas Adams"` or `"Q170583"`.
 4. On the **Project Gutenberg** card, click **`[▶ Run Weave]`** / **`[Open Weave]`**, send `"Pride and Prejudice"`, and click **`[📖 Open]`** on the returned `Book` card to download the Merkle-verified EPUB from `jweiss@server` and open it locally.
@@ -656,3 +656,53 @@ Example:
 Expected: step 1 upserts `bob` + `bob/has_email/work` + edge; step 2 upserts only `bob/has_email/work` (1 write); step 3 tombstones `bob/has_email/work` and its edge cleanly.
 
 
+
+---
+
+## Subverse `kcats` API (`node` Capability Pipes & Composable Queries)
+
+All external Subverse runtime state (streams, weaves, personas, contacts/follow, notifications, OS open) is exposed through a single self-describing capability association returned by `node` — zero imperative state-mutating axioms and zero synonym aliases.
+
+### 1. Core Module (`subverse_core/src/subverse.kcats`)
+
+- **`node`**: pushes a nested `association` of per-action `handoff` pipes (call anytime to inspect or look up a pipe):
+  - `node [peer] 🔍` — libp2p peer handle for base `kcats` P2P words (`peer-peers`, `stream-sync`, `blob-share`, `blob-slice`)
+  - `node [follow] 🔍` — follow a root address/identity or stream descriptor
+  - `node [streams open] 🔍` — create a new stream (title/metadata), reopen a previously created stream (`id` or `StreamMeta` record), or open a keyed (`[key ...]`) / public (`[role "public"]`) stream
+  - `node [streams roles] 🔍` — active persona's role stream IDs
+  - `node [weaves list|new|input|task|items|pause|resume|hide|show|delete|room|batteries|enable-battery] 🔍`
+  - `node [weaves jobs start|list|stop] 🔍`
+  - `node [personas list|current|new|anon|act-as|profile|unmask|introduce|encryption-key|shared-secret|trust-scope] 🔍`
+  - `node [notify get|set|reset|set-default] 🔍`
+  - `node [os open] 🔍` *(TODO: migrate OS/platform pipes such as external file open and power/battery status into base `kcats`)*
+- **`ask`** `( pipe payload -- reply-pipe )`: pure `kcats` helper that sends `[[arg payload] [reply tx]]` into `pipe` and returns the `rx` promise/stream pipe.
+  - Single-value actions send 1 item then close (`📤 •🗑️`).
+  - Collection actions (`weaves/list`, `weaves/items`, `weaves/batteries`, `weaves/jobs/list`, `personas/list`) stream items then close so you can compose with `liberator`, `keep`, `each`, `collect`, or `pump`.
+- **`pump`** `( src dst -- )` & **`unique-by`** `( [key-prog] -- [gen] )`: pure `kcats` pipe/generator combinators.
+- **Composable DB Query Builders** (push `constraints returns` for `graph-query` or `graph-watch`):
+  - `streams`, `weaves`, `photos`, `contacts`, `identity`, `identities`, `linked-identities`, `schemas`, `schema`, `responses`, `cited-by`
+  - `trusted` `( constraints returns -- scoped-constraints returns )`: prepends the active persona's live `trusted-scope` onto any query pair.
+- **Pure Data Transforms**: `stream-cap`, `item-ref`, `respond-to`, `cite`, `stream-view-spec`.
+
+### 2. Default-Enabled REPL Convenience Module (`subverse_core/src/subverse_repl.kcats`)
+
+Pure `kcats` shortcuts built strictly on `node` + `ask`:
+- `stream` — create, reopen, or open keyed/public stream (`"Notes" stream`)
+- `weave` — polymorphic launcher accepting either a Weave spec assoc or a `Stream`/`Pipe` (`"Notes" stream 👥 weave`)
+- `persona`, `act-as`, `set-profile`, `follow`, `peers`
+
+### Examples
+
+```kcats
+;; Create a stream, drop the handle, later discover & reopen it to append:
+"Field Notes" stream [[type Note] [id "n1"] [text "First"]] association 📮 🗑️
+streams graph-query [[s title] 🔍 "Field Notes" =] 🧲 ▶️ first [s] 🔍 stream
+  [[type Note] [id "n2"] [text "Second"]] association 📮 🗑️
+
+;; Composable DB queries (one-shot or live watch):
+photos trusted graph-query
+identities trusted graph-watch liberator [[i] 🔍] each [[id] 🔍] unique-by display pump
+
+;; Stream live workspace weaves and filter:
+node [weaves list] 🔍 🔳 ask [liberator [[running?] 🔍] keep collect] assemble
+```

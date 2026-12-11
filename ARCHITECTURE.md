@@ -31,7 +31,8 @@
 | `mesh_watchers.rs` | DHT slot helpers, own/sibling/public profile watchers, `Snippet` → `view:` stream materializer (`materialize_snippet_event_async`), device manifest sync, DM slot announce/poll, system & role stream watchers, relay dialer, background mesh worker |
 | `pairing_qr.rs` | Multi-device pairing offer/grant payloads & watcher, onboarding status snapshot, QR presenter/scanner handshakes, trusted intro commit & auto-intros |
 | `intro.rs` | Introduction / brokered-introduction protocol primitives & payload codecs |
-| `axioms.rs` | All `subverse` `kcats` builtins (`axiom_*`), `SUBVERSE_AXIOMS` table, persona & intro-party resolvers |
+| `node_actor.rs` | Single `node` (`AXIOM_NODE` / `AXIOM_WEAVE_NODE`) `kcats` axiom & async actor bridging per-action `handoff` pipes (`streams`, `weaves`, `personas`, `follow`, `notify`, `os`) to `SubverseNode` |
+| `axioms.rs` | Async domain helpers called by `node_actor.rs`, persona & intro-party resolvers, profile spec parser |
 | `blobs.rs` | Blob/image/audio/file stream builders, attachment filename/MIME/open-safety checks, recursive stream sync, read/write cap store registration |
 | `relations.rs` | Author identity name lookup, relation counts, item refs, reply/citation edge extraction & queries |
 | `notifications.rs` | `install_subverse_module`, sandbox revoked-word lists, notify policy prefs & predicate evaluation |
@@ -42,7 +43,7 @@
 | `audio.rs` | Audio waveform/metadata helpers |
 | `vcard.rs` | vCard import/export helpers |
 | `visual_hash.rs` | Deterministic visual-hash / avatar generation for IDs and roots |
-| `*.kcats` | Embedded scripts: `subverse.kcats`, `batteries.kcats`, `chat_weaver.kcats`, `notify.kcats` |
+| `*.kcats` | Embedded scripts: `subverse.kcats` (pure core: `node`, `ask`, `pump`, `unique-by`, query builders, pure transforms), `subverse_repl.kcats` (default-enabled REPL shortcuts), `batteries.kcats`, `chat_weaver.kcats`, `notify.kcats` |
 | `tests.rs` | Unit & P2P integration tests (`#[cfg(test)] mod tests`) |
 
 ---
@@ -98,11 +99,13 @@ Root package: `android/app/src/main/java/org/skyrod/subverse/`
 4. **Desktop**: Wire `Message` in `desktop/src/main.rs`, handler in `desktop/src/update.rs`, UI in `views_chrome.rs` / `views_workspace.rs` / `views_modals.rs` (or `ui_tree.rs` for `UiNode`s).
 5. **Android**: Wire state/actions in `MainActivity.kt` and Compose UI in `ui/UiNodeRenderer.kt`, `ui/OnboardingAndIntroSheets.kt`, `ui/RichViewerComponents.kt`, or `ui/WorkbenchComponents.kt`.
 
-### Adding a `kcats` Axiom
-1. Implement `axiom_<name>` and register it in `SUBVERSE_AXIOMS` in `subverse_core/src/axioms.rs`.
-2. Expose or wrap it in `subverse_core/src/subverse.kcats` if it needs a user-facing word/alias.
-3. Add completion/help metadata in `subverse_core/src/word_help.rs`.
+### Adding a Subverse `node` Action Pipe
+1. Add the async handler and register a `handoff` pipe in `spawn_node_actor` in `subverse_core/src/node_actor.rs` (keeping `weave_node` read-only attenuated for sandboxed weaves).
+2. Expose a pure-`kcats` combinator in `subverse_core/src/subverse.kcats` (or REPL shortcut in `subverse_core/src/subverse_repl.kcats`) if warranted — no synonym aliases.
+3. Add completion/help metadata in `subverse_core/src/word_help.rs` if custom bridges are needed.
 4. Add a unit test in `subverse_core/src/tests.rs`.
+
+> **TODO**: Migrate `node [os open]` and OS/platform capabilities (external file open, power/battery status) from `subverse_core` into base `kcats`.
 
 ---
 

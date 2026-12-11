@@ -4,62 +4,13 @@ use crate::*;
 
 pub(crate) fn install_subverse_module(
     mut env: Environment,
-    peer_assoc: &Item,
-    keys: &NodeKeys,
-    role_caps: &HashMap<String, StreamWriteCap>,
+    _peer_assoc: &Item,
+    _keys: &NodeKeys,
+    _role_caps: &HashMap<String, StreamWriteCap>,
     prev_subverse_ns: Option<&[u8]>,
     prev_extra_ns: &[Namespace],
     extra_modules: &[(String, Vec<(&'static str, &'static Builtin)>)],
 ) -> (Environment, Option<Vec<u8>>, Vec<Namespace>) {
-    let mut contacts_sids: Vec<String> = Vec::new();
-    for sid in keys.all_contacts_stream_ids(role_caps) {
-        contacts_sids.push(format!("\"{sid}\""));
-    }
-    let contacts_sids_edn = format!("[{}]", contacts_sids.join(" "));
-
-    let mut own_streams: Vec<String> = Vec::new();
-    let mut seen_own: HashSet<String> = HashSet::new();
-    let mut push_own = |sid: String| {
-        if !sid.is_empty() && seen_own.insert(sid.clone()) {
-            own_streams.push(format!("\"{sid}\""));
-        }
-    };
-    push_own(keys.vault_cap.stream_id.clone());
-    for slot in &keys.base_known_device_slots {
-        push_own(keys.derive_vault_read_cap_for_slot(slot).stream_id);
-        for r in DEFAULT_ROLES {
-            if !is_global_vault_role(r) {
-                continue;
-            }
-            push_own(keys.derive_role_read_cap_for_slot(r, slot).stream_id);
-        }
-    }
-    for slot in &keys.known_device_slots {
-        for r in DEFAULT_ROLES {
-            if is_global_vault_role(r) || r == "contacts" {
-                continue;
-            }
-            push_own(keys.derive_role_read_cap_for_slot(r, slot).stream_id);
-        }
-    }
-    for r in DEFAULT_ROLES {
-        if r == "contacts" {
-            continue;
-        }
-        let sid = role_caps
-            .get(r)
-            .map(|c| c.stream_id.clone())
-            .unwrap_or_else(|| keys.derive_role_cap(r).stream_id);
-        push_own(sid);
-    }
-    let own_streams_edn = format!("[{}]", own_streams.join(" "));
-    let module_src = SUBVERSE_MODULE_TEMPLATE
-        .replace("__PEER_ASSOC__", &peer_assoc.emit())
-        .replace("__DH_ASSOC__", &keys.dh_assoc.emit())
-        .replace("__SELF_ROOT__", &keys.root_address)
-        .replace("__CONTACTS_SIDS__", &contacts_sids_edn)
-        .replace("__OWN_STREAMS__", &own_streams_edn);
-
     if let Some(old_ns) = prev_subverse_ns {
         env.dictionary.modules.retain(|m| m.as_slice() != old_ns);
         let words_mut = env.dictionary.words.mutate();
@@ -72,9 +23,12 @@ pub(crate) fn install_subverse_module(
     }
 
     let subverse_ns = env
-        .register_module_with_axioms(&module_src, &SUBVERSE_AXIOMS)
+        .register_module_with_axioms(SUBVERSE_MODULE_SRC, SUBVERSE_AXIOMS)
         .ok()
         .map(|ns| (*ns).clone());
+
+    // Default-enabled pure-kcats REPL convenience module (built strictly on `node` + `ask`).
+    let _ = env.register_module_with_axioms(SUBVERSE_REPL_MODULE_SRC, &[]);
 
     let mut new_extra_ns = Vec::with_capacity(extra_modules.len());
     for (src, axioms) in extra_modules {
@@ -85,15 +39,15 @@ pub(crate) fn install_subverse_module(
     (env, subverse_ns, new_extra_ns)
 }
 
+const WEAVE_NODE_OVERRIDE_SRC: &str =
+    "[[node [[spec [🔳 [association]]] [doc \"Read-only sandboxed Subverse node handle (peer + trust-scope only).\"]]]]";
+
 pub(crate) const NOTIFY_REVOKED_WORDS: &[&str] = &[
-    "add-battery",
+    "act-as",
     "aead-open",
     "aead-seal",
     "animate",
-    "archive-weave",
     "attend",
-    "batteries",
-    "bg",
     "blob-file",
     "blob-get",
     "blob-info",
@@ -101,20 +55,14 @@ pub(crate) const NOTIFY_REVOKED_WORDS: &[&str] = &[
     "blob-share",
     "blob-slice",
     "blob-sync",
-    "book-open",
     "cache",
-    "cite",
-    "cited-by",
     "cursor-get",
     "cursor-set",
     "cypher-write",
     "decache",
     "default-peer",
-    "delete-weave",
     "dht-get",
     "dht-put",
-    "enable-battery",
-    "ensure-stream",
     "file-in",
     "file-out",
     "follow",
@@ -128,49 +76,26 @@ pub(crate) const NOTIFY_REVOKED_WORDS: &[&str] = &[
     "graph-view-step",
     "graph-watch",
     "halt",
-    "handoff",
-    "hide-weave",
-    "introduce",
-    "jobs",
-    "join-room",
-    "link-identity",
-    "local-peer",
-    "new-stream",
-    "new-weave",
-    "notify-default",
-    "notify-policy",
-    "notify-when",
-    "open-book",
-    "open-external",
-    "pause-weave",
+    "node",
     "peer-connect",
     "peer-peers",
     "peer-relay",
     "peer-start",
     "peer-stop",
+    "peers",
+    "persona",
     "pipe-info",
     "platform",
-    "public-stream",
     "random",
-    "receiver",
-    "remove-weave",
-    "reset-notify",
-    "respond-to",
-    "responses",
-    "resume-weave",
     "root-assign",
     "root-create",
     "root-revoke",
     "root-revoke-self",
-    "send-to",
-    "sender",
     "serversocket",
-    "show-weave",
+    "set-profile",
     "socket",
     "standard",
-    "start-weave",
-    "starter-weaves",
-    "stop",
+    "stream",
     "stream-cap",
     "stream-chunk",
     "stream-create",
@@ -184,27 +109,8 @@ pub(crate) const NOTIFY_REVOKED_WORDS: &[&str] = &[
     "stream-sync",
     "stream-unfollow",
     "stream-unlock",
-    "task-for",
     "timer",
-    "unhide-weave",
-    "vault",
-    "view-stream",
-    "weave-items",
-    "weave-job",
-    "weave-pipe",
-    "weave-task",
-    "weaves",
-    "my-identities",
-    "personas",
-    "new-identity",
-    "new-persona",
-    "set-profile",
-    "update-profile",
-    "edit-profile",
-    "new-anon",
-    "act-as",
-    "unmask-as",
-    "prove-identity",
+    "weave",
 ];
 
 pub(crate) const WEAVE_REVOKED_WORDS: &[&str] = &[
@@ -215,12 +121,7 @@ pub(crate) const WEAVE_REVOKED_WORDS: &[&str] = &[
     "socket",
     "serversocket",
     "platform",
-    "book-open",
-    "open-book",
-    "open-external",
-    // Secrets, identity keys & vault access
-    "my-dh",
-    "vault",
+    // Secrets & crypto keys
     "root-create",
     "root-assign",
     "root-revoke",
@@ -255,66 +156,29 @@ pub(crate) const WEAVE_REVOKED_WORDS: &[&str] = &[
     "stream-share",
     "stream-unfollow",
     "stream-unlock",
-    "new-stream",
-    "ensure-stream",
-    "public-stream",
     "blob-put",
     "blob-share",
     "blob-file",
-    // Workspace & trust mutations
-    "new-weave",
-    "view-stream",
-    "weave-pipe",
-    "weave-task",
-    "task-for",
-    "weave-job",
-    "weaves",
-    "pause-weave",
-    "resume-weave",
-    "start-weave",
-    "hide-weave",
-    "show-weave",
-    "unhide-weave",
-    "delete-weave",
-    "archive-weave",
-    "remove-weave",
-    "batteries",
-    "starter-weaves",
-    "enable-battery",
-    "add-battery",
-    "weave-items",
-    "join-room",
-    "send-to",
-    "introduce",
-    "link-identity",
-    "follow",
-    "bg",
-    "jobs",
-    "stop",
-    "notify-when",
-    "reset-notify",
-    "notify-policy",
-    "notify-default",
-    "my-identities",
-    "personas",
-    "new-identity",
-    "new-persona",
-    "set-profile",
-    "update-profile",
-    "edit-profile",
-    "new-anon",
+    // Full `node` handle & REPL convenience mutators (read-only `node` is re-bound below)
+    "node",
+    "stream",
+    "weave",
+    "persona",
     "act-as",
-    "unmask-as",
-    "prove-identity",
+    "set-profile",
+    "follow",
+    "peers",
 ];
 
 /// Builds the read-only DB sandbox dictionary for notification predicates:
-/// strips mutating/I/O/network/concurrency/sentinel words while retaining read-only
-/// `graph-query`, `cypher`, `graph-fts`, `graph-activate`, `identity-status`, `timestamps`,
-/// `trusted`, `photos`, `images`, `contacts`, `identity`, `weaves-db`, `schemas`, `schema`, and registers `notify.kcats`.
+/// strips mutating/I/O/network/concurrency words, binds a read-only `node` (for `trusted`),
+/// retains read-only `graph-query`, `cypher`, `graph-fts`, `graph-activate`, `identity-status`,
+/// `timestamps`, `trusted`, query builders (`photos`, `contacts`, `identity`, `weaves`, `schemas`, `schema`),
+/// and registers `notify.kcats`.
 pub(crate) fn build_notify_dictionary(base_env: &Environment, extra_module_ns: &[Namespace]) -> Dictionary {
     let mut dict = base_env.dictionary.clone();
     strip_words_from_dict(&mut dict, NOTIFY_REVOKED_WORDS, extra_module_ns);
+    let _ = dict.register_module_with_axioms(WEAVE_NODE_OVERRIDE_SRC, &[("node", &AXIOM_WEAVE_NODE)]);
     let _ = dict.register_module_with_axioms(NOTIFY_MODULE_SRC, &[]);
     dict
 }
@@ -322,11 +186,11 @@ pub(crate) fn build_notify_dictionary(base_env: &Environment, extra_module_ns: &
 /// Builds the capability-restricted sandbox dictionary for custom & republished Weaves:
 /// permits read queries, live `GraphWatch`, `stream-sync`/`stream-follow` on shard/stream handles,
 /// `blob-slice`/`blob-get`/`blob-sync`/`blob-info`, `pipe-info`/`stream-info`/`stream-cap`, and
-/// `local-peer`; revokes filesystem, stdio, sockets, OS-spawn, secrets, raw DHT/peer control,
-/// DB/stream/blob writes, workspace mutations, and host-extension modules.
+/// an attenuated read-only `node` (`peer` + `personas/trust-scope` only).
 pub(crate) fn build_weave_dictionary(base_env: &Environment, extra_module_ns: &[Namespace]) -> Dictionary {
     let mut dict = base_env.dictionary.clone();
     strip_words_from_dict(&mut dict, WEAVE_REVOKED_WORDS, extra_module_ns);
+    let _ = dict.register_module_with_axioms(WEAVE_NODE_OVERRIDE_SRC, &[("node", &AXIOM_WEAVE_NODE)]);
     dict
 }
 

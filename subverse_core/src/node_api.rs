@@ -64,7 +64,7 @@ impl SubverseNode {
     pub fn loaded_schemas(&self) -> Vec<SchemaSummary> {
         let mut query_env = self.inner.lock().unwrap().env.clone();
         query_env.stack = Default::default();
-        if serialize::parse_input(&mut query_env, "schemas".to_string()).is_err() {
+        if serialize::parse_input(&mut query_env, "schemas graph-query".to_string()).is_err() {
             return Vec::new();
         }
         let evaluated = eval_with_scoped_db(&self.db_path, query_env);
@@ -343,7 +343,7 @@ impl SubverseNode {
                     guard.announced_dm_weaves.clear();
                     guard.history.push(HistoryEntry {
                         action_label: format!("Connected to Relay Hub {clean}"),
-                        kcats_source: format!("local-peer \"{clean}\" peer-relay"),
+                        kcats_source: format!("node [peer] 🔍 \"{clean}\" peer-relay"),
                     });
                     guard.self_ref.as_ref().and_then(Weak::upgrade)
                 };
@@ -384,7 +384,7 @@ impl SubverseNode {
             Ok(_) => {
                 self.inner.lock().unwrap().history.push(HistoryEntry {
                     action_label: format!("Dialed peer {clean}"),
-                    kcats_source: format!("local-peer \"{clean}\" peer-connect"),
+                    kcats_source: format!("node [peer] 🔍 \"{clean}\" peer-connect"),
                 });
                 EvalOutcome {
                     ok: true,

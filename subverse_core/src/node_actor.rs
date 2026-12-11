@@ -1,0 +1,1452 @@
+#[allow(unused_imports)]
+use crate::*;
+
+use std::future::Future;
+use std::ops::Index;
+use std::sync::Weak;
+
+pub(crate) static AXIOM_NODE: Builtin = Builtin {
+    f: &axiom_node,
+    name: "node",
+};
+
+pub(crate) static AXIOM_WEAVE_NODE: Builtin = Builtin {
+    f: &axiom_weave_node,
+    name: "node",
+};
+
+pub(crate) static SUBVERSE_AXIOMS: &[(&'static str, &'static Builtin)] = &[("node", &AXIOM_NODE)];
+
+pub(crate) fn axiom_node(env: &mut Environment) -> StepResult {
+    let node = match lookup_current_node() {
+        Ok(n) => n,
+        Err(msg) => {
+            subverse_axiom_err(env, "node", Vec::new(), &msg);
+            return StepResult::Done;
+        }
+    };
+    let cap = node.inner.lock().unwrap().node_cap_assoc.clone();
+    match cap {
+        Some(item) => env.stack.push_front(item),
+        None => subverse_axiom_err(
+            env,
+            "node",
+            Vec::new(),
+            "Subverse node capability pipes are not initialized.",
+        ),
+    }
+    StepResult::Done
+}
+
+pub(crate) fn axiom_weave_node(env: &mut Environment) -> StepResult {
+    let node = match lookup_current_node() {
+        Ok(n) => n,
+        Err(msg) => {
+            subverse_axiom_err(env, "node", Vec::new(), &msg);
+            return StepResult::Done;
+        }
+    };
+    let cap = node.inner.lock().unwrap().weave_node_cap_assoc.clone();
+    match cap {
+        Some(item) => env.stack.push_front(item),
+        None => subverse_axiom_err(
+            env,
+            "node",
+            Vec::new(),
+            "Subverse weave capability pipes are not initialized.",
+        ),
+    }
+    StepResult::Done
+}
+
+fn node_error_item(op: &str, msg: impl Into<String>) -> Item {
+    assoc::Association::derive_iter([
+        (fit!("type"), fit!("Error")),
+        (fit!("op"), op.to_string().fit()),
+        (fit!("message"), msg.into().fit()),
+    ])
+    .fit()
+}
+
+fn extract_pipe_request(raw: Item) -> (Item, Option<flume::Sender<Item>>) {
+    if let Some(entries) = extract_assoc_entries(&raw) {
+        if let Some(Item::Handoff(h)) = entries.get("reply") {
+            let arg = entries.get("arg").cloned().unwrap_or(Item::Nothing);
+            return (arg, h.sender.clone());
+        }
+    }
+    (raw, None)
+}
+
+fn assoc_from_pairs(pairs: Vec<(&str, Item)>) -> Item {
+    assoc::Association::derive_iter(
+        pairs
+            .into_iter()
+            .map(|(k, v)| (key_item_from_str(k), v)),
+    )
+    .fit()
+}
+
+fn spawn_single_pipe<F, Fut>(
+    node_weak: &Weak<SubverseNode>,
+    aborts: &mut Vec<AbortHandle>,
+    op: &'static str,
+    handler: F,
+) -> Item
+where
+    F: Fn(Arc<SubverseNode>, Item) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Item, String>> + Send + 'static,
+{
+    let (handoff, rx) = Handoff::unbounded_sink();
+    let weak = node_weak.clone();
+    let handler = Arc::new(handler);
+    let handle = TOKIO_RT.spawn(async move {
+        while let Ok(raw) = rx.recv_async().await {
+            let Some(node) = weak.upgrade() else {
+                break;
+            };
+            let (arg, reply_tx) = extract_pipe_request(raw);
+            let h = handler.clone();
+            TOKIO_RT.spawn(async move {
+                let item = match h(node, arg).await {
+                    Ok(v) => v,
+                    Err(msg) => node_error_item(op, msg),
+                };
+                if let Some(tx) = reply_tx {
+                    let _ = tx.send_async(item).await;
+                }
+            });
+        }
+    });
+    aborts.push(handle.abort_handle());
+    Item::Handoff(Box::new(handoff))
+}
+
+fn spawn_stream_pipe<F, Fut>(
+    node_weak: &Weak<SubverseNode>,
+    aborts: &mut Vec<AbortHandle>,
+    op: &'static str,
+    handler: F,
+) -> Item
+where
+    F: Fn(Arc<SubverseNode>, Item) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Vec<Item>, String>> + Send + 'static,
+{
+    let (handoff, rx) = Handoff::unbounded_sink();
+    let weak = node_weak.clone();
+    let handler = Arc::new(handler);
+    let handle = TOKIO_RT.spawn(async move {
+        while let Ok(raw) = rx.recv_async().await {
+            let Some(node) = weak.upgrade() else {
+                break;
+            };
+            let (arg, reply_tx) = extract_pipe_request(raw);
+            let h = handler.clone();
+            TOKIO_RT.spawn(async move {
+                match h(node, arg).await {
+                    Ok(items) => {
+                        if let Some(tx) = reply_tx {
+                            for it in items {
+                                if tx.send_async(it).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        if let Some(tx) = reply_tx {
+                            let _ = tx.send_async(node_error_item(op, msg)).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    aborts.push(handle.abort_handle());
+    Item::Handoff(Box::new(handoff))
+}
+
+pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<AbortHandle>) {
+    let weak = Arc::downgrade(node);
+    let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+    let mut aborts: Vec<AbortHandle> = Vec::new();
+
+    // --- streams ---
+    let streams_open = spawn_single_pipe(&weak, &mut aborts, "streams/open", handle_streams_open);
+    let streams_roles =
+        spawn_single_pipe(&weak, &mut aborts, "streams/roles", handle_streams_roles);
+    let streams_assoc = assoc_from_pairs(vec![("open", streams_open), ("roles", streams_roles)]);
+
+    // --- follow ---
+    let follow_pipe = spawn_single_pipe(&weak, &mut aborts, "follow", handle_follow);
+
+    // --- weaves & weaves/jobs ---
+    let weaves_list = spawn_stream_pipe(&weak, &mut aborts, "weaves/list", handle_weaves_list);
+    let weaves_new = spawn_single_pipe(&weak, &mut aborts, "weaves/new", handle_weaves_new);
+    let weaves_input = spawn_single_pipe(&weak, &mut aborts, "weaves/input", handle_weaves_input);
+    let weaves_task = spawn_single_pipe(&weak, &mut aborts, "weaves/task", handle_weaves_task);
+    let weaves_items = spawn_stream_pipe(&weak, &mut aborts, "weaves/items", handle_weaves_items);
+    let weaves_pause = spawn_single_pipe(&weak, &mut aborts, "weaves/pause", handle_weaves_pause);
+    let weaves_resume =
+        spawn_single_pipe(&weak, &mut aborts, "weaves/resume", handle_weaves_resume);
+    let weaves_hide = spawn_single_pipe(&weak, &mut aborts, "weaves/hide", handle_weaves_hide);
+    let weaves_show = spawn_single_pipe(&weak, &mut aborts, "weaves/show", handle_weaves_show);
+    let weaves_delete =
+        spawn_single_pipe(&weak, &mut aborts, "weaves/delete", handle_weaves_delete);
+    let weaves_room = spawn_single_pipe(&weak, &mut aborts, "weaves/room", handle_weaves_room);
+    let weaves_batteries = spawn_stream_pipe(
+        &weak,
+        &mut aborts,
+        "weaves/batteries",
+        handle_weaves_batteries,
+    );
+    let weaves_enable_battery = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "weaves/enable-battery",
+        handle_weaves_enable_battery,
+    );
+
+    let jobs_start = spawn_single_pipe(&weak, &mut aborts, "weaves/jobs/start", handle_jobs_start);
+    let jobs_list = spawn_stream_pipe(&weak, &mut aborts, "weaves/jobs/list", handle_jobs_list);
+    let jobs_stop = spawn_single_pipe(&weak, &mut aborts, "weaves/jobs/stop", handle_jobs_stop);
+    let jobs_assoc = assoc_from_pairs(vec![
+        ("start", jobs_start),
+        ("list", jobs_list),
+        ("stop", jobs_stop),
+    ]);
+
+    let weaves_assoc = assoc_from_pairs(vec![
+        ("list", weaves_list),
+        ("new", weaves_new),
+        ("input", weaves_input),
+        ("task", weaves_task),
+        ("items", weaves_items),
+        ("pause", weaves_pause),
+        ("resume", weaves_resume),
+        ("hide", weaves_hide),
+        ("show", weaves_show),
+        ("delete", weaves_delete),
+        ("room", weaves_room),
+        ("batteries", weaves_batteries),
+        ("enable-battery", weaves_enable_battery),
+        ("jobs", jobs_assoc),
+    ]);
+
+    // --- personas ---
+    let personas_list =
+        spawn_stream_pipe(&weak, &mut aborts, "personas/list", handle_personas_list);
+    let personas_current = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "personas/current",
+        handle_personas_current,
+    );
+    let personas_new = spawn_single_pipe(&weak, &mut aborts, "personas/new", handle_personas_new);
+    let personas_anon =
+        spawn_single_pipe(&weak, &mut aborts, "personas/anon", handle_personas_anon);
+    let personas_act_as = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "personas/act-as",
+        handle_personas_act_as,
+    );
+    let personas_profile = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "personas/profile",
+        handle_personas_profile,
+    );
+    let personas_unmask = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "personas/unmask",
+        handle_personas_unmask,
+    );
+    let personas_introduce = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "personas/introduce",
+        handle_personas_introduce,
+    );
+    let personas_enc_key = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "personas/encryption-key",
+        handle_personas_encryption_key,
+    );
+    let personas_shared_secret = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "personas/shared-secret",
+        handle_personas_shared_secret,
+    );
+    let personas_trust_scope = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "personas/trust-scope",
+        handle_personas_trust_scope,
+    );
+
+    let personas_assoc = assoc_from_pairs(vec![
+        ("list", personas_list),
+        ("current", personas_current),
+        ("new", personas_new),
+        ("anon", personas_anon),
+        ("act-as", personas_act_as),
+        ("profile", personas_profile),
+        ("unmask", personas_unmask),
+        ("introduce", personas_introduce),
+        ("encryption-key", personas_enc_key),
+        ("shared-secret", personas_shared_secret),
+        ("trust-scope", personas_trust_scope.clone()),
+    ]);
+
+    // --- notify ---
+    let notify_get = spawn_single_pipe(&weak, &mut aborts, "notify/get", handle_notify_get);
+    let notify_set = spawn_single_pipe(&weak, &mut aborts, "notify/set", handle_notify_set);
+    let notify_reset = spawn_single_pipe(&weak, &mut aborts, "notify/reset", handle_notify_reset);
+    let notify_set_default = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "notify/set-default",
+        handle_notify_set_default,
+    );
+    let notify_assoc = assoc_from_pairs(vec![
+        ("get", notify_get),
+        ("set", notify_set),
+        ("reset", notify_reset),
+        ("set-default", notify_set_default),
+    ]);
+
+    // --- os ---
+    let os_open = spawn_single_pipe(&weak, &mut aborts, "os/open", handle_os_open);
+    let os_assoc = assoc_from_pairs(vec![("open", os_open)]);
+
+    let full_node = assoc_from_pairs(vec![
+        ("peer", peer_assoc.clone()),
+        ("follow", follow_pipe),
+        ("streams", streams_assoc),
+        ("weaves", weaves_assoc),
+        ("personas", personas_assoc),
+        ("notify", notify_assoc),
+        ("os", os_assoc),
+    ]);
+
+    // Read-only attenuated `node` for sandboxed weaves: only `peer` + `personas/trust-scope`.
+    let weave_personas = assoc_from_pairs(vec![("trust-scope", personas_trust_scope)]);
+    let weave_node = assoc_from_pairs(vec![("peer", peer_assoc), ("personas", weave_personas)]);
+
+    (full_node, weave_node, aborts)
+}
+
+// ---------------------------------------------------------------------------
+// Stream handlers
+// ---------------------------------------------------------------------------
+
+fn has_writable_keyring_in_store(db_path: &Path, stream_id: &str) -> bool {
+    let Ok(shared) = kcats_db::open_shared_store(db_path) else {
+        return false;
+    };
+    let Ok(store) = shared.lock() else {
+        return false;
+    };
+    store
+        .get_keyring(stream_id)
+        .ok()
+        .flatten()
+        .is_some_and(|kr| {
+            kr.signing_secret.is_some()
+                || (kr.auth_script.is_some() && kr.signer_prog.is_some())
+        })
+}
+
+async fn open_public_profile_stream(node: &Arc<SubverseNode>) -> Result<Item, String> {
+    let keys = node.keys_snapshot();
+    if !keys.provisioned || keys.device_slot_hex.is_empty() {
+        return Err("Complete key setup before opening public stream.".to_string());
+    }
+    {
+        let n = node.clone();
+        let root = keys.root_address.clone();
+        tokio::task::spawn_blocking(move || n.ensure_persona_root_published(&root))
+            .await
+            .map_err(|e| format!("task join error: {e}"))??;
+    }
+    let prof_sid = derive_profile_stream_id_for_slot(&keys.root_id_bytes, &keys.device_slot_hex);
+    let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+    let meta: Item = assoc::Association::derive_iter([
+        (fit!("type"), fit!("StreamMeta")),
+        (fit!("title"), "Public Profile".to_string().fit()),
+    ])
+    .fit();
+    let mut p_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("id"), prof_sid.clone().fit()),
+        (fit!("encrypted"), false.fit()),
+        (fit!("share"), true.fit()),
+        (fit!("provide"), true.fit()),
+        (fit!("skip-unchanged"), true.fit()),
+        (fit!("metadata"), meta),
+    ];
+    if !keys.deleg_lock_edn.is_empty() && !keys.deleg_signer_edn.is_empty() {
+        if let (Some(l), Some(s)) = (
+            serialize::parse(keys.deleg_lock_edn.clone())
+                .ok()
+                .and_then(|mut x| x.pop_front()),
+            serialize::parse(keys.deleg_signer_edn.clone())
+                .ok()
+                .and_then(|mut x| x.pop_front()),
+        ) {
+            p_pairs.push((fit!("lock"), l));
+            p_pairs.push((fit!("signer"), s));
+            p_pairs.push((fit!("script-hash"), keys.root_id_bytes.to_vec().fit()));
+            p_pairs.push((fit!("root-id"), keys.root_id_bytes.to_vec().fit()));
+        }
+    } else {
+        let prof_sec = hkdf_derive_32(
+            &keys.root_id_bytes,
+            b"subverse-profile-stream-v1",
+            keys.device_slot_hex.as_bytes(),
+        );
+        p_pairs.push((fit!("secret"), prof_sec.to_vec().fit()));
+    }
+    let p_opts: Item = assoc::Association::derive_iter(p_pairs).fit();
+    let opened = kcats_p2p::with_scoped_writer_root(
+        Some(keys.root_address.clone()),
+        kcats_p2p::stream_open(peer_assoc, p_opts).into_future(),
+    )
+    .await
+    .map_err(|e| format!("public stream open failed: {e:?}"))?;
+    grant_stream_to_persona(&node.db_path, &keys.root_address, &prof_sid);
+    spawn_own_profile_slot_watcher(node, &keys.device_slot_hex);
+    sync_profile_slots_async(node).await;
+    Ok(opened)
+}
+
+async fn open_keyed_stream(
+    node: &Arc<SubverseNode>,
+    entries: &BTreeMap<String, Item>,
+) -> Result<Item, String> {
+    let keys = node.keys_snapshot();
+    if !keys.provisioned {
+        return Err("Complete key setup before opening a keyed stream.".to_string());
+    }
+    {
+        let n = node.clone();
+        let root = keys.root_address.clone();
+        tokio::task::spawn_blocking(move || n.ensure_persona_root_published(&root))
+            .await
+            .map_err(|e| format!("task join error: {e}"))??;
+    }
+
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = Vec::new();
+    let mut has_secret = false;
+    let mut has_lock = false;
+    let mut has_signer = false;
+    let mut has_share = false;
+    let mut has_meta = false;
+    let mut title_opt: Option<String> = None;
+    let key_opt = entries
+        .get("key")
+        .or_else(|| entries.get("role"))
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    for (k, v) in entries {
+        match k.as_str() {
+            "key" | "role" => {}
+            "title" => {
+                title_opt = item_as_str(v).filter(|s| !s.trim().is_empty());
+            }
+            "secret" => {
+                has_secret = true;
+                pairs.push((fit!("secret"), v.clone()));
+            }
+            "lock" => {
+                has_lock = true;
+                pairs.push((fit!("lock"), v.clone()));
+            }
+            "signer" => {
+                has_signer = true;
+                pairs.push((fit!("signer"), v.clone()));
+            }
+            "share" => {
+                has_share = true;
+                pairs.push((fit!("share"), v.clone()));
+            }
+            "metadata" => {
+                has_meta = true;
+                if *v != Item::Nothing {
+                    pairs.push((fit!("metadata"), v.clone()));
+                }
+            }
+            _ => {
+                pairs.push((key_item_from_str(k), v.clone()));
+            }
+        }
+    }
+
+    if !has_secret {
+        let key_str = key_opt
+            .as_deref()
+            .ok_or_else(|| "Keyed stream spec requires [key \"...\"] or [secret ...]".to_string())?;
+        let derived_secret =
+            hkdf_derive_32(&keys.root_id_bytes, b"subverse-keyed-stream-v1", key_str.as_bytes());
+        pairs.push((fit!("secret"), derived_secret.to_vec().fit()));
+        if title_opt.is_none() {
+            title_opt = Some(key_str.to_string());
+        }
+    }
+    if !has_lock && !has_signer && !keys.deleg_lock_edn.is_empty() && !keys.deleg_signer_edn.is_empty()
+    {
+        if let (Some(l), Some(s)) = (
+            serialize::parse(keys.deleg_lock_edn.clone())
+                .ok()
+                .and_then(|mut x| x.pop_front()),
+            serialize::parse(keys.deleg_signer_edn.clone())
+                .ok()
+                .and_then(|mut x| x.pop_front()),
+        ) {
+            pairs.push((fit!("lock"), l));
+            pairs.push((fit!("signer"), s));
+            pairs.push((fit!("script-hash"), keys.root_id_bytes.to_vec().fit()));
+            pairs.push((fit!("root-id"), keys.root_id_bytes.to_vec().fit()));
+        }
+    }
+    if !has_share {
+        pairs.push((fit!("share"), true.fit()));
+    }
+    if !has_meta {
+        if let Some(title) = title_opt {
+            let meta: Item = assoc::Association::derive_iter([
+                (fit!("type"), fit!("StreamMeta")),
+                (fit!("title"), title.fit()),
+            ])
+            .fit();
+            pairs.push((fit!("metadata"), meta));
+        }
+    }
+
+    let open_opts = assoc::Association::derive_iter(pairs).fit();
+    let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+    let stream_in = kcats_p2p::with_scoped_writer_root(
+        Some(keys.root_address.clone()),
+        kcats_p2p::stream_open(peer_assoc, open_opts).into_future(),
+    )
+    .await
+    .map_err(|e| format!("streams/open failed: {e:?}"))?;
+    if let Item::StreamIn(ref s_in) = stream_in {
+        grant_stream_to_persona(&node.db_path, &keys.root_address, &s_in.stream_id);
+    }
+    Ok(stream_in)
+}
+
+async fn handle_streams_open(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let keys = node.keys_snapshot();
+    let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+    let writer_scope = keys.provisioned.then(|| keys.root_address.clone());
+
+    // 1. Bare string: reopen existing writable stream by ID, otherwise create new stream with title.
+    if let Some(s) = item_as_str(&arg) {
+        let clean = s.trim().to_string();
+        if clean.is_empty() {
+            return Err("streams/open requires a non-empty title or stream ID.".to_string());
+        }
+        if has_writable_keyring_in_store(&node.db_path, &clean) {
+            let opened = kcats_p2p::with_scoped_writer_root(
+                writer_scope,
+                kcats_p2p::stream_open(peer_assoc, clean.fit()).into_future(),
+            )
+            .await
+            .map_err(|e| format!("reopen stream failed: {e:?}"))?;
+            return Ok(opened);
+        }
+        // Create new stream with title `clean`.
+        if keys.provisioned {
+            let n = node.clone();
+            let root = keys.root_address.clone();
+            tokio::task::spawn_blocking(move || n.ensure_persona_root_published(&root))
+                .await
+                .map_err(|e| format!("task join error: {e}"))??;
+        }
+        let meta_assoc: Item = assoc::Association::derive_iter([
+            (fit!("type"), fit!("StreamMeta")),
+            (fit!("title"), clean.fit()),
+        ])
+        .fit();
+        return open_new_stream_with_meta(&node, &keys, peer_assoc, meta_assoc).await;
+    }
+
+    // 2. Association: public role, keyed stream, existing StreamMeta/record reopen, or new stream metadata.
+    if let Some(entries) = extract_assoc_entries(&arg) {
+        if entries
+            .get("role")
+            .and_then(item_as_str)
+            .is_some_and(|r| r.trim().eq_ignore_ascii_case("public"))
+        {
+            return open_public_profile_stream(&node).await;
+        }
+        if entries.contains_key("key")
+            || entries.contains_key("role")
+            || entries.contains_key("secret")
+        {
+            return open_keyed_stream(&node, &entries).await;
+        }
+        // Reopen existing stream from StreamMeta or Stream descriptor (`_stream` / `stream_id` / `id`).
+        let candidate_sid = entries
+            .get("_stream")
+            .or_else(|| entries.get("stream_id"))
+            .or_else(|| entries.get("id"))
+            .and_then(item_as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(sid) = candidate_sid {
+            if has_writable_keyring_in_store(&node.db_path, &sid) {
+                let opened = kcats_p2p::with_scoped_writer_root(
+                    writer_scope,
+                    kcats_p2p::stream_open(peer_assoc, sid.clone().fit()).into_future(),
+                )
+                .await
+                .map_err(|e| format!("reopen stream '{sid}' failed: {e:?}"))?;
+                return Ok(opened);
+            }
+        }
+        // Otherwise create a new stream using `arg` as StreamMeta.
+        if keys.provisioned {
+            let n = node.clone();
+            let root = keys.root_address.clone();
+            tokio::task::spawn_blocking(move || n.ensure_persona_root_published(&root))
+                .await
+                .map_err(|e| format!("task join error: {e}"))??;
+        }
+        let mut pairs: Vec<(assoc::KeyItem, Item)> = entries
+            .iter()
+            .map(|(k, v)| (key_item_from_str(k), v.clone()))
+            .collect();
+        if !entries.contains_key("type") {
+            pairs.insert(0, (fit!("type"), fit!("StreamMeta")));
+        }
+        let meta_assoc = assoc::Association::derive_iter(pairs).fit();
+        return open_new_stream_with_meta(&node, &keys, peer_assoc, meta_assoc).await;
+    }
+
+    Err("streams/open expects a title string, existing stream ID, StreamMeta record, or spec association.".to_string())
+}
+
+async fn open_new_stream_with_meta(
+    node: &Arc<SubverseNode>,
+    keys: &NodeKeys,
+    peer_assoc: Item,
+    meta_assoc: Item,
+) -> Result<Item, String> {
+    let mut opts_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("share"), true.fit()),
+        (fit!("metadata"), meta_assoc),
+    ];
+    if keys.provisioned && !keys.deleg_lock_edn.is_empty() && !keys.deleg_signer_edn.is_empty() {
+        if let (Some(l), Some(s)) = (
+            serialize::parse(keys.deleg_lock_edn.clone())
+                .ok()
+                .and_then(|mut x| x.pop_front()),
+            serialize::parse(keys.deleg_signer_edn.clone())
+                .ok()
+                .and_then(|mut x| x.pop_front()),
+        ) {
+            opts_pairs.push((fit!("lock"), l));
+            opts_pairs.push((fit!("signer"), s));
+            opts_pairs.push((fit!("script-hash"), keys.root_id_bytes.to_vec().fit()));
+            opts_pairs.push((fit!("root-id"), keys.root_id_bytes.to_vec().fit()));
+        }
+    }
+    let open_opts = assoc::Association::derive_iter(opts_pairs).fit();
+    let writer_scope = keys.provisioned.then(|| keys.root_address.clone());
+    let stream_in = kcats_p2p::with_scoped_writer_root(
+        writer_scope,
+        kcats_p2p::stream_open(peer_assoc, open_opts).into_future(),
+    )
+    .await
+    .map_err(|e| format!("streams/open failed: {e:?}"))?;
+    if keys.provisioned {
+        if let Item::StreamIn(ref s_in) = stream_in {
+            grant_stream_to_persona(&node.db_path, &keys.root_address, &s_in.stream_id);
+        }
+    }
+    Ok(stream_in)
+}
+
+async fn handle_streams_roles(node: Arc<SubverseNode>, _arg: Item) -> Result<Item, String> {
+    let keys = node.keys_snapshot();
+    let guard = node.inner.lock().unwrap();
+    let role_id = |r: &str| {
+        guard
+            .role_caps
+            .get(r)
+            .map(|c| c.stream_id.clone())
+            .unwrap_or_else(|| keys.derive_role_cap(r).stream_id)
+    };
+    Ok(assoc::Association::derive_iter([
+        (fit!("type"), fit!("RoleStreams")),
+        (fit!("public_identity"), keys.root_address.clone().fit()),
+        (fit!("vault_stream"), keys.vault_cap.stream_id.clone().fit()),
+        (fit!("weaves_stream"), role_id("weaves").fit()),
+        (fit!("contacts_stream"), role_id("contacts").fit()),
+        (fit!("media_stream"), role_id("media").fit()),
+        (fit!("settings_stream"), role_id("settings").fit()),
+    ])
+    .fit())
+}
+
+// ---------------------------------------------------------------------------
+// Follow handler
+// ---------------------------------------------------------------------------
+
+async fn handle_follow(node: Arc<SubverseNode>, target: Item) -> Result<Item, String> {
+    follow_target_async(node, target).await
+}
+
+// ---------------------------------------------------------------------------
+// Weaves & Jobs handlers
+// ---------------------------------------------------------------------------
+
+async fn handle_weaves_list(node: Arc<SubverseNode>, _arg: Item) -> Result<Vec<Item>, String> {
+    let guard = node.inner.lock().unwrap();
+    let mut rows: Vec<Item> = Vec::new();
+    for wid in &guard.weave_order {
+        let Some(w) = guard.weaves.get(wid) else {
+            continue;
+        };
+        let running = if w.is_paused || w.kind == WeaveKind::Workspace {
+            false
+        } else if let Some(Item::Task(ref t)) = w.task_handle {
+            t.status_str() == "running"
+        } else {
+            true
+        };
+        let status_str = if w.is_paused {
+            "paused"
+        } else if running {
+            "active"
+        } else {
+            "stopped"
+        };
+        let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("type"), fit!("WeaveInfo")),
+            (fit!("weave_id"), w.summary.weave_id.clone().fit()),
+            (fit!("title"), w.summary.title.clone().fit()),
+            (fit!("icon"), w.summary.avatar_glyph.clone().fit()),
+            (fit!("status"), status_str.to_string().fit()),
+            (fit!("running?"), running.fit()),
+            (fit!("paused?"), w.is_paused.fit()),
+            (fit!("hidden?"), w.is_hidden.fit()),
+            (fit!("local-input?"), w.summary.has_local_input.fit()),
+        ];
+        if let Some(ref bid) = w.battery_id {
+            pairs.push((fit!("battery_id"), bid.clone().fit()));
+        }
+        if let Some(Item::Task(ref t)) = w.task_handle {
+            pairs.push((fit!("task"), Item::Task(t.clone())));
+        }
+        rows.push(assoc::Association::derive_iter(pairs).fit());
+    }
+    Ok(rows)
+}
+
+async fn handle_weaves_new(node: Arc<SubverseNode>, spec_item: Item) -> Result<Item, String> {
+    new_weave_from_spec_async(node, spec_item).await
+}
+
+async fn handle_weaves_input(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
+    let wid_q = item_as_str(&raw_wid).ok_or_else(|| {
+        "weaves/input requires a weave_id or title string.".to_string()
+    })?;
+    let guard = node.inner.lock().unwrap();
+    let wid = lookup_weave_id_for_active(&guard, &wid_q)
+        .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
+    ensure_weave_writable_by_active(&guard, &guard.active_root_address, &wid)?;
+    let w = guard
+        .weaves
+        .get(&wid)
+        .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
+    w.local_input_pipe
+        .clone()
+        .map(|h| Item::Handoff(Box::new(h)))
+        .ok_or_else(|| format!("Weave '{}' does not have a local-input pipe.", w.summary.title))
+}
+
+async fn handle_weaves_task(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
+    let wid_q = item_as_str(&raw_wid).ok_or_else(|| {
+        "weaves/task requires a weave_id or title string.".to_string()
+    })?;
+    let guard = node.inner.lock().unwrap();
+    let wid = lookup_weave_id_for_active(&guard, &wid_q)
+        .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
+    let w = guard
+        .weaves
+        .get(&wid)
+        .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
+    Ok(w.task_handle.clone().unwrap_or(Item::Nothing))
+}
+
+async fn handle_weaves_items(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Vec<Item>, String> {
+    let wid_q = item_as_str(&raw_wid).ok_or_else(|| {
+        "weaves/items requires a weave_id or title string.".to_string()
+    })?;
+    let guard = node.inner.lock().unwrap();
+    let wid = lookup_weave_id_for_active(&guard, &wid_q)
+        .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
+    let w = guard
+        .weaves
+        .get(&wid)
+        .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
+    Ok(w.items.iter().map(|r| r.item.clone()).collect())
+}
+
+async fn run_weave_lifecycle_op<F>(node: Arc<SubverseNode>, op: F) -> Result<Item, String>
+where
+    F: FnOnce(
+            &Path,
+            &NodeKeys,
+            &mut SessionInner,
+            &mut Vec<(StreamWriteCap, Vec<Item>)>,
+            &mut Vec<(String, flume::Receiver<Item>)>,
+            &mut Vec<(String, StreamReadCap, u64)>,
+            &mut Vec<String>,
+            &mut bool,
+        ) -> Result<Item, String>
+        + Send
+        + 'static,
+{
+    let keys = node.keys_snapshot();
+    let mut writes: Vec<(StreamWriteCap, Vec<Item>)> = Vec::new();
+    let mut pumps: Vec<(String, flume::Receiver<Item>)> = Vec::new();
+    let mut watchers: Vec<(String, StreamReadCap, u64)> = Vec::new();
+    let mut touched_weaves: Vec<String> = Vec::new();
+    let mut prefs_dirty = false;
+    let res = {
+        let mut guard = node.inner.lock().unwrap();
+        op(
+            &node.db_path,
+            &keys,
+            &mut guard,
+            &mut writes,
+            &mut pumps,
+            &mut watchers,
+            &mut touched_weaves,
+            &mut prefs_dirty,
+        )
+    };
+    if prefs_dirty {
+        let bytes = {
+            let g = node.inner.lock().unwrap();
+            serialize_notify_prefs_bytes(&g)
+        };
+        if let Some(b) = bytes {
+            let _ = node.host.secure_set(NOTIFY_PREFS_KEY.to_string(), b);
+        }
+    }
+    let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+    flush_pending_writes_async(&peer_assoc, writes).await;
+    for (wid, rx) in pumps {
+        spawn_weave_display_pump(Arc::downgrade(&node), wid, rx);
+    }
+    spawn_weave_input_watchers(&node, watchers);
+    spawn_weave_local_input_pumps(&node);
+    spawn_unwatched_contact_profiles(&node);
+    for wid in touched_weaves {
+        node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+    }
+    res
+}
+
+async fn handle_weaves_pause(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
+    let wid_q = item_as_str(&raw_wid).ok_or_else(|| "weaves/pause requires a weave_id string.".to_string())?;
+    run_weave_lifecycle_op(node, move |_, keys, guard, writes, _, _, touched, _| {
+        pause_weave_locked(keys, guard, &wid_q, writes, touched).map(|_| true.fit())
+    })
+    .await
+}
+
+async fn handle_weaves_resume(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
+    let wid_q = item_as_str(&raw_wid).ok_or_else(|| "weaves/resume requires a weave_id string.".to_string())?;
+    run_weave_lifecycle_op(node, move |db_path, keys, guard, writes, pumps, watchers, touched, _| {
+        resume_weave_locked(db_path, keys, guard, &wid_q, writes, pumps, watchers, touched)
+            .map(|_| true.fit())
+    })
+    .await
+}
+
+async fn handle_weaves_hide(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
+    let wid_q = item_as_str(&raw_wid).ok_or_else(|| "weaves/hide requires a weave_id string.".to_string())?;
+    run_weave_lifecycle_op(node, move |_, keys, guard, writes, _, _, touched, _| {
+        set_weave_hidden_locked(keys, guard, &wid_q, true, writes, touched).map(|_| true.fit())
+    })
+    .await
+}
+
+async fn handle_weaves_show(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
+    let wid_q = item_as_str(&raw_wid).ok_or_else(|| "weaves/show requires a weave_id string.".to_string())?;
+    run_weave_lifecycle_op(node, move |_, keys, guard, writes, _, _, touched, _| {
+        set_weave_hidden_locked(keys, guard, &wid_q, false, writes, touched).map(|_| true.fit())
+    })
+    .await
+}
+
+async fn handle_weaves_delete(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
+    let wid_q = item_as_str(&raw_wid).ok_or_else(|| "weaves/delete requires a weave_id string.".to_string())?;
+    run_weave_lifecycle_op(node, move |_, keys, guard, writes, _, _, touched, prefs_dirty| {
+        delete_weave_locked(keys, guard, &wid_q, writes, touched, prefs_dirty).map(|_| true.fit())
+    })
+    .await
+}
+
+async fn handle_weaves_room(node: Arc<SubverseNode>, raw_room: Item) -> Result<Item, String> {
+    join_room_async(node, raw_room).await
+}
+
+async fn handle_weaves_batteries(
+    node: Arc<SubverseNode>,
+    _arg: Item,
+) -> Result<Vec<Item>, String> {
+    let guard = node.inner.lock().unwrap();
+    let specs = load_battery_templates();
+    let mut rows: Vec<Item> = Vec::new();
+    for spec in specs {
+        let installed_w = guard.weaves.get(&spec.weave_id);
+        let status = match installed_w {
+            None => "available",
+            Some(w) if w.is_paused => "paused",
+            Some(w) if w.is_hidden => "hidden",
+            Some(_) => "active",
+        };
+        let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("type"), fit!("BatteryInfo")),
+            (fit!("id"), spec.battery_id.clone().fit()),
+            (fit!("weave_id"), spec.weave_id.clone().fit()),
+            (fit!("title"), spec.title.clone().fit()),
+            (fit!("icon"), spec.icon.clone().fit()),
+            (fit!("description"), spec.description.clone().fit()),
+            (fit!("default?"), spec.default_enabled.fit()),
+            (fit!("installed?"), installed_w.is_some().fit()),
+            (fit!("status"), status.to_string().fit()),
+        ];
+        if let Some(w) = installed_w {
+            pairs.push((fit!("paused?"), w.is_paused.fit()));
+            pairs.push((fit!("hidden?"), w.is_hidden.fit()));
+        }
+        rows.push(assoc::Association::derive_iter(pairs).fit());
+    }
+    Ok(rows)
+}
+
+async fn handle_weaves_enable_battery(
+    node: Arc<SubverseNode>,
+    raw_bid: Item,
+) -> Result<Item, String> {
+    let bid_q = item_as_str(&raw_bid)
+        .ok_or_else(|| "weaves/enable-battery requires a battery_id or title string.".to_string())?;
+    run_weave_lifecycle_op(node, move |db_path, keys, guard, writes, pumps, _, touched, _| {
+        enable_battery_weave_locked(db_path, keys, guard, &bid_q, writes, pumps, touched)
+            .map(|wid| wid.fit())
+    })
+    .await
+}
+
+async fn handle_jobs_start(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let (name, target) = if let Some(entries) = extract_assoc_entries(&arg) {
+        let n = entries
+            .get("name")
+            .and_then(item_as_str)
+            .ok_or_else(|| "weaves/jobs/start assoc requires [name \"...\"]".to_string())?;
+        let t = entries
+            .get("program")
+            .or_else(|| entries.get("task"))
+            .cloned()
+            .ok_or_else(|| "weaves/jobs/start assoc requires [program [...]] or [task ...]".to_string())?;
+        (n, t)
+    } else if let Item::List(l) = arg {
+        if l.len() != 2 {
+            return Err("weaves/jobs/start expects [name prog-or-task] or [[name ...] [program ...]].".to_string());
+        }
+        let a = l.index(0).clone();
+        let b = l.index(1).clone();
+        match (a, b) {
+            (Item::String(s), other) => ((*s).clone(), other),
+            (other, Item::String(s)) => ((*s).clone(), other),
+            _ => {
+                return Err(
+                    "weaves/jobs/start expects a job name string and a Program or Task pipe."
+                        .to_string(),
+                )
+            }
+        }
+    } else {
+        return Err(
+            "weaves/jobs/start expects [name prog-or-task] or [[name ...] [program ...]]."
+                .to_string(),
+        );
+    };
+
+    let task_item = match target {
+        Item::Task(t) => Item::Task(t),
+        Item::Program(_) | Item::List(_) => {
+            let dict = node.inner.lock().unwrap().env.dictionary.clone();
+            let mut launch_env = Environment {
+                stack: Default::default(),
+                program: Default::default(),
+                dictionary: dict,
+            };
+            launch_env.stack.push_front(target);
+            let _ = serialize::parse_input(&mut launch_env, "launch".to_string());
+            launch_env = kcats_db::with_scoped_db_path(
+                node.db_path.clone(),
+                axiom::eval(launch_env),
+            )
+            .await;
+            match launch_env.stack.pop_front() {
+                Some(Item::Task(t)) => Item::Task(t),
+                other => {
+                    return Err(format!(
+                        "Failed launching background job \"{name}\": {other:?}"
+                    ))
+                }
+            }
+        }
+        _ => {
+            return Err(
+                "weaves/jobs/start expects a Program quotation `[ ... ]` or a running Task pipe."
+                    .to_string(),
+            )
+        }
+    };
+    {
+        let mut guard = node.inner.lock().unwrap();
+        if let Some(Item::Task(old)) = guard.jobs.insert(name, task_item) {
+            old.halt();
+        }
+    }
+    Ok(true.fit())
+}
+
+async fn handle_jobs_list(node: Arc<SubverseNode>, _arg: Item) -> Result<Vec<Item>, String> {
+    let guard = node.inner.lock().unwrap();
+    let mut rows: Vec<Item> = Vec::new();
+    let mut job_names: Vec<String> = guard.jobs.keys().cloned().collect();
+    job_names.sort();
+    for name in job_names {
+        if let Some(Item::Task(t)) = guard.jobs.get(&name) {
+            rows.push(
+                assoc::Association::derive_iter([
+                    (fit!("type"), fit!("Job")),
+                    (fit!("name"), name.fit()),
+                    (fit!("kind"), fit!("job")),
+                    (fit!("status"), t.status_str().to_string().fit()),
+                    (fit!("task"), Item::Task(t.clone())),
+                ])
+                .fit(),
+            );
+        }
+    }
+    for wid in &guard.weave_order {
+        if let Some(w) = guard.weaves.get(wid) {
+            if let Some(Item::Task(ref t)) = w.task_handle {
+                rows.push(
+                    assoc::Association::derive_iter([
+                        (fit!("type"), fit!("Job")),
+                        (fit!("name"), w.summary.title.clone().fit()),
+                        (fit!("weave_id"), w.summary.weave_id.clone().fit()),
+                        (fit!("kind"), fit!("weave")),
+                        (fit!("status"), t.status_str().to_string().fit()),
+                        (fit!("task"), Item::Task(t.clone())),
+                    ])
+                    .fit(),
+                );
+            }
+        }
+    }
+    Ok(rows)
+}
+
+async fn handle_jobs_stop(node: Arc<SubverseNode>, raw_name: Item) -> Result<Item, String> {
+    let name = item_as_str(&raw_name)
+        .ok_or_else(|| "weaves/jobs/stop requires a job or weave name string.".to_string())?;
+    let mut stopped = false;
+    let mut guard = node.inner.lock().unwrap();
+    if let Some(Item::Task(t)) = guard.jobs.remove(&name) {
+        t.halt();
+        stopped = true;
+    } else if let Some(wid) = lookup_weave_id_for_active(&guard, &name) {
+        if let Some(w) = guard.weaves.get_mut(&wid) {
+            if let Some(Item::Task(t)) = w.task_handle.take() {
+                t.halt();
+                stopped = true;
+            }
+        }
+    }
+    Ok(stopped.fit())
+}
+
+// ---------------------------------------------------------------------------
+// Persona handlers
+// ---------------------------------------------------------------------------
+
+async fn handle_personas_list(node: Arc<SubverseNode>, _arg: Item) -> Result<Vec<Item>, String> {
+    let personas = node.personas();
+    let guard = node.inner.lock().unwrap();
+    Ok(personas
+        .iter()
+        .map(|info| persona_info_to_item_with_guard(&guard, info))
+        .collect())
+}
+
+async fn handle_personas_current(node: Arc<SubverseNode>, _arg: Item) -> Result<Item, String> {
+    let info = node.active_persona();
+    let guard = node.inner.lock().unwrap();
+    Ok(persona_info_to_item_with_guard(&guard, &info))
+}
+
+async fn handle_personas_new(node: Arc<SubverseNode>, spec: Item) -> Result<Item, String> {
+    tokio::task::spawn_blocking(move || {
+        let (name_opt, glyph_opt, mut patch, has_profile_details) =
+            parse_persona_profile_spec(&node, &spec, true)?;
+        let label = match name_opt {
+            Some(l) if !l.trim().is_empty() => l,
+            _ => return Err("Persona label cannot be empty.".to_string()),
+        };
+        patch.display_name = Some(label.clone());
+        let mut info = node.create_named_persona(label, glyph_opt)?;
+        if has_profile_details {
+            node.apply_active_persona_profile_patch(patch)?;
+            info = node.active_persona();
+        }
+        let guard = node.inner.lock().unwrap();
+        Ok(persona_info_to_item_with_guard(&guard, &info))
+    })
+    .await
+    .map_err(|e| format!("personas/new task error: {e}"))?
+}
+
+async fn handle_personas_anon(node: Arc<SubverseNode>, _arg: Item) -> Result<Item, String> {
+    tokio::task::spawn_blocking(move || {
+        let info = node.create_anonymous_persona(None)?;
+        let guard = node.inner.lock().unwrap();
+        Ok(persona_info_to_item_with_guard(&guard, &info))
+    })
+    .await
+    .map_err(|e| format!("personas/anon task error: {e}"))?
+}
+
+async fn handle_personas_act_as(node: Arc<SubverseNode>, target: Item) -> Result<Item, String> {
+    let q = item_as_str(&target)
+        .ok_or_else(|| "personas/act-as requires a persona address or label string.".to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let info = node.switch_active_persona_internal(&q)?;
+        let guard = node.inner.lock().unwrap();
+        Ok(persona_info_to_item_with_guard(&guard, &info))
+    })
+    .await
+    .map_err(|e| format!("personas/act-as task error: {e}"))?
+}
+
+async fn handle_personas_profile(node: Arc<SubverseNode>, spec: Item) -> Result<Item, String> {
+    tokio::task::spawn_blocking(move || {
+        let (_, _, patch, _) = parse_persona_profile_spec(&node, &spec, false)?;
+        node.apply_active_persona_profile_patch(patch)?;
+        let info = node.active_persona();
+        let guard = node.inner.lock().unwrap();
+        Ok(persona_info_to_item_with_guard(&guard, &info))
+    })
+    .await
+    .map_err(|e| format!("personas/profile task error: {e}"))?
+}
+
+async fn handle_personas_unmask(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let (wid_q, target_q) = if let Some(entries) = extract_assoc_entries(&arg) {
+        let w = entries
+            .get("weave")
+            .or_else(|| entries.get("weave_id"))
+            .and_then(item_as_str)
+            .ok_or_else(|| "personas/unmask requires [weave \"...\"]".to_string())?;
+        let t = entries
+            .get("target")
+            .or_else(|| entries.get("persona"))
+            .and_then(item_as_str)
+            .ok_or_else(|| "personas/unmask requires [target \"...\"]".to_string())?;
+        (w, t)
+    } else if let Item::List(l) = arg {
+        if l.len() != 2 {
+            return Err("personas/unmask expects [weave-id target-persona].".to_string());
+        }
+        let w = item_as_str(l.index(0)).ok_or_else(|| "weave-id must be a string.".to_string())?;
+        let t =
+            item_as_str(l.index(1)).ok_or_else(|| "target-persona must be a string.".to_string())?;
+        (w, t)
+    } else {
+        return Err(
+            "personas/unmask expects [weave-id target-persona] or [[weave ...] [target ...]]."
+                .to_string(),
+        );
+    };
+    tokio::task::spawn_blocking(move || {
+        let outcome = node.link_local_persona_in_weave(wid_q.clone(), target_q.clone());
+        if !outcome.ok {
+            return Err(outcome
+                .error_message
+                .unwrap_or_else(|| "personas/unmask failed".to_string()));
+        }
+        let g = node.inner.lock().unwrap();
+        let resolved_w = lookup_weave_id_for_active(&g, &wid_q).unwrap_or(wid_q);
+        let owner = g
+            .weaves
+            .get(&resolved_w)
+            .and_then(|w| w.owner_root.clone())
+            .unwrap_or_else(|| g.active_root_address.clone());
+        let linked = resolve_persona_root_by_query_locked(&g, &target_q).unwrap_or(target_q);
+        Ok(assoc::Association::derive_iter([
+            (fit!("type"), fit!("IdentityLinkSent")),
+            (fit!("ok"), true.fit()),
+            (fit!("current_address"), owner.fit()),
+            (fit!("linked_address"), linked.fit()),
+        ])
+        .fit())
+    })
+    .await
+    .map_err(|e| format!("personas/unmask task error: {e}"))?
+}
+
+async fn handle_personas_introduce(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let (party_a, party_b) = if let Some(entries) = extract_assoc_entries(&arg) {
+        let a = entries
+            .get("party-a")
+            .or_else(|| entries.get("a"))
+            .cloned()
+            .ok_or_else(|| "personas/introduce assoc requires [party-a ...]".to_string())?;
+        let b = entries
+            .get("party-b")
+            .or_else(|| entries.get("b"))
+            .cloned()
+            .ok_or_else(|| "personas/introduce assoc requires [party-b ...]".to_string())?;
+        (a, b)
+    } else if let Item::List(l) = arg {
+        if l.len() != 2 {
+            return Err("personas/introduce expects [party-a party-b].".to_string());
+        }
+        (l.index(0).clone(), l.index(1).clone())
+    } else {
+        return Err(
+            "personas/introduce expects [party-a party-b] or [[party-a ...] [party-b ...]]."
+                .to_string(),
+        );
+    };
+    introduce_parties_async(node, party_a, party_b).await
+}
+
+async fn handle_personas_encryption_key(
+    node: Arc<SubverseNode>,
+    _arg: Item,
+) -> Result<Item, String> {
+    let keys = node.keys_snapshot();
+    if let Some(entries) = extract_assoc_entries(&keys.dh_assoc) {
+        let pairs: Vec<(assoc::KeyItem, Item)> = entries
+            .into_iter()
+            .filter(|(k, _)| k != "secret")
+            .map(|(k, v)| (key_item_from_str(&k), v))
+            .collect();
+        Ok(assoc::Association::derive_iter(pairs).fit())
+    } else {
+        Ok(keys.dh_assoc)
+    }
+}
+
+async fn handle_personas_shared_secret(
+    node: Arc<SubverseNode>,
+    peer_key: Item,
+) -> Result<Item, String> {
+    let peer_pk = if let Some(b) = extract_bytes_32(&peer_key) {
+        b
+    } else if let Some(entries) = extract_assoc_entries(&peer_key) {
+        entries
+            .get("public")
+            .or_else(|| entries.get("pubkey"))
+            .and_then(extract_bytes_32)
+            .ok_or_else(|| "personas/shared-secret requires a 32-byte public key or encryption-key assoc.".to_string())?
+    } else {
+        return Err(
+            "personas/shared-secret requires a 32-byte public key or encryption-key assoc."
+                .to_string(),
+        );
+    };
+    let keys = node.keys_snapshot();
+    let shared = dh_shared_secret(&keys.dh_secret, &peer_pk);
+    Ok(shared.to_vec().fit())
+}
+
+async fn handle_personas_trust_scope(node: Arc<SubverseNode>, _arg: Item) -> Result<Item, String> {
+    let keys = node.keys_snapshot();
+    let guard = node.inner.lock().unwrap();
+    let contacts_sids: Vec<Item> = keys
+        .all_contacts_stream_ids(&guard.role_caps)
+        .into_iter()
+        .map(|s| s.fit())
+        .collect();
+    let mut own_streams: Vec<Item> = Vec::new();
+    let mut seen_own: HashSet<String> = HashSet::new();
+    let mut push_own = |sid: String| {
+        if !sid.is_empty() && seen_own.insert(sid.clone()) {
+            own_streams.push(sid.fit());
+        }
+    };
+    push_own(keys.vault_cap.stream_id.clone());
+    for slot in &keys.base_known_device_slots {
+        push_own(keys.derive_vault_read_cap_for_slot(slot).stream_id);
+        for r in DEFAULT_ROLES {
+            if !is_global_vault_role(r) {
+                continue;
+            }
+            push_own(keys.derive_role_read_cap_for_slot(r, slot).stream_id);
+        }
+    }
+    for slot in &keys.known_device_slots {
+        for r in DEFAULT_ROLES {
+            if is_global_vault_role(r) || r == "contacts" {
+                continue;
+            }
+            push_own(keys.derive_role_read_cap_for_slot(r, slot).stream_id);
+        }
+    }
+    for r in DEFAULT_ROLES {
+        if r == "contacts" {
+            continue;
+        }
+        let sid = guard
+            .role_caps
+            .get(r)
+            .map(|c| c.stream_id.clone())
+            .unwrap_or_else(|| keys.derive_role_cap(r).stream_id);
+        push_own(sid);
+    }
+    let ts_word = serialize::parse("trusted-scope".to_string())
+        .ok()
+        .and_then(|mut l| l.pop_front())
+        .unwrap_or_else(|| fit!("trusted-scope"));
+    let scope_items: Vec<Item> = vec![
+        ts_word,
+        keys.root_address.clone().fit(),
+        List::derive_iter(contacts_sids).fit(),
+        List::derive_iter(own_streams).fit(),
+    ];
+    Ok(List::derive_iter(scope_items).fit())
+}
+
+// ---------------------------------------------------------------------------
+// Notify handlers
+// ---------------------------------------------------------------------------
+
+async fn handle_notify_get(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
+    let wid_q = item_as_str(&raw_wid)
+        .ok_or_else(|| "notify/get requires a weave_id or title string.".to_string())?;
+    let guard = node.inner.lock().unwrap();
+    let wid = lookup_weave_id_flexible(&guard.weaves, &wid_q)
+        .ok_or_else(|| format!("Unknown weave: \"{wid_q}\""))?;
+    let w = guard
+        .weaves
+        .get(&wid)
+        .ok_or_else(|| format!("Unknown weave: \"{wid_q}\""))?;
+    let pred_src = w
+        .explicit_notify_policy
+        .clone()
+        .or_else(|| guard.category_defaults.get(&w.category).cloned())
+        .unwrap_or_else(|| default_predicate_for_category(w.category).to_string());
+    let parsed = serialize::parse(pred_src)
+        .ok()
+        .and_then(|mut l| l.pop_front())
+        .unwrap_or_else(|| {
+            let fallback: Vec<Item> = vec![fit!("all")];
+            List::derive_iter(fallback).fit()
+        });
+    Ok(parsed)
+}
+
+async fn handle_notify_set(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let (wid_q, prog) = if let Some(entries) = extract_assoc_entries(&arg) {
+        let w = entries
+            .get("weave")
+            .or_else(|| entries.get("weave_id"))
+            .and_then(item_as_str)
+            .ok_or_else(|| "notify/set assoc requires [weave \"...\"]".to_string())?;
+        let p = entries
+            .get("predicate")
+            .or_else(|| entries.get("program"))
+            .cloned()
+            .ok_or_else(|| "notify/set assoc requires [predicate [...]]".to_string())?;
+        (w, p)
+    } else if let Item::List(l) = arg {
+        if l.len() != 2 {
+            return Err("notify/set expects [weave-id predicate-program].".to_string());
+        }
+        let w = item_as_str(l.index(0)).ok_or_else(|| "weave-id must be a string.".to_string())?;
+        (w, l.index(1).clone())
+    } else {
+        return Err("notify/set expects [weave-id predicate-program].".to_string());
+    };
+    set_notify_when_async(node, wid_q, prog).await
+}
+
+async fn handle_notify_reset(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
+    let wid_q = item_as_str(&raw_wid)
+        .ok_or_else(|| "notify/reset requires a weave_id or title string.".to_string())?;
+    reset_notify_async(node, wid_q).await
+}
+
+async fn handle_notify_set_default(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let (cat_str, prog) = if let Some(entries) = extract_assoc_entries(&arg) {
+        let c = entries
+            .get("category")
+            .and_then(item_as_str)
+            .ok_or_else(|| "notify/set-default assoc requires [category \"...\"]".to_string())?;
+        let p = entries
+            .get("predicate")
+            .or_else(|| entries.get("program"))
+            .cloned()
+            .ok_or_else(|| "notify/set-default assoc requires [predicate [...]]".to_string())?;
+        (c, p)
+    } else if let Item::List(l) = arg {
+        if l.len() != 2 {
+            return Err("notify/set-default expects [category predicate-program].".to_string());
+        }
+        let c = item_as_str(l.index(0)).ok_or_else(|| "category must be a string.".to_string())?;
+        (c, l.index(1).clone())
+    } else {
+        return Err("notify/set-default expects [category predicate-program].".to_string());
+    };
+    let Some(cat) = parse_category_key(&cat_str) else {
+        return Err(format!(
+            "Unknown category '{cat_str}' (expected dm, group, merchant, agent, custom)."
+        ));
+    };
+    let pred_src = item_to_predicate_source(&prog);
+    let (canon, _) = parse_notify_predicate_quotation(&pred_src)?;
+    let prefs_bytes = {
+        let mut guard = node.inner.lock().unwrap();
+        guard.category_defaults.insert(cat, canon);
+        let cat_defaults = guard.category_defaults.clone();
+        for w in guard.weaves.values_mut() {
+            if w.category == cat {
+                sync_weave_notify_summary(w, &cat_defaults);
+            }
+        }
+        serialize_notify_prefs_bytes(&guard)
+    };
+    if let Some(bytes) = prefs_bytes {
+        let _ = node.host.secure_set(NOTIFY_PREFS_KEY.to_string(), bytes);
+    }
+    Ok(true.fit())
+}
+
+// ---------------------------------------------------------------------------
+// OS handlers (TODO: migrate OS/platform pipes to base kcats)
+// ---------------------------------------------------------------------------
+
+async fn handle_os_open(node: Arc<SubverseNode>, target: Item) -> Result<Item, String> {
+    open_external_target_async(node, target).await
+}
