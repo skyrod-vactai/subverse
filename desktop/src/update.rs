@@ -49,13 +49,17 @@ impl SubverseDesktop {
             self.completions =
                 self.node
                     .complete_kcats_token(ctx, scan.trailing_prefix, draft);
-            if self.completion_index >= self.completions.len() {
-                self.completion_index = 0;
-            }
+            self.completion_index = None;
         } else {
             self.completions.clear();
-            self.completion_index = 0;
+            self.completion_index = None;
         }
+    }
+
+    pub(crate) fn focus_editor_task(&self) -> Task<Message> {
+        iced::advanced::widget::operate(FocusDescendant::new(
+            workbench_editor_container_id().into(),
+        ))
     }
 
     pub(crate) fn accept_completion_str(&mut self, replacement: String) {
@@ -77,7 +81,7 @@ impl SubverseDesktop {
                 Arc::new(format!("{replacement} ")),
             )));
         self.completions.clear();
-        self.completion_index = 0;
+        self.completion_index = None;
         self.history_cursor = None;
         self.refresh_draft_help();
     }
@@ -942,6 +946,7 @@ impl SubverseDesktop {
                     )));
                 self.history_cursor = None;
                 self.refresh_draft_help();
+                return self.focus_editor_task();
             }
 
             Message::ToggleWordsExpanded => {
@@ -1031,34 +1036,63 @@ impl SubverseDesktop {
             }
 
             Message::AcceptSelectedCompletion => {
-                if let Some(comp) = self.completions.get(self.completion_index).cloned() {
+                let idx = self.completion_index.unwrap_or(0);
+                if let Some(comp) = self.completions.get(idx).cloned() {
                     self.accept_completion_str(comp.word);
+                    return self.focus_editor_task();
                 }
             }
 
             Message::AcceptCompletion(word) => {
                 self.accept_completion_str(word);
+                return self.focus_editor_task();
+            }
+
+            Message::CompletionTab { reverse } => {
+                let visible_len = self.completions.len().min(MAX_VISIBLE_COMPLETIONS);
+                if visible_len == 1 {
+                    if let Some(comp) = self.completions.first().cloned() {
+                        self.accept_completion_str(comp.word);
+                        return self.focus_editor_task();
+                    }
+                } else if visible_len > 1 {
+                    self.completion_index = Some(if reverse {
+                        match self.completion_index {
+                            None | Some(0) => visible_len - 1,
+                            Some(idx) => idx - 1,
+                        }
+                    } else {
+                        match self.completion_index {
+                            None => 0,
+                            Some(idx) => (idx + 1) % visible_len,
+                        }
+                    });
+                }
             }
 
             Message::CompletionNext => {
-                if !self.completions.is_empty() {
-                    self.completion_index = (self.completion_index + 1) % self.completions.len();
+                let visible_len = self.completions.len().min(MAX_VISIBLE_COMPLETIONS);
+                if visible_len > 0 {
+                    self.completion_index = Some(match self.completion_index {
+                        None => 0,
+                        Some(idx) => (idx + 1) % visible_len,
+                    });
                 }
             }
 
             Message::CompletionPrev => {
-                if !self.completions.is_empty() {
-                    self.completion_index = if self.completion_index == 0 {
-                        self.completions.len() - 1
-                    } else {
-                        self.completion_index - 1
-                    };
+                let visible_len = self.completions.len().min(MAX_VISIBLE_COMPLETIONS);
+                if visible_len > 0 {
+                    self.completion_index = Some(match self.completion_index {
+                        None | Some(0) => visible_len - 1,
+                        Some(idx) => idx - 1,
+                    });
                 }
             }
 
             Message::DismissCompletions => {
                 self.completions.clear();
-                self.completion_index = 0;
+                self.completion_index = None;
             }
 
             Message::HistoryPrev => {
@@ -1108,7 +1142,7 @@ impl SubverseDesktop {
                 self.editor = text_editor::Content::with_text(&src);
                 self.history_cursor = None;
                 self.completions.clear();
-                self.completion_index = 0;
+                self.completion_index = None;
                 self.refresh_draft_help();
             }
 
@@ -1120,7 +1154,7 @@ impl SubverseDesktop {
                     self.history_cursor = None;
                     self.inspected_word = None;
                     self.completions.clear();
-                    self.completion_index = 0;
+                    self.completion_index = None;
                     self.refresh_draft_help();
                 }
             }
@@ -1131,7 +1165,7 @@ impl SubverseDesktop {
                 self.history_cursor = None;
                 self.inspected_word = None;
                 self.completions.clear();
-                self.completion_index = 0;
+                self.completion_index = None;
                 self.refresh_draft_help();
             }
 
@@ -1311,7 +1345,7 @@ impl SubverseDesktop {
                     self.editor = text_editor::Content::with_text(&code);
                     self.history_cursor = None;
                     self.completions.clear();
-                    self.completion_index = 0;
+                    self.completion_index = None;
                     self.refresh_draft_help();
                 }
                 UiAction::PayInvoice(inv_id) => {

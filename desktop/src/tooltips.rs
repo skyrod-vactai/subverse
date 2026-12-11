@@ -70,6 +70,51 @@ impl Operation<Option<f32>> for FindDocAnchorOffset {
     }
 }
 
+pub(crate) fn workbench_editor_container_id() -> container::Id {
+    container::Id::new("workbench_code_editor")
+}
+
+/// Focuses any `Focusable` descendant (such as iced 0.13's `TextEditor`, which has no `.id()`)
+/// inside the container with `container_id`, and unfocuses focusables outside it.
+pub(crate) struct FocusDescendant {
+    container_id: WidgetId,
+    inside_target: bool,
+}
+
+impl FocusDescendant {
+    pub(crate) fn new(container_id: WidgetId) -> Self {
+        Self {
+            container_id,
+            inside_target: false,
+        }
+    }
+}
+
+impl<T> Operation<T> for FocusDescendant {
+    fn focusable(&mut self, state: &mut dyn operation::Focusable, _id: Option<&WidgetId>) {
+        if self.inside_target {
+            state.focus();
+        } else {
+            state.unfocus();
+        }
+    }
+
+    fn container(
+        &mut self,
+        id: Option<&WidgetId>,
+        _bounds: Rectangle,
+        operate_on_children: &mut dyn FnMut(&mut dyn Operation<T>),
+    ) {
+        let entered = id == Some(&self.container_id);
+        let prev = self.inside_target;
+        if entered {
+            self.inside_target = true;
+        }
+        operate_on_children(self);
+        self.inside_target = prev;
+    }
+}
+
 pub(crate) fn clamp_char_boundary(s: &str, byte_idx: usize) -> usize {
     let mut i = byte_idx.min(s.len());
     while i > 0 && !s.is_char_boundary(i) {

@@ -58,6 +58,8 @@ use ui_tree::{md_anchor_container_id, render_ui_tree, DocScope, UiAction, UiRend
 
 #[allow(unused_imports)]
 use file_io::*;
+
+pub(crate) const MAX_VISIBLE_COMPLETIONS: usize = 8;
 #[allow(unused_imports)]
 use tooltips::*;
 #[allow(unused_imports)]
@@ -140,6 +142,7 @@ enum Message {
     EditorBackspace,
     AcceptSelectedCompletion,
     AcceptCompletion(String),
+    CompletionTab { reverse: bool },
     CompletionNext,
     CompletionPrev,
     DismissCompletions,
@@ -313,7 +316,7 @@ struct SubverseDesktop {
     words_expanded: bool,
     selected_word_module: Option<String>,
     completions: Vec<WordCompletion>,
-    completion_index: usize,
+    completion_index: Option<usize>,
     inspected_word: Option<String>,
     history_cursor: Option<usize>,
     history_stashed_draft: String,
@@ -468,7 +471,7 @@ impl SubverseDesktop {
             words_expanded: false,
             selected_word_module: None,
             completions: Vec::new(),
-            completion_index: 0,
+            completion_index: None,
             inspected_word: None,
             history_cursor: None,
             history_stashed_draft: String::new(),

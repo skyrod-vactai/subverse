@@ -1256,15 +1256,20 @@ impl SubverseDesktop {
 
         // 4. Fixed positional Inline Completion Strip (compact chips without specs; specs on hover/right-click)
         let completion_slot: Element<'_, Message> = if !self.completions.is_empty() {
-            let mut comp_row = row![text("Tab ↹")
+            let hint_label = if self.completion_index.is_some() {
+                "Tab ↹ · Space ✓"
+            } else {
+                "Tab ↹"
+            };
+            let mut comp_row = row![text(hint_label)
                 .size(11)
                 .font(Font::MONOSPACE)
                 .color(p.text_muted)]
             .spacing(6)
             .align_y(Alignment::Center);
 
-            for (idx, c) in self.completions.iter().take(8).enumerate() {
-                let is_sel = idx == self.completion_index;
+            for (idx, c) in self.completions.iter().take(MAX_VISIBLE_COMPLETIONS).enumerate() {
+                let is_sel = self.completion_index == Some(idx);
                 let is_pure_emoji = !c.word.chars().any(|ch| ch.is_ascii_alphanumeric());
                 let mut chip_row = row![text(c.word.as_str())
                     .size(if is_pure_emoji { 16 } else { 13 })
@@ -1308,7 +1313,11 @@ impl SubverseDesktop {
                 .width(Length::Fill)]
             .spacing(4);
 
-            if let Some(sel) = self.completions.get(self.completion_index) {
+            if let Some(sel) = self
+                .completion_index
+                .and_then(|idx| self.completions.get(idx))
+                .or_else(|| self.completions.first())
+            {
                 if !sel.fits_stack && !sel.bridges.is_empty() {
                     let mut bridge_row = row![text("Bridge:")
                         .size(11)
@@ -1358,6 +1367,7 @@ impl SubverseDesktop {
 
         // 5. Fixed positional code editor at index 5 (keeps TextEditor focus alive across all updates!)
         let has_completions = !self.completions.is_empty();
+        let has_selected_completion = has_completions && self.completion_index.is_some();
         let can_cycle_history = !has_completions
             && (self.history_cursor.is_some() || self.editor.text().trim().is_empty());
 
@@ -1389,16 +1399,38 @@ impl SubverseDesktop {
                     return Some(text_editor::Binding::Custom(Message::RunEditor));
                 }
                 if has_completions {
+                    if has_selected_completion
+                        && !key_press.modifiers.command()
+                        && !key_press.modifiers.alt()
+                        && (matches!(
+                            key_press.key.as_ref(),
+                            keyboard::Key::Named(keyboard::key::Named::Space)
+                        ) || key_press.text.as_deref() == Some(" "))
+                    {
+                        return Some(text_editor::Binding::Custom(
+                            Message::AcceptSelectedCompletion,
+                        ));
+                    }
                     match key_press.key.as_ref() {
                         keyboard::Key::Named(keyboard::key::Named::Tab) => {
-                            return Some(text_editor::Binding::Custom(
-                                Message::AcceptSelectedCompletion,
-                            ));
+                            return Some(text_editor::Binding::Custom(Message::CompletionTab {
+                                reverse: key_press.modifiers.shift(),
+                            }));
                         }
                         keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
                             return Some(text_editor::Binding::Custom(Message::CompletionNext));
                         }
                         keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
+                            return Some(text_editor::Binding::Custom(Message::CompletionPrev));
+                        }
+                        keyboard::Key::Named(keyboard::key::Named::ArrowRight)
+                            if has_selected_completion =>
+                        {
+                            return Some(text_editor::Binding::Custom(Message::CompletionNext));
+                        }
+                        keyboard::Key::Named(keyboard::key::Named::ArrowLeft)
+                            if has_selected_completion =>
+                        {
                             return Some(text_editor::Binding::Custom(Message::CompletionPrev));
                         }
                         keyboard::Key::Named(keyboard::key::Named::Escape) => {
@@ -1438,8 +1470,13 @@ impl SubverseDesktop {
                 text_editor::Binding::from_key_press(key_press)
             });
 
-        let editor_slot: Element<'_, Message> =
-            mouse_area(code_editor).on_right_press(Message::ToggleWordsExpanded).into();
+        let editor_slot: Element<'_, Message> = container(
+            mouse_area(code_editor).on_right_press(Message::ToggleWordsExpanded),
+        )
+        .id(workbench_editor_container_id())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
 
         let col = column![
             header_slot,
