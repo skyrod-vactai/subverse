@@ -1,42 +1,6 @@
 #[allow(unused_imports)]
 use crate::*;
 
-
-pub(crate) fn lookup_weave_pipe_flexible(
-    weaves: &HashMap<String, WeaveInstance>,
-    query: &str,
-) -> Option<Handoff<Item>> {
-    let q = query.trim();
-    if q.is_empty() {
-        return None;
-    }
-    if let Some(p) = weaves
-        .get(q)
-        .filter(|w| w.summary.has_local_input)
-        .and_then(|w| w.local_input_pipe.clone())
-    {
-        return Some(p);
-    }
-    let q_low = q.to_lowercase();
-    for w in weaves.values() {
-        if w.summary.has_local_input && w.summary.title.to_lowercase() == q_low {
-            if let Some(ref p) = w.local_input_pipe {
-                return Some(p.clone());
-            }
-        }
-    }
-    for (wid, w) in weaves.iter() {
-        if w.summary.has_local_input
-            && (w.summary.title.to_lowercase().contains(&q_low) || wid.to_lowercase().contains(&q_low))
-        {
-            if let Some(ref p) = w.local_input_pipe {
-                return Some(p.clone());
-            }
-        }
-    }
-    None
-}
-
 pub(crate) fn lookup_weave_id_for_active(guard: &SessionInner, query: &str) -> Option<String> {
     let q = query.trim();
     if q.is_empty() {
@@ -578,10 +542,6 @@ pub(crate) fn subverse_axiom_err(
     env.stack.push_front(
         KcatsError::create(asked, msg, Option::<Item>::None).fit(),
     );
-}
-
-pub(crate) fn pop_tos(env: &mut Environment) -> Option<Item> {
-    env.stack.pop_front()
 }
 
 #[allow(clippy::too_many_arguments)]

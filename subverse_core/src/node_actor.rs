@@ -87,6 +87,55 @@ fn assoc_from_pairs(pairs: Vec<(&str, Item)>) -> Item {
     .fit()
 }
 
+fn push_delegated_auth_opts(keys: &NodeKeys, pairs: &mut Vec<(assoc::KeyItem, Item)>) -> bool {
+    if keys.deleg_lock_edn.is_empty() || keys.deleg_signer_edn.is_empty() {
+        return false;
+    }
+    if let (Some(l), Some(s)) = (
+        serialize::parse(keys.deleg_lock_edn.clone())
+            .ok()
+            .and_then(|mut x| x.pop_front()),
+        serialize::parse(keys.deleg_signer_edn.clone())
+            .ok()
+            .and_then(|mut x| x.pop_front()),
+    ) {
+        pairs.push((fit!("lock"), l));
+        pairs.push((fit!("signer"), s));
+        pairs.push((fit!("script-hash"), keys.root_id_bytes.to_vec().fit()));
+        pairs.push((fit!("root-id"), keys.root_id_bytes.to_vec().fit()));
+        return true;
+    }
+    false
+}
+
+fn extract_pair_arg(
+    arg: Item,
+    op: &str,
+    keys_a: &[&str],
+    keys_b: &[&str],
+) -> Result<(Item, Item), String> {
+    if let Some(entries) = extract_assoc_entries(&arg) {
+        let a = keys_a
+            .iter()
+            .find_map(|k| entries.get(*k).cloned())
+            .ok_or_else(|| format!("{op} assoc requires [{} ...]", keys_a[0]))?;
+        let b = keys_b
+            .iter()
+            .find_map(|k| entries.get(*k).cloned())
+            .ok_or_else(|| format!("{op} assoc requires [{} ...]", keys_b[0]))?;
+        return Ok((a, b));
+    }
+    if let Item::List(l) = arg {
+        if l.len() == 2 {
+            return Ok((l.index(0).clone(), l.index(1).clone()));
+        }
+    }
+    Err(format!(
+        "{op} expects [{} {}] or [[{} ...] [{} ...]].",
+        keys_a[0], keys_b[0], keys_a[0], keys_b[0]
+    ))
+}
+
 fn spawn_single_pipe<F, Fut>(
     node_weak: &Weak<SubverseNode>,
     aborts: &mut Vec<AbortHandle>,
@@ -388,21 +437,7 @@ async fn open_public_profile_stream(node: &Arc<SubverseNode>) -> Result<Item, St
         (fit!("skip-unchanged"), true.fit()),
         (fit!("metadata"), meta),
     ];
-    if !keys.deleg_lock_edn.is_empty() && !keys.deleg_signer_edn.is_empty() {
-        if let (Some(l), Some(s)) = (
-            serialize::parse(keys.deleg_lock_edn.clone())
-                .ok()
-                .and_then(|mut x| x.pop_front()),
-            serialize::parse(keys.deleg_signer_edn.clone())
-                .ok()
-                .and_then(|mut x| x.pop_front()),
-        ) {
-            p_pairs.push((fit!("lock"), l));
-            p_pairs.push((fit!("signer"), s));
-            p_pairs.push((fit!("script-hash"), keys.root_id_bytes.to_vec().fit()));
-            p_pairs.push((fit!("root-id"), keys.root_id_bytes.to_vec().fit()));
-        }
-    } else {
+    if !push_delegated_auth_opts(&keys, &mut p_pairs) {
         let prof_sec = hkdf_derive_32(
             &keys.root_id_bytes,
             b"subverse-profile-stream-v1",
@@ -498,21 +533,8 @@ async fn open_keyed_stream(
             title_opt = Some(key_str.to_string());
         }
     }
-    if !has_lock && !has_signer && !keys.deleg_lock_edn.is_empty() && !keys.deleg_signer_edn.is_empty()
-    {
-        if let (Some(l), Some(s)) = (
-            serialize::parse(keys.deleg_lock_edn.clone())
-                .ok()
-                .and_then(|mut x| x.pop_front()),
-            serialize::parse(keys.deleg_signer_edn.clone())
-                .ok()
-                .and_then(|mut x| x.pop_front()),
-        ) {
-            pairs.push((fit!("lock"), l));
-            pairs.push((fit!("signer"), s));
-            pairs.push((fit!("script-hash"), keys.root_id_bytes.to_vec().fit()));
-            pairs.push((fit!("root-id"), keys.root_id_bytes.to_vec().fit()));
-        }
+    if !has_lock && !has_signer {
+        push_delegated_auth_opts(&keys, &mut pairs);
     }
     if !has_share {
         pairs.push((fit!("share"), true.fit()));
@@ -644,20 +666,8 @@ async fn open_new_stream_with_meta(
         (fit!("share"), true.fit()),
         (fit!("metadata"), meta_assoc),
     ];
-    if keys.provisioned && !keys.deleg_lock_edn.is_empty() && !keys.deleg_signer_edn.is_empty() {
-        if let (Some(l), Some(s)) = (
-            serialize::parse(keys.deleg_lock_edn.clone())
-                .ok()
-                .and_then(|mut x| x.pop_front()),
-            serialize::parse(keys.deleg_signer_edn.clone())
-                .ok()
-                .and_then(|mut x| x.pop_front()),
-        ) {
-            opts_pairs.push((fit!("lock"), l));
-            opts_pairs.push((fit!("signer"), s));
-            opts_pairs.push((fit!("script-hash"), keys.root_id_bytes.to_vec().fit()));
-            opts_pairs.push((fit!("root-id"), keys.root_id_bytes.to_vec().fit()));
-        }
+    if keys.provisioned {
+        push_delegated_auth_opts(keys, &mut opts_pairs);
     }
     let open_opts = assoc::Association::derive_iter(opts_pairs).fit();
     let writer_scope = keys.provisioned.then(|| keys.root_address.clone());
@@ -953,38 +963,16 @@ async fn handle_weaves_enable_battery(
 }
 
 async fn handle_jobs_start(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
-    let (name, target) = if let Some(entries) = extract_assoc_entries(&arg) {
-        let n = entries
-            .get("name")
-            .and_then(item_as_str)
-            .ok_or_else(|| "weaves/jobs/start assoc requires [name \"...\"]".to_string())?;
-        let t = entries
-            .get("program")
-            .or_else(|| entries.get("task"))
-            .cloned()
-            .ok_or_else(|| "weaves/jobs/start assoc requires [program [...]] or [task ...]".to_string())?;
-        (n, t)
-    } else if let Item::List(l) = arg {
-        if l.len() != 2 {
-            return Err("weaves/jobs/start expects [name prog-or-task] or [[name ...] [program ...]].".to_string());
+    let (a, b) = extract_pair_arg(arg, "weaves/jobs/start", &["name"], &["program", "task"])?;
+    let (name, target) = match (a, b) {
+        (Item::String(s), other) => ((*s).clone(), other),
+        (other, Item::String(s)) => ((*s).clone(), other),
+        _ => {
+            return Err(
+                "weaves/jobs/start expects a job name string and a Program or Task pipe."
+                    .to_string(),
+            )
         }
-        let a = l.index(0).clone();
-        let b = l.index(1).clone();
-        match (a, b) {
-            (Item::String(s), other) => ((*s).clone(), other),
-            (other, Item::String(s)) => ((*s).clone(), other),
-            _ => {
-                return Err(
-                    "weaves/jobs/start expects a job name string and a Program or Task pipe."
-                        .to_string(),
-                )
-            }
-        }
-    } else {
-        return Err(
-            "weaves/jobs/start expects [name prog-or-task] or [[name ...] [program ...]]."
-                .to_string(),
-        );
     };
 
     let task_item = match target {
@@ -1161,32 +1149,11 @@ async fn handle_personas_profile(node: Arc<SubverseNode>, spec: Item) -> Result<
 }
 
 async fn handle_personas_unmask(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
-    let (wid_q, target_q) = if let Some(entries) = extract_assoc_entries(&arg) {
-        let w = entries
-            .get("weave")
-            .or_else(|| entries.get("weave_id"))
-            .and_then(item_as_str)
-            .ok_or_else(|| "personas/unmask requires [weave \"...\"]".to_string())?;
-        let t = entries
-            .get("target")
-            .or_else(|| entries.get("persona"))
-            .and_then(item_as_str)
-            .ok_or_else(|| "personas/unmask requires [target \"...\"]".to_string())?;
-        (w, t)
-    } else if let Item::List(l) = arg {
-        if l.len() != 2 {
-            return Err("personas/unmask expects [weave-id target-persona].".to_string());
-        }
-        let w = item_as_str(l.index(0)).ok_or_else(|| "weave-id must be a string.".to_string())?;
-        let t =
-            item_as_str(l.index(1)).ok_or_else(|| "target-persona must be a string.".to_string())?;
-        (w, t)
-    } else {
-        return Err(
-            "personas/unmask expects [weave-id target-persona] or [[weave ...] [target ...]]."
-                .to_string(),
-        );
-    };
+    let (raw_w, raw_t) =
+        extract_pair_arg(arg, "personas/unmask", &["weave", "weave_id"], &["target", "persona"])?;
+    let wid_q = item_as_str(&raw_w).ok_or_else(|| "weave-id must be a string.".to_string())?;
+    let target_q =
+        item_as_str(&raw_t).ok_or_else(|| "target-persona must be a string.".to_string())?;
     tokio::task::spawn_blocking(move || {
         let outcome = node.link_local_persona_in_weave(wid_q.clone(), target_q.clone());
         if !outcome.ok {
@@ -1215,29 +1182,8 @@ async fn handle_personas_unmask(node: Arc<SubverseNode>, arg: Item) -> Result<It
 }
 
 async fn handle_personas_introduce(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
-    let (party_a, party_b) = if let Some(entries) = extract_assoc_entries(&arg) {
-        let a = entries
-            .get("party-a")
-            .or_else(|| entries.get("a"))
-            .cloned()
-            .ok_or_else(|| "personas/introduce assoc requires [party-a ...]".to_string())?;
-        let b = entries
-            .get("party-b")
-            .or_else(|| entries.get("b"))
-            .cloned()
-            .ok_or_else(|| "personas/introduce assoc requires [party-b ...]".to_string())?;
-        (a, b)
-    } else if let Item::List(l) = arg {
-        if l.len() != 2 {
-            return Err("personas/introduce expects [party-a party-b].".to_string());
-        }
-        (l.index(0).clone(), l.index(1).clone())
-    } else {
-        return Err(
-            "personas/introduce expects [party-a party-b] or [[party-a ...] [party-b ...]]."
-                .to_string(),
-        );
-    };
+    let (party_a, party_b) =
+        extract_pair_arg(arg, "personas/introduce", &["party-a", "a"], &["party-b", "b"])?;
     introduce_parties_async(node, party_a, party_b).await
 }
 
@@ -1368,27 +1314,13 @@ async fn handle_notify_get(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Ite
 }
 
 async fn handle_notify_set(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
-    let (wid_q, prog) = if let Some(entries) = extract_assoc_entries(&arg) {
-        let w = entries
-            .get("weave")
-            .or_else(|| entries.get("weave_id"))
-            .and_then(item_as_str)
-            .ok_or_else(|| "notify/set assoc requires [weave \"...\"]".to_string())?;
-        let p = entries
-            .get("predicate")
-            .or_else(|| entries.get("program"))
-            .cloned()
-            .ok_or_else(|| "notify/set assoc requires [predicate [...]]".to_string())?;
-        (w, p)
-    } else if let Item::List(l) = arg {
-        if l.len() != 2 {
-            return Err("notify/set expects [weave-id predicate-program].".to_string());
-        }
-        let w = item_as_str(l.index(0)).ok_or_else(|| "weave-id must be a string.".to_string())?;
-        (w, l.index(1).clone())
-    } else {
-        return Err("notify/set expects [weave-id predicate-program].".to_string());
-    };
+    let (raw_w, prog) = extract_pair_arg(
+        arg,
+        "notify/set",
+        &["weave", "weave_id"],
+        &["predicate", "program"],
+    )?;
+    let wid_q = item_as_str(&raw_w).ok_or_else(|| "weave-id must be a string.".to_string())?;
     set_notify_when_async(node, wid_q, prog).await
 }
 
@@ -1399,26 +1331,9 @@ async fn handle_notify_reset(node: Arc<SubverseNode>, raw_wid: Item) -> Result<I
 }
 
 async fn handle_notify_set_default(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
-    let (cat_str, prog) = if let Some(entries) = extract_assoc_entries(&arg) {
-        let c = entries
-            .get("category")
-            .and_then(item_as_str)
-            .ok_or_else(|| "notify/set-default assoc requires [category \"...\"]".to_string())?;
-        let p = entries
-            .get("predicate")
-            .or_else(|| entries.get("program"))
-            .cloned()
-            .ok_or_else(|| "notify/set-default assoc requires [predicate [...]]".to_string())?;
-        (c, p)
-    } else if let Item::List(l) = arg {
-        if l.len() != 2 {
-            return Err("notify/set-default expects [category predicate-program].".to_string());
-        }
-        let c = item_as_str(l.index(0)).ok_or_else(|| "category must be a string.".to_string())?;
-        (c, l.index(1).clone())
-    } else {
-        return Err("notify/set-default expects [category predicate-program].".to_string());
-    };
+    let (raw_c, prog) =
+        extract_pair_arg(arg, "notify/set-default", &["category"], &["predicate", "program"])?;
+    let cat_str = item_as_str(&raw_c).ok_or_else(|| "category must be a string.".to_string())?;
     let Some(cat) = parse_category_key(&cat_str) else {
         return Err(format!(
             "Unknown category '{cat_str}' (expected dm, group, merchant, agent, custom)."
