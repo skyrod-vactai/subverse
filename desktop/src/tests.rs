@@ -756,7 +756,7 @@
                 .iter()
                 .position(|c| c.word == "🚜")
                 .unwrap();
-            app.completion_index = idx;
+            app.completion_index = Some(idx);
             let _ = app.update(Message::AcceptSelectedCompletion);
             assert_eq!(app.editor.text().trim_end_matches('\n'), "[1 2] 🚜 ");
             assert!(app.completions.is_empty());
@@ -792,6 +792,125 @@
             assert_eq!(app.editor.text().trim_end_matches('\n'), "2 +");
             let _ = app.update(Message::HistoryNext);
             assert_eq!(app.editor.text().trim_end_matches('\n'), "in-progress");
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn desktop_completion_tab_cycle_space_accept_and_focus_return() {
+        use iced::Size;
+
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_tab_cycle_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            app.onboarding.status.stage = OnboardingStage::Ready;
+
+            // 1. Typing 's' produces multiple completions, with NO item actively selected yet.
+            let _ = app.update(Message::EditorAction(text_editor::Action::Edit(
+                text_editor::Edit::Insert('s'),
+            )));
+            assert!(
+                app.completions.len() >= 2,
+                "expected multiple completions for 's', got {}",
+                app.completions.len()
+            );
+            assert_eq!(app.completion_index, None);
+
+            let visible_len = app.completions.len().min(MAX_VISIBLE_COMPLETIONS);
+            let second_word = app.completions[1].word.clone();
+
+            // 2. First Tab highlights option 0 (does NOT immediately accept when multiple options exist).
+            let _ = app.update(Message::CompletionTab { reverse: false });
+            assert_eq!(app.completion_index, Some(0));
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "s");
+
+            // 3. Second Tab cycles to option 1.
+            let _ = app.update(Message::CompletionTab { reverse: false });
+            assert_eq!(app.completion_index, Some(1));
+
+            // 4. Shift+Tab cycles back to option 0, and once more wraps to visible_len - 1.
+            let _ = app.update(Message::CompletionTab { reverse: true });
+            assert_eq!(app.completion_index, Some(0));
+            let _ = app.update(Message::CompletionTab { reverse: true });
+            assert_eq!(app.completion_index, Some(visible_len - 1));
+
+            // Wrap forward back to 0, then to 1, and accept with Space (AcceptSelectedCompletion).
+            let _ = app.update(Message::CompletionTab { reverse: false });
+            assert_eq!(app.completion_index, Some(0));
+            let _ = app.update(Message::CompletionTab { reverse: false });
+            assert_eq!(app.completion_index, Some(1));
+            let _ = app.update(Message::AcceptSelectedCompletion);
+            assert_eq!(
+                app.editor.text().trim_end_matches('\n'),
+                format!("{second_word} ")
+            );
+            assert!(app.completions.is_empty());
+            assert_eq!(app.completion_index, None);
+
+            // 5. Single-option Tab immediately accepts that sole option.
+            let _ = app.update(Message::EditorAction(text_editor::Action::Edit(
+                text_editor::Edit::Insert('s'),
+            )));
+            assert!(app.completions.len() >= 2);
+            let sole_word = app.completions[0].word.clone();
+            app.completions.truncate(1);
+            app.completion_index = None;
+            let _ = app.update(Message::CompletionTab { reverse: false });
+            assert!(app.completions.is_empty());
+            assert_eq!(app.completion_index, None);
+            assert!(
+                app.editor.text().contains(&format!("{sole_word} ")),
+                "single-option Tab should accept immediately, got: {:?}",
+                app.editor.text()
+            );
+
+            // 6. FocusDescendant focuses any Focusable inside workbench_editor_container_id()
+            //    and unfocuses focusables outside it (e.g. after clicking a completion chip).
+            struct DummyFocusable {
+                focused: bool,
+            }
+            impl operation::Focusable for DummyFocusable {
+                fn is_focused(&self) -> bool {
+                    self.focused
+                }
+                fn focus(&mut self) {
+                    self.focused = true;
+                }
+                fn unfocus(&mut self) {
+                    self.focused = false;
+                }
+            }
+
+            let target_id: WidgetId = workbench_editor_container_id().into();
+            let other_id: WidgetId = WidgetId::new("other_container");
+            let mut outside = DummyFocusable { focused: true };
+            let mut inside = DummyFocusable { focused: false };
+            let mut focus_op = FocusDescendant::new(target_id.clone());
+
+            let bounds = Rectangle::new(Point::ORIGIN, Size::new(400.0, 200.0));
+            Operation::<()>::container(&mut focus_op, Some(&other_id), bounds, &mut |op| {
+                op.focusable(&mut outside, None);
+            });
+            Operation::<()>::container(&mut focus_op, Some(&target_id), bounds, &mut |op| {
+                op.focusable(&mut inside, None);
+            });
+            assert!(
+                !outside.focused,
+                "focusable outside target container should be unfocused"
+            );
+            assert!(
+                inside.focused,
+                "focusable inside workbench_editor_container_id() must be focused"
+            );
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
