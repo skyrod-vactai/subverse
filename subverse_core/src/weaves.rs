@@ -181,11 +181,14 @@ pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCus
         .get("battery_id")
         .and_then(item_as_str)
         .filter(|s| !s.trim().is_empty());
-    let raw_prog = spec
-        .get("program")
-        .cloned()
-        .filter(|p| matches!(p, Item::Program(_) | Item::List(_)))
-        .ok_or_else(|| "new-weave spec requires a [program [ ... ]] quotation".to_string())?;
+    let raw_prog = if let Some(tpl) = battery_id.as_deref().and_then(find_battery_template) {
+        tpl.program_item.clone()
+    } else {
+        spec.get("program")
+            .cloned()
+            .filter(|p| matches!(p, Item::Program(_) | Item::List(_)))
+            .ok_or_else(|| "new-weave spec requires a [program [ ... ]] quotation".to_string())?
+    };
     let explicit_notify = if let Some(raw_notify) = spec.get("notify") {
         let raw_src = item_to_predicate_source(raw_notify);
         let (canon, _) = parse_notify_predicate_quotation(&raw_src)?;
@@ -879,7 +882,11 @@ pub(crate) fn apply_persisted_weave_item(
             // Never launch or take over writing to a sibling's custom weave outputs.
             return None;
         }
-        let incoming_prog_src = entries.get("program").map(|p| p.emit());
+        let incoming_prog_src = battery_id
+            .as_deref()
+            .and_then(find_battery_template)
+            .map(|tpl| tpl.program_item.emit())
+            .or_else(|| entries.get("program").map(|p| p.emit()));
         if is_paused {
             if let Ok(mut inst) = build_paused_custom_weave_instance(db_path, spec_item) {
                 if inst.owner_root.is_none() {
@@ -1267,6 +1274,26 @@ pub(crate) fn apply_persisted_weave_item(
         }
     }
     Some((wid, watchers, None, links, pending_auto))
+}
+
+pub(crate) fn persisted_battery_program_is_stale(spec_item: &Item) -> bool {
+    let Some(entries) = extract_assoc_entries(spec_item) else {
+        return false;
+    };
+    let Some(bid) = entries
+        .get("battery_id")
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return false;
+    };
+    let Some(tpl) = find_battery_template(&bid) else {
+        return false;
+    };
+    entries
+        .get("program")
+        .map(|p| p.emit() != tpl.program_item.emit())
+        .unwrap_or(true)
 }
 
 pub(crate) fn build_battery_spec_item(b: &BatteryTemplate) -> Item {

@@ -7304,6 +7304,130 @@ END:VCARD\r\n";
     }
 
     #[test]
+    fn stale_persisted_battery_program_upgrades_on_hydrate_and_resume() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("subverse_stale_battery_{unique_ns}.db"));
+        let ks = Arc::new(Mutex::new(HashMap::new()));
+
+        {
+            let (node, _phrase) = provision_via_onboarding(
+                &cache_dir,
+                &schemas_dir,
+                &db_path,
+                Arc::clone(&ks),
+                "Upgrade Workstation",
+                "Alice Upgrade",
+                "Testing battery migration",
+            );
+
+            // Simulate a legacy persisted battery weave in the vault stream whose program
+            // still references the removed `pump-unique` word.
+            let legacy_prog = "[[display] 🔍 [[d? DocumentSummary]] [[doc d?]] graph-watch [doc] pump-unique]";
+            let keys = node.keys_snapshot();
+            let (peer_assoc, writes) = {
+                let mut guard = node.inner.lock().unwrap();
+                let w = guard
+                    .weaves
+                    .get_mut("battery_blog_posts")
+                    .expect("battery_blog_posts seeded");
+                w.program_source = Some(legacy_prog.to_string());
+                let mut writes = Vec::new();
+                queue_weave_persist(&keys, &mut guard, "battery_blog_posts", &mut writes);
+                (guard.peer_assoc.clone(), writes)
+            };
+            flush_pending_writes_sync(&peer_assoc, writes);
+            std::thread::sleep(Duration::from_millis(150));
+        }
+
+        // Restart node against the same DB: legacy battery program must auto-upgrade from
+        // batteries.kcats and stay running instead of crashing on `pump-unique`.
+        let node2 = SubverseNode::new_unprovisioned(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_path.to_string_lossy().to_string(),
+            "Upgrade Workstation".to_string(),
+            Arc::new(SharedKeystoreHost { store: ks }),
+        );
+        std::thread::sleep(Duration::from_millis(250));
+
+        for wid in [
+            "battery_blog_posts",
+            "battery_photos",
+            "battery_voice_notes",
+            "battery_replies",
+        ] {
+            let w = node2
+                .weaves()
+                .into_iter()
+                .find(|w| w.weave_id == wid)
+                .unwrap_or_else(|| panic!("expected {wid} after restart"));
+            assert!(
+                w.is_running,
+                "{wid} must stay running after upgrading from legacy persisted program"
+            );
+        }
+
+        // Verify the upgraded program source no longer contains `pump-unique`.
+        {
+            let guard = node2.inner.lock().unwrap();
+            let prog = guard
+                .weaves
+                .get("battery_blog_posts")
+                .and_then(|w| w.program_source.as_deref())
+                .unwrap_or("");
+            assert!(
+                !prog.contains("pump-unique"),
+                "battery_blog_posts program should have been upgraded, got: {prog}"
+            );
+        }
+
+        // Also verify all optional starter batteries launch and stay running, and resume cleanly.
+        for bid in ["invoices", "places", "videos", "people"] {
+            let res = node2.enable_battery_weave(bid.to_string());
+            assert!(res.ok, "enable_battery_weave({bid}) failed: {:?}", res.error_message);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        for wid in [
+            "battery_invoices",
+            "battery_places",
+            "battery_videos",
+            "battery_people",
+        ] {
+            let w = node2
+                .weaves()
+                .into_iter()
+                .find(|w| w.weave_id == wid)
+                .unwrap_or_else(|| panic!("expected {wid}"));
+            assert!(w.is_running, "{wid} should stay running after launch");
+        }
+
+        // Pausing and resuming a battery weave must also keep it running.
+        let p = node2.pause_weave("battery_blog_posts".to_string());
+        assert!(p.ok, "pause_weave failed: {:?}", p.error_message);
+        let r = node2.resume_weave("battery_blog_posts".to_string());
+        assert!(r.ok, "resume_weave failed: {:?}", r.error_message);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            node2
+                .weaves()
+                .into_iter()
+                .find(|w| w.weave_id == "battery_blog_posts")
+                .is_some_and(|w| w.is_running),
+            "battery_blog_posts must stay running after resume_weave"
+        );
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
     fn test_build_weave_summary_exposes_peer_root_and_sanitizes_provenance() {
         let peer_root = "sv_root_k9XmP2qR7vL4nW8yB3jT6cF1dH5zA0eN".to_string();
         let inst = WeaveInstance {

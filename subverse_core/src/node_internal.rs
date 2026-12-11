@@ -563,9 +563,13 @@ impl SubverseNode {
             .collect();
 
         for w_item in &weave_items_raw {
-            if let Some((_wid, watchers, pump_opt, links, autos)) =
+            let stale_battery = persisted_battery_program_is_stale(w_item);
+            if let Some((wid, watchers, pump_opt, links, autos)) =
                 apply_persisted_weave_item(&db_path_buf, &anchor_keys, false, &mut inner, w_item)
             {
+                if stale_battery && anchor_keys.provisioned && inner.weaves.contains_key(&wid) {
+                    queue_weave_persist(&anchor_keys, &mut inner, &wid, &mut pending_writes);
+                }
                 pending_watchers.extend(watchers);
                 if let Some(p) = pump_opt {
                     pending_display_pumps.push(p);
