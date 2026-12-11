@@ -354,10 +354,22 @@ END:VCARD\r\n";
 
         // Inspect slot 0 (must NOT clone TaskPipe into handle_registry!)
         let tree = node.inspect_slot(0).expect("inspect task slot");
-        if let UiKind::PipeView { label, .. } = &tree.nodes[tree.root as usize].kind {
+        if let UiKind::PipeView {
+            label, direction, ..
+        } = &tree.nodes[tree.root as usize].kind
+        {
             assert!(label.contains("(running)"));
+            assert_eq!(direction, "out", "Task pipe produces values via 📤");
         } else {
             panic!("expected PipeView for Task slot");
+        }
+
+        // Inspect slot 1 (receiver Handoff -> direction "out")
+        let rx_tree = node.inspect_slot(1).expect("inspect receiver slot");
+        if let UiKind::PipeView { direction, .. } = &rx_tree.nodes[rx_tree.root as usize].kind {
+            assert_eq!(direction, "out", "receiver Handoff produces values via 📤");
+        } else {
+            panic!("expected PipeView for receiver Handoff slot");
         }
 
         // Drop slot 0 via UI action -> RAII Drop must abort the producer and drop sender!

@@ -1551,7 +1551,7 @@ impl<'a> ArenaBuilder<'a> {
             Item::GraphWatch(g) => self.alloc(
                 UiKind::PipeView {
                     label: format!("graph-watch #{}", g.id),
-                    direction: "in".to_string(),
+                    direction: "out".to_string(),
                     hint: truncate_str(&g.cypher.replace('\n', " "), 80),
                 },
                 None,
@@ -1559,7 +1559,7 @@ impl<'a> ArenaBuilder<'a> {
             Item::Watch(w) => self.alloc(
                 UiKind::PipeView {
                     label: format!("platform/{}", w.topic),
-                    direction: "in".to_string(),
+                    direction: "out".to_string(),
                     hint: "Take (📤) yields OS snapshot; subsequent takes await changes."
                         .to_string(),
                 },
@@ -1576,7 +1576,7 @@ impl<'a> ArenaBuilder<'a> {
                 self.alloc(
                     UiKind::PipeView {
                         label: format!("Task #{} ({st}) · {}", t.id, t.label),
-                        direction: "in".to_string(),
+                        direction: "out".to_string(),
                         hint: format!(
                             "Take (📤) awaits finished Environment; dropping (🗑️) or `halt` aborts immediately.{err_suffix}"
                         ),
@@ -1590,13 +1590,28 @@ impl<'a> ArenaBuilder<'a> {
                     .get(&h.id)
                     .cloned()
                     .unwrap_or_else(|| "Channel Pipe".to_string());
-                self.alloc(
-                    UiKind::PipeView {
-                        label: target.clone(),
-                        direction: "out".to_string(),
-                        hint: format!(
+                let (direction, hint) = match (h.sender.is_some(), h.receiver.is_some()) {
+                    (true, false) => (
+                        "in",
+                        format!(
                             "Put (📮) a value on ToS into this Pipe beneath it to send to {target}."
                         ),
+                    ),
+                    (false, true) => (
+                        "out",
+                        format!("Take (📤) a value from this Pipe to receive from {target}."),
+                    ),
+                    (true, true) => (
+                        "tunnel",
+                        format!("Put (📮) a value into or Take (📤) a value from {target}."),
+                    ),
+                    (false, false) => ("closed", format!("This Pipe to {target} is closed.")),
+                };
+                self.alloc(
+                    UiKind::PipeView {
+                        label: target,
+                        direction: direction.to_string(),
+                        hint,
                     },
                     None,
                 )
