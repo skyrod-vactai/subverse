@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use subverse_core::{
-    HeadlessNodeConfig, HostNetworkState, HostPowerState, IntroPolicy, NodeEvent, PlatformHost,
-    QrIntroStage, SubverseNode,
+    HeadlessNodeConfig, HostNetworkState, HostPowerState, IntroPolicy, NodeEvent, OnboardingStage,
+    PlatformHost, QrIntroStage, SubverseNode,
 };
 
 #[derive(Parser, Debug)]
@@ -62,6 +62,14 @@ struct Cli {
     /// Automatically confirm scanned QR introductions and incoming peer introductions
     #[arg(long)]
     auto_accept_invites: bool,
+
+    /// Mint a fresh BIP-39 identity in an empty --data-dir, print the 12-word seed once, and exit
+    #[arg(long, conflicts_with = "restore_seed")]
+    init_seed: bool,
+
+    /// Restore an identity into an empty --data-dir from a 12-word BIP-39 mnemonic read via stdin
+    #[arg(long, conflicts_with = "init_seed")]
+    restore_seed: bool,
 
     /// Evaluate an inline kcats program string and print the resulting stack
     #[arg(short = 'p', long = "program", value_name = "CODE")]
@@ -482,6 +490,91 @@ fn main() {
 
     let (event_tx, event_rx) = flume::unbounded();
     let host = Arc::new(HeadlessPlatformHost::new(&data_dir, event_tx));
+
+    if cli.init_seed || cli.restore_seed {
+        let ks_path = data_dir.join("keystore.json");
+        if ks_path.exists() {
+            eprintln!(
+                "Refusing to overwrite existing identity at {}. Remove or choose an empty --data-dir.",
+                ks_path.display()
+            );
+            std::process::exit(1);
+        }
+        let node = SubverseNode::new(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_path.to_string_lossy().to_string(),
+            device_name,
+            host.clone(),
+        );
+        if cli.init_seed {
+            for i in 0..32u64 {
+                let sample = host.os_entropy(8);
+                let _ = node.record_user_entropy(sample, i.wrapping_mul(1_000_003));
+            }
+            let gen = node.generate_onboarding_seed();
+            if !gen.ok {
+                eprintln!(
+                    "Failed to generate onboarding seed: {}",
+                    gen.error_message.unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+            let status = node.onboarding_status();
+            let (words, idx_a, idx_b) = match status.stage {
+                OnboardingStage::AwaitingBackup {
+                    words,
+                    quiz_index_a,
+                    quiz_index_b,
+                } => (words, quiz_index_a as usize, quiz_index_b as usize),
+                other => {
+                    eprintln!("Unexpected onboarding stage after seed generation: {other:?}");
+                    std::process::exit(1);
+                }
+            };
+            let conf = node.confirm_seed_backup(words[idx_a].clone(), words[idx_b].clone());
+            if !conf.ok {
+                eprintln!(
+                    "Failed to finalize seed onboarding: {}",
+                    conf.error_message.unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+            let ident = node.public_identity();
+            println!("=== Subverse Fresh Identity Initialized ===");
+            println!("Data Dir:     {}", data_dir.display());
+            println!("Root Address: {}", ident.address);
+            println!("12-Word Seed: {}", words.join(" "));
+            println!("===========================================");
+            println!("WRITE DOWN THE 12-WORD SEED ABOVE AND STORE IT SAFELY.");
+            println!("It has been wiped from memory and will NOT be printed again.");
+            return;
+        } else {
+            if io::stdin().is_terminal() {
+                eprint!("Enter 12-word BIP-39 mnemonic: ");
+                let _ = io::stderr().flush();
+            }
+            let mut phrase = String::new();
+            if io::stdin().read_line(&mut phrase).is_err() {
+                eprintln!("Failed to read mnemonic from stdin.");
+                std::process::exit(1);
+            }
+            let clean_phrase = phrase.split_whitespace().collect::<Vec<_>>().join(" ");
+            let res = node.restore_from_mnemonic(clean_phrase, String::new());
+            if !res.ok {
+                eprintln!(
+                    "Failed to restore from mnemonic: {}",
+                    res.error_message.unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+            let ident = node.public_identity();
+            println!("Restored Subverse identity into {}", data_dir.display());
+            println!("Root Address: {}", ident.address);
+            return;
+        }
+    }
+
     let node = SubverseNode::new_headless(
         HeadlessNodeConfig {
             cache_path: cache_dir.to_string_lossy().to_string(),
