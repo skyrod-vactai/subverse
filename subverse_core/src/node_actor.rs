@@ -372,6 +372,20 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
     let os_open = spawn_single_pipe(&weak, &mut aborts, "os/open", handle_os_open);
     let os_assoc = assoc_from_pairs(vec![("open", os_open)]);
 
+    // --- backup ---
+    let backup_offer = spawn_single_pipe(&weak, &mut aborts, "backup/offer", handle_backup_offer);
+    let backup_accept =
+        spawn_single_pipe(&weak, &mut aborts, "backup/accept", handle_backup_accept);
+    let backup_status =
+        spawn_single_pipe(&weak, &mut aborts, "backup/status", handle_backup_status);
+    let backup_sync = spawn_single_pipe(&weak, &mut aborts, "backup/sync", handle_backup_sync);
+    let backup_assoc = assoc_from_pairs(vec![
+        ("offer", backup_offer),
+        ("accept", backup_accept),
+        ("status", backup_status),
+        ("sync", backup_sync),
+    ]);
+
     let full_node = assoc_from_pairs(vec![
         ("peer", peer_assoc.clone()),
         ("follow", follow_pipe),
@@ -380,6 +394,7 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
         ("personas", personas_assoc),
         ("notify", notify_assoc),
         ("os", os_assoc),
+        ("backup", backup_assoc),
     ]);
 
     // Read-only attenuated `node` for sandboxed weaves: only `peer` + `personas/trust-scope`.
@@ -615,14 +630,19 @@ async fn handle_streams_open(node: Arc<SubverseNode>, arg: Item) -> Result<Item,
         {
             return open_keyed_stream(&node, &entries).await;
         }
-        // Reopen existing stream from StreamMeta or Stream descriptor (`_stream` / `stream_id` / `id`).
-        let candidate_sid = entries
-            .get("_stream")
-            .or_else(|| entries.get("stream_id"))
-            .or_else(|| entries.get("id"))
+        // Reopen existing stream from StreamMeta or Stream descriptor (`stream_id` / `stream-id` / `id`).
+        let explicit_sid = entries
+            .get("stream_id")
+            .or_else(|| entries.get("stream-id"))
+            .or_else(|| entries.get("_stream"))
+            .and_then(crate::mapper::resolve_stream_id_field);
+        let candidate_sid = explicit_sid
+            .clone()
+            .or_else(|| entries.get("id").and_then(crate::mapper::resolve_stream_id_field));
+        let is_stream_meta = entries
+            .get("type")
             .and_then(item_as_str)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .is_some_and(|t| t == "StreamMeta");
         if let Some(sid) = candidate_sid {
             if has_writable_keyring_in_store(&node.db_path, &sid) {
                 let opened = kcats_p2p::with_scoped_writer_root(
@@ -632,6 +652,11 @@ async fn handle_streams_open(node: Arc<SubverseNode>, arg: Item) -> Result<Item,
                 .await
                 .map_err(|e| format!("reopen stream '{sid}' failed: {e:?}"))?;
                 return Ok(opened);
+            }
+            if explicit_sid.is_some() || is_stream_meta {
+                return Err(format!(
+                    "streams/open: stream '{sid}' is not a writable stream in this persona's keyring"
+                ));
             }
         }
         // Otherwise create a new stream using `arg` as StreamMeta.
@@ -662,6 +687,8 @@ async fn open_new_stream_with_meta(
     peer_assoc: Item,
     meta_assoc: Item,
 ) -> Result<Item, String> {
+    let title_opt = extract_assoc_entries(&meta_assoc)
+        .and_then(|e| e.get("title").and_then(item_as_str));
     let mut opts_pairs: Vec<(assoc::KeyItem, Item)> = vec![
         (fit!("share"), true.fit()),
         (fit!("metadata"), meta_assoc),
@@ -673,13 +700,25 @@ async fn open_new_stream_with_meta(
     let writer_scope = keys.provisioned.then(|| keys.root_address.clone());
     let stream_in = kcats_p2p::with_scoped_writer_root(
         writer_scope,
-        kcats_p2p::stream_open(peer_assoc, open_opts).into_future(),
+        kcats_p2p::stream_open(peer_assoc.clone(), open_opts).into_future(),
     )
     .await
     .map_err(|e| format!("streams/open failed: {e:?}"))?;
     if keys.provisioned {
         if let Item::StreamIn(ref s_in) = stream_in {
             grant_stream_to_persona(&node.db_path, &keys.root_address, &s_in.stream_id);
+            if let Some(vault_item) = build_vault_custom_stream_item(
+                &node.db_path,
+                &s_in.stream_id,
+                &keys.root_address,
+                title_opt.as_deref(),
+            ) {
+                flush_pending_writes_async(
+                    &peer_assoc,
+                    vec![(keys.vault_cap.clone(), vec![vault_item])],
+                )
+                .await;
+            }
         }
     }
     Ok(stream_in)
@@ -1364,4 +1403,31 @@ async fn handle_notify_set_default(node: Arc<SubverseNode>, arg: Item) -> Result
 
 async fn handle_os_open(node: Arc<SubverseNode>, target: Item) -> Result<Item, String> {
     open_external_target_async(node, target).await
+}
+
+// ---------------------------------------------------------------------------
+// Backup handlers (F2F blind manifest, offer, acceptance, quota + half-life decay)
+// ---------------------------------------------------------------------------
+
+async fn handle_backup_offer(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    create_backup_offer_async(node, arg).await
+}
+
+async fn handle_backup_accept(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    accept_backup_offer_async(node, arg).await
+}
+
+async fn handle_backup_status(node: Arc<SubverseNode>, _arg: Item) -> Result<Item, String> {
+    backup_status_async(node).await
+}
+
+async fn handle_backup_sync(node: Arc<SubverseNode>, _arg: Item) -> Result<Item, String> {
+    let (manifest_cap, target_count, est_bytes) = refresh_backup_manifest_async(&node).await?;
+    Ok(assoc::Association::derive_iter([
+        (fit!("type"), fit!("BackupManifest")),
+        (fit!("stream_id"), manifest_cap.stream_id.fit()),
+        (fit!("target_count"), Item::Int(target_count as i64)),
+        (fit!("estimated_bytes"), Item::Int(est_bytes as i64)),
+    ])
+    .fit())
 }

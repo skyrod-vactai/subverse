@@ -190,6 +190,7 @@ impl SubverseNode {
         let mut shipping_address = String::new();
         let mut saved_relays: Vec<String> = Vec::new();
         let mut seeded_batteries: Vec<String> = Vec::new();
+        let mut backup_acceptances: HashMap<String, BackupAcceptanceRecord> = HashMap::new();
         let mut intro_statuses: HashMap<String, String> = HashMap::new();
         let mut weave_items_raw: Vec<Item> = Vec::new();
         let mut pending_persona_writes: Vec<Item> = Vec::new();
@@ -401,6 +402,9 @@ impl SubverseNode {
                         &mut saved_relays,
                         &mut seeded_batteries,
                     );
+                    if let Some(acc) = BackupAcceptanceRecord::from_item(item) {
+                        backup_acceptances.insert(acc.requester_root.clone(), acc);
+                    }
                 }
 
                 let media_pipe = active_roles.get("media").and_then(|mc| {
@@ -521,6 +525,7 @@ impl SubverseNode {
             shipping_address,
             saved_relays,
             seeded_batteries,
+            backup_acceptances,
             auto_seed_batteries: mode != InitMode::HeadlessClean,
             history: Vec::new(),
             handles: HashMap::new(),

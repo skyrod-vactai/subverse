@@ -21,6 +21,7 @@ mod weave_pumps;
 mod mesh_watchers;
 mod axioms;
 mod node_actor;
+mod backup;
 
 #[allow(unused_imports)]
 use keys::*;
@@ -34,6 +35,7 @@ use weave_pumps::*;
 use mesh_watchers::*;
 use axioms::*;
 use node_actor::*;
+use backup::*;
 
 #[cfg(test)]
 mod tests;
@@ -230,7 +232,7 @@ pub trait PlatformHost: Send + Sync {
 const DEFAULT_ROLES: [&str; 5] = ["personas", "weaves", "contacts", "media", "settings"];
 
 fn is_global_vault_role(role: &str) -> bool {
-    matches!(role, "weaves" | "settings" | "personas")
+    matches!(role, "weaves" | "settings" | "personas" | "backup_manifest")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -588,6 +590,7 @@ struct SessionInner {
     shipping_address: String,
     saved_relays: Vec<String>,
     seeded_batteries: Vec<String>,
+    backup_acceptances: HashMap<String, BackupAcceptanceRecord>,
     auto_seed_batteries: bool,
     history: Vec<HistoryEntry>,
     handles: HashMap<String, Item>,

@@ -23,6 +23,300 @@ pub(crate) fn build_vault_stream_item(role: &str, cap: &StreamWriteCap) -> Item 
     assoc::Association::derive_iter(pairs).fit()
 }
 
+/// Builds a `VaultCustomStream` record for a newly created user stream (random secret/key)
+/// so it survives seed-only recovery without needing to scan DHT counters.
+pub(crate) fn build_vault_custom_stream_item(
+    db_path: &Path,
+    stream_id: &str,
+    owner_root: &str,
+    title_opt: Option<&str>,
+) -> Option<Item> {
+    let shared = kcats_db::open_shared_store(db_path).ok()?;
+    let store = shared.lock().ok()?;
+    let info = store.stream_info(stream_id).ok()?;
+    let kr = store.get_keyring(stream_id).ok()?.unwrap_or_default();
+
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("type"), fit!("VaultCustomStream")),
+        (fit!("id"), format!("vault_custom_{stream_id}").fit()),
+        (fit!("stream_id"), stream_id.to_string().fit()),
+        (fit!("owner_root"), owner_root.to_string().fit()),
+        (fit!("pubkey"), info.pubkey.to_vec().fit()),
+        (fit!("encrypted"), Item::derive(info.encrypted)),
+    ];
+    if let Some(title) = title_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        pairs.push((fit!("title"), title.to_string().fit()));
+    }
+    if let Some(key) = kr.stream_key {
+        pairs.push((fit!("key"), key.to_vec().fit()));
+    }
+    if let Some(secret) = kr.stream_secret {
+        pairs.push((fit!("secret"), secret.to_vec().fit()));
+    }
+    if let Some(sk) = kr.signing_secret {
+        pairs.push((fit!("signing_secret"), sk.to_vec().fit()));
+    }
+    if info.auth_mode == "script" {
+        pairs.push((fit!("script-hash"), info.pubkey.to_vec().fit()));
+    }
+    if let Some(rid) = info.root_id {
+        pairs.push((fit!("root-id"), rid.to_vec().fit()));
+    }
+    Some(assoc::Association::derive_iter(pairs).fit())
+}
+
+/// Returns `true` if `target_stream_id`'s decryption key already lives inside any non-vault
+/// synced node in `nodes` (e.g., a DM message or parent stream `DocumentSummary`), so we do
+/// not duplicate the key into `vault`.
+pub(crate) fn stream_key_already_in_synced_nodes(
+    db_path: &Path,
+    vault_stream_id: &str,
+    target_stream_id: &str,
+) -> bool {
+    let Ok(shared) = kcats_db::open_shared_store(db_path) else {
+        return false;
+    };
+    let Ok(store) = shared.lock() else {
+        return false;
+    };
+    let like_pat = format!("%{target_stream_id}%");
+    let Ok(mut stmt) = store.connection().prepare(
+        "SELECT n.properties
+         FROM nodes n
+         JOIN identities i ON i.id = n.identity_id
+         WHERE i.identifier <> ?1
+           AND n.op = 'upsert'
+           AND n.properties LIKE ?2
+         LIMIT 32",
+    ) else {
+        return false;
+    };
+    let rows = match stmt.query_map([vault_stream_id, like_pat.as_str()], |r| {
+        r.get::<_, String>(0)
+    }) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    for props in rows.flatten() {
+        if let Some(item) = mapper::item_from_properties_json(&props) {
+            if extract_embedded_stream_keys(&item)
+                .iter()
+                .any(|k| k.stream_id == target_stream_id)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Builds a `VaultFollowedStream` record capturing follow-intent for seed recovery.
+/// Omits `key` when the key already lives in a synced stream (e.g., a DM) to avoid key
+/// duplication; includes `key` only when received out-of-band.
+pub(crate) fn build_vault_followed_stream_item(
+    db_path: &Path,
+    vault_stream_id: &str,
+    target: &Item,
+    owner_root: &str,
+) -> Option<Item> {
+    let entries = extract_assoc_entries(target)?;
+    let sid = entries
+        .get("stream_id")
+        .or_else(|| entries.get("stream-id"))
+        .or_else(|| entries.get("id"))
+        .and_then(crate::mapper::resolve_stream_id_field)?;
+    let share = entries
+        .get("share")
+        .map(axiom::is_truthy)
+        .unwrap_or(false);
+    let encrypted = entries
+        .get("encrypted")
+        .map(axiom::is_truthy)
+        .unwrap_or(true);
+
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("type"), fit!("VaultFollowedStream")),
+        (fit!("id"), format!("vault_follow_{sid}").fit()),
+        (fit!("stream_id"), sid.clone().fit()),
+        (fit!("owner_root"), owner_root.to_string().fit()),
+        (fit!("encrypted"), Item::derive(encrypted)),
+        (fit!("share"), Item::derive(share)),
+    ];
+    if let Some(pk) = entries.get("pubkey").and_then(extract_bytes_32) {
+        pairs.push((fit!("pubkey"), pk.to_vec().fit()));
+    }
+    if let Some(rid) = entries.get("root-id").and_then(extract_bytes_32) {
+        pairs.push((fit!("root-id"), rid.to_vec().fit()));
+    }
+    if let Some(sh) = entries.get("script-hash").and_then(extract_bytes_32) {
+        pairs.push((fit!("script-hash"), sh.to_vec().fit()));
+    }
+    if let Some(key) = entries.get("key").and_then(extract_bytes_32) {
+        if !stream_key_already_in_synced_nodes(db_path, vault_stream_id, &sid) {
+            pairs.push((fit!("key"), key.to_vec().fit()));
+        }
+    }
+    Some(assoc::Association::derive_iter(pairs).fit())
+}
+
+/// Restores a `VaultCustomStream` record into local `GraphStore` (`identities`, `stream_keyring`,
+/// delegated script keyring if `owner_keys` matches, and `persona_streams`), returning a `Stream`
+/// follow spec so the recovering node can sync its events from peers.
+pub(crate) fn apply_vault_custom_stream_item(
+    db_path: &Path,
+    owner_keys_opt: Option<&NodeKeys>,
+    default_owner_root: &str,
+    item: &Item,
+) -> Option<Item> {
+    let entries = extract_assoc_entries(item)?;
+    let sid = entries
+        .get("stream_id")
+        .and_then(crate::mapper::resolve_stream_id_field)?;
+    let pubkey = entries.get("pubkey").and_then(extract_bytes_32)?;
+    let owner_root = entries
+        .get("owner_root")
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_owner_root.to_string());
+    let key_opt = entries.get("key").and_then(extract_bytes_32);
+    let secret_opt = entries.get("secret").and_then(extract_bytes_32);
+    let signing_secret_opt = entries.get("signing_secret").and_then(extract_bytes_32);
+    let root_id_opt = entries.get("root-id").and_then(extract_bytes_32);
+    let script_hash_opt = entries.get("script-hash").and_then(extract_bytes_32);
+    let encrypted = entries
+        .get("encrypted")
+        .map(axiom::is_truthy)
+        .unwrap_or(key_opt.is_some() || secret_opt.is_some());
+
+    let shared = kcats_db::open_shared_store(db_path).ok()?;
+    kcats_db::ensure_head_verifier_registered();
+    let mut promoted = 0usize;
+    {
+        let mut store = shared.lock().ok()?;
+        let auth_mode = if script_hash_opt.is_some() {
+            "script"
+        } else {
+            "ed25519"
+        };
+        let _ = store.ensure_stream_with_auth(
+            &sid,
+            &pubkey,
+            "stream",
+            encrypted,
+            auth_mode,
+            root_id_opt.as_ref(),
+        );
+        let _ = store.put_keyring(
+            &sid,
+            signing_secret_opt.as_ref(),
+            key_opt.as_ref(),
+            secret_opt.as_ref(),
+        );
+        if script_hash_opt.is_some() {
+            if let Some(pkeys) = owner_keys_opt {
+                if !pkeys.deleg_lock_edn.is_empty() && !pkeys.deleg_signer_edn.is_empty() {
+                    let _ = store.put_script_keyring(
+                        &sid,
+                        Some(pkeys.deleg_lock_edn.as_str()),
+                        Some(pkeys.deleg_signer_edn.as_str()),
+                    );
+                }
+            }
+        }
+        if let Some(ref k) = key_opt {
+            promoted = store.unlock_stream(&sid, k).unwrap_or(0);
+        }
+        if !owner_root.is_empty() {
+            let _ = store.grant_persona_stream(&owner_root, &sid);
+        }
+    }
+    if promoted > 0 {
+        kcats_db::notify_local_stream(db_path, &sid);
+    }
+
+    let mut spec: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("id"), sid.fit()),
+        (fit!("pubkey"), pubkey.to_vec().fit()),
+        (fit!("encrypted"), Item::derive(encrypted)),
+        (fit!("share"), true.fit()),
+    ];
+    if let Some(sh) = script_hash_opt {
+        spec.push((fit!("script-hash"), sh.to_vec().fit()));
+    }
+    if let Some(rid) = root_id_opt {
+        spec.push((fit!("root-id"), rid.to_vec().fit()));
+    }
+    if let Some(k) = key_opt {
+        spec.push((fit!("key"), k.to_vec().fit()));
+    }
+    Some(assoc::Association::derive_iter(spec).fit())
+}
+
+/// Restores a `VaultFollowedStream` record into local `GraphStore` and returns a `Stream`
+/// follow spec so the recovering node resumes P2P syncing (blind into `opaque_chunks` if
+/// keyless, to be auto-unlocked when the DM/parent stream replays).
+pub(crate) fn apply_vault_followed_stream_item(
+    db_path: &Path,
+    default_owner_root: &str,
+    item: &Item,
+) -> Option<Item> {
+    let entries = extract_assoc_entries(item)?;
+    let sid = entries
+        .get("stream_id")
+        .and_then(crate::mapper::resolve_stream_id_field)?;
+    let owner_root = entries
+        .get("owner_root")
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_owner_root.to_string());
+    let pubkey_opt = entries.get("pubkey").and_then(extract_bytes_32);
+    let root_id_opt = entries.get("root-id").and_then(extract_bytes_32);
+    let script_hash_opt = entries.get("script-hash").and_then(extract_bytes_32);
+    let key_opt = entries.get("key").and_then(extract_bytes_32);
+    let encrypted = entries
+        .get("encrypted")
+        .map(axiom::is_truthy)
+        .unwrap_or(true);
+    let share = entries
+        .get("share")
+        .map(axiom::is_truthy)
+        .unwrap_or(false);
+
+    if let Some(pk) = pubkey_opt.or(script_hash_opt) {
+        let cap = StreamReadCap {
+            stream_id: sid.clone(),
+            pubkey: pk,
+            key: key_opt,
+            secret: None,
+            root_id: root_id_opt,
+            script_hash: script_hash_opt,
+        };
+        let _ = register_read_cap_in_store(db_path, &cap);
+    }
+    if !owner_root.is_empty() {
+        grant_stream_to_persona(db_path, &owner_root, &sid);
+    }
+
+    let mut spec: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("id"), sid.fit()),
+        (fit!("encrypted"), Item::derive(encrypted)),
+        (fit!("share"), Item::derive(share)),
+    ];
+    if let Some(pk) = pubkey_opt {
+        spec.push((fit!("pubkey"), pk.to_vec().fit()));
+    }
+    if let Some(sh) = script_hash_opt {
+        spec.push((fit!("script-hash"), sh.to_vec().fit()));
+    }
+    if let Some(rid) = root_id_opt {
+        spec.push((fit!("root-id"), rid.to_vec().fit()));
+    }
+    if let Some(k) = key_opt {
+        spec.push((fit!("key"), k.to_vec().fit()));
+    }
+    Some(assoc::Association::derive_iter(spec).fit())
+}
+
 pub(crate) fn build_vault_device_item(
     slot: &str,
     child_hash_b64: &str,
@@ -342,6 +636,26 @@ pub(crate) fn register_persona_role_caps_for_record(
                             }
                         }
                     }
+                    Some("VaultCustomStream") => {
+                        let owner_match = entries
+                            .get("owner_root")
+                            .and_then(item_as_str)
+                            .is_none_or(|o| o.is_empty() || o == pkeys.root_address);
+                        let owner_keys_opt = owner_match.then_some(pkeys);
+                        let _ = apply_vault_custom_stream_item(
+                            db_path,
+                            owner_keys_opt,
+                            &pkeys.root_address,
+                            item,
+                        );
+                    }
+                    Some("VaultFollowedStream") => {
+                        let _ = apply_vault_followed_stream_item(
+                            db_path,
+                            &pkeys.root_address,
+                            item,
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -351,6 +665,27 @@ pub(crate) fn register_persona_role_caps_for_record(
             let cap = pkeys.derive_role_cap(role);
             let _ = register_write_cap_in_store(db_path, &cap);
             role_caps.insert(role.to_string(), cap);
+        }
+        // Re-attach this secondary persona's fresh delegated script keyring to any
+        // `VaultCustomStream`s it owns (in case `vault` replayed before `personas` hydrated).
+        let (vault_items, _) = read_stream_with_frontier(db_path, &pkeys.vault_cap.stream_id);
+        for item in &vault_items {
+            if let Some(entries) = extract_assoc_entries(item) {
+                if entries.get("type").and_then(item_as_str).as_deref() == Some("VaultCustomStream")
+                    && entries
+                        .get("owner_root")
+                        .and_then(item_as_str)
+                        .as_deref()
+                        == Some(pkeys.root_address.as_str())
+                {
+                    let _ = apply_vault_custom_stream_item(
+                        db_path,
+                        Some(pkeys),
+                        &pkeys.root_address,
+                        item,
+                    );
+                }
+            }
         }
     }
     grant_persona_own_system_streams(db_path, pkeys, &role_caps);

@@ -275,7 +275,9 @@ pub(crate) fn drain_weave_receivers(
                     }
                     continue;
                 }
-                if let Ok(wire_item) = serialize_for_conversation(raw_item) {
+                if let Ok(wire_item) =
+                    serialize_for_conversation(db_path, Some(&guard.active_root_address), raw_item)
+                {
                     pending.push((wid.clone(), wire_item));
                 }
             }
@@ -764,18 +766,21 @@ pub(crate) fn spawn_weave_local_input_pumps(node: &Arc<SubverseNode>) {
         let wid_task = wid.clone();
         let join = TOKIO_RT.spawn(async move {
             while let Ok(raw_item) = rx.recv_async().await {
-                let Ok(wire_item) = serialize_for_conversation(raw_item) else {
-                    continue;
-                };
                 let Some(node_live) = weak_w.upgrade() else {
                     return;
                 };
                 let (peer_assoc, outbound, allowed) = {
                     let mut g = node_live.inner.lock().unwrap();
+                    let active_root = g.active_root_address.clone();
+                    let Ok(wire_item) =
+                        serialize_for_conversation(&node_live.db_path, Some(&active_root), raw_item)
+                    else {
+                        continue;
+                    };
                     let writable = g
                         .weaves
                         .get(&wid_task)
-                        .is_some_and(|w| is_weave_writable_by(w, &g.active_root_address));
+                        .is_some_and(|w| is_weave_writable_by(w, &active_root));
                     if !writable {
                         (g.peer_assoc.clone(), None, false)
                     } else {

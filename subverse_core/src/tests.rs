@@ -8266,15 +8266,85 @@ END:VCARD\r\n";
         // 2. Create a stream, drop the handle, discover it via `streams graph-query`, and reopen it to append!
         let create_res = node.eval_kcats(
             "workspace".to_string(),
-            r#""Field Notes" stream [[type Note] [id "note_1"] [text "First entry"]] association 📮 🗑️"#.to_string(),
+            r#""Field Notes" stream 👥 stream-info [id] 🔍 🔀 [[type Note] [id "note_1"] [text "First entry"]] association 📮 🗑️"#.to_string(),
         );
         assert!(create_res.ok, "create stream failed: {:?}", create_res.error_message);
+        let original_sid = node
+            .inner
+            .lock()
+            .unwrap()
+            .env
+            .stack
+            .front()
+            .and_then(item_as_str)
+            .expect("original stream id on stack");
+        node.drop_slot(0);
 
+        // Verify `streams graph-query` includes `stream_id` (no leading underscore) and reopening appends to the SAME stream.
         let reopen_res = node.eval_kcats(
             "workspace".to_string(),
-            r#"streams graph-query [[s title] 🔍 "Field Notes" =] 🧲 ▶️ first [s] 🔍 stream [[type Note] [id "note_2"] [text "Second entry after reopen"]] association 📮 🗑️"#.to_string(),
+            r#"streams graph-query [[s title] 🔍 "Field Notes" =] 🧲 ▶️ first [s] 🔍 👥 [stream_id] 🔍 🔀 stream 👥 stream-info [id] 🔍 🔀 [[type Note] [id "note_2"] [text "Second entry after reopen"]] association 📮 🗑️"#.to_string(),
         );
         assert!(reopen_res.ok, "discover + reopen stream failed: {:?}", reopen_res.error_message);
+        let (reopened_sid, meta_sid) = {
+            let g = node.inner.lock().unwrap();
+            (
+                g.env.stack.get(0).and_then(item_as_str).expect("reopened sid"),
+                g.env.stack.get(1).and_then(item_as_str).expect("meta sid"),
+            )
+        };
+        node.drop_slot(0);
+        node.drop_slot(0);
+        assert_eq!(meta_sid, original_sid, "StreamMeta from graph-query must include matching stream_id");
+        assert_eq!(reopened_sid, original_sid, "reopening StreamMeta must open the exact same stream, not mint a new one");
+
+        // Confirm there is still only ONE "Field Notes" stream and it contains both notes.
+        let count_streams = node.eval_kcats(
+            "workspace".to_string(),
+            r#"streams graph-query [[s title] 🔍 "Field Notes" =] 🧲 ▶️ 📏"#.to_string(),
+        );
+        assert!(count_streams.ok, "count Field Notes streams failed: {:?}", count_streams.error_message);
+        assert_eq!(node.stack_strip()[0].summary, "1", "reopening StreamMeta must not create duplicate streams");
+        node.drop_slot(0);
+
+        // Reopening a StreamMeta with an unknown stream_id must return an error instead of silently creating a new stream.
+        let bogus_reopen = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[type StreamMeta] [title "Bogus"] [stream_id "not-in-keyring"]] association stream"#.to_string(),
+        );
+        assert!(bogus_reopen.ok, "bogus reopen eval failed unexpectedly: {:?}", bogus_reopen.error_message);
+        let bogus_top = node.inner.lock().unwrap().env.stack.front().cloned().expect("error item on stack");
+        assert!(
+            !matches!(bogus_top, Item::StreamIn(_)),
+            "reopening unknown StreamMeta must not mint a new StreamIn"
+        );
+        let bogus_entries = extract_assoc_entries(&bogus_top).expect("expected Error assoc on stack");
+        assert_eq!(
+            bogus_entries.get("type").and_then(item_as_str).as_deref(),
+            Some("Error"),
+            "expected type Error on node error assoc, got: {bogus_entries:?}"
+        );
+        node.drop_slot(0);
+
+        // UI conversation send path (`serialize_for_conversation`) enriches a DB-returned StreamMeta into a shareable Stream cap.
+        let fetch_meta = node.eval_kcats(
+            "workspace".to_string(),
+            r#"streams graph-query [[s title] 🔍 "Field Notes" =] 🧲 ▶️ first [s] 🔍"#.to_string(),
+        );
+        assert!(fetch_meta.ok, "fetch StreamMeta failed: {:?}", fetch_meta.error_message);
+        let meta_item = node.inner.lock().unwrap().env.stack.front().cloned().expect("StreamMeta on stack");
+        let active_root = node.inner.lock().unwrap().active_root_address.clone();
+        let wire_cap = serialize_for_conversation(&node.db_path, Some(&active_root), meta_item)
+            .expect("serialize_for_conversation on StreamMeta");
+        let cap_entries = extract_assoc_entries(&wire_cap).expect("serialized StreamMeta must be an Assoc");
+        assert_eq!(cap_entries.get("type").and_then(item_as_str).as_deref(), Some("Stream"));
+        assert_eq!(
+            cap_entries.get("id").and_then(crate::mapper::resolve_stream_id_field).as_deref(),
+            Some(original_sid.as_str())
+        );
+        assert!(cap_entries.contains_key("pubkey"), "enriched Stream cap must include pubkey");
+        assert!(cap_entries.contains_key("key"), "enriched Stream cap must include key");
+        node.drop_slot(0);
 
         let query_notes = node.eval_kcats(
             "workspace".to_string(),
@@ -8335,4 +8405,387 @@ END:VCARD\r\n";
         }
 
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn vault_custom_and_followed_streams_plus_auto_key_unlock() {
+        let unique_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("subverse_vault_keys_{unique_ns}.db"));
+        let db_recover = std::env::temp_dir().join(format!("subverse_vault_keys_rec_{unique_ns}.db"));
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(&db_recover);
+
+        let cache_dir = directories::ProjectDirs::from("", "", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let node = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_path.to_string_lossy().to_string(),
+            "Vault Keys Tester".to_string(),
+            Arc::new(MockHost),
+        );
+        let keys = node.keys_snapshot();
+        let vault_sid = keys.vault_cap.stream_id.clone();
+
+        // 1. Creating a custom stream persists a `VaultCustomStream` record into the encrypted vault.
+        let create_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#""Secret Diary" stream 👥 stream-info [id] 🔍 🔀 [[type Note] [id "d1"] [text "Dear diary"]] association 📮 🗑️"#.to_string(),
+        );
+        assert!(create_res.ok, "create custom stream failed: {:?}", create_res.error_message);
+        let diary_sid = node
+            .inner
+            .lock()
+            .unwrap()
+            .env
+            .stack
+            .front()
+            .and_then(item_as_str)
+            .expect("diary sid on stack");
+        node.drop_slot(0);
+
+        let (vault_items, _) = read_stream_with_frontier(&db_path, &vault_sid);
+        let custom_rec = vault_items
+            .iter()
+            .find(|it| {
+                extract_assoc_entries(it).is_some_and(|e| {
+                    e.get("type").and_then(item_as_str).as_deref() == Some("VaultCustomStream")
+                        && e.get("stream_id").and_then(item_as_str).as_deref()
+                            == Some(diary_sid.as_str())
+                })
+            })
+            .cloned()
+            .expect("VaultCustomStream record must be persisted in vault");
+
+        // Recovering `VaultCustomStream` on a fresh DB restores keyring + delegated script keyring + persona grant!
+        let rec_spec = apply_vault_custom_stream_item(
+            &db_recover,
+            Some(&keys),
+            &keys.root_address,
+            &custom_rec,
+        )
+        .expect("apply_vault_custom_stream_item should return follow spec");
+        {
+            let shared_rec = kcats_db::open_shared_store(&db_recover).unwrap();
+            let store_rec = shared_rec.lock().unwrap();
+            let kr_rec = store_rec
+                .get_keyring(&diary_sid)
+                .unwrap()
+                .expect("recovered custom stream must have keyring entry");
+            assert!(kr_rec.stream_key.is_some(), "recovered custom stream must have stream_key");
+            assert!(
+                kr_rec.signer_prog.is_some() || kr_rec.signing_secret.is_some(),
+                "recovered custom stream must be writable on new device"
+            );
+        }
+        let rec_entries = extract_assoc_entries(&rec_spec).unwrap();
+        assert_eq!(
+            rec_entries.get("id").and_then(item_as_str).as_deref(),
+            Some(diary_sid.as_str())
+        );
+
+        // 2. Build an encrypted third-party stream `S` and export one sealed chunk (ciphertext).
+        let (s_sk, s_pk) = signing_keypair_from_seed(&[42u8; 32]);
+        let s_secret = [77u8; 32];
+        let (s_sid, s_key) = derive_stream_capability(&s_secret);
+        let s_id_bytes = kcats_db::decode_stream_id_32(&s_sid).unwrap();
+        let src_db = std::env::temp_dir().join(format!("subverse_vault_keys_src_{unique_ns}.db"));
+        let _ = std::fs::remove_file(&src_db);
+        let (head, chunk) = {
+            let mut src = graph_store::GraphStore::open(&src_db).unwrap();
+            src.ensure_stream(&s_sid, &s_pk, "stream", true).unwrap();
+            src.put_keyring(&s_sid, Some(&s_sk), Some(&s_key), Some(&s_secret))
+                .unwrap();
+            let post_item = assoc::Association::derive_iter([
+                (fit!("type"), fit!("Note")),
+                (fit!("id"), fit!("secret_post_1")),
+                (fit!("text"), "Unlocked from opaque_chunks!".to_string().fit()),
+            ])
+            .fit();
+            kcats_db::append_kcats_item_to_stream(&mut src, &s_sid, &post_item, 1).unwrap();
+            let head = src.seal_chunk_with_keyring(&s_sid, 1).unwrap().unwrap();
+            let chunk = src.reconstruct_chunk(&s_sid, 0, Some(&s_key)).unwrap();
+            (head, chunk)
+        };
+
+        // 3. Out-of-band follow (key NOT in any synced node) MUST store `key` in `VaultFollowedStream`.
+        let s_cap_item = assoc::Association::derive_iter([
+            (fit!("type"), fit!("Stream")),
+            (fit!("id"), s_id_bytes.to_vec().fit()),
+            (fit!("pubkey"), s_pk.to_vec().fit()),
+            (fit!("key"), s_key.to_vec().fit()),
+            (fit!("encrypted"), true.fit()),
+        ])
+        .fit();
+        let oob_follow = build_vault_followed_stream_item(
+            &db_path,
+            &vault_sid,
+            &s_cap_item,
+            &keys.root_address,
+        )
+        .expect("oob VaultFollowedStream");
+        let oob_e = extract_assoc_entries(&oob_follow).unwrap();
+        assert!(
+            oob_e.contains_key("key"),
+            "out-of-band follow must persist key in vault"
+        );
+
+        // 4. Simulate lock-before-key: ingest `S` blindly (keyless) into `opaque_chunks` on `node`.
+        {
+            let shared = kcats_db::open_shared_store(&db_path).unwrap();
+            let mut store = shared.lock().unwrap();
+            store.ensure_stream(&s_sid, &s_pk, "opaque", true).unwrap();
+            store.verify_and_accept_head(&head, None).unwrap();
+            store.ingest_verified_chunk(&chunk, None).unwrap();
+            assert_eq!(
+                kcats_db::read_stream_items_from_store(&store, &s_sid).len(),
+                0,
+                "blind opaque stream must have 0 readable items before key arrives"
+            );
+        }
+
+        // 5. Now ingest a DM-like message containing `s_cap_item` into Persona A's stream (`diary_sid`).
+        //    Wait for the live key-indexer commit watcher to auto-unlock `opaque_chunks`!
+        let dm_msg = assoc::Association::derive_iter([
+            (fit!("type"), fit!("Message")),
+            (fit!("id"), fit!("dm_share_s")),
+            (fit!("content"), s_cap_item.clone()),
+        ])
+        .fit();
+        {
+            let shared = kcats_db::open_shared_store(&db_path).unwrap();
+            let mut store = shared.lock().unwrap();
+            kcats_db::append_kcats_item_to_stream(&mut store, &diary_sid, &dm_msg, 2).unwrap();
+        }
+
+        let mut unlocked_items = Vec::new();
+        for _ in 0..40 {
+            let (items, _) = read_stream_with_frontier(&db_path, &s_sid);
+            if !items.is_empty() {
+                unlocked_items = items;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(
+            unlocked_items.len(),
+            1,
+            "key-indexer watcher must auto-unlock opaque_chunks when key arrives in synced stream"
+        );
+
+        // 6. Now that `s_cap_item` lives in a synced stream (`diary_sid`), `build_vault_followed_stream_item`
+        //    must OMIT `key` (zero key duplication!).
+        let dm_follow = build_vault_followed_stream_item(
+            &db_path,
+            &vault_sid,
+            &s_cap_item,
+            &keys.root_address,
+        )
+        .expect("dm-backed VaultFollowedStream");
+        let dm_e = extract_assoc_entries(&dm_follow).unwrap();
+        assert!(
+            !dm_e.contains_key("key"),
+            "follow of DM-backed stream must omit key from vault to avoid duplication"
+        );
+
+        // 7. Re-running key indexer is an O(1) no-op (0 promoted chunks).
+        let (_, promoted_again) = index_stream_keys_from_commits_since(&db_path, 0);
+        assert_eq!(promoted_again, 0, "already-indexed key must be an O(1) no-op");
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(&db_recover);
+        let _ = std::fs::remove_file(&src_db);
+    }
+
+    #[test]
+    fn f2f_blind_backup_offer_accept_and_half_life_decay() {
+        let unique_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cache_dir = directories::ProjectDirs::from("", "", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let db_alice = std::env::temp_dir().join(format!("subverse_backup_alice_{unique_ns}.db"));
+        let db_bob = std::env::temp_dir().join(format!("subverse_backup_bob_{unique_ns}.db"));
+        let _ = std::fs::remove_file(&db_alice);
+        let _ = std::fs::remove_file(&db_bob);
+
+        let alice = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_alice.to_string_lossy().to_string(),
+            "Alice Backup Requester".to_string(),
+            Arc::new(MockHost),
+        );
+        let bob = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_bob.to_string_lossy().to_string(),
+            "Bob Backup Provider".to_string(),
+            Arc::new(MockHost),
+        );
+
+        // Connect Bob directly to Alice's listen address so P2P sync runs over loopback
+        let alice_addr = extract_assoc_entries(&alice.inner.lock().unwrap().peer_assoc)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            });
+        if let Some(addr) = alice_addr {
+            let bob_peer = bob.inner.lock().unwrap().peer_assoc.clone();
+            let _ = block_on_tokio(
+                kcats_p2p::peer_connect(bob_peer, addr.fit()).into_future(),
+            );
+        }
+
+        // 1. Alice creates a custom stream and writes an entry into it.
+        let cr = alice.eval_kcats(
+            "workspace".to_string(),
+            r#""My Journal" stream 👥 stream-info [id] 🔍 🔀 [[type Note] [id "j1"] [text "Top secret journal"]] association 📮 🗑️"#.to_string(),
+        );
+        assert!(cr.ok, "Alice create journal failed: {:?}", cr.error_message);
+        let journal_sid = alice
+            .inner
+            .lock()
+            .unwrap()
+            .env
+            .stack
+            .front()
+            .and_then(item_as_str)
+            .expect("journal sid");
+        alice.drop_slot(0);
+
+        // 2. Alice generates a BackupOffer via `backup-offer`
+        let offer_res = alice.eval_kcats("workspace".to_string(), "backup-offer".to_string());
+        assert!(offer_res.ok, "Alice backup-offer failed: {:?}", offer_res.error_message);
+        let offer_item = alice
+            .inner
+            .lock()
+            .unwrap()
+            .env
+            .stack
+            .front()
+            .cloned()
+            .expect("BackupOffer on Alice's stack");
+        let offer_e = extract_assoc_entries(&offer_item).expect("BackupOffer must be Assoc");
+        assert_eq!(
+            offer_e.get("type").and_then(item_as_str).as_deref(),
+            Some("BackupOffer")
+        );
+        assert_eq!(
+            offer_e.get("payment_method").and_then(item_as_str).as_deref(),
+            Some("gift")
+        );
+
+        // Verify Alice's backup_manifest targets are strictly KEYLESS and include `journal_sid`
+        let manifest_cap = StreamReadCap::from_item(offer_e.get("manifest_stream").unwrap())
+            .expect("valid manifest_stream cap");
+        let (m_items, _) = read_stream_with_frontier(&db_alice, &manifest_cap.stream_id);
+        assert!(!m_items.is_empty(), "backup_manifest must contain BackupTargets");
+        let mut saw_journal = false;
+        for it in &m_items {
+            let te = extract_assoc_entries(it).unwrap();
+            assert!(!te.contains_key("key"), "BackupTarget must NEVER contain a decryption key!");
+            if te.get("stream_id").and_then(item_as_str).as_deref() == Some(journal_sid.as_str()) {
+                saw_journal = true;
+            }
+        }
+        assert!(saw_journal, "backup_manifest must include Alice's custom journal stream");
+
+        // 3. Push Alice's BackupOffer onto Bob's stack and have Bob accept with a 10 MB quota!
+        bob.inner.lock().unwrap().env.stack.push_front(offer_item);
+        let acc_res = bob.eval_kcats(
+            "workspace".to_string(),
+            "[quota_mb] 10 assign backup-accept".to_string(),
+        );
+        assert!(acc_res.ok, "Bob backup-accept failed: {:?}", acc_res.error_message);
+        let status_item = bob
+            .inner
+            .lock()
+            .unwrap()
+            .env
+            .stack
+            .front()
+            .cloned()
+            .expect("BackupStatus on Bob's stack");
+        let status_e = extract_assoc_entries(&status_item).expect("BackupStatus must be Assoc");
+        assert_eq!(
+            status_e.get("type").and_then(item_as_str).as_deref(),
+            Some("BackupStatus")
+        );
+        let pinned_streams = match status_e.get("pinned_streams") {
+            Some(Item::Int(n)) => *n,
+            _ => 0,
+        };
+        assert!(
+            pinned_streams >= 2,
+            "Bob must have pinned Alice's core streams (got {pinned_streams})"
+        );
+
+        // Verify Bob has ZERO decrypted nodes for Alice's encrypted journal (blind backup!)
+        let (bob_journal_nodes, _) = read_stream_with_frontier(&db_bob, &journal_sid);
+        assert_eq!(
+            bob_journal_nodes.len(),
+            0,
+            "Bob must NOT be able to decrypt Alice's journal"
+        );
+
+        // 4. Verify half-life decay scoring: core > warm long-hl > old short-hl
+        let now_ms = 1_800_000_000_000i64;
+        let core_score = backup_decay_score("core", 86400, now_ms - 86_400_000 * 365, now_ms);
+        let long_hl_score = backup_decay_score("data", 31_536_000, now_ms - 86_400_000 * 10, now_ms);
+        let short_hl_score = backup_decay_score("data", 864_000, now_ms - 86_400_000 * 10, now_ms);
+        assert!(core_score.is_infinite());
+        assert!(long_hl_score > short_hl_score);
+
+        // 5. Verify `follow` with `[intro_policy "auto"]` + launching the ocap Backup Service weave
+        let alice_root = alice.keys_snapshot().root_address;
+        let follow_admin = bob.eval_kcats(
+            "workspace".to_string(),
+            format!(
+                r#"[[address "{alice_root}"] [name "Admin"] [intro_policy "auto"]] association follow 🗑️"#
+            ),
+        );
+        assert!(
+            follow_admin.ok,
+            "Bob follow admin with intro_policy auto failed: {:?}",
+            follow_admin.error_message
+        );
+        let launch_weave = bob.eval_kcats(
+            "workspace".to_string(),
+            r#"node [backup accept] 🔍
+               [[title "Backup Service"]
+                [icon "🗄️"]
+                [outputs [1️⃣]]
+                [program [[outputs] 🔍 first
+                          [[[m? Message]] [[msg m?]]] trusted graph-watch
+                          [📤]
+                          [👥 [[msg content type] 🔍 [BackupOffer "BackupOffer"] 🔀 contains?] [🗑️ 🔳] 🩹 ▶️
+                           [🗑️ [msg content] 🔍 [quota_free_pct] 5.0 assign 🔀 [📮] 🪄]
+                           [🗑️ 🗑️]
+                           ↔️]
+                          ⏳ ▶️ 🗑️ 🗑️]]] 🎒 association weave"#
+                .to_string(),
+        );
+        assert!(
+            launch_weave.ok,
+            "Launching ocap Backup Service weave failed: {:?}",
+            launch_weave.error_message
+        );
+        assert!(
+            bob.weaves().iter().any(|w| w.title == "Backup Service"),
+            "Backup Service weave must be running"
+        );
+
+        let _ = std::fs::remove_file(&db_alice);
+        let _ = std::fs::remove_file(&db_bob);
     }

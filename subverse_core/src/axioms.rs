@@ -1164,34 +1164,46 @@ pub(crate) async fn follow_target_async(
     let keys = node.keys_snapshot();
     let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
 
-    let root_target: Option<(String, [u8; 32], Option<String>)> = if let Some(s) = item_as_str(&target) {
-        let clean = s.trim().to_string();
-        decode_digest_32(&clean).ok().map(|b| (clean, b, None))
-    } else if let Some(e) = extract_assoc_entries(&target) {
-        let is_stream_cap = e.contains_key("pubkey") && e.contains_key("id");
-        if !is_stream_cap {
-            e.get("address")
-                .or_else(|| e.get("root_address"))
-                .and_then(item_as_str)
-                .map(|s| s.trim().to_string())
-                .and_then(|addr| {
-                    decode_digest_32(&addr).ok().map(|b| {
-                        let label = e
-                            .get("display_name")
-                            .or_else(|| e.get("name"))
-                            .and_then(item_as_str)
-                            .filter(|s| !s.trim().is_empty());
-                        (addr, b, label)
+    let root_target: Option<(String, [u8; 32], Option<String>, IntroPolicy)> =
+        if let Some(s) = item_as_str(&target) {
+            let clean = s.trim().to_string();
+            decode_digest_32(&clean)
+                .ok()
+                .map(|b| (clean, b, None, IntroPolicy::Off))
+        } else if let Some(e) = extract_assoc_entries(&target) {
+            let is_stream_cap = e.contains_key("pubkey") && e.contains_key("id");
+            if !is_stream_cap {
+                e.get("address")
+                    .or_else(|| e.get("root_address"))
+                    .and_then(item_as_str)
+                    .map(|s| s.trim().to_string())
+                    .and_then(|addr| {
+                        decode_digest_32(&addr).ok().map(|b| {
+                            let label = e
+                                .get("display_name")
+                                .or_else(|| e.get("name"))
+                                .and_then(item_as_str)
+                                .filter(|s| !s.trim().is_empty());
+                            let intro_policy = IntroPolicy::from_str_or_bool(
+                                e.get("intro_policy")
+                                    .or_else(|| e.get("intro-policy"))
+                                    .and_then(item_as_str)
+                                    .as_deref(),
+                                e.get("can_introduce")
+                                    .map(axiom::is_truthy)
+                                    .unwrap_or(false),
+                            );
+                            (addr, b, label, intro_policy)
+                        })
                     })
-                })
+            } else {
+                None
+            }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
 
-    if let Some((target_root, target_root_bytes, label_hint)) = root_target {
+    if let Some((target_root, target_root_bytes, label_hint, follow_intro_policy)) = root_target {
         if !keys.provisioned {
             return Err("Complete key setup before following identities.".to_string());
         }
@@ -1333,7 +1345,7 @@ pub(crate) async fn follow_target_async(
                     &keys.root_address,
                     &target_root,
                     "follow",
-                    IntroPolicy::Off,
+                    follow_intro_policy,
                     &label,
                     now,
                 ),
@@ -1381,6 +1393,20 @@ pub(crate) async fn follow_target_async(
     if let Some(ref fsid) = followed_sid_opt {
         if kcats_db::current_scoped_persona_root().is_none() && keys.provisioned {
             grant_stream_to_persona(&node.db_path, &keys.root_address, fsid);
+        }
+    }
+    if keys.provisioned {
+        if let Some(vault_item) = build_vault_followed_stream_item(
+            &node.db_path,
+            &keys.vault_cap.stream_id,
+            &norm,
+            &keys.root_address,
+        ) {
+            flush_pending_writes_async(
+                &peer_assoc,
+                vec![(keys.vault_cap.clone(), vec![vault_item])],
+            )
+            .await;
         }
     }
     kcats_p2p::stream_sync(peer_assoc, norm)

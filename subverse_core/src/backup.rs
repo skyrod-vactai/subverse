@@ -1,0 +1,931 @@
+#[allow(unused_imports)]
+use crate::*;
+
+const DEFAULT_HALF_LIFE_SECS: i64 = 31_536_000; // 1 year fallback
+const CORE_HALF_LIFE_SECS: i64 = 788_940_000; // 25 years (matches core schemas)
+const DEFAULT_QUOTA_FREE_PCT: f64 = 5.0;
+const FALLBACK_QUOTA_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB if free-disk probe unavailable
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BackupTargetRecord {
+    pub(crate) stream_id: String,
+    pub(crate) pubkey: [u8; 32],
+    pub(crate) root_id: Option<[u8; 32]>,
+    pub(crate) script_hash: Option<[u8; 32]>,
+    pub(crate) encrypted: bool,
+    pub(crate) tier: String, // "core" | "data"
+    pub(crate) half_life: i64,
+    pub(crate) estimated_bytes: u64,
+    pub(crate) updated_at_ms: i64,
+}
+
+impl BackupTargetRecord {
+    pub(crate) fn to_item(&self) -> Item {
+        let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("type"), fit!("BackupTarget")),
+            (fit!("id"), format!("backup_target_{}", self.stream_id).fit()),
+            (fit!("stream_id"), self.stream_id.clone().fit()),
+            (fit!("pubkey"), self.pubkey.to_vec().fit()),
+            (fit!("encrypted"), Item::derive(self.encrypted)),
+            (fit!("tier"), self.tier.clone().fit()),
+            (fit!("half_life"), Item::Int(self.half_life)),
+            (fit!("estimated_bytes"), Item::Int(self.estimated_bytes as i64)),
+            (fit!("updated_at_ms"), Item::Int(self.updated_at_ms)),
+        ];
+        if let Some(rid) = self.root_id {
+            pairs.push((fit!("root_id"), rid.to_vec().fit()));
+            pairs.push((fit!("root-id"), rid.to_vec().fit()));
+        }
+        if let Some(sh) = self.script_hash {
+            pairs.push((fit!("script_hash"), sh.to_vec().fit()));
+            pairs.push((fit!("script-hash"), sh.to_vec().fit()));
+        }
+        assoc::Association::derive_iter(pairs).fit()
+    }
+
+    pub(crate) fn from_item(item: &Item) -> Option<Self> {
+        let e = extract_assoc_entries(item)?;
+        if e.get("type").and_then(item_as_str).as_deref() != Some("BackupTarget") {
+            return None;
+        }
+        let stream_id = e
+            .get("stream_id")
+            .and_then(crate::mapper::resolve_stream_id_field)?;
+        let pubkey = e.get("pubkey").and_then(extract_bytes_32)?;
+        let root_id = e
+            .get("root_id")
+            .or_else(|| e.get("root-id"))
+            .and_then(extract_bytes_32);
+        let script_hash = e
+            .get("script_hash")
+            .or_else(|| e.get("script-hash"))
+            .and_then(extract_bytes_32);
+        let encrypted = e.get("encrypted").map(axiom::is_truthy).unwrap_or(true);
+        let tier = e
+            .get("tier")
+            .and_then(item_as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "data".to_string());
+        let half_life = e
+            .get("half_life")
+            .and_then(|v| match v {
+                Item::Int(i) => Some(*i),
+                _ => None,
+            })
+            .unwrap_or(DEFAULT_HALF_LIFE_SECS);
+        let estimated_bytes = e
+            .get("estimated_bytes")
+            .and_then(|v| match v {
+                Item::Int(i) if *i >= 0 => Some(*i as u64),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let updated_at_ms = e
+            .get("updated_at_ms")
+            .and_then(|v| match v {
+                Item::Int(i) => Some(*i),
+                _ => None,
+            })
+            .unwrap_or(0);
+        Some(Self {
+            stream_id,
+            pubkey,
+            root_id,
+            script_hash,
+            encrypted,
+            tier,
+            half_life,
+            estimated_bytes,
+            updated_at_ms,
+        })
+    }
+
+    /// Builds a keyless `stream-follow` / `stream-sync` spec (`[share ✅]`, no decryption key!).
+    pub(crate) fn to_blind_follow_spec(&self) -> Item {
+        let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("id"), self.stream_id.clone().fit()),
+            (fit!("pubkey"), self.pubkey.to_vec().fit()),
+            (fit!("encrypted"), Item::derive(self.encrypted)),
+            (fit!("share"), true.fit()),
+        ];
+        if !self.encrypted && self.root_id.is_some() && self.script_hash == self.root_id {
+            pairs.push((fit!("kind"), fit!("root")));
+        }
+        if let Some(sh) = self.script_hash {
+            pairs.push((fit!("script-hash"), sh.to_vec().fit()));
+        }
+        if let Some(rid) = self.root_id {
+            pairs.push((fit!("root-id"), rid.to_vec().fit()));
+        }
+        assoc::Association::derive_iter(pairs).fit()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BackupAcceptanceRecord {
+    pub(crate) id: String,
+    pub(crate) offer_id: Option<String>,
+    pub(crate) requester_root: String,
+    pub(crate) provider_root: String,
+    pub(crate) manifest_stream_id: String,
+    pub(crate) manifest_stream_cap: Option<Item>,
+    pub(crate) status: String, // "active" | "paused" | "revoked"
+    pub(crate) quota_bytes: Option<u64>,
+    pub(crate) quota_free_pct: Option<f64>,
+    pub(crate) payment_method: Option<String>,
+    pub(crate) price_sats_per_gb_month: Option<i64>,
+    pub(crate) currency: Option<String>,
+    pub(crate) billing_period_seconds: Option<i64>,
+    pub(crate) paid_until_ms: Option<i64>,
+    pub(crate) invoice_id: Option<String>,
+    pub(crate) accepted_at_ms: i64,
+}
+
+impl BackupAcceptanceRecord {
+    pub(crate) fn to_item(&self) -> Item {
+        let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+            (fit!("type"), fit!("BackupAcceptance")),
+            (fit!("id"), self.id.clone().fit()),
+            (fit!("requester_root"), self.requester_root.clone().fit()),
+            (fit!("provider_root"), self.provider_root.clone().fit()),
+            (fit!("manifest_stream_id"), self.manifest_stream_id.clone().fit()),
+            (fit!("status"), self.status.clone().fit()),
+            (fit!("accepted_at_ms"), Item::Int(self.accepted_at_ms)),
+        ];
+        if let Some(ref oid) = self.offer_id {
+            pairs.push((fit!("offer_id"), oid.clone().fit()));
+        }
+        if let Some(ref mcap) = self.manifest_stream_cap {
+            pairs.push((fit!("manifest_stream"), mcap.clone()));
+        }
+        if let Some(qb) = self.quota_bytes {
+            pairs.push((fit!("quota_bytes"), Item::Int(qb as i64)));
+        }
+        if let Some(pct) = self.quota_free_pct {
+            pairs.push((fit!("quota_free_pct"), Item::Float(pct)));
+        }
+        if let Some(ref pm) = self.payment_method {
+            pairs.push((fit!("payment_method"), pm.clone().fit()));
+        }
+        if let Some(p) = self.price_sats_per_gb_month {
+            pairs.push((fit!("price_sats_per_gb_month"), Item::Int(p)));
+        }
+        if let Some(ref c) = self.currency {
+            pairs.push((fit!("currency"), c.clone().fit()));
+        }
+        if let Some(bp) = self.billing_period_seconds {
+            pairs.push((fit!("billing_period_seconds"), Item::Int(bp)));
+        }
+        if let Some(pu) = self.paid_until_ms {
+            pairs.push((fit!("paid_until_ms"), Item::Int(pu)));
+        }
+        if let Some(ref inv) = self.invoice_id {
+            pairs.push((fit!("invoice_id"), inv.clone().fit()));
+        }
+        assoc::Association::derive_iter(pairs).fit()
+    }
+
+    pub(crate) fn from_item(item: &Item) -> Option<Self> {
+        let e = extract_assoc_entries(item)?;
+        if e.get("type").and_then(item_as_str).as_deref() != Some("BackupAcceptance") {
+            return None;
+        }
+        let requester_root = e.get("requester_root").and_then(item_as_str)?;
+        let provider_root = e
+            .get("provider_root")
+            .and_then(item_as_str)
+            .unwrap_or_default();
+        let manifest_stream_id = e
+            .get("manifest_stream_id")
+            .and_then(crate::mapper::resolve_stream_id_field)?;
+        let id = e
+            .get("id")
+            .and_then(item_as_str)
+            .unwrap_or_else(|| format!("backup_accept_{requester_root}"));
+        let status = e
+            .get("status")
+            .and_then(item_as_str)
+            .unwrap_or_else(|| "active".to_string());
+        let quota_bytes = e.get("quota_bytes").and_then(|v| match v {
+            Item::Int(i) if *i > 0 => Some(*i as u64),
+            _ => None,
+        });
+        let quota_free_pct = e.get("quota_free_pct").and_then(|v| match v {
+            Item::Float(f) if *f > 0.0 => Some(*f),
+            Item::Int(i) if *i > 0 => Some(*i as f64),
+            _ => None,
+        });
+        let int_field = |k: &str| {
+            e.get(k).and_then(|v| match v {
+                Item::Int(i) => Some(*i),
+                _ => None,
+            })
+        };
+        Some(Self {
+            id,
+            offer_id: e.get("offer_id").and_then(item_as_str),
+            requester_root,
+            provider_root,
+            manifest_stream_id,
+            manifest_stream_cap: e.get("manifest_stream").cloned(),
+            status,
+            quota_bytes,
+            quota_free_pct,
+            payment_method: e.get("payment_method").and_then(item_as_str),
+            price_sats_per_gb_month: int_field("price_sats_per_gb_month"),
+            currency: e.get("currency").and_then(item_as_str),
+            billing_period_seconds: int_field("billing_period_seconds"),
+            paid_until_ms: int_field("paid_until_ms"),
+            invoice_id: e.get("invoice_id").and_then(item_as_str),
+            accepted_at_ms: int_field("accepted_at_ms").unwrap_or(0),
+        })
+    }
+}
+
+/// Computes decay priority score for eviction under quota pressure:
+/// `2^(-age_secs / half_life_secs)`. Core/infinite targets return `f64::INFINITY`.
+pub(crate) fn backup_decay_score(tier: &str, half_life_secs: i64, updated_at_ms: i64, now_ms: i64) -> f64 {
+    if tier == "core" || half_life_secs <= 0 {
+        return f64::INFINITY;
+    }
+    let age_secs = ((now_ms - updated_at_ms).max(0) as f64) / 1000.0;
+    2.0_f64.powf(-(age_secs / (half_life_secs as f64)))
+}
+
+/// Queries available free disk space in bytes on the filesystem containing `db_path`.
+pub(crate) fn available_disk_bytes(db_path: &Path) -> Option<u64> {
+    let dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let out = std::process::Command::new("df")
+        .args(["-B1", "--output=avail"])
+        .arg(dir)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .skip(1)
+        .find_map(|line| line.trim().parse::<u64>().ok())
+}
+
+/// Computes the effective byte quota for an acceptance from `quota_bytes` and/or `quota_free_pct`.
+pub(crate) fn effective_quota_bytes(db_path: &Path, acc: &BackupAcceptanceRecord) -> u64 {
+    let pct_bytes = acc.quota_free_pct.and_then(|pct| {
+        let clamped = pct.clamp(0.01, 95.0);
+        available_disk_bytes(db_path).map(|avail| ((avail as f64) * (clamped / 100.0)) as u64)
+    });
+    match (acc.quota_bytes, pct_bytes) {
+        (Some(hard), Some(pct)) => hard.min(pct),
+        (Some(hard), None) => hard,
+        (None, Some(pct)) => pct,
+        (None, None) => FALLBACK_QUOTA_BYTES,
+    }
+}
+
+/// Loads `NodeType` -> `half_life` (in seconds) from loaded schemas in `GraphStore`.
+fn load_schema_half_lives(store: &graph_store::GraphStore) -> HashMap<String, i64> {
+    let mut map = HashMap::new();
+    let Ok(mut stmt) = store.connection().prepare(
+        "SELECT name, CAST(json_extract(properties, '$.half_life') AS INTEGER)
+         FROM current_nodes
+         WHERE type = 'NodeType'
+           AND json_extract(properties, '$.half_life') IS NOT NULL",
+    ) else {
+        return map;
+    };
+    if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+        for (name, hl) in rows.flatten() {
+            if hl > 0 {
+                map.insert(name, hl);
+            }
+        }
+    }
+    map
+}
+
+/// Computes the longest schema `half_life` (in seconds) across all live node types in `stream_id`,
+/// plus an approximate byte size and latest timestamp.
+fn measure_stream_for_backup(
+    store: &graph_store::GraphStore,
+    stream_id: &str,
+    tier: &str,
+    schema_half_lives: &HashMap<String, i64>,
+    now_ms: i64,
+) -> (i64, u64, i64) {
+    let Ok(ident_id) = store.connection().query_row(
+        "SELECT id FROM identities WHERE identifier = ?1 LIMIT 1",
+        [stream_id],
+        |r| r.get::<_, i64>(0),
+    ) else {
+        return (
+            if tier == "core" { CORE_HALF_LIFE_SECS } else { DEFAULT_HALF_LIFE_SECS },
+            0,
+            now_ms,
+        );
+    };
+
+    let bytes: u64 = store
+        .connection()
+        .query_row(
+            "SELECT COALESCE(SUM(LENGTH(properties)), 0) FROM nodes WHERE identity_id = ?1",
+            [ident_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as u64;
+
+    let max_ts: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COALESCE(MAX(timestamp), 0) FROM nodes WHERE identity_id = ?1",
+            [ident_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0);
+    let updated_at_ms = if max_ts > 1_000_000_000_000 {
+        max_ts
+    } else if max_ts > 0 {
+        max_ts * 1000
+    } else {
+        now_ms
+    };
+
+    if tier == "core" {
+        return (CORE_HALF_LIFE_SECS, bytes, updated_at_ms);
+    }
+
+    let mut longest_hl: Option<i64> = None;
+    if let Ok(mut stmt) = store.connection().prepare(
+        "SELECT DISTINCT type FROM nodes WHERE identity_id = ?1 AND op = 'upsert'",
+    ) {
+        if let Ok(rows) = stmt.query_map([ident_id], |r| r.get::<_, String>(0)) {
+            for ty in rows.flatten() {
+                if ty == "StreamMeta" {
+                    continue;
+                }
+                if let Some(&hl) = schema_half_lives.get(&ty) {
+                    longest_hl = Some(longest_hl.map_or(hl, |cur| cur.max(hl)));
+                }
+            }
+        }
+    }
+    (longest_hl.unwrap_or(DEFAULT_HALF_LIFE_SECS), bytes, updated_at_ms)
+}
+
+/// Measures actual stored bytes (`opaque_chunks` + `nodes`) on a backup provider for `stream_id`.
+pub(crate) fn stored_bytes_for_stream(store: &graph_store::GraphStore, stream_id: &str) -> u64 {
+    let Ok(ident_id) = store.connection().query_row(
+        "SELECT id FROM identities WHERE identifier = ?1 LIMIT 1",
+        [stream_id],
+        |r| r.get::<_, i64>(0),
+    ) else {
+        return 0;
+    };
+    let opaque_bytes: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COALESCE(SUM(LENGTH(wire_bytes)), 0) FROM opaque_chunks WHERE identity_id = ?1",
+            [ident_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0);
+    if opaque_bytes > 0 {
+        return opaque_bytes.max(0) as u64;
+    }
+    store
+        .connection()
+        .query_row(
+            "SELECT COALESCE(SUM(LENGTH(properties)), 0) FROM nodes WHERE identity_id = ?1",
+            [ident_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as u64
+}
+
+/// Refreshes this node's encrypted `backup_manifest` stream with keyless `BackupTarget` records
+/// for `root`, `vault`, role streams, weave/DM streams, `VaultCustomStream`s, and authored
+/// document/media sub-streams. Never includes any decryption key in any `BackupTarget`.
+pub(crate) async fn refresh_backup_manifest_async(
+    node: &Arc<SubverseNode>,
+) -> Result<(StreamWriteCap, usize, u64), String> {
+    let (peer_assoc, anchor_keys, candidate_streams): (
+        Item,
+        NodeKeys,
+        Vec<(String, String)>, // (stream_id, tier)
+    ) = {
+        let g = node.inner.lock().unwrap();
+        let ak = g
+            .personas_order
+            .first()
+            .and_then(|r| g.personas_keys.get(r).cloned())
+            .unwrap_or_else(|| node.keys_snapshot());
+        if !ak.provisioned {
+            return Err("Complete key setup before creating a backup manifest.".to_string());
+        }
+        let mut list: Vec<(String, String)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut push = |sid: String, tier: &str| {
+            if !sid.is_empty() && seen.insert(sid.clone()) {
+                list.push((sid, tier.to_string()));
+            }
+        };
+
+        // Core bootstrap & role streams across all personas
+        push(ak.root_address.clone(), "core");
+        push(ak.vault_cap.stream_id.clone(), "core");
+        for (p_root, pkeys) in &g.personas_keys {
+            if !pkeys.is_anonymous && (pkeys.persona_index == 0 || pkeys.root_published) {
+                push(p_root.clone(), "core");
+            }
+            if let Some(rmap) = g.persona_role_caps.get(p_root) {
+                for (role, cap) in rmap {
+                    if role != "backup_manifest" {
+                        push(cap.stream_id.clone(), "core");
+                    }
+                }
+            }
+        }
+        for (role, cap) in &g.role_caps {
+            if role != "backup_manifest" {
+                push(cap.stream_id.clone(), "core");
+            }
+        }
+        // Active weave / DM streams
+        for w in g.weaves.values() {
+            for icap in &w.input_caps {
+                push(icap.stream_id.clone(), "core");
+            }
+        }
+        (g.peer_assoc.clone(), ak, list)
+    };
+
+    let manifest_cap = anchor_keys.derive_role_cap("backup_manifest");
+    let _ = register_write_cap_in_store(&node.db_path, &manifest_cap);
+    let now_ms = now_unix_ms();
+
+    // Collect VaultCustomStream IDs + authored doc/blob sub-streams, and build keyless BackupTargets.
+    let (new_items, total_targets, total_bytes) = {
+        let shared = kcats_db::open_shared_store(&node.db_path)
+            .map_err(|e| format!("open store failed: {e:?}"))?;
+        let store = shared.lock().map_err(|_| "store lock poisoned".to_string())?;
+        let schema_hl = load_schema_half_lives(&store);
+
+        let mut all_streams = candidate_streams;
+        let mut seen: std::collections::HashSet<String> =
+            all_streams.iter().map(|(s, _)| s.clone()).collect();
+        seen.insert(manifest_cap.stream_id.clone());
+
+        // Include VaultCustomStreams from vault as core
+        for v_item in kcats_db::read_stream_items_from_store(&store, &anchor_keys.vault_cap.stream_id) {
+            if let Some(e) = extract_assoc_entries(&v_item) {
+                if e.get("type").and_then(item_as_str).as_deref() == Some("VaultCustomStream") {
+                    if let Some(sid) = e.get("stream_id").and_then(crate::mapper::resolve_stream_id_field) {
+                        if seen.insert(sid.clone()) {
+                            all_streams.push((sid, "core".to_string()));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Include local writable Document/Blob sub-streams as data tier
+        if let Ok(mut stmt) = store.connection().prepare(
+            "SELECT i.identifier FROM identities i
+             JOIN stream_keyring k ON k.identity_id = i.id
+             WHERE (k.signing_secret IS NOT NULL OR k.signer_prog IS NOT NULL)
+               AND i.kind IN ('stream', 'root')",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for sid in rows.flatten() {
+                    if seen.insert(sid.clone()) {
+                        all_streams.push((sid, "data".to_string()));
+                    }
+                }
+            }
+        }
+
+        // Load already-published targets from backup_manifest to avoid redundant writes
+        let mut existing: HashMap<String, (i64, u64)> = HashMap::new();
+        for m_item in kcats_db::read_stream_items_from_store(&store, &manifest_cap.stream_id) {
+            if let Some(rec) = BackupTargetRecord::from_item(&m_item) {
+                existing.insert(rec.stream_id, (rec.half_life, rec.estimated_bytes));
+            }
+        }
+
+        let mut to_publish: Vec<Item> = Vec::new();
+        let mut count = 0usize;
+        let mut est_total = 0u64;
+
+        for (sid, tier) in all_streams {
+            let Ok(info) = store.stream_info(&sid) else {
+                continue;
+            };
+            if info.tree_size == 0 && info.next_seq == 0 {
+                continue;
+            }
+            let (hl, est_bytes, updated_at_ms) =
+                measure_stream_for_backup(&store, &sid, &tier, &schema_hl, now_ms);
+            count += 1;
+            est_total = est_total.saturating_add(est_bytes);
+
+            if let Some(&(prev_hl, prev_bytes)) = existing.get(&sid) {
+                if prev_hl == hl && prev_bytes == est_bytes {
+                    continue;
+                }
+            }
+            let target = BackupTargetRecord {
+                stream_id: sid,
+                pubkey: info.pubkey,
+                root_id: info.root_id,
+                script_hash: (info.auth_mode == "script").then_some(info.pubkey),
+                encrypted: info.encrypted,
+                tier,
+                half_life: hl,
+                estimated_bytes: est_bytes,
+                updated_at_ms,
+            };
+            to_publish.push(target.to_item());
+        }
+        (to_publish, count, est_total)
+    };
+
+    if !new_items.is_empty() {
+        flush_pending_writes_async(&peer_assoc, vec![(manifest_cap.clone(), new_items)]).await;
+    }
+    Ok((manifest_cap, total_targets, total_bytes))
+}
+
+/// Creates a shareable `BackupOffer` association (ready to send to a peer in DM).
+pub(crate) async fn create_backup_offer_async(
+    node: Arc<SubverseNode>,
+    arg: Item,
+) -> Result<Item, String> {
+    let (manifest_cap, target_count, est_bytes) = refresh_backup_manifest_async(&node).await?;
+    let anchor_root = {
+        let g = node.inner.lock().unwrap();
+        g.personas_order
+            .first()
+            .cloned()
+            .unwrap_or_else(|| g.active_root_address.clone())
+    };
+    let manifest_stream_cap = manifest_cap.to_read_cap().to_item();
+    let now_ms = now_unix_ms();
+    let offer_id = format!("backup_offer_{}_{}", &anchor_root[..8.min(anchor_root.len())], now_ms);
+
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("type"), fit!("BackupOffer")),
+        (fit!("id"), offer_id.fit()),
+        (fit!("requester_root"), anchor_root.fit()),
+        (fit!("manifest_stream"), manifest_stream_cap),
+        (fit!("target_count"), Item::Int(target_count as i64)),
+        (fit!("estimated_bytes"), Item::Int(est_bytes as i64)),
+        (fit!("created_at_ms"), Item::Int(now_ms)),
+    ];
+
+    let opts = extract_assoc_entries(&arg);
+    let payment_method = opts
+        .as_ref()
+        .and_then(|e| e.get("payment_method").and_then(item_as_str))
+        .unwrap_or_else(|| "gift".to_string());
+    pairs.push((fit!("payment_method"), payment_method.fit()));
+
+    if let Some(ref e) = opts {
+        for k in [
+            "note",
+            "currency",
+            "price_sats_per_gb_month",
+            "billing_period_seconds",
+            "min_retention_seconds",
+            "deposit_sats",
+        ] {
+            if let Some(v) = e.get(k) {
+                pairs.push((key_item_from_str(k), v.clone()));
+            }
+        }
+    } else if let Some(note) = item_as_str(&arg).filter(|s| !s.trim().is_empty()) {
+        pairs.push((fit!("note"), note.fit()));
+    }
+
+    Ok(assoc::Association::derive_iter(pairs).fit())
+}
+
+/// Accepts a `BackupOffer`, persists `BackupAcceptance` with the provider's quota,
+/// follows the requester's Backup Manifest, and runs quota-enforced blind pinning.
+pub(crate) async fn accept_backup_offer_async(
+    node: Arc<SubverseNode>,
+    arg: Item,
+) -> Result<Item, String> {
+    let top_entries = extract_assoc_entries(&arg)
+        .ok_or_else(|| "backup/accept expects a BackupOffer association (or [[offer ...] [quota_mb ...]]).".to_string())?;
+
+    let offer_item = top_entries
+        .get("offer")
+        .cloned()
+        .unwrap_or_else(|| arg.clone());
+    let offer_entries = extract_assoc_entries(&offer_item)
+        .ok_or_else(|| "backup/accept: missing BackupOffer association.".to_string())?;
+
+    let manifest_cap_item = offer_entries
+        .get("manifest_stream")
+        .cloned()
+        .ok_or_else(|| "backup/accept: BackupOffer missing [manifest_stream ...].".to_string())?;
+    let manifest_read_cap = StreamReadCap::from_item(&manifest_cap_item)
+        .ok_or_else(|| "backup/accept: invalid manifest_stream capability.".to_string())?;
+    let requester_root = offer_entries
+        .get("requester_root")
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "backup/accept: BackupOffer missing [requester_root ...].".to_string())?;
+
+    let quota_bytes = top_entries
+        .get("quota_bytes")
+        .and_then(|v| match v {
+            Item::Int(i) if *i > 0 => Some(*i as u64),
+            _ => None,
+        })
+        .or_else(|| {
+            top_entries.get("quota_mb").and_then(|v| match v {
+                Item::Int(i) if *i > 0 => Some((*i as u64) * 1024 * 1024),
+                Item::Float(f) if *f > 0.0 => Some((*f * 1024.0 * 1024.0) as u64),
+                _ => None,
+            })
+        });
+    let quota_free_pct = top_entries.get("quota_free_pct").and_then(|v| match v {
+        Item::Float(f) if *f > 0.0 => Some(*f),
+        Item::Int(i) if *i > 0 => Some(*i as f64),
+        _ => None,
+    });
+    let final_pct = if quota_bytes.is_none() && quota_free_pct.is_none() {
+        Some(DEFAULT_QUOTA_FREE_PCT)
+    } else {
+        quota_free_pct
+    };
+
+    let (peer_assoc, provider_root, settings_cap_opt) = {
+        let g = node.inner.lock().unwrap();
+        let ak = g
+            .personas_order
+            .first()
+            .and_then(|r| g.personas_keys.get(r).cloned())
+            .unwrap_or_else(|| node.keys_snapshot());
+        let scap = ak.provisioned.then(|| {
+            g.role_caps
+                .get("settings")
+                .cloned()
+                .unwrap_or_else(|| ak.derive_role_cap("settings"))
+        });
+        (g.peer_assoc.clone(), ak.root_address.clone(), scap)
+    };
+
+    let status = top_entries
+        .get("status")
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "active".to_string());
+    let acceptance = BackupAcceptanceRecord {
+        id: format!("backup_accept_{requester_root}"),
+        offer_id: offer_entries
+            .get("offer_id")
+            .or_else(|| offer_entries.get("id"))
+            .and_then(item_as_str),
+        requester_root: requester_root.clone(),
+        provider_root: provider_root.clone(),
+        manifest_stream_id: manifest_read_cap.stream_id.clone(),
+        manifest_stream_cap: Some(manifest_cap_item.clone()),
+        status,
+        quota_bytes,
+        quota_free_pct: final_pct,
+        payment_method: offer_entries.get("payment_method").and_then(item_as_str),
+        price_sats_per_gb_month: offer_entries.get("price_sats_per_gb_month").and_then(|v| match v {
+            Item::Int(i) => Some(*i),
+            _ => None,
+        }),
+        currency: offer_entries.get("currency").and_then(item_as_str),
+        billing_period_seconds: offer_entries.get("billing_period_seconds").and_then(|v| match v {
+            Item::Int(i) => Some(*i),
+            _ => None,
+        }),
+        paid_until_ms: None,
+        invoice_id: None,
+        accepted_at_ms: now_unix_ms(),
+    };
+
+    // Persist acceptance in local state & settings stream
+    {
+        let mut g = node.inner.lock().unwrap();
+        g.backup_acceptances
+            .insert(requester_root.clone(), acceptance.clone());
+    }
+    if let Some(scap) = settings_cap_opt {
+        flush_pending_writes_async(&peer_assoc, vec![(scap, vec![acceptance.to_item()])]).await;
+    }
+
+    // Register, follow, and sync the requester's Backup Manifest stream
+    let _ = register_read_cap_in_store(&node.db_path, &manifest_read_cap);
+    let mut m_spec = normalize_pairlist_spec(manifest_cap_item);
+    if let Some(mut e) = extract_assoc_entries(&m_spec) {
+        e.insert("share".to_string(), true.fit());
+        e.insert("timeout-ms".to_string(), Item::Int(2500));
+        let pairs: Vec<(assoc::KeyItem, Item)> = e
+            .into_iter()
+            .map(|(k, v)| (key_item_from_str(&k), v))
+            .collect();
+        m_spec = assoc::Association::derive_iter(pairs).fit();
+    }
+    let _ = kcats_p2p::stream_follow(peer_assoc.clone(), m_spec.clone())
+        .into_future()
+        .await;
+    let _ = kcats_p2p::stream_sync(peer_assoc, m_spec).into_future().await;
+
+    // Reconcile targets immediately and spawn live watcher for future manifest updates
+    let status_item = reconcile_backup_acceptance_async(&node, &acceptance).await;
+    spawn_backup_manifest_watcher(&node, acceptance);
+    Ok(status_item)
+}
+
+/// Reconciles all keyless `BackupTarget`s in `acceptance.manifest_stream_id`:
+/// pins `core` first, then `data` ordered by half-life decay score (`2^(-age/half_life)`),
+/// enforces `effective_quota_bytes`, and evicts lowest-scoring non-`core` targets if over quota.
+pub(crate) async fn reconcile_backup_acceptance_async(
+    node: &Arc<SubverseNode>,
+    acceptance: &BackupAcceptanceRecord,
+) -> Item {
+    let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
+    let quota = effective_quota_bytes(&node.db_path, acceptance);
+    let now_ms = now_unix_ms();
+
+    let mut targets_map: HashMap<String, BackupTargetRecord> = HashMap::new();
+    let (m_items, _) = read_stream_with_frontier(&node.db_path, &acceptance.manifest_stream_id);
+    for it in &m_items {
+        if let Some(rec) = BackupTargetRecord::from_item(it) {
+            targets_map.insert(rec.stream_id.clone(), rec);
+        }
+    }
+
+    let mut targets: Vec<BackupTargetRecord> = targets_map.into_values().collect();
+    // Sort: `core` first, then highest decay score (warmest / longest half-life) first.
+    targets.sort_by(|a, b| {
+        let sa = backup_decay_score(&a.tier, a.half_life, a.updated_at_ms, now_ms);
+        let sb = backup_decay_score(&b.tier, b.half_life, b.updated_at_ms, now_ms);
+        sb.partial_cmp(&sa)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.stream_id.cmp(&b.stream_id))
+    });
+
+    let mut pinned: Vec<BackupTargetRecord> = Vec::new();
+    let mut evicted_count = 0usize;
+    let mut running_est = 0u64;
+
+    if acceptance.status == "active" {
+        for t in &targets {
+            let allow = t.tier == "core" || running_est.saturating_add(t.estimated_bytes) <= quota;
+            if !allow {
+                continue;
+            }
+            let spec = t.to_blind_follow_spec();
+            let _ = kcats_p2p::stream_follow(peer_assoc.clone(), spec.clone())
+                .into_future()
+                .await;
+            let _ = kcats_p2p::stream_sync(peer_assoc.clone(), spec)
+                .into_future()
+                .await;
+            running_est = running_est.saturating_add(t.estimated_bytes);
+            pinned.push(t.clone());
+        }
+    }
+
+    // Measure actual stored bytes and evict lowest-scoring non-core targets if over quota!
+    let mut stored_total: u64 = 0;
+    let mut per_stream_bytes: Vec<(BackupTargetRecord, u64)> = Vec::new();
+    if let Ok(shared) = kcats_db::open_shared_store(&node.db_path) {
+        if let Ok(store) = shared.lock() {
+            for t in &targets {
+                let b = stored_bytes_for_stream(&store, &t.stream_id);
+                if b > 0 {
+                    stored_total = stored_total.saturating_add(b);
+                    per_stream_bytes.push((t.clone(), b));
+                }
+            }
+        }
+    }
+
+    // Evict lowest-scoring non-core streams first until under quota (or none left to evict)
+    if stored_total > quota {
+        // `per_stream_bytes` is already sorted highest-score first, so pop from the back!
+        for (t, b) in per_stream_bytes.into_iter().rev() {
+            if stored_total <= quota {
+                break;
+            }
+            if t.tier == "core" {
+                continue;
+            }
+            let _ = kcats_p2p::stream_unfollow(peer_assoc.clone(), t.stream_id.clone().fit())
+                .into_future()
+                .await;
+            if let Ok(shared) = kcats_db::open_shared_store(&node.db_path) {
+                if let Ok(store) = shared.lock() {
+                    if let Ok(ident_id) = store.connection().query_row(
+                        "SELECT id FROM identities WHERE identifier = ?1 LIMIT 1",
+                        [&t.stream_id],
+                        |r| r.get::<_, i64>(0),
+                    ) {
+                        let _ = store.connection().execute(
+                            "DELETE FROM opaque_chunks WHERE identity_id = ?1",
+                            [ident_id],
+                        );
+                    }
+                }
+            }
+            stored_total = stored_total.saturating_sub(b);
+            evicted_count += 1;
+            pinned.retain(|p| p.stream_id != t.stream_id);
+        }
+    }
+
+    assoc::Association::derive_iter([
+        (fit!("type"), fit!("BackupStatus")),
+        (
+            fit!("id"),
+            format!("backup_status_{}", acceptance.requester_root).fit(),
+        ),
+        (fit!("requester_root"), acceptance.requester_root.clone().fit()),
+        (fit!("provider_root"), acceptance.provider_root.clone().fit()),
+        (fit!("pinned_streams"), Item::Int(pinned.len() as i64)),
+        (fit!("stored_bytes"), Item::Int(stored_total as i64)),
+        (fit!("quota_bytes"), Item::Int(quota as i64)),
+        (fit!("evicted_streams"), Item::Int(evicted_count as i64)),
+        (fit!("updated_at_ms"), Item::Int(now_ms)),
+    ])
+    .fit()
+}
+
+/// Spawns a background watcher on an accepted requester's Backup Manifest stream so new
+/// `BackupTarget`s are automatically pinned with `[share ✅]` under quota.
+pub(crate) fn spawn_backup_manifest_watcher(
+    node: &Arc<SubverseNode>,
+    acceptance: BackupAcceptanceRecord,
+) {
+    let watch_key = format!("__backup_manifest__:{}", acceptance.manifest_stream_id);
+    {
+        let g = node.inner.lock().unwrap();
+        if g.watched_system_streams.contains_key(&watch_key) {
+            return;
+        }
+    }
+    let weak = Arc::downgrade(node);
+    let db_path = node.db_path.clone();
+    let manifest_sid = acceptance.manifest_stream_id.clone();
+    let join = TOKIO_RT.spawn(async move {
+        let mut rx = kcats_db::subscribe_local_stream(&db_path, &manifest_sid);
+        while rx.changed().await.is_ok() {
+            let Some(node_live) = weak.upgrade() else {
+                return;
+            };
+            let latest_acc = {
+                let g = node_live.inner.lock().unwrap();
+                g.backup_acceptances
+                    .get(&acceptance.requester_root)
+                    .cloned()
+                    .unwrap_or_else(|| acceptance.clone())
+            };
+            if latest_acc.status != "active" {
+                continue;
+            }
+            let _ = reconcile_backup_acceptance_async(&node_live, &latest_acc).await;
+        }
+    });
+    let ah = join.abort_handle();
+    let mut g = node.inner.lock().unwrap();
+    if g.watched_system_streams.contains_key(&watch_key) {
+        ah.abort();
+    } else {
+        g.watched_system_streams.insert(watch_key, ah);
+    }
+}
+
+/// Returns a list of `BackupStatus` associations for all active backup acceptances.
+pub(crate) async fn backup_status_async(node: Arc<SubverseNode>) -> Result<Item, String> {
+    let acceptances: Vec<BackupAcceptanceRecord> = {
+        let g = node.inner.lock().unwrap();
+        g.backup_acceptances.values().cloned().collect()
+    };
+    let mut list = List::new();
+    for acc in acceptances {
+        let st = reconcile_backup_acceptance_async(&node, &acc).await;
+        list.push_back(st);
+    }
+    Ok(list.fit())
+}

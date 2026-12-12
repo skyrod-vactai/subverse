@@ -33,7 +33,8 @@
 | `intro.rs` | Introduction / brokered-introduction protocol primitives & payload codecs |
 | `node_actor.rs` | Single `node` (`AXIOM_NODE` / `AXIOM_WEAVE_NODE`) `kcats` axiom & async actor bridging per-action `handoff` pipes (`streams`, `weaves`, `personas`, `follow`, `notify`, `os`) to `SubverseNode` |
 | `axioms.rs` | Async domain helpers called by `node_actor.rs`, persona & intro-party resolvers, profile spec parser |
-| `blobs.rs` | Blob/image/audio/file stream builders, attachment filename/MIME/open-safety checks, recursive stream sync, read/write cap store registration |
+| `blobs.rs` | Blob/image/audio/file stream builders, attachment filename/MIME/open-safety checks, recursive stream sync, read/write cap store registration, O(1) commit key-indexer |
+| `backup.rs` | F2F blind backup manifest (`BackupTarget`), DM `BackupOffer`/`BackupAcceptance`/`BackupStatus`, per-contact MB/`% free` quota enforcement & `half_life` decay eviction |
 | `relations.rs` | Author identity name lookup, relation counts, item refs, reply/citation edge extraction & queries |
 | `notifications.rs` | `install_subverse_module`, sandbox revoked-word lists, notify policy prefs & predicate evaluation |
 | `ui_model.rs` | Platform-neutral `UiNode` / `UiAction` / snapshot types exported over UniFFI to Desktop & Android |

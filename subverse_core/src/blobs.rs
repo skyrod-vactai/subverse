@@ -642,9 +642,14 @@ pub(crate) fn normalize_wire_item(item: Item) -> Item {
 
 /// Serializes a stack `Item` for transmission into a conversation:
 /// - Rejects local/ephemeral non-stream pipes (`Watch`, `Handoff`, sockets, timers, errors).
-/// - Serializes `StreamIn` / `StreamOut` as `[[type Stream] [id <32-byte Bytes>] [pubkey <32-byte Bytes>] [key <optional 32-byte Bytes>]]`
+/// - Serializes `StreamIn` / `StreamOut` (and `StreamMeta` carrying a `stream_id` in the UI send path)
+///   as `[[type Stream] [id <32-byte Bytes>] [pubkey <32-byte Bytes>] [key <optional 32-byte Bytes>]]`
 ///   so remote peers can verify heads and `stream-sync` metadata (item #1) + items into their `subverse.db`.
-pub(crate) fn serialize_for_conversation(item: Item) -> Result<Item, String> {
+pub(crate) fn serialize_for_conversation(
+    db_path: &Path,
+    persona_root: Option<&str>,
+    item: Item,
+) -> Result<Item, String> {
     if is_non_stream_pipe(&item) {
         return Err(
             "Non-stream pipes are local handles and cannot be sent into a conversation."
@@ -653,8 +658,75 @@ pub(crate) fn serialize_for_conversation(item: Item) -> Result<Item, String> {
     }
     match item {
         Item::StreamIn(ref s) => serialize_stream_capability(&item, &s.stream_id, s.id_bytes_32()),
-        other => Ok(normalize_wire_item(other)),
+        other => {
+            if let Some(entries) = extract_assoc_entries(&other) {
+                let is_stream_meta = entries
+                    .get("type")
+                    .and_then(item_as_str)
+                    .is_some_and(|t| t == "StreamMeta");
+                if is_stream_meta {
+                    if let Some(sid) = entries
+                        .get("stream_id")
+                        .or_else(|| entries.get("stream-id"))
+                        .and_then(crate::mapper::resolve_stream_id_field)
+                    {
+                        if let Some(id_bytes) = kcats_db::decode_stream_id_32(&sid) {
+                            if let Ok(cap) = serialize_stream_capability_from_store(
+                                db_path,
+                                persona_root,
+                                &sid,
+                                id_bytes,
+                            ) {
+                                return Ok(cap);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(normalize_wire_item(other))
+        }
     }
+}
+
+pub(crate) fn serialize_stream_capability_from_store(
+    db_path: &Path,
+    persona_root: Option<&str>,
+    stream_id: &str,
+    id_bytes: [u8; 32],
+) -> Result<Item, String> {
+    let shared = kcats_db::open_shared_store(db_path)
+        .map_err(|e| format!("open store for stream capability failed: {e:?}"))?;
+    let store = shared
+        .lock()
+        .map_err(|_| "store lock poisoned".to_string())?;
+    if let Some(p) = persona_root.filter(|s| !s.is_empty()) {
+        if !store.persona_has_stream(p, stream_id).unwrap_or(false) {
+            return Err(format!(
+                "stream '{stream_id}' is not accessible to active persona"
+            ));
+        }
+    }
+    let info = kcats_p2p::build_stream_info_assoc(&store, stream_id)
+        .map_err(|e| format!("stream-info failed for '{stream_id}': {e:?}"))?;
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("type"), fit!("Stream")),
+        (fit!("id"), id_bytes.to_vec().fit()),
+    ];
+    if let Some(entries) = extract_assoc_entries(&info) {
+        if let Some(pk) = entries.get("pubkey") {
+            pairs.push((fit!("pubkey"), pk.clone()));
+        }
+        if let Some(sh) = entries.get("script-hash") {
+            pairs.push((fit!("script-hash"), sh.clone()));
+        }
+        if let Some(rid) = entries.get("root-id") {
+            pairs.push((fit!("root-id"), rid.clone()));
+        }
+        if let Some(k) = entries.get("key") {
+            pairs.push((fit!("key"), k.clone()));
+        }
+    }
+    Ok(assoc::Association::derive_iter(pairs).fit())
 }
 
 pub(crate) fn serialize_stream_capability(
@@ -1158,4 +1230,232 @@ pub(crate) fn flush_pending_writes_sync(peer_assoc: &Item, writes: Vec<(StreamWr
         return;
     }
     block_on_tokio(flush_pending_writes_async(peer_assoc, writes));
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct EmbeddedStreamKey {
+    pub(crate) stream_id: String,
+    pub(crate) key: [u8; 32],
+    pub(crate) pubkey: Option<[u8; 32]>,
+    pub(crate) root_id: Option<[u8; 32]>,
+    pub(crate) script_hash: Option<[u8; 32]>,
+}
+
+fn extract_embedded_stream_keys_rec(item: &Item, depth: u8, out: &mut Vec<EmbeddedStreamKey>) {
+    if depth > 6 {
+        return;
+    }
+    if let Some(entries) = extract_assoc_entries(item) {
+        let ty = entries.get("type").and_then(item_as_str);
+        if matches!(
+            ty.as_deref(),
+            Some("VaultStream" | "VaultCustomStream" | "VaultFollowedStream")
+        ) {
+            return;
+        }
+        // 1. Stream capability: `[type Stream]` (or any assoc with `id`/`stream_id` + `pubkey`/`script-hash` + `key`)
+        if let Some(key) = entries.get("key").and_then(extract_bytes_32) {
+            if let Some(sid) = entries
+                .get("blob_stream_id")
+                .and_then(crate::mapper::resolve_stream_id_field)
+            {
+                if kcats_db::decode_stream_id_32(&sid).is_some() {
+                    out.push(EmbeddedStreamKey {
+                        stream_id: sid,
+                        key,
+                        pubkey: entries
+                            .get("blob_pubkey")
+                            .or_else(|| entries.get("pubkey"))
+                            .and_then(extract_bytes_32),
+                        root_id: entries.get("root-id").and_then(extract_bytes_32),
+                        script_hash: entries.get("script-hash").and_then(extract_bytes_32),
+                    });
+                }
+            } else if ty.as_deref() == Some("Stream")
+                || entries.contains_key("pubkey")
+                || entries.contains_key("script-hash")
+            {
+                if let Some(sid) = entries
+                    .get("stream_id")
+                    .or_else(|| entries.get("stream-id"))
+                    .or_else(|| entries.get("id"))
+                    .and_then(crate::mapper::resolve_stream_id_field)
+                {
+                    if kcats_db::decode_stream_id_32(&sid).is_some() {
+                        out.push(EmbeddedStreamKey {
+                            stream_id: sid,
+                            key,
+                            pubkey: entries.get("pubkey").and_then(extract_bytes_32),
+                            root_id: entries.get("root-id").and_then(extract_bytes_32),
+                            script_hash: entries.get("script-hash").and_then(extract_bytes_32),
+                        });
+                    }
+                }
+            }
+        }
+        // 2. DocumentSummary sub-stream pointer (`doc_stream_id` + `doc_key`)
+        if let (Some(doc_sid), Some(doc_key)) = (
+            entries
+                .get("doc_stream_id")
+                .and_then(crate::mapper::resolve_stream_id_field),
+            entries.get("doc_key").and_then(extract_bytes_32),
+        ) {
+            if kcats_db::decode_stream_id_32(&doc_sid).is_some() {
+                out.push(EmbeddedStreamKey {
+                    stream_id: doc_sid,
+                    key: doc_key,
+                    pubkey: entries.get("doc_pubkey").and_then(extract_bytes_32),
+                    root_id: None,
+                    script_hash: None,
+                });
+            }
+        }
+        // 3. Recurse into container fields (`content`, `attachments`, `hero_image`)
+        for field in ["content", "attachments", "hero_image"] {
+            if let Some(sub) = entries.get(field) {
+                extract_embedded_stream_keys_rec(sub, depth + 1, out);
+            }
+        }
+        return;
+    }
+    if let Item::List(list) = item {
+        for elem in list.iter() {
+            extract_embedded_stream_keys_rec(elem, depth + 1, out);
+        }
+    }
+}
+
+pub(crate) fn extract_embedded_stream_keys(item: &Item) -> Vec<EmbeddedStreamKey> {
+    let mut out = Vec::new();
+    extract_embedded_stream_keys_rec(item, 0, &mut out);
+    out
+}
+
+/// Scans newly committed `nodes` rows (`rowid > last_rowid`) for embedded stream keys,
+/// registers any unseen `(stream_id, key)` into `stream_keyring` (O(1) dedup), grants
+/// `persona_streams` only to the persona(s) owning the source stream, and runs
+/// `unlock_stream` to immediately promote any buffered `opaque_chunks`.
+/// Never auto-follows or initiates network downloads.
+pub(crate) fn index_stream_keys_from_commits_since(
+    db_path: &Path,
+    last_rowid: i64,
+) -> (i64, usize) {
+    let Ok(shared) = kcats_db::open_shared_store(db_path) else {
+        return (last_rowid, 0);
+    };
+    let mut max_rowid = last_rowid;
+    let mut unlocked_streams: Vec<String> = Vec::new();
+    let mut total_promoted = 0usize;
+
+    {
+        let Ok(mut store) = shared.lock() else {
+            return (last_rowid, 0);
+        };
+        let rows: Vec<(i64, String, String)> = {
+            let Ok(mut stmt) = store.connection().prepare(
+                "SELECT n.rowid, i.identifier, n.properties
+                 FROM nodes n
+                 JOIN identities i ON i.id = n.identity_id
+                 WHERE n.rowid > ?1 AND n.op = 'upsert'
+                 ORDER BY n.rowid ASC",
+            ) else {
+                return (last_rowid, 0);
+            };
+            let collected = match stmt.query_map([last_rowid], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                Ok(iter) => iter.flatten().collect(),
+                Err(_) => Vec::new(),
+            };
+            collected
+        };
+
+        for (rowid, source_sid, props) in rows {
+            if rowid > max_rowid {
+                max_rowid = rowid;
+            }
+            if !props.contains("key") {
+                continue;
+            }
+            let Some(item) = mapper::item_from_properties_json(&props) else {
+                continue;
+            };
+            let keys = extract_embedded_stream_keys(&item);
+            if keys.is_empty() {
+                continue;
+            }
+
+            // Persona isolation: look up which persona(s) have access to the source stream.
+            let source_personas: Vec<String> = store
+                .connection()
+                .prepare(
+                    "SELECT ps.persona_root
+                     FROM persona_streams ps
+                     JOIN identities i ON i.id = ps.stream_row_id
+                     WHERE i.identifier = ?1",
+                )
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map([&source_sid], |r| r.get::<_, String>(0))
+                        .ok()
+                        .map(|it| it.flatten().collect())
+                })
+                .unwrap_or_default();
+
+            for ek in keys {
+                // O(1) dedup: if stream_keyring already has a key for this stream_id, skip immediately!
+                if store
+                    .get_keyring(&ek.stream_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|kr| kr.stream_key)
+                    .is_some()
+                {
+                    continue;
+                }
+                let exists = store.stream_info(&ek.stream_id).is_ok();
+                if !exists {
+                    let Some(pk) = ek.pubkey.or(ek.script_hash) else {
+                        continue;
+                    };
+                    let auth_mode = if ek.script_hash.is_some() {
+                        "script"
+                    } else {
+                        "ed25519"
+                    };
+                    if store
+                        .ensure_stream_with_auth(
+                            &ek.stream_id,
+                            &pk,
+                            "stream",
+                            true,
+                            auth_mode,
+                            ek.root_id.as_ref(),
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+                }
+                let _ = store.put_keyring(&ek.stream_id, None, Some(&ek.key), None);
+                for p in &source_personas {
+                    let _ = store.grant_persona_stream(p, &ek.stream_id);
+                }
+                let promoted = store.unlock_stream(&ek.stream_id, &ek.key).unwrap_or(0);
+                if promoted > 0 {
+                    total_promoted += promoted;
+                    unlocked_streams.push(ek.stream_id);
+                }
+            }
+        }
+    }
+
+    for sid in unlocked_streams {
+        kcats_db::notify_local_stream(db_path, &sid);
+    }
+    (max_rowid, total_promoted)
 }

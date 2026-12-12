@@ -237,35 +237,70 @@ impl SubverseNode {
                     let (vault_items, _) =
                         read_stream_with_frontier(&self.db_path, &vcap.stream_id);
                     if !vault_items.is_empty() {
-                        let mut guard = self.inner.lock().unwrap();
-                        for item in &vault_items {
-                            if let Some(entries) = extract_assoc_entries(item) {
-                                match entries.get("type").and_then(item_as_str).as_deref() {
-                                    Some("VaultStream") => {
-                                        if let Some(role) = entries.get("role").and_then(item_as_str) {
-                                            let expected_sid = keys.derive_role_cap(&role).stream_id;
-                                            let item_sid = entries
-                                                .get("stream_id")
-                                                .and_then(item_as_str)
-                                                .unwrap_or_default();
-                                            if item_sid == expected_sid {
-                                                guard.recorded_vault_roles.insert(role);
-                                            } else if let Some(cap) = StreamWriteCap::from_item(item) {
-                                                let _ =
-                                                    register_write_cap_in_store(&self.db_path, &cap);
-                                                guard.role_caps.insert(role.clone(), cap);
-                                                guard.recorded_vault_roles.insert(role);
+                        let mut follow_specs: Vec<Item> = Vec::new();
+                        {
+                            let mut guard = self.inner.lock().unwrap();
+                            for item in &vault_items {
+                                if let Some(entries) = extract_assoc_entries(item) {
+                                    match entries.get("type").and_then(item_as_str).as_deref() {
+                                        Some("VaultStream") => {
+                                            if let Some(role) = entries.get("role").and_then(item_as_str) {
+                                                let expected_sid = keys.derive_role_cap(&role).stream_id;
+                                                let item_sid = entries
+                                                    .get("stream_id")
+                                                    .and_then(item_as_str)
+                                                    .unwrap_or_default();
+                                                if item_sid == expected_sid {
+                                                    guard.recorded_vault_roles.insert(role);
+                                                } else if let Some(cap) = StreamWriteCap::from_item(item) {
+                                                    let _ =
+                                                        register_write_cap_in_store(&self.db_path, &cap);
+                                                    guard.role_caps.insert(role.clone(), cap);
+                                                    guard.recorded_vault_roles.insert(role);
+                                                }
                                             }
                                         }
-                                    }
-                                    Some("VaultDevice") => {
-                                        if let Some(rec) = parse_vault_device_entry(&entries) {
-                                            upsert_vault_device_record(&mut guard.vault_devices, rec);
+                                        Some("VaultDevice") => {
+                                            if let Some(rec) = parse_vault_device_entry(&entries) {
+                                                upsert_vault_device_record(&mut guard.vault_devices, rec);
+                                            }
                                         }
+                                        Some("VaultCustomStream") => {
+                                            let owner = entries
+                                                .get("owner_root")
+                                                .and_then(item_as_str)
+                                                .unwrap_or_default();
+                                            let owner_keys_opt = guard
+                                                .personas_keys
+                                                .get(&owner)
+                                                .or_else(|| (owner.is_empty() || owner == keys.root_address).then_some(&keys));
+                                            if let Some(spec) = apply_vault_custom_stream_item(
+                                                &self.db_path,
+                                                owner_keys_opt,
+                                                &keys.root_address,
+                                                item,
+                                            ) {
+                                                follow_specs.push(spec);
+                                            }
+                                        }
+                                        Some("VaultFollowedStream") => {
+                                            if let Some(spec) = apply_vault_followed_stream_item(
+                                                &self.db_path,
+                                                &keys.root_address,
+                                                item,
+                                            ) {
+                                                follow_specs.push(spec);
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    _ => {}
                                 }
                             }
+                        }
+                        for spec in follow_specs {
+                            let _ = block_on_tokio(
+                                kcats_p2p::stream_follow(peer_assoc.clone(), spec).into_future(),
+                            );
                         }
                     }
                 }
@@ -1730,7 +1765,8 @@ impl SubverseNode {
                     Err("Selected response stack slot is invalid.".to_string())
                 } else {
                     let raw = vec[idx].clone();
-                    match serialize_for_conversation(raw) {
+                    let active_root = guard.active_root_address.clone();
+                    match serialize_for_conversation(&self.db_path, Some(&active_root), raw) {
                         Err(e) => Err(e),
                         Ok(wire) if !axiom::is_truthy(&wire) => {
                             Err("Empty stack value cannot be sent as a response.".to_string())
@@ -3146,7 +3182,8 @@ impl SubverseNode {
                         Some("Invalid stack slot.".to_string()),
                     )
                 } else {
-                    match serialize_for_conversation(vec[idx].clone()) {
+                    let active_root = guard.active_root_address.clone();
+                    match serialize_for_conversation(&self.db_path, Some(&active_root), vec[idx].clone()) {
                         Ok(wire_item) => {
                             vec.remove(idx);
                             set_stack_from_vec(&mut guard.env, vec);
@@ -3364,10 +3401,14 @@ impl SubverseNode {
                         None,
                     )
                 } else {
+                    let is_stream_meta = extract_assoc_entries(&val)
+                        .and_then(|e| e.get("type").and_then(item_as_str))
+                        .is_some_and(|t| t == "StreamMeta");
                     let val_res = if matches!(container, Item::StreamIn(_))
-                        && matches!(val, Item::StreamIn(_))
+                        && (matches!(val, Item::StreamIn(_)) || is_stream_meta)
                     {
-                        serialize_for_conversation(val)
+                        let active_root = guard.active_root_address.clone();
+                        serialize_for_conversation(&self.db_path, Some(&active_root), val)
                     } else {
                         Ok(val)
                     };

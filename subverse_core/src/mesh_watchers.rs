@@ -246,6 +246,38 @@ pub(crate) fn spawn_sibling_vault_watcher(node: &Arc<SubverseNode>, v_cap: Strea
                         node_live.host.on_event(NodeEvent::DevicePairChanged);
                     }
                 }
+                Some("VaultCustomStream") => {
+                    let (peer_live, default_owner, owner_keys_opt) = {
+                        let g = node_live.inner.lock().unwrap();
+                        let owner = e
+                            .get("owner_root")
+                            .and_then(item_as_str)
+                            .unwrap_or_default();
+                        let ok = g.personas_keys.get(&owner).cloned();
+                        (g.peer_assoc.clone(), g.active_root_address.clone(), ok)
+                    };
+                    if let Some(spec) = apply_vault_custom_stream_item(
+                        &node_live.db_path,
+                        owner_keys_opt.as_ref(),
+                        &default_owner,
+                        &ev_item,
+                    ) {
+                        let _ = kcats_p2p::stream_follow(peer_live, spec).into_future().await;
+                    }
+                }
+                Some("VaultFollowedStream") => {
+                    let (peer_live, default_owner) = {
+                        let g = node_live.inner.lock().unwrap();
+                        (g.peer_assoc.clone(), g.active_root_address.clone())
+                    };
+                    if let Some(spec) = apply_vault_followed_stream_item(
+                        &node_live.db_path,
+                        &default_owner,
+                        &ev_item,
+                    ) {
+                        let _ = kcats_p2p::stream_follow(peer_live, spec).into_future().await;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1320,6 +1352,48 @@ pub(crate) async fn poll_peer_dm_slots_async(node: &Arc<SubverseNode>) {
     }
 }
 
+/// Background commit-bus watcher that indexes embedded stream keys from newly ingested nodes
+/// (O(1) deduplicated by `stream_keyring`, persona-isolated to the source stream's owner(s))
+/// and promotes any waiting `opaque_chunks` via `unlock_stream`. Never auto-follows streams.
+pub(crate) fn spawn_key_indexer_watcher(node: &Arc<SubverseNode>) {
+    const KEY: &str = "__key_indexer__";
+    {
+        let g = node.inner.lock().unwrap();
+        if g.watched_system_streams.contains_key(KEY) {
+            return;
+        }
+    }
+    let weak = Arc::downgrade(node);
+    let db_path = node.db_path.clone();
+    let join = TOKIO_RT.spawn(async move {
+        // Subscribe BEFORE initial catch-up so no commits in between can be missed.
+        let mut commit_rx = kcats_db::subscribe_db_commits(&db_path);
+        let (mut last_rowid, _) = index_stream_keys_from_commits_since(&db_path, 0);
+        loop {
+            match commit_rx.recv().await {
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if weak.upgrade().is_none() {
+                        return;
+                    }
+                    // Coalesce rapid bursts of commits into a single scan.
+                    while commit_rx.try_recv().is_ok() {}
+                    let (next_rowid, _) =
+                        index_stream_keys_from_commits_since(&db_path, last_rowid);
+                    last_rowid = next_rowid;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
+    let ah = join.abort_handle();
+    let mut g = node.inner.lock().unwrap();
+    if g.watched_system_streams.contains_key(KEY) {
+        ah.abort();
+    } else {
+        g.watched_system_streams.insert(KEY.to_string(), ah);
+    }
+}
+
 pub(crate) fn spawn_system_stream_watchers(
     node: &Arc<SubverseNode>,
     root_frontier: u64,
@@ -1328,6 +1402,25 @@ pub(crate) fn spawn_system_stream_watchers(
     contacts_frontier: u64,
     weaves_frontier: u64,
 ) {
+    spawn_key_indexer_watcher(node);
+    // Resume watching any previously accepted backup manifests
+    let saved_acceptances: Vec<BackupAcceptanceRecord> = node
+        .inner
+        .lock()
+        .unwrap()
+        .backup_acceptances
+        .values()
+        .filter(|a| a.status == "active")
+        .cloned()
+        .collect();
+    for acc in saved_acceptances {
+        if let Some(ref mcap) = acc.manifest_stream_cap {
+            if let Some(rc) = StreamReadCap::from_item(mcap) {
+                let _ = register_read_cap_in_store(&node.db_path, &rc);
+            }
+        }
+        spawn_backup_manifest_watcher(node, acc);
+    }
     let weak_node = Arc::downgrade(node);
     let (peer_assoc, anchor_keys, persona_entries) = {
         let g = node.inner.lock().unwrap();
@@ -1535,6 +1628,38 @@ pub(crate) fn spawn_system_stream_watchers(
                                     upsert_vault_device_record(&mut g.vault_devices, rec);
                                 }
                                 node_live.host.on_event(NodeEvent::DevicePairChanged);
+                            }
+                        }
+                        Some("VaultCustomStream") => {
+                            let (peer_live, default_owner, owner_keys_opt) = {
+                                let g = node_live.inner.lock().unwrap();
+                                let owner = e
+                                    .get("owner_root")
+                                    .and_then(item_as_str)
+                                    .unwrap_or_default();
+                                let ok = g.personas_keys.get(&owner).cloned();
+                                (g.peer_assoc.clone(), g.active_root_address.clone(), ok)
+                            };
+                            if let Some(spec) = apply_vault_custom_stream_item(
+                                &node_live.db_path,
+                                owner_keys_opt.as_ref(),
+                                &default_owner,
+                                &ev_item,
+                            ) {
+                                let _ = kcats_p2p::stream_follow(peer_live, spec).into_future().await;
+                            }
+                        }
+                        Some("VaultFollowedStream") => {
+                            let (peer_live, default_owner) = {
+                                let g = node_live.inner.lock().unwrap();
+                                (g.peer_assoc.clone(), g.active_root_address.clone())
+                            };
+                            if let Some(spec) = apply_vault_followed_stream_item(
+                                &node_live.db_path,
+                                &default_owner,
+                                &ev_item,
+                            ) {
+                                let _ = kcats_p2p::stream_follow(peer_live, spec).into_future().await;
                             }
                         }
                         _ => {}

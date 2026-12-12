@@ -706,3 +706,35 @@ identities trusted graph-watch liberator [[i] 🔍] each [[id] 🔍] unique-by d
 ;; Stream live workspace weaves and filter:
 node [weaves list] 🔍 🔳 ask [liberator [[running?] 🔍] keep collect] assemble
 ```
+
+
+## Friend-to-Friend Blind Backups (`backup-offer` / `backup-accept`)
+
+Subverse supports blind (ciphertext-only) stream backups with per-contact storage quotas and schema `half_life` decay eviction, defined in `graph_node/schemas/subverse_backup.json` (`BackupTarget`, `BackupOffer`, `BackupAcceptance`, `BackupStatus`).
+
+### 1. Requester: Create a `BackupOffer` and send it to a friend in DM
+```kcats
+;; Refreshes your encrypted keyless `backup_manifest` stream (root, vault, role streams,
+;; custom streams, and authored doc/media sub-streams — zero decryption keys!)
+;; and pushes a shareable `BackupOffer` onto the Stack:
+backup-offer
+```
+Send the `BackupOffer` card on your stack into your DM with Bob (or pass optional note / future economic fields via `node [backup offer] 🔍 [[note "Please back up my node"]] association ask 📤 •🗑️`).
+
+### 2. Backup Provider (Bob): Accept with a storage quota
+Tap the `BackupOffer` from your DM onto the Stack, optionally set a fixed cap (`quota_mb` / `quota_bytes`) or free-disk percentage (`quota_free_pct`, default `5%`), and run `backup-accept`:
+```kcats
+;; Accept with a 500 MB cap:
+[quota_mb] 500 assign backup-accept
+
+;; Or accept with 5% of free disk space:
+[quota_free_pct] 5.0 assign backup-accept
+```
+Bob follows your `backup_manifest` stream, blindly pins your `core` streams first (`stream-follow [share ✅]` into `opaque_chunks`, never decrypting them), then pins `data` streams in descending half-life decay order ($2^{-\text{age}/\text{half\_life}}$), evicting the lowest-scoring non-`core` streams if usage exceeds quota.
+
+### 3. Check backup status or refresh manifest
+```kcats
+backup-status
+;; Refresh your own backup_manifest after creating new streams/posts:
+node [backup sync] 🔍 🔳 ask 📤 •🗑️
+```
