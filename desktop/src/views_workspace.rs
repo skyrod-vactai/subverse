@@ -1230,6 +1230,10 @@ impl SubverseDesktop {
                             .font(Font::MONOSPACE)
                             .color(p.danger)
                             .width(Length::Fill),
+                        button(text("Copy").size(11))
+                            .padding([2, 8])
+                            .style(subtle_button(dark, false, 4.0))
+                            .on_press(Message::CopyText("error".to_string(), err.clone())),
                         button(text("✕").size(11))
                             .padding([2, 6])
                             .style(subtle_button(dark, false, 4.0))

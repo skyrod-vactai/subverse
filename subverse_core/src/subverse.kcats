@@ -130,8 +130,8 @@
                                               [🔀 [📮] 🪄]
                                               ↔️]
                                              ⏳ ▶️]]] 🎒 association]]]]
-  [backup-status->health [[spec [[[sized status]] [item]]]
-                          [doc "Pure weave-safe transform converting a BackupStatus association into a materialized BackupHealth card (with [replace ✅]) by comparing stream_heads against local BackupTarget nodes and live stream-info. Returns 🔳 for legacy BackupStatus items missing manifest_stream_id."]
+  [backup-status->health [[spec [[[sized status]] [association]]]
+                          [doc "Pure weave-safe transform converting a BackupStatus association into a materialized BackupHealth card (with [replace ✅]) by comparing stream_heads against local BackupTarget nodes and live stream-info. Returns [type Skip] for legacy BackupStatus items missing manifest_stream_id (never 🔳, which signals generator EOF)."]
                           [definition [[[[manifest_stream_id] 🔍] [🔳] 🩹 ▶️ [string?] 🛡️ [🗑️ 📏 0 >] [🔳] ⚖️ ▶️] 🛡️ ▶️
                                        [🗑️
                                         [[manifest_stream_id] 🔍 "" or
@@ -159,5 +159,5 @@
                                         [type] [BackupHealth] first assign
                                         [replace] ✅ assign
                                         [stream_heads] unassign]
-                                       [🗑️ 🔳]
+                                       [🗑️ [[type Skip]] association]
                                        ↔️]]]]]

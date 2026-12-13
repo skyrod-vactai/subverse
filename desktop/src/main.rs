@@ -223,6 +223,7 @@ enum Message {
     CopyPeekId,
     ClosePeekId,
     ClearCopyToast(u64),
+    CopyText(String, String),
     NoOp,
 }
 

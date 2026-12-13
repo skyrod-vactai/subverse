@@ -64,4 +64,5 @@
             [[[m? Message]] [[msg m?]] graph-watch liberator
              [[[msg content] 🔍] [🔳] 🩹 ▶️] each
              [[[type] 🔍] [🔳] 🩹 ▶️ [BackupStatus "BackupStatus"] 🔀 contains?] keep
+             [[[manifest_stream_id] 🔍] [🔳] 🩹 ▶️ [string?] 🛡️ [🗑️ 📏 0 >] [🔳] ⚖️ ▶️] keep
              [backup-status->health] each] 🪄 pump]]]]

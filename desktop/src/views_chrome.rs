@@ -49,6 +49,13 @@ impl SubverseDesktop {
                     .width(Length::Fill)
                     .style(subtle_button(dark, true, 6.0))
                     .on_press(Message::OpenNotificationWeave(notif.weave_id.clone())),
+                    button(text("Copy").size(11))
+                        .padding([5, 9])
+                        .style(subtle_button(dark, false, 6.0))
+                        .on_press(Message::CopyText(
+                            "notification".to_string(),
+                            format!("{}: {}", notif.title, notif.body),
+                        )),
                     button(text("✕").size(12))
                         .padding([5, 9])
                         .style(subtle_button(dark, false, 6.0))

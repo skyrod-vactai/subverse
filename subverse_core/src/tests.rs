@@ -8852,6 +8852,26 @@ END:VCARD\r\n";
             assert!(res.ok, "write_status {node_id} failed: {:?}", res.error_message);
         };
 
+        // First write a legacy pre-manifest BackupStatus (missing `manifest_stream_id`):
+        // must be skipped cleanly without terminating the `each` generator!
+        let legacy_res = alice.eval_kcats(
+            "workspace".to_string(),
+            r#"👥 [[id "m_st_legacy"]
+                   [type Message]
+                   [content [[type BackupStatus]
+                             [id "backup_status_legacy"]
+                             [provider_root "prov_bob"]
+                             [pinned_streams 5]
+                             [stored_bytes 512]
+                             [quota_bytes 1000000]
+                             [evicted_streams 0]
+                             [stream_heads []]
+                             [updated_at_ms 500]]]]
+               association 📮 🗑️"#
+                .to_string(),
+        );
+        assert!(legacy_res.ok, "legacy status write failed: {:?}", legacy_res.error_message);
+
         write_status("m_st_1", "man_desktop", "AliceDesktop", 1024, 1000);
         write_status("m_st_2", "man_desktop", "AliceDesktop", 4096, 2000);
         write_status("m_st_3", "man_phone", "AlicePhone", 2048, 2500);

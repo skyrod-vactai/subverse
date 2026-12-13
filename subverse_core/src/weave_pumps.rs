@@ -837,9 +837,12 @@ pub(crate) fn spawn_weave_display_pump(
                 return;
             };
             if let Some(entries) = extract_assoc_entries(&item) {
-                if entries
-                    .get("type")
-                    .and_then(item_as_str)
+                let type_str = entries.get("type").and_then(item_as_str);
+                if type_str.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("Skip")) {
+                    continue;
+                }
+                if type_str
+                    .as_deref()
                     .is_some_and(|t| t.eq_ignore_ascii_case("CitationNotFound"))
                 {
                     let mut g = node.inner.lock().unwrap();

@@ -2729,6 +2729,10 @@ impl SubverseDesktop {
                 }
             }
 
+            Message::CopyText(label, content) => {
+                return self.trigger_copy_id(&label, content);
+            }
+
             Message::NoOp => {}
 
             Message::PaneResized(pane_grid::ResizeEvent { split, ratio }) => {
