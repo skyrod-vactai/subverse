@@ -830,6 +830,9 @@ pub(crate) fn spawn_weave_display_pump(
         let mut display_seq: u64 = 0;
 
         while let Ok(item) = display_rx.recv_async().await {
+            if matches!(item, Item::Nothing) {
+                continue;
+            }
             let Some(node) = weak_node.upgrade() else {
                 return;
             };

@@ -2207,20 +2207,35 @@ impl<'a> ArenaBuilder<'a> {
                 let stored_bytes = u64_f("stored_bytes");
                 let quota_bytes = u64_f("quota_bytes");
                 let evicted = u64_f("evicted_streams");
-                let device_title = entries
-                    .get("device_name")
-                    .and_then(item_as_str)
-                    .filter(|s| !s.trim().is_empty())
+                let manifest_sid_opt = entries
+                    .get("manifest_stream_id")
+                    .and_then(resolve_stream_id_field)
+                    .filter(|s| !s.trim().is_empty());
+                let device_label = manifest_sid_opt
+                    .as_deref()
+                    .and_then(|sid| self.author_names.get(sid).cloned())
                     .or_else(|| {
                         entries
-                            .get("manifest_stream_id")
-                            .and_then(resolve_stream_id_field)
-                            .map(|sid| {
-                                let short: String = sid.chars().take(10).collect();
-                                format!("Device {short}…")
-                            })
+                            .get("device_name")
+                            .and_then(item_as_str)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .or_else(|| {
+                        manifest_sid_opt.as_deref().map(|sid| {
+                            let short: String = sid.chars().take(10).collect();
+                            format!("Device {short}…")
+                        })
                     })
                     .unwrap_or_else(|| "Backup Health".to_string());
+                let provider_label = entries
+                    .get("provider_root")
+                    .and_then(item_as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|prov| self.author_names.get(&prov).cloned());
+                let device_title = match provider_label {
+                    Some(prov) => format!("{device_label} · {prov}"),
+                    None => device_label,
+                };
                 let is_remote_device = total_streams == 0 && (pinned_streams > 0 || stored_bytes > 0);
                 let prog = if is_remote_device {
                     if stored_bytes > 0 { 1.0 } else { 0.0 }

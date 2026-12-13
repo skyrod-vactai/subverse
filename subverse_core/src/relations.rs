@@ -347,6 +347,34 @@ pub(crate) fn build_known_author_names(
             guard.public_identity.display_name.clone(),
         );
     }
+    // Map each known device's deterministic `backup_manifest` stream_id to its device name
+    // so BackupHealth cards show meaningful device names (both this device and paired siblings).
+    if let Some(anchor_keys) = guard
+        .personas_order
+        .first()
+        .and_then(|r| guard.personas_keys.get(r))
+        .or_else(|| guard.personas_keys.values().next())
+        .filter(|k| k.provisioned)
+    {
+        let own_manifest = anchor_keys.derive_role_cap("backup_manifest").stream_id;
+        let own_label = if guard.device_name.trim().is_empty() {
+            "This Device".to_string()
+        } else {
+            format!("{} (This Device)", guard.device_name.trim())
+        };
+        names.insert(own_manifest, own_label);
+        for vd in guard.vault_devices.values() {
+            if vd.device_slot_hex.is_empty() || vd.device_name.trim().is_empty() {
+                continue;
+            }
+            let sib_manifest = anchor_keys
+                .derive_role_read_cap_for_slot("backup_manifest", &vd.device_slot_hex)
+                .stream_id;
+            names
+                .entry(sib_manifest)
+                .or_insert_with(|| vd.device_name.trim().to_string());
+        }
+    }
     names
 }
 
