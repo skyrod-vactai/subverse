@@ -261,6 +261,7 @@ fn render_ui_node<'a>(
                 _ => p.accent,
             };
             let bg_color = p.bg_elevated;
+            let border_color = p.border_subtle;
             column![
                 row![
                     text(label.as_str()).size(12).color(p.text_primary),
@@ -271,16 +272,18 @@ fn render_ui_node<'a>(
                         .color(p.text_muted),
                 ]
                 .spacing(8)
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
                 iced::widget::progress_bar(0.0..=1.0, frac)
-                    .height(8)
+                    .height(10)
+                    .width(Length::Fill)
                     .style(move |_t: &iced::Theme| iced::widget::progress_bar::Style {
                         background: iced::Background::Color(bg_color),
                         bar: iced::Background::Color(bar_color),
                         border: iced::Border {
-                            radius: 4.0.into(),
-                            width: 0.0,
-                            color: Color::TRANSPARENT,
+                            radius: 5.0.into(),
+                            width: 1.0,
+                            color: border_color,
                         },
                     }),
             ]
@@ -2702,7 +2705,6 @@ fn scalar_preview(node: &UiNode) -> Option<String> {
             "false".to_string()
         }),
         UiKind::Money { amount_display, .. } => Some(amount_display.clone()),
-        UiKind::ProgressBar { label, detail, .. } => Some(format!("{label}: {detail}")),
         UiKind::Timestamp { display, .. } => Some(display.clone()),
         _ => None,
     }

@@ -2258,13 +2258,13 @@ impl<'a> ArenaBuilder<'a> {
                 };
                 let sync_detail = if is_remote_device {
                     format!(
-                        "{} stored on server · {} streams pinned",
+                        "Remote device · {} on server · {} streams pinned",
                         fmt_b(stored_bytes),
                         pinned_streams
                     )
                 } else if ahead_streams == 0 && missing_bytes == 0 {
                     format!(
-                        "{} / {} (100%) · {}/{} streams synced",
+                        "100% · {} / {} · {}/{} streams synced",
                         fmt_b(backed_up_bytes),
                         fmt_b(total_bytes),
                         synced_streams,
@@ -2272,10 +2272,10 @@ impl<'a> ArenaBuilder<'a> {
                     )
                 } else {
                     format!(
-                        "{} / {} ({:.0}%) · {} missing · {}/{} streams synced",
+                        "{:.0}% · {} / {} · {} missing · {}/{} streams synced",
+                        prog * 100.0,
                         fmt_b(backed_up_bytes),
                         fmt_b(total_bytes),
-                        prog * 100.0,
                         fmt_b(missing_bytes),
                         synced_streams,
                         total_streams
@@ -2336,10 +2336,16 @@ impl<'a> ArenaBuilder<'a> {
                     },
                     None,
                 );
-                let mut fields = vec![UiField {
-                    key: "quota".to_string(),
-                    value_node: quota_bar,
-                }];
+                let mut fields = vec![
+                    UiField {
+                        key: "backup".to_string(),
+                        value_node: sync_bar,
+                    },
+                    UiField {
+                        key: "quota".to_string(),
+                        value_node: quota_bar,
+                    },
+                ];
                 if let Some(ahead_item) = entries.get("ahead") {
                     if ahead_streams > 0 {
                         let ahead_node = self.build_node(ahead_item, false);
@@ -2353,7 +2359,7 @@ impl<'a> ArenaBuilder<'a> {
                     UiKind::AssociationCard {
                         type_label: Some("BackupHealth".to_string()),
                         title: Some(device_title),
-                        metric_node: Some(sync_bar),
+                        metric_node: None,
                         media_node: None,
                         description: None,
                         fields,
