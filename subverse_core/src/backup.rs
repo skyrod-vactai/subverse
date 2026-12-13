@@ -882,7 +882,11 @@ pub(crate) async fn reconcile_backup_acceptance_async(
         (fit!("type"), fit!("BackupStatus")),
         (
             fit!("id"),
-            format!("backup_status_{}", acceptance.requester_root).fit(),
+            format!("backup_status_{}", acceptance.manifest_stream_id).fit(),
+        ),
+        (
+            fit!("manifest_stream_id"),
+            acceptance.manifest_stream_id.clone().fit(),
         ),
         (fit!("requester_root"), acceptance.requester_root.clone().fit()),
         (fit!("provider_root"), acceptance.provider_root.clone().fit()),
@@ -1016,6 +1020,16 @@ pub(crate) async fn backup_health_async(node: Arc<SubverseNode>) -> Result<Item,
                 });
                 if let Some(st_item) = candidate {
                     if let Some(se) = extract_assoc_entries(&st_item) {
+                        // Match this device's own manifest_stream_id when present on BackupStatus
+                        // so a sibling device's status doesn't clobber this device's health view.
+                        if let Some(st_manifest) = se
+                            .get("manifest_stream_id")
+                            .and_then(crate::mapper::resolve_stream_id_field)
+                        {
+                            if st_manifest != manifest_cap.stream_id {
+                                continue;
+                            }
+                        }
                         let prov = se
                             .get("provider_root")
                             .and_then(item_as_str)
@@ -1078,16 +1092,30 @@ pub(crate) async fn backup_health_async(node: Arc<SubverseNode>) -> Result<Item,
 
         let mut synced_streams = 0i64;
         let mut ahead_streams = 0i64;
+        let mut total_chunks = 0u64;
+        let mut backed_up_chunks = 0u64;
         let mut missing_chunks = 0u64;
+        let mut total_bytes = 0u64;
+        let mut backed_up_bytes = 0u64;
         let mut missing_bytes = 0u64;
         let mut ahead_list = List::new();
 
         for (sid, (local_ts, local_bytes, tier)) in &local_targets {
-            let (remote_ts, remote_bytes) = remote_heads.get(sid).copied().unwrap_or((0, 0));
+            let (remote_ts, _remote_bytes) = remote_heads.get(sid).copied().unwrap_or((0, 0));
+            let covered_ts = remote_ts.min(*local_ts);
+            total_chunks = total_chunks.saturating_add(*local_ts);
+            backed_up_chunks = backed_up_chunks.saturating_add(covered_ts);
+            total_bytes = total_bytes.saturating_add(*local_bytes);
+            let stream_backed_bytes = if *local_ts == 0 {
+                *local_bytes
+            } else {
+                ((*local_bytes as u128) * (covered_ts as u128) / (*local_ts as u128)) as u64
+            };
+            backed_up_bytes = backed_up_bytes.saturating_add(stream_backed_bytes);
             if *local_ts > remote_ts {
                 ahead_streams += 1;
                 let diff_chunks = local_ts.saturating_sub(remote_ts);
-                let diff_bytes = local_bytes.saturating_sub(remote_bytes);
+                let diff_bytes = local_bytes.saturating_sub(stream_backed_bytes);
                 missing_chunks = missing_chunks.saturating_add(diff_chunks);
                 missing_bytes = missing_bytes.saturating_add(diff_bytes);
                 ahead_list.push_back(
@@ -1105,6 +1133,17 @@ pub(crate) async fn backup_health_async(node: Arc<SubverseNode>) -> Result<Item,
             }
         }
 
+        let total_streams = synced_streams + ahead_streams;
+        let progress = if total_bytes == 0 {
+            if total_chunks == 0 {
+                1.0
+            } else {
+                (backed_up_chunks as f64) / (total_chunks as f64)
+            }
+        } else {
+            ((backed_up_bytes as f64) / (total_bytes as f64)).clamp(0.0, 1.0)
+        };
+
         let stored_bytes = se.get("stored_bytes").cloned().unwrap_or(Item::Int(0));
         let quota_bytes = se.get("quota_bytes").cloned().unwrap_or(Item::Int(0));
         let evicted_streams = se.get("evicted_streams").cloned().unwrap_or(Item::Int(0));
@@ -1112,10 +1151,17 @@ pub(crate) async fn backup_health_async(node: Arc<SubverseNode>) -> Result<Item,
             assoc::Association::derive_iter([
                 (fit!("type"), fit!("BackupHealth")),
                 (fit!("provider_root"), provider_root.fit()),
+                (fit!("manifest_stream_id"), manifest_cap.stream_id.clone().fit()),
+                (fit!("progress"), Item::Float(progress)),
+                (fit!("total_bytes"), Item::Int(total_bytes as i64)),
+                (fit!("backed_up_bytes"), Item::Int(backed_up_bytes as i64)),
+                (fit!("missing_bytes"), Item::Int(missing_bytes as i64)),
+                (fit!("total_streams"), Item::Int(total_streams)),
                 (fit!("synced_streams"), Item::Int(synced_streams)),
                 (fit!("ahead_streams"), Item::Int(ahead_streams)),
+                (fit!("total_chunks"), Item::Int(total_chunks as i64)),
+                (fit!("backed_up_chunks"), Item::Int(backed_up_chunks as i64)),
                 (fit!("missing_chunks"), Item::Int(missing_chunks as i64)),
-                (fit!("missing_bytes"), Item::Int(missing_bytes as i64)),
                 (fit!("stored_bytes"), stored_bytes),
                 (fit!("quota_bytes"), quota_bytes),
                 (fit!("evicted_streams"), evicted_streams),

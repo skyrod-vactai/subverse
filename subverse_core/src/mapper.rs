@@ -2130,6 +2130,189 @@ impl<'a> ArenaBuilder<'a> {
                     raw_opt,
                 );
             }
+            "progressbar" | "progress" => {
+                let num = |k: &str| {
+                    entries.get(k).and_then(|v| match v {
+                        Item::Float(f) => Some(*f),
+                        Item::Int(i) => Some(*i as f64),
+                        _ => None,
+                    })
+                };
+                let frac = num("value")
+                    .or_else(|| num("fraction"))
+                    .or_else(|| num("progress"))
+                    .or_else(|| {
+                        let cur = num("current")?;
+                        let tot = num("total")?;
+                        if tot <= 0.0 { Some(1.0) } else { Some(cur / tot) }
+                    })
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                let label = entries
+                    .get("label")
+                    .or_else(|| entries.get("title"))
+                    .and_then(item_as_str)
+                    .unwrap_or_else(|| "Progress".to_string());
+                let detail = entries
+                    .get("detail")
+                    .or_else(|| entries.get("subtitle"))
+                    .and_then(item_as_str)
+                    .unwrap_or_else(|| format!("{:.0}%", frac * 100.0));
+                let tone = entries
+                    .get("tone")
+                    .and_then(item_as_str)
+                    .unwrap_or_else(|| {
+                        if frac >= 0.999 {
+                            "ok".to_string()
+                        } else {
+                            "info".to_string()
+                        }
+                    });
+                return self.alloc(
+                    UiKind::ProgressBar {
+                        label,
+                        value: frac,
+                        detail,
+                        tone,
+                    },
+                    raw_opt,
+                );
+            }
+            "backuphealth" => {
+                let fmt_b = |b: u64| -> String {
+                    if b >= 1024 * 1024 * 1024 {
+                        format!("{:.1} GB", (b as f64) / (1024.0 * 1024.0 * 1024.0))
+                    } else if b >= 1024 * 1024 {
+                        format!("{:.1} MB", (b as f64) / (1024.0 * 1024.0))
+                    } else if b >= 1024 {
+                        format!("{:.1} KB", (b as f64) / 1024.0)
+                    } else {
+                        format!("{b} B")
+                    }
+                };
+                let u64_f = |k: &str| {
+                    entries
+                        .get(k)
+                        .and_then(item_as_i64)
+                        .map(|n| n.max(0) as u64)
+                        .unwrap_or(0)
+                };
+                let total_bytes = u64_f("total_bytes");
+                let backed_up_bytes = u64_f("backed_up_bytes");
+                let missing_bytes = u64_f("missing_bytes");
+                let total_streams = u64_f("total_streams");
+                let synced_streams = u64_f("synced_streams");
+                let ahead_streams = u64_f("ahead_streams");
+                let stored_bytes = u64_f("stored_bytes");
+                let quota_bytes = u64_f("quota_bytes");
+                let evicted = u64_f("evicted_streams");
+                let prog = entries
+                    .get("progress")
+                    .and_then(|v| match v {
+                        Item::Float(f) => Some(*f),
+                        Item::Int(i) => Some(*i as f64),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        if total_bytes == 0 {
+                            1.0
+                        } else {
+                            (backed_up_bytes as f64) / (total_bytes as f64)
+                        }
+                    })
+                    .clamp(0.0, 1.0);
+                let sync_detail = if ahead_streams == 0 && missing_bytes == 0 {
+                    format!(
+                        "{} / {} (100%) · {}/{} streams synced",
+                        fmt_b(backed_up_bytes),
+                        fmt_b(total_bytes),
+                        synced_streams,
+                        total_streams
+                    )
+                } else {
+                    format!(
+                        "{} / {} ({:.0}%) · {} missing · {}/{} streams synced",
+                        fmt_b(backed_up_bytes),
+                        fmt_b(total_bytes),
+                        prog * 100.0,
+                        fmt_b(missing_bytes),
+                        synced_streams,
+                        total_streams
+                    )
+                };
+                let sync_tone = if ahead_streams == 0 { "ok" } else { "warn" }.to_string();
+                let sync_bar = self.alloc(
+                    UiKind::ProgressBar {
+                        label: "Backed Up".to_string(),
+                        value: prog,
+                        detail: sync_detail,
+                        tone: sync_tone,
+                    },
+                    None,
+                );
+                let quota_frac = if quota_bytes == 0 {
+                    0.0
+                } else {
+                    ((stored_bytes as f64) / (quota_bytes as f64)).clamp(0.0, 1.0)
+                };
+                let quota_tone = if evicted > 0 || quota_frac >= 0.9 {
+                    "error"
+                } else if quota_frac >= 0.75 {
+                    "warn"
+                } else {
+                    "info"
+                }
+                .to_string();
+                let quota_detail = if evicted > 0 {
+                    format!(
+                        "{} / {} ({:.1}%) · {} evicted",
+                        fmt_b(stored_bytes),
+                        fmt_b(quota_bytes),
+                        quota_frac * 100.0,
+                        evicted
+                    )
+                } else {
+                    format!(
+                        "{} / {} ({:.1}%)",
+                        fmt_b(stored_bytes),
+                        fmt_b(quota_bytes),
+                        quota_frac * 100.0
+                    )
+                };
+                let quota_bar = self.alloc(
+                    UiKind::ProgressBar {
+                        label: "Server Quota".to_string(),
+                        value: quota_frac,
+                        detail: quota_detail,
+                        tone: quota_tone,
+                    },
+                    None,
+                );
+                let mut fields = vec![UiField {
+                    key: "quota".to_string(),
+                    value_node: quota_bar,
+                }];
+                if let Some(ahead_item) = entries.get("ahead") {
+                    if ahead_streams > 0 {
+                        let ahead_node = self.build_node(ahead_item, false);
+                        fields.push(UiField {
+                            key: "ahead".to_string(),
+                            value_node: ahead_node,
+                        });
+                    }
+                }
+                return self.alloc(
+                    UiKind::AssociationCard {
+                        type_label: Some("BackupHealth".to_string()),
+                        title: Some("Backup Health".to_string()),
+                        metric_node: Some(sync_bar),
+                        media_node: None,
+                        description: None,
+                        fields,
+                    },
+                    raw_opt,
+                );
+            }
             "image" | "photo" => {
                 let sid = entries
                     .get("blob_stream_id")

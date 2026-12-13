@@ -247,6 +247,48 @@ fn render_ui_node<'a>(
             text(display.as_str()).size(12).color(p.text_muted).into()
         }
 
+        UiKind::ProgressBar {
+            label,
+            value,
+            detail,
+            tone,
+        } => {
+            let frac = (*value as f32).clamp(0.0, 1.0);
+            let bar_color = match tone.as_str() {
+                "ok" => p.ok,
+                "warn" => p.warn,
+                "error" => p.danger,
+                _ => p.accent,
+            };
+            let bg_color = p.bg_elevated;
+            column![
+                row![
+                    text(label.as_str()).size(12).color(p.text_primary),
+                    horizontal_space(),
+                    text(detail.as_str())
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_muted),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                iced::widget::progress_bar(0.0..=1.0, frac)
+                    .height(8)
+                    .style(move |_t: &iced::Theme| iced::widget::progress_bar::Style {
+                        background: iced::Background::Color(bg_color),
+                        bar: iced::Background::Color(bar_color),
+                        border: iced::Border {
+                            radius: 4.0.into(),
+                            width: 0.0,
+                            color: Color::TRANSPARENT,
+                        },
+                    }),
+            ]
+            .spacing(4)
+            .width(Length::Fill)
+            .into()
+        }
+
         UiKind::Location { address, .. } => {
             let mut r = row![
                 text("📍").size(16).font(EMOJI_FONT),
@@ -2660,6 +2702,7 @@ fn scalar_preview(node: &UiNode) -> Option<String> {
             "false".to_string()
         }),
         UiKind::Money { amount_display, .. } => Some(amount_display.clone()),
+        UiKind::ProgressBar { label, detail, .. } => Some(format!("{label}: {detail}")),
         UiKind::Timestamp { display, .. } => Some(display.clone()),
         _ => None,
     }

@@ -346,6 +346,12 @@ pub enum UiKind {
         byte_len: u64,
         preview: String,
     },
+    ProgressBar {
+        label: String,
+        value: f64,
+        detail: String,
+        tone: String,
+    },
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

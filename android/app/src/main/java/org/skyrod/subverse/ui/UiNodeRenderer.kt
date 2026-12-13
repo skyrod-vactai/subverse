@@ -168,6 +168,42 @@ fun UiNodeView(
             )
         }
 
+        is UiKind.ProgressBar -> {
+            val frac = k.value.toFloat().coerceIn(0f, 1f)
+            val barColor = when (k.tone) {
+                "ok" -> MaterialTheme.colorScheme.primary
+                "warn" -> MaterialTheme.colorScheme.tertiary
+                "error" -> MaterialTheme.colorScheme.error
+                else -> MaterialTheme.colorScheme.secondary
+            }
+            Column(
+                modifier = modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = k.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = k.detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                LinearProgressIndicator(
+                    progress = { frac },
+                    modifier = Modifier.fillMaxWidth().height(8.dp),
+                    color = barColor
+                )
+            }
+        }
+
         is UiKind.Image -> {
             val bmp = rememberDecodedBitmap(k.previewBytes)
             Surface(
