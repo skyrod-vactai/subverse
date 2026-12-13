@@ -403,7 +403,7 @@ impl SubverseNode {
                         &mut seeded_batteries,
                     );
                     if let Some(acc) = BackupAcceptanceRecord::from_item(item) {
-                        backup_acceptances.insert(acc.requester_root.clone(), acc);
+                        backup_acceptances.insert(acc.manifest_stream_id.clone(), acc);
                     }
                 }
 

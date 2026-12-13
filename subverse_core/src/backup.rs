@@ -696,7 +696,7 @@ pub(crate) async fn accept_backup_offer_async(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "active".to_string());
     let acceptance = BackupAcceptanceRecord {
-        id: format!("backup_accept_{requester_root}"),
+        id: format!("backup_accept_{}", manifest_read_cap.stream_id),
         offer_id: offer_entries
             .get("offer_id")
             .or_else(|| offer_entries.get("id"))
@@ -723,11 +723,12 @@ pub(crate) async fn accept_backup_offer_async(
         accepted_at_ms: now_unix_ms(),
     };
 
-    // Persist acceptance in local state & settings stream
+    // Persist acceptance in local state & settings stream (keyed by manifest_stream_id so
+    // multiple paired devices under the same requester_root don't overwrite each other!)
     {
         let mut g = node.inner.lock().unwrap();
         g.backup_acceptances
-            .insert(requester_root.clone(), acceptance.clone());
+            .insert(manifest_read_cap.stream_id.clone(), acceptance.clone());
     }
     if let Some(scap) = settings_cap_opt {
         flush_pending_writes_async(&peer_assoc, vec![(scap, vec![acceptance.to_item()])]).await;
@@ -934,7 +935,7 @@ pub(crate) fn spawn_backup_manifest_watcher(
             let latest_acc = {
                 let g = node_live.inner.lock().unwrap();
                 g.backup_acceptances
-                    .get(&acceptance.requester_root)
+                    .get(&manifest_sid)
                     .cloned()
                     .unwrap_or_else(|| acceptance.clone())
             };
