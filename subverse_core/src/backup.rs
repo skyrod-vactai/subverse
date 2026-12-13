@@ -876,9 +876,29 @@ pub(crate) async fn reconcile_backup_acceptance_async(
         }
     }
 
+    // Identify all streams belonging to the DM weave we use to send BackupStatus to this
+    // requester so emitting BackupStatus itself never changes the fingerprint (feedback loop).
+    let status_dm_stream_ids: std::collections::HashSet<String> = {
+        let g = node.inner.lock().unwrap();
+        let active_root = g.active_root_address.clone();
+        let mut set = std::collections::HashSet::new();
+        if let Some(w) = find_peer_weave_id(&g.weaves, &acceptance.requester_root, &active_root)
+            .and_then(|wid| g.weaves.get(&wid))
+        {
+            for c in &w.output_caps {
+                set.insert(c.stream_id.clone());
+            }
+            for c in &w.input_caps {
+                set.insert(c.stream_id.clone());
+            }
+        }
+        set
+    };
+
     // Build per-stream head heights (`stream_heads`) for requester health diffing
     let mut stream_heads_list = List::new();
     let mut head_fp_parts: Vec<String> = Vec::with_capacity(pinned.len());
+    let mut fp_stored_total: u64 = 0;
     if let Ok(shared) = kcats_db::open_shared_store(&node.db_path) {
         if let Ok(store) = shared.lock() {
             for t in &pinned {
@@ -887,7 +907,12 @@ pub(crate) async fn reconcile_backup_acceptance_async(
                     .map(|i| i.tree_size)
                     .unwrap_or(0);
                 let sb = stored_bytes_for_stream(&store, &t.stream_id);
-                head_fp_parts.push(format!("{}:{}:{}", t.stream_id, ts, sb));
+                let is_self_status_stream = status_dm_stream_ids.contains(&t.stream_id)
+                    || t.stream_id == acceptance.manifest_stream_id;
+                if !is_self_status_stream {
+                    fp_stored_total = fp_stored_total.saturating_add(sb);
+                    head_fp_parts.push(format!("{}:{}:{}", t.stream_id, ts, sb));
+                }
                 stream_heads_list.push_back(
                     assoc::Association::derive_iter([
                         (fit!("stream_id"), t.stream_id.clone().fit()),
@@ -900,11 +925,12 @@ pub(crate) async fn reconcile_backup_acceptance_async(
         }
     }
     head_fp_parts.sort();
+    // Deliberately exclude `quota` (free-disk-space statvfs jitter) and the status DM stream
+    // itself so neither disk fluctuation nor status emission can trigger a feedback loop.
     let status_fingerprint = format!(
-        "p={}|s={}|q={}|e={}|h={}",
+        "p={}|s={}|e={}|h={}",
         pinned.len(),
-        stored_total,
-        quota,
+        fp_stored_total,
         evicted_count,
         head_fp_parts.join(",")
     );
