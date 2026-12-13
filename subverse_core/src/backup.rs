@@ -898,7 +898,7 @@ pub(crate) async fn reconcile_backup_acceptance_async(
     let dm_write_opt = {
         let mut g = node.inner.lock().unwrap();
         let active_root = g.active_root_address.clone();
-        find_peer_weave_id(&g.weaves, &active_root, &acceptance.requester_root).and_then(|wid| {
+        find_peer_weave_id(&g.weaves, &acceptance.requester_root, &active_root).and_then(|wid| {
             append_outbound_item_to_weave(&node.db_path, &mut g, &wid, status_item.clone())
         })
     };

@@ -16,7 +16,7 @@
 [[m? Message]] [[msg m?]] trusted graph-watch
 [📤]
 [👥 [[msg content type] 🔍 [BackupOffer "BackupOffer"] 🔀 contains?] [🗑️ 🔳] 🩹 ▶️
- [🗑️ [msg content] 🔍 [quota_free_pct] 5.0 assign backup-accept print]
+ [🗑️ [msg content] 🔍 [quota_free_pct] 5.0 assign backup-accept emit print]
  [🗑️]
  ↔️]
 ⏳ ▶️ 🗑️
