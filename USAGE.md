@@ -200,6 +200,7 @@ subverse [OPTIONS] [SCRIPT]
 | `--relay` | `<MULTIADDR>` | `libp2p` circuit relay multiaddr (repeatable) |
 | `--no-default-relay` | — | Disable built-in default community relay (`/dns6/home.jweiss.com/tcp/41017`) |
 | `--no-mdns` | — | Disable local mDNS peer discovery |
+| `--relay-server` | — | Run as a dedicated `libp2p` circuit relay v2 + Kademlia DHT server (lets a single headless node serve as both backup service and relay hub) |
 | `--daemon` | — | Stay alive after startup `-p`/`-f`/invite printing until `SIGINT` or `SIGTERM` |
 | `--print-invite` | — | Print `Root Address`, `Peer ID`, `Listen` addrs, and `QR Invite` payload (writes to `stderr` when paired with `-p`, `-f`, `-i`, or piped stdin so `stdout` stays clean EDN) |
 | `--auto-accept-invites` | — | Automatically confirm scanned QR introductions and incoming peer introductions |

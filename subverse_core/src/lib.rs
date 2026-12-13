@@ -654,6 +654,7 @@ pub struct HeadlessNodeConfig {
     pub relays: Vec<String>,
     pub mdns: bool,
     pub use_default_relay: bool,
+    pub relay_server: bool,
 }
 
 fn stack_to_vec(env: &Environment) -> Vec<Item> {

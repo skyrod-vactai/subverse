@@ -51,6 +51,10 @@ struct Cli {
     #[arg(long)]
     no_mdns: bool,
 
+    /// Run as a dedicated libp2p circuit relay v2 + Kademlia DHT server
+    #[arg(long)]
+    relay_server: bool,
+
     /// Keep running as a daemon after startup program / invite printing until SIGINT or SIGTERM
     #[arg(long)]
     daemon: bool,
@@ -585,6 +589,7 @@ fn main() {
             relays: cli.relay,
             mdns: !cli.no_mdns,
             use_default_relay: !cli.no_default_relay,
+            relay_server: cli.relay_server,
         },
         host,
     );

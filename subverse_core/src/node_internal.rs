@@ -98,6 +98,7 @@ impl SubverseNode {
             Vec::new(),
             None,
             use_default_relay,
+            false,
         )
     }
 
@@ -113,6 +114,7 @@ impl SubverseNode {
         initial_relays: Vec<String>,
         mdns_override: Option<bool>,
         use_default_relay: bool,
+        relay_server: bool,
     ) -> Arc<Self> {
         let include_workspace_weave = mode == InitMode::InteractiveWithWorkspace;
         let auto_provision = mode == InitMode::HeadlessClean;
@@ -150,6 +152,9 @@ impl SubverseNode {
         if !listen_addrs.is_empty() {
             let l_items: List = listen_addrs.into_iter().map(|s| s.fit()).collect();
             peer_pairs.push((fit!("listen"), l_items.fit()));
+        }
+        if relay_server {
+            peer_pairs.push((fit!("relay-server"), true.fit()));
         }
         let peer_cfg = assoc::Association::derive_iter(peer_pairs).fit();
         let peer_assoc = block_on_tokio(kcats_p2p::peer_start(peer_cfg).into_future())
@@ -1021,6 +1026,7 @@ impl SubverseNode {
             cfg.relays,
             Some(cfg.mdns),
             cfg.use_default_relay,
+            cfg.relay_server,
         )
     }
 
