@@ -2,39 +2,21 @@
 ;;
 ;; 1. Hardcodes your admin root address with `[intro_policy "auto"]`, so any friend
 ;;    you directly introduce to this Backup Service is automatically accepted into its
-;;    trusted contacts (with `IntroPolicy::Off`, preventing chain-introductions).
-;; 2. Launches a pure-ocap sandboxed Weave whose `[outputs]` is wired to `node [backup accept]`.
-;;    The weave watches trusted DM `Message`s for `BackupOffer` payloads, attaches your
-;;    quota policy, and pumps the resulting acceptances into `node [backup accept]` and `[display]`.
-;;
-;; Usage:
-;;   subverse \
-;;     --data-dir /srv/subverse_backup \
-;;     --schemas-dir /path/to/graph_node/schemas \
-;;     --name "Backup Service" \
-;;     --listen /ip4/0.0.0.0/tcp/41020 \
-;;     --relay /ip4/<RELAY_IP>/tcp/41017 \
-;;     --print-invite \
-;;     --daemon \
-;;     -f scripts/backup_service.kcats
+;;    trusted contacts (with `IntroPolicy::Off`, preventing chain-introductions) and
+;;    opens a DM weave with your admin root automatically.
+;; 2. Watches trusted DM `Message`s for `BackupOffer` payloads, attaches your quota
+;;    policy, calls `backup-accept`, and logs each `BackupStatus` to stdout/journald.
 
-;; Give relay reservation & peer mesh a moment to settle
 1500 sleep
 
-;; 1. Trust your admin root with `IntroPolicy::Auto` (replace with your root address)
 [[address "<YOUR_ADMIN_ROOT>"] [name "Admin"] [intro_policy "auto"]] association follow 🗑️
 
-;; 2. Launch the Backup Service weave with `node [backup accept]` capability-passed via `[outputs]`
-node [backup accept] 🔍
-[[title "Backup Service"]
- [icon "🗄️"]
- [outputs [1️⃣]]
- [program [[outputs] 🔍 first
-           [[[m? Message]] [[msg m?]]] trusted graph-watch
-           [📤]
-           [👥 [[msg content type] 🔍 [BackupOffer "BackupOffer"] 🔀 contains?] [🗑️ 🔳] 🩹 ▶️
-            [🗑️ [msg content] 🔍 [quota_free_pct] 5.0 assign 🔀 [📮] 🪄]
-            [🗑️ 🗑️]
-            ↔️]
-           ⏳ ▶️ 🗑️ 🗑️]]] 🎒 association weave
-"BACKUP_SERVICE_READY weave=" 🔀 🔗
+"BACKUP_SERVICE_READY" print
+
+[[m? Message]] [[msg m?]] trusted graph-watch
+[📤]
+[👥 [[msg content type] 🔍 [BackupOffer "BackupOffer"] 🔀 contains?] [🗑️ 🔳] 🩹 ▶️
+ [🗑️ [msg content] 🔍 [quota_free_pct] 5.0 assign backup-accept print]
+ [🗑️]
+ ↔️]
+⏳ ▶️ 🗑️
