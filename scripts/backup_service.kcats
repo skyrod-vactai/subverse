@@ -4,10 +4,11 @@
 ;;    you directly introduce to this Backup Service is automatically accepted into its
 ;;    trusted contacts (with `IntroPolicy::Off`, preventing chain-introductions) and
 ;;    opens a DM weave with your admin root automatically.
-;; 2. Watches trusted DM `Message`s:
-;;    - On `BackupOffer`: accepts with your quota policy (`5%` free disk) and replies with `BackupStatus`.
+;; 2. Watches new trusted DM `Message`s (`[after graph-frontier]` so restarts never
+;;    replay old messages; existing accepted backups auto-resume from `settings`):
+;;    - On `BackupOffer`: accepts with `5%` free disk quota and replies with `BackupStatus`.
 ;;    - On `BackupStatus`: ignored (prevents replying to our own status messages).
-;;    - On any other DM message (e.g. "hi"): reconciles all active backups and replies with fresh `BackupStatus`.
+;;    - On any other DM message (e.g. "hi"): reconciles active backups and replies with fresh `BackupStatus`.
 
 1500 sleep
 
@@ -15,13 +16,14 @@
 
 "BACKUP_SERVICE_READY" print
 
-[[m? Message]] [[msg m?]] trusted graph-watch
+graph-frontier [[m? Message] [after 1️⃣]] 🎒 [[msg m?]] trusted graph-watch
 [📤]
-[👥 [[msg content type] 🔍 [BackupOffer "BackupOffer"] 🔀 contains?] [🗑️ 🔳] 🩹 ▶️
- [🗑️ [msg content] 🔍 [quota_free_pct] 5.0 assign backup-accept emit print]
- [👥 [[msg content type] 🔍 [BackupStatus "BackupStatus"] 🔀 contains?] [🗑️ 🔳] 🩹 ▶️
+[[[msg content type] 🔍] [🔳] 🩹 ▶️] 🛡️
+[👥 [BackupOffer "BackupOffer"] 🔀 contains?
+ [🗑️ 🗑️ [msg content] 🔍 [quota_free_pct] 5.0 assign backup-accept emit print]
+ [[BackupStatus "BackupStatus"] 🔀 contains?
   [🗑️ 🗑️]
   [🗑️ backup-status emit print]
   ↔️]
- ↔️]
+ ↔️] 🔗
 ⏳ ▶️ 🗑️
