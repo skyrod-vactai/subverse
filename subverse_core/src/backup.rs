@@ -855,7 +855,29 @@ pub(crate) async fn reconcile_backup_acceptance_async(
         }
     }
 
-    assoc::Association::derive_iter([
+    // Build per-stream head heights (`stream_heads`) for requester health diffing
+    let mut stream_heads_list = List::new();
+    if let Ok(shared) = kcats_db::open_shared_store(&node.db_path) {
+        if let Ok(store) = shared.lock() {
+            for t in &pinned {
+                let ts = store
+                    .stream_info(&t.stream_id)
+                    .map(|i| i.tree_size)
+                    .unwrap_or(0);
+                let sb = stored_bytes_for_stream(&store, &t.stream_id);
+                stream_heads_list.push_back(
+                    assoc::Association::derive_iter([
+                        (fit!("stream_id"), t.stream_id.clone().fit()),
+                        (fit!("tree_size"), Item::Int(ts as i64)),
+                        (fit!("stored_bytes"), Item::Int(sb as i64)),
+                    ])
+                    .fit(),
+                );
+            }
+        }
+    }
+
+    let status_item: Item = assoc::Association::derive_iter([
         (fit!("type"), fit!("BackupStatus")),
         (
             fit!("id"),
@@ -867,9 +889,24 @@ pub(crate) async fn reconcile_backup_acceptance_async(
         (fit!("stored_bytes"), Item::Int(stored_total as i64)),
         (fit!("quota_bytes"), Item::Int(quota as i64)),
         (fit!("evicted_streams"), Item::Int(evicted_count as i64)),
+        (fit!("stream_heads"), stream_heads_list.fit()),
         (fit!("updated_at_ms"), Item::Int(now_ms)),
     ])
-    .fit()
+    .fit();
+
+    // Send BackupStatus back to the requester in our DM weave (if one exists)
+    let dm_write_opt = {
+        let mut g = node.inner.lock().unwrap();
+        let active_root = g.active_root_address.clone();
+        find_peer_weave_id(&g.weaves, &active_root, &acceptance.requester_root).and_then(|wid| {
+            append_outbound_item_to_weave(&node.db_path, &mut g, &wid, status_item.clone())
+        })
+    };
+    if let Some((out_cap, msg_item)) = dm_write_opt {
+        flush_pending_writes_async(&peer_assoc, vec![(out_cap, vec![msg_item])]).await;
+    }
+
+    status_item
 }
 
 /// Spawns a background watcher on an accepted requester's Backup Manifest stream so new
@@ -928,4 +965,165 @@ pub(crate) async fn backup_status_async(node: Arc<SubverseNode>) -> Result<Item,
         list.push_back(st);
     }
     Ok(list.fit())
+}
+
+/// Compares this node's local `backup_manifest` streams against the latest `BackupStatus`
+/// report(s) received from backup providers, reporting synced vs. ahead streams, missing
+/// chunks, and estimated missing bytes.
+pub(crate) async fn backup_health_async(node: Arc<SubverseNode>) -> Result<Item, String> {
+    let (manifest_cap, _, _) = refresh_backup_manifest_async(&node).await?;
+    let shared = kcats_db::open_shared_store(&node.db_path)
+        .map_err(|e| format!("open store failed: {e:?}"))?;
+    let store = shared.lock().map_err(|_| "store lock poisoned".to_string())?;
+
+    // 1. Local manifest targets + current local tree_size / bytes
+    let mut local_targets: HashMap<String, (u64, u64, String)> = HashMap::new();
+    for m_item in kcats_db::read_stream_items_from_store(&store, &manifest_cap.stream_id) {
+        if let Some(rec) = BackupTargetRecord::from_item(&m_item) {
+            let ts = store
+                .stream_info(&rec.stream_id)
+                .map(|i| i.tree_size)
+                .unwrap_or(0);
+            let lb = stored_bytes_for_stream(&store, &rec.stream_id).max(rec.estimated_bytes);
+            local_targets.insert(rec.stream_id, (ts, lb, rec.tier));
+        }
+    }
+
+    // 2. Find latest BackupStatus per provider_root from ingested nodes (direct or DM content)
+    let mut latest_by_provider: HashMap<String, (i64, Item)> = HashMap::new();
+    if let Ok(mut stmt) = store.connection().prepare(
+        "SELECT properties FROM nodes
+         WHERE op = 'upsert' AND properties LIKE '%BackupStatus%'
+         ORDER BY rowid DESC LIMIT 64",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for props in rows.flatten() {
+                let Some(item) = mapper::item_from_properties_json(&props) else {
+                    continue;
+                };
+                let candidate = extract_assoc_entries(&item).and_then(|e| {
+                    if e.get("type").and_then(item_as_str).as_deref() == Some("BackupStatus") {
+                        Some(item.clone())
+                    } else {
+                        e.get("content").cloned().filter(|c| {
+                            extract_assoc_entries(c)
+                                .and_then(|ce| ce.get("type").and_then(item_as_str))
+                                .as_deref()
+                                == Some("BackupStatus")
+                        })
+                    }
+                });
+                if let Some(st_item) = candidate {
+                    if let Some(se) = extract_assoc_entries(&st_item) {
+                        let prov = se
+                            .get("provider_root")
+                            .and_then(item_as_str)
+                            .unwrap_or_default();
+                        let ts = se
+                            .get("updated_at_ms")
+                            .and_then(|v| match v {
+                                Item::Int(i) => Some(*i),
+                                _ => None,
+                            })
+                            .unwrap_or(0);
+                        if !prov.is_empty() {
+                            latest_by_provider
+                                .entry(prov)
+                                .and_modify(|cur| {
+                                    if ts > cur.0 {
+                                        *cur = (ts, st_item.clone());
+                                    }
+                                })
+                                .or_insert((ts, st_item));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut reports = List::new();
+    for (provider_root, (updated_at_ms, st_item)) in latest_by_provider {
+        let Some(se) = extract_assoc_entries(&st_item) else {
+            continue;
+        };
+        let mut remote_heads: HashMap<String, (u64, u64)> = HashMap::new();
+        if let Some(Item::List(hl)) = se.get("stream_heads") {
+            for h in hl.iter() {
+                if let Some(he) = extract_assoc_entries(h) {
+                    if let Some(sid) = he
+                        .get("stream_id")
+                        .and_then(crate::mapper::resolve_stream_id_field)
+                    {
+                        let ts = he
+                            .get("tree_size")
+                            .and_then(|v| match v {
+                                Item::Int(i) if *i >= 0 => Some(*i as u64),
+                                _ => None,
+                            })
+                            .unwrap_or(0);
+                        let sb = he
+                            .get("stored_bytes")
+                            .and_then(|v| match v {
+                                Item::Int(i) if *i >= 0 => Some(*i as u64),
+                                _ => None,
+                            })
+                            .unwrap_or(0);
+                        remote_heads.insert(sid, (ts, sb));
+                    }
+                }
+            }
+        }
+
+        let mut synced_streams = 0i64;
+        let mut ahead_streams = 0i64;
+        let mut missing_chunks = 0u64;
+        let mut missing_bytes = 0u64;
+        let mut ahead_list = List::new();
+
+        for (sid, (local_ts, local_bytes, tier)) in &local_targets {
+            let (remote_ts, remote_bytes) = remote_heads.get(sid).copied().unwrap_or((0, 0));
+            if *local_ts > remote_ts {
+                ahead_streams += 1;
+                let diff_chunks = local_ts.saturating_sub(remote_ts);
+                let diff_bytes = local_bytes.saturating_sub(remote_bytes);
+                missing_chunks = missing_chunks.saturating_add(diff_chunks);
+                missing_bytes = missing_bytes.saturating_add(diff_bytes);
+                ahead_list.push_back(
+                    assoc::Association::derive_iter([
+                        (fit!("stream_id"), sid.clone().fit()),
+                        (fit!("tier"), tier.clone().fit()),
+                        (fit!("local_tree_size"), Item::Int(*local_ts as i64)),
+                        (fit!("backup_tree_size"), Item::Int(remote_ts as i64)),
+                        (fit!("missing_bytes"), Item::Int(diff_bytes as i64)),
+                    ])
+                    .fit(),
+                );
+            } else {
+                synced_streams += 1;
+            }
+        }
+
+        let stored_bytes = se.get("stored_bytes").cloned().unwrap_or(Item::Int(0));
+        let quota_bytes = se.get("quota_bytes").cloned().unwrap_or(Item::Int(0));
+        let evicted_streams = se.get("evicted_streams").cloned().unwrap_or(Item::Int(0));
+        reports.push_back(
+            assoc::Association::derive_iter([
+                (fit!("type"), fit!("BackupHealth")),
+                (fit!("provider_root"), provider_root.fit()),
+                (fit!("synced_streams"), Item::Int(synced_streams)),
+                (fit!("ahead_streams"), Item::Int(ahead_streams)),
+                (fit!("missing_chunks"), Item::Int(missing_chunks as i64)),
+                (fit!("missing_bytes"), Item::Int(missing_bytes as i64)),
+                (fit!("stored_bytes"), stored_bytes),
+                (fit!("quota_bytes"), quota_bytes),
+                (fit!("evicted_streams"), evicted_streams),
+                (fit!("updated_at_ms"), Item::Int(updated_at_ms)),
+                (fit!("ahead"), ahead_list.fit()),
+            ])
+            .fit(),
+        );
+    }
+
+    Ok(reports.fit())
 }

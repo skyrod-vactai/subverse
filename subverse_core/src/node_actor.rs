@@ -378,11 +378,14 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
         spawn_single_pipe(&weak, &mut aborts, "backup/accept", handle_backup_accept);
     let backup_status =
         spawn_single_pipe(&weak, &mut aborts, "backup/status", handle_backup_status);
+    let backup_health =
+        spawn_single_pipe(&weak, &mut aborts, "backup/health", handle_backup_health);
     let backup_sync = spawn_single_pipe(&weak, &mut aborts, "backup/sync", handle_backup_sync);
     let backup_assoc = assoc_from_pairs(vec![
         ("offer", backup_offer),
         ("accept", backup_accept),
         ("status", backup_status),
+        ("health", backup_health),
         ("sync", backup_sync),
     ]);
 
@@ -1419,6 +1422,10 @@ async fn handle_backup_accept(node: Arc<SubverseNode>, arg: Item) -> Result<Item
 
 async fn handle_backup_status(node: Arc<SubverseNode>, _arg: Item) -> Result<Item, String> {
     backup_status_async(node).await
+}
+
+async fn handle_backup_health(node: Arc<SubverseNode>, _arg: Item) -> Result<Item, String> {
+    backup_health_async(node).await
 }
 
 async fn handle_backup_sync(node: Arc<SubverseNode>, _arg: Item) -> Result<Item, String> {

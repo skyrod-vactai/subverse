@@ -1164,12 +1164,12 @@ pub(crate) async fn follow_target_async(
     let keys = node.keys_snapshot();
     let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
 
-    let root_target: Option<(String, [u8; 32], Option<String>, IntroPolicy)> =
+    let root_target: Option<(String, [u8; 32], Option<String>, IntroPolicy, bool)> =
         if let Some(s) = item_as_str(&target) {
             let clean = s.trim().to_string();
             decode_digest_32(&clean)
                 .ok()
-                .map(|b| (clean, b, None, IntroPolicy::Off))
+                .map(|b| (clean, b, None, IntroPolicy::Off, false))
         } else if let Some(e) = extract_assoc_entries(&target) {
             let is_stream_cap = e.contains_key("pubkey") && e.contains_key("id");
             if !is_stream_cap {
@@ -1193,7 +1193,9 @@ pub(crate) async fn follow_target_async(
                                     .map(axiom::is_truthy)
                                     .unwrap_or(false),
                             );
-                            (addr, b, label, intro_policy)
+                            let open_dm = e.get("dm").map(axiom::is_truthy).unwrap_or(false)
+                                || !matches!(intro_policy, IntroPolicy::Off);
+                            (addr, b, label, intro_policy, open_dm)
                         })
                     })
             } else {
@@ -1203,7 +1205,9 @@ pub(crate) async fn follow_target_async(
             None
         };
 
-    if let Some((target_root, target_root_bytes, label_hint, follow_intro_policy)) = root_target {
+    if let Some((target_root, target_root_bytes, label_hint, follow_intro_policy, open_dm)) =
+        root_target
+    {
         if !keys.provisioned {
             return Err("Complete key setup before following identities.".to_string());
         }
@@ -1307,7 +1311,11 @@ pub(crate) async fn follow_target_async(
 
         let now = now_epoch_ms();
         let mut writes: Vec<(StreamWriteCap, Vec<Item>)> = Vec::new();
-        let merged_slots: Vec<String> = {
+        let (merged_slots, dm_weave_id_opt, dm_watchers): (
+            Vec<String>,
+            Option<String>,
+            Vec<(String, StreamReadCap, u64)>,
+        ) = {
             let mut guard = node.inner.lock().unwrap();
             let dh_pk = found_dh
                 .or_else(|| lookup_dh_pubkey_for_address(&node.db_path, &guard, &target_root))
@@ -1353,7 +1361,7 @@ pub(crate) async fn follow_target_async(
             );
             let c_info = PeerContactInfo {
                 root_address: target_root.clone(),
-                device_name: label,
+                device_name: label.clone(),
                 dh_pubkey: dh_pk,
                 author_pubkey: None,
                 known_device_slots: slots.clone(),
@@ -1367,18 +1375,46 @@ pub(crate) async fn follow_target_async(
             if keys.root_address == guard.active_root_address {
                 guard.contacts.insert(target_root.clone(), c_info);
             }
-            slots
+            let (dm_wid_opt, watchers) = if open_dm && dh_pk != [0u8; 32] {
+                let (wid, _changed, p_watchers) = ensure_peer_weave_locked(
+                    &node.db_path,
+                    &keys,
+                    &mut guard,
+                    &target_root,
+                    &label,
+                    &dh_pk,
+                    None,
+                    Some("Direct Follow"),
+                    &mut writes,
+                );
+                (Some(wid), p_watchers)
+            } else {
+                (None, Vec::new())
+            };
+            (slots, dm_wid_opt, watchers)
         };
         flush_pending_writes_async(&peer_assoc, writes).await;
         spawn_public_profile_watcher(&node, &target_root);
+        if !dm_watchers.is_empty() {
+            spawn_weave_input_watchers(&node, dm_watchers);
+            spawn_weave_local_input_pumps(&node);
+        }
+        if let Some(ref wid) = dm_weave_id_opt {
+            node.host.on_event(NodeEvent::WeaveUpdated {
+                weave_id: wid.clone(),
+            });
+        }
 
         let slot_items: List = merged_slots.into_iter().map(|s| s.fit()).collect();
-        return Ok(assoc::Association::derive_iter([
+        let mut resp_pairs = vec![
             (fit!("type"), fit!("Followed")),
             (fit!("address"), target_root.fit()),
             (fit!("slots"), slot_items.fit()),
-        ])
-        .fit());
+        ];
+        if let Some(wid) = dm_weave_id_opt {
+            resp_pairs.push((fit!("weave_id"), wid.fit()));
+        }
+        return Ok(assoc::Association::derive_iter(resp_pairs).fit());
     }
 
     let followed_sid_opt = StreamReadCap::from_item(&target).map(|cap| {

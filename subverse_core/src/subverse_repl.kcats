@@ -28,4 +28,7 @@
                   [definition [node [backup accept] 🔍 🔀 ask 📤 •🗑️]]]]
   [backup-status [[spec [🔳 [list]]]
                   [doc "Returns BackupStatus snapshots for all active backup acceptances via `node [backup status]`."]
-                  [definition [node [backup status] 🔍 🔳 ask 📤 •🗑️]]]]]
+                  [definition [node [backup status] 🔍 🔳 ask 📤 •🗑️]]]]
+  [backup-health [[spec [🔳 [list]]]
+                  [doc "Compares your local streams against received BackupStatus stream_heads (showing ahead streams and missing bytes) via `node [backup health]`."]
+                  [definition [node [backup health] 🔍 🔳 ask 📤 •🗑️]]]]]
