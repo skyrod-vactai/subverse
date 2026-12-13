@@ -591,6 +591,7 @@ struct SessionInner {
     saved_relays: Vec<String>,
     seeded_batteries: Vec<String>,
     backup_acceptances: HashMap<String, BackupAcceptanceRecord>,
+    last_emitted_backup_status: HashMap<String, String>,
     auto_seed_batteries: bool,
     history: Vec<HistoryEntry>,
     handles: HashMap<String, Item>,

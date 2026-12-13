@@ -862,7 +862,26 @@ pub(crate) fn spawn_weave_display_pump(
             let sent_at = extract_assoc_entries(&item)
                 .and_then(|e| e.get("sent_at").and_then(mapper::item_as_i64))
                 .unwrap_or_else(now_epoch_ms);
-            let should_track = {
+            let replace_id = extract_assoc_entries(&item).and_then(|e| {
+                if let Some(rk) = e
+                    .get("replace_key")
+                    .and_then(item_as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(rk);
+                }
+                let wants_replace = e.get("replace").is_some_and(axiom::is_truthy);
+                if wants_replace {
+                    return e
+                        .get("id")
+                        .and_then(item_as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+                None
+            });
+            let (should_track, was_replacement) = {
                 let mut g = node.inner.lock().unwrap();
                 if let Some(entries) = extract_assoc_entries(&item) {
                     for key_field in ["id", "requested_id"] {
@@ -877,19 +896,31 @@ pub(crate) fn spawn_weave_display_pump(
                     }
                 }
                 g.next_msg_seq += 1;
-                let rec_id = format!("wv_{}", g.next_msg_seq);
+                let rec_id = replace_id
+                    .clone()
+                    .unwrap_or_else(|| format!("wv_{}", g.next_msg_seq));
                 if let Some(w) = g.weaves.get_mut(&weave_id) {
                     let track_cursor = !w.input_caps.is_empty()
                         || (w.kind == WeaveKind::Custom
                             && !w.summary.has_local_input
                             && !w.program_item.as_ref().is_some_and(contains_ephemeral_item));
                     w.preview_update(&preview_str);
-                    w.items.push(WeaveRecord {
-                        id: rec_id,
-                        sent_at,
-                        item,
-                    });
-                    track_cursor
+                    let replaced = if let Some(existing) = replace_id
+                        .as_deref()
+                        .and_then(|rk| w.items.iter_mut().find(|r| r.id == rk))
+                    {
+                        existing.sent_at = sent_at;
+                        existing.item = item;
+                        true
+                    } else {
+                        w.items.push(WeaveRecord {
+                            id: rec_id,
+                            sent_at,
+                            item,
+                        });
+                        false
+                    };
+                    (track_cursor, replaced)
                 } else {
                     return;
                 }
@@ -898,7 +929,9 @@ pub(crate) fn spawn_weave_display_pump(
                 weave_id: weave_id.clone(),
             });
 
-            let should_notify = if should_track {
+            let should_notify = if was_replacement {
+                false
+            } else if should_track {
                 let prev = *notified_display_seq.get_or_insert_with(|| {
                     kcats_db::open_shared_store(&node.db_path)
                         .ok()

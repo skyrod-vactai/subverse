@@ -136,6 +136,7 @@ pub(crate) struct BackupAcceptanceRecord {
     pub(crate) provider_root: String,
     pub(crate) manifest_stream_id: String,
     pub(crate) manifest_stream_cap: Option<Item>,
+    pub(crate) device_name: Option<String>,
     pub(crate) status: String, // "active" | "paused" | "revoked"
     pub(crate) quota_bytes: Option<u64>,
     pub(crate) quota_free_pct: Option<f64>,
@@ -164,6 +165,9 @@ impl BackupAcceptanceRecord {
         }
         if let Some(ref mcap) = self.manifest_stream_cap {
             pairs.push((fit!("manifest_stream"), mcap.clone()));
+        }
+        if let Some(ref dn) = self.device_name {
+            pairs.push((fit!("device_name"), dn.clone().fit()));
         }
         if let Some(qb) = self.quota_bytes {
             pairs.push((fit!("quota_bytes"), Item::Int(qb as i64)));
@@ -235,6 +239,7 @@ impl BackupAcceptanceRecord {
             provider_root,
             manifest_stream_id,
             manifest_stream_cap: e.get("manifest_stream").cloned(),
+            device_name: e.get("device_name").and_then(item_as_str),
             status,
             quota_bytes,
             quota_free_pct,
@@ -574,12 +579,14 @@ pub(crate) async fn create_backup_offer_async(
     arg: Item,
 ) -> Result<Item, String> {
     let (manifest_cap, target_count, est_bytes) = refresh_backup_manifest_async(&node).await?;
-    let anchor_root = {
+    let (anchor_root, device_name) = {
         let g = node.inner.lock().unwrap();
-        g.personas_order
+        let root = g
+            .personas_order
             .first()
             .cloned()
-            .unwrap_or_else(|| g.active_root_address.clone())
+            .unwrap_or_else(|| g.active_root_address.clone());
+        (root, g.device_name.clone())
     };
     let manifest_stream_cap = manifest_cap.to_read_cap().to_item();
     let now_ms = now_unix_ms();
@@ -590,6 +597,7 @@ pub(crate) async fn create_backup_offer_async(
         (fit!("id"), offer_id.fit()),
         (fit!("requester_root"), anchor_root.fit()),
         (fit!("manifest_stream"), manifest_stream_cap),
+        (fit!("device_name"), device_name.fit()),
         (fit!("target_count"), Item::Int(target_count as i64)),
         (fit!("estimated_bytes"), Item::Int(est_bytes as i64)),
         (fit!("created_at_ms"), Item::Int(now_ms)),
@@ -705,6 +713,10 @@ pub(crate) async fn accept_backup_offer_async(
         provider_root: provider_root.clone(),
         manifest_stream_id: manifest_read_cap.stream_id.clone(),
         manifest_stream_cap: Some(manifest_cap_item.clone()),
+        device_name: offer_entries
+            .get("device_name")
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty()),
         status,
         quota_bytes,
         quota_free_pct: final_pct,
@@ -751,8 +763,8 @@ pub(crate) async fn accept_backup_offer_async(
         .await;
     let _ = kcats_p2p::stream_sync(peer_assoc, m_spec).into_future().await;
 
-    // Reconcile targets immediately and spawn live watcher for future manifest updates
-    let status_item = reconcile_backup_acceptance_async(&node, &acceptance).await;
+    // Reconcile targets immediately and spawn live watcher for future manifest & 5s status updates
+    let status_item = reconcile_backup_acceptance_async(&node, &acceptance, true, true).await;
     spawn_backup_manifest_watcher(&node, acceptance);
     Ok(status_item)
 }
@@ -760,9 +772,15 @@ pub(crate) async fn accept_backup_offer_async(
 /// Reconciles all keyless `BackupTarget`s in `acceptance.manifest_stream_id`:
 /// pins `core` first, then `data` ordered by half-life decay score (`2^(-age/half_life)`),
 /// enforces `effective_quota_bytes`, and evicts lowest-scoring non-`core` targets if over quota.
+///
+/// When `sync_network` is false (periodic 5-second status check), skips libp2p follow/sync RPCs
+/// and only inspects local SQLite chunk/byte counts. Emits a `BackupStatus` DM only when
+/// `force_emit` is true or the status fingerprint actually changed since the last emission.
 pub(crate) async fn reconcile_backup_acceptance_async(
     node: &Arc<SubverseNode>,
     acceptance: &BackupAcceptanceRecord,
+    sync_network: bool,
+    force_emit: bool,
 ) -> Item {
     let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
     let quota = effective_quota_bytes(&node.db_path, acceptance);
@@ -796,13 +814,15 @@ pub(crate) async fn reconcile_backup_acceptance_async(
             if !allow {
                 continue;
             }
-            let spec = t.to_blind_follow_spec();
-            let _ = kcats_p2p::stream_follow(peer_assoc.clone(), spec.clone())
-                .into_future()
-                .await;
-            let _ = kcats_p2p::stream_sync(peer_assoc.clone(), spec)
-                .into_future()
-                .await;
+            if sync_network {
+                let spec = t.to_blind_follow_spec();
+                let _ = kcats_p2p::stream_follow(peer_assoc.clone(), spec.clone())
+                    .into_future()
+                    .await;
+                let _ = kcats_p2p::stream_sync(peer_assoc.clone(), spec)
+                    .into_future()
+                    .await;
+            }
             running_est = running_est.saturating_add(t.estimated_bytes);
             pinned.push(t.clone());
         }
@@ -858,6 +878,7 @@ pub(crate) async fn reconcile_backup_acceptance_async(
 
     // Build per-stream head heights (`stream_heads`) for requester health diffing
     let mut stream_heads_list = List::new();
+    let mut head_fp_parts: Vec<String> = Vec::with_capacity(pinned.len());
     if let Ok(shared) = kcats_db::open_shared_store(&node.db_path) {
         if let Ok(store) = shared.lock() {
             for t in &pinned {
@@ -866,6 +887,7 @@ pub(crate) async fn reconcile_backup_acceptance_async(
                     .map(|i| i.tree_size)
                     .unwrap_or(0);
                 let sb = stored_bytes_for_stream(&store, &t.stream_id);
+                head_fp_parts.push(format!("{}:{}:{}", t.stream_id, ts, sb));
                 stream_heads_list.push_back(
                     assoc::Association::derive_iter([
                         (fit!("stream_id"), t.stream_id.clone().fit()),
@@ -877,8 +899,17 @@ pub(crate) async fn reconcile_backup_acceptance_async(
             }
         }
     }
+    head_fp_parts.sort();
+    let status_fingerprint = format!(
+        "p={}|s={}|q={}|e={}|h={}",
+        pinned.len(),
+        stored_total,
+        quota,
+        evicted_count,
+        head_fp_parts.join(",")
+    );
 
-    let status_item: Item = assoc::Association::derive_iter([
+    let mut status_pairs: Vec<(assoc::KeyItem, Item)> = vec![
         (fit!("type"), fit!("BackupStatus")),
         (
             fit!("id"),
@@ -896,16 +927,33 @@ pub(crate) async fn reconcile_backup_acceptance_async(
         (fit!("evicted_streams"), Item::Int(evicted_count as i64)),
         (fit!("stream_heads"), stream_heads_list.fit()),
         (fit!("updated_at_ms"), Item::Int(now_ms)),
-    ])
-    .fit();
+    ];
+    if let Some(ref dn) = acceptance.device_name {
+        status_pairs.push((fit!("device_name"), dn.clone().fit()));
+    }
+    let status_item: Item = assoc::Association::derive_iter(status_pairs).fit();
 
-    // Send BackupStatus back to the requester in our DM weave (if one exists)
+    // Send BackupStatus back to the requester in our DM weave ONLY if changed (or force_emit)
     let dm_write_opt = {
         let mut g = node.inner.lock().unwrap();
-        let active_root = g.active_root_address.clone();
-        find_peer_weave_id(&g.weaves, &acceptance.requester_root, &active_root).and_then(|wid| {
-            append_outbound_item_to_weave(&node.db_path, &mut g, &wid, status_item.clone())
-        })
+        let unchanged = !force_emit
+            && g.last_emitted_backup_status
+                .get(&acceptance.manifest_stream_id)
+                .is_some_and(|prev| prev == &status_fingerprint);
+        if unchanged {
+            None
+        } else {
+            let active_root = g.active_root_address.clone();
+            let write = find_peer_weave_id(&g.weaves, &acceptance.requester_root, &active_root)
+                .and_then(|wid| {
+                    append_outbound_item_to_weave(&node.db_path, &mut g, &wid, status_item.clone())
+                });
+            if write.is_some() {
+                g.last_emitted_backup_status
+                    .insert(acceptance.manifest_stream_id.clone(), status_fingerprint);
+            }
+            write
+        }
     };
     if let Some((out_cap, msg_item)) = dm_write_opt {
         flush_pending_writes_async(&peer_assoc, vec![(out_cap, vec![msg_item])]).await;
@@ -915,7 +963,8 @@ pub(crate) async fn reconcile_backup_acceptance_async(
 }
 
 /// Spawns a background watcher on an accepted requester's Backup Manifest stream so new
-/// `BackupTarget`s are automatically pinned with `[share ✅]` under quota.
+/// `BackupTarget`s are automatically pinned with `[share ✅]` under quota, and checks every
+/// 5 seconds for newly arrived chunks so changed `BackupStatus` totals are pushed automatically.
 pub(crate) fn spawn_backup_manifest_watcher(
     node: &Arc<SubverseNode>,
     acceptance: BackupAcceptanceRecord,
@@ -932,7 +981,22 @@ pub(crate) fn spawn_backup_manifest_watcher(
     let manifest_sid = acceptance.manifest_stream_id.clone();
     let join = TOKIO_RT.spawn(async move {
         let mut rx = kcats_db::subscribe_local_stream(&db_path, &manifest_sid);
-        while rx.changed().await.is_ok() {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick so startup doesn't double-fire right after boot reconcile
+        ticker.tick().await;
+        loop {
+            let sync_network = tokio::select! {
+                res = rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    true
+                }
+                _ = ticker.tick() => {
+                    false
+                }
+            };
             let Some(node_live) = weak.upgrade() else {
                 return;
             };
@@ -946,7 +1010,8 @@ pub(crate) fn spawn_backup_manifest_watcher(
             if latest_acc.status != "active" {
                 continue;
             }
-            let _ = reconcile_backup_acceptance_async(&node_live, &latest_acc).await;
+            let _ = reconcile_backup_acceptance_async(&node_live, &latest_acc, sync_network, false)
+                .await;
         }
     });
     let ah = join.abort_handle();
@@ -966,7 +1031,7 @@ pub(crate) async fn backup_status_async(node: Arc<SubverseNode>) -> Result<Item,
     };
     let mut list = List::new();
     for acc in acceptances {
-        let st = reconcile_backup_acceptance_async(&node, &acc).await;
+        let st = reconcile_backup_acceptance_async(&node, &acc, true, false).await;
         list.push_back(st);
     }
     Ok(list.fit())

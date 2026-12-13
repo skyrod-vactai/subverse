@@ -8789,3 +8789,117 @@ END:VCARD\r\n";
         let _ = std::fs::remove_file(&db_alice);
         let _ = std::fs::remove_file(&db_bob);
     }
+
+    #[test]
+    fn backup_health_materialized_weave_replaces_old_status_per_device() {
+        let unique_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cache_dir = directories::ProjectDirs::from("", "", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let db = std::env::temp_dir().join(format!("subverse_backup_health_mat_{unique_ns}.db"));
+        let _ = std::fs::remove_file(&db);
+
+        let alice = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db.to_string_lossy().to_string(),
+            "AliceDesktop".to_string(),
+            Arc::new(MockHost),
+        );
+
+        // Enable the `backup_health` starter weave
+        let enable = alice.eval_kcats(
+            "workspace".to_string(),
+            r#"node [weaves enable-battery] 🔍 "backup_health" ask 📤 •🗑️ 🗑️"#.to_string(),
+        );
+        assert!(enable.ok, "enable backup_health failed: {:?}", enable.error_message);
+        assert!(
+            alice.weaves().iter().any(|w| w.weave_id == "battery_backup_health"),
+            "battery_backup_health weave must be running"
+        );
+
+        // Create a local stream to write simulated BackupStatus DM messages into
+        let mk_stream = alice.eval_kcats(
+            "workspace".to_string(),
+            r#"[[title "Simulated DM"]] association stream"#.to_string(),
+        );
+        assert!(mk_stream.ok, "mk_stream failed: {:?}", mk_stream.error_message);
+
+        // Emit two successive BackupStatus messages for the same device + one for a sibling device
+        let write_status = |node_id: &str, manifest: &str, dev: &str, stored: i64, ts_ms: i64| {
+            let code = format!(
+                r#"👥 [[id "{node_id}"]
+                       [type Message]
+                       [content [[type BackupStatus]
+                                 [id "backup_status_{manifest}"]
+                                 [provider_root "prov_bob"]
+                                 [manifest_stream_id "{manifest}"]
+                                 [device_name "{dev}"]
+                                 [pinned_streams 3]
+                                 [stored_bytes {stored}]
+                                 [quota_bytes 1000000]
+                                 [evicted_streams 0]
+                                 [stream_heads []]
+                                 [updated_at_ms {ts_ms}]]]]
+                   association 📮 🗑️"#
+            );
+            let res = alice.eval_kcats("workspace".to_string(), code);
+            assert!(res.ok, "write_status {node_id} failed: {:?}", res.error_message);
+        };
+
+        write_status("m_st_1", "man_desktop", "AliceDesktop", 1024, 1000);
+        write_status("m_st_2", "man_desktop", "AliceDesktop", 4096, 2000);
+        write_status("m_st_3", "man_phone", "AlicePhone", 2048, 2500);
+
+        let mut ok = false;
+        for _ in 0..80 {
+            let items = alice.weave_items("battery_backup_health".to_string());
+            if items.len() == 2 {
+                let inner = alice.inner.lock().unwrap();
+                let desktop_ok = inner.weaves["battery_backup_health"]
+                    .items
+                    .iter()
+                    .find(|r| r.id == "backup_health_prov_bob_man_desktop")
+                    .and_then(|r| extract_assoc_entries(&r.item))
+                    .is_some_and(|e| e.get("stored_bytes") == Some(&Item::Int(4096)));
+                let phone_ok = inner.weaves["battery_backup_health"]
+                    .items
+                    .iter()
+                    .any(|r| r.id == "backup_health_prov_bob_man_phone");
+                drop(inner);
+                if desktop_ok && phone_ok {
+                    ok = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        let final_items = alice.weave_items("battery_backup_health".to_string());
+        assert!(
+            ok && final_items.len() == 2,
+            "Expected exactly 2 materialized BackupHealth cards (old Desktop status replaced in place); got {} items: {:?}",
+            final_items.len(),
+            final_items.iter().map(|i| &i.id).collect::<Vec<_>>()
+        );
+        // Verify Desktop card has the latest stored_bytes (4096, not 1024)
+        let inner = alice.inner.lock().unwrap();
+        let desktop_rec = inner.weaves["battery_backup_health"]
+            .items
+            .iter()
+            .find(|r| r.id == "backup_health_prov_bob_man_desktop")
+            .expect("desktop card");
+        let entries = extract_assoc_entries(&desktop_rec.item).unwrap();
+        assert_eq!(entries.get("stored_bytes"), Some(&Item::Int(4096)));
+        assert_eq!(
+            entries.get("device_name").and_then(item_as_str).as_deref(),
+            Some("AliceDesktop")
+        );
+        drop(inner);
+
+        let _ = std::fs::remove_file(&db);
+    }

@@ -5,10 +5,9 @@
 ;;    trusted contacts (with `IntroPolicy::Off`, preventing chain-introductions) and
 ;;    opens a DM weave with your admin root automatically.
 ;; 2. Watches new trusted DM `Message`s (`[after graph-frontier]` so restarts never
-;;    replay old messages; existing accepted backups auto-resume from `settings`):
-;;    - On `BackupOffer`: accepts with `5%` free disk quota and replies with `BackupStatus`.
-;;    - On `BackupStatus`: ignored (prevents replying to our own status messages).
-;;    - On any other DM message (e.g. "hi"): reconciles active backups and replies with fresh `BackupStatus`.
+;;    replay old messages; existing accepted backups auto-resume from `settings` and
+;;    automatically emit updated `BackupStatus` totals every 5s whenever new chunks arrive):
+;;    - On `BackupOffer`: accepts with `5%` free disk quota and replies with initial `BackupStatus`.
 
 1500 sleep
 
@@ -19,11 +18,8 @@
 graph-frontier [[m? Message] [after 1️⃣]] 🎒 [[msg m?]] trusted graph-watch
 [📤]
 [[[msg content type] 🔍] [🔳] 🩹 ▶️] 🛡️
-[👥 [BackupOffer "BackupOffer"] 🔀 contains?
- [🗑️ 🗑️ [msg content] 🔍 [quota_free_pct] 5.0 assign backup-accept emit print]
- [[BackupStatus "BackupStatus"] 🔀 contains?
-  [🗑️ 🗑️]
-  [🗑️ backup-status emit print]
-  ↔️]
+[[BackupOffer "BackupOffer"] 🔀 contains?
+ [🗑️ [msg content] 🔍 [quota_free_pct] 5.0 assign backup-accept emit print]
+ [🗑️]
  ↔️] 🔗
 ⏳ ▶️ 🗑️

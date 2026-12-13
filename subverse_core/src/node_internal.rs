@@ -531,6 +531,7 @@ impl SubverseNode {
             saved_relays,
             seeded_batteries,
             backup_acceptances,
+            last_emitted_backup_status: HashMap::new(),
             auto_seed_batteries: mode != InitMode::HeadlessClean,
             history: Vec::new(),
             handles: HashMap::new(),

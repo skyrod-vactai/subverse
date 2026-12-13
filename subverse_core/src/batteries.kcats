@@ -53,4 +53,15 @@
   [icon "🤝"]
   [default? 🔳]
   [description "Live directory of trusted Subverse identities discovered in your trust graph."]
-  [program [[display] 🔍 [identities trusted graph-watch liberator [[i] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]]
+  [program [[display] 🔍 [identities trusted graph-watch liberator [[i] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
+ [[id "backup_health"]
+  [weave_id "battery_backup_health"]
+  [title "Backup Health"]
+  [icon "🛡️"]
+  [default? 🔳]
+  [description "Live materialized backup progress bars per device, updated automatically as backup providers receive new chunks."]
+  [program [[display] 🔍
+            [[[m? Message]] [[msg m?]] graph-watch liberator
+             [[[msg content] 🔍] [🔳] 🩹 ▶️] each
+             [[[type] 🔍] [🔳] 🩹 ▶️ [BackupStatus "BackupStatus"] 🔀 contains?] keep
+             [backup-status->health] each] 🪄 pump]]]]

@@ -2203,25 +2203,51 @@ impl<'a> ArenaBuilder<'a> {
                 let total_streams = u64_f("total_streams");
                 let synced_streams = u64_f("synced_streams");
                 let ahead_streams = u64_f("ahead_streams");
+                let pinned_streams = u64_f("pinned_streams");
                 let stored_bytes = u64_f("stored_bytes");
                 let quota_bytes = u64_f("quota_bytes");
                 let evicted = u64_f("evicted_streams");
-                let prog = entries
-                    .get("progress")
-                    .and_then(|v| match v {
-                        Item::Float(f) => Some(*f),
-                        Item::Int(i) => Some(*i as f64),
-                        _ => None,
+                let device_title = entries
+                    .get("device_name")
+                    .and_then(item_as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        entries
+                            .get("manifest_stream_id")
+                            .and_then(resolve_stream_id_field)
+                            .map(|sid| {
+                                let short: String = sid.chars().take(10).collect();
+                                format!("Device {short}…")
+                            })
                     })
-                    .unwrap_or_else(|| {
-                        if total_bytes == 0 {
-                            1.0
-                        } else {
-                            (backed_up_bytes as f64) / (total_bytes as f64)
-                        }
-                    })
-                    .clamp(0.0, 1.0);
-                let sync_detail = if ahead_streams == 0 && missing_bytes == 0 {
+                    .unwrap_or_else(|| "Backup Health".to_string());
+                let is_remote_device = total_streams == 0 && (pinned_streams > 0 || stored_bytes > 0);
+                let prog = if is_remote_device {
+                    if stored_bytes > 0 { 1.0 } else { 0.0 }
+                } else {
+                    entries
+                        .get("progress")
+                        .and_then(|v| match v {
+                            Item::Float(f) => Some(*f),
+                            Item::Int(i) => Some(*i as f64),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            if total_bytes == 0 {
+                                1.0
+                            } else {
+                                (backed_up_bytes as f64) / (total_bytes as f64)
+                            }
+                        })
+                        .clamp(0.0, 1.0)
+                };
+                let sync_detail = if is_remote_device {
+                    format!(
+                        "{} stored on server · {} streams pinned",
+                        fmt_b(stored_bytes),
+                        pinned_streams
+                    )
+                } else if ahead_streams == 0 && missing_bytes == 0 {
                     format!(
                         "{} / {} (100%) · {}/{} streams synced",
                         fmt_b(backed_up_bytes),
@@ -2240,7 +2266,14 @@ impl<'a> ArenaBuilder<'a> {
                         total_streams
                     )
                 };
-                let sync_tone = if ahead_streams == 0 { "ok" } else { "warn" }.to_string();
+                let sync_tone = if is_remote_device {
+                    if stored_bytes > 0 { "info" } else { "warn" }
+                } else if ahead_streams == 0 {
+                    "ok"
+                } else {
+                    "warn"
+                }
+                .to_string();
                 let sync_bar = self.alloc(
                     UiKind::ProgressBar {
                         label: "Backed Up".to_string(),
@@ -2304,7 +2337,7 @@ impl<'a> ArenaBuilder<'a> {
                 return self.alloc(
                     UiKind::AssociationCard {
                         type_label: Some("BackupHealth".to_string()),
-                        title: Some("Backup Health".to_string()),
+                        title: Some(device_title),
                         metric_node: Some(sync_bar),
                         media_node: None,
                         description: None,

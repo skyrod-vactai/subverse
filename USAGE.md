@@ -733,9 +733,14 @@ Tap the `BackupOffer` from your DM onto the Stack, optionally set a fixed cap (`
 ```
 Bob follows your `backup_manifest` stream, blindly pins your `core` streams first (`stream-follow [share ✅]` into `opaque_chunks`, never decrypting them), then pins `data` streams in descending half-life decay order ($2^{-\text{age}/\text{half\_life}}$), evicting the lowest-scoring non-`core` streams if usage exceeds quota.
 
-### 3. Check backup status or refresh manifest
+### 3. Live `🛡️ Backup Health` materialized weave & manual status commands
+- **Live Backup Health weave (recommended):** Enable **🛡️ Backup Health** from **`+ Starter Weaves`** (or `node [weaves enable-battery] 🔍 "backup_health" ask 📤 •🗑️`).
+  - Backup providers check every **5 seconds** for newly arrived chunks and push an updated `BackupStatus` total **only when something changed**.
+  - The pure-`kcats` **Backup Health** weave (`backup-status->health`) compares each device's `BackupStatus` against local `BackupTarget`s and live `stream-info`, and materializes **one progress-bar card per device** (dropping older status updates in place via `[replace ✅]`).
+- **Manual REPL commands:**
 ```kcats
 backup-status
+backup-health
 ;; Refresh your own backup_manifest after creating new streams/posts:
 node [backup sync] 🔍 🔳 ask 📤 •🗑️
 ```
