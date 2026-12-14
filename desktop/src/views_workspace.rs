@@ -19,18 +19,30 @@ impl SubverseDesktop {
                     .size(13)
                     .color(p.text_muted),
                     row![
-                        button(text("schemas").size(12).font(Font::MONOSPACE))
-                            .padding([6, 12])
-                            .style(subtle_button(dark, false, 7.0))
-                            .on_press(Message::RunWord("schemas".to_string())),
-                        button(text("photos").size(12).font(Font::MONOSPACE))
-                            .padding([6, 12])
-                            .style(subtle_button(dark, false, 7.0))
-                            .on_press(Message::RunWord("photos".to_string())),
-                        button(text("identity").size(12).font(Font::MONOSPACE))
-                            .padding([6, 12])
-                            .style(subtle_button(dark, false, 7.0))
-                            .on_press(Message::RunWord("identity".to_string())),
+                        with_tooltip(
+                            button(text("schemas").size(12).font(Font::MONOSPACE))
+                                .padding([6, 12])
+                                .style(subtle_button(dark, false, 7.0))
+                                .on_press(Message::RunWord(KC_QUERY_SCHEMAS.to_string())),
+                            KC_QUERY_SCHEMAS,
+                            dark,
+                        ),
+                        with_tooltip(
+                            button(text("photos").size(12).font(Font::MONOSPACE))
+                                .padding([6, 12])
+                                .style(subtle_button(dark, false, 7.0))
+                                .on_press(Message::RunWord(KC_QUERY_PHOTOS.to_string())),
+                            KC_QUERY_PHOTOS,
+                            dark,
+                        ),
+                        with_tooltip(
+                            button(text("identity").size(12).font(Font::MONOSPACE))
+                                .padding([6, 12])
+                                .style(subtle_button(dark, false, 7.0))
+                                .on_press(Message::RunWord(KC_INSPECT_IDENTITY.to_string())),
+                            KC_INSPECT_IDENTITY,
+                            dark,
+                        ),
                         button(text("peers").size(12).font(Font::MONOSPACE))
                             .padding([6, 12])
                             .style(subtle_button(dark, false, 7.0))

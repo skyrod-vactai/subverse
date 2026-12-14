@@ -16,7 +16,7 @@ pub(crate) fn ensure_workspace_weave(guard: &mut SessionInner) {
             has_local_input: false,
             is_anonymous: false,
             provenance: "Private kcats REPL over local subverse.db (schemas loaded)".to_string(),
-            preview: "Try: schemas, vault, photos, contacts, identity, peers".to_string(),
+            preview: "Try: node, schemas graph-query, photos trusted graph-query, identity graph-query, peers".to_string(),
             source_count: 1,
             output_count: 0,
             is_running: false,
@@ -52,7 +52,7 @@ pub(crate) fn ensure_workspace_weave(guard: &mut SessionInner) {
         items: vec![WeaveRecord {
             id: "w_0".to_string(),
             sent_at: base_ts - 200_000,
-            item: "REPL over subverse.db (schemas loaded). Try `schemas`, `vault`, `photos`, `contacts`, `identity`, `peers`, or introduce contacts via QR!"
+            item: "REPL over subverse.db (schemas loaded). Try `node`, `schemas graph-query`, `photos trusted graph-query`, `contacts trusted graph-query`, `identity graph-query`, `peers`, or introduce contacts via QR!"
                 .to_string()
                 .fit(),
         }],

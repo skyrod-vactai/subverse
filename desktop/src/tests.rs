@@ -2022,3 +2022,126 @@
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn schema_sidebar_cards_and_quick_query_buttons_inspect_distinct_results() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_schemas_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            assert!(
+                app.schemas.len() >= 2,
+                "expected at least 2 loaded schemas, got {}",
+                app.schemas.len()
+            );
+
+            let _ = app.update(Message::SelectSidebarTab(SidebarTab::Schemas));
+            let _ = app.view();
+
+            let first_name = app
+                .schemas
+                .iter()
+                .find(|s| s.name == "Person")
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| app.schemas[0].name.clone());
+            let second_name = app
+                .schemas
+                .iter()
+                .find(|s| s.name == "Image" && s.name != first_name)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| {
+                    app.schemas
+                        .iter()
+                        .find(|s| s.name != first_name)
+                        .expect("second distinct schema")
+                        .name
+                        .clone()
+                });
+
+            let _ = app.update(Message::RunWord(schema_inspect_kcats(&first_name)));
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.stack.len(), 1);
+            assert_eq!(app.stack[0].type_name, "NodeType");
+            assert_eq!(app.stack[0].summary, first_name);
+            let tree1 = app
+                .inspected_tree
+                .as_ref()
+                .expect("first schema inspected_tree");
+            match &tree1.nodes[tree1.root as usize].kind {
+                subverse_core::UiKind::KeyValueCard {
+                    type_label,
+                    subtitle,
+                    rows,
+                    ..
+                } => {
+                    assert_eq!(type_label, "NodeType");
+                    assert_eq!(subtitle.as_deref(), Some(first_name.as_str()));
+                    assert!(!rows.is_empty(), "NodeType card should display schema fields");
+                }
+                other => panic!("expected KeyValueCard for first schema, got {other:?}"),
+            }
+
+            let _ = app.update(Message::RunWord(schema_inspect_kcats(&second_name)));
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.stack.len(), 2);
+            assert_eq!(app.stack[0].type_name, "NodeType");
+            assert_eq!(app.stack[0].summary, second_name);
+            let tree2 = app
+                .inspected_tree
+                .as_ref()
+                .expect("second schema inspected_tree");
+            match &tree2.nodes[tree2.root as usize].kind {
+                subverse_core::UiKind::KeyValueCard {
+                    type_label,
+                    subtitle,
+                    rows,
+                    ..
+                } => {
+                    assert_eq!(type_label, "NodeType");
+                    assert_eq!(subtitle.as_deref(), Some(second_name.as_str()));
+                    assert!(!rows.is_empty(), "NodeType card should display schema fields");
+                }
+                other => panic!("expected KeyValueCard for second schema, got {other:?}"),
+            }
+
+            let _ = app.update(Message::RunWord(KC_QUERY_SCHEMAS.to_string()));
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.stack.len(), 3);
+            let schemas_tree = app
+                .inspected_tree
+                .as_ref()
+                .expect("schemas query inspected_tree");
+            match &schemas_tree.nodes[schemas_tree.root as usize].kind {
+                subverse_core::UiKind::CollectionView { items, .. } => {
+                    assert_eq!(items.len(), app.schemas.len());
+                }
+                other => panic!("expected CollectionView for KC_QUERY_SCHEMAS, got {other:?}"),
+            }
+
+            let _ = app.update(Message::RunWord(KC_QUERY_PHOTOS.to_string()));
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.stack.len(), 4);
+            let photos_tree = app
+                .inspected_tree
+                .as_ref()
+                .expect("photos query inspected_tree");
+            assert!(matches!(
+                photos_tree.nodes[photos_tree.root as usize].kind,
+                subverse_core::UiKind::CollectionView { .. }
+            ));
+
+            let _ = app.update(Message::RunWord(KC_INSPECT_IDENTITY.to_string()));
+            assert_eq!(app.last_error, None);
+            assert_eq!(app.stack.len(), 5);
+            assert_eq!(app.stack[0].type_name, "SubverseIdentity");
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
