@@ -82,6 +82,55 @@ pub(crate) fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
                     .unwrap_or_default();
                 if let Some((subj, _)) = intro_invite_subject_and_sender(&entries) {
                     format!("🔗 Introduction to {subj}")
+                } else if raw_t.eq_ignore_ascii_case("backupstatus") {
+                    let streams = entries
+                        .get("pinned_streams")
+                        .and_then(mapper::item_as_i64)
+                        .unwrap_or(0);
+                    let bytes = entries
+                        .get("stored_bytes")
+                        .and_then(mapper::item_as_i64)
+                        .unwrap_or(0);
+                    let size_str = if bytes >= 1_048_576 {
+                        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+                    } else if bytes >= 1024 {
+                        format!("{:.1} KB", bytes as f64 / 1024.0)
+                    } else {
+                        format!("{bytes} B")
+                    };
+                    format!("🛡️ Backup status · {streams} streams · {size_str}")
+                } else if raw_t.eq_ignore_ascii_case("backuphealth") {
+                    let synced = entries
+                        .get("synced_streams")
+                        .and_then(mapper::item_as_i64)
+                        .unwrap_or(0);
+                    let total = entries
+                        .get("total_streams")
+                        .and_then(mapper::item_as_i64)
+                        .unwrap_or(0);
+                    if total > 0 {
+                        let pct = entries
+                            .get("progress")
+                            .and_then(|v| match v {
+                                Item::Float(f) => Some(*f * 100.0),
+                                Item::Int(i) => Some(*i as f64 * 100.0),
+                                _ => None,
+                            })
+                            .unwrap_or(100.0);
+                        format!("🛡️ Backup health · {pct:.0}% ({synced}/{total} streams)")
+                    } else {
+                        let pinned = entries
+                            .get("pinned_streams")
+                            .and_then(mapper::item_as_i64)
+                            .unwrap_or(0);
+                        format!("🛡️ Backup health · {pinned} streams pinned")
+                    }
+                } else if raw_t.eq_ignore_ascii_case("backupoffer") {
+                    let targets = entries
+                        .get("target_count")
+                        .and_then(mapper::item_as_i64)
+                        .unwrap_or(0);
+                    format!("🛡️ Backup offer · {targets} streams")
                 } else if raw_t.eq_ignore_ascii_case("stream") {
                     let sid = entries
                         .get("id")
@@ -935,7 +984,20 @@ pub(crate) fn spawn_weave_display_pump(
                 weave_id: weave_id.clone(),
             });
 
-            let should_notify = if was_replacement {
+            let is_machine_backup_status = extract_assoc_entries(&item_for_notify).is_some_and(|e| {
+                let direct = e
+                    .get("type")
+                    .and_then(item_as_str)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("BackupStatus"));
+                let nested = e.get("content").and_then(extract_assoc_entries).is_some_and(|ce| {
+                    ce.get("type")
+                        .and_then(item_as_str)
+                        .is_some_and(|t| t.eq_ignore_ascii_case("BackupStatus"))
+                });
+                direct || nested
+            });
+
+            let should_notify = if was_replacement || is_machine_backup_status {
                 false
             } else if should_track {
                 let prev = *notified_display_seq.get_or_insert_with(|| {

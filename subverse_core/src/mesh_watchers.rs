@@ -1421,6 +1421,7 @@ pub(crate) fn spawn_system_stream_watchers(
         }
         spawn_backup_manifest_watcher(node, acc);
     }
+    spawn_own_backup_manifest_refresher(node);
     let weak_node = Arc::downgrade(node);
     let (peer_assoc, anchor_keys, persona_entries) = {
         let g = node.inner.lock().unwrap();

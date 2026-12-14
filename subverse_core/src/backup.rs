@@ -509,7 +509,7 @@ pub(crate) async fn refresh_backup_manifest_async(
         // Include local writable Document/Blob sub-streams as data tier
         if let Ok(mut stmt) = store.connection().prepare(
             "SELECT i.identifier FROM identities i
-             JOIN stream_keyring k ON k.identity_id = i.id
+             JOIN stream_keyring k ON k.stream_id = i.identifier
              WHERE (k.signing_secret IS NOT NULL OR k.signer_prog IS NOT NULL)
                AND i.kind IN ('stream', 'root')",
         ) {
@@ -1038,6 +1038,59 @@ pub(crate) fn spawn_backup_manifest_watcher(
             }
             let _ = reconcile_backup_acceptance_async(&node_live, &latest_acc, sync_network, false)
                 .await;
+        }
+    });
+    let ah = join.abort_handle();
+    let mut g = node.inner.lock().unwrap();
+    if g.watched_system_streams.contains_key(&watch_key) {
+        ah.abort();
+    } else {
+        g.watched_system_streams.insert(watch_key, ah);
+    }
+}
+
+/// Periodically refreshes this node's own `backup_manifest` stream (every 15s) once at least
+/// one backup target has been published, so newly created photos, voice notes, documents, and
+/// custom streams are automatically picked up by backup providers without running `backup-sync`.
+pub(crate) fn spawn_own_backup_manifest_refresher(node: &Arc<SubverseNode>) {
+    let watch_key = "__own_backup_manifest_refresher__".to_string();
+    {
+        let g = node.inner.lock().unwrap();
+        if g.watched_system_streams.contains_key(&watch_key) {
+            return;
+        }
+    }
+    let weak = Arc::downgrade(node);
+    let join = TOKIO_RT.spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let Some(node_live) = weak.upgrade() else {
+                return;
+            };
+            let has_existing_manifest = {
+                let g = node_live.inner.lock().unwrap();
+                let ak = g
+                    .personas_order
+                    .first()
+                    .and_then(|r| g.personas_keys.get(r).cloned())
+                    .unwrap_or_else(|| node_live.keys_snapshot());
+                if !ak.provisioned {
+                    false
+                } else {
+                    let m_sid = ak.derive_role_cap("backup_manifest").stream_id;
+                    kcats_db::open_shared_store(&node_live.db_path)
+                        .ok()
+                        .and_then(|s| s.lock().ok().map(|st| st.stream_info(&m_sid).ok()))
+                        .flatten()
+                        .is_some_and(|info| info.tree_size > 0 || info.next_seq > 0)
+                }
+            };
+            if has_existing_manifest {
+                let _ = refresh_backup_manifest_async(&node_live).await;
+            }
         }
     });
     let ah = join.abort_handle();
