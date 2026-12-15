@@ -64,6 +64,16 @@ use ui_tree::{
 use file_io::*;
 
 pub(crate) const MAX_VISIBLE_COMPLETIONS: usize = 8;
+pub(crate) const KC_QUERY_SCHEMAS: &str = "schemas graph-query";
+pub(crate) const KC_QUERY_PHOTOS: &str = "photos trusted graph-query [[i] 🔍] 🚜 ▶️";
+pub(crate) const KC_INSPECT_IDENTITY: &str = "identity graph-query first [i] 🔍";
+
+pub(crate) fn schema_inspect_kcats(name: &str) -> String {
+    let quoted = serde_json::to_string(name).unwrap_or_else(|_| {
+        format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+    });
+    format!("{quoted} schema graph-query first [t] 🔍")
+}
 #[allow(unused_imports)]
 use tooltips::*;
 #[allow(unused_imports)]

@@ -434,7 +434,7 @@ impl SubverseDesktop {
         )
         .padding([5, 10])
         .style(subtle_button(dark, false, 8.0))
-        .on_press(Message::RunWord("schemas".to_string()));
+        .on_press(Message::RunWord(KC_QUERY_SCHEMAS.to_string()));
 
         let linked_badges: &[PersonaBadgeInfo] = self
             .active_weave_persona_status
@@ -657,7 +657,7 @@ impl SubverseDesktop {
                     button(text("Inspect `identity` on Stack").size(12))
                         .padding([5, 10])
                         .style(subtle_button(dark, false, 6.0))
-                        .on_press(Message::RunWord("identity".to_string())),
+                        .on_press(Message::RunWord(KC_INSPECT_IDENTITY.to_string())),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center);
@@ -1199,7 +1199,7 @@ impl SubverseDesktop {
                     {
                         continue;
                     }
-                    let cmd = format!("\"{}\" schema", s.name);
+                    let cmd = schema_inspect_kcats(&s.name);
                     let desc_short: String = if s.description.chars().count() > 68 {
                         let d: String = s.description.chars().take(65).collect();
                         format!("{d}…")
