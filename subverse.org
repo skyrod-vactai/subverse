@@ -55,6 +55,8 @@ Subverse is communication software that serves you.
 ** Documentation & Usage
 + [[file:USAGE.md][USAGE.md]] :: Practical CLI, Desktop, =kcats= workspace words, dataset republishing, and server deployment guide.
 + [[file:republishing.org][republishing.org]] :: Architecture and design for republishing external datasets and =BlobStore=.
++ [[file:rollups.org][rollups.org]] :: Architecture and design for stream rollups, two-layer =half_life= retention tiers, and =tail= chunk sync.
++ [[file:ui-stream.org][ui-stream.org]] :: Architecture and mobile UX design for the per-device UI stream, universal 1-D text undo tree, and REPL command history.
 * Overview
 ** Goals
 + Users communicate with privacy and trust

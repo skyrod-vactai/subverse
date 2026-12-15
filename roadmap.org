@@ -287,3 +287,20 @@ Takeaways:
 - Support filtering =responds_to= threads across topic weaves and curating or promoting selected responses into public discussion or blog index streams.
 *** TODO Android Jetpack Compose parity for rich viewers and UniFFI regeneration
 - Regenerate UniFFI Kotlin bindings via =scripts/sync_android.sh= and implement Jetpack Compose viewers/composers for Markdown =Document= cards, FLAC voice note recording/waveform playback, and =responds_to= / =cites= threads.
+** TODO Stream rollups & retention tiers ([[file:rollups.org][rollups.org]])
+*** TODO Two-layer =half_life= model (type defaults + explicit stream-level retention ceiling/override)
+*** TODO =tail= / reverse-chunk sync mode and =current_nodes= substream resolution
+*** TODO =kcats= rollup transducer engine, =RollupPointer= epoch rotation, and grace-period pruning
+** TODO Per-device UI stream ("Never Lose a User's Input") ([[file:ui-stream.org][ui-stream.org]])
+- *Depends on*: [[*Stream rollups & retention tiers ([[file:rollups.org][rollups.org]])][Stream rollups & retention tiers]] (pointer-stream indirection from day 1; rollups for bounded expiration/compaction after ~7 half-lives).
+- *Tenet*: Subverse treats the user's time as valuable and never makes them repeat work—if a phone's battery dies or an app restarts, unsent input and active workspace state survive intact.
+- *Irreversibility vs. private scratchpad*: External/committed actions (sending messages, appending to shared streams, payments) are append-only and never silently deleted ("you can't unsay things in real life"). Private local text drafting uses a shared append-only *undo tree* with immutable timestamps.
+*** TODO Universal 1-D text undo-tree engine & two-tier durability (=subverse_core=)
+- Shared 1-D undo-tree backing every text box (chat, REPL, Markdown doc fields, responses) in a per-device encrypted =ui_epoch= stream (=half_life= ~1–2 days, behind =ui_pointer(device_slot)=).
+- Tier 1 local SQLite WAL snapshots every ~32 bytes or ~2–3s plus immediate flush on edit-direction change (inserting -> deleting), paste, bulk clear, send/eval, and =onPause=; Tier 2 batched Merkle chunk sealing & P2P push every ~15s when dirty.
+*** TODO Mobile-first collapsed-tree + slider undo popup (Desktop & Android)
+- Collapse linear runs between root/branch-points/tips; selecting a node binds a linear scrub slider between parent and selected node using color + shape endpoint cues, live preview, and immutable =created_at_ms= on the thumb pill.
+*** TODO Long-lived cross-device REPL command history stream (=repl_history=)
+- Store submitted =ReplCommand= code blocks in a separate longer-=half_life= (~180–365d) stream searchable across sibling devices via =nodes_fts= / =graph-query= (for recall/reuse only, never state replay).
+*** TODO [#C] Optional REPL stack / environment persistence and undo-tree (deferred)
+- Low priority; deferred due to non-rebindable runtime handles (=Handoff=, =Task=, sockets) and irreversible side-effect barrier footguns.

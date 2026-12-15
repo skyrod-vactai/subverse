@@ -1,0 +1,91 @@
+#+PROPERTY: header-args:kcats :noweb yes :results code :exports both
+* Per-Device UI Stream ("Never Lose a User's Input")
+:PROPERTIES:
+:CREATED:  [2026-12-15 Tue]
+:END:
+
+** Motivation & Core Tenets
++ *Treat the user's time as valuable*: If a phone's battery dies, the OS kills a backgrounded app, or the user accidentally deletes text they were composing, they should never have to redo their work.
++ *Real-life irreversibility vs. private scratchpad*:
+  - Committed external actions (sending a message, appending to a shared stream, publishing a document, paying an invoice) are append-only and never silently deleted by default ("you can't unsay things in real life"; corrections are new =responds_to= statements).
+  - Private local drafting (messages, REPL input, Markdown documents, replies) is freely undoable and branchable via an append-only *undo tree*, so even undoing and editing never destroys an earlier draft branch.
+
+* Stream Layout & Retention Tiers
+Following the two-layer =half_life= model in [[file:rollups.org][rollups.org]], ephemeral input state and reusable REPL command history live in separate streams so long-lived commands do not taint short-lived UI expiration:
+
+| Stream | Scope | =half_life= | Contents |
+| :--- | :--- | :--- | :--- |
+| *Per-device UI stream* (=ui_pointer(device_slot)= -> =ui_epoch=) | Single-writer per =device_slot= (readable from sibling devices for best-effort rescue of a dead device) | *1–2 days* (~86,400–172,800s; rolls up after ~7 half-lives) | Universal 1-D text undo trees for every text box + ephemeral LWW workspace view state (active weave/persona, =Chat=/=REPL= mode, open composer metadata, collection view mode). |
+| *REPL command history stream* (=repl_history(device_slot)=) | Per-device writer, synced & searchable across sibling devices (=nodes_fts= / =graph-query=) | *~180–365 days* (user-configurable, like =~/.bash_history=) | Submitted =ReplCommand= code blocks, timestamp, weave context, and concise ok/error outcome—strictly for recall/reuse, /never/ for interpreter state replay. |
+
+* Two-Tier Durability Cadence
+=graph_store= (=seal_chunk_custom= in =graph_store/src/store.rs=) already separates WAL-durable local event appends (=ident.next_seq=) from batched Merkle chunk sealing (=[ident.sealed_seq, ident.next_seq)=). The UI stream uses both tiers directly:
+
+1. *Tier 1 — Local SQLite WAL append (battery-death & crash survival)*:
+   Snapshot into local SQLite whenever any of the following fires:
+   + *Size / time threshold*: *~32 bytes changed* OR *~2–3 seconds* elapsed since the last snapshot, whichever hits first.
+   + *Pre-destructive / boundary triggers* (immediate flush *before* the edit takes effect):
+     - *Edit-direction change* (inserting -> deleting), guaranteeing a newly typed phrase is captured completely before Backspace/Delete can erase it.
+     - *Bulk delete / clear* and *paste*.
+     - Explicit *undo / redo / branch restore*, *weave or focus switch*, *send / eval*, and OS *=onPause= / backgrounding*.
+   + Store full text snapshots per node (CPU cost is negligible at 2–3s / 32B cadence, and disk cost stays small because old UI epochs expire quickly).
+2. *Tier 2 — Batched Merkle chunk seal & P2P push (best-effort device-loss protection)*:
+   + Seal all unsealed UI events into one encrypted chunk every *~15 seconds when dirty*, plus on =onPause= / clean shutdown.
+   + Best-effort by nature: if a device suffers permanent hardware failure while offline (e.g., on a flight), untransmitted local events cannot be recovered remotely.
+
+* Universal 1-D Text Undo-Tree Engine
+A single shared 1-D text undo-tree engine in =subverse_core= (exposed to Desktop =iced= and Android Jetpack Compose over UniFFI) backs *every* text box—chat composers, REPL input, Markdown =DocComposer= fields (title, summary, body), and =ResponseDraft= inputs—keyed by =scope= (e.g., =draft:weave:<id>=, =draft:repl=, =draft:doc:<id>:body=, =draft:response:<id>=).
+
+** Append-Only Data Model (Immutable Timestamps)
+An undo tree is naturally append-only—neither edits nor undo/redo ever mutate existing nodes:
+
+#+begin_src kcats
+  [[type UiUndoNode]
+   [id "u_019..."]
+   [scope "draft:weave:<weave_id>"]
+   [parent_id "u_018..."]
+   [text "meet me at 7pm near the station"]
+   [created_at_ms 1797331200000]
+   [trigger "direction_change"]
+   [sent_ref 🔳]]
+
+  [[type UiUndoCursor]
+   [id "cursor:draft:weave:<weave_id>"]
+   [scope "draft:weave:<weave_id>"]
+   [active_node_id "u_019..."]
+   [moved_at_ms 1797331215000]
+   [preferred_children [["u_018..." "u_019..."]]]]
+#+end_src
+
++ *Immutable =created_at_ms=*: Once written, a =UiUndoNode='s =created_at_ms= is *never overwritten*. Exploring or restoring a state from 10 minutes ago only appends/updates =UiUndoCursor= (recording =moved_at_ms=), avoiding Emacs =undo-tree='s flaw of clobbering original timestamps during navigation.
++ *Branching*: Editing after restoring any earlier node simply appends a new =UiUndoNode= whose =parent_id= is that earlier node; the previous branch remains intact and reachable.
++ *Sent-draft lifecycle*: On send, append a =Sent/Cleared= node (with =sent_ref= pointing to the sent stream item ID) and move =UiUndoCursor= to it so the composer clears cleanly. Browsing the undo tree of already-sent messages is deferred (low priority); raw nodes remain in the DB until the 1–2d rollup expires them.
+
+* Mobile-First Undo-Tree Popup UI
+Every text box exposes a compact trigger (undo long-press / branch icon; keyboard shortcut on Desktop) that opens the same universal *Undo-Tree Popup*:
+
+1. *Collapsed Linear Topology*:
+   Chains of single-child snapshots between key nodes are collapsed into single visual edges. The graph only renders:
+   + *Root* (initial state)
+   + *Branch points* (nodes with >= 2 children)
+   + *Branch tips / leaves*
+   + *Active position marker* (if currently mid-edge)
+   This compresses hundreds of 32-byte snapshots into a compact, readable graph on small phone screens.
+2. *Edge-Bound Linear Scrub Slider with Color + Shape Cues*:
+   + Selecting a node highlights the collapsed linear run between its *parent key node* and the *selected node*, pairing each endpoint with a distinct color + shape badge (e.g., parent = *Blue Circle* on the left end of the slider, selected = *Amber Diamond* on the right end) so users immediately see which segment and direction they are scrubbing.
+   + Dragging the slider scrubs smoothly through every intermediate snapshot along that edge with a live text preview (zero stream writes while scrubbing).
+   + Tapping *Restore* writes a single =UiUndoCursor= update. Typing after restoring an interior snapshot naturally forks a new child off that node, promoting it into a branch point in the collapsed tree on the next open.
+3. *Compact Immutable Timestamps*:
+   + Parent and selected endpoint timestamps anchor the left and right ends of the slider.
+   + The exact immutable =created_at_ms= of the currently scrubbed snapshot floats on the slider thumb pill (e.g., =10:16 · 10m ago=).
+
+* Rollup Policy
+Anchored behind =ui_pointer(device_slot)= (=RollupPointer=, [[file:rollups.org][rollups.org]]) from day 1:
++ *Trigger*: ~7 half-lives (user-configurable; ~7–14 days for a 1–2d =half_life=).
++ *=carry=* (into fresh hot =ui_epoch=): current workspace view state + any currently non-empty drafts and their active/recent undo-tree branches.
++ *=archive=*: empty (long-lived REPL commands live in their own =repl_history= stream).
++ *=drop=*: sent/cleared draft histories, abandoned old branches, and stale view/focus transitions expire with =S_old=.
+
+* Explicitly Deferred (Low Priority)
++ *REPL stack & interpreter environment persistence / undo-tree*: Skipped for v1. Pure functional computations are derivable from command history, while live runtime handles (=Handoff=, =Task=, =Socket=, =Timer=, OS resources) cannot be reliably reconnected across restarts or different devices, and undoing across irreversible side effects (=send=, =StreamIn= appends) is a major UX footgun.
++ *Post-send draft undo-tree UI*: Deferred until real usage demonstrates demand.
