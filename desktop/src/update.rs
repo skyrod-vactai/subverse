@@ -801,9 +801,14 @@ impl SubverseDesktop {
                                     } else {
                                         self.last_error = None;
                                         self.selected_slot = 0;
+                                        let src_label = if is_empty_list_pill(&src_pill) {
+                                            "🔳"
+                                        } else {
+                                            src_pill.type_name.as_str()
+                                        };
                                         self.status_note = Some(format!(
-                                            "Put {} into {} ({})",
-                                            src_pill.type_name, dst_pill.type_name, dst_pill.summary
+                                            "Put {src_label} into {}",
+                                            format_pill_paren_label(&dst_pill)
                                         ));
                                     }
                                     self.refresh_stack_and_suggestions();
@@ -947,6 +952,14 @@ impl SubverseDesktop {
                 self.history_cursor = None;
                 self.refresh_draft_help();
                 return self.focus_editor_task();
+            }
+
+            Message::ChipWordClicked(word) => {
+                if self.editor.text().trim().is_empty() {
+                    self.eval_code(word);
+                } else {
+                    return self.update(Message::InsertWord(word));
+                }
             }
 
             Message::ToggleWordsExpanded => {

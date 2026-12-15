@@ -54,24 +54,24 @@
   [schemas [[spec [🔳 [list list]]]
             [doc "Query builder for loaded NodeType schemas (compose with `graph-query` or `graph-watch`)."]
             [definition [[[t? NodeType]] [[name t?.name] [description t?.description] [stream t?.stream_id]]]]]]
-  [schema [[spec [[[string type-name]] [list list]]]
-           [doc "Query builder inspecting a NodeType schema by name (compose with `graph-query`)."]
-           [definition [[[t? NodeType 1️⃣]] 🎒 [t?]]]]]
-  [responses [[spec [[[sized target]] [list list]]]
+  [schema [[spec [[[[NodeType string] type-or-node]] [list list]]]
+           [doc "Query builder inspecting a NodeType schema by name string or NodeType association (compose with `graph-query`)."]
+           [definition [[string?] 🛡️ [🗑️] [[name] 🔍] ⚖️ ▶️ [[t? NodeType 1️⃣]] 🎒 [t?]]]]]
+  [responses [[spec [[[[association string] target]] [list list]]]
               [doc "Query builder for items responding to target (`responds_to`; compose with `trusted`, `graph-query`, or `graph-watch`)."]
               [definition [[string?] 🛡️ [🗑️]
                            [[id doc_id audio_id stream_id] [or or or] 🤹 •🗑️]
                            ⚖️ ▶️
                            [[s? r? responds_to t?] [t? [[id 1️⃣]]]] 🎒
                            [s?]]]]]
-  [cited-by [[spec [[[sized target]] [list list]]]
+  [cited-by [[spec [[[[association string] target]] [list list]]]
              [doc "Query builder for items citing target (`cites`; compose with `trusted`, `graph-query`, or `graph-watch`)."]
              [definition [[string?] 🛡️ [🗑️]
                           [[id doc_id audio_id stream_id] [or or or] 🤹 •🗑️]
                           ⚖️ ▶️
                           [[s? r? cites t?] [t? [[id 1️⃣]]]] 🎒
                           [s?]]]]]
-  [item-ref [[spec [[[sized target]] [association]]]
+  [item-ref [[spec [[[[association string] target]] [ItemRef]]]
              [doc "Builds a canonical ItemRef association targeting an item or ID string."]
              [definition [[string?] 🛡️
                           [🗑️ [[type ItemRef] [target_id 1️⃣] [target_type "Item"] [title 1️⃣] [excerpt 1️⃣]] 🎒 association]
@@ -83,19 +83,19 @@
                            [[[type ItemRef] [target_id 4️⃣] [target_type 3️⃣] [title 2️⃣] [excerpt 2️⃣] [author_id 1️⃣]] 🎒 association] 🪄
                            [[stream_id] 🔀 assign] [] ↔️]
                           ⚖️ ▶️]]]]
-  [respond-to [[spec [[item [sized target]] [association]]]
+  [respond-to [[spec [[[[association string] payload] [[association string] target]] [association]]]
                [doc "Pure transform attaching a `responds_to` ItemRef referencing target (NoS) onto payload (ToS)."]
                [definition [[item-ref] 🪄
                             [string?] 🛡️
                             [🗑️ [[type Comment] [text 1️⃣] [responds_to 2️⃣]] 🎒 association]
                             [🔀 [responds_to] 🔀 assign]
                             ⚖️ ▶️]]]]
-  [cite [[spec [[[sized target] [sized doc]] [association]]]
+  [cite [[spec [[[[association string] target] [association doc]] [association]]]
          [doc "Pure transform appending a `citations` ItemRef referencing target (ToS) onto doc (NoS)."]
          [definition [item-ref
                       over [[citations] 🔍] [🔳] 🩹 ▶️ [list?] 🛡️ [🗑️] [🗑️ 🔳] ⚖️ ▶️
                       🔀 📮 [citations] 🔀 assign]]]]
-  [stream-cap [[spec [[[item stream]] [association]]]
+  [stream-cap [[spec [[[[pipe Stream StreamMeta SubverseStream string] stream]] [Stream]]]
                [doc "Maps an open Stream pipe or stream ID to a shareable Stream read-descriptor association (stripping private/ephemeral fields)."]
                [definition [stream-info
                             [secret] unassign
@@ -130,7 +130,7 @@
                                               [🔀 [📮] 🪄]
                                               ↔️]
                                              ⏳ ▶️]]] 🎒 association]]]]
-  [backup-status->health [[spec [[[sized status]] [association]]]
+  [backup-status->health [[spec [[[BackupStatus status]] [BackupHealth]]]
                           [doc "Pure weave-safe transform converting a BackupStatus association into a materialized BackupHealth card (with [replace ✅]) by comparing stream_heads against local BackupTarget nodes and live stream-info. Returns [type Skip] for legacy BackupStatus items missing manifest_stream_id (never 🔳, which signals generator EOF)."]
                           [definition [[[[manifest_stream_id] 🔍] [🔳] 🩹 ▶️ [string?] 🛡️ [🗑️ 📏 0 >] [🔳] ⚖️ ▶️] 🛡️ ▶️
                                        [🗑️

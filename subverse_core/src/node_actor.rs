@@ -1168,7 +1168,23 @@ async fn handle_personas_anon(node: Arc<SubverseNode>, _arg: Item) -> Result<Ite
 
 async fn handle_personas_act_as(node: Arc<SubverseNode>, target: Item) -> Result<Item, String> {
     let q = item_as_str(&target)
-        .ok_or_else(|| "personas/act-as requires a persona address or label string.".to_string())?;
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let entries = extract_assoc_entries(&target)?;
+            entries
+                .get("address")
+                .or_else(|| entries.get("root_address"))
+                .or_else(|| entries.get("label"))
+                .or_else(|| entries.get("display_name"))
+                .or_else(|| entries.get("name"))
+                .and_then(item_as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            "personas/act-as requires a persona address/label string or Persona/SubverseIdentity association."
+                .to_string()
+        })?;
     tokio::task::spawn_blocking(move || {
         let info = node.switch_active_persona_internal(&q)?;
         let guard = node.inner.lock().unwrap();

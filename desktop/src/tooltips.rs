@@ -246,7 +246,11 @@ pub(crate) fn build_word_rich_tooltip<'a>(sw: &'a SuggestedWord, dark: bool) -> 
         text(format!("[{}]", sw.module))
             .size(11)
             .font(Font::MONOSPACE)
-            .color(p.text_muted),
+            .color(if sw.is_peer_word {
+                p.peer_accent
+            } else {
+                p.text_muted
+            }),
     ]
     .spacing(8)
     .align_y(Alignment::Center)]
@@ -338,10 +342,17 @@ pub(crate) fn render_word_chip<'a>(
             [5, 10],
         )
     };
-    let btn = button(btn_body)
-        .padding(pad)
-        .style(subtle_button(dark, sw.is_primary || is_inspected, 7.0))
-        .on_press(Message::InsertWord(sw.word.clone()));
+    let btn = if sw.is_peer_word {
+        button(btn_body)
+            .padding(pad)
+            .style(peer_word_button(dark, sw.is_primary || is_inspected, 7.0))
+            .on_press(Message::ChipWordClicked(sw.word.clone()))
+    } else {
+        button(btn_body)
+            .padding(pad)
+            .style(subtle_button(dark, sw.is_primary || is_inspected, 7.0))
+            .on_press(Message::ChipWordClicked(sw.word.clone()))
+    };
     with_rich_tooltip(
         mouse_area(btn).on_right_press(Message::InspectWord(sw.word.clone())),
         build_word_rich_tooltip(sw, dark),

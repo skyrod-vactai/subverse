@@ -348,8 +348,11 @@ fun StackWorkbenchDock(
     onPickImage: () -> Unit = {},
     onAttachFile: () -> Unit = {}
 ) {
+    val dark = isSystemInDarkTheme()
     val accent = MaterialTheme.colorScheme.primary
     val onAccent = MaterialTheme.colorScheme.onPrimary
+    val peerAccent = if (dark) Color(0xFFF59E0B) else Color(0xFFB45309)
+    val onPeerAccent = if (dark) Color(0xFF1C1305) else Color.White
     val canUseInputDock = !isWorkspace && hasLocalInput
     val effectiveKcats = !canUseInputDock || isKcatsMode
 
@@ -659,14 +662,21 @@ fun StackWorkbenchDock(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        TypeIconBadge(typeName = pill.typeName, hue = pill.typeHue)
-                                        Text(
-                                            text = pill.summary,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.width(width = 110.dp)
-                                        )
+                                        if (isEmptyListPill(pill)) {
+                                            Text(
+                                                text = "🔳",
+                                                style = MaterialTheme.typography.labelLarge
+                                            )
+                                        } else {
+                                            TypeIconBadge(typeName = pill.typeName, hue = pill.typeHue)
+                                            Text(
+                                                text = pill.summary,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.width(width = 110.dp)
+                                            )
+                                        }
                                     }
                                 }
 
@@ -782,13 +792,29 @@ fun StackWorkbenchDock(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     suggestedWords.forEach { w ->
-                        if (w.isPrimary) {
+                        if (w.isPrimary || w.isPeerWord) {
+                            val chipContainer = if (w.isPeerWord) {
+                                if (w.isPrimary) peerAccent else peerAccent.copy(alpha = 0.16f)
+                            } else {
+                                accent
+                            }
+                            val chipContent = if (w.isPeerWord) {
+                                if (w.isPrimary) onPeerAccent else peerAccent
+                            } else {
+                                onAccent
+                            }
+                            val chipBorder = if (w.isPeerWord && !w.isPrimary) {
+                                BorderStroke(1.dp, peerAccent)
+                            } else {
+                                null
+                            }
                             Button(
                                 onClick = { onRunWord(w.word) },
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                border = chipBorder,
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = accent,
-                                    contentColor = onAccent
+                                    containerColor = chipContainer,
+                                    contentColor = chipContent
                                 ),
                                 modifier = Modifier.height(32.dp)
                             ) {

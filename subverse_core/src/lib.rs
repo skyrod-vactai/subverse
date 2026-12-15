@@ -22,6 +22,7 @@ mod mesh_watchers;
 mod axioms;
 mod node_actor;
 mod backup;
+mod schema_modules;
 
 #[allow(unused_imports)]
 use keys::*;
@@ -36,6 +37,7 @@ use mesh_watchers::*;
 use axioms::*;
 use node_actor::*;
 use backup::*;
+use schema_modules::*;
 
 #[cfg(test)]
 mod tests;
@@ -128,6 +130,29 @@ const NOTIFY_MODULE_SRC: &str = include_str!("notify.kcats");
 const NOTIFY_CURSOR_CONSUMER: &str = "subverse_notify_v1";
 const NOTIFY_PREFS_KEY: &str = "notify_prefs_v1";
 const NOTIFY_STEP_LIMIT: usize = 100_000;
+
+/// Returns `true` if `dir` contains every active `kcats` stdlib/core module hash blob.
+pub fn has_complete_kcats_stdlib_cache(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    use base64ct::{Base64UrlUnpadded, Encoding};
+    kcats::stdlib_hashes::get_module_names().keys().all(|hash| {
+        let mut buf = [0u8; 64];
+        Base64UrlUnpadded::encode(hash, &mut buf)
+            .ok()
+            .is_some_and(|name| dir.join(name).is_file())
+    })
+}
+
+/// Picks the first candidate directory containing all compiled `kcats` stdlib blobs,
+/// falling back to the first existing directory if none is complete.
+pub fn resolve_preferred_kcats_cache_dir(candidates: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(complete) = candidates.iter().find(|p| has_complete_kcats_stdlib_cache(p)) {
+        return Some(complete.clone());
+    }
+    candidates.iter().find(|p| p.exists()).cloned()
+}
 
 const SUBVERSE_MODULE_SRC: &str = include_str!("subverse.kcats");
 const SUBVERSE_REPL_MODULE_SRC: &str = include_str!("subverse_repl.kcats");
@@ -235,7 +260,7 @@ fn is_global_vault_role(role: &str) -> bool {
     matches!(role, "weaves" | "settings" | "personas" | "backup_manifest")
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct PersonaBadgeInfo {
     pub root_address: String,
     pub display_name: String,
@@ -243,7 +268,7 @@ pub struct PersonaBadgeInfo {
     pub is_anonymous: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct PersonaInfo {
     pub index: u32,
     pub root_address: String,
@@ -254,14 +279,14 @@ pub struct PersonaInfo {
     pub root_published: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum IntroIdentityChoice {
     Existing { root_address: String },
     FreshAnonymous,
     NewNamed { display_name: String, avatar_glyph: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct WeavePersonaStatus {
     pub weave_id: String,
     pub owner: Option<PersonaBadgeInfo>,
@@ -436,6 +461,8 @@ struct WeaveInstance {
     seen_msg_ids: HashSet<String>,
     program_item: Option<Item>,
     program_source: Option<String>,
+    inline_module: Option<Item>,
+    declared_schemas: Vec<String>,
     items: Vec<WeaveRecord>,
     local_input_pipe: Option<Handoff<Item>>,
     local_input_rx: Option<flume::Receiver<Item>>,
@@ -606,8 +633,10 @@ struct SessionInner {
     active_foreground_weave: Option<String>,
     total_notifications_emitted: u64,
     subverse_module_ns: Option<Vec<u8>>,
+    subverse_repl_ns: Option<Vec<u8>>,
     extra_module_ns: Vec<Namespace>,
     extra_modules: Vec<(String, Vec<(&'static str, &'static Builtin)>)>,
+    schema_registry: Arc<SchemaModuleRegistry>,
     mru_words: Vec<String>,
     self_ref: Option<Weak<SubverseNode>>,
     node_cap_assoc: Option<Item>,

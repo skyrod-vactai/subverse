@@ -265,6 +265,31 @@ pub(crate) fn backup_decay_score(tier: &str, half_life_secs: i64, updated_at_ms:
 }
 
 /// Queries available free disk space in bytes on the filesystem containing `db_path`.
+#[cfg(unix)]
+pub(crate) fn available_disk_bytes(db_path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let c_path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    (stat.f_bavail as u64).checked_mul(block_size)
+}
+
+/// Queries available free disk space in bytes on the filesystem containing `db_path`.
+#[cfg(not(unix))]
 pub(crate) fn available_disk_bytes(db_path: &Path) -> Option<u64> {
     let dir = db_path
         .parent()

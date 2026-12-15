@@ -240,19 +240,19 @@ fn resolve_cache_dir(cli_dir: Option<PathBuf>) -> PathBuf {
             return p;
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let std_path = PathBuf::from(home).join(".local/share/kcats/cache");
-        if std_path.exists() {
-            return std_path;
-        }
-    }
+    let repo_fallback = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../android/app/src/main/assets/cache");
+    let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(proj) = ProjectDirs::from("org", "skyrod", "kcats") {
-        let candidate = proj.data_dir().join("cache");
-        if candidate.exists() {
-            return candidate;
-        }
+        candidates.push(proj.data_dir().join("cache"));
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../android/app/src/main/assets/cache")
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/share/kcats/cache"));
+    }
+    candidates.push(PathBuf::from("/home/jweiss/.local/share/kcats/cache"));
+    candidates.push(PathBuf::from("/home/v/.local/share/kcats/cache"));
+    candidates.push(repo_fallback.clone());
+    subverse_core::resolve_preferred_kcats_cache_dir(&candidates).unwrap_or(repo_fallback)
 }
 
 fn resolve_device_name(cli_name: Option<String>) -> String {

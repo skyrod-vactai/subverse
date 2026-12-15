@@ -11,7 +11,22 @@
 
 1500 sleep
 
-[[address "<YOUR_ADMIN_ROOT>"] [name "Admin"] [intro_policy "auto"]] association follow 🗑️
+[[type SubverseIdentity] [address "<YOUR_ADMIN_ROOT>"] [name "Admin"] [intro_policy "auto"]] association follow 🗑️
+
+[[role "public"]] stream
+[[type KcatsModule]
+ [id "module_backup_service_v1"]
+ [name "Backup Service"]
+ [code [[quota-policy [[spec [🔳 [association]]]
+                      [doc "Shows this Backup Service's storage policy (5% free disk, half-life decay eviction, blind encrypted chunks)."]
+                      [definition [[[type BackupQuotaPolicy] [quota_free_pct 5.0] [eviction "half-life-decay"] [blind_encrypted ✅]] association]]]]]]
+ [suggest [[stack] 🔍
+           [[[empty?] [🗑️ [[backup-offer 100] [quota-policy 85] [backup-health 75]]]]
+            [[first [schema_type] 🔍 "BackupOffer" =] [🗑️ [[send 115]]]]
+            [[first [schema_type] 🔍 "BackupStatus" =] [🗑️ [[backup-status->health 95]]]]
+            [[✅] [🗑️ 🔳]]]
+           decide]]]
+association 📮 🗑️
 
 "BACKUP_SERVICE_READY" print
 

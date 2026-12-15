@@ -3707,6 +3707,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "kcats",
+ "libc",
  "once_cell",
  "pulldown-cmark",
  "serde",

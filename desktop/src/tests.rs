@@ -688,6 +688,28 @@
             // `draft_before_cursor` handles multi-byte emoji safely
             assert_eq!(draft_before_cursor(&app.editor), "dictionary 🔍 ");
 
+            // `ChipWordClicked` inserts into draft when editor has text, and executes immediately when empty
+            let _ = app.update(Message::ClearEditor);
+            let _ = app.update(Message::ChipWordClicked("photos".to_string()));
+            assert!(
+                app.editor.text().trim().is_empty(),
+                "ChipWordClicked with empty editor should execute instead of inserting into draft"
+            );
+            assert_eq!(
+                app.stack.len(),
+                2,
+                "ChipWordClicked(\"photos\") on empty editor must push constraints + returns onto stack"
+            );
+            let _ = app.update(Message::RunWord("🗑️ 🗑️".to_string()));
+            let _ = app.update(Message::LoadEditorText("1 ".to_string()));
+            app.editor.perform(text_editor::Action::Move(
+                text_editor::Motion::DocumentEnd,
+            ));
+            let _ = app.update(Message::ChipWordClicked("inc".to_string()));
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "1 inc ");
+            assert!(app.stack.is_empty());
+            let _ = app.update(Message::ClearEditor);
+
             // Balanced `[` / `]` / `Backspace` outside strings
             let _ = app.update(Message::ClearEditor);
             let _ = app.update(Message::EditorOpenBracket);
@@ -2018,6 +2040,153 @@
             let _ = app.update(Message::Onboarding(OnboardingAction::CompleteProfile));
             assert!(!app.onboarding.profile_modal_open);
             assert_eq!(app.identity.bio, "Updated Bio");
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn resolved_kcats_cache_dir_contains_complete_stdlib() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let dir = crate::platform::resolve_kcats_cache_dir();
+        assert!(
+            subverse_core::has_complete_kcats_stdlib_cache(&dir),
+            "expected complete kcats stdlib cache at {}",
+            dir.display()
+        );
+    }
+
+    #[test]
+    fn empty_list_ui_helpers_and_render_smoke() {
+        assert!(is_empty_list_summary("List", "0 items"));
+        assert!(is_empty_list_summary("List", "0 items (🔳)"));
+        assert!(!is_empty_list_summary("List", "1 item"));
+        assert!(!is_empty_list_summary("Set", "0 items"));
+        assert!(!is_empty_list_summary("Text", "\"0 items\""));
+
+        let mk_pill = |type_name: &str, summary: &str| StackPill {
+            index: 0,
+            type_name: type_name.to_string(),
+            type_hue: 0,
+            summary: summary.to_string(),
+            is_container: true,
+            is_append_only: false,
+            can_send_to_weave: true,
+        };
+        let empty_pill = mk_pill("List", "0 items");
+        assert!(is_empty_list_pill(&empty_pill));
+        assert_eq!(pill_summary_label(&empty_pill), "🔳");
+        assert_eq!(format_pill_colon_label(&empty_pill), "🔳");
+        assert_eq!(format_pill_paren_label(&empty_pill), "🔳");
+
+        let nonempty_list_pill = mk_pill("List", "2 items");
+        assert!(!is_empty_list_pill(&nonempty_list_pill));
+        assert_eq!(pill_summary_label(&nonempty_list_pill), "2 items");
+        assert_eq!(format_pill_colon_label(&nonempty_list_pill), "List: 2 items");
+        assert_eq!(
+            format_pill_paren_label(&nonempty_list_pill),
+            "List (2 items)"
+        );
+
+        let empty_set_pill = mk_pill("Set", "0 items");
+        assert!(!is_empty_list_pill(&empty_set_pill));
+        assert_eq!(pill_summary_label(&empty_set_pill), "0 items");
+        assert_eq!(format_pill_colon_label(&empty_set_pill), "Set: 0 items");
+
+        let mk_node = |kind: UiKind| subverse_core::UiNode {
+            id: 0,
+            kind,
+            item_handle: None,
+            item_id: None,
+            responds_to: None,
+            response_count: 0,
+            cited_by_count: 0,
+            on_stack: false,
+            sealed_in_tos_stream: false,
+        };
+
+        assert_eq!(
+            scalar_preview(&mk_node(UiKind::DrilldownRef {
+                type_name: "List".to_string(),
+                type_hue: 0,
+                summary: "0 items".to_string(),
+                drill_kcats: None,
+            })),
+            Some("🔳".to_string())
+        );
+        assert_eq!(
+            scalar_preview(&mk_node(UiKind::DrilldownRef {
+                type_name: "List".to_string(),
+                type_hue: 0,
+                summary: "0 items (🔳)".to_string(),
+                drill_kcats: None,
+            })),
+            Some("🔳".to_string())
+        );
+        assert_eq!(
+            scalar_preview(&mk_node(UiKind::DrilldownRef {
+                type_name: "List".to_string(),
+                type_hue: 0,
+                summary: "2 items".to_string(),
+                drill_kcats: None,
+            })),
+            None
+        );
+        assert_eq!(
+            scalar_preview(&mk_node(UiKind::CollectionView {
+                default_mode: CollectionMode::List,
+                supports_table: false,
+                table_columns: Vec::new(),
+                items: Vec::new(),
+                is_set: false,
+                truncated_count: 0,
+            })),
+            Some("🔳".to_string())
+        );
+        assert_eq!(
+            scalar_preview(&mk_node(UiKind::CollectionView {
+                default_mode: CollectionMode::List,
+                supports_table: false,
+                table_columns: Vec::new(),
+                items: vec![1],
+                is_set: false,
+                truncated_count: 0,
+            })),
+            None
+        );
+        assert_eq!(
+            scalar_preview(&mk_node(UiKind::CollectionView {
+                default_mode: CollectionMode::List,
+                supports_table: false,
+                table_columns: Vec::new(),
+                items: Vec::new(),
+                is_set: true,
+                truncated_count: 0,
+            })),
+            None
+        );
+
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_empty_list_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+            let _ = app.update(Message::RunWord("🔳".to_string()));
+            let _ = app.update(Message::RunWord("[[a []] [b 🔳] [c [1 2]]]".to_string()));
+            assert_eq!(app.stack.len(), 2);
+            assert!(is_empty_list_pill(&app.stack[1]));
+
+            let _ = app.update(Message::StackPillPressed(0));
+            let _ = app.view();
+
+            let _ = app.update(Message::StackPillPressed(1));
+            let _ = app.view();
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

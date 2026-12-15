@@ -3,23 +3,28 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: sync_android.sh [OPTION]
+Usage: sync_android.sh [OPTION...]
 
 Sync Rust core (libsubverse_core.so), Kotlin UniFFI bindings, kcats stdlib cache,
-and graph_node JSON schemas into android/app.
+and graph_node JSON schemas into android/app, then assemble app-debug.apk.
 
 Options:
-  (default)             Build arm64-v8a only (physical ARM64 phones, e.g. Pixel 10 XL)
+  (default)             Build arm64-v8a only and assemble app-debug.apk
   -e, --emulator        Build both arm64-v8a and x86_64 (phone + emulator)
       --all-abis        Alias for --emulator
       --emulator-only   Build x86_64 only (Android emulator)
       --x86_64-only     Alias for --emulator-only
+  -i, --install         Assemble and install app-debug.apk via './gradlew :app:installDebug'
+      --no-apk          Sync jniLibs, bindings, cache, and schemas only (skip Gradle APK build)
+      --sync-only       Alias for --no-apk
   -h, --help            Show this help message
 EOF
 }
 
 BUILD_ARM64=1
 BUILD_X86_64=0
+BUILD_APK=1
+INSTALL_APK=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -30,6 +35,14 @@ while [ "$#" -gt 0 ]; do
     --emulator-only|--x86_64-only)
       BUILD_ARM64=0
       BUILD_X86_64=1
+      ;;
+    -i|--install)
+      BUILD_APK=1
+      INSTALL_APK=1
+      ;;
+    --no-apk|--sync-only)
+      BUILD_APK=0
+      INSTALL_APK=0
       ;;
     -h|--help)
       usage
@@ -43,6 +56,12 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+
+if [ "${BUILD_APK}" -eq 1 ] || [ "${INSTALL_APK}" -eq 1 ]; then
+  TOTAL_STEPS=6
+else
+  TOTAL_STEPS=5
+fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CORE_DIR="${REPO_ROOT}/subverse_core"
@@ -78,7 +97,7 @@ if [ "${BUILD_X86_64}" -eq 1 ]; then
   TARGETS_DESC+=("x86_64")
 fi
 
-echo "==> [1/5] Cross-compiling libsubverse_core.so for Android (${TARGETS_DESC[*]})..."
+echo "==> [1/${TOTAL_STEPS}] Cross-compiling libsubverse_core.so for Android (${TARGETS_DESC[*]})..."
 cd "${CORE_DIR}"
 if [ "${BUILD_ARM64}" -eq 1 ]; then
   cargo build --release --lib --target aarch64-linux-android
@@ -93,7 +112,7 @@ else
   BINDGEN_LIB="${CORE_DIR}/target/x86_64-linux-android/release/libsubverse_core.so"
 fi
 
-echo "==> [2/5] Generating Kotlin UniFFI bindings..."
+echo "==> [2/${TOTAL_STEPS}] Generating Kotlin UniFFI bindings..."
 if [ ! -x "${BINDGEN_BIN}" ]; then
   cargo build --release --manifest-path "${BINDGEN_DIR}/Cargo.toml"
 else
@@ -108,7 +127,7 @@ fi
   --out-dir "${ANDROID_APP_DIR}/src/main/java" \
   --no-format
 
-echo "==> [3/5] Installing & stripping Android native libraries in jniLibs..."
+echo "==> [3/${TOTAL_STEPS}] Installing & stripping Android native libraries in jniLibs..."
 rm -rf "${ANDROID_APP_DIR}/src/main/jniLibs/arm64-v8a" \
        "${ANDROID_APP_DIR}/src/main/jniLibs/x86_64"
 if [ "${BUILD_ARM64}" -eq 1 ]; then
@@ -124,7 +143,7 @@ if [ "${BUILD_X86_64}" -eq 1 ]; then
   "${STRIP}" --strip-unneeded "${ANDROID_APP_DIR}/src/main/jniLibs/x86_64/libsubverse_core.so"
 fi
 
-echo "==> [4/5] Syncing kcats stdlib blob cache into Android assets..."
+echo "==> [4/${TOTAL_STEPS}] Syncing kcats stdlib blob cache into Android assets..."
 CACHE_SRC="${HOME}/.local/share/kcats/cache"
 ASSETS_CACHE_DIR="${ANDROID_APP_DIR}/src/main/assets/cache"
 rm -rf "${ASSETS_CACHE_DIR}"
@@ -133,11 +152,22 @@ find "${CACHE_SRC}" -maxdepth 1 \( -type f -o -type l \) ! -name '.*' -exec cp -
 (cd "${ASSETS_CACHE_DIR}" && LC_ALL=C find . -maxdepth 1 -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}') \
   > "${ANDROID_APP_DIR}/src/main/assets/cache_stamp.txt"
 
-echo "==> [5/5] Syncing core graph_node JSON schemas into Android assets..."
+echo "==> [5/${TOTAL_STEPS}] Syncing core graph_node JSON schemas into Android assets..."
 SCHEMAS_SRC="${SCHEMAS_SRC:-/home/jweiss/workspace/graph_node/schemas}"
 ASSETS_SCHEMAS_DIR="${ANDROID_APP_DIR}/src/main/assets/schemas"
 rm -rf "${ASSETS_SCHEMAS_DIR}"
 mkdir -p "${ASSETS_SCHEMAS_DIR}"
 cp -f "${SCHEMAS_SRC}"/*.json "${ASSETS_SCHEMAS_DIR}/"
 
-echo "==> Done! Kotlin bindings, native libs (${TARGETS_DESC[*]}), stdlib cache, and schemas synced to ${ANDROID_APP_DIR}."
+APK_PATH="${ANDROID_APP_DIR}/build/outputs/apk/debug/app-debug.apk"
+if [ "${INSTALL_APK}" -eq 1 ]; then
+  echo "==> [6/${TOTAL_STEPS}] Assembling and installing Android debug APK (:app:installDebug)..."
+  (cd "${REPO_ROOT}/android" && ./gradlew :app:installDebug </dev/null)
+  echo "==> Done! Synced ${ANDROID_APP_DIR} (${TARGETS_DESC[*]}) and installed ${APK_PATH}."
+elif [ "${BUILD_APK}" -eq 1 ]; then
+  echo "==> [6/${TOTAL_STEPS}] Assembling Android debug APK (:app:assembleDebug)..."
+  (cd "${REPO_ROOT}/android" && ./gradlew :app:assembleDebug </dev/null)
+  echo "==> Done! Synced ${ANDROID_APP_DIR} (${TARGETS_DESC[*]}) and built ${APK_PATH}."
+else
+  echo "==> Done! Kotlin bindings, native libs (${TARGETS_DESC[*]}), stdlib cache, and schemas synced to ${ANDROID_APP_DIR} (--no-apk: skipped Gradle APK build)."
+fi

@@ -543,24 +543,29 @@ pub(crate) fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot:
                 ref mut notify_dict,
                 ref mut weave_dict,
                 ref mut subverse_module_ns,
+                ref mut subverse_repl_ns,
                 ref mut extra_module_ns,
                 ref extra_modules,
+                ref schema_registry,
                 ..
             } = *guard;
 
-            let (new_env, new_subverse_ns, new_extra_ns) = install_subverse_module(
+            let (mut new_env, new_subverse_ns, new_repl_ns, new_extra_ns) = install_subverse_module(
                 env.clone(),
                 peer_assoc,
                 &active_keys_now,
                 role_caps,
                 subverse_module_ns.as_deref(),
+                subverse_repl_ns.as_deref(),
                 extra_module_ns,
                 extra_modules,
             );
+            new_env.dictionary.type_oracle = Some(schema_registry.clone());
             *notify_dict = build_notify_dictionary(&new_env, &new_extra_ns);
             *weave_dict = build_weave_dictionary(&new_env, &new_extra_ns);
             *env = new_env;
             *subverse_module_ns = new_subverse_ns;
+            *subverse_repl_ns = new_repl_ns;
             *extra_module_ns = new_extra_ns;
 
             let mut touched_wids = Vec::new();
@@ -964,6 +969,16 @@ pub(crate) fn spawn_public_profile_slot_watcher(
         else {
             return;
         };
+        sync_capability_with_retry(
+            &peer_assoc,
+            &db_path,
+            stream_id.clone(),
+            peer_root_bytes,
+            Some(peer_root_bytes),
+            None,
+            true,
+        )
+        .await;
         while let Ok(ev_item) = stream_out.receiver.recv_async().await {
             let Some(node_live) = weak_node.upgrade() else {
                 return;
@@ -1352,9 +1367,114 @@ pub(crate) async fn poll_peer_dm_slots_async(node: &Arc<SubverseNode>) {
     }
 }
 
-/// Background commit-bus watcher that indexes embedded stream keys from newly ingested nodes
-/// (O(1) deduplicated by `stream_keyring`, persona-isolated to the source stream's owner(s))
-/// and promotes any waiting `opaque_chunks` via `unlock_stream`. Never auto-follows streams.
+async fn process_commit_scan(
+    weak: &Weak<SubverseNode>,
+    db_path: &Path,
+    tracker: &mut SubstreamTrackerState,
+    extra_touched: Vec<String>,
+) {
+    let mut scan = scan_commits_for_keys_and_substreams(db_path, tracker);
+    for sid in extra_touched {
+        scan.populated_sids.insert(sid);
+    }
+    let Some(node_live) = weak.upgrade() else {
+        return;
+    };
+    let peer_assoc = node_live.inner.lock().unwrap().peer_assoc.clone();
+    for (_sid, spec) in scan.follow_specs {
+        let _ = kcats_p2p::stream_follow(peer_assoc.clone(), spec)
+            .into_future()
+            .await;
+    }
+
+    if scan.populated_sids.is_empty() {
+        return;
+    }
+
+    // Expand populated streams transitively up parent_sids (bounded BFS).
+    let mut affected: HashSet<String> = HashSet::new();
+    let mut queue: std::collections::VecDeque<String> = scan.populated_sids.into_iter().collect();
+    while let Some(sid) = queue.pop_front() {
+        if !affected.insert(sid.clone()) {
+            continue;
+        }
+        if let Some(parents) = tracker.parent_sids.get(&sid) {
+            for p in parents {
+                if !affected.contains(p) {
+                    queue.push_back(p.clone());
+                }
+            }
+        }
+    }
+
+    // Also check if any newly populated stream contains `KcatsModule` or `NodeType` definitions
+    // so counterparty/schema weaves refresh their word suggestions immediately.
+    let mut module_asserters: HashSet<String> = HashSet::new();
+    let mut module_or_schema_streams: HashSet<String> = HashSet::new();
+    if let Ok(shared) = kcats_db::open_shared_store(db_path) {
+        if let Ok(store) = shared.lock() {
+            if let Ok(mut stmt) = store.connection().prepare(
+                "SELECT DISTINCT _stream_id, _asserter FROM current_nodes WHERE type IN ('KcatsModule', 'NodeType')",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                    for (sid, asserter) in rows.flatten() {
+                        if affected.contains(&sid) {
+                            module_or_schema_streams.insert(sid);
+                            if !asserter.is_empty() {
+                                module_asserters.insert(asserter);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (affected_weaves, stack_affected, stack_depth) = {
+        let mut g = node_live.inner.lock().unwrap();
+        if !module_or_schema_streams.is_empty() {
+            g.schema_registry.refresh_if_needed();
+        }
+        let mut wids = Vec::new();
+        for (wid, w) in g.weaves.iter_mut() {
+            let matches_module = w
+                .peer_root
+                .as_ref()
+                .is_some_and(|pr| module_asserters.contains(pr))
+                || w.declared_schemas
+                    .iter()
+                    .any(|s| module_or_schema_streams.contains(s) || affected.contains(s));
+            let matches_weave = w.input_caps.iter().any(|c| affected.contains(&c.stream_id))
+                || w.items
+                    .iter()
+                    .any(|r| item_references_any_stream(&r.item, &affected))
+                || matches_module;
+            if matches_weave {
+                if let Some(last) = w.items.last() {
+                    let prev = preview_summary_for_item(db_path, &last.item);
+                    w.preview_update(&prev);
+                }
+                wids.push(wid.clone());
+            }
+        }
+        let stack_hit = stack_to_vec(&g.env)
+            .iter()
+            .any(|it| item_references_any_stream(it, &affected));
+        let depth = g.env.stack.len() as u32;
+        (wids, stack_hit, depth)
+    };
+    let any_weave = !affected_weaves.is_empty();
+    for wid in affected_weaves {
+        node_live.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+    }
+    if any_weave || stack_affected {
+        node_live.host.on_event(NodeEvent::StackChanged { depth: stack_depth });
+    }
+}
+
+/// Background commit-bus watcher that scans newly committed nodes globally for embedded substream
+/// references and stream keys, reconciles inline / `stream_keyring` / blind `opaque_chunks` states,
+/// auto-follows unseen substreams with cycle & depth guards, and refreshes affected weaves/stack UI.
 pub(crate) fn spawn_key_indexer_watcher(node: &Arc<SubverseNode>) {
     const KEY: &str = "__key_indexer__";
     {
@@ -1368,18 +1488,27 @@ pub(crate) fn spawn_key_indexer_watcher(node: &Arc<SubverseNode>) {
     let join = TOKIO_RT.spawn(async move {
         // Subscribe BEFORE initial catch-up so no commits in between can be missed.
         let mut commit_rx = kcats_db::subscribe_db_commits(&db_path);
-        let (mut last_rowid, _) = index_stream_keys_from_commits_since(&db_path, 0);
+        let mut tracker = SubstreamTrackerState::default();
+        process_commit_scan(&weak, &db_path, &mut tracker, Vec::new()).await;
         loop {
             match commit_rx.recv().await {
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                Ok(notice) => {
                     if weak.upgrade().is_none() {
                         return;
                     }
+                    let mut touched: Vec<String> = notice.touched_streams;
                     // Coalesce rapid bursts of commits into a single scan.
+                    while let Ok(more) = commit_rx.try_recv() {
+                        touched.extend(more.touched_streams);
+                    }
+                    process_commit_scan(&weak, &db_path, &mut tracker, touched).await;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if weak.upgrade().is_none() {
+                        return;
+                    }
                     while commit_rx.try_recv().is_ok() {}
-                    let (next_rowid, _) =
-                        index_stream_keys_from_commits_since(&db_path, last_rowid);
-                    last_rowid = next_rowid;
+                    process_commit_scan(&weak, &db_path, &mut tracker, Vec::new()).await;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             }
@@ -2120,8 +2249,11 @@ pub(crate) fn spawn_public_profile_watcher(node: &Arc<SubverseNode>, peer_root: 
             .map(|c| c.known_device_slots.clone())
             .unwrap_or_default()
     };
-    for slot in &known_slots {
-        spawn_public_profile_slot_watcher(node, clean_root, peer_root_bytes, slot);
+    let from_seq = read_stream_with_frontier(&node.db_path, clean_root).1;
+    if from_seq > 0 {
+        for slot in &known_slots {
+            spawn_public_profile_slot_watcher(node, clean_root, peer_root_bytes, slot);
+        }
     }
 
     let already_root_watched = node
@@ -2134,7 +2266,6 @@ pub(crate) fn spawn_public_profile_watcher(node: &Arc<SubverseNode>, peer_root: 
         return;
     }
 
-    let from_seq = read_stream_with_frontier(&node.db_path, clean_root).1;
     let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
     let weak_node = Arc::downgrade(node);
     let root_str = clean_root.to_string();
@@ -2142,28 +2273,8 @@ pub(crate) fn spawn_public_profile_watcher(node: &Arc<SubverseNode>, peer_root: 
     let db_path = node.db_path.clone();
 
     let join = TOKIO_RT.spawn(async move {
-        // Also check DHT `subverse-profile-slots-v1` immediately so contact device profile edits sync ASAP.
-        let dht_slots = dht_get_bytes_async(&peer_assoc, &profile_slots_dht_key(&peer_root_bytes))
-            .await
-            .and_then(|b| serde_json::from_slice::<DhtSlotListV1>(&b).ok())
-            .map(|p| sanitize_slot_list(p.slots))
-            .unwrap_or_default();
-        if !dht_slots.is_empty() {
-            if let Some(nl) = weak_node.upgrade() {
-                {
-                    let mut g = nl.inner.lock().unwrap();
-                    if let Some(c) = g.contacts.get_mut(&root_str) {
-                        let mut combined = c.known_device_slots.clone();
-                        combined.extend(dht_slots.iter().cloned());
-                        c.known_device_slots = sanitize_slot_list(combined);
-                    }
-                }
-                for slot in &dht_slots {
-                    spawn_public_profile_slot_watcher(&nl, &root_str, peer_root_bytes, slot);
-                }
-            }
-        }
-
+        // Follow & sync `root_str` FIRST so its `DelegatedKey` edge is committed in `GraphStore`
+        // before verifying 1-hop delegated `profile(slot)` stream heads!
         let spec = assoc::Association::derive_iter([
             (fit!("id"), root_str.clone().fit()),
             (fit!("script-hash"), peer_root_bytes.to_vec().fit()),
@@ -2185,6 +2296,44 @@ pub(crate) fn spawn_public_profile_watcher(node: &Arc<SubverseNode>, peer_root: 
         else {
             return;
         };
+        let root_sync_spec = assoc::Association::derive_iter([
+            (fit!("id"), root_str.clone().fit()),
+            (fit!("script-hash"), peer_root_bytes.to_vec().fit()),
+            (fit!("root-id"), peer_root_bytes.to_vec().fit()),
+            (fit!("kind"), fit!("root")),
+            (fit!("encrypted"), false.fit()),
+            (fit!("share"), true.fit()),
+            (fit!("timeout-ms"), Item::Int(4000)),
+        ])
+        .fit();
+        sync_stream_spec_with_retry(&peer_assoc, &db_path, &root_str, root_sync_spec, true).await;
+
+        // Now that `root_str` is synced, spawn slot watchers for `known_slots` and DHT `subverse-profile-slots-v1`.
+        if let Some(nl) = weak_node.upgrade() {
+            for slot in &known_slots {
+                spawn_public_profile_slot_watcher(&nl, &root_str, peer_root_bytes, slot);
+            }
+        }
+        let dht_slots = dht_get_bytes_async(&peer_assoc, &profile_slots_dht_key(&peer_root_bytes))
+            .await
+            .and_then(|b| serde_json::from_slice::<DhtSlotListV1>(&b).ok())
+            .map(|p| sanitize_slot_list(p.slots))
+            .unwrap_or_default();
+        if !dht_slots.is_empty() {
+            if let Some(nl) = weak_node.upgrade() {
+                {
+                    let mut g = nl.inner.lock().unwrap();
+                    if let Some(c) = g.contacts.get_mut(&root_str) {
+                        let mut combined = c.known_device_slots.clone();
+                        combined.extend(dht_slots.iter().cloned());
+                        c.known_device_slots = sanitize_slot_list(combined);
+                    }
+                }
+                for slot in &dht_slots {
+                    spawn_public_profile_slot_watcher(&nl, &root_str, peer_root_bytes, slot);
+                }
+            }
+        }
         while let Ok(ev_item) = stream_out.receiver.recv_async().await {
             let Some(node_live) = weak_node.upgrade() else {
                 return;

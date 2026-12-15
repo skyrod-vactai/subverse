@@ -7,8 +7,8 @@ use iced::font::{Style as FontStyle, Weight as FontWeight};
 use iced::mouse;
 use iced::widget::text::LineHeight;
 use iced::widget::{
-    button, canvas, column, container, horizontal_rule, horizontal_space, image, rich_text, row,
-    scrollable, span, Canvas,
+    button, canvas, column, container, horizontal_rule, horizontal_space, image, mouse_area,
+    rich_text, row, scrollable, span, Canvas,
 };
 use iced::{Alignment, Color, ContentFit, Element, Font, Length, Padding, Point, Rectangle, Size};
 use std::borrow::Cow;
@@ -16,7 +16,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock};
 use subverse_core::{
-    CollectionMode, MdAnchor, MdBlock, MdLink, MdSpan, UiItemRef, UiKind, UiNode, UiTree,
+    CollectionMode, MdAnchor, MdBlock, MdLink, MdSpan, StackPill, UiItemRef, UiKind, UiNode,
+    UiTree,
 };
 
 #[derive(Clone)]
@@ -1642,12 +1643,19 @@ fn render_ui_node<'a>(
 
                 let val_el = render_ui_node(tree, val_node, ctx, false, false);
                 let is_compact_val = matches!(
-                    val_node.kind,
+                    &val_node.kind,
                     UiKind::DrilldownRef { .. }
                         | UiKind::Text { .. }
                         | UiKind::Number { .. }
                         | UiKind::Bool { .. }
                         | UiKind::BytesView { .. }
+                ) || matches!(
+                    &val_node.kind,
+                    UiKind::CollectionView {
+                        items,
+                        is_set: false,
+                        ..
+                    } if items.is_empty()
                 );
                 let val_col: Element<'a, UiAction> = if let Some(ref hint) = r.preview_hint {
                     if is_compact_val {
@@ -1700,6 +1708,19 @@ fn render_ui_node<'a>(
             summary,
             drill_kcats,
         } => {
+            let tip = match drill_kcats {
+                Some(expr) => format!("Push onto stack: {expr}"),
+                None => "Push onto stack".to_string(),
+            };
+            if is_empty_list_summary(type_name, summary) {
+                let trigger = mouse_area(text("🔳").size(14).font(EMOJI_FONT))
+                    .on_press(UiAction::DrillDown {
+                        kcats_expr: drill_kcats.clone(),
+                        item_handle: node.item_handle.clone(),
+                    })
+                    .interaction(mouse::Interaction::Pointer);
+                return with_tooltip(trigger, tip, dark);
+            }
             let tag_color = hue_to_color(*type_hue, dark);
             let pill = button(
                 row![
@@ -1720,10 +1741,6 @@ fn render_ui_node<'a>(
                 item_handle: node.item_handle.clone(),
             });
 
-            let tip = match drill_kcats {
-                Some(expr) => format!("Push onto stack: {expr}"),
-                None => "Push onto stack".to_string(),
-            };
             with_tooltip(pill, tip, dark)
         }
 
@@ -1873,16 +1890,16 @@ fn render_ui_node<'a>(
                 }
                 _ => {
                     if items.is_empty() {
-                        outer = outer.push(
-                            text(if *is_set {
-                                "Empty set"
-                            } else {
-                                "Empty list 🔳"
-                            })
-                            .size(13)
-                            .font(Font::MONOSPACE)
-                            .color(p.text_muted),
-                        );
+                        let empty_el: Element<'a, UiAction> = if *is_set {
+                            text("Empty set")
+                                .size(13)
+                                .font(Font::MONOSPACE)
+                                .color(p.text_muted)
+                                .into()
+                        } else {
+                            text("🔳").size(14).font(EMOJI_FONT).into()
+                        };
+                        outer = outer.push(empty_el);
                     } else {
                         let mut list_col = column![].spacing(6);
                         for (idx, child_id) in items.iter().enumerate() {
@@ -2688,7 +2705,39 @@ fn metric_or_media_node(idx_opt: Option<u32>, tree: &UiTree) -> Option<&UiNode> 
     tree.nodes.get(idx)
 }
 
-fn scalar_preview(node: &UiNode) -> Option<String> {
+pub(crate) fn is_empty_list_summary(type_name: &str, summary: &str) -> bool {
+    type_name == "List" && matches!(summary, "0 items" | "0 items (🔳)")
+}
+
+pub(crate) fn is_empty_list_pill(pill: &StackPill) -> bool {
+    is_empty_list_summary(&pill.type_name, &pill.summary)
+}
+
+pub(crate) fn pill_summary_label(pill: &StackPill) -> &str {
+    if is_empty_list_pill(pill) {
+        "🔳"
+    } else {
+        pill.summary.as_str()
+    }
+}
+
+pub(crate) fn format_pill_colon_label(pill: &StackPill) -> String {
+    if is_empty_list_pill(pill) {
+        "🔳".to_string()
+    } else {
+        format!("{}: {}", pill.type_name, pill.summary)
+    }
+}
+
+pub(crate) fn format_pill_paren_label(pill: &StackPill) -> String {
+    if is_empty_list_pill(pill) {
+        "🔳".to_string()
+    } else {
+        format!("{} ({})", pill.type_name, pill.summary)
+    }
+}
+
+pub(crate) fn scalar_preview(node: &UiNode) -> Option<String> {
     match &node.kind {
         UiKind::Text { value, .. } => {
             if value.chars().count() <= 48 {
@@ -2706,6 +2755,14 @@ fn scalar_preview(node: &UiNode) -> Option<String> {
         }),
         UiKind::Money { amount_display, .. } => Some(amount_display.clone()),
         UiKind::Timestamp { display, .. } => Some(display.clone()),
+        UiKind::DrilldownRef {
+            type_name, summary, ..
+        } if is_empty_list_summary(type_name, summary) => Some("🔳".to_string()),
+        UiKind::CollectionView {
+            items,
+            is_set: false,
+            ..
+        } if items.is_empty() => Some("🔳".to_string()),
         _ => None,
     }
 }

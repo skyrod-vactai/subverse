@@ -976,6 +976,30 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1030,6 +1054,12 @@ internal interface UniffiLib : Library {
     ): Pointer
     fun uniffi_subverse_core_fn_method_subversenode_accept_introduction(`ptr`: Pointer,`inviteId`: RustBuffer.ByValue,`localName`: RustBuffer.ByValue,`introPolicy`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_active_persona(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_active_persona_profile_draft(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_apply_profile_patch(`ptr`: Pointer,`patch`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_cancel_device_pairing(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_cancel_qr_introduction(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1052,7 +1082,11 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_contact_provenance(`ptr`: Pointer,`peerAddress`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_create_anonymous_persona_action(`ptr`: Pointer,`labelHint`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_create_document_to_stack(`ptr`: Pointer,`title`: RustBuffer.ByValue,`summary`: RustBuffer.ByValue,`markdownBody`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_create_named_persona_action(`ptr`: Pointer,`displayName`: RustBuffer.ByValue,`avatarGlyph`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_delete_weave(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1098,6 +1132,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_known_devices(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_link_persona_in_weave(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`targetRootAddress`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_linked_identities(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_loaded_schemas(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1117,6 +1153,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_method_subversenode_peer_mesh_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_pending_introductions(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_personas(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_preview_markdown_draft(`ptr`: Pointer,`title`: RustBuffer.ByValue,`summary`: RustBuffer.ByValue,`markdownBody`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1141,6 +1179,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_method_subversenode_resume_weave(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_revoke_device_with_mnemonic(`ptr`: Pointer,`phrase`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,`targetChildHashB64`: RustBuffer.ByValue,`reason`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_select_weave_as_owner(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_send_identity_link(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`otherRootAddress`: RustBuffer.ByValue,`otherDhSecret`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1170,7 +1210,11 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_stack_strip(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_start_fresh_anon_chat_weave(`ptr`: Pointer,`existingPeerWeaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_start_pair_new_device(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_start_qr_intro_with_choice(`ptr`: Pointer,`choice`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_start_qr_introduction(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1186,6 +1230,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_suggested_words(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_switch_active_persona(`ptr`: Pointer,`rootOrLabel`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_sync_once_for_background(`ptr`: Pointer,`waitMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
     fun uniffi_subverse_core_fn_method_subversenode_tap_item_handle(`ptr`: Pointer,`handle`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1199,6 +1245,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_method_subversenode_upgrade_delegation_with_mnemonic(`ptr`: Pointer,`phrase`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_weave_items(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_weave_persona_status(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_weaves(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1336,6 +1384,12 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_accept_introduction(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_active_persona(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_active_persona_profile_draft(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_apply_profile_patch(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_cancel_device_pairing(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_cancel_qr_introduction(
@@ -1358,7 +1412,11 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_contact_provenance(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_create_anonymous_persona_action(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_create_document_to_stack(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_create_named_persona_action(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_delete_weave(
     ): Short
@@ -1404,6 +1462,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_known_devices(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_link_persona_in_weave(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_linked_identities(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_loaded_schemas(
@@ -1423,6 +1483,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_peer_mesh_status(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_pending_introductions(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_personas(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_preview_markdown_draft(
     ): Short
@@ -1447,6 +1509,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_resume_weave(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_revoke_device_with_mnemonic(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_select_weave_as_owner(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_send_identity_link(
     ): Short
@@ -1476,7 +1540,11 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_stack_strip(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_start_fresh_anon_chat_weave(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_start_pair_new_device(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_start_qr_intro_with_choice(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_start_qr_introduction(
     ): Short
@@ -1492,6 +1560,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_suggested_words(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_switch_active_persona(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_sync_once_for_background(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_tap_item_handle(
@@ -1505,6 +1575,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_upgrade_delegation_with_mnemonic(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_weave_items(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_weave_persona_status(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_weaves(
     ): Short
@@ -1561,6 +1633,15 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_accept_introduction() != 22008.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_active_persona() != 28281.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_active_persona_profile_draft() != 60431.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_apply_profile_patch() != 28410.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_cancel_device_pairing() != 55614.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1594,7 +1675,13 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_contact_provenance() != 50931.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_create_anonymous_persona_action() != 32103.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_create_document_to_stack() != 18175.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_create_named_persona_action() != 60786.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_delete_weave() != 48423.toShort()) {
@@ -1663,6 +1750,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_known_devices() != 9082.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_link_persona_in_weave() != 55830.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_linked_identities() != 3163.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1691,6 +1781,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_pending_introductions() != 22492.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_personas() != 20066.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_preview_markdown_draft() != 39961.toShort()) {
@@ -1727,6 +1820,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_revoke_device_with_mnemonic() != 7770.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_select_weave_as_owner() != 62296.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_send_identity_link() != 32878.toShort()) {
@@ -1771,7 +1867,13 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_stack_strip() != 61934.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_start_fresh_anon_chat_weave() != 38370.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_start_pair_new_device() != 28578.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_start_qr_intro_with_choice() != 29159.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_start_qr_introduction() != 16343.toShort()) {
@@ -1795,6 +1897,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_suggested_words() != 62813.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_switch_active_persona() != 39130.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_sync_once_for_background() != 23898.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1814,6 +1919,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_weave_items() != 54834.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_weave_persona_status() != 4382.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_weaves() != 12909.toShort()) {
@@ -2817,6 +2925,12 @@ public interface SubverseNodeInterface {
     
     fun `acceptIntroduction`(`inviteId`: kotlin.String, `localName`: kotlin.String, `introPolicy`: IntroPolicy): EvalOutcome
     
+    fun `activePersona`(): PersonaInfo
+    
+    fun `activePersonaProfileDraft`(): ParsedProfileDraft
+    
+    fun `applyProfilePatch`(`patch`: PersonaProfilePatch): EvalOutcome
+    
     fun `cancelDevicePairing`()
     
     fun `cancelQrIntroduction`()
@@ -2839,12 +2953,16 @@ public interface SubverseNodeInterface {
     
     fun `contactProvenance`(`peerAddress`: kotlin.String): ContactProvenance?
     
+    fun `createAnonymousPersonaAction`(`labelHint`: kotlin.String?): PersonaActionResult
+    
     /**
      * Desktop/Mobile rich viewer: creates a Markdown `Document` sealed inside a per-document sub-stream
      * (`share: true, provide: false`) + indexes its `cites` edges in `GraphStore`, and pushes the lightweight
      * `Document` capability association onto `ToS`.
      */
     fun `createDocumentToStack`(`title`: kotlin.String, `summary`: kotlin.String, `markdownBody`: kotlin.String): EvalOutcome
+    
+    fun `createNamedPersonaAction`(`displayName`: kotlin.String, `avatarGlyph`: kotlin.String?): PersonaActionResult
     
     fun `deleteWeave`(`weaveId`: kotlin.String): EvalOutcome
     
@@ -2933,6 +3051,8 @@ public interface SubverseNodeInterface {
     
     fun `knownDevices`(): List<VaultDeviceInfo>
     
+    fun `linkPersonaInWeave`(`weaveId`: kotlin.String, `targetRootAddress`: kotlin.String): EvalOutcome
+    
     fun `linkedIdentities`(): List<LinkedIdentityView>
     
     fun `loadedSchemas`(): List<SchemaSummary>
@@ -2952,6 +3072,8 @@ public interface SubverseNodeInterface {
     fun `peerMeshStatus`(): PeerMeshStatus
     
     fun `pendingIntroductions`(): List<PendingIntroView>
+    
+    fun `personas`(): List<PersonaInfo>
     
     /**
      * Renders a transient Markdown document draft (`UiTree`) for the composer's live split preview,
@@ -2987,6 +3109,8 @@ public interface SubverseNodeInterface {
     fun `resumeWeave`(`weaveId`: kotlin.String): EvalOutcome
     
     fun `revokeDeviceWithMnemonic`(`phrase`: kotlin.String, `passphrase`: kotlin.String, `targetChildHashB64`: kotlin.String, `reason`: kotlin.String?): EvalOutcome
+    
+    fun `selectWeaveAsOwner`(`weaveId`: kotlin.String): EvalOutcome
     
     fun `sendIdentityLink`(`weaveId`: kotlin.String, `otherRootAddress`: kotlin.String, `otherDhSecret`: kotlin.ByteArray): EvalOutcome
     
@@ -3031,7 +3155,11 @@ public interface SubverseNodeInterface {
      */
     fun `stackStrip`(): List<StackPill>
     
+    fun `startFreshAnonChatWeave`(`existingPeerWeaveId`: kotlin.String): PersonaActionResult
+    
     fun `startPairNewDevice`(): PairDeviceStage
+    
+    fun `startQrIntroWithChoice`(`choice`: IntroIdentityChoice): QrIntroStage
     
     fun `startQrIntroduction`(): QrIntroStage
     
@@ -3046,6 +3174,8 @@ public interface SubverseNodeInterface {
     fun `suggestWordsForDraft`(`weaveId`: kotlin.String, `draftBeforeCursor`: kotlin.String): WordSuggestionsResult
     
     fun `suggestedWords`(`weaveId`: kotlin.String): List<SuggestedWord>
+    
+    fun `switchActivePersona`(`rootOrLabel`: kotlin.String): PersonaActionResult
     
     fun `syncOnceForBackground`(`waitMs`: kotlin.ULong): kotlin.UInt
     
@@ -3063,6 +3193,8 @@ public interface SubverseNodeInterface {
     fun `upgradeDelegationWithMnemonic`(`phrase`: kotlin.String, `passphrase`: kotlin.String): EvalOutcome
     
     fun `weaveItems`(`weaveId`: kotlin.String): List<WeaveItem>
+    
+    fun `weavePersonaStatus`(`weaveId`: kotlin.String): WeavePersonaStatus?
     
     fun `weaves`(): List<WeaveSummary>
     
@@ -3163,6 +3295,42 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_accept_introduction(
         it, FfiConverterString.lower(`inviteId`),FfiConverterString.lower(`localName`),FfiConverterTypeIntroPolicy.lower(`introPolicy`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `activePersona`(): PersonaInfo {
+            return FfiConverterTypePersonaInfo.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_active_persona(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `activePersonaProfileDraft`(): ParsedProfileDraft {
+            return FfiConverterTypeParsedProfileDraft.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_active_persona_profile_draft(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `applyProfilePatch`(`patch`: PersonaProfilePatch): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_apply_profile_patch(
+        it, FfiConverterTypePersonaProfilePatch.lower(`patch`),_status)
 }
     }
     )
@@ -3299,6 +3467,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    override fun `createAnonymousPersonaAction`(`labelHint`: kotlin.String?): PersonaActionResult {
+            return FfiConverterTypePersonaActionResult.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_create_anonymous_persona_action(
+        it, FfiConverterOptionalString.lower(`labelHint`),_status)
+}
+    }
+    )
+    }
+    
+
     
     /**
      * Desktop/Mobile rich viewer: creates a Markdown `Document` sealed inside a per-document sub-stream
@@ -3310,6 +3490,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_create_document_to_stack(
         it, FfiConverterString.lower(`title`),FfiConverterString.lower(`summary`),FfiConverterString.lower(`markdownBody`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `createNamedPersonaAction`(`displayName`: kotlin.String, `avatarGlyph`: kotlin.String?): PersonaActionResult {
+            return FfiConverterTypePersonaActionResult.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_create_named_persona_action(
+        it, FfiConverterString.lower(`displayName`),FfiConverterOptionalString.lower(`avatarGlyph`),_status)
 }
     }
     )
@@ -3622,6 +3814,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    override fun `linkPersonaInWeave`(`weaveId`: kotlin.String, `targetRootAddress`: kotlin.String): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_link_persona_in_weave(
+        it, FfiConverterString.lower(`weaveId`),FfiConverterString.lower(`targetRootAddress`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `linkedIdentities`(): List<LinkedIdentityView> {
             return FfiConverterSequenceTypeLinkedIdentityView.lift(
     callWithPointer {
@@ -3733,6 +3937,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     callWithPointer {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_pending_introductions(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `personas`(): List<PersonaInfo> {
+            return FfiConverterSequenceTypePersonaInfo.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_personas(
         it, _status)
 }
     }
@@ -3887,6 +4103,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_revoke_device_with_mnemonic(
         it, FfiConverterString.lower(`phrase`),FfiConverterString.lower(`passphrase`),FfiConverterString.lower(`targetChildHashB64`),FfiConverterOptionalString.lower(`reason`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `selectWeaveAsOwner`(`weaveId`: kotlin.String): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_select_weave_as_owner(
+        it, FfiConverterString.lower(`weaveId`),_status)
 }
     }
     )
@@ -4071,12 +4299,36 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    override fun `startFreshAnonChatWeave`(`existingPeerWeaveId`: kotlin.String): PersonaActionResult {
+            return FfiConverterTypePersonaActionResult.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_start_fresh_anon_chat_weave(
+        it, FfiConverterString.lower(`existingPeerWeaveId`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `startPairNewDevice`(): PairDeviceStage {
             return FfiConverterTypePairDeviceStage.lift(
     callWithPointer {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_start_pair_new_device(
         it, _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `startQrIntroWithChoice`(`choice`: IntroIdentityChoice): QrIntroStage {
+            return FfiConverterTypeQrIntroStage.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_start_qr_intro_with_choice(
+        it, FfiConverterTypeIntroIdentityChoice.lower(`choice`),_status)
 }
     }
     )
@@ -4167,6 +4419,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    override fun `switchActivePersona`(`rootOrLabel`: kotlin.String): PersonaActionResult {
+            return FfiConverterTypePersonaActionResult.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_switch_active_persona(
+        it, FfiConverterString.lower(`rootOrLabel`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `syncOnceForBackground`(`waitMs`: kotlin.ULong): kotlin.UInt {
             return FfiConverterUInt.lift(
     callWithPointer {
@@ -4246,6 +4510,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     callWithPointer {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_weave_items(
+        it, FfiConverterString.lower(`weaveId`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `weavePersonaStatus`(`weaveId`: kotlin.String): WeavePersonaStatus? {
+            return FfiConverterOptionalTypeWeavePersonaStatus.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_weave_persona_status(
         it, FfiConverterString.lower(`weaveId`),_status)
 }
     }
@@ -5150,6 +5426,190 @@ public object FfiConverterTypePendingIntroView: FfiConverterRustBuffer<PendingIn
 
 
 
+data class PersonaActionResult (
+    var `ok`: kotlin.Boolean, 
+    var `errorMessage`: kotlin.String?, 
+    var `persona`: PersonaInfo?, 
+    var `weaveId`: kotlin.String?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypePersonaActionResult: FfiConverterRustBuffer<PersonaActionResult> {
+    override fun read(buf: ByteBuffer): PersonaActionResult {
+        return PersonaActionResult(
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalTypePersonaInfo.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: PersonaActionResult) = (
+            FfiConverterBoolean.allocationSize(value.`ok`) +
+            FfiConverterOptionalString.allocationSize(value.`errorMessage`) +
+            FfiConverterOptionalTypePersonaInfo.allocationSize(value.`persona`) +
+            FfiConverterOptionalString.allocationSize(value.`weaveId`)
+    )
+
+    override fun write(value: PersonaActionResult, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`ok`, buf)
+            FfiConverterOptionalString.write(value.`errorMessage`, buf)
+            FfiConverterOptionalTypePersonaInfo.write(value.`persona`, buf)
+            FfiConverterOptionalString.write(value.`weaveId`, buf)
+    }
+}
+
+
+
+data class PersonaBadgeInfo (
+    var `rootAddress`: kotlin.String, 
+    var `displayName`: kotlin.String, 
+    var `avatarGlyph`: kotlin.String, 
+    var `isAnonymous`: kotlin.Boolean
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypePersonaBadgeInfo: FfiConverterRustBuffer<PersonaBadgeInfo> {
+    override fun read(buf: ByteBuffer): PersonaBadgeInfo {
+        return PersonaBadgeInfo(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: PersonaBadgeInfo) = (
+            FfiConverterString.allocationSize(value.`rootAddress`) +
+            FfiConverterString.allocationSize(value.`displayName`) +
+            FfiConverterString.allocationSize(value.`avatarGlyph`) +
+            FfiConverterBoolean.allocationSize(value.`isAnonymous`)
+    )
+
+    override fun write(value: PersonaBadgeInfo, buf: ByteBuffer) {
+            FfiConverterString.write(value.`rootAddress`, buf)
+            FfiConverterString.write(value.`displayName`, buf)
+            FfiConverterString.write(value.`avatarGlyph`, buf)
+            FfiConverterBoolean.write(value.`isAnonymous`, buf)
+    }
+}
+
+
+
+data class PersonaInfo (
+    var `index`: kotlin.UInt, 
+    var `rootAddress`: kotlin.String, 
+    var `displayName`: kotlin.String, 
+    var `avatarGlyph`: kotlin.String, 
+    var `isAnonymous`: kotlin.Boolean, 
+    var `isActive`: kotlin.Boolean, 
+    var `rootPublished`: kotlin.Boolean
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypePersonaInfo: FfiConverterRustBuffer<PersonaInfo> {
+    override fun read(buf: ByteBuffer): PersonaInfo {
+        return PersonaInfo(
+            FfiConverterUInt.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: PersonaInfo) = (
+            FfiConverterUInt.allocationSize(value.`index`) +
+            FfiConverterString.allocationSize(value.`rootAddress`) +
+            FfiConverterString.allocationSize(value.`displayName`) +
+            FfiConverterString.allocationSize(value.`avatarGlyph`) +
+            FfiConverterBoolean.allocationSize(value.`isAnonymous`) +
+            FfiConverterBoolean.allocationSize(value.`isActive`) +
+            FfiConverterBoolean.allocationSize(value.`rootPublished`)
+    )
+
+    override fun write(value: PersonaInfo, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`index`, buf)
+            FfiConverterString.write(value.`rootAddress`, buf)
+            FfiConverterString.write(value.`displayName`, buf)
+            FfiConverterString.write(value.`avatarGlyph`, buf)
+            FfiConverterBoolean.write(value.`isAnonymous`, buf)
+            FfiConverterBoolean.write(value.`isActive`, buf)
+            FfiConverterBoolean.write(value.`rootPublished`, buf)
+    }
+}
+
+
+
+data class PersonaProfilePatch (
+    var `displayName`: kotlin.String?, 
+    var `avatarGlyph`: kotlin.String?, 
+    var `bio`: kotlin.String?, 
+    var `checkedFields`: List<ProfileFieldItem>?, 
+    var `avatar`: AvatarUpload?, 
+    var `clearAvatar`: kotlin.Boolean, 
+    var `privateShippingAddress`: kotlin.String?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypePersonaProfilePatch: FfiConverterRustBuffer<PersonaProfilePatch> {
+    override fun read(buf: ByteBuffer): PersonaProfilePatch {
+        return PersonaProfilePatch(
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalSequenceTypeProfileFieldItem.read(buf),
+            FfiConverterOptionalTypeAvatarUpload.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: PersonaProfilePatch) = (
+            FfiConverterOptionalString.allocationSize(value.`displayName`) +
+            FfiConverterOptionalString.allocationSize(value.`avatarGlyph`) +
+            FfiConverterOptionalString.allocationSize(value.`bio`) +
+            FfiConverterOptionalSequenceTypeProfileFieldItem.allocationSize(value.`checkedFields`) +
+            FfiConverterOptionalTypeAvatarUpload.allocationSize(value.`avatar`) +
+            FfiConverterBoolean.allocationSize(value.`clearAvatar`) +
+            FfiConverterOptionalString.allocationSize(value.`privateShippingAddress`)
+    )
+
+    override fun write(value: PersonaProfilePatch, buf: ByteBuffer) {
+            FfiConverterOptionalString.write(value.`displayName`, buf)
+            FfiConverterOptionalString.write(value.`avatarGlyph`, buf)
+            FfiConverterOptionalString.write(value.`bio`, buf)
+            FfiConverterOptionalSequenceTypeProfileFieldItem.write(value.`checkedFields`, buf)
+            FfiConverterOptionalTypeAvatarUpload.write(value.`avatar`, buf)
+            FfiConverterBoolean.write(value.`clearAvatar`, buf)
+            FfiConverterOptionalString.write(value.`privateShippingAddress`, buf)
+    }
+}
+
+
+
 data class ProfileFieldItem (
     var `kind`: ProfileFieldKind, 
     var `label`: kotlin.String, 
@@ -5983,6 +6443,50 @@ public object FfiConverterTypeWeaveItem: FfiConverterRustBuffer<WeaveItem> {
 
 
 
+data class WeavePersonaStatus (
+    var `weaveId`: kotlin.String, 
+    var `owner`: PersonaBadgeInfo?, 
+    var `linkedPersonas`: List<PersonaBadgeInfo>, 
+    var `activePersona`: PersonaBadgeInfo, 
+    var `writableByActive`: kotlin.Boolean
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeWeavePersonaStatus: FfiConverterRustBuffer<WeavePersonaStatus> {
+    override fun read(buf: ByteBuffer): WeavePersonaStatus {
+        return WeavePersonaStatus(
+            FfiConverterString.read(buf),
+            FfiConverterOptionalTypePersonaBadgeInfo.read(buf),
+            FfiConverterSequenceTypePersonaBadgeInfo.read(buf),
+            FfiConverterTypePersonaBadgeInfo.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: WeavePersonaStatus) = (
+            FfiConverterString.allocationSize(value.`weaveId`) +
+            FfiConverterOptionalTypePersonaBadgeInfo.allocationSize(value.`owner`) +
+            FfiConverterSequenceTypePersonaBadgeInfo.allocationSize(value.`linkedPersonas`) +
+            FfiConverterTypePersonaBadgeInfo.allocationSize(value.`activePersona`) +
+            FfiConverterBoolean.allocationSize(value.`writableByActive`)
+    )
+
+    override fun write(value: WeavePersonaStatus, buf: ByteBuffer) {
+            FfiConverterString.write(value.`weaveId`, buf)
+            FfiConverterOptionalTypePersonaBadgeInfo.write(value.`owner`, buf)
+            FfiConverterSequenceTypePersonaBadgeInfo.write(value.`linkedPersonas`, buf)
+            FfiConverterTypePersonaBadgeInfo.write(value.`activePersona`, buf)
+            FfiConverterBoolean.write(value.`writableByActive`, buf)
+    }
+}
+
+
+
 data class WeaveSummary (
     var `weaveId`: kotlin.String, 
     var `title`: kotlin.String, 
@@ -6275,6 +6779,94 @@ public object FfiConverterTypeCollectionMode: FfiConverterRustBuffer<CollectionM
 
     override fun write(value: CollectionMode, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+sealed class IntroIdentityChoice {
+    
+    data class Existing(
+        val `rootAddress`: kotlin.String) : IntroIdentityChoice() {
+        companion object
+    }
+    
+    object FreshAnonymous : IntroIdentityChoice()
+    
+    
+    data class NewNamed(
+        val `displayName`: kotlin.String, 
+        val `avatarGlyph`: kotlin.String) : IntroIdentityChoice() {
+        companion object
+    }
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeIntroIdentityChoice : FfiConverterRustBuffer<IntroIdentityChoice>{
+    override fun read(buf: ByteBuffer): IntroIdentityChoice {
+        return when(buf.getInt()) {
+            1 -> IntroIdentityChoice.Existing(
+                FfiConverterString.read(buf),
+                )
+            2 -> IntroIdentityChoice.FreshAnonymous
+            3 -> IntroIdentityChoice.NewNamed(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                )
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: IntroIdentityChoice) = when(value) {
+        is IntroIdentityChoice.Existing -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`rootAddress`)
+            )
+        }
+        is IntroIdentityChoice.FreshAnonymous -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is IntroIdentityChoice.NewNamed -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`displayName`)
+                + FfiConverterString.allocationSize(value.`avatarGlyph`)
+            )
+        }
+    }
+
+    override fun write(value: IntroIdentityChoice, buf: ByteBuffer) {
+        when(value) {
+            is IntroIdentityChoice.Existing -> {
+                buf.putInt(1)
+                FfiConverterString.write(value.`rootAddress`, buf)
+                Unit
+            }
+            is IntroIdentityChoice.FreshAnonymous -> {
+                buf.putInt(2)
+                Unit
+            }
+            is IntroIdentityChoice.NewNamed -> {
+                buf.putInt(3)
+                FfiConverterString.write(value.`displayName`, buf)
+                FfiConverterString.write(value.`avatarGlyph`, buf)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
     }
 }
 
@@ -7461,6 +8053,14 @@ sealed class UiKind {
         companion object
     }
     
+    data class ProgressBar(
+        val `label`: kotlin.String, 
+        val `value`: kotlin.Double, 
+        val `detail`: kotlin.String, 
+        val `tone`: kotlin.String) : UiKind() {
+        companion object
+    }
+    
 
     
     companion object
@@ -7624,6 +8224,12 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 )
             22 -> UiKind.BytesView(
                 FfiConverterULong.read(buf),
+                FfiConverterString.read(buf),
+                )
+            23 -> UiKind.ProgressBar(
+                FfiConverterString.read(buf),
+                FfiConverterDouble.read(buf),
+                FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -7873,6 +8479,16 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 + FfiConverterString.allocationSize(value.`preview`)
             )
         }
+        is UiKind.ProgressBar -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`label`)
+                + FfiConverterDouble.allocationSize(value.`value`)
+                + FfiConverterString.allocationSize(value.`detail`)
+                + FfiConverterString.allocationSize(value.`tone`)
+            )
+        }
     }
 
     override fun write(value: UiKind, buf: ByteBuffer) {
@@ -8073,6 +8689,14 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 buf.putInt(22)
                 FfiConverterULong.write(value.`byteLen`, buf)
                 FfiConverterString.write(value.`preview`, buf)
+                Unit
+            }
+            is UiKind.ProgressBar -> {
+                buf.putInt(23)
+                FfiConverterString.write(value.`label`, buf)
+                FfiConverterDouble.write(value.`value`, buf)
+                FfiConverterString.write(value.`detail`, buf)
+                FfiConverterString.write(value.`tone`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
@@ -8377,6 +9001,70 @@ public object FfiConverterOptionalTypeContactProvenance: FfiConverterRustBuffer<
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypePersonaBadgeInfo: FfiConverterRustBuffer<PersonaBadgeInfo?> {
+    override fun read(buf: ByteBuffer): PersonaBadgeInfo? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypePersonaBadgeInfo.read(buf)
+    }
+
+    override fun allocationSize(value: PersonaBadgeInfo?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypePersonaBadgeInfo.allocationSize(value)
+        }
+    }
+
+    override fun write(value: PersonaBadgeInfo?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypePersonaBadgeInfo.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypePersonaInfo: FfiConverterRustBuffer<PersonaInfo?> {
+    override fun read(buf: ByteBuffer): PersonaInfo? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypePersonaInfo.read(buf)
+    }
+
+    override fun allocationSize(value: PersonaInfo?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypePersonaInfo.allocationSize(value)
+        }
+    }
+
+    override fun write(value: PersonaInfo?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypePersonaInfo.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeUiItemRef: FfiConverterRustBuffer<UiItemRef?> {
     override fun read(buf: ByteBuffer): UiItemRef? {
         if (buf.get().toInt() == 0) {
@@ -8441,6 +9129,38 @@ public object FfiConverterOptionalTypeUiTree: FfiConverterRustBuffer<UiTree?> {
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeWeavePersonaStatus: FfiConverterRustBuffer<WeavePersonaStatus?> {
+    override fun read(buf: ByteBuffer): WeavePersonaStatus? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeWeavePersonaStatus.read(buf)
+    }
+
+    override fun allocationSize(value: WeavePersonaStatus?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeWeavePersonaStatus.allocationSize(value)
+        }
+    }
+
+    override fun write(value: WeavePersonaStatus?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeWeavePersonaStatus.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeMdLink: FfiConverterRustBuffer<MdLink?> {
     override fun read(buf: ByteBuffer): MdLink? {
         if (buf.get().toInt() == 0) {
@@ -8463,6 +9183,38 @@ public object FfiConverterOptionalTypeMdLink: FfiConverterRustBuffer<MdLink?> {
         } else {
             buf.put(1)
             FfiConverterTypeMdLink.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalSequenceTypeProfileFieldItem: FfiConverterRustBuffer<List<ProfileFieldItem>?> {
+    override fun read(buf: ByteBuffer): List<ProfileFieldItem>? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterSequenceTypeProfileFieldItem.read(buf)
+    }
+
+    override fun allocationSize(value: List<ProfileFieldItem>?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterSequenceTypeProfileFieldItem.allocationSize(value)
+        }
+    }
+
+    override fun write(value: List<ProfileFieldItem>?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterSequenceTypeProfileFieldItem.write(value, buf)
         }
     }
 }
@@ -8715,6 +9467,62 @@ public object FfiConverterSequenceTypePendingIntroView: FfiConverterRustBuffer<L
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypePendingIntroView.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypePersonaBadgeInfo: FfiConverterRustBuffer<List<PersonaBadgeInfo>> {
+    override fun read(buf: ByteBuffer): List<PersonaBadgeInfo> {
+        val len = buf.getInt()
+        return List<PersonaBadgeInfo>(len) {
+            FfiConverterTypePersonaBadgeInfo.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<PersonaBadgeInfo>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypePersonaBadgeInfo.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<PersonaBadgeInfo>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypePersonaBadgeInfo.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypePersonaInfo: FfiConverterRustBuffer<List<PersonaInfo>> {
+    override fun read(buf: ByteBuffer): List<PersonaInfo> {
+        val len = buf.getInt()
+        return List<PersonaInfo>(len) {
+            FfiConverterTypePersonaInfo.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<PersonaInfo>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypePersonaInfo.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<PersonaInfo>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypePersonaInfo.write(it, buf)
         }
     }
 }

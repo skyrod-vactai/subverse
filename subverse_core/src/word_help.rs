@@ -6,12 +6,23 @@ use crate::ui_model::{
 use kcats::derivation::TryDerive;
 use kcats::serialize::{self, Emit};
 use kcats::stdlib_hashes;
-use kcats::types::container::dictionary::{Entry, StackSpec};
-use kcats::types::container::environment::{check_type, Environment};
+use kcats::types::container::dictionary::{
+    is_core_spec_type, Entry, Namespace, SpecElement, StackSpec,
+};
+use kcats::types::container::environment::{check_type_with_dict, Environment};
 use kcats::types::{Item, Word};
 use kcats::{fit, list};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
+
+/// Per-weave contextual metadata passed to the suggestion and completion rankers.
+#[derive(Default)]
+pub struct SuggestContext<'a> {
+    pub subverse_ns: Option<&'a [u8]>,
+    pub local_modules: Option<&'a HashMap<Namespace, String>>,
+    pub peer_modules: Option<&'a HashMap<Namespace, String>>,
+    pub dynamic_boost_fn: Option<&'a dyn Fn(&[ProjectedSlot]) -> HashMap<String, i32>>,
+}
 
 static MODULE_HASH_TO_STEM: OnceLock<HashMap<&'static [u8], &'static str>> = OnceLock::new();
 
@@ -86,15 +97,30 @@ pub fn looks_like_program(item: &Item, env: &Environment) -> bool {
 #[derive(Clone, Debug)]
 pub enum ProjectedSlot {
     Concrete(Item),
-    Abstract(String),
+    Abstract { type_name: String, def_ns: Namespace },
 }
 
 impl ProjectedSlot {
+    pub fn abstract_core(type_name: impl Into<String>) -> Self {
+        Self::Abstract {
+            type_name: type_name.into(),
+            def_ns: Namespace::default(),
+        }
+    }
+
     pub fn type_label(&self) -> String {
         match self {
             ProjectedSlot::Concrete(item) => concrete_type_label(item),
-            ProjectedSlot::Abstract(t) => t.clone(),
+            ProjectedSlot::Abstract { type_name, .. } => type_name.clone(),
         }
+    }
+
+    pub fn display_type(&self) -> String {
+        slot_domain_type_name(self).unwrap_or_else(|| self.type_label())
+    }
+
+    pub fn display_type_for_expected(&self, _expected: &Word) -> String {
+        self.display_type()
     }
 }
 
@@ -147,7 +173,8 @@ pub fn check_abstract_type(actual_type: &str, expected: &str) -> bool {
             expected,
             "string" | "ordered" | "sized" | "dispenser" | "receptacle"
         ),
-        "word" | "boolean" => matches!(expected, "word"),
+        "word" => matches!(expected, "word"),
+        "boolean" => matches!(expected, "boolean" | "word"),
         "pipe" => matches!(expected, "pipe" | "dispenser" | "receptacle"),
         "stream" => matches!(expected, "pipe" | "dispenser" | "receptacle"),
         "task" => matches!(expected, "pipe" | "dispenser"),
@@ -158,19 +185,27 @@ pub fn check_abstract_type(actual_type: &str, expected: &str) -> bool {
         "set" => matches!(expected, "set" | "sized" | "dispenser" | "receptacle"),
         "dictionary" => matches!(
             expected,
-            "dictionary" | "association" | "associative" | "sized" | "dispenser" | "receptacle"
+            "dictionary" | "associative" | "sized" | "dispenser" | "receptacle"
         ),
         "error" => matches!(
             expected,
-            "error" | "association" | "associative" | "sized" | "dispenser" | "receptacle"
+            "error" | "associative" | "sized" | "dispenser" | "receptacle"
         ),
         "environment" => matches!(
             expected,
-            "environment" | "association" | "associative" | "sized" | "dispenser" | "receptacle"
+            "environment" | "associative" | "sized" | "dispenser" | "receptacle"
         ),
-        "association" | "associative" | "dict-entry" | "words" => matches!(
+        "dict-entry" | "words" => matches!(
+            expected,
+            "associative" | "sized" | "dispenser" | "receptacle"
+        ),
+        "association" => matches!(
             expected,
             "association" | "associative" | "sized" | "dispenser" | "receptacle"
+        ),
+        "associative" => matches!(
+            expected,
+            "associative" | "sized" | "dispenser" | "receptacle"
         ),
         "ordered" => matches!(expected, "ordered" | "sized" | "dispenser" | "receptacle"),
         "sized" => matches!(expected, "sized" | "dispenser" | "receptacle"),
@@ -181,16 +216,47 @@ pub fn check_abstract_type(actual_type: &str, expected: &str) -> bool {
     }
 }
 
-pub fn check_projected_type(slot: &ProjectedSlot, expected: &Word) -> bool {
+pub fn check_projected_type(
+    slot: &ProjectedSlot,
+    expected: &Word,
+    def_ns: &Namespace,
+    env: &Environment,
+) -> bool {
     match slot {
         ProjectedSlot::Concrete(item) => {
-            if expected.data.as_str() == "associative" {
-                check_type(item, &fit!("association"))
+            check_type_with_dict(item, expected, &env.dictionary, def_ns)
+        }
+        ProjectedSlot::Abstract {
+            type_name,
+            def_ns: actual_ns,
+        } => {
+            if is_core_spec_type(expected) {
+                let exp_s = expected.data.as_str();
+                if let Ok(actual_w) = Word::try_derive(type_name.as_str()) {
+                    if is_core_spec_type(&actual_w) {
+                        return check_abstract_type(type_name.as_str(), exp_s);
+                    }
+                }
+                matches!(
+                    exp_s,
+                    "item" | "association" | "associative" | "sized" | "dispenser" | "receptacle"
+                )
             } else {
-                check_type(item, expected)
+                let Ok(actual_w) = Word::try_derive(type_name.as_str()) else {
+                    return false;
+                };
+                if is_core_spec_type(&actual_w) {
+                    return false;
+                }
+                if let Some(ref oracle) = env.dictionary.type_oracle {
+                    oracle
+                        .subtyping_distance(&actual_w, expected, actual_ns, def_ns)
+                        .is_some()
+                } else {
+                    type_name == expected.data.as_str()
+                }
             }
         }
-        ProjectedSlot::Abstract(ty) => check_abstract_type(ty.as_str(), expected.data.as_str()),
     }
 }
 
@@ -405,14 +471,14 @@ fn apply_token_to_projected(
             if let Some(item) = parse_single_item(raw) {
                 stack.insert(0, ProjectedSlot::Concrete(item));
             } else {
-                stack.insert(0, ProjectedSlot::Abstract("list".to_string()));
+                stack.insert(0, ProjectedSlot::abstract_core("list"));
             }
         }
         DraftToken::StringLit(raw) => {
             if let Some(item) = parse_single_item(raw) {
                 stack.insert(0, ProjectedSlot::Concrete(item));
             } else {
-                stack.insert(0, ProjectedSlot::Abstract("string".to_string()));
+                stack.insert(0, ProjectedSlot::abstract_core("string"));
             }
         }
         DraftToken::Atom(atom) => {
@@ -444,11 +510,11 @@ fn apply_token_to_projected(
             }
 
             let Ok(w) = Word::try_derive(atom.as_str()) else {
-                stack.insert(0, ProjectedSlot::Abstract("item".to_string()));
+                stack.insert(0, ProjectedSlot::abstract_core("item"));
                 return;
             };
             let Some(entry) = env.dictionary.get_entry(&w) else {
-                stack.insert(0, ProjectedSlot::Abstract("item".to_string()));
+                stack.insert(0, ProjectedSlot::abstract_core("item"));
                 return;
             };
 
@@ -488,7 +554,7 @@ fn apply_token_to_projected(
                             stack.insert(0, ProjectedSlot::Concrete(Item::List(Box::new(list![it]))));
                         }
                         _ => {
-                            stack.insert(0, ProjectedSlot::Abstract("list".to_string()));
+                            stack.insert(0, ProjectedSlot::abstract_core("list"));
                         }
                     }
                     return;
@@ -512,43 +578,48 @@ fn apply_token_to_projected(
 
             if let Some((in_spec, out_spec)) = &entry.spec {
                 let fits = in_spec.len() <= stack.len()
-                    && in_spec
-                        .iter()
-                        .enumerate()
-                        .all(|(idx, el)| check_projected_type(&stack[idx], &el.elemtype));
+                    && in_spec.iter().enumerate().all(|(idx, el)| {
+                        check_projected_spec_elem(&stack[idx], el, &entry.namespace, env)
+                    });
                 if fits {
                     for _ in 0..in_spec.len() {
                         stack.remove(0);
                     }
                     if out_spec.iter().any(|el| el.elemtype.data.as_str() == "*") {
                         if out_spec.len() == 1 && out_spec[0].elemtype.data.as_str() == "*" {
-                            stack.insert(0, ProjectedSlot::Abstract("item".to_string()));
+                            stack.insert(0, ProjectedSlot::abstract_core("item"));
                         } else {
                             for el in out_spec.iter().rev() {
                                 let t = el.elemtype.data.as_str();
-                                stack.insert(
-                                    0,
-                                    ProjectedSlot::Abstract(if t == "*" {
-                                        "item".to_string()
-                                    } else {
-                                        t.to_string()
-                                    }),
-                                );
+                                if t == "*" {
+                                    stack.insert(0, ProjectedSlot::abstract_core("item"));
+                                } else {
+                                    stack.insert(
+                                        0,
+                                        ProjectedSlot::Abstract {
+                                            type_name: t.to_string(),
+                                            def_ns: el.elemtype.namespace.unwrap_or(entry.namespace),
+                                        },
+                                    );
+                                }
                             }
                         }
                     } else {
                         for el in out_spec.iter().rev() {
                             stack.insert(
                                 0,
-                                ProjectedSlot::Abstract(el.elemtype.data.to_string()),
+                                ProjectedSlot::Abstract {
+                                    type_name: el.elemtype.data.to_string(),
+                                    def_ns: el.elemtype.namespace.unwrap_or(entry.namespace),
+                                },
                             );
                         }
                     }
                 } else {
-                    stack.insert(0, ProjectedSlot::Abstract("item".to_string()));
+                    stack.insert(0, ProjectedSlot::abstract_core("item"));
                 }
             } else {
-                stack.insert(0, ProjectedSlot::Abstract("item".to_string()));
+                stack.insert(0, ProjectedSlot::abstract_core("item"));
             }
         }
     }
@@ -586,8 +657,58 @@ pub fn project_stack_with_draft(
 fn slot_looks_like_program(slot: &ProjectedSlot, env: &Environment) -> bool {
     match slot {
         ProjectedSlot::Concrete(item) => looks_like_program(item, env),
-        ProjectedSlot::Abstract(ty) => ty == "program",
+        ProjectedSlot::Abstract { type_name, .. } => type_name == "program",
     }
+}
+
+fn check_projected_spec_elem(
+    slot: &ProjectedSlot,
+    el: &SpecElement,
+    def_ns: &Namespace,
+    env: &Environment,
+) -> bool {
+    el.allowed_types().iter().any(|t| {
+        if t.data.as_str() == "program" && !slot_looks_like_program(slot, env) {
+            return false;
+        }
+        check_projected_type(slot, t, def_ns, env)
+    })
+}
+
+fn slot_match_weight_elem(
+    slot: &ProjectedSlot,
+    el: &SpecElement,
+    def_ns: &Namespace,
+    env: &Environment,
+) -> i32 {
+    let mut best: Option<i32> = None;
+    for t in el.allowed_types() {
+        let type_ok = if t.data.as_str() == "program" {
+            slot_looks_like_program(slot, env) && check_projected_type(slot, t, def_ns, env)
+        } else {
+            check_projected_type(slot, t, def_ns, env)
+        };
+        if type_ok {
+            let w = slot_match_weight(slot, t, def_ns, env);
+            best = Some(best.map_or(w, |b| b.max(w)));
+        }
+    }
+    let raw = best.unwrap_or_else(|| slot_match_weight(slot, &el.elemtype, def_ns, env));
+    let n_types = el.allowed_types().len() as i32;
+    if n_types > 1 && raw <= 40 {
+        let union_penalty = ((n_types - 1) * 4).min(12);
+        (raw - union_penalty).max(2)
+    } else {
+        raw
+    }
+}
+
+fn format_spec_elem_types(el: &SpecElement, sep: &str) -> String {
+    el.allowed_types()
+        .iter()
+        .map(|w| w.data.as_str())
+        .collect::<Vec<_>>()
+        .join(sep)
 }
 
 fn check_entry_fits_stack(
@@ -604,19 +725,16 @@ fn check_entry_fits_stack(
     let mut checks = Vec::with_capacity(in_spec.len());
     for (idx, el) in in_spec.iter().enumerate() {
         let actual = stack.get(idx);
-        let expected_ty = el.elemtype.data.as_str();
-        let mut ok = actual.is_some_and(|s| check_projected_type(s, &el.elemtype));
-        if ok && expected_ty == "program" {
-            ok = actual.is_some_and(|s| slot_looks_like_program(s, env));
-        }
+        let expected_ty = format_spec_elem_types(el, " | ");
+        let ok = actual.is_some_and(|s| check_projected_spec_elem(s, el, &entry.namespace, env));
         if !ok {
             all_ok = false;
         }
         checks.push(SpecSlotCheck {
             slot_index: idx as u32,
-            expected_type: expected_ty.to_string(),
+            expected_type: expected_ty,
             param_name: el.name.map(|n| n.data.to_string()),
-            actual_type: actual.map(ProjectedSlot::type_label),
+            actual_type: actual.map(ProjectedSlot::display_type),
             matches: ok,
         });
     }
@@ -631,11 +749,11 @@ fn format_spec_side(spec: &StackSpec, _prefix_slot_nums: bool) -> String {
     let parts: Vec<String> = spec
         .iter()
         .map(|el| {
-            let ty = el.elemtype.data.as_str();
+            let ty = format_spec_elem_types(el, "|");
             if let Some(n) = el.name {
                 format!("[{ty} {}]", n.data)
             } else {
-                ty.to_string()
+                ty
             }
         })
         .collect();
@@ -690,12 +808,78 @@ pub fn extract_word_examples(entry: &Entry) -> Vec<WordExample> {
     out
 }
 
-fn slot_match_weight(slot: &ProjectedSlot, expected_ty: &str, env: &Environment) -> i32 {
+fn is_domain_schema_type_word(w: &Word) -> bool {
+    !is_core_spec_type(w) && w.data.chars().next().is_some_and(|c| c.is_uppercase())
+}
+
+fn slot_domain_type_name(slot: &ProjectedSlot) -> Option<String> {
+    match slot {
+        ProjectedSlot::Concrete(item) => {
+            let s = extract_assoc_entries(item)
+                .and_then(|e| e.get("type").and_then(crate::mapper::item_as_str))?;
+            if Word::try_derive(s.as_str()).is_ok_and(|w| !is_core_spec_type(&w)) {
+                Some(s)
+            } else {
+                None
+            }
+        }
+        ProjectedSlot::Abstract { type_name, .. } => {
+            if Word::try_derive(type_name.as_str()).is_ok_and(|w| !is_core_spec_type(&w)) {
+                Some(type_name.clone())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn slot_match_weight(
+    slot: &ProjectedSlot,
+    expected: &Word,
+    def_ns: &Namespace,
+    env: &Environment,
+) -> i32 {
+    let expected_ty = expected.data.as_str();
     if expected_ty == "item" {
         return 2;
     }
+    if !is_core_spec_type(expected) {
+        let exact_weight = if is_domain_schema_type_word(expected) {
+            96
+        } else {
+            76
+        };
+        let (actual_w_opt, actual_ns) = match slot {
+            ProjectedSlot::Concrete(item) => {
+                let domain_s = extract_assoc_entries(item)
+                    .and_then(|e| e.get("type").and_then(crate::mapper::item_as_str));
+                (
+                    domain_s.and_then(|s| Word::try_derive(s.as_str()).ok()),
+                    Namespace::default(),
+                )
+            }
+            ProjectedSlot::Abstract { type_name, def_ns } => {
+                (Word::try_derive(type_name.as_str()).ok(), *def_ns)
+            }
+        };
+        if let (Some(actual_w), Some(ref oracle)) = (actual_w_opt, &env.dictionary.type_oracle) {
+            return match oracle.subtyping_distance(&actual_w, expected, &actual_ns, def_ns) {
+                Some(0) => exact_weight,
+                Some(1) => 78,
+                Some(2) => 28,
+                Some(3) => 14,
+                Some(_) => 2,
+                None => exact_weight,
+            };
+        }
+        return exact_weight;
+    }
     if expected_ty == "program" && slot_looks_like_program(slot, env) {
         return 40;
+    }
+    if matches!(expected_ty, "association" | "associative") && slot_domain_type_name(slot).is_some()
+    {
+        return 28;
     }
     let actual_ty = slot.type_label();
     if actual_ty == expected_ty
@@ -718,11 +902,36 @@ fn slot_match_weight(slot: &ProjectedSlot, expected_ty: &str, env: &Environment)
     }
 }
 
+fn item_contains_query_var(clause: &Item) -> bool {
+    let Item::List(els) = clause else {
+        return false;
+    };
+    els.iter().any(|el| match el {
+        Item::Word(w) => w.data.as_str().ends_with('?'),
+        _ => false,
+    })
+}
+
+fn looks_like_structural_query_pair(stack: &[ProjectedSlot]) -> bool {
+    if stack.len() < 2 {
+        return false;
+    }
+    let returns_ok =
+        matches!(&stack[0], ProjectedSlot::Concrete(Item::List(r)) if !r.is_empty());
+    if !returns_ok {
+        return false;
+    }
+    let ProjectedSlot::Concrete(Item::List(constraints)) = &stack[1] else {
+        return false;
+    };
+    !constraints.is_empty() && constraints.iter().any(item_contains_query_var)
+}
+
 fn mru_bonus(word: &str, mru_words: &[String]) -> i32 {
     // `mru_words` is stored newest-first (index 0 = most recently evaluated)
-    for (idx, w) in mru_words.iter().enumerate() {
+    for (idx, w) in mru_words.iter().take(6).enumerate() {
         if w == word {
-            return (10i32 - idx as i32).max(1);
+            return (6i32 - idx as i32).max(1);
         }
     }
     0
@@ -734,6 +943,8 @@ fn score_fitting_word(
     stack: &[ProjectedSlot],
     env: &Environment,
     mru_words: &[String],
+    suggest_boost: i32,
+    is_peer_word: bool,
 ) -> (i32, bool) {
     let Some((in_spec, out_spec)) = &entry.spec else {
         return (0, false);
@@ -741,11 +952,13 @@ fn score_fitting_word(
 
     let mut score: i32 = if in_spec.is_empty() {
         // Empty-stack producer ranking derived solely from declared output spec
-        match out_spec.first().map(|el| el.elemtype.data.as_str()) {
-            Some("dictionary") => 40,
-            Some("list" | "association" | "associative") => 25,
-            Some("pipe") => 15,
-            Some("program") => 5,
+        match out_spec.first().map(|el| &el.elemtype) {
+            Some(w) if is_domain_schema_type_word(w) => 32,
+            Some(w) if !is_core_spec_type(w) => 18,
+            Some(w) if matches!(w.data.as_str(), "list" | "association" | "associative") => 25,
+            Some(w) if w.data.as_str() == "pipe" => 15,
+            Some(w) if w.data.as_str() == "dictionary" => 12,
+            Some(w) if w.data.as_str() == "program" => 5,
             None => -10,
             Some(_) => 10,
         }
@@ -754,16 +967,22 @@ fn score_fitting_word(
             .iter()
             .enumerate()
             .map(|(idx, el)| {
-                stack
-                    .get(idx)
-                    .map_or(16, |s| slot_match_weight(s, el.elemtype.data.as_str(), env))
+                let raw_w = stack.get(idx).map_or(16, |s| {
+                    slot_match_weight_elem(s, el, &entry.namespace, env)
+                });
+                match idx {
+                    0 => raw_w,
+                    1 => (raw_w * 9) / 20,
+                    _ => raw_w / 4,
+                }
             })
             .sum();
         let non_wildcard_count = in_spec
             .iter()
-            .filter(|el| el.elemtype.data.as_str() != "item")
+            .filter(|el| !el.allowed_types().iter().any(|t| t.data.as_str() == "item"))
             .count() as i32;
         let predicate_demotion = if in_spec.len() == 1
+            && in_spec[0].allowed_types().len() == 1
             && in_spec[0].elemtype.data.as_str() == "item"
             && out_spec.len() == 1
             && out_spec[0].elemtype.data.as_str() == "boolean"
@@ -772,12 +991,41 @@ fn score_fitting_word(
         } else {
             0
         };
-        spec_sum + (non_wildcard_count * 4) - predicate_demotion
+        let query_pair_boost = if looks_like_structural_query_pair(stack)
+            && matches!(
+                word,
+                "trusted" | "graph-query" | "graph-watch" | "graph-cypher"
+            ) {
+            45
+        } else {
+            0
+        };
+        spec_sum + (non_wildcard_count * 4) - predicate_demotion + query_pair_boost
     };
 
+    let clamped_boost = suggest_boost.clamp(-50, 120);
+    score += clamped_boost;
     score += mru_bonus(word, mru_words);
 
-    (score, score >= 40)
+    let is_primary = score >= 40 || (is_peer_word && score >= 20) || clamped_boost >= 30;
+    (score, is_primary)
+}
+
+fn resolve_module_and_peer(
+    entry: &Entry,
+    w_str: &str,
+    ctx: &SuggestContext<'_>,
+) -> (String, bool) {
+    if let Some(peer_name) = ctx.peer_modules.and_then(|m| m.get(&entry.namespace)) {
+        return (peer_name.clone(), true);
+    }
+    if let Some(local_name) = ctx.local_modules.and_then(|m| m.get(&entry.namespace)) {
+        return (local_name.clone(), false);
+    }
+    (
+        module_display_name(entry.namespace.as_slice(), Some(w_str), ctx.subverse_ns),
+        false,
+    )
 }
 
 /// Evaluates EVERY word in `env.dictionary.lingo` against the projected stack for `draft_before_cursor`.
@@ -790,7 +1038,25 @@ pub fn suggest_words_for_draft(
     subverse_ns: Option<&[u8]>,
     mru_words: &[String],
 ) -> WordSuggestionsResult {
+    let ctx = SuggestContext {
+        subverse_ns,
+        ..Default::default()
+    };
+    suggest_words_for_draft_with_context(env, weave_id, draft_before_cursor, &ctx, mru_words)
+}
+
+pub fn suggest_words_for_draft_with_context(
+    env: &Environment,
+    weave_id: &str,
+    draft_before_cursor: &str,
+    ctx: &SuggestContext<'_>,
+    mru_words: &[String],
+) -> WordSuggestionsResult {
     let (proj_stack, _scan) = project_stack_with_draft(env, draft_before_cursor);
+    let boosts = ctx
+        .dynamic_boost_fn
+        .map(|f| f(&proj_stack))
+        .unwrap_or_default();
     let mut words: Vec<SuggestedWord> = Vec::new();
     let mut module_counts: BTreeMap<String, u32> = BTreeMap::new();
 
@@ -810,18 +1076,26 @@ pub fn suggest_words_for_draft(
             continue;
         }
 
-        let module = module_display_name(entry.namespace.as_slice(), Some(w_str), subverse_ns);
+        let (module, is_peer_word) = resolve_module_and_peer(entry, w_str, ctx);
         *module_counts.entry(module.clone()).or_insert(0) += 1;
 
-        let (score, is_primary) =
-            score_fitting_word(w_str, entry, &proj_stack, env, mru_words);
+        let boost = boosts.get(w_str).copied().unwrap_or(0);
+        let (score, is_primary) = score_fitting_word(
+            w_str,
+            entry,
+            &proj_stack,
+            env,
+            mru_words,
+            boost,
+            is_peer_word,
+        );
 
         words.push(SuggestedWord {
             word: w_str.to_string(),
             label: w_str.to_string(),
             doc: entry.doc.clone(),
             is_primary,
-            is_peer_word: module == "Custom",
+            is_peer_word,
             module,
             spec_summary: format_spec_summary(entry),
             slot_checks,
@@ -1004,7 +1278,7 @@ fn try_pure_tos_conversions(slot: &ProjectedSlot) -> Vec<(&'static str, &'static
             out.push((
                 "encode",
                 "Convert string to UTF-8 bytes",
-                vec![ProjectedSlot::Abstract("bytes".to_string())],
+                vec![ProjectedSlot::abstract_core("bytes")],
             ));
             if let ProjectedSlot::Concrete(Item::String(s)) = slot {
                 let t = s.trim();
@@ -1027,26 +1301,26 @@ fn try_pure_tos_conversions(slot: &ProjectedSlot) -> Vec<(&'static str, &'static
                     out.push((
                         "decodejson",
                         "Decode JSON string",
-                        vec![ProjectedSlot::Abstract("association".to_string())],
+                        vec![ProjectedSlot::abstract_core("association")],
                     ));
                 }
                 if t.starts_with('[') {
                     out.push((
                         "read",
                         "Parse EDN string as list",
-                        vec![ProjectedSlot::Abstract("list".to_string())],
+                        vec![ProjectedSlot::abstract_core("list")],
                     ));
                 }
             } else {
                 out.push((
                     "number",
                     "Parse string to number",
-                    vec![ProjectedSlot::Abstract("number".to_string())],
+                    vec![ProjectedSlot::abstract_core("number")],
                 ));
                 out.push((
                     "decodejson",
                     "Decode JSON string",
-                    vec![ProjectedSlot::Abstract("association".to_string())],
+                    vec![ProjectedSlot::abstract_core("association")],
                 ));
             }
         }
@@ -1054,7 +1328,7 @@ fn try_pure_tos_conversions(slot: &ProjectedSlot) -> Vec<(&'static str, &'static
             out.push((
                 "string",
                 "Decode UTF-8 bytes to string",
-                vec![ProjectedSlot::Abstract("string".to_string())],
+                vec![ProjectedSlot::abstract_core("string")],
             ));
         }
         "list" => {
@@ -1063,7 +1337,7 @@ fn try_pure_tos_conversions(slot: &ProjectedSlot) -> Vec<(&'static str, &'static
                     out.push((
                         "association",
                         "Promote pair-list to association",
-                        vec![ProjectedSlot::Abstract("association".to_string())],
+                        vec![ProjectedSlot::abstract_core("association")],
                     ));
                 } else if !l.is_empty() && l.len() <= 6 {
                     // `🍫` puts the last item on ToS (index 0)
@@ -1079,14 +1353,14 @@ fn try_pure_tos_conversions(slot: &ProjectedSlot) -> Vec<(&'static str, &'static
             out.push((
                 "set",
                 "Convert list to set",
-                vec![ProjectedSlot::Abstract("set".to_string())],
+                vec![ProjectedSlot::abstract_core("set")],
             ));
         }
         "stream" => {
             out.push((
                 "stream-info",
                 "Inspect stream metadata association",
-                vec![ProjectedSlot::Abstract("association".to_string())],
+                vec![ProjectedSlot::abstract_core("association")],
             ));
         }
         "association" => {
@@ -1105,7 +1379,7 @@ fn try_pure_tos_conversions(slot: &ProjectedSlot) -> Vec<(&'static str, &'static
                         out.push((
                             "node [peer] 🔍 over stream-follow 🗑️ stream-query graph-watch",
                             "Follow stream capability and watch its nodes via graph-watch",
-                            vec![ProjectedSlot::Abstract("pipe".to_string())],
+                            vec![ProjectedSlot::abstract_core("pipe")],
                         ));
                     }
                 }
@@ -1116,8 +1390,8 @@ fn try_pure_tos_conversions(slot: &ProjectedSlot) -> Vec<(&'static str, &'static
                 "📤",
                 "Take next item from pipe",
                 vec![
-                    ProjectedSlot::Abstract("item".to_string()),
-                    ProjectedSlot::Abstract("pipe".to_string()),
+                    ProjectedSlot::abstract_core("item"),
+                    ProjectedSlot::abstract_core("pipe"),
                 ],
             ));
         }
@@ -1135,7 +1409,7 @@ fn try_pure_tos_conversions(slot: &ProjectedSlot) -> Vec<(&'static str, &'static
             out.push((
                 "🎁",
                 "Wrap ToS in a 1-element list",
-                vec![ProjectedSlot::Abstract("list".to_string())],
+                vec![ProjectedSlot::abstract_core("list")],
             ));
         }
     }
@@ -1179,7 +1453,7 @@ fn compute_coercion_bridges(
     if out.is_empty()
         && in_spec.len() >= 2
         && proj_stack.len() >= 2
-        && check_projected_type(&proj_stack[0], &in_spec[0].elemtype)
+        && check_projected_spec_elem(&proj_stack[0], &in_spec[0], &entry.namespace, env)
     {
         for (conv, desc, produced) in try_pure_tos_conversions(&proj_stack[1]) {
             if produced.len() != 1 {
@@ -1232,12 +1506,31 @@ pub fn complete_token(
     subverse_ns: Option<&[u8]>,
     mru_words: &[String],
 ) -> Vec<WordCompletion> {
+    let ctx = SuggestContext {
+        subverse_ns,
+        ..Default::default()
+    };
+    complete_token_with_context(env, prefix, draft_before_cursor, weave_id, &ctx, mru_words)
+}
+
+pub fn complete_token_with_context(
+    env: &Environment,
+    prefix: &str,
+    draft_before_cursor: &str,
+    weave_id: &str,
+    ctx: &SuggestContext<'_>,
+    mru_words: &[String],
+) -> Vec<WordCompletion> {
     let q = prefix.trim();
     if q.is_empty() {
         return Vec::new();
     }
     let q_lower = q.to_lowercase();
     let (proj_stack, _scan) = project_stack_with_draft(env, draft_before_cursor);
+    let boosts = ctx
+        .dynamic_boost_fn
+        .map(|f| f(&proj_stack))
+        .unwrap_or_default();
 
     // (match_tier, fits, score, WordCompletion)
     // match_tier: 0 = canonical exact, 1 = canonical starts_with, 2 = alias exact, 3 = alias starts_with, 4 = canonical/alias contains
@@ -1280,11 +1573,20 @@ pub fn complete_token(
 
         let (fits, slot_checks) =
             check_entry_fits_stack(w_str, entry, &proj_stack, weave_id, env);
-        let module = module_display_name(entry.namespace.as_slice(), Some(w_str), subverse_ns);
+        let (module, is_peer_word) = resolve_module_and_peer(entry, w_str, ctx);
+        let boost = boosts.get(w_str).copied().unwrap_or(0);
         let (base_score, _) = if fits {
-            score_fitting_word(w_str, entry, &proj_stack, env, mru_words)
+            score_fitting_word(
+                w_str,
+                entry,
+                &proj_stack,
+                env,
+                mru_words,
+                boost,
+                is_peer_word,
+            )
         } else {
-            (mru_bonus(w_str, mru_words), false)
+            (mru_bonus(w_str, mru_words) + boost.clamp(-50, 120), false)
         };
         let bridges = if fits {
             Vec::new()

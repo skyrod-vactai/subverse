@@ -362,6 +362,45 @@ fn extract_merkle_and_key(
     None
 }
 
+/// Returns `true` when `entries` or the local `stream_keyring` has a key for `sid`, or the
+/// substream is explicitly unencrypted.
+pub(crate) fn has_decryption_key_for_substream(
+    db_path: &Path,
+    sid: &str,
+    entries: &BTreeMap<String, Item>,
+) -> bool {
+    if entries
+        .get("blob_key")
+        .or_else(|| entries.get("doc_key"))
+        .or_else(|| entries.get("contact_key"))
+        .or_else(|| entries.get("key"))
+        .and_then(resolve_bytes_32_field)
+        .is_some()
+    {
+        return true;
+    }
+    if entries.get("encrypted").is_some_and(|v| !item_as_bool(v)) {
+        return true;
+    }
+    if let Ok(shared) = kcats_db::open_shared_store(db_path) {
+        if let Ok(guard) = shared.lock() {
+            if guard.stream_info(sid).is_ok_and(|i| !i.encrypted) {
+                return true;
+            }
+            if guard
+                .get_keyring(sid)
+                .ok()
+                .flatten()
+                .and_then(|kr| kr.stream_key)
+                .is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Reads the binary `data` payload from the hybrid CAS `BlobStore` (`merkle_root` or
 /// `has_blob` edge), falling back to legacy granular `Blob` streams and `nodes` JSON blobs.
 pub fn resolve_blob_bytes(db_path: &Path, entries: &BTreeMap<String, Item>) -> Option<Vec<u8>> {
@@ -2388,11 +2427,18 @@ impl<'a> ArenaBuilder<'a> {
                     .and_then(item_as_i64)
                     .map(|n| n as u64);
                 let author = entries.get("author").and_then(item_as_str);
-                let reshare_allowed = entries
+                let mut reshare_allowed = entries
                     .get("reshare?")
                     .map(item_as_bool)
                     .unwrap_or(true);
                 let preview_bytes = resolve_blob_bytes(self.db_path, entries);
+                if preview_bytes.is_none()
+                    && !sid.is_empty()
+                    && kcats_db::decode_stream_id_32(&sid).is_some()
+                    && !has_decryption_key_for_substream(self.db_path, &sid, entries)
+                {
+                    reshare_allowed = false;
+                }
                 return self.alloc(
                     UiKind::Image {
                         stream_id: sid,
@@ -2456,11 +2502,18 @@ impl<'a> ArenaBuilder<'a> {
                             .cloned()
                             .unwrap_or(a)
                     });
-                let reshare_allowed = entries
+                let mut reshare_allowed = entries
                     .get("reshare?")
                     .map(item_as_bool)
                     .unwrap_or(true);
                 let blob_ready = resolve_blob_bytes(self.db_path, entries).is_some();
+                if !blob_ready
+                    && !sid.is_empty()
+                    && kcats_db::decode_stream_id_32(&sid).is_some()
+                    && !has_decryption_key_for_substream(self.db_path, &sid, entries)
+                {
+                    reshare_allowed = false;
+                }
                 return self.alloc(
                     UiKind::Audio {
                         audio_id,

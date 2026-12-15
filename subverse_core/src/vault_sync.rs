@@ -99,9 +99,9 @@ pub(crate) fn stream_key_already_in_synced_nodes(
     };
     for props in rows.flatten() {
         if let Some(item) = mapper::item_from_properties_json(&props) {
-            if extract_embedded_stream_keys(&item)
+            if extract_embedded_substreams(&item)
                 .iter()
-                .any(|k| k.stream_id == target_stream_id)
+                .any(|sub| sub.key.is_some() && sub.stream_id == target_stream_id)
             {
                 return true;
             }
@@ -1069,6 +1069,8 @@ pub(crate) fn build_weave_spec_item(
     program_item: Option<&Item>,
     explicit_notify_policy: Option<&str>,
     citation_prefix: Option<&str>,
+    inline_module: Option<&Item>,
+    declared_schemas: &[String],
 ) -> Item {
     let inputs_list: List = input_caps.iter().map(StreamReadCap::to_item).collect();
     let outputs_list: List = output_caps.iter().map(StreamWriteCap::to_write_item).collect();
@@ -1121,6 +1123,13 @@ pub(crate) fn build_weave_spec_item(
     if let Some(cp) = citation_prefix {
         pairs.push((fit!("citation-prefix"), cp.to_string().fit()));
     }
+    if let Some(im) = inline_module {
+        pairs.push((fit!("module"), im.clone()));
+    }
+    if !declared_schemas.is_empty() {
+        let s_list: List = declared_schemas.iter().map(|s| s.clone().fit()).collect();
+        pairs.push((fit!("schemas"), s_list.fit()));
+    }
     assoc::Association::derive_iter(pairs).fit()
 }
 
@@ -1142,6 +1151,8 @@ pub(crate) fn build_weave_spec_from_instance(w: &WeaveInstance) -> Item {
         w.program_item.as_ref(),
         w.explicit_notify_policy.as_deref(),
         w.citation_prefix.as_deref(),
+        w.inline_module.as_ref(),
+        &w.declared_schemas,
     )
 }
 

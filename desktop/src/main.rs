@@ -51,10 +51,14 @@ use subverse_core::{
 };
 use theme::{
     card_box, chip_box, configure_emoji_fonts, drop_target_box, hue_to_color, panel_box,
-    primary_button, subtle_button, txt as text, with_rich_tooltip, with_tooltip,
+    peer_word_button, primary_button, subtle_button, txt as text, with_rich_tooltip, with_tooltip,
     KcatsEmojiHighlighter, Palette, EMOJI_FONT,
 };
-use ui_tree::{md_anchor_container_id, render_ui_tree, DocScope, UiAction, UiRenderCtx};
+use ui_tree::{
+    format_pill_colon_label, format_pill_paren_label, is_empty_list_pill, is_empty_list_summary,
+    md_anchor_container_id, pill_summary_label, render_ui_tree, scalar_preview, DocScope, UiAction,
+    UiRenderCtx,
+};
 
 #[allow(unused_imports)]
 use file_io::*;
@@ -132,6 +136,7 @@ enum Message {
     SendSlotToWeave(u32),
     RunWord(String),
     InsertWord(String),
+    ChipWordClicked(String),
     ToggleWordsExpanded,
     SelectWordModule(Option<String>),
     InspectWord(String),

@@ -49,6 +49,8 @@ pub(crate) fn ensure_workspace_weave(guard: &mut SessionInner) {
         seen_msg_ids: HashSet::new(),
         program_item: None,
         program_source: None,
+        inline_module: None,
+        declared_schemas: Vec::new(),
         items: vec![WeaveRecord {
             id: "w_0".to_string(),
             sent_at: base_ts - 200_000,
@@ -130,6 +132,8 @@ pub(crate) struct ParsedCustomWeaveMeta {
     pub(crate) program_source: String,
     pub(crate) explicit_notify: Option<String>,
     pub(crate) provenance_override: Option<String>,
+    pub(crate) inline_module: Option<Item>,
+    pub(crate) declared_schemas: Vec<String>,
 }
 
 pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCustomWeaveMeta, String> {
@@ -202,6 +206,12 @@ pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCus
     };
     let program_source = raw_prog.emit();
     let provenance_override = spec.get("provenance").and_then(item_as_str);
+    let inline_module = spec.get("module").cloned();
+    let declared_schemas: Vec<String> = extract_spec_list(spec.get("schemas"))
+        .into_iter()
+        .filter_map(|i| item_as_str(&i))
+        .filter(|s| !s.trim().is_empty())
+        .collect();
     Ok(ParsedCustomWeaveMeta {
         spec,
         title,
@@ -216,6 +226,8 @@ pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCus
         program_source,
         explicit_notify,
         provenance_override,
+        inline_module,
+        declared_schemas,
     })
 }
 
@@ -315,6 +327,8 @@ pub(crate) fn build_paused_custom_weave_instance(
         seen_msg_ids: HashSet::new(),
         program_item: Some(meta.raw_prog),
         program_source: Some(meta.program_source),
+        inline_module: meta.inline_module,
+        declared_schemas: meta.declared_schemas,
         items: Vec::new(),
         local_input_pipe: None,
         local_input_rx: None,
@@ -362,6 +376,8 @@ pub(crate) async fn launch_custom_weave_instance_async(
     let raw_prog = meta.raw_prog;
     let explicit_notify = meta.explicit_notify;
     let program_source = meta.program_source;
+    let inline_module = meta.inline_module;
+    let declared_schemas = meta.declared_schemas;
     let resolved_prog = raw_prog.clone();
 
     let raw_outputs = extract_spec_list(spec.get("outputs"));
@@ -638,6 +654,8 @@ pub(crate) async fn launch_custom_weave_instance_async(
         seen_msg_ids: HashSet::new(),
         program_item: Some(raw_prog),
         program_source: Some(program_source),
+        inline_module,
+        declared_schemas,
         items: Vec::new(),
         local_input_pipe: ui_sink_opt,
         local_input_rx: None,
@@ -827,6 +845,12 @@ pub(crate) fn apply_persisted_weave_item(
         .filter_map(|i| item_as_str(&i))
         .filter(|s| !s.trim().is_empty())
         .collect();
+    let inline_module = entries.get("module").cloned();
+    let declared_schemas: Vec<String> = extract_spec_list(entries.get("schemas"))
+        .into_iter()
+        .filter_map(|i| item_as_str(&i))
+        .filter(|s| !s.trim().is_empty())
+        .collect();
     let owner_keys_owned = spec_owner_root
         .as_deref()
         .and_then(|r| guard.personas_keys.get(r).cloned());
@@ -946,6 +970,12 @@ pub(crate) fn apply_persisted_weave_item(
                 }
                 if battery_id.is_some() {
                     ex.battery_id = battery_id;
+                }
+                if inline_module.is_some() {
+                    ex.inline_module = inline_module;
+                }
+                if !declared_schemas.is_empty() {
+                    ex.declared_schemas = declared_schemas;
                 }
                 if let Some(np) = entries
                     .get("notify_policy")
@@ -1125,6 +1155,12 @@ pub(crate) fn apply_persisted_weave_item(
             if battery_id.is_some() {
                 existing.battery_id = battery_id;
             }
+            if inline_module.is_some() {
+                existing.inline_module = inline_module;
+            }
+            if !declared_schemas.is_empty() {
+                existing.declared_schemas = declared_schemas;
+            }
             if is_paused {
                 for (_, ah) in existing.watched_inputs.drain() {
                     ah.abort();
@@ -1223,6 +1259,8 @@ pub(crate) fn apply_persisted_weave_item(
         seen_msg_ids: HashSet::new(),
         program_source: prog_item.as_ref().map(|p| p.emit()),
         program_item: prog_item,
+        inline_module,
+        declared_schemas,
         items: Vec::new(),
         local_input_pipe: Some(pipe),
         local_input_rx: Some(rx),
@@ -2063,6 +2101,8 @@ pub(crate) fn ensure_peer_weave_locked(
             ";; E2EE 1:1 Peer weave\n;; inputs: [my_out_stream ...slots peer_in_streams]\n;; outputs: [my_out_stream]\n;; local-input: enabled"
                 .to_string(),
         ),
+        inline_module: None,
+        declared_schemas: Vec::new(),
         items: Vec::new(),
         local_input_pipe: Some(dm_pipe),
         local_input_rx: Some(dm_rx),
@@ -2279,6 +2319,8 @@ pub(crate) fn ensure_group_weave_locked(
             ";; Persistent mesh group weave\n;; inputs: [my_room_stream ...peers]\n;; outputs: [my_room_stream]\n;; local-input: enabled"
                 .to_string(),
         ),
+        inline_module: None,
+        declared_schemas: Vec::new(),
         items: Vec::new(),
         local_input_pipe: Some(pipe.clone()),
         local_input_rx: Some(rx),

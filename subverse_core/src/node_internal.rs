@@ -1,7 +1,7 @@
 #[allow(unused_imports)]
 use crate::*;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, uniffi::Record)]
 pub struct PersonaProfilePatch {
     pub display_name: Option<String>,
     pub avatar_glyph: Option<String>,
@@ -467,16 +467,19 @@ impl SubverseNode {
             }
         }
 
-        // Install Subverse kcats words + Notification Policy & Weave Sandbox Dictionaries
-        let (env, subverse_module_ns, extra_module_ns) = install_subverse_module(
+        // Install Subverse kcats words + SchemaModuleRegistry TypeOracle + Notification Policy & Weave Sandbox Dictionaries
+        let schema_registry = Arc::new(SchemaModuleRegistry::new(db_path_buf.clone()));
+        let (mut env, subverse_module_ns, subverse_repl_ns, extra_module_ns) = install_subverse_module(
             Environment::default(),
             &peer_assoc,
             &keys,
             &role_caps,
             None,
+            None,
             &[],
             &[],
         );
+        env.dictionary.type_oracle = Some(schema_registry.clone());
         let notify_dict = build_notify_dictionary(&env, &extra_module_ns);
         let weave_dict = build_weave_dictionary(&env, &extra_module_ns);
         let (category_defaults, persisted_weave_policies) = load_notify_prefs(&host);
@@ -544,8 +547,10 @@ impl SubverseNode {
             active_foreground_weave: None,
             total_notifications_emitted: 0,
             subverse_module_ns,
+            subverse_repl_ns,
             extra_module_ns,
             extra_modules: Vec::new(),
+            schema_registry,
             mru_words: Vec::new(),
             self_ref: None,
             node_cap_assoc: None,
@@ -897,18 +902,20 @@ impl SubverseNode {
             )
             .ok()
         });
-        let (new_env, new_subverse_ns, new_extra_ns, prev_extras_len) = {
+        let (mut new_env, new_subverse_ns, new_repl_ns, new_extra_ns, prev_extras_len) = {
             let g = self.inner.lock().unwrap();
-            let (e, ns, ens) = install_subverse_module(
+            let (mut e, ns, rns, ens) = install_subverse_module(
                 g.env.clone(),
                 &peer_assoc,
                 &new_keys,
                 &role_caps,
                 g.subverse_module_ns.as_deref(),
+                g.subverse_repl_ns.as_deref(),
                 &g.extra_module_ns,
                 &g.extra_modules,
             );
-            (e, ns, ens, g.extra_modules.len())
+            e.dictionary.type_oracle = Some(g.schema_registry.clone());
+            (e, ns, rns, ens, g.extra_modules.len())
         };
         let _ = prev_extras_len;
         let new_notify_dict = build_notify_dictionary(&new_env, &new_extra_ns);
@@ -929,8 +936,10 @@ impl SubverseNode {
 
             let mut g = self.inner.lock().unwrap();
             let prev_stack = stack_to_vec(&g.env);
+            new_env.dictionary.type_oracle = Some(g.schema_registry.clone());
             g.env = new_env;
             g.subverse_module_ns = new_subverse_ns;
+            g.subverse_repl_ns = new_repl_ns;
             g.extra_module_ns = new_extra_ns;
             set_stack_from_vec(&mut g.env, prev_stack);
             g.notify_dict = new_notify_dict;
@@ -1345,7 +1354,7 @@ impl Drop for SubverseNode {
 
 
 impl SubverseNode {
-    pub fn personas(&self) -> Vec<PersonaInfo> {
+    pub(crate) fn personas_internal(&self) -> Vec<PersonaInfo> {
         let guard = self.inner.lock().unwrap();
         guard
             .personas_order
@@ -1354,7 +1363,7 @@ impl SubverseNode {
             .collect()
     }
 
-    pub fn active_persona(&self) -> PersonaInfo {
+    pub(crate) fn active_persona_internal(&self) -> PersonaInfo {
         let guard = self.inner.lock().unwrap();
         persona_info_for_root_locked(&guard, &guard.active_root_address).unwrap_or_else(|| PersonaInfo {
             index: 0,
@@ -1506,7 +1515,18 @@ impl SubverseNode {
     }
 
     pub(crate) fn switch_active_persona_internal(&self, target_query: &str) -> Result<PersonaInfo, String> {
-        let (target_root, target_keys, target_roles, peer_assoc, base_env, sub_ns, ext_ns, ext_mods) = {
+        let (
+            target_root,
+            target_keys,
+            target_roles,
+            peer_assoc,
+            base_env,
+            sub_ns,
+            repl_ns,
+            ext_ns,
+            ext_mods,
+            schema_reg,
+        ) = {
             let mut guard = self.inner.lock().unwrap();
             let target_root = resolve_persona_root_by_query_locked(&guard, target_query)?;
             if guard.active_root_address == target_root {
@@ -1537,20 +1557,24 @@ impl SubverseNode {
                 guard.peer_assoc.clone(),
                 guard.env.clone(),
                 guard.subverse_module_ns.clone(),
+                guard.subverse_repl_ns.clone(),
                 guard.extra_module_ns.clone(),
                 guard.extra_modules.clone(),
+                guard.schema_registry.clone(),
             )
         };
 
-        let (new_env, new_subverse_ns, new_extra_ns) = install_subverse_module(
+        let (mut new_env, new_subverse_ns, new_repl_ns, new_extra_ns) = install_subverse_module(
             base_env,
             &peer_assoc,
             &target_keys,
             &target_roles,
             sub_ns.as_deref(),
+            repl_ns.as_deref(),
             &ext_ns,
             &ext_mods,
         );
+        new_env.dictionary.type_oracle = Some(schema_reg);
         let new_notify_dict = build_notify_dictionary(&new_env, &new_extra_ns);
         let new_weave_dict = build_weave_dictionary(&new_env, &new_extra_ns);
         let new_media_pipe = target_roles.get("media").and_then(|mc| {
@@ -1569,6 +1593,7 @@ impl SubverseNode {
             let stack_depth = prev_stack.len() as u32;
             guard.env = new_env;
             guard.subverse_module_ns = new_subverse_ns;
+            guard.subverse_repl_ns = new_repl_ns;
             guard.extra_module_ns = new_extra_ns;
             set_stack_from_vec(&mut guard.env, prev_stack);
             guard.notify_dict = new_notify_dict;
@@ -1605,7 +1630,7 @@ impl SubverseNode {
         self.switch_active_persona_internal(&root_or_label)
     }
 
-    pub fn weave_persona_status(&self, weave_id: String) -> Option<WeavePersonaStatus> {
+    pub(crate) fn weave_persona_status_internal(&self, weave_id: String) -> Option<WeavePersonaStatus> {
         let guard = self.inner.lock().unwrap();
         let wid = lookup_weave_id_flexible(&guard.weaves, &weave_id)?;
         build_weave_persona_status_locked(&guard, &wid)
@@ -2234,7 +2259,7 @@ impl SubverseNode {
             .and_then(|e| e.get("avatar_stream").and_then(item_as_str))
     }
 
-    pub fn active_persona_profile_draft(&self) -> ParsedProfileDraft {
+    pub(crate) fn active_persona_profile_draft_internal(&self) -> ParsedProfileDraft {
         let keys = self.keys_snapshot();
         let (pub_ident, shipping) = {
             let g = self.inner.lock().unwrap();

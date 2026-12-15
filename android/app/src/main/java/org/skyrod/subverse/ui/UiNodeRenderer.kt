@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -61,6 +63,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.skyrod.subverse.audio.ActiveAudioPlayback
 import org.skyrod.subverse.ffi.CollectionMode
+import org.skyrod.subverse.ffi.StackPill
 import org.skyrod.subverse.ffi.UiKind
 import org.skyrod.subverse.ffi.UiNode
 import org.skyrod.subverse.ffi.UiTree
@@ -178,29 +181,49 @@ fun UiNodeView(
             }
             Column(
                 modifier = modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = k.label,
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurface
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
                     Text(
                         text = k.detail,
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                LinearProgressIndicator(
-                    progress = { frac },
-                    modifier = Modifier.fillMaxWidth().height(8.dp),
-                    color = barColor
-                )
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(10.dp)
+                ) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        if (frac > 0f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .fillMaxWidth(frac)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(barColor)
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -1112,9 +1135,9 @@ fun UiNodeView(
                     CollectionMode.LIST -> {
                         if (k.items.isEmpty()) {
                             Text(
-                                text = "Empty list 🔳",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                text = if (k.isSet) "Empty set" else "🔳",
+                                style = if (k.isSet) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
+                                color = if (k.isSet) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
                             )
                         } else {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1241,36 +1264,47 @@ fun UiNodeView(
         }
 
         is UiKind.DrilldownRef -> {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                modifier = modifier
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+            if (isEmptyListSummary(k.typeName, k.summary)) {
+                val clickMod = node.itemHandle?.let { handle ->
+                    modifier.clickable { onTapHandle(handle) }
+                } ?: modifier
+                Text(
+                    text = "🔳",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = clickMod
+                )
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    modifier = modifier
                 ) {
-                    Text(
-                        text = k.typeName,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = accentColor
-                    )
-                    Text(
-                        text = k.summary,
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    node.itemHandle?.let { handle ->
-                        PlusStackButton(
-                            onStack = node.onStack,
-                            sealedInStream = node.sealedInTosStream,
-                            onClick = { onTapHandle(handle) }
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = k.typeName,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = accentColor
                         )
+                        Text(
+                            text = k.summary,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        node.itemHandle?.let { handle ->
+                            PlusStackButton(
+                                onStack = node.onStack,
+                                sealedInStream = node.sealedInTosStream,
+                                onClick = { onTapHandle(handle) }
+                            )
+                        }
                     }
                 }
             }
@@ -1410,12 +1444,26 @@ private fun nodeSummaryHint(tree: UiTree, node: UiNode): String {
     return if (trimmed.length > 48) trimmed.take(48) + "…" else trimmed.ifBlank { "Item" }
 }
 
-private fun scalarTextPreview(node: UiNode): String? {
+internal fun isEmptyListSummary(typeName: String, summary: String): Boolean =
+    typeName == "List" && (summary == "0 items" || summary == "0 items (🔳)")
+
+internal fun isEmptyListPill(pill: StackPill): Boolean =
+    isEmptyListSummary(pill.typeName, pill.summary)
+
+internal fun stackPillDisplaySummary(pill: StackPill): String =
+    if (isEmptyListPill(pill)) "🔳" else pill.summary
+
+internal fun stackPillDisplayLabel(pill: StackPill): String =
+    if (isEmptyListPill(pill)) "🔳" else "${pill.typeName}: ${pill.summary}"
+
+internal fun scalarTextPreview(node: UiNode): String? {
     return when (val k = node.kind) {
         is UiKind.Text -> k.value
         is UiKind.Number -> k.value
         is UiKind.Bool -> if (k.value) "yes" else "no"
         is UiKind.Money -> k.amountDisplay
+        is UiKind.DrilldownRef -> if (isEmptyListSummary(k.typeName, k.summary)) "🔳" else null
+        is UiKind.CollectionView -> if (!k.isSet && k.items.isEmpty()) "🔳" else null
         else -> null
     }
 }

@@ -213,7 +213,7 @@ pub(crate) fn build_image_and_blob_stream(
     .fit();
 
     let (_blob_pipe, blob_sid, blob_pk, blob_key_opt) =
-        create_populated_substream(peer_assoc, true, false, &[blob_record])?;
+        create_populated_substream(peer_assoc, true, true, &[blob_record])?;
 
     let fmt_str = mime_type
         .split('/')
@@ -283,7 +283,7 @@ pub(crate) fn build_audio_and_blob_stream(
     .fit();
 
     let (_blob_pipe, blob_sid, blob_pk, blob_key_opt) =
-        create_populated_substream(peer_assoc, true, false, &[blob_record])?;
+        create_populated_substream(peer_assoc, true, true, &[blob_record])?;
 
     let wf_items: Vec<Item> = waveform
         .iter()
@@ -834,6 +834,82 @@ pub(crate) async fn sync_capability_with_retry(
     .await;
 }
 
+async fn sync_referenced_streams_recursively_inner(
+    peer_assoc: &Item,
+    db_path: &Path,
+    item: &Item,
+    depth: u8,
+    visited: &mut HashSet<String>,
+) {
+    if depth > 8 {
+        return;
+    }
+    let refs = extract_embedded_substreams(item);
+    for sub in refs {
+        if !visited.insert(sub.stream_id.clone()) {
+            continue;
+        }
+        let (existing_pk, existing_sh, existing_encrypted, stored_key) =
+            if let Ok(shared) = kcats_db::open_shared_store(db_path) {
+                if let Ok(store) = shared.lock() {
+                    let info = store.stream_info(&sub.stream_id).ok();
+                    let kr_key = store
+                        .get_keyring(&sub.stream_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|kr| kr.stream_key);
+                    let pk = info.as_ref().map(|i| i.pubkey);
+                    let sh = info
+                        .as_ref()
+                        .filter(|i| i.auth_mode == "script")
+                        .map(|i| i.pubkey);
+                    let enc = info.as_ref().map(|i| i.encrypted);
+                    (pk, sh, enc, kr_key)
+                } else {
+                    (None, None, None, None)
+                }
+            } else {
+                (None, None, None, None)
+            };
+        let eff_sh = sub.script_hash.or(existing_sh);
+        let Some(pk) = sub.pubkey.or(eff_sh).or(existing_pk) else {
+            continue;
+        };
+        let eff_key = sub.key.or(stored_key);
+        let eff_encrypted = existing_encrypted.unwrap_or(sub.encrypted);
+        sync_capability_with_retry_opts(
+            peer_assoc,
+            db_path,
+            sub.stream_id.clone(),
+            pk,
+            eff_sh,
+            eff_key,
+            !eff_encrypted,
+            true,
+        )
+        .await;
+
+        let inner_items = if let Ok(shared) = kcats_db::open_shared_store(db_path) {
+            shared
+                .lock()
+                .map(|g| kcats_db::read_stream_items_from_store(&g, &sub.stream_id))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for inner in &inner_items {
+            Box::pin(sync_referenced_streams_recursively_inner(
+                peer_assoc,
+                db_path,
+                inner,
+                depth + 1,
+                visited,
+            ))
+            .await;
+        }
+    }
+}
+
 /// Syncs any remote stream capabilities referenced inside `item` into this node's `GraphStore`!
 pub(crate) async fn sync_referenced_streams_recursively(
     peer_assoc: &Item,
@@ -841,190 +917,18 @@ pub(crate) async fn sync_referenced_streams_recursively(
     item: &Item,
     depth: u8,
 ) {
-    if depth > 5 {
-        return;
-    }
-    if let Item::List(l) = item {
-        if extract_assoc_entries(item).is_none() {
-            for elem in l.iter() {
-                Box::pin(sync_referenced_streams_recursively(
-                    peer_assoc,
-                    db_path,
-                    elem,
-                    depth + 1,
-                ))
-                .await;
-            }
-            return;
-        }
-    }
-
-    let Some(entries) = extract_assoc_entries(item) else {
-        return;
-    };
-
-    let t = entries
-        .get("type")
-        .and_then(item_as_str)
-        .unwrap_or_default()
-        .to_lowercase();
-
-    // 1. Outer `[type Stream]` capability
-    if t == "stream" {
-        let sh_opt = entries
-            .get("script-hash")
-            .or_else(|| entries.get("root-id"))
-            .and_then(mapper::resolve_bytes_32_field);
-        if let (Some(sid), Some(pk)) = (
-            entries
-                .get("stream_id")
-                .or_else(|| entries.get("id"))
-                .and_then(mapper::resolve_stream_id_field),
-            entries
-                .get("pubkey")
-                .and_then(mapper::resolve_bytes_32_field)
-                .or(sh_opt),
-        ) {
-            let key_opt = entries.get("key").and_then(mapper::resolve_bytes_32_field);
-            let unencrypted_explicit = entries
-                .get("encrypted")
-                .is_some_and(|v| !mapper::item_as_bool(v));
-            sync_capability_with_retry_opts(
-                peer_assoc,
-                db_path,
-                sid.clone(),
-                pk,
-                sh_opt,
-                key_opt,
-                unencrypted_explicit,
-                false,
-            )
-            .await;
-
-            // Recursively sync any blob_stream_id / contact_stream_id inside the newly synced stream items!
-            let inner_items = if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-                shared
-                    .lock()
-                    .map(|g| kcats_db::read_stream_items_from_store(&g, &sid))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            for inner in &inner_items {
-                Box::pin(sync_referenced_streams_recursively(
-                    peer_assoc,
-                    db_path,
-                    inner,
-                    depth + 1,
-                ))
-                .await;
-            }
-        }
-    }
-
-    // 2. `Image` binary `blob_stream_id`
-    if mapper::resolve_blob_bytes(db_path, &entries).is_none() {
-        if let (Some(blob_sid), Some(blob_pk)) = (
-            entries
-                .get("blob_stream_id")
-                .and_then(mapper::resolve_stream_id_field),
-            entries
-                .get("blob_pubkey")
-                .and_then(mapper::resolve_bytes_32_field),
-        ) {
-            let blob_key = entries
-                .get("blob_key")
-                .and_then(mapper::resolve_bytes_32_field);
-            sync_capability_with_retry(peer_assoc, db_path, blob_sid, blob_pk, None, blob_key, true)
-                .await;
-        }
-    }
-
-    // 3. `Person` decomposed `contact_stream_id`
-    if let (Some(c_sid), Some(c_pk)) = (
-        entries
-            .get("contact_stream_id")
-            .and_then(mapper::resolve_stream_id_field),
-        entries
-            .get("contact_pubkey")
-            .and_then(mapper::resolve_bytes_32_field),
-    ) {
-        let c_key = entries
-            .get("contact_key")
-            .and_then(mapper::resolve_bytes_32_field);
-        sync_capability_with_retry(peer_assoc, db_path, c_sid, c_pk, None, c_key, false).await;
-    }
-
-    // 4. Nested association / list values (e.g. `[photo [[type Image] [blob_stream_id ...]]]`)
-    for (k, v) in &entries {
-        if !is_crypto_bytes_key(k) && matches!(v, Item::Assoc(_) | Item::List(_)) {
-            Box::pin(sync_referenced_streams_recursively(
-                peer_assoc,
-                db_path,
-                v,
-                depth + 1,
-            ))
-            .await;
-        }
-    }
+    let mut visited = HashSet::new();
+    sync_referenced_streams_recursively_inner(peer_assoc, db_path, item, depth, &mut visited).await;
 }
 
-pub(crate) fn collect_unresolved_blob_streams(
-    db_path: &Path,
-    item: &Item,
-    out: &mut Vec<String>,
-    depth: u8,
-) {
-    if depth > 5 {
-        return;
+/// Returns `true` if `item` references any stream ID in `targets` (at any nesting depth).
+pub(crate) fn item_references_any_stream(item: &Item, targets: &HashSet<String>) -> bool {
+    if targets.is_empty() {
+        return false;
     }
-    if let Item::List(l) = item {
-        if extract_assoc_entries(item).is_none() {
-            for elem in l.iter() {
-                collect_unresolved_blob_streams(db_path, elem, out, depth + 1);
-            }
-            return;
-        }
-    }
-    let Some(entries) = extract_assoc_entries(item) else {
-        return;
-    };
-    let t = entries
-        .get("type")
-        .and_then(item_as_str)
-        .unwrap_or_default()
-        .to_lowercase();
-    if t == "stream" {
-        if let Some(sid) = entries
-            .get("stream_id")
-            .or_else(|| entries.get("id"))
-            .and_then(mapper::resolve_stream_id_field)
-        {
-            if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-                if let Ok(guard) = shared.lock() {
-                    let inner_items = kcats_db::read_stream_items_from_store(&guard, &sid);
-                    drop(guard);
-                    for inner in &inner_items {
-                        collect_unresolved_blob_streams(db_path, inner, out, depth + 1);
-                    }
-                }
-            }
-        }
-    }
-    if let Some(blob_sid) = entries
-        .get("blob_stream_id")
-        .and_then(mapper::resolve_stream_id_field)
-        .filter(|s| !s.is_empty())
-    {
-        if mapper::resolve_blob_bytes(db_path, &entries).is_none() && !out.contains(&blob_sid) {
-            out.push(blob_sid);
-        }
-    }
-    for (k, v) in &entries {
-        if !is_crypto_bytes_key(k) && matches!(v, Item::Assoc(_) | Item::List(_)) {
-            collect_unresolved_blob_streams(db_path, v, out, depth + 1);
-        }
-    }
+    extract_embedded_substreams(item)
+        .into_iter()
+        .any(|sub| targets.contains(&sub.stream_id))
 }
 
 pub(crate) fn default_chat_weaver_program() -> Item {
@@ -1233,124 +1137,315 @@ pub(crate) fn flush_pending_writes_sync(peer_assoc: &Item, writes: Vec<(StreamWr
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct EmbeddedStreamKey {
+pub(crate) struct EmbeddedSubstreamRef {
     pub(crate) stream_id: String,
-    pub(crate) key: [u8; 32],
     pub(crate) pubkey: Option<[u8; 32]>,
     pub(crate) root_id: Option<[u8; 32]>,
     pub(crate) script_hash: Option<[u8; 32]>,
+    pub(crate) key: Option<[u8; 32]>,
+    pub(crate) encrypted: bool,
 }
 
-fn extract_embedded_stream_keys_rec(item: &Item, depth: u8, out: &mut Vec<EmbeddedStreamKey>) {
-    if depth > 6 {
+fn push_or_merge_substream(out: &mut Vec<EmbeddedSubstreamRef>, cand: EmbeddedSubstreamRef) {
+    if kcats_db::decode_stream_id_32(&cand.stream_id).is_none() {
         return;
     }
-    if let Some(entries) = extract_assoc_entries(item) {
-        let ty = entries.get("type").and_then(item_as_str);
-        if matches!(
-            ty.as_deref(),
-            Some("VaultStream" | "VaultCustomStream" | "VaultFollowedStream")
-        ) {
-            return;
+    if let Some(existing) = out.iter_mut().find(|r| r.stream_id == cand.stream_id) {
+        if existing.pubkey.is_none() {
+            existing.pubkey = cand.pubkey;
         }
-        // 1. Stream capability: `[type Stream]` (or any assoc with `id`/`stream_id` + `pubkey`/`script-hash` + `key`)
-        if let Some(key) = entries.get("key").and_then(extract_bytes_32) {
-            if let Some(sid) = entries
-                .get("blob_stream_id")
-                .and_then(crate::mapper::resolve_stream_id_field)
-            {
-                if kcats_db::decode_stream_id_32(&sid).is_some() {
-                    out.push(EmbeddedStreamKey {
-                        stream_id: sid,
-                        key,
-                        pubkey: entries
-                            .get("blob_pubkey")
-                            .or_else(|| entries.get("pubkey"))
-                            .and_then(extract_bytes_32),
-                        root_id: entries.get("root-id").and_then(extract_bytes_32),
-                        script_hash: entries.get("script-hash").and_then(extract_bytes_32),
-                    });
-                }
-            } else if ty.as_deref() == Some("Stream")
-                || entries.contains_key("pubkey")
-                || entries.contains_key("script-hash")
-            {
-                if let Some(sid) = entries
-                    .get("stream_id")
-                    .or_else(|| entries.get("stream-id"))
-                    .or_else(|| entries.get("id"))
-                    .and_then(crate::mapper::resolve_stream_id_field)
-                {
-                    if kcats_db::decode_stream_id_32(&sid).is_some() {
-                        out.push(EmbeddedStreamKey {
-                            stream_id: sid,
-                            key,
-                            pubkey: entries.get("pubkey").and_then(extract_bytes_32),
-                            root_id: entries.get("root-id").and_then(extract_bytes_32),
-                            script_hash: entries.get("script-hash").and_then(extract_bytes_32),
-                        });
-                    }
-                }
-            }
+        if existing.root_id.is_none() {
+            existing.root_id = cand.root_id;
         }
-        // 2. DocumentSummary sub-stream pointer (`doc_stream_id` + `doc_key`)
-        if let (Some(doc_sid), Some(doc_key)) = (
-            entries
-                .get("doc_stream_id")
-                .and_then(crate::mapper::resolve_stream_id_field),
-            entries.get("doc_key").and_then(extract_bytes_32),
-        ) {
-            if kcats_db::decode_stream_id_32(&doc_sid).is_some() {
-                out.push(EmbeddedStreamKey {
-                    stream_id: doc_sid,
-                    key: doc_key,
-                    pubkey: entries.get("doc_pubkey").and_then(extract_bytes_32),
-                    root_id: None,
-                    script_hash: None,
-                });
-            }
+        if existing.script_hash.is_none() {
+            existing.script_hash = cand.script_hash;
         }
-        // 3. Recurse into container fields (`content`, `attachments`, `hero_image`)
-        for field in ["content", "attachments", "hero_image"] {
-            if let Some(sub) = entries.get(field) {
-                extract_embedded_stream_keys_rec(sub, depth + 1, out);
-            }
+        if existing.key.is_none() {
+            existing.key = cand.key;
         }
+        if cand.key.is_some() {
+            existing.encrypted = true;
+        }
+    } else {
+        out.push(cand);
+    }
+}
+
+fn extract_embedded_substreams_rec(item: &Item, depth: u8, out: &mut Vec<EmbeddedSubstreamRef>) {
+    if depth > 8 {
         return;
     }
     if let Item::List(list) = item {
-        for elem in list.iter() {
-            extract_embedded_stream_keys_rec(elem, depth + 1, out);
+        if extract_assoc_entries(item).is_none() {
+            for elem in list.iter() {
+                extract_embedded_substreams_rec(elem, depth + 1, out);
+            }
+            return;
+        }
+    }
+    let Some(entries) = extract_assoc_entries(item) else {
+        return;
+    };
+    let ty = entries.get("type").and_then(item_as_str);
+    if matches!(
+        ty.as_deref(),
+        Some(
+            "VaultStream"
+                | "VaultCustomStream"
+                | "VaultFollowedStream"
+                | "VaultDevice"
+                | "VaultPersona"
+                | "BackupTarget"
+                | "BackupOffer"
+                | "BackupAcceptance"
+                | "BackupStatus"
+        )
+    ) {
+        return;
+    }
+
+    // 1. Blob sub-stream (`blob_stream_id`)
+    if let Some(sid) = entries
+        .get("blob_stream_id")
+        .and_then(crate::mapper::resolve_stream_id_field)
+    {
+        push_or_merge_substream(
+            out,
+            EmbeddedSubstreamRef {
+                stream_id: sid,
+                pubkey: entries
+                    .get("blob_pubkey")
+                    .or_else(|| entries.get("pubkey"))
+                    .and_then(mapper::resolve_bytes_32_field),
+                root_id: entries
+                    .get("root-id")
+                    .or_else(|| entries.get("root_id"))
+                    .and_then(mapper::resolve_bytes_32_field),
+                script_hash: entries
+                    .get("script-hash")
+                    .or_else(|| entries.get("script_hash"))
+                    .and_then(mapper::resolve_bytes_32_field),
+                key: entries
+                    .get("blob_key")
+                    .or_else(|| entries.get("key"))
+                    .and_then(mapper::resolve_bytes_32_field),
+                encrypted: entries
+                    .get("encrypted")
+                    .map(mapper::item_as_bool)
+                    .unwrap_or(true),
+            },
+        );
+    }
+
+    // 2. Document sub-stream (`doc_stream_id`)
+    if let Some(sid) = entries
+        .get("doc_stream_id")
+        .and_then(crate::mapper::resolve_stream_id_field)
+    {
+        push_or_merge_substream(
+            out,
+            EmbeddedSubstreamRef {
+                stream_id: sid,
+                pubkey: entries
+                    .get("doc_pubkey")
+                    .or_else(|| entries.get("pubkey"))
+                    .and_then(mapper::resolve_bytes_32_field),
+                root_id: entries
+                    .get("root-id")
+                    .or_else(|| entries.get("root_id"))
+                    .and_then(mapper::resolve_bytes_32_field),
+                script_hash: entries
+                    .get("script-hash")
+                    .or_else(|| entries.get("script_hash"))
+                    .and_then(mapper::resolve_bytes_32_field),
+                key: entries
+                    .get("doc_key")
+                    .or_else(|| entries.get("key"))
+                    .and_then(mapper::resolve_bytes_32_field),
+                encrypted: entries
+                    .get("encrypted")
+                    .map(mapper::item_as_bool)
+                    .unwrap_or(true),
+            },
+        );
+    }
+
+    // 3. Contact sub-stream (`contact_stream_id`)
+    if let Some(sid) = entries
+        .get("contact_stream_id")
+        .and_then(crate::mapper::resolve_stream_id_field)
+    {
+        push_or_merge_substream(
+            out,
+            EmbeddedSubstreamRef {
+                stream_id: sid,
+                pubkey: entries
+                    .get("contact_pubkey")
+                    .or_else(|| entries.get("pubkey"))
+                    .and_then(mapper::resolve_bytes_32_field),
+                root_id: entries
+                    .get("root-id")
+                    .or_else(|| entries.get("root_id"))
+                    .and_then(mapper::resolve_bytes_32_field),
+                script_hash: entries
+                    .get("script-hash")
+                    .or_else(|| entries.get("script_hash"))
+                    .and_then(mapper::resolve_bytes_32_field),
+                key: entries
+                    .get("contact_key")
+                    .or_else(|| entries.get("key"))
+                    .and_then(mapper::resolve_bytes_32_field),
+                encrypted: entries
+                    .get("encrypted")
+                    .map(mapper::item_as_bool)
+                    .unwrap_or(true),
+            },
+        );
+    }
+
+    // 4. Generic `[type Stream]` or untyped capability association (`stream_id` / `stream-id` / `id`)
+    let is_stream_ty = ty.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("stream"));
+    if is_stream_ty || ty.is_none() {
+        let pubkey = entries.get("pubkey").and_then(mapper::resolve_bytes_32_field);
+        let script_hash = entries
+            .get("script-hash")
+            .or_else(|| entries.get("script_hash"))
+            .and_then(mapper::resolve_bytes_32_field);
+        if is_stream_ty || pubkey.is_some() || script_hash.is_some() {
+            if let Some(sid) = entries
+                .get("stream_id")
+                .or_else(|| entries.get("stream-id"))
+                .or_else(|| entries.get("id"))
+                .and_then(crate::mapper::resolve_stream_id_field)
+            {
+                let root_id = entries
+                    .get("root-id")
+                    .or_else(|| entries.get("root_id"))
+                    .and_then(mapper::resolve_bytes_32_field);
+                let key = entries.get("key").and_then(mapper::resolve_bytes_32_field);
+                let encrypted = entries
+                    .get("encrypted")
+                    .map(mapper::item_as_bool)
+                    .unwrap_or_else(|| key.is_some() || script_hash.is_none());
+                push_or_merge_substream(
+                    out,
+                    EmbeddedSubstreamRef {
+                        stream_id: sid,
+                        pubkey,
+                        root_id,
+                        script_hash,
+                        key,
+                        encrypted,
+                    },
+                );
+            }
+        }
+    }
+
+    // 5. Recurse into nested associations / lists (skipping raw 32-byte key/pubkey fields).
+    for (k, v) in &entries {
+        if !is_crypto_bytes_key(k) && matches!(v, Item::Assoc(_) | Item::List(_)) {
+            extract_embedded_substreams_rec(v, depth + 1, out);
         }
     }
 }
 
-pub(crate) fn extract_embedded_stream_keys(item: &Item) -> Vec<EmbeddedStreamKey> {
+pub(crate) fn extract_embedded_substreams(item: &Item) -> Vec<EmbeddedSubstreamRef> {
     let mut out = Vec::new();
-    extract_embedded_stream_keys_rec(item, 0, &mut out);
+    extract_embedded_substreams_rec(item, 0, &mut out);
     out
 }
 
-/// Scans newly committed `nodes` rows (`rowid > last_rowid`) for embedded stream keys,
-/// registers any unseen `(stream_id, key)` into `stream_keyring` (O(1) dedup), grants
-/// `persona_streams` only to the persona(s) owning the source stream, and runs
-/// `unlock_stream` to immediately promote any buffered `opaque_chunks`.
-/// Never auto-follows or initiates network downloads.
-pub(crate) fn index_stream_keys_from_commits_since(
+#[derive(Default)]
+pub(crate) struct SubstreamTrackerState {
+    pub(crate) last_rowid: i64,
+    pub(crate) followed_sids: HashSet<String>,
+    pub(crate) depth_by_sid: HashMap<String, u8>,
+    pub(crate) parent_sids: HashMap<String, HashSet<String>>,
+    pub(crate) initialized: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct CommitSubstreamScanResult {
+    pub(crate) promoted_chunks: usize,
+    pub(crate) follow_specs: Vec<(String, Item)>,
+    pub(crate) populated_sids: HashSet<String>,
+}
+
+fn build_substream_follow_spec(
+    sub: &EmbeddedSubstreamRef,
+    existing_info: Option<&graph_store::StreamInfo>,
+    effective_key: Option<[u8; 32]>,
+) -> Option<Item> {
+    let effective_sh = sub.script_hash.or_else(|| {
+        existing_info
+            .filter(|i| i.auth_mode == "script")
+            .map(|i| i.pubkey)
+    });
+    let effective_pk = sub.pubkey.or_else(|| {
+        existing_info
+            .filter(|i| i.auth_mode != "script")
+            .map(|i| i.pubkey)
+    });
+    if existing_info.is_none() && effective_pk.is_none() && effective_sh.is_none() {
+        return None;
+    }
+    let effective_encrypted = existing_info
+        .map(|i| i.encrypted)
+        .unwrap_or(sub.encrypted);
+    let effective_rid = sub
+        .root_id
+        .or_else(|| existing_info.and_then(|i| i.root_id));
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("id"), sub.stream_id.clone().fit()),
+        (fit!("encrypted"), Item::derive(effective_encrypted)),
+        (fit!("share"), true.fit()),
+    ];
+    if let Some(pk) = effective_pk {
+        pairs.push((fit!("pubkey"), pk.to_vec().fit()));
+    }
+    if let Some(sh) = effective_sh {
+        pairs.push((fit!("script-hash"), sh.to_vec().fit()));
+    }
+    if let Some(rid) = effective_rid {
+        pairs.push((fit!("root-id"), rid.to_vec().fit()));
+    }
+    if let Some(k) = effective_key {
+        pairs.push((fit!("key"), k.to_vec().fit()));
+    }
+    Some(assoc::Association::derive_iter(pairs).fit())
+}
+
+/// Scans newly committed `nodes` rows (`rowid > state.last_rowid`) for embedded substream references
+/// and keys:
+/// - Reconciles all 3 key states (inline key, key obtained elsewhere in `stream_keyring`, or blind `opaque_chunks`)
+///   with strict persona isolation.
+/// - Schedules `stream_follow` specs for unseen substreams up to depth 8 (cycle-guarded by `followed_sids`).
+pub(crate) fn scan_commits_for_keys_and_substreams(
     db_path: &Path,
-    last_rowid: i64,
-) -> (i64, usize) {
+    state: &mut SubstreamTrackerState,
+) -> CommitSubstreamScanResult {
+    let mut out = CommitSubstreamScanResult::default();
     let Ok(shared) = kcats_db::open_shared_store(db_path) else {
-        return (last_rowid, 0);
+        return out;
     };
-    let mut max_rowid = last_rowid;
     let mut unlocked_streams: Vec<String> = Vec::new();
-    let mut total_promoted = 0usize;
+    let mut queued_follows: HashSet<String> = HashSet::new();
 
     {
         let Ok(mut store) = shared.lock() else {
-            return (last_rowid, 0);
+            return out;
         };
+        if !state.initialized {
+            if let Ok(followed) = store.list_followed_streams() {
+                for (sid, share) in followed {
+                    if share {
+                        state.followed_sids.insert(sid);
+                    }
+                }
+            }
+            state.initialized = true;
+        }
         let rows: Vec<(i64, String, String)> = {
             let Ok(mut stmt) = store.connection().prepare(
                 "SELECT n.rowid, i.identifier, n.properties
@@ -1359,9 +1454,9 @@ pub(crate) fn index_stream_keys_from_commits_since(
                  WHERE n.rowid > ?1 AND n.op = 'upsert'
                  ORDER BY n.rowid ASC",
             ) else {
-                return (last_rowid, 0);
+                return out;
             };
-            let collected = match stmt.query_map([last_rowid], |r| {
+            let collected = match stmt.query_map([state.last_rowid], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
@@ -1375,17 +1470,23 @@ pub(crate) fn index_stream_keys_from_commits_since(
         };
 
         for (rowid, source_sid, props) in rows {
-            if rowid > max_rowid {
-                max_rowid = rowid;
+            if rowid > state.last_rowid {
+                state.last_rowid = rowid;
             }
-            if !props.contains("key") {
+            out.populated_sids.insert(source_sid.clone());
+            if !(props.contains("key")
+                || props.contains("stream")
+                || props.contains("Stream")
+                || props.contains("script-hash")
+                || props.contains("script_hash"))
+            {
                 continue;
             }
             let Some(item) = mapper::item_from_properties_json(&props) else {
                 continue;
             };
-            let keys = extract_embedded_stream_keys(&item);
-            if keys.is_empty() {
+            let subs = extract_embedded_substreams(&item);
+            if subs.is_empty() {
                 continue;
             }
 
@@ -1406,49 +1507,159 @@ pub(crate) fn index_stream_keys_from_commits_since(
                 })
                 .unwrap_or_default();
 
-            for ek in keys {
-                // O(1) dedup: if stream_keyring already has a key for this stream_id, skip immediately!
-                if store
-                    .get_keyring(&ek.stream_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|kr| kr.stream_key)
-                    .is_some()
-                {
+            let parent_depth = state.depth_by_sid.get(&source_sid).copied().unwrap_or(0);
+
+            for sub in subs {
+                if sub.stream_id == source_sid {
                     continue;
                 }
-                let exists = store.stream_info(&ek.stream_id).is_ok();
-                if !exists {
-                    let Some(pk) = ek.pubkey.or(ek.script_hash) else {
-                        continue;
-                    };
-                    let auth_mode = if ek.script_hash.is_some() {
-                        "script"
+                state
+                    .parent_sids
+                    .entry(sub.stream_id.clone())
+                    .or_default()
+                    .insert(source_sid.clone());
+                let child_depth = parent_depth.saturating_add(1);
+                state
+                    .depth_by_sid
+                    .entry(sub.stream_id.clone())
+                    .and_modify(|d| *d = (*d).min(child_depth))
+                    .or_insert(child_depth);
+
+                let existing_info = store.stream_info(&sub.stream_id).ok();
+                let stored_key = store
+                    .get_keyring(&sub.stream_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|kr| kr.stream_key);
+
+                if let Some(inline_k) = sub.key {
+                    if let Some(sk) = stored_key {
+                        if sk == inline_k {
+                            for p in &source_personas {
+                                let _ = store.grant_persona_stream(p, &sub.stream_id);
+                            }
+                            let promoted = store.unlock_stream(&sub.stream_id, &inline_k).unwrap_or(0);
+                            if promoted > 0 {
+                                out.promoted_chunks += promoted;
+                                out.populated_sids.insert(sub.stream_id.clone());
+                                unlocked_streams.push(sub.stream_id.clone());
+                            }
+                        } else {
+                            continue;
+                        }
                     } else {
-                        "ed25519"
-                    };
-                    if store
-                        .ensure_stream_with_auth(
-                            &ek.stream_id,
+                        if let Some(ref info) = existing_info {
+                            if let Some(pk) = sub.pubkey.or(sub.script_hash) {
+                                if pk != info.pubkey {
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let Some(pk) = sub.pubkey.or(sub.script_hash) else {
+                                continue;
+                            };
+                            let auth_mode = if sub.script_hash.is_some() {
+                                "script"
+                            } else {
+                                "ed25519"
+                            };
+                            if store
+                                .ensure_stream_with_auth(
+                                    &sub.stream_id,
+                                    &pk,
+                                    "stream",
+                                    true,
+                                    auth_mode,
+                                    sub.root_id.as_ref(),
+                                )
+                                .is_err()
+                            {
+                                continue;
+                            }
+                        }
+                        let _ = store.put_keyring(&sub.stream_id, None, Some(&inline_k), None);
+                        for p in &source_personas {
+                            let _ = store.grant_persona_stream(p, &sub.stream_id);
+                        }
+                        let promoted = store.unlock_stream(&sub.stream_id, &inline_k).unwrap_or(0);
+                        if promoted > 0 {
+                            out.promoted_chunks += promoted;
+                            out.populated_sids.insert(sub.stream_id.clone());
+                            unlocked_streams.push(sub.stream_id.clone());
+                        }
+                    }
+                } else if let Some(sk) = stored_key {
+                    // Key already known elsewhere: unlock any buffered opaque_chunks without cross-granting personas.
+                    let promoted = store.unlock_stream(&sub.stream_id, &sk).unwrap_or(0);
+                    if promoted > 0 {
+                        out.promoted_chunks += promoted;
+                        out.populated_sids.insert(sub.stream_id.clone());
+                        unlocked_streams.push(sub.stream_id.clone());
+                    }
+                } else if !sub.encrypted {
+                    if existing_info.is_none() {
+                        if let Some(pk) = sub.pubkey.or(sub.script_hash) {
+                            let auth_mode = if sub.script_hash.is_some() {
+                                "script"
+                            } else {
+                                "ed25519"
+                            };
+                            let _ = store.ensure_stream_with_auth(
+                                &sub.stream_id,
+                                &pk,
+                                "stream",
+                                false,
+                                auth_mode,
+                                sub.root_id.as_ref(),
+                            );
+                        }
+                    }
+                    for p in &source_personas {
+                        let _ = store.grant_persona_stream(p, &sub.stream_id);
+                    }
+                } else if existing_info.is_none() {
+                    if let Some(pk) = sub.pubkey.or(sub.script_hash) {
+                        let auth_mode = if sub.script_hash.is_some() {
+                            "script"
+                        } else {
+                            "ed25519"
+                        };
+                        let _ = store.ensure_stream_with_auth(
+                            &sub.stream_id,
                             &pk,
-                            "stream",
+                            "opaque",
                             true,
                             auth_mode,
-                            ek.root_id.as_ref(),
-                        )
-                        .is_err()
-                    {
-                        continue;
+                            sub.root_id.as_ref(),
+                        );
                     }
                 }
-                let _ = store.put_keyring(&ek.stream_id, None, Some(&ek.key), None);
-                for p in &source_personas {
-                    let _ = store.grant_persona_stream(p, &ek.stream_id);
-                }
-                let promoted = store.unlock_stream(&ek.stream_id, &ek.key).unwrap_or(0);
-                if promoted > 0 {
-                    total_promoted += promoted;
-                    unlocked_streams.push(ek.stream_id);
+
+                if child_depth <= 8
+                    && !state.followed_sids.contains(&sub.stream_id)
+                    && !queued_follows.contains(&sub.stream_id)
+                {
+                    let already_followed_and_shared_db = store
+                        .connection()
+                        .query_row(
+                            "SELECT followed != 0 AND follow_share != 0 FROM identities WHERE identifier = ?1",
+                            [&sub.stream_id],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .unwrap_or(false);
+                    if already_followed_and_shared_db {
+                        state.followed_sids.insert(sub.stream_id.clone());
+                    } else {
+                        let updated_info = store.stream_info(&sub.stream_id).ok();
+                        let effective_key = sub.key.or(stored_key);
+                        if let Some(spec) =
+                            build_substream_follow_spec(&sub, updated_info.as_ref(), effective_key)
+                        {
+                            state.followed_sids.insert(sub.stream_id.clone());
+                            queued_follows.insert(sub.stream_id.clone());
+                            out.follow_specs.push((sub.stream_id, spec));
+                        }
+                    }
                 }
             }
         }
@@ -1457,5 +1668,23 @@ pub(crate) fn index_stream_keys_from_commits_since(
     for sid in unlocked_streams {
         kcats_db::notify_local_stream(db_path, &sid);
     }
-    (max_rowid, total_promoted)
+    out
+}
+
+/// Scans newly committed `nodes` rows (`rowid > last_rowid`) for embedded stream keys,
+/// registers any unseen `(stream_id, key)` into `stream_keyring`, grants `persona_streams`
+/// only to the persona(s) owning the source stream, and runs `unlock_stream` to immediately
+/// promote any buffered `opaque_chunks`.
+#[cfg(test)]
+pub(crate) fn index_stream_keys_from_commits_since(
+    db_path: &Path,
+    last_rowid: i64,
+) -> (i64, usize) {
+    let mut state = SubstreamTrackerState {
+        last_rowid,
+        initialized: true,
+        ..Default::default()
+    };
+    let res = scan_commits_for_keys_and_substreams(db_path, &mut state);
+    (state.last_rowid, res.promoted_chunks)
 }

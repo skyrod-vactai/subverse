@@ -720,3 +720,11 @@ pub struct ExportedFileResult {
     pub open_block_reason: Option<String>,
     pub error_message: Option<String>,
 }
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PersonaActionResult {
+    pub ok: bool,
+    pub error_message: Option<String>,
+    pub persona: Option<crate::PersonaInfo>,
+    pub weave_id: Option<String>,
+}

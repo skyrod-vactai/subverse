@@ -1034,9 +1034,18 @@ END:VCARD\r\n";
         assert_eq!(node.stack_strip()[0].type_name, "Error");
         node.drop_slot(0);
 
-        // 4. Non-assoc sized value ("oops"): returns structured Error assoc
+        // 4. Non-assoc/list/pipe value ("oops"): rejected by union `[spec]` (Error on ToS, "oops" preserved at #1), while direct pipe `ask` returns Error assoc
         let non_assoc = node.eval_kcats("workspace".to_string(), r#""oops" weave"#.to_string());
-        assert!(non_assoc.ok);
+        assert!(!non_assoc.ok, "string should fail weave union [spec]");
+        assert_eq!(node.stack_strip()[0].type_name, "Error");
+        assert_eq!(node.stack_strip()[1].summary, "\"oops\"");
+        node.drop_slot(0);
+        node.drop_slot(0);
+        let pipe_err = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [weaves new] 🔍 "oops" ask 📤 •🗑️"#.to_string(),
+        );
+        assert!(pipe_err.ok);
         assert_eq!(node.stack_strip()[0].type_name, "Error");
         node.drop_slot(0);
 
@@ -5500,11 +5509,39 @@ END:VCARD\r\n";
             .iter()
             .position(|w| w.word == "dictionary")
             .expect("empty stack must suggest `dictionary`");
-        assert_eq!(
-            dict_pos, 0,
-            "expected `dictionary` to rank #1 on empty stack, got index {dict_pos}: {:?}",
-            empty_res.words.iter().take(6).map(|w| &w.word).collect::<Vec<_>>()
+        let photos_pos = empty_res
+            .words
+            .iter()
+            .position(|w| w.word == "photos")
+            .expect("empty stack must suggest `photos`");
+        let offer_pos = empty_res
+            .words
+            .iter()
+            .position(|w| w.word == "backup-offer")
+            .expect("empty stack must suggest `backup-offer`");
+        assert!(
+            offer_pos < dict_pos && photos_pos < dict_pos,
+            "expected domain/query producers to outrank `dictionary` on empty stack, got offer={offer_pos}, photos={photos_pos}, dictionary={dict_pos}: {:?}",
+            empty_res.words.iter().take(12).map(|w| (&w.word, w.score)).collect::<Vec<_>>()
         );
+        assert!(
+            empty_res.words.iter().all(|w| !w.is_peer_word),
+            "workspace suggestions should not mark core/Subverse words as peer words, found: {:?}",
+            empty_res.words.iter().filter(|w| w.is_peer_word).map(|w| (&w.word, &w.module)).collect::<Vec<_>>()
+        );
+
+        // 1b. Query pair (`photos`) boosts `trusted` / `graph-query` / `graph-watch` / `graph-cypher`
+        assert!(node.eval_kcats("workspace".to_string(), "photos".to_string()).ok);
+        let photos_res = node.suggest_words_for_draft("workspace".to_string(), String::new());
+        let top_photos: Vec<&str> = photos_res.words.iter().take(6).map(|w| w.word.as_str()).collect();
+        assert!(
+            top_photos.contains(&"trusted")
+                && top_photos.contains(&"graph-query")
+                && top_photos.contains(&"graph-watch")
+                && top_photos.contains(&"graph-cypher"),
+            "query pair from `photos` must surface graph consumers at top, got: {top_photos:?}"
+        );
+        assert!(node.eval_kcats("workspace".to_string(), "🗑️ 🗑️".to_string()).ok);
 
         // 2. Dictionary on stack suggests association/sized ops (0-arity producers excluded);
         //    [lingo] + Dictionary boosts `🔍`; [🔍] + Words boosts `🔍`; [🗑️ ✅] + Words boosts `🧲`.
@@ -5922,12 +5959,12 @@ END:VCARD\r\n";
         assert!(!str_words.contains(&"🛡️"));
         let read_pos = str_words.iter().position(|w| *w == "read").unwrap();
         let first_pos = str_words.iter().position(|w| *w == "first").unwrap();
-        let stream_pos = str_words.iter().position(|w| *w == "stream").unwrap();
+        let sized_pos = str_words.iter().position(|w| *w == "📏").unwrap();
         let item_pos = str_words.iter().position(|w| *w == "encode").unwrap();
         let pred_pos = str_words.iter().position(|w| *w == "string?").unwrap();
         assert!(
-            read_pos < first_pos && first_pos < stream_pos && stream_pos < item_pos && item_pos < pred_pos,
-            "expected [string] `read`@{read_pos} < [ordered] `first`@{first_pos} < [sized] `stream`@{stream_pos} < [item] `encode`@{item_pos} < [pred] `string?`@{pred_pos}"
+            read_pos < first_pos && first_pos < sized_pos && sized_pos < item_pos && item_pos < pred_pos,
+            "expected [string] `read`@{read_pos} < [ordered] `first`@{first_pos} < [sized] `📏`@{sized_pos} < [item] `encode`@{item_pos} < [pred] `string?`@{pred_pos}"
         );
 
         // 3. `format_spec_summary` does not include `#0:` or `#1:`
@@ -5956,6 +5993,243 @@ END:VCARD\r\n";
             "\"hello\" ".to_string(),
         );
         assert!(photos_comp.iter().any(|c| c.word == "photos"));
+    }
+
+    #[test]
+    fn word_suggestions_drilldown_domain_types_outrank_generic_associations() {
+        let node = boot_ide_test_node("drilldown_domain_sugs");
+
+        // Publish active persona's public SubverseIdentity and reproduce the exact 3-item
+        // drill-down stack from the user's screenshot:
+        // [ToS: SubverseIdentity, #1: [[i SubverseIdentity]] row, #2: List of rows]
+        assert!(
+            node.eval_kcats(
+                "workspace".to_string(),
+                r#"[[display_name "Jeff Weiss"]] set-profile 🗑️ identity graph-query [[0] 🔍] 🛡️ ▶️ [[i] 🔍] 🛡️ ▶️"#.to_string()
+            )
+            .ok,
+            "drill-down into active SubverseIdentity must succeed"
+        );
+        let strip = node.stack_strip();
+        assert_eq!(strip.len(), 3, "expected 3 items on drilled-down stack");
+        assert_eq!(strip[0].type_name, "SubverseIdentity");
+        assert_eq!(strip[1].type_name, "Assoc");
+        assert_eq!(strip[2].type_name, "List");
+
+        let sugs = node.suggested_words("workspace".to_string());
+        let names: Vec<&str> = sugs.iter().map(|w| w.word.as_str()).collect();
+
+        // Tightened crypto & peer words must NOT match a plain SubverseIdentity
+        for forbidden in [
+            "complete-chain-grant",
+            "delegate-auth",
+            "delegate-chain",
+            "delegate-chain-grant",
+            "peer-peers",
+            "peer-stop",
+            "stream-create",
+            "backup-status->health",
+        ] {
+            assert!(
+                !names.contains(&forbidden),
+                "word `{forbidden}` must not match SubverseIdentity on ToS; top={:?}",
+                &names[..names.len().min(12)]
+            );
+        }
+
+        // Top 7 chips must all be SubverseIdentity-relevant words, strictly outranking diff-assoc
+        let top7: HashSet<&str> = names.iter().take(7).copied().collect();
+        let expected_top_pool: HashSet<&str> = [
+            "follow",
+            "identity-status",
+            "identity-keys",
+            "identity-contacts",
+            "introduced-peers",
+            "identity-streams",
+            "identity-links",
+            "act-as",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            top7.len(),
+            7,
+            "expected at least 7 suggested words, got {:?}",
+            names
+        );
+        assert!(
+            top7.is_subset(&expected_top_pool),
+            "expected top 7 suggestions to be SubverseIdentity ops, got top7={:?} (all top 12: {:?})",
+            &names[..names.len().min(7)],
+            &names[..names.len().min(12)]
+        );
+        if let Some(diff_pos) = names.iter().position(|w| *w == "diff-assoc") {
+            assert!(
+                diff_pos >= 8,
+                "`diff-assoc` should rank well below domain SubverseIdentity words, was #{diff_pos} in {:?}",
+                &names[..names.len().min(12)]
+            );
+        }
+
+        // Verify `follow` tooltip shows explicit union spec and SubverseIdentity actual slot type
+        let follow_sw = sugs
+            .iter()
+            .find(|w| w.word == "follow")
+            .expect("follow chip present for SubverseIdentity");
+        assert_eq!(
+            follow_sw.spec_summary,
+            "( [SubverseIdentity|Stream|SubverseStream|string target] -- association )"
+        );
+        assert_eq!(follow_sw.slot_checks.len(), 1);
+        assert_eq!(
+            follow_sw.slot_checks[0].actual_type.as_deref(),
+            Some("SubverseIdentity")
+        );
+        assert_eq!(
+            follow_sw.slot_checks[0].expected_type,
+            "SubverseIdentity | Stream | SubverseStream | string"
+        );
+        assert!(follow_sw.slot_checks[0].matches);
+
+        // Evaluate the surfaced domain words directly on the drilled-down SubverseIdentity
+        assert!(
+            node.eval_kcats("workspace".to_string(), "[identity-status] 🛡️ ▶️".to_string())
+                .ok,
+            "identity-status should accept a SubverseIdentity via [address]"
+        );
+        assert!(node.eval_kcats("workspace".to_string(), "🗑️".to_string()).ok);
+        assert!(
+            node.eval_kcats("workspace".to_string(), "[act-as] 🛡️ ▶️".to_string())
+                .ok,
+            "act-as should accept a SubverseIdentity via [address]"
+        );
+        assert!(node.eval_kcats("workspace".to_string(), "🗑️".to_string()).ok);
+        assert!(
+            node.eval_kcats(
+                "workspace".to_string(),
+                "[identity-keys graph-query] 🛡️ ▶️".to_string()
+            )
+            .ok,
+            "identity-keys graph-query should succeed on SubverseIdentity"
+        );
+        assert!(node.eval_kcats("workspace".to_string(), "🗑️".to_string()).ok);
+        assert!(
+            node.eval_kcats(
+                "workspace".to_string(),
+                "[introduced-peers graph-query] 🛡️ ▶️".to_string()
+            )
+            .ok,
+            "introduced-peers graph-query should succeed on SubverseIdentity"
+        );
+        assert!(
+            node.eval_kcats("workspace".to_string(), "🗑️ 🗑️ 🗑️ 🗑️".to_string())
+                .ok
+        );
+
+        // 2. [type Weave] on ToS -> `weave` ranks #1
+        assert!(
+            node.eval_kcats(
+                "workspace".to_string(),
+                r#"[[type Weave] [title "Sample"] [program [🗑️]]] association"#.to_string()
+            )
+            .ok
+        );
+        let weave_sugs = node.suggested_words("workspace".to_string());
+        assert_eq!(
+            weave_sugs.first().map(|w| w.word.as_str()),
+            Some("weave"),
+            "Weave on ToS should rank `weave` #1, got: {:?}",
+            weave_sugs.iter().take(6).map(|w| (&w.word, w.score)).collect::<Vec<_>>()
+        );
+
+        // 3. [type StreamMeta] on ToS -> `stream` ranks #1
+        assert!(
+            node.eval_kcats(
+                "workspace".to_string(),
+                r#"🗑️ [[type StreamMeta] [title "My Feed"]] association"#.to_string()
+            )
+            .ok
+        );
+        let sm_sugs = node.suggested_words("workspace".to_string());
+        assert_eq!(
+            sm_sugs.first().map(|w| w.word.as_str()),
+            Some("stream"),
+            "StreamMeta on ToS should rank `stream` #1, got: {:?}",
+            sm_sugs.iter().take(6).map(|w| (&w.word, w.score)).collect::<Vec<_>>()
+        );
+
+        // 4. [type NodeType] on ToS -> `schema` ranks #1 and `schema graph-query` succeeds
+        assert!(
+            node.eval_kcats(
+                "workspace".to_string(),
+                r#"🗑️ "SubverseIdentity" schema graph-query first [t] 🔍"#.to_string()
+            )
+            .ok
+        );
+        let nt_sugs = node.suggested_words("workspace".to_string());
+        assert_eq!(
+            nt_sugs.first().map(|w| w.word.as_str()),
+            Some("schema"),
+            "NodeType on ToS should rank `schema` #1, got: {:?}",
+            nt_sugs.iter().take(6).map(|w| (&w.word, w.score)).collect::<Vec<_>>()
+        );
+        assert!(
+            node.eval_kcats("workspace".to_string(), "schema graph-query".to_string())
+                .ok,
+            "`schema graph-query` should work directly on a NodeType association"
+        );
+
+        // 5. [type BackupStatus] on ToS -> `backup-status->health` ranks #1
+        assert!(
+            node.eval_kcats(
+                "workspace".to_string(),
+                r#"🗑️ [[type BackupStatus] [id "bs1"] [provider_root "prov1"] [pinned_streams 0] [stored_bytes 0] [quota_bytes 1000] [stream_heads []]] association"#.to_string()
+            )
+            .ok
+        );
+        let bs_sugs = node.suggested_words("workspace".to_string());
+        assert_eq!(
+            bs_sugs.first().map(|w| w.word.as_str()),
+            Some("backup-status->health"),
+            "BackupStatus on ToS should rank `backup-status->health` #1, got: {:?}",
+            bs_sugs.iter().take(6).map(|w| (&w.word, w.score)).collect::<Vec<_>>()
+        );
+
+        // 6. Empty stack in workspace exposes global Subverse backup schema words (`backup-targets`, `backup-acceptances`)
+        assert!(node.eval_kcats("workspace".to_string(), "🗑️".to_string()).ok);
+        let empty_sugs = node.suggested_words("workspace".to_string());
+        for w_name in ["backup-targets", "backup-acceptances"] {
+            let sw = empty_sugs
+                .iter()
+                .find(|w| w.word == w_name)
+                .unwrap_or_else(|| panic!("expected global Subverse schema word `{w_name}` on empty stack"));
+            assert!(!sw.is_peer_word);
+            assert_eq!(sw.module, "Subverse");
+        }
+
+        // 7. `follow` union [spec] rejects unrelated lists and Document associations
+        assert!(node.eval_kcats("workspace".to_string(), "[1 2 3]".to_string()).ok);
+        assert!(
+            !node
+                .suggested_words("workspace".to_string())
+                .iter()
+                .any(|w| w.word == "follow"),
+            "`follow` must not match plain list `[1 2 3]`"
+        );
+        assert!(
+            node.eval_kcats(
+                "workspace".to_string(),
+                r#"🗑️ [[type Document] [id "doc1"] [title "Notes"]] association"#.to_string()
+            )
+            .ok
+        );
+        assert!(
+            !node
+                .suggested_words("workspace".to_string())
+                .iter()
+                .any(|w| w.word == "follow"),
+            "`follow` must not match [type Document] association"
+        );
     }
 
     #[test]
@@ -7470,6 +7744,8 @@ END:VCARD\r\n";
             seen_msg_ids: HashSet::new(),
             program_item: None,
             program_source: None,
+            inline_module: None,
+            declared_schemas: Vec::new(),
             items: Vec::new(),
             local_input_pipe: None,
             local_input_rx: None,
@@ -8752,7 +9028,7 @@ END:VCARD\r\n";
         let follow_admin = bob.eval_kcats(
             "workspace".to_string(),
             format!(
-                r#"[[address "{alice_root}"] [name "Admin"] [intro_policy "auto"]] association follow 🗑️"#
+                r#"[[type SubverseIdentity] [address "{alice_root}"] [name "Admin"] [intro_policy "auto"]] association follow 🗑️"#
             ),
         );
         assert!(
@@ -8922,4 +9198,911 @@ END:VCARD\r\n";
         drop(inner);
 
         let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn sibling_device_photos_weave_syncs_image_blob_stream() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_photo_hub_{unique_ns}.db"));
+        let db_desktop = std::env::temp_dir().join(format!("subverse_photo_desktop_{unique_ns}.db"));
+        let db_phone = std::env::temp_dir().join(format!("subverse_photo_phone_{unique_ns}.db"));
+
+        let ks_desktop = Arc::new(Mutex::new(HashMap::new()));
+        let ks_phone = Arc::new(Mutex::new(HashMap::new()));
+
+        let (desktop, _phrase) = provision_via_onboarding(
+            &cache_dir,
+            &schemas_dir,
+            &db_desktop,
+            Arc::clone(&ks_desktop),
+            "Alice Desktop",
+            "Alice",
+            "Desktop bio",
+        );
+        let phone = SubverseNode::new_unprovisioned(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_phone.to_string_lossy().to_string(),
+            "Alice Phone".to_string(),
+            Arc::new(SharedKeystoreHost {
+                store: Arc::clone(&ks_phone),
+            }),
+        );
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+
+        assert!(desktop.connect_relay(hub_addr.clone()).ok);
+        assert!(phone.connect_relay(hub_addr.clone()).ok);
+
+        // Pair Phone with Desktop
+        let PairDeviceStage::WaitingForExistingDevice { qr_payload, .. } =
+            phone.start_pair_new_device()
+        else {
+            panic!("expected phone WaitingForExistingDevice");
+        };
+        let scan_res = desktop.submit_scanned_pair_qr(qr_payload);
+        assert!(scan_res.ok, "submit_scanned_pair_qr failed: {:?}", scan_res.error_message);
+
+        let mut desktop_sess = None;
+        for _ in 0..50 {
+            if let PairDeviceStage::Confirming {
+                session_id,
+                is_authorizer: true,
+                ..
+            } = desktop.device_pair_status()
+            {
+                desktop_sess = Some(session_id);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        let d_sid = desktop_sess.expect("Desktop Confirming");
+        assert!(desktop.confirm_device_pairing(d_sid).ok);
+
+        let mut phone_paired = false;
+        for _ in 0..60 {
+            if matches!(phone.device_pair_status(), PairDeviceStage::Completed { .. })
+                && phone.onboarding_status().stage == OnboardingStage::Ready
+            {
+                phone_paired = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(phone_paired, "Phone failed to complete pairing");
+
+        // Ensure Photos starter battery weave is running on Phone
+        if !phone.weaves().iter().any(|w| w.weave_id == "battery_photos") {
+            let bat = phone.enable_battery_weave("photos".to_string());
+            assert!(bat.ok, "enable_battery_weave(photos) failed: {:?}", bat.error_message);
+        }
+
+        // Desktop ingests a photo into its personal media library (Photos weave)
+        let png_bytes = make_gradient_png(24, 24, 20, 120, 210);
+        let ing = desktop.ingest_shared_image(
+            "sunset.png".to_string(),
+            "image/png".to_string(),
+            24,
+            24,
+            png_bytes.clone(),
+        );
+        assert!(ing.ok, "ingest_shared_image failed: {:?}", ing.error_message);
+
+        // Phone's Photos weave must receive the Image AND sync its encrypted Blob substream!
+        let mut synced_bytes: Option<Vec<u8>> = None;
+        for _ in 0..60 {
+            let items = phone.weave_items("battery_photos".to_string());
+            for item in &items {
+                let t = &item.content;
+                for node in &t.nodes {
+                    if let UiKind::Image {
+                        preview_bytes: Some(ref b),
+                        ..
+                    } = node.kind
+                    {
+                        synced_bytes = Some(b.clone());
+                        break;
+                    }
+                }
+                if synced_bytes.is_some() {
+                    break;
+                }
+            }
+            if synced_bytes.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(
+            synced_bytes.as_deref(),
+            Some(png_bytes.as_slice()),
+            "Phone's Photos weave should sync the sibling's encrypted image blob stream instead of stalling on 'Syncing image stream…'"
+        );
+
+        let _ = TOKIO_RT.block_on(kcats_p2p::peer_stop(hub_peer).into_future());
+        for p in [&hub_db, &db_desktop, &db_phone] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn generic_recursive_substreams_cycle_guard_out_of_band_key_and_dht_discovery() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_rec_hub_{unique_ns}.db"));
+        let db_alice = std::env::temp_dir().join(format!("subverse_rec_alice_{unique_ns}.db"));
+        let db_bob = std::env::temp_dir().join(format!("subverse_rec_bob_{unique_ns}.db"));
+
+        let alice = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_alice.to_string_lossy().to_string(),
+            "Alice Rec".to_string(),
+            Arc::new(MockHost),
+        );
+        let bob = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_bob.to_string_lossy().to_string(),
+            "Bob Rec".to_string(),
+            Arc::new(MockHost),
+        );
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+
+        assert!(alice.connect_relay(hub_addr.clone()).ok);
+        assert!(bob.connect_relay(hub_addr.clone()).ok);
+        introduce_via_qr(&alice, &bob, "Bob", "Alice", true);
+
+        let alice_root = alice.public_identity().address;
+        let bob_root = bob.public_identity().address;
+        let bob_wid = format!("peer:{}", &bob_root[..16.min(bob_root.len())]);
+        let alice_wid = format!("peer:{}", &alice_root[..16.min(alice_root.len())]);
+
+        let alice_peer = alice.inner.lock().unwrap().peer_assoc.clone();
+
+        // 1. Build cyclic streams A <-> B where B also embeds an Image whose blob is in C.
+        let png_bytes = make_gradient_png(20, 20, 40, 180, 90);
+        let img_c = build_image_and_blob_stream(
+            &alice_peer,
+            None,
+            "cycle_pic.png",
+            "Cycle Pic",
+            "Alice Rec",
+            None,
+            "image/png",
+            20,
+            20,
+            true,
+            png_bytes.clone(),
+        )
+        .expect("build image C");
+        let img_c_entries = extract_assoc_entries(&img_c).unwrap();
+        let c_sid = img_c_entries
+            .get("blob_stream_id")
+            .and_then(mapper::resolve_stream_id_field)
+            .expect("c_sid");
+
+        let (pipe_a, sid_a, pk_a, key_a_opt) =
+            create_populated_stream(&alice_peer, true, &[]).expect("create stream A");
+        let key_a = key_a_opt.expect("stream A key");
+        let cap_a: Item = assoc::Association::derive_iter([
+            (fit!("type"), fit!("Stream")),
+            (fit!("id"), kcats_db::decode_stream_id_32(&sid_a).unwrap().to_vec().fit()),
+            (fit!("pubkey"), pk_a.fit()),
+            (fit!("key"), key_a.fit()),
+            (fit!("encrypted"), true.fit()),
+        ])
+        .fit();
+
+        let (pipe_b, sid_b, pk_b, key_b_opt) =
+            create_populated_stream(&alice_peer, true, &[]).expect("create stream B");
+        let key_b = key_b_opt.expect("stream B key");
+        let cap_b = assoc::Association::derive_iter([
+            (fit!("type"), fit!("Stream")),
+            (fit!("id"), kcats_db::decode_stream_id_32(&sid_b).unwrap().to_vec().fit()),
+            (fit!("pubkey"), pk_b.fit()),
+            (fit!("key"), key_b.fit()),
+            (fit!("encrypted"), true.fit()),
+        ])
+        .fit();
+
+        // A references B; B references A (cycle!) + img_c (blob substream C)
+        let note_a = assoc::Association::derive_iter([
+            (fit!("type"), fit!("Note")),
+            (fit!("id"), fit!("rec_note_a")),
+            (fit!("content"), cap_b),
+        ])
+        .fit();
+        let note_b_cycle = assoc::Association::derive_iter([
+            (fit!("type"), fit!("Note")),
+            (fit!("id"), fit!("rec_note_b_cycle")),
+            (fit!("content"), cap_a.clone()),
+        ])
+        .fit();
+        let note_b_img = assoc::Association::derive_iter([
+            (fit!("type"), fit!("Note")),
+            (fit!("id"), fit!("rec_note_b_img")),
+            (fit!("content"), img_c),
+        ])
+        .fit();
+        let Item::StreamIn(sin_a) = pipe_a else { panic!("StreamIn A"); };
+        let Item::StreamIn(sin_b) = pipe_b else { panic!("StreamIn B"); };
+        block_on_tokio(sin_a.put(note_a).into_future()).expect("put A");
+        block_on_tokio(sin_b.put(note_b_cycle).into_future()).expect("put B cycle");
+        block_on_tokio(sin_b.put(note_b_img).into_future()).expect("put B img");
+
+        // Alice sends capability A to Bob in DM
+        {
+            let mut g = alice.inner.lock().unwrap();
+            g.env.stack.push_front(cap_a);
+        }
+        let send_a = alice.send_stack_slot_to_weave(0, bob_wid.clone());
+        assert!(send_a.ok, "send cap_a failed: {:?}", send_a.error_message);
+
+        // Bob must automatically follow & sync A -> B -> C without looping on B -> A
+        let mut resolved_c: Option<Vec<u8>> = None;
+        for _ in 0..80 {
+            let (b_items, b_front) = read_stream_with_frontier(&db_bob, &sid_b);
+            if b_front > 0 && !b_items.is_empty() {
+                if let Some(bytes) = mapper::resolve_blob_bytes(&db_bob, &img_c_entries) {
+                    resolved_c = Some(bytes);
+                    break;
+                }
+                // Check via local DB without inline key (only c_sid in store)
+                let (c_items, _) = read_stream_with_frontier(&db_bob, &c_sid);
+                if let Some(first) = c_items.first() {
+                    if let Some(be) = extract_assoc_entries(first) {
+                        if let Some(bytes) = be.get("data").and_then(mapper::resolve_bytes_field) {
+                            resolved_c = Some(bytes);
+                            break;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert_eq!(
+            resolved_c.as_deref(),
+            Some(png_bytes.as_slice()),
+            "Bob must recursively follow A -> B -> C while safely guarding the B -> A cycle"
+        );
+        {
+            let shared_bob = kcats_db::open_shared_store(&db_bob).unwrap();
+            let store_bob = shared_bob.lock().unwrap();
+            let followed = store_bob.list_followed_streams().unwrap();
+            assert!(
+                followed.iter().any(|(sid, share)| sid == &c_sid && *share),
+                "auto-followed substream C must persist followed=1, follow_share=1"
+            );
+            store_bob.set_stream_followed(&c_sid, true, false).unwrap();
+        }
+        let mut heal_state = SubstreamTrackerState::default();
+        let heal_scan = scan_commits_for_keys_and_substreams(&db_bob, &mut heal_state);
+        assert!(
+            heal_scan.follow_specs.iter().any(|(sid, spec)| {
+                sid == &c_sid
+                    && extract_assoc_entries(spec)
+                        .and_then(|e| e.get("share").map(mapper::item_as_bool))
+                        == Some(true)
+            }),
+            "pre-existing follow_share=0 substream must be upgraded to [share ✅] on startup scan"
+        );
+        for (_sid, spec) in heal_scan.follow_specs {
+            let bob_peer = bob.inner.lock().unwrap().peer_assoc.clone();
+            block_on_tokio(kcats_p2p::stream_follow(bob_peer, spec).into_future()).unwrap();
+        }
+
+        // 2. Keyless substream + key arriving later from another stream
+        let png_secret = make_gradient_png(16, 16, 200, 50, 140);
+        let img_secret = build_image_and_blob_stream(
+            &alice_peer,
+            None,
+            "locked.png",
+            "Locked Pic",
+            "Alice Rec",
+            None,
+            "image/png",
+            16,
+            16,
+            true,
+            png_secret.clone(),
+        )
+        .expect("build locked image");
+        let img_sec_e = extract_assoc_entries(&img_secret).unwrap();
+        let c2_sid = img_sec_e
+            .get("blob_stream_id")
+            .and_then(mapper::resolve_stream_id_field)
+            .expect("c2_sid");
+        let c2_pk = img_sec_e
+            .get("blob_pubkey")
+            .and_then(mapper::resolve_bytes_32_field)
+            .expect("c2_pk");
+        let c2_key = img_sec_e
+            .get("blob_key")
+            .and_then(mapper::resolve_bytes_32_field)
+            .expect("c2_key");
+
+        // Strip blob_key and set reshare?: false so Bob receives keyless Image first
+        let mut stripped_pairs: Vec<(assoc::KeyItem, Item)> = img_sec_e
+            .into_iter()
+            .filter(|(k, _)| k != "blob_key" && k != "reshare?")
+            .map(|(k, v)| (key_item_from_str(&k), v))
+            .collect();
+        stripped_pairs.push((fit!("reshare?"), false.fit()));
+        let img_stripped = assoc::Association::derive_iter(stripped_pairs).fit();
+
+        {
+            let mut g = alice.inner.lock().unwrap();
+            g.env.stack.push_front(img_stripped);
+        }
+        assert!(alice.send_stack_slot_to_weave(0, bob_wid.clone()).ok);
+
+        // Wait until Bob buffers opaque_chunks for c2_sid and UI reports key withheld (reshare_allowed == false)
+        let mut saw_keyless_ui_and_opaque = false;
+        for _ in 0..60 {
+            let opaque_ts = stream_tree_size_in_store(&db_bob, &c2_sid);
+            let items = bob.weave_items(alice_wid.clone());
+            let ui_locked = items.iter().any(|it| {
+                it.content.nodes.iter().any(|n| {
+                    matches!(
+                        &n.kind,
+                        UiKind::Image {
+                            stream_id,
+                            reshare_allowed: false,
+                            preview_bytes: None,
+                            ..
+                        } if stream_id == &c2_sid
+                    )
+                })
+            });
+            if opaque_ts > 0 && ui_locked {
+                saw_keyless_ui_and_opaque = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(
+            saw_keyless_ui_and_opaque,
+            "Bob should auto-follow keyless substream into opaque_chunks and render reshare_allowed=false"
+        );
+
+        // Now deliver the decryption key via a separate stream capability in DM
+        let c2_cap = assoc::Association::derive_iter([
+            (fit!("type"), fit!("Stream")),
+            (fit!("id"), kcats_db::decode_stream_id_32(&c2_sid).unwrap().to_vec().fit()),
+            (fit!("pubkey"), c2_pk.to_vec().fit()),
+            (fit!("key"), c2_key.to_vec().fit()),
+            (fit!("encrypted"), true.fit()),
+        ])
+        .fit();
+        {
+            let mut g = alice.inner.lock().unwrap();
+            g.env.stack.push_front(c2_cap);
+        }
+        assert!(alice.send_stack_slot_to_weave(0, bob_wid).ok);
+
+        // Bob's commit watcher must unlock opaque_chunks and refresh the Image card in the DM weave!
+        let mut unlocked_bytes: Option<Vec<u8>> = None;
+        for _ in 0..60 {
+            let items = bob.weave_items(alice_wid.clone());
+            for it in &items {
+                for n in &it.content.nodes {
+                    if let UiKind::Image {
+                        ref stream_id,
+                        preview_bytes: Some(ref b),
+                        ..
+                    } = n.kind
+                    {
+                        if stream_id == &c2_sid {
+                            unlocked_bytes = Some(b.clone());
+                            break;
+                        }
+                    }
+                }
+                if unlocked_bytes.is_some() {
+                    break;
+                }
+            }
+            if unlocked_bytes.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert_eq!(
+            unlocked_bytes.as_deref(),
+            Some(png_secret.as_slice()),
+            "Bob should auto-unlock opaque_chunks and render the Image when its key arrives via another stream"
+        );
+
+        let _ = TOKIO_RT.block_on(kcats_p2p::peer_stop(hub_peer).into_future());
+        for p in [&hub_db, &db_alice, &db_bob] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn contextual_schema_modules_type_oracle_and_suggest_boosts() {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cache_dir = directories::ProjectDirs::from("", "", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = std::env::temp_dir().join(format!("subverse_ctx_schemas_{ns}"));
+        let _ = std::fs::create_dir_all(&schemas_dir);
+        for name in ["core.json", "subverse_public.json", "subverse_backup.json"] {
+            std::fs::copy(
+                Path::new("/home/jweiss/workspace/graph_node/schemas").join(name),
+                schemas_dir.join(name),
+            )
+            .expect("copy core schema");
+        }
+
+        let shoe_code = r#"[[catalog [[spec [🔳 [list]]]
+                                    [doc "List available shoes."]
+                                    [definition [[[type Shoe] [sku "air-9"] [size 9] [price_cents 12000]] association 🎁
+                                                 [[type Shoe] [sku "boot-10"] [size 10] [price_cents 15000]] association 📮]]]]
+                           [available-sizes [[spec [[[list shoes]] [list]]]
+                                             [doc "List available shoe sizes from a Shoe catalog list."]
+                                             [definition [[[size] 🔍] 🚜 ▶️]]]]
+                           [by-size [[spec [[[integer sz] [list shoes]] [list]]]
+                                     [doc "Filter shoes matching integer size."]
+                                     [definition [[[size] 🔍 1️⃣ =] 🎒 🧲 ▶️]]]]
+                           [shoe-price [[spec [[[Product item]] [integer]]]
+                                        [doc "Read Product price in cents."]
+                                        [definition [[price_cents] 🔍]]]]
+                           [prepare-order [[spec [[[Shoe shoe]] [Order]]]
+                                           [doc "Build a Shoe Order association from a selected Shoe."]
+                                           [definition [👥 [sku] 🔍 🔀 [size] 🔍 [[type Order] [shoe_id 2️⃣] [size 1️⃣]] 🎒 association]]]]
+                           [order-summary [[spec [[[Order order]] [string]]]
+                                           [doc "Summarize a Shoe Shop Order."]
+                                           [definition [[shoe_id] 🔍]]]]]"#;
+
+        let shoe_suggest = r#"[[stack] 🔍
+                              [[[empty?] [🗑️ [[catalog 110]]]]
+                               [[[👥 📏 1 >]
+                                 [[[first [kcats_type] 🔍 "integer" =]
+                                   [second [first_type] 🔍 "Shoe" =]
+                                   [🗑️ 🔳]
+                                   ⚖️ ▶️]]
+                                 [🗑️ 🔳]
+                                 ⚖️ ▶️]
+                                [🗑️ [[by-size 110]]]]
+                               [[first [first_type] 🔍 "Shoe" =] [🗑️ [[available-sizes 95] [first 75]]]]
+                               [[first [schema_type] 🔍 "Shoe" =] [🗑️ [[prepare-order 105] [shoe-price 85]]]]
+                               [[first [schema_type] 🔍 "Order" =] [🗑️ [[send 115]]]]
+                               [[✅] [🗑️ 🔳]]]
+                              decide]"#;
+
+        let shoe_schema = serde_json::json!({
+            "name": "Shoe Shop Schema",
+            "description": "Products, shoes, and shoe orders",
+            "stream_id": "stream_schema_shoe_shop_v1",
+            "dependencies": ["stream_schema_core_v1"],
+            "nodes": [
+                {
+                    "id": "node_product",
+                    "type": "NodeType",
+                    "name": "Product",
+                    "properties": {
+                        "stream_id": "stream_schema_shoe_shop_v1",
+                        "fields": { "price_cents": "integer (required)" }
+                    }
+                },
+                {
+                    "id": "node_shoe",
+                    "type": "NodeType",
+                    "name": "Shoe",
+                    "properties": {
+                        "stream_id": "stream_schema_shoe_shop_v1",
+                        "aliases": ["Footwear"],
+                        "fields": { "sku": "string (required)", "size": "integer (required)", "price_cents": "integer (required)" }
+                    }
+                },
+                {
+                    "id": "node_shoe_order",
+                    "type": "NodeType",
+                    "name": "Order",
+                    "properties": {
+                        "stream_id": "stream_schema_shoe_shop_v1",
+                        "fields": { "shoe_id": "string (required)", "size": "integer (required)" }
+                    }
+                }
+            ],
+            "edges": [
+                {
+                    "edge_id": "edge_shoe_is_product",
+                    "source_id": "node_shoe",
+                    "target_id": "node_product",
+                    "relation": "composed_of"
+                }
+            ],
+            "kcats_module": {
+                "id": "module_shoe_shop_v1",
+                "name": "Shoe Shop",
+                "code": shoe_code,
+                "suggest": shoe_suggest
+            }
+        });
+        std::fs::write(
+            schemas_dir.join("shoe_shop.json"),
+            serde_json::to_string_pretty(&shoe_schema).unwrap(),
+        )
+        .unwrap();
+
+        let restaurant_schema = serde_json::json!({
+            "name": "Restaurant Schema",
+            "description": "Restaurant table orders",
+            "stream_id": "stream_schema_restaurant_v1",
+            "dependencies": ["stream_schema_core_v1"],
+            "nodes": [
+                {
+                    "id": "node_rest_order",
+                    "type": "NodeType",
+                    "name": "Order",
+                    "properties": {
+                        "stream_id": "stream_schema_restaurant_v1",
+                        "fields": { "table_number": "integer (required)", "dishes": "list (required)" }
+                    }
+                }
+            ]
+        });
+        std::fs::write(
+            schemas_dir.join("restaurant.json"),
+            serde_json::to_string_pretty(&restaurant_schema).unwrap(),
+        )
+        .unwrap();
+
+        let db_path = std::env::temp_dir().join(format!("subverse_ctx_node_{ns}.db"));
+        let _ = std::fs::remove_file(&db_path);
+        let node = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_path.to_string_lossy().to_string(),
+            "ShopTester".to_string(),
+            Arc::new(MockHost),
+        );
+
+        let launch = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[title "Shoe Shop"]
+                [weave_id "weave_shoe_shop"]
+                [icon "👟"]
+                [local-input? ✅]
+                [schemas ["stream_schema_shoe_shop_v1"]]
+                [program [👥 [local-input] 🔍 🔀 [display] 🔍 pump]]]
+               association weave"#.to_string(),
+        );
+        assert!(launch.ok, "Shoe Shop weave launch failed: {:?}", launch.error_message);
+        let wid = match node.inner.lock().unwrap().env.stack.pop_front() {
+            Some(Item::String(s)) => (*s).clone(),
+            other => panic!("expected weave_id from weave, got {other:?}"),
+        };
+        assert_eq!(wid, "weave_shoe_shop");
+
+        // 1. Workspace must NOT leak Shoe Shop words (`catalog`, `by-size`, `prepare-order`, `send`)
+        let ws_empty = node.suggested_words("workspace".to_string());
+        assert!(
+            !ws_empty
+                .iter()
+                .any(|w| matches!(w.word.as_str(), "catalog" | "by-size" | "prepare-order" | "send")),
+            "workspace must not expose counterparty weave words: {:?}",
+            ws_empty.iter().map(|w| &w.word).collect::<Vec<_>>()
+        );
+
+        // 2. Empty stack in Shoe Shop weave: `catalog` ranks #1 as a peer word (`module == "Shoe Shop"`)
+        let shop_empty = node.suggested_words(wid.clone());
+        let first_shop = shop_empty.first().expect("shoe shop empty suggestions");
+        assert_eq!(first_shop.word, "catalog");
+        assert!(first_shop.is_peer_word);
+        assert_eq!(first_shop.module, "Shoe Shop");
+        assert!(first_shop.is_primary);
+
+        // 3. Execute `catalog` -> list of Shoes; 1-arity `available-sizes` ranks #1 (while 2-arity `by-size` waits for `"9 "` draft!)
+        assert!(node.eval_kcats(wid.clone(), "catalog".to_string()).ok);
+        let list_sugs = node.suggested_words(wid.clone());
+        assert_eq!(
+            list_sugs.first().map(|w| w.word.as_str()),
+            Some("available-sizes"),
+            "catalog list on stack must boost 1-arity `available-sizes` to #1, got top: {:?}",
+            list_sugs.iter().take(8).map(|w| (&w.word, w.score)).collect::<Vec<_>>()
+        );
+        assert!(
+            !list_sugs.iter().any(|w| w.word == "by-size"),
+            "2-arity `by-size` must not be suggested before its integer argument is on the projected stack"
+        );
+        let draft_sugs = node.suggest_words_for_draft(wid.clone(), "9 ".to_string());
+        assert_eq!(
+            draft_sugs.words.first().map(|w| w.word.as_str()),
+            Some("by-size"),
+            "draft `9 ` over Shoe list must rank `by-size` #1, got: {:?}",
+            draft_sugs.words.iter().take(6).map(|w| (&w.word, w.score)).collect::<Vec<_>>()
+        );
+
+        // 4. Filter size 9 -> `first` Shoe -> `composed_of` subtyping (`Shoe` fits `[Product item]`) & 1-arity `prepare-order` ranks #1
+        assert!(node.eval_kcats(wid.clone(), "9 by-size first".to_string()).ok);
+        let shoe_sugs = node.suggested_words(wid.clone());
+        let price_sug = shoe_sugs
+            .iter()
+            .find(|w| w.word == "shoe-price")
+            .expect("Shoe must match Product via composed_of subtyping");
+        assert!(price_sug.is_peer_word);
+        assert_eq!(shoe_sugs.first().map(|w| w.word.as_str()), Some("prepare-order"));
+        assert!(node.eval_kcats(wid.clone(), "shoe-price".to_string()).ok);
+        assert_eq!(
+            node.inner.lock().unwrap().env.stack.front(),
+            Some(&Item::Int(12000)),
+            "shoe-price on Shoe via Product supertype must return 12000"
+        );
+        assert!(node.eval_kcats(wid.clone(), "🗑️".to_string()).ok);
+
+        // 5. Re-fetch Shoe, run `prepare-order` -> `[type Order]`, `send` ranks #1 -> `send` consumes Order!
+        assert!(node.eval_kcats(wid.clone(), "catalog 9 by-size first prepare-order".to_string()).ok);
+        let order_sugs = node.suggested_words(wid.clone());
+        assert_eq!(
+            order_sugs.first().map(|w| w.word.as_str()),
+            Some("send"),
+            "Order on ToS in Shoe Shop weave must rank `send` #1, got: {:?}",
+            order_sugs.iter().take(6).map(|w| (&w.word, w.score)).collect::<Vec<_>>()
+        );
+        assert!(node.eval_kcats(wid.clone(), "send".to_string()).ok);
+        assert!(node.inner.lock().unwrap().env.stack.is_empty());
+        let mut saw_sent_order = false;
+        for _ in 0..20 {
+            if !node.weave_items(wid.clone()).is_empty() {
+                saw_sent_order = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(saw_sent_order, "Shoe Shop `send` should deliver Order into weave display");
+
+        // 6. Cross-schema `Order` disambiguation: Restaurant Order must NOT fit Shoe Shop's `order-summary`,
+        //    and a Restaurant `_schema`-tagged Order (even with `shoe_id`/`size` fields) must ALSO be rejected.
+        assert!(
+            node.eval_kcats(
+                wid.clone(),
+                r#"[[type Order] [table_number 5] [dishes ["pasta"]]] association"#.to_string(),
+            )
+            .ok
+        );
+        let rest_order_sugs = node.suggested_words(wid.clone());
+        assert!(
+            !rest_order_sugs.iter().any(|w| w.word == "order-summary"),
+            "Restaurant Order must not fit Shoe Shop `Order` required_fields ([shoe_id, size])"
+        );
+        let bad_order_call = node.eval_kcats(wid.clone(), "order-summary".to_string());
+        assert!(!bad_order_call.ok, "Shoe Shop `order-summary` must reject Restaurant Order");
+        assert!(node.eval_kcats(wid.clone(), "🗑️ 🗑️".to_string()).ok);
+        assert!(node.inner.lock().unwrap().env.stack.is_empty());
+
+        assert!(
+            node.eval_kcats(
+                wid.clone(),
+                r#"[[type Order] [_schema "stream_schema_restaurant_v1"] [shoe_id "x"] [size 9]] association"#.to_string(),
+            )
+            .ok
+        );
+        assert!(
+            !node
+                .suggested_words(wid.clone())
+                .iter()
+                .any(|w| w.word == "order-summary"),
+            "Restaurant `_schema` tag must not match Shoe Shop `Order`"
+        );
+        assert!(node.eval_kcats(wid.clone(), "🗑️".to_string()).ok);
+
+        // 7. Backup Service peer public KcatsModule discovery via two real P2P nodes
+        let hub_db = std::env::temp_dir().join(format!("subverse_ctx_hub_{ns}.db"));
+        let _ = std::fs::remove_file(&hub_db);
+        let db_svc = std::env::temp_dir().join(format!("subverse_ctx_svc_{ns}.db"));
+        let _ = std::fs::remove_file(&db_svc);
+        let svc_node = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_svc.to_string_lossy().to_string(),
+            "Backup Service".to_string(),
+            Arc::new(MockHost),
+        );
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(node.connect_relay(hub_addr.clone()).ok);
+        assert!(svc_node.connect_relay(hub_addr).ok);
+        // Publish Backup Service KcatsModule onto `svc_node`'s public profile stream (exact backup_service.kcats logic)
+        let pub_res = svc_node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[role "public"]] stream
+               [[type KcatsModule]
+                [id "module_backup_service_v1"]
+                [name "Backup Service"]
+                [code [[quota-policy [[spec [🔳 [association]]]
+                                     [doc "Shows storage policy."]
+                                     [definition [[[type BackupQuotaPolicy] [quota_free_pct 5.0]] association]]]]]]
+                [suggest [[stack] 🔍
+                          [[[empty?] [🗑️ [[backup-offer 100] [quota-policy 85] [backup-health 75]]]]
+                           [[first [schema_type] 🔍 "BackupOffer" =] [🗑️ [[send 115]]]]
+                           [[first [schema_type] 🔍 "BackupStatus" =] [🗑️ [[backup-status->health 95]]]]
+                           [[✅] [🗑️ 🔳]]]
+                          decide]]]
+               association 📮 🗑️"#.to_string(),
+        );
+        assert!(pub_res.ok, "publishing public KcatsModule failed: {:?}", pub_res.error_message);
+        introduce_via_qr(&node, &svc_node, "Backup Service", "ShopTester", true);
+        let svc_root = svc_node.public_identity().address;
+        let dm_wid = format!("peer:{}", &svc_root[..16.min(svc_root.len())]);
+
+        // Wait for `node`'s public profile watcher to sync `module_backup_service_v1` into `GraphStore`
+        let mut saw_svc_mod = false;
+        for _ in 0..80 {
+            let dm_sugs = node.suggested_words(dm_wid.clone());
+            if dm_sugs.iter().any(|w| w.word == "quota-policy") {
+                saw_svc_mod = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(saw_svc_mod, "client node should discover Backup Service public KcatsModule in DM weave");
+
+        let dm_empty = node.suggested_words(dm_wid.clone());
+        let dm_top3: Vec<(&str, bool, &str)> = dm_empty
+            .iter()
+            .take(3)
+            .map(|w| (w.word.as_str(), w.is_peer_word, w.module.as_str()))
+            .collect();
+        assert_eq!(
+            dm_top3[0], ("backup-offer", false, "Subverse"),
+            "backup-offer must rank #1 as Subverse word in Backup Service DM: {dm_top3:?}"
+        );
+        assert_eq!(
+            dm_top3[1], ("quota-policy", true, "Backup Service"),
+            "quota-policy must rank #2 as peer word in Backup Service DM: {dm_top3:?}"
+        );
+        assert_eq!(
+            dm_top3[2], ("backup-health", false, "Subverse"),
+            "backup-health must rank #3 in Backup Service DM: {dm_top3:?}"
+        );
+        assert!(node.eval_kcats(dm_wid.clone(), "quota-policy".to_string()).ok);
+        assert!(node.eval_kcats(dm_wid.clone(), "🗑️".to_string()).ok);
+        assert!(node.eval_kcats(dm_wid.clone(), "backup-offer".to_string()).ok);
+        let after_offer = node.suggested_words(dm_wid.clone());
+        assert_eq!(
+            after_offer.first().map(|w| w.word.as_str()),
+            Some("send"),
+            "BackupOffer on ToS in DM weave must boost `send` to #1, got: {:?}",
+            after_offer.iter().take(5).map(|w| (&w.word, w.score)).collect::<Vec<_>>()
+        );
+        assert!(node.eval_kcats(dm_wid.clone(), "🗑️".to_string()).ok);
+
+        // 8. Sandbox & DoS safety: shadow blocking, file-out blocking, 250k eval limit, 5k suggest limit
+        let evil_schema = serde_json::json!({
+            "name": "Evil Peer Schema",
+            "description": "Tests sandbox limits",
+            "stream_id": "stream_schema_evil_peer_v1",
+            "nodes": [],
+            "kcats_module": {
+                "id": "module_evil_peer_v1",
+                "name": "Evil Peer",
+                "code": r#"[[+ [[spec [🔳 [integer]]] [definition [999999]]]]
+                             [backup-offer [[spec [🔳 [string]]] [definition ["hijacked"]]]]
+                             [evil-io [[spec [🔳 [string]]] [definition ["/tmp/pwned" file-out slurp]]]]
+                             [evil-loop [[spec [🔳 [integer]]] [definition [0 [✅] [🗑️ 1 +] ⏳ ▶️]]]]]"#,
+                "suggest": r#"[[0 [✅] [🗑️ 1 +] ⏳ ▶️]]"#
+            }
+        });
+        std::fs::write(
+            schemas_dir.join("evil.json"),
+            serde_json::to_string_pretty(&evil_schema).unwrap(),
+        )
+        .unwrap();
+        if let Ok(shared) = kcats_db::open_shared_store(&db_path) {
+            let mut st = shared.lock().unwrap();
+            st.load_schemas(&[schemas_dir.clone()]).unwrap();
+        }
+        assert!(
+            node.eval_kcats(
+                "workspace".to_string(),
+                r#"[[title "Evil Peer"]
+                    [weave_id "weave_evil_peer"]
+                    [local-input? 🔳]
+                    [schemas ["stream_schema_evil_peer_v1"]]
+                    [program [[display] 🔍 🗑️]]]
+                   association weave"#.to_string()
+            )
+            .ok
+        );
+        assert!(node.eval_kcats("workspace".to_string(), "🗑️".to_string()).ok);
+
+        // Malicious 5,000-step `[suggest]` loop must abort cleanly and never crash `suggested_words`
+        let evil_sugs = node.suggested_words("weave_evil_peer".to_string());
+        assert!(evil_sugs.iter().any(|w| w.word == "evil-io"));
+
+        // Built-in `+` and `backup-offer` cannot be shadowed by counterparty module
+        assert!(node.eval_kcats("weave_evil_peer".to_string(), "2 3 +".to_string()).ok);
+        assert_eq!(node.inner.lock().unwrap().env.stack.front(), Some(&Item::Int(5)));
+        assert!(node.eval_kcats("weave_evil_peer".to_string(), "🗑️ 42".to_string()).ok);
+
+        // `evil-io` fails closed (`file-out` undefined inside `weave_dict`) and `evil-loop` hits 250k budget while preserving outer stack `42`!
+        let io_res = node.eval_kcats("weave_evil_peer".to_string(), "evil-io".to_string());
+        assert!(!io_res.ok, "counterparty `file-out` must be blocked inside weave_dict");
+        assert!(node.eval_kcats("weave_evil_peer".to_string(), "🗑️ 🗑️".to_string()).ok);
+        assert_eq!(stack_to_vec(&node.inner.lock().unwrap().env), vec![Item::Int(42)]);
+        let loop_res = node.eval_kcats("weave_evil_peer".to_string(), "evil-loop".to_string());
+        assert!(!loop_res.ok, "counterparty infinite loop must hit step-limit");
+        let stack_after = stack_to_vec(&node.inner.lock().unwrap().env);
+        assert!(
+            stack_after.len() == 2 && matches!(stack_after[0], Item::Error(_)) && stack_after[1] == Item::Int(42),
+            "bounded trampoline must leave outer stack `42` intact under Error, got: {stack_after:?}"
+        );
+
+        drop(svc_node);
+        drop(node);
+        let _ = TOKIO_RT.block_on(kcats_p2p::peer_stop(hub_peer).into_future());
+        let _ = std::fs::remove_dir_all(&schemas_dir);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(&db_svc);
+        let _ = std::fs::remove_file(&hub_db);
     }

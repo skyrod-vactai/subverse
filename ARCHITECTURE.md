@@ -28,19 +28,20 @@
 | `weaves.rs` | Workspace weave, custom weave spec parsing & launching, `apply_persisted_weave_item`, starter batteries, pause/resume/hide/delete, peer/group weave creation |
 | `weave_pumps.rs` | Outbound item append, receiver draining, weave input watchers, local input pumps, display pump, preview summaries |
 | `vault_sync.rs` | Vault stream/device/persona item builders & parsers, contacts/settings reconciliation, intro & identity-link gating, `hydrate_weave_inputs_sync` |
-| `mesh_watchers.rs` | DHT slot helpers, own/sibling/public profile watchers, `Snippet` → `view:` stream materializer (`materialize_snippet_event_async`), device manifest sync, DM slot announce/poll, system & role stream watchers, relay dialer, background mesh worker |
+| `mesh_watchers.rs` | DHT slot helpers, own/sibling/public profile watchers, `Snippet` → `view:` stream materializer (`materialize_snippet_event_async`), device manifest sync, DM slot announce/poll, system & role stream watchers, universal commit-bus substream/key watcher, relay dialer, background mesh worker |
 | `pairing_qr.rs` | Multi-device pairing offer/grant payloads & watcher, onboarding status snapshot, QR presenter/scanner handshakes, trusted intro commit & auto-intros |
 | `intro.rs` | Introduction / brokered-introduction protocol primitives & payload codecs |
 | `node_actor.rs` | Single `node` (`AXIOM_NODE` / `AXIOM_WEAVE_NODE`) `kcats` axiom & async actor bridging per-action `handoff` pipes (`streams`, `weaves`, `personas`, `follow`, `notify`, `os`) to `SubverseNode` |
 | `axioms.rs` | Async domain helpers called by `node_actor.rs`, persona & intro-party resolvers, profile spec parser |
-| `blobs.rs` | Blob/image/audio/file stream builders, attachment filename/MIME/open-safety checks, recursive stream sync, read/write cap store registration, O(1) commit key-indexer |
+| `blobs.rs` | Blob/image/audio/file stream builders, attachment filename/MIME/open-safety checks, unified substream extractor & commit-driven recursive substream/key scanner (`scan_commits_for_keys_and_substreams`), read/write cap store registration |
 | `backup.rs` | F2F blind backup manifest (`BackupTarget`), DM `BackupOffer`/`BackupAcceptance`/`BackupStatus`, per-contact MB/`% free` quota enforcement & `half_life` decay eviction |
 | `relations.rs` | Author identity name lookup, relation counts, item refs, reply/citation edge extraction & queries |
 | `notifications.rs` | `install_subverse_module`, sandbox revoked-word lists, notify policy prefs & predicate evaluation |
 | `ui_model.rs` | Platform-neutral `UiNode` / `UiAction` / snapshot types exported over UniFFI to Desktop & Android |
 | `mapper.rs` | Maps `kcats` `Item`s and weave records into `UiNode` trees (`ui_model.rs`) |
 | `markdown_doc.rs` | Markdown document parsing, anchor extraction, and `UiNode` rendering |
-| `word_help.rs` | `kcats` word completion, dictionary docs, and contextual stack suggestions |
+| `schema_modules.rs` | `SchemaModuleRegistry` $O(1)$ `TypeOracle` (`NodeType`, `composed_of`, `required_fields`, `_schema`/`<b64>/Type` disambiguation), per-weave `KcatsModule` bounded `confine` overlays & `send`, pure-`functional` `[suggest]` score booster |
+| `word_help.rs` | `kcats` word completion, dictionary docs, continuous stack + `[suggest]` scoring, counterparty `is_peer_word` tagging |
 | `audio.rs` | Audio waveform/metadata helpers |
 | `vcard.rs` | vCard import/export helpers |
 | `visual_hash.rs` | Deterministic visual-hash / avatar generation for IDs and roots |
@@ -87,6 +88,7 @@ Root package: `android/app/src/main/java/org/skyrod/subverse/`
 | `ui/WorkbenchComponents.kt` | Compose kcats workbench, stack pills, completions |
 | `ui/RichViewerComponents.kt` | Rich media / document / file attachment viewers |
 | `ui/OnboardingAndIntroSheets.kt` | Onboarding, QR pairing, and brokered-intro sheets |
+| `ui/PersonaProfileSheet.kt` | Compose sheet for creating named personas & editing public profiles |
 | `ui/VisualHashBadge.kt` | Compose visual-hash avatar badge |
 
 ---

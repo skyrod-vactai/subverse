@@ -1297,7 +1297,7 @@ fun MarkdownDocComposerDialog(
                                         onClick = { insertSnippet("\n$snip\n") },
                                         label = {
                                             Text(
-                                                text = "+ #${pill.index} ${pill.typeName}: ${pill.summary}",
+                                                text = "+ #${pill.index} ${stackPillDisplayLabel(pill)}",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis

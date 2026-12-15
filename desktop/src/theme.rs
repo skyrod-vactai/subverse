@@ -502,6 +502,8 @@ pub struct Palette {
     pub text_muted: Color,
     pub accent: Color,
     pub accent_soft: Color,
+    pub peer_accent: Color,
+    pub peer_accent_soft: Color,
     pub ok: Color,
     pub warn: Color,
     pub danger: Color,
@@ -521,6 +523,8 @@ impl Palette {
                 text_muted: Color::from_rgb8(146, 160, 182),
                 accent: Color::from_rgb8(96, 165, 250),
                 accent_soft: Color::from_rgba(0.376, 0.647, 0.980, 0.16),
+                peer_accent: Color::from_rgb8(245, 158, 11),
+                peer_accent_soft: Color::from_rgba(0.961, 0.620, 0.043, 0.18),
                 ok: Color::from_rgb8(74, 222, 128),
                 warn: Color::from_rgb8(251, 191, 36),
                 danger: Color::from_rgb8(248, 113, 113),
@@ -537,6 +541,8 @@ impl Palette {
                 text_muted: Color::from_rgb8(96, 109, 130),
                 accent: Color::from_rgb8(37, 99, 235),
                 accent_soft: Color::from_rgba(0.145, 0.388, 0.922, 0.12),
+                peer_accent: Color::from_rgb8(180, 83, 9),
+                peer_accent_soft: Color::from_rgba(0.706, 0.325, 0.035, 0.13),
                 ok: Color::from_rgb8(22, 163, 74),
                 warn: Color::from_rgb8(217, 119, 6),
                 danger: Color::from_rgb8(220, 38, 38),
@@ -731,6 +737,33 @@ pub fn subtle_button(
             border: Border {
                 color: if active { p.accent } else { p.border_subtle },
                 width: 1.0,
+                radius: radius.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn peer_word_button(
+    dark: bool,
+    active: bool,
+    radius: f32,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let p = Palette::for_theme(dark);
+        let bg = match status {
+            button::Status::Hovered | button::Status::Pressed => Color {
+                a: 0.28,
+                ..p.peer_accent
+            },
+            _ => p.peer_accent_soft,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: p.peer_accent,
+            border: Border {
+                color: p.peer_accent,
+                width: if active { 1.5 } else { 1.0 },
                 radius: radius.into(),
             },
             ..Default::default()

@@ -1225,7 +1225,7 @@ impl SubverseNode {
         substream_events.extend(cites_edges.clone());
 
         let (_doc_pipe, doc_sid, doc_pk, doc_key_opt) =
-            match create_populated_substream(&peer_assoc, true, false, &substream_events) {
+            match create_populated_substream(&peer_assoc, true, true, &substream_events) {
                 Ok(ok) => ok,
                 Err(msg) => {
                     let depth = self.inner.lock().unwrap().env.stack.len() as u32;
@@ -2830,15 +2830,7 @@ impl SubverseNode {
     }
 
     pub fn suggested_words(&self, weave_id: String) -> Vec<SuggestedWord> {
-        let guard = self.inner.lock().unwrap();
-        word_help::suggest_words_for_draft(
-            &guard.env,
-            &weave_id,
-            "",
-            guard.subverse_module_ns.as_deref(),
-            &guard.mru_words,
-        )
-        .words
+        self.suggest_words_for_draft(weave_id, String::new()).words
     }
 
     pub fn suggest_words_for_draft(
@@ -2846,13 +2838,31 @@ impl SubverseNode {
         weave_id: String,
         draft_before_cursor: String,
     ) -> WordSuggestionsResult {
-        let guard = self.inner.lock().unwrap();
-        word_help::suggest_words_for_draft(
-            &guard.env,
+        let (overlay, subverse_ns, mru_words, schema_registry) = {
+            let guard = self.inner.lock().unwrap();
+            (
+                build_weave_overlay_env(&self.db_path, &guard, &weave_id),
+                guard.subverse_module_ns.clone(),
+                guard.mru_words.clone(),
+                guard.schema_registry.clone(),
+            )
+        };
+        let active_quots = overlay.active_suggest_quotations;
+        let boost_fn = |proj: &[word_help::ProjectedSlot]| {
+            eval_suggest_boosts(&schema_registry, &active_quots, proj, &mru_words, &weave_id)
+        };
+        let ctx = word_help::SuggestContext {
+            subverse_ns: subverse_ns.as_deref(),
+            local_modules: Some(&overlay.local_modules),
+            peer_modules: Some(&overlay.peer_modules),
+            dynamic_boost_fn: Some(&boost_fn),
+        };
+        word_help::suggest_words_for_draft_with_context(
+            &overlay.env,
             &weave_id,
             &draft_before_cursor,
-            guard.subverse_module_ns.as_deref(),
-            &guard.mru_words,
+            &ctx,
+            &mru_words,
         )
     }
 
@@ -2862,14 +2872,32 @@ impl SubverseNode {
         prefix: String,
         draft_before_cursor: String,
     ) -> Vec<WordCompletion> {
-        let guard = self.inner.lock().unwrap();
-        word_help::complete_token(
-            &guard.env,
+        let (overlay, subverse_ns, mru_words, schema_registry) = {
+            let guard = self.inner.lock().unwrap();
+            (
+                build_weave_overlay_env(&self.db_path, &guard, &weave_id),
+                guard.subverse_module_ns.clone(),
+                guard.mru_words.clone(),
+                guard.schema_registry.clone(),
+            )
+        };
+        let active_quots = overlay.active_suggest_quotations;
+        let boost_fn = |proj: &[word_help::ProjectedSlot]| {
+            eval_suggest_boosts(&schema_registry, &active_quots, proj, &mru_words, &weave_id)
+        };
+        let ctx = word_help::SuggestContext {
+            subverse_ns: subverse_ns.as_deref(),
+            local_modules: Some(&overlay.local_modules),
+            peer_modules: Some(&overlay.peer_modules),
+            dynamic_boost_fn: Some(&boost_fn),
+        };
+        word_help::complete_token_with_context(
+            &overlay.env,
             &prefix,
             &draft_before_cursor,
             &weave_id,
-            guard.subverse_module_ns.as_deref(),
-            &guard.mru_words,
+            &ctx,
+            &mru_words,
         )
     }
 
@@ -2887,7 +2915,6 @@ impl SubverseNode {
     }
 
     pub fn eval_kcats(&self, weave_id: String, code: String) -> EvalOutcome {
-        let _ = &weave_id;
         let trimmed = code.trim();
         if trimmed.is_empty() {
             let depth = self.inner.lock().unwrap().env.stack.len() as u32;
@@ -2903,15 +2930,21 @@ impl SubverseNode {
         let active_writer_opt = active_writer
             .provisioned
             .then(|| active_writer.root_address.clone());
-        let (mut env_val, self_weak, prev_running) = {
+        let (overlay, self_weak, prev_running) = {
             let guard = self.inner.lock().unwrap();
             let pr: Vec<(String, bool)> = guard
                 .weaves
                 .iter()
                 .map(|(id, w)| (id.clone(), w.summary.is_running))
                 .collect();
-            (guard.env.clone(), guard.self_ref.clone(), pr)
+            (
+                build_weave_overlay_env(&self.db_path, &guard, &weave_id),
+                guard.self_ref.clone(),
+                pr,
+            )
         };
+        let mut env_val = overlay.env;
+        let overlay_namespaces = overlay.overlay_namespaces;
         let program_with_handler = format!("{trimmed} handle");
         let parse_res = serialize::parse_input(&mut env_val, program_with_handler);
 
@@ -2945,19 +2978,24 @@ impl SubverseNode {
                     }
                 }
 
+                let recognized_words = if unwrapped_subverse_err.is_none()
+                    && !matches!(env_val.stack.front(), Some(Item::Error(_)))
+                {
+                    word_help::extract_recognized_words(&env_val, trimmed)
+                } else {
+                    Vec::new()
+                };
+                strip_weave_overlay(&mut env_val, &overlay_namespaces);
+
                 let mut guard = self.inner.lock().unwrap();
                 guard.env = env_val;
-                if unwrapped_subverse_err.is_none()
-                    && !matches!(guard.env.stack.front(), Some(Item::Error(_)))
-                {
-                    for canonical in word_help::extract_recognized_words(&guard.env, trimmed) {
-                        if let Some(pos) = guard.mru_words.iter().position(|x| x == &canonical) {
-                            guard.mru_words.remove(pos);
-                        }
-                        guard.mru_words.insert(0, canonical);
+                for canonical in recognized_words {
+                    if let Some(pos) = guard.mru_words.iter().position(|x| x == &canonical) {
+                        guard.mru_words.remove(pos);
                     }
-                    guard.mru_words.truncate(32);
+                    guard.mru_words.insert(0, canonical);
                 }
+                guard.mru_words.truncate(32);
                 guard.history.push(HistoryEntry {
                     action_label: "Eval".to_string(),
                     kcats_source: trimmed.to_string(),
@@ -3017,6 +3055,7 @@ impl SubverseNode {
                 }
             }
             Err(e) => {
+                strip_weave_overlay(&mut env_val, &overlay_namespaces);
                 let depth = env_val.stack.len() as u32;
                 let mut guard = self.inner.lock().unwrap();
                 guard.env = env_val;
@@ -5634,5 +5673,136 @@ impl SubverseNode {
         self.run_weave_lifecycle_op(|keys, guard, writes, _pumps, _watchers, touched, prefs_dirty| {
             delete_weave_locked(keys, guard, &weave_id, writes, touched, prefs_dirty)
         })
+    }
+
+    pub fn personas(&self) -> Vec<PersonaInfo> {
+        self.personas_internal()
+    }
+
+    pub fn active_persona(&self) -> PersonaInfo {
+        self.active_persona_internal()
+    }
+
+    pub fn weave_persona_status(&self, weave_id: String) -> Option<WeavePersonaStatus> {
+        self.weave_persona_status_internal(weave_id)
+    }
+
+    pub fn active_persona_profile_draft(&self) -> ParsedProfileDraft {
+        self.active_persona_profile_draft_internal()
+    }
+
+    pub fn switch_active_persona(&self, root_or_label: String) -> PersonaActionResult {
+        match self.set_active_persona(root_or_label) {
+            Ok(p) => PersonaActionResult {
+                ok: true,
+                error_message: None,
+                persona: Some(p),
+                weave_id: None,
+            },
+            Err(e) => PersonaActionResult {
+                ok: false,
+                error_message: Some(e),
+                persona: None,
+                weave_id: None,
+            },
+        }
+    }
+
+    pub fn select_weave_as_owner(&self, weave_id: String) -> EvalOutcome {
+        let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+        match self.select_weave_and_act_as(weave_id) {
+            Ok(_) => EvalOutcome {
+                ok: true,
+                error_message: None,
+                stack_depth: depth,
+            },
+            Err(e) => EvalOutcome {
+                ok: false,
+                error_message: Some(e),
+                stack_depth: depth,
+            },
+        }
+    }
+
+    pub fn create_named_persona_action(
+        &self,
+        display_name: String,
+        avatar_glyph: Option<String>,
+    ) -> PersonaActionResult {
+        match self.create_named_persona(display_name, avatar_glyph) {
+            Ok(p) => PersonaActionResult {
+                ok: true,
+                error_message: None,
+                persona: Some(p),
+                weave_id: None,
+            },
+            Err(e) => PersonaActionResult {
+                ok: false,
+                error_message: Some(e),
+                persona: None,
+                weave_id: None,
+            },
+        }
+    }
+
+    pub fn create_anonymous_persona_action(&self, label_hint: Option<String>) -> PersonaActionResult {
+        match self.create_anonymous_persona(label_hint) {
+            Ok(p) => PersonaActionResult {
+                ok: true,
+                error_message: None,
+                persona: Some(p),
+                weave_id: None,
+            },
+            Err(e) => PersonaActionResult {
+                ok: false,
+                error_message: Some(e),
+                persona: None,
+                weave_id: None,
+            },
+        }
+    }
+
+    pub fn start_fresh_anon_chat_weave(&self, existing_peer_weave_id: String) -> PersonaActionResult {
+        match self.start_fresh_anon_chat(existing_peer_weave_id) {
+            Ok(wid) => PersonaActionResult {
+                ok: true,
+                error_message: None,
+                persona: Some(self.active_persona_internal()),
+                weave_id: Some(wid),
+            },
+            Err(e) => PersonaActionResult {
+                ok: false,
+                error_message: Some(e),
+                persona: None,
+                weave_id: None,
+            },
+        }
+    }
+
+    pub fn link_persona_in_weave(&self, weave_id: String, target_root_address: String) -> EvalOutcome {
+        self.link_local_persona_in_weave(weave_id, target_root_address)
+    }
+
+    pub fn start_qr_intro_with_choice(&self, choice: IntroIdentityChoice) -> QrIntroStage {
+        match self.start_qr_introduction_as(choice) {
+            Ok(st) => st,
+            Err(e) => QrIntroStage::Failed { message: e },
+        }
+    }
+
+    pub fn apply_profile_patch(&self, patch: PersonaProfilePatch) -> EvalOutcome {
+        let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+        match self.apply_active_persona_profile_patch(patch) {
+            Ok(_) => EvalOutcome {
+                ok: true,
+                error_message: None,
+                stack_depth: depth,
+            },
+            Err(e) => EvalOutcome {
+                ok: false,
+                error_message: Some(e),
+                stack_depth: depth,
+            },
+        }
     }
 }

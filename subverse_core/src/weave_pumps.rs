@@ -666,24 +666,6 @@ pub(crate) fn spawn_weave_input_watchers(
                     }
                 }
 
-                let mut unresolved_blobs = Vec::new();
-                if let Some(entries) = extract_assoc_entries(&msg_item) {
-                    if let Some(content) = entries.get("content") {
-                        sync_referenced_streams_recursively(
-                            &peer_assoc,
-                            &node_live.db_path,
-                            content,
-                            0,
-                        )
-                        .await;
-                        collect_unresolved_blob_streams(
-                            &node_live.db_path,
-                            content,
-                            &mut unresolved_blobs,
-                            0,
-                        );
-                    }
-                }
                 let msg_author_id = extract_assoc_entries(&msg_item)
                     .and_then(|e| e.get("author_id").and_then(item_as_str))
                     .unwrap_or_default();
@@ -736,46 +718,6 @@ pub(crate) fn spawn_weave_input_watchers(
                             );
                         })
                         .await;
-                    }
-                    for blob_sid in unresolved_blobs {
-                        let weak_late = Weak::clone(&weak_w);
-                        let db_late = node_live.db_path.clone();
-                        let wid_late = wid_task.clone();
-                        TOKIO_RT.spawn(async move {
-                            let mut rx = kcats_db::subscribe_local_stream(&db_late, &blob_sid);
-                            let deadline =
-                                tokio::time::Instant::now() + Duration::from_secs(60);
-                            loop {
-                                let has_items = kcats_db::open_shared_store(&db_late)
-                                    .ok()
-                                    .and_then(|s| {
-                                        s.lock().ok().map(|g| {
-                                            !kcats_db::read_stream_items_from_store(&g, &blob_sid)
-                                                .is_empty()
-                                        })
-                                    })
-                                    .unwrap_or(false);
-                                if has_items {
-                                    if let Some(node_ref) = weak_late.upgrade() {
-                                        let depth =
-                                            node_ref.inner.lock().unwrap().env.stack.len() as u32;
-                                        node_ref.host.on_event(NodeEvent::WeaveUpdated {
-                                            weave_id: wid_late,
-                                        });
-                                        node_ref
-                                            .host
-                                            .on_event(NodeEvent::StackChanged { depth });
-                                    }
-                                    break;
-                                }
-                                let now = tokio::time::Instant::now();
-                                if now >= deadline {
-                                    break;
-                                }
-                                let wait = (deadline - now).min(Duration::from_secs(2));
-                                let _ = tokio::time::timeout(wait, rx.changed()).await;
-                            }
-                        });
                     }
                 }
             }

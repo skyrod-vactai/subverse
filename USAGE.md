@@ -487,7 +487,7 @@ Notice unqueried Wikidata buckets (e.g. `Q4361`) stay unsynced (`0` rows in `sub
 ### Local Scripts (`scripts/`)
 - [`scripts/run_desktop.sh`](scripts/run_desktop.sh): exports `/home/v/.rustup` + `/home/v/.cargo/bin` if present and runs `cargo run "$@"` in `desktop/` (supports `--build-only`).
 - [`scripts/run_relay_hub.sh`](scripts/run_relay_hub.sh): starts a local `kcats` libp2p Relay v2 + Kademlia server on port `41017` (`SUBVERSE_RELAY_PORT`, `SUBVERSE_HUB_DB`) and auto-configures `adb reverse tcp:41017` for USB-connected Android devices.
-- [`scripts/sync_android.sh`](scripts/sync_android.sh): builds Kotlin UniFFI bindings, Android native libraries, `kcats` stdlib cache, and JSON schemas into `android/app`.
+- [`scripts/sync_android.sh`](scripts/sync_android.sh): builds Kotlin UniFFI bindings, Android native libraries, `kcats` stdlib cache, and JSON schemas into `android/app`, and assembles `android/app/build/outputs/apk/debug/app-debug.apk` by default (use `-i`/`--install` to also install via Gradle, or `--no-apk` to skip Gradle).
 
 ### Deploying Updates to `jweiss@server`
 On `jweiss@server` (`home.jweiss.com`, Fedora 43, system `rustc`), `~/workspace/kcats` and `~/workspace/subverse` track local `server` branches tailored for the server's directory layout (`./vendor/graph_store` / `../../kcats/vendor/graph_store`, `.cargo/config.toml` removed so system `gcc`/`cc` is used instead of workstation `clang`+`lld`), and systemd user unit `subverse-relay.service` runs `/home/jweiss/workspace/kcats/target/release/kcats` on port `41017`.
@@ -743,4 +743,54 @@ backup-status
 backup-health
 ;; Refresh your own backup_manifest after creating new streams/posts:
 node [backup sync] 🔍 🔳 ask 📤 •🗑️
+```
+
+---
+
+## Contextual Schema & Counterparty `KcatsModule`s
+
+Weaves and `SchemaStream`s can package domain `NodeType` contracts, `kcats` words, and contextual `[suggest]` ranking rules without leaking across weaves or mutating non-workspace dictionaries.
+
+### 1. Domain `NodeType` Contracts in `[spec]` (`SchemaModuleRegistry`)
+- `SchemaModuleRegistry` plugs into `kcats`'s $O(1)$ `TypeOracle` so words can declare schema `NodeType`s directly in `[spec]` (for example `[spec [[[Shoe shoe]] [Order]]]`, `[spec [[[BackupOffer offer]] [BackupAcceptance]]]`, or explicit stream-qualified namespaces like `[<b64_or_stream_id>/Order]`).
+- Polymorphic words can declare $O(1)$ union `[spec]` slots via `[[[Type1 Type2 ...] param_name]]` (for example `follow` accepts `[[[SubverseIdentity Stream SubverseStream string] target]]` and tooltips display `[SubverseIdentity|Stream|SubverseStream|string target]` instead of generic `sized`), matching when the stack item satisfies any listed type while suppressing unrelated collections/types.
+- Type checking stays strictly $O(1)$ (no fake `list<T>` element-wise scans):
+  - Checks `required_fields` (and `(required)` entries from schema `fields`) declared on matching `NodeType`s in `current_nodes`.
+  - Honors transitive `composed_of` supertypes (e.g., a `Shoe` matches a word expecting `[Product item]`, with smaller score bonus than exact distance-`0` matches).
+  - Disambiguates colliding type names across schemas (such as `Order` in Shoe Shop vs. Restaurant) via `[type ...]` word namespace, explicit `_schema` field, `required_fields`, and the module's active schema scope.
+
+### 2. Packaging `KcatsModule`s
+`SchemaModuleRegistry` loads `KcatsModule` definitions from any of three sources:
+1. **JSON `SchemaStream`s** (`graph_node/schemas/*.json`): via `"kcats_module": { "id", "name", "code", "suggest" }` or a `"type": "KcatsModule"` entry in `"nodes"` (optionally linked to schemas via `"part_of"` edges). Global `stream_schema_core_v1` / `stream_schema_subverse_*` modules apply in `"workspace"` (`is_peer_word = false`, group `"Subverse"`), whereas third-party domain schemas stay scoped to matching weaves.
+2. **Peer Public Profile Streams** (`[[role "public"]] stream`): any `[type KcatsModule]` published on a contact's unencrypted public profile stream (`_asserter == peer_root`) is automatically discovered and activated in your 1:1 DM weave with that peer. For example, [`scripts/backup_service.kcats`](scripts/backup_service.kcats) publishes `quota-policy` and its `[suggest]` booster to `[[role "public"]] stream`.
+3. **`[type Weave]` Specs**: reference `[schemas ["<schema_stream_id>" ...]]` or attach an inline `[kcats_module ...]` association directly inside the weave spec.
+
+### 3. Per-Weave `confine` Overlays, `send`, and `[suggest]` Sandbox
+- **Single Global Stack, Scoped Overlays**: Counterparty and domain modules compile against `weave_dict` (filesystem, sockets, and wallet keys stripped) and run inside a `250,000`-step `confine` trampoline (`spawn` → `evaluate-bounded` → `[stack] 🔍 restore`) over the single global stack. Built-in `kcats`, `Subverse`, and `send` words cannot be shadowed by counterparty modules, and overlay namespaces are stripped after every evaluation so words never leak into `"workspace"` or other weaves.
+- **Global Subverse Entity Words (`stream_schema_subverse_public_v1`)**:
+  - Domain-typed query builders on `SubverseIdentity`: `identity-keys` (delegated & DH keys + revocations), `identity-contacts` (linked `Person`, DH key, contact endpoints), `introduced-peers` (`1..6` hop trust paths), `identity-links` (`same_actor_as` links), `identity-streams` (`StreamMeta` authored by identity), plus `person-endpoints` on `Person` (compose any of these with `trusted` / `graph-query` / `graph-watch`).
+  - Polymorphic entity support: `identity-status` accepts a `SubverseIdentity` / `Persona` (`[address]`) as well as `root-id`/`script-hash`/keypair/string; `act-as` accepts a `Persona` or `SubverseIdentity` association as well as a string; `schema` accepts a `NodeType` association or type-name string.
+- **Weave-Contextual `send`**: Writable non-workspace weaves expose `send` (`( [item payload] -- )`) to send the top-of-stack payload directly into the active weave.
+- **Pure-`functional` `[suggest]` Score Booster**: Optional `[suggest]` quotations evaluate locally inside `kcats`'s pure `functional` sandbox (`5,000`-step budget, zero I/O or network access) against `[[stack ...] [last_word ...] [weave_id ...]]` (each stack slot descriptor carries `kcats_type`, `schema_type`, $O(1)$ `first_type` peek on lists/sets, `count`, and up to 16 `keys`) and emit `[[word delta] ...]` boosts clamped to `-50..=120`.
+- **Desktop & Android UX**:
+  - Counterparty module chips render with a distinct warm amber/gold accent (`is_peer_word = true`).
+  - Empty non-workspace weaves display clickable **First Action** cards for top boosted 0-arity actions.
+  - Clicking a word chip (`ChipWordClicked` on Desktop, chip tap on Android) executes immediately when the editor is empty and inserts into the draft when the editor already contains text.
+
+### Example: Publishing a Public Counterparty `KcatsModule`
+```kcats
+[[role "public"]] stream
+[[type KcatsModule]
+ [id "module_backup_service_v1"]
+ [name "Backup Service"]
+ [code [[quota-policy [[spec [🔳 [association]]]
+                      [doc "Shows this Backup Service's storage policy."]
+                      [definition [[[type BackupQuotaPolicy] [quota_free_pct 5.0]] association]]]]]]
+ [suggest [[stack] 🔍
+           [[[empty?] [🗑️ [[backup-offer 100] [quota-policy 85] [backup-health 75]]]]
+            [[first [schema_type] 🔍 "BackupOffer" =] [🗑️ [[send 115]]]]
+            [[first [schema_type] 🔍 "BackupStatus" =] [🗑️ [[backup-status->health 95]]]]
+            [[✅] [🗑️ 🔳]]]
+           decide]]]
+association 📮 🗑️
 ```

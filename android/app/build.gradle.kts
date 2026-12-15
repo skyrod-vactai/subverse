@@ -66,11 +66,14 @@ dependencies {
     // to avoid pulling ~53 MiB of unused icon DEX into every debug APK.
     implementation("androidx.compose.material:material-icons-core")
 
-    // Required by UniFFI-generated Kotlin JNA bindings
-    implementation("net.java.dev.jna:jna:5.14.0@aar")
+    // Required by UniFFI-generated Kotlin JNA bindings (5.17+ aligns libjnidispatch.so for 16 KB pages)
+    implementation("net.java.dev.jna:jna:5.18.1@aar")
+
+    // 16 KB RELRO-aligned native library (overrides transitive 1.0.1 from Compose BOM)
+    implementation("androidx.graphics:graphics-path:1.1.0")
 
     // 100% FOSS / Play-Services-free CameraX + ZXing QR generation & scanning
-    val cameraxVersion = "1.4.1"
+    val cameraxVersion = "1.5.2"
     implementation("androidx.camera:camera-core:$cameraxVersion")
     implementation("androidx.camera:camera-camera2:$cameraxVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")

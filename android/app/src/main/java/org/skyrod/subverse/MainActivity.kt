@@ -87,6 +87,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -112,21 +113,27 @@ import org.skyrod.subverse.ffi.DeviceDelegationInfo
 import org.skyrod.subverse.ffi.HistoryEntry
 import org.skyrod.subverse.ffi.HostNetworkState
 import org.skyrod.subverse.ffi.ItemRelationsView
+import org.skyrod.subverse.ffi.IntroIdentityChoice
 import org.skyrod.subverse.ffi.IntroPolicy
 import org.skyrod.subverse.ffi.OnboardingStage
 import org.skyrod.subverse.ffi.OnboardingStatus
 import org.skyrod.subverse.ffi.PairDeviceStage
+import org.skyrod.subverse.ffi.ParsedProfileDraft
 import org.skyrod.subverse.ffi.PeerMeshStatus
 import org.skyrod.subverse.ffi.PendingIntroView
+import org.skyrod.subverse.ffi.PersonaInfo
 import org.skyrod.subverse.ffi.PublicIdentity
 import org.skyrod.subverse.ffi.QrIntroStage
 import org.skyrod.subverse.ffi.ResponseTargetOption
+import org.skyrod.subverse.ffi.SchemaSummary
 import org.skyrod.subverse.ffi.StackPill
+import org.skyrod.subverse.ffi.StarterWeaveInfo
 import org.skyrod.subverse.ffi.SubverseNode
 import org.skyrod.subverse.ffi.SuggestedWord
 import org.skyrod.subverse.ffi.UiKind
 import org.skyrod.subverse.ffi.UiTree
 import org.skyrod.subverse.ffi.WeaveItem
+import org.skyrod.subverse.ffi.WeavePersonaStatus
 import org.skyrod.subverse.ffi.WeaveSummary
 import org.skyrod.subverse.ui.DocumentReaderDialog
 import org.skyrod.subverse.ui.CopyIdChip
@@ -139,6 +146,8 @@ import org.skyrod.subverse.ui.LinkNewDeviceSheet
 import org.skyrod.subverse.ui.MarkdownDocComposerDialog
 import org.skyrod.subverse.ui.OnlineIntroConfirmDialog
 import org.skyrod.subverse.ui.PersonaBadgeButton
+import org.skyrod.subverse.ui.PersonaProfileSheet
+import org.skyrod.subverse.ui.ProfileSheetMode
 import org.skyrod.subverse.ui.QrIntroduceSheet
 import org.skyrod.subverse.ui.ReceptionBarsButton
 import org.skyrod.subverse.ui.RespondDialog
@@ -148,7 +157,9 @@ import org.skyrod.subverse.ui.UiRenderCallbacks
 import org.skyrod.subverse.ui.UiTreeView
 import org.skyrod.subverse.ui.VisualHashBadge
 import org.skyrod.subverse.ui.UpgradeDelegationDialog
+import org.skyrod.subverse.ui.isEmptyListPill
 import org.skyrod.subverse.ui.rememberDecodedBitmap
+import org.skyrod.subverse.ui.stackPillDisplaySummary
 
 class MainActivity : ComponentActivity() {
     private val requestNotificationPermission =
@@ -251,6 +262,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var refreshTick by remember { mutableIntStateOf(0) }
 
     var weaves by remember { mutableStateOf<List<WeaveSummary>>(emptyList()) }
+    var starterWeaves by remember { mutableStateOf<List<StarterWeaveInfo>>(emptyList()) }
+    var loadedSchemas by remember { mutableStateOf<List<SchemaSummary>>(emptyList()) }
     var weaveItems by remember { mutableStateOf<List<WeaveItem>>(emptyList()) }
     var stackPills by remember { mutableStateOf<List<StackPill>>(emptyList()) }
     var selectedSlot by remember { mutableIntStateOf(0) }
@@ -276,6 +289,13 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var relationsModalState by remember { mutableStateOf<RelationsUiState?>(null) }
     var respondModalState by remember { mutableStateOf<RespondUiState?>(null) }
     var lightboxImage by remember { mutableStateOf<Pair<String, ByteArray>?>(null) }
+    var inspectedProgram by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var confirmDeleteWeave by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var personas by remember { mutableStateOf<List<PersonaInfo>>(emptyList()) }
+    var activePersona by remember { mutableStateOf<PersonaInfo?>(null) }
+    var activeWeavePersonaStatus by remember { mutableStateOf<WeavePersonaStatus?>(null) }
+    var weavePersonaStatuses by remember { mutableStateOf<Map<String, WeavePersonaStatus>>(emptyMap()) }
+    var profileSheetState by remember { mutableStateOf<Pair<ProfileSheetMode, ParsedProfileDraft?>?>(null) }
 
     val voiceRecorder = remember { AndroidVoiceRecorder() }
     val voicePlayer = remember { AndroidVoicePlayer() }
@@ -519,6 +539,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     LaunchedEffect(activeWeaveId, selectedSlot, stackExpanded, refreshTick) {
         val snapshot = withContext(Dispatchers.IO) {
             val weaveList = node.weaves()
+            val starters = node.starterWeaves()
+            val schemas = node.loadedSchemas()
             val wid = activeWeaveId
             val items = if (wid != null) node.weaveItems(wid) else emptyList()
             val pills = node.stackStrip()
@@ -528,7 +550,11 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             } else {
                 null
             }
-            val words = if (wid != null) node.suggestedWords(wid) else emptyList()
+            val words = if (wid != null) {
+                if (isKcatsMode) node.suggestWordsForDraft(wid, composerText).words else node.suggestedWords(wid)
+            } else {
+                emptyList()
+            }
             val hist = node.commandHistory()
             val addr = node.shippingAddress()
             val mesh = node.peerMeshStatus()
@@ -551,9 +577,23 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             }
             val pending = node.pendingIntroductions()
             val trusted = node.trustedContacts()
-            RefreshSnapshot(weaveList, items, pills, safeSlot, tree, words, hist, addr, mesh, onb, pubId, qrSt, pairSt, delInfo, prov, openDoc, openRel, pending, trusted)
+            val personaList = node.personas()
+            val curPersona = node.activePersona()
+            val curWeavePersona = if (wid != null) node.weavePersonaStatus(wid) else null
+            val allWeavePersonas = if (personaList.size > 1) {
+                buildMap {
+                    for (w in weaveList) {
+                        node.weavePersonaStatus(w.weaveId)?.let { put(w.weaveId, it) }
+                    }
+                }
+            } else {
+                emptyMap()
+            }
+            RefreshSnapshot(weaveList, starters, schemas, items, pills, safeSlot, tree, words, hist, addr, mesh, onb, pubId, qrSt, pairSt, delInfo, prov, openDoc, openRel, pending, trusted, personaList, curPersona, curWeavePersona, allWeavePersonas)
         }
         weaves = snapshot.weaves
+        starterWeaves = snapshot.starterWeaves
+        loadedSchemas = snapshot.loadedSchemas
         weaveItems = snapshot.items
         stackPills = snapshot.pills
         selectedSlot = snapshot.safeSlot
@@ -579,6 +619,19 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         }
         pendingIntros = snapshot.pendingIntros
         trustedContacts = snapshot.trustedContacts
+        personas = snapshot.personas
+        activePersona = snapshot.activePersona
+        activeWeavePersonaStatus = snapshot.activeWeavePersonaStatus
+        weavePersonaStatuses = snapshot.weavePersonaStatuses
+    }
+
+    LaunchedEffect(activeWeaveId, isKcatsMode, composerText) {
+        val wid = activeWeaveId
+        if (wid != null && isKcatsMode) {
+            suggestedWords = withContext(Dispatchers.IO) {
+                node.suggestWordsForDraft(wid, composerText).words
+            }
+        }
     }
 
     if (onboardingStatus.stage !is OnboardingStage.Ready) {
@@ -898,14 +951,48 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     if (activeWeaveId == null) {
         WeavesScreen(
             weaves = weaves,
+            starterWeaves = starterWeaves,
             pendingIntros = pendingIntros,
             identity = publicIdentity,
+            activePersona = activePersona,
+            personas = personas,
+            weavePersonaStatuses = weavePersonaStatuses,
             netState = netState,
             peerCount = peerMesh.connectedPeers.size,
             onOpenWeave = { id ->
                 showContactInfo = false
                 errorBanner = null
                 activeWeaveId = id
+                scope.launch(Dispatchers.IO) {
+                    node.selectWeaveAsOwner(id)
+                    withContext(Dispatchers.Main) { refreshTick++ }
+                }
+            },
+            onEnableBatteryWeave = { batteryId, targetWeaveId ->
+                scope.launch(Dispatchers.IO) {
+                    val out = node.enableBatteryWeave(batteryId)
+                    withContext(Dispatchers.Main) {
+                        if (out.ok) {
+                            errorBanner = null
+                            statusBanner = "Added starter weave"
+                            activeWeaveId = targetWeaveId
+                        } else {
+                            errorBanner = out.errorMessage ?: "Failed to add starter weave"
+                        }
+                        refreshTick++
+                    }
+                }
+            },
+            onUnhideWeave = { id ->
+                scope.launch(Dispatchers.IO) {
+                    val out = node.setWeaveHidden(id, false)
+                    withContext(Dispatchers.Main) {
+                        if (!out.ok) {
+                            errorBanner = out.errorMessage ?: "Failed to unhide weave"
+                        }
+                        refreshTick++
+                    }
+                }
             },
             onOpenNetDialog = { showNetDialog = true },
             onOpenPersona = { showPersonaSheet = true }
@@ -972,7 +1059,11 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         }
                                     }
                                     Text(
-                                        text = currentSummary?.title ?: cidNonNull,
+                                        text = if (currentSummary != null && !currentSummary.isRunning) {
+                                            "⏸ ${currentSummary.title}"
+                                        } else {
+                                            currentSummary?.title ?: cidNonNull
+                                        },
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
@@ -1038,10 +1129,59 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                 )
 
                                 PersonaBadgeButton(
-                                    isAnonymous = currentSummary?.isAnonymous == true,
+                                    isAnonymous = activePersona?.isAnonymous == true || currentSummary?.isAnonymous == true,
                                     identity = publicIdentity,
                                     onClick = { showPersonaSheet = true }
                                 )
+                            }
+                        }
+
+                        val readOnlyStatus = activeWeavePersonaStatus?.takeIf { !it.writableByActive }
+                        if (readOnlyStatus != null) {
+                            val owner = readOnlyStatus.owner
+                            Surface(
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = if (owner != null) {
+                                            "Read-only as ${readOnlyStatus.activePersona.displayName} · Owned by ${owner.displayName}"
+                                        } else {
+                                            "Read-only as ${readOnlyStatus.activePersona.displayName}"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (owner != null) {
+                                        TextButton(
+                                            onClick = {
+                                                scope.launch(Dispatchers.IO) {
+                                                    val res = node.switchActivePersona(owner.rootAddress)
+                                                    withContext(Dispatchers.Main) {
+                                                        if (res.ok) {
+                                                            errorBanner = null
+                                                            statusBanner = "Acting as ${owner.displayName}"
+                                                        } else {
+                                                            errorBanner = res.errorMessage ?: "Failed to switch persona"
+                                                        }
+                                                        refreshTick++
+                                                    }
+                                                }
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                        ) {
+                                            Text("Switch", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -1119,15 +1259,164 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                                     }
                                                 }
                                             )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        introInitialPartyA = prov.address
+                                                        showContactInfo = false
+                                                        showIntroduceContactsSheet = true
+                                                    },
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Text("🔗 Introduce…", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                                if (summary?.hasLocalInput == true) {
+                                                    OutlinedButton(
+                                                        onClick = {
+                                                            showContactInfo = false
+                                                            scope.launch(Dispatchers.IO) {
+                                                                val offerOut = node.evalKcats(cidNonNull, "backup-offer")
+                                                                if (!offerOut.ok) {
+                                                                    withContext(Dispatchers.Main) {
+                                                                        errorBanner = offerOut.errorMessage ?: "Failed to build BackupOffer"
+                                                                        refreshTick++
+                                                                    }
+                                                                    return@launch
+                                                                }
+                                                                val sendOut = node.sendStackSlotToWeave(0u, cidNonNull)
+                                                                withContext(Dispatchers.Main) {
+                                                                    if (sendOut.ok) {
+                                                                        errorBanner = null
+                                                                        statusBanner = "Sent BackupOffer to ${prov.localName}"
+                                                                    } else {
+                                                                        errorBanner = sendOut.errorMessage ?: "Failed to send BackupOffer"
+                                                                    }
+                                                                    refreshTick++
+                                                                }
+                                                            }
+                                                        },
+                                                        modifier = Modifier.weight(1f)
+                                                    ) {
+                                                        Text("🛡️ Backup Offer", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    }
+                                                }
+                                            }
+                                            if (cidNonNull.startsWith("peer:")) {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        showContactInfo = false
+                                                        scope.launch(Dispatchers.IO) {
+                                                            val res = node.startFreshAnonChatWeave(cidNonNull)
+                                                            withContext(Dispatchers.Main) {
+                                                                if (res.ok && res.weaveId != null) {
+                                                                    errorBanner = null
+                                                                    statusBanner = "Started fresh anonymous chat"
+                                                                    activeWeaveId = res.weaveId
+                                                                } else {
+                                                                    errorBanner = res.errorMessage ?: "Failed to start anonymous chat"
+                                                                }
+                                                                refreshTick++
+                                                            }
+                                                        }
+                                                    },
+                                                    modifier = Modifier.fillMaxWidth()
+                                                ) {
+                                                    Text("🕶️ Start Fresh Anonymous Chat with ${prov.localName}")
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (!isWorkspace && summary != null) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
                                             OutlinedButton(
                                                 onClick = {
-                                                    introInitialPartyA = prov.address
-                                                    showContactInfo = false
-                                                    showIntroduceContactsSheet = true
+                                                    val wasRunning = summary.isRunning
+                                                    scope.launch(Dispatchers.IO) {
+                                                        val out = if (wasRunning) {
+                                                            node.pauseWeave(cidNonNull)
+                                                        } else {
+                                                            node.resumeWeave(cidNonNull)
+                                                        }
+                                                        withContext(Dispatchers.Main) {
+                                                            if (out.ok) {
+                                                                errorBanner = null
+                                                                statusBanner = if (wasRunning) "Paused '${summary.title}'" else "Resumed '${summary.title}'"
+                                                            } else {
+                                                                errorBanner = out.errorMessage ?: "Failed to toggle weave"
+                                                            }
+                                                            refreshTick++
+                                                        }
+                                                    }
                                                 },
-                                                modifier = Modifier.fillMaxWidth()
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                                             ) {
-                                                Text("🔗 Introduce ${prov.localName} to…")
+                                                Text(
+                                                    if (summary.isRunning) "⏸ Pause" else "▶ Resume",
+                                                    style = MaterialTheme.typography.labelSmall
+                                                )
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val nextHidden = !summary.isHidden
+                                                    scope.launch(Dispatchers.IO) {
+                                                        val out = node.setWeaveHidden(cidNonNull, nextHidden)
+                                                        withContext(Dispatchers.Main) {
+                                                            if (out.ok) {
+                                                                errorBanner = null
+                                                                statusBanner = if (nextHidden) "Hidden '${summary.title}'" else "Unhidden '${summary.title}'"
+                                                            } else {
+                                                                errorBanner = out.errorMessage ?: "Failed to update visibility"
+                                                            }
+                                                            refreshTick++
+                                                        }
+                                                    }
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                            ) {
+                                                Text(
+                                                    if (summary.isHidden) "👁 Show" else "👁 Hide",
+                                                    style = MaterialTheme.typography.labelSmall
+                                                )
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    scope.launch(Dispatchers.IO) {
+                                                        val src = node.inspectWeaveProgram(cidNonNull)
+                                                        withContext(Dispatchers.Main) {
+                                                            if (src != null) {
+                                                                inspectedProgram = summary.title to src
+                                                            } else {
+                                                                statusBanner = "No kcats program attached to '${summary.title}'"
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                            ) {
+                                                Text("📜 Program", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                            if (summary.isDeletable) {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        confirmDeleteWeave = cidNonNull to summary.title
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                                ) {
+                                                    Text(
+                                                        "🗑 Delete",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.error
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -1278,7 +1567,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Text(
                                         text = statusBanner ?: "",
@@ -1287,6 +1576,18 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f)
                                     )
+                                    TextButton(
+                                        onClick = {
+                                            val textToCopy = statusBanner.orEmpty()
+                                            if (textToCopy.isNotBlank()) {
+                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                cm.setPrimaryClip(ClipData.newPlainText("Subverse status", textToCopy))
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("Copy", style = MaterialTheme.typography.labelSmall)
+                                    }
                                     IconButton(
                                         onClick = { statusBanner = null },
                                         modifier = Modifier.size(28.dp)
@@ -1310,7 +1611,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Text(
                                         text = errorBanner ?: "",
@@ -1319,6 +1620,19 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f)
                                     )
+                                    TextButton(
+                                        onClick = {
+                                            val textToCopy = errorBanner.orEmpty()
+                                            if (textToCopy.isNotBlank()) {
+                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                cm.setPrimaryClip(ClipData.newPlainText("Subverse error", textToCopy))
+                                                statusBanner = "Copied error to clipboard"
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("Copy", style = MaterialTheme.typography.labelSmall)
+                                    }
                                     IconButton(
                                         onClick = { errorBanner = null },
                                         modifier = Modifier.size(28.dp)
@@ -1507,11 +1821,96 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             }
                         )
                 ) {
+                    val dark = isSystemInDarkTheme()
+                    val peerAccent = if (dark) Color(0xFFF59E0B) else Color(0xFFB45309)
+                    val starterActions = if (!isWorkspace && weaveItems.isEmpty()) {
+                        suggestedWords.filter {
+                            it.specSummary.startsWith("( 🔳 --") &&
+                                (it.isPeerWord || it.score >= 50) &&
+                                it.word != "🔳"
+                        }.take(4)
+                    } else {
+                        emptyList()
+                    }
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(12.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        if (starterActions.isNotEmpty()) {
+                            item(key = "quick_actions_header") {
+                                Text(
+                                    text = "Quick actions in this weave:",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            items(starterActions, key = { "starter_${it.word}" }) { action ->
+                                Surface(
+                                    onClick = {
+                                        scope.launch(Dispatchers.IO) {
+                                            val outcome = node.evalKcats(cidNonNull, action.word)
+                                            withContext(Dispatchers.Main) {
+                                                errorBanner = if (outcome.ok) null else outcome.errorMessage
+                                                stackExpanded = true
+                                                selectedSlot = 0
+                                                refreshTick++
+                                            }
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (action.isPeerWord) {
+                                        peerAccent.copy(alpha = 0.14f)
+                                    } else {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                    },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (action.isPeerWord) {
+                                            peerAccent
+                                        } else {
+                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                                        }
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = action.label,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (action.isPeerWord) peerAccent else MaterialTheme.colorScheme.primary,
+                                                style = MaterialTheme.typography.titleSmall
+                                            )
+                                            Text(
+                                                text = "[${action.module}]",
+                                                fontFamily = FontFamily.Monospace,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (action.isPeerWord) peerAccent else MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        val docLine = action.doc?.trim()?.ifBlank { null }
+                                        if (docLine != null) {
+                                            Text(
+                                                text = docLine,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         items(weaveItems, key = { it.id }) { item ->
                             UiTreeView(
                                 tree = item.content,
@@ -1542,9 +1941,9 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         ) {
                             Text(
                                 text = if (canSend) {
-                                    "Release to send ${draggingPill!!.summary} to ${currentSummary?.title ?: cidNonNull}"
+                                    "Release to send ${stackPillDisplaySummary(draggingPill!!)} to ${currentSummary?.title ?: cidNonNull}"
                                 } else {
-                                    "Local pipe (${draggingPill!!.summary}) cannot be sent to weave"
+                                    "Local pipe (${stackPillDisplaySummary(draggingPill!!)}) cannot be sent to weave"
                                 },
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
@@ -1576,13 +1975,20 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        TypeIconBadge(typeName = ghostPill.typeName, hue = ghostPill.typeHue)
-                        Text(
-                            text = ghostPill.summary,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1
-                        )
+                        if (isEmptyListPill(ghostPill)) {
+                            Text(
+                                text = "🔳",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        } else {
+                            TypeIconBadge(typeName = ghostPill.typeName, hue = ghostPill.typeHue)
+                            Text(
+                                text = ghostPill.summary,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }
@@ -1792,9 +2198,13 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
 
     if (showPersonaSheet) {
         val cid = activeWeaveId
+        val curPersona = activePersona
+        val curIsAnon = curPersona?.isAnonymous == true
+        val curRoot = curPersona?.rootAddress?.takeIf { it.isNotBlank() } ?: publicIdentity.address
+        val curDisplayName = curPersona?.displayName?.takeIf { it.isNotBlank() } ?: publicIdentity.displayName
         val currentAnon = weaves.find { it.weaveId == cid }?.isAnonymous == true
         var editedAddr by remember(shippingAddress) { mutableStateOf(shippingAddress) }
-        val avatarBmp = rememberDecodedBitmap(publicIdentity.avatarBytes)
+        val avatarBmp = if (!curIsAnon) rememberDecodedBitmap(publicIdentity.avatarBytes) else null
         val personaSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
         ModalBottomSheet(
@@ -1813,7 +2223,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 if (avatarBmp != null) {
                     Image(
                         bitmap = avatarBmp,
-                        contentDescription = publicIdentity.displayName,
+                        contentDescription = curDisplayName,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .size(64.dp)
@@ -1824,24 +2234,24 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         VisualHashBadge(
-                            rootId = publicIdentity.address,
-                            label = "Subverse Root ID",
+                            rootId = curRoot,
+                            label = "$curDisplayName Root ID",
                             size = 32.dp
                         )
                         Text(
-                            text = publicIdentity.displayName,
+                            text = "${curPersona?.avatarGlyph ?: ""} $curDisplayName".trim(),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
                     }
                 } else {
                     VisualHashBadge(
-                        rootId = publicIdentity.address,
-                        label = "Subverse Root ID",
+                        rootId = curRoot,
+                        label = "$curDisplayName Root ID",
                         size = 64.dp
                     )
                     Text(
-                        text = publicIdentity.displayName,
+                        text = if (curIsAnon) "🕶️ $curDisplayName (Anonymous)" else "${curPersona?.avatarGlyph ?: ""} $curDisplayName".trim(),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
@@ -1851,6 +2261,153 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+
+                // Multi-identity Acting As switcher
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Acting As",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val visiblePersonas = personas.filter { !it.isAnonymous || it.isActive }
+                        for (per in visiblePersonas) {
+                            val chipLabel = if (per.isAnonymous) {
+                                "🕶️ ${per.displayName}"
+                            } else {
+                                "${per.avatarGlyph} ${per.displayName}"
+                            }
+                            FilterChip(
+                                selected = per.isActive,
+                                onClick = {
+                                    if (!per.isActive) {
+                                        scope.launch(Dispatchers.IO) {
+                                            val res = node.switchActivePersona(per.rootAddress)
+                                            withContext(Dispatchers.Main) {
+                                                if (res.ok) {
+                                                    errorBanner = null
+                                                    statusBanner = "Acting as ${per.displayName}"
+                                                } else {
+                                                    errorBanner = res.errorMessage ?: "Failed to switch persona"
+                                                }
+                                                refreshTick++
+                                            }
+                                        }
+                                    }
+                                },
+                                label = { Text(chipLabel, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showPersonaSheet = false
+                                profileSheetState = ProfileSheetMode.CreateNew to null
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text("+ New Persona", style = MaterialTheme.typography.labelSmall)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch(Dispatchers.IO) {
+                                    val res = node.createAnonymousPersonaAction(null)
+                                    withContext(Dispatchers.Main) {
+                                        if (res.ok) {
+                                            errorBanner = null
+                                            statusBanner = "Switched to new anonymous persona"
+                                        } else {
+                                            errorBanner = res.errorMessage ?: "Failed to create anonymous persona"
+                                        }
+                                        refreshTick++
+                                    }
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text("🕶️ New Anon", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+
+                if (!curIsAnon) {
+                    OutlinedButton(
+                        onClick = {
+                            showPersonaSheet = false
+                            scope.launch(Dispatchers.IO) {
+                                val draft = node.activePersonaProfileDraft()
+                                withContext(Dispatchers.Main) {
+                                    profileSheetState = ProfileSheetMode.EditActive to draft
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("✏️ Edit Public Profile")
+                    }
+                }
+
+                // Unmask / Link another local named persona into the active writable weave
+                val wps = activeWeavePersonaStatus
+                if (cid != null && wps != null && wps.writableByActive) {
+                    val ownerRoot = wps.owner?.rootAddress
+                    val linkCandidates = personas.filter { per ->
+                        !per.isAnonymous &&
+                            per.rootAddress != ownerRoot &&
+                            wps.linkedPersonas.none { lp -> lp.rootAddress == per.rootAddress }
+                    }
+                    if (linkCandidates.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "Unmask / Link Persona in this Weave",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                for (per in linkCandidates) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            scope.launch(Dispatchers.IO) {
+                                                val out = node.linkPersonaInWeave(cid, per.rootAddress)
+                                                withContext(Dispatchers.Main) {
+                                                    if (out.ok) {
+                                                        errorBanner = null
+                                                        statusBanner = "Linked ${per.displayName} in weave"
+                                                    } else {
+                                                        errorBanner = out.errorMessage ?: "Failed to link persona"
+                                                    }
+                                                    refreshTick++
+                                                }
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                    ) {
+                                        Text("🔗 ${per.avatarGlyph} ${per.displayName}", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (delegationInfo.canUpgradeToDirect) {
                     OutlinedButton(
                         onClick = {
@@ -1877,7 +2434,11 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     onClick = {
                         showPersonaSheet = false
                         scope.launch(Dispatchers.IO) {
-                            val st = node.startQrIntroduction()
+                            val st = if (curPersona != null) {
+                                node.startQrIntroWithChoice(IntroIdentityChoice.Existing(curPersona.rootAddress))
+                            } else {
+                                node.startQrIntroduction()
+                            }
                             withContext(Dispatchers.Main) {
                                 qrIntroStatus = st
                                 showQrIntroSheet = true
@@ -1886,7 +2447,23 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("🤝 Introduce (Show / Scan QR)")
+                    Text("🤝 Introduce as $curDisplayName (QR)")
+                }
+                OutlinedButton(
+                    onClick = {
+                        showPersonaSheet = false
+                        scope.launch(Dispatchers.IO) {
+                            val st = node.startQrIntroWithChoice(IntroIdentityChoice.FreshAnonymous)
+                            withContext(Dispatchers.Main) {
+                                qrIntroStatus = st
+                                showQrIntroSheet = true
+                                refreshTick++
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("🕶️ Introduce as Fresh Anonymous (QR)")
                 }
                 OutlinedButton(
                     onClick = {
@@ -1906,6 +2483,35 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("🔗 Link New Device")
+                }
+                OutlinedButton(
+                    onClick = {
+                        showPersonaSheet = false
+                        val backupInstalled = starterWeaves.any { it.batteryId == "backup_health" && it.installed }
+                        if (backupInstalled) {
+                            showContactInfo = false
+                            errorBanner = null
+                            activeWeaveId = "battery_backup_health"
+                        } else {
+                            scope.launch(Dispatchers.IO) {
+                                val out = node.enableBatteryWeave("backup_health")
+                                withContext(Dispatchers.Main) {
+                                    if (out.ok) {
+                                        showContactInfo = false
+                                        errorBanner = null
+                                        statusBanner = "Opened Backup Health"
+                                        activeWeaveId = "battery_backup_health"
+                                    } else {
+                                        errorBanner = out.errorMessage ?: "Failed to open Backup Health"
+                                    }
+                                    refreshTick++
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("🛡️ Backup Health")
                 }
 
                 HorizontalDivider()
@@ -1953,6 +2559,26 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 }
             }
         }
+    }
+
+    profileSheetState?.let { (mode, draft) ->
+        PersonaProfileSheet(
+            node = node,
+            mode = mode,
+            initialDraft = draft,
+            initialAvatarGlyph = if (mode == ProfileSheetMode.EditActive) {
+                activePersona?.avatarGlyph ?: "🙂"
+            } else {
+                "🙂"
+            },
+            onDismiss = { profileSheetState = null },
+            onSaved = { msg ->
+                profileSheetState = null
+                errorBanner = null
+                statusBanner = msg
+                refreshTick++
+            }
+        )
     }
 
     if (showQrIntroSheet) {
@@ -2082,7 +2708,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             targetSummary = draft.targetSummary,
             targets = draft.targets,
             hasStackTos = tosPill != null,
-            stackTosSummary = tosPill?.summary,
+            stackTosSummary = tosPill?.let { stackPillDisplaySummary(it) },
             errorMessage = draft.errorMessage,
             onDismiss = { respondModalState = null },
             onSubmitText = { opt, replyText ->
@@ -2152,6 +2778,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     }
 
     if (showHistorySheet) {
+        var sheetTab by remember { mutableIntStateOf(0) } // 0 = History, 1 = Schemas
+        var schemaQuery by remember { mutableStateOf("") }
         ModalBottomSheet(onDismissRequest = { showHistorySheet = false }) {
             Column(
                 modifier = Modifier
@@ -2159,24 +2787,101 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("REPL Command History", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                if (historyEntries.isEmpty()) {
-                    Text("No commands recorded yet.", style = MaterialTheme.typography.bodySmall)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = sheetTab == 0,
+                        onClick = { sheetTab = 0 },
+                        label = { Text("History (${historyEntries.size})") }
+                    )
+                    FilterChip(
+                        selected = sheetTab == 1,
+                        onClick = { sheetTab = 1 },
+                        label = { Text("Schemas (${loadedSchemas.size})") }
+                    )
+                }
+                if (sheetTab == 0) {
+                    if (historyEntries.isEmpty()) {
+                        Text("No commands recorded yet.", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(historyEntries.reversed()) { h ->
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            isKcatsMode = true
+                                            composerText = h.kcatsSource
+                                            showHistorySheet = false
+                                        }
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp)) {
+                                        Text(h.actionLabel, style = MaterialTheme.typography.labelSmall)
+                                        Text(
+                                            text = "> ${h.kcatsSource}",
+                                            fontFamily = FontFamily.Monospace,
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else {
-                    LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(historyEntries.reversed()) { h ->
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(modifier = Modifier.padding(10.dp)) {
-                                    Text(h.actionLabel, style = MaterialTheme.typography.labelSmall)
-                                    Text(
-                                        text = "> ${h.kcatsSource}",
-                                        fontFamily = FontFamily.Monospace,
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
+                    OutlinedTextField(
+                        value = schemaQuery,
+                        onValueChange = { schemaQuery = it },
+                        label = { Text("Filter schemas") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    val q = schemaQuery.trim().lowercase()
+                    val filteredSchemas = loadedSchemas.filter { s ->
+                        q.isEmpty() ||
+                            s.name.lowercase().contains(q) ||
+                            s.description.lowercase().contains(q)
+                    }
+                    if (filteredSchemas.isEmpty()) {
+                        Text("No matching schemas.", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(filteredSchemas, key = { it.name }) { s ->
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            isKcatsMode = true
+                                            composerText = "\"${s.name}\" schema"
+                                            showHistorySheet = false
+                                        }
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = s.name,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                        if (s.description.isNotBlank()) {
+                                            Text(
+                                                text = s.description,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2184,6 +2889,89 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 }
             }
         }
+    }
+
+    inspectedProgram?.let { (progTitle, progSource) ->
+        AlertDialog(
+            onDismissRequest = { inspectedProgram = null },
+            title = { Text("Weave Program · $progTitle") },
+            text = {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = progSource,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .verticalScroll(rememberScrollState())
+                            .padding(10.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("Weave program", progSource))
+                        statusBanner = "Copied program to clipboard"
+                        inspectedProgram = null
+                    }
+                ) {
+                    Text("Copy")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { inspectedProgram = null }) {
+                    Text("Close")
+                }
+            }
+        )
+    }
+
+    confirmDeleteWeave?.let { (delId, delTitle) ->
+        AlertDialog(
+            onDismissRequest = { confirmDeleteWeave = null },
+            title = { Text("Delete '$delTitle'?") },
+            text = {
+                Text(
+                    "This removes the weave definition from your vault. Underlying streams and messages remain intact.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDeleteWeave = null
+                        showContactInfo = false
+                        scope.launch(Dispatchers.IO) {
+                            val out = node.deleteWeave(delId)
+                            withContext(Dispatchers.Main) {
+                                if (out.ok) {
+                                    errorBanner = null
+                                    statusBanner = "Deleted '$delTitle'"
+                                    if (activeWeaveId == delId) {
+                                        activeWeaveId = null
+                                    }
+                                } else {
+                                    errorBanner = out.errorMessage ?: "Failed to delete weave"
+                                }
+                                refreshTick++
+                            }
+                        }
+                    }
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteWeave = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 
@@ -2210,6 +2998,8 @@ private data class RespondUiState(
 
 private data class RefreshSnapshot(
     val weaves: List<WeaveSummary>,
+    val starterWeaves: List<StarterWeaveInfo>,
+    val loadedSchemas: List<SchemaSummary>,
     val items: List<WeaveItem>,
     val pills: List<StackPill>,
     val safeSlot: Int,
@@ -2227,20 +3017,35 @@ private data class RefreshSnapshot(
     val openDocRefresh: Pair<UiTree?, ItemRelationsView>? = null,
     val openRelRefresh: Pair<UiTree?, ItemRelationsView>? = null,
     val pendingIntros: List<PendingIntroView>,
-    val trustedContacts: List<ContactProvenance>
+    val trustedContacts: List<ContactProvenance>,
+    val personas: List<PersonaInfo>,
+    val activePersona: PersonaInfo,
+    val activeWeavePersonaStatus: WeavePersonaStatus?,
+    val weavePersonaStatuses: Map<String, WeavePersonaStatus>
 )
 
 @Composable
 private fun WeavesScreen(
     weaves: List<WeaveSummary>,
+    starterWeaves: List<StarterWeaveInfo>,
     pendingIntros: List<PendingIntroView>,
     identity: PublicIdentity,
+    activePersona: PersonaInfo?,
+    personas: List<PersonaInfo>,
+    weavePersonaStatuses: Map<String, WeavePersonaStatus>,
     netState: HostNetworkState,
     peerCount: Int,
     onOpenWeave: (String) -> Unit,
+    onEnableBatteryWeave: (String, String) -> Unit,
+    onUnhideWeave: (String) -> Unit,
     onOpenNetDialog: () -> Unit,
     onOpenPersona: () -> Unit
 ) {
+    var showStarterWeaves by remember { mutableStateOf(false) }
+    var showHiddenWeaves by remember { mutableStateOf(false) }
+    val visibleWeaves = weaves.filter { !it.isHidden }
+    val hiddenWeaves = weaves.filter { it.isHidden }
+
     Scaffold(
         topBar = {
             Column(modifier = Modifier.background(MaterialTheme.colorScheme.surface)) {
@@ -2248,7 +3053,7 @@ private fun WeavesScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("Weaves", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
@@ -2257,7 +3062,11 @@ private fun WeavesScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         ReceptionBarsButton(netState = netState, peerCount = peerCount, onClick = onOpenNetDialog)
-                        PersonaBadgeButton(isAnonymous = false, identity = identity, onClick = onOpenPersona)
+                        PersonaBadgeButton(
+                            isAnonymous = activePersona?.isAnonymous == true,
+                            identity = identity,
+                            onClick = onOpenPersona
+                        )
                     }
                 }
                 HorizontalDivider()
@@ -2270,7 +3079,101 @@ private fun WeavesScreen(
                 .padding(padding)
                 .background(MaterialTheme.colorScheme.background)
         ) {
-            items(weaves, key = { it.weaveId }) { w ->
+            if (starterWeaves.isNotEmpty()) {
+                item(key = "starter_weaves_toggle") {
+                    Surface(
+                        color = if (showStarterWeaves) {
+                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showStarterWeaves = !showStarterWeaves }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (showStarterWeaves) "− Starter Weaves" else "+ Starter Weaves",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "${starterWeaves.count { it.installed }}/${starterWeaves.size}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    HorizontalDivider()
+                }
+                if (showStarterWeaves) {
+                    items(starterWeaves, key = { "starter_${it.batteryId}" }) { s ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.22f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        modifier = Modifier.weight(1f),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(s.icon, style = MaterialTheme.typography.titleMedium)
+                                        Text(
+                                            text = s.title,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (s.installed) {
+                                        OutlinedButton(
+                                            onClick = { onOpenWeave(s.weaveId) },
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                        ) {
+                                            Text("Open", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    } else {
+                                        Button(
+                                            onClick = { onEnableBatteryWeave(s.batteryId, s.weaveId) },
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                        ) {
+                                            Text("+ Add", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = s.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        HorizontalDivider()
+                    }
+                }
+            }
+
+            items(visibleWeaves, key = { it.weaveId }) { w ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2316,6 +3219,33 @@ private fun WeavesScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                if (personas.size > 1) {
+                                    val owner = weavePersonaStatuses[w.weaveId]?.owner
+                                    if (owner != null) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant
+                                        ) {
+                                            Text(
+                                                text = if (owner.isAnonymous) {
+                                                    "🕶️ ${owner.displayName}"
+                                                } else {
+                                                    "${owner.avatarGlyph} ${owner.displayName}"
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                if (!w.isRunning) {
+                                    Text(
+                                        text = "⏸",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
                                 if (w.weaveId != "workspace") {
                                     when {
                                         w.isMuted -> Text(
@@ -2362,6 +3292,66 @@ private fun WeavesScreen(
                     }
                 }
                 HorizontalDivider()
+            }
+
+            if (hiddenWeaves.isNotEmpty()) {
+                item(key = "hidden_weaves_toggle") {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showHiddenWeaves = !showHiddenWeaves }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${if (showHiddenWeaves) "▾" else "▸"} 👁 Hidden (${hiddenWeaves.size})",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    HorizontalDivider()
+                }
+                if (showHiddenWeaves) {
+                    items(hiddenWeaves, key = { "hidden_${it.weaveId}" }) { hw ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onOpenWeave(hw.weaveId) }
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(hw.avatarGlyph, style = MaterialTheme.typography.titleMedium)
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = hw.title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (!hw.isRunning) {
+                                    Text("⏸", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            TextButton(onClick = { onUnhideWeave(hw.weaveId) }) {
+                                Text("Show")
+                            }
+                        }
+                        HorizontalDivider()
+                    }
+                }
             }
         }
     }

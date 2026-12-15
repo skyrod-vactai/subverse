@@ -206,7 +206,10 @@ impl SubverseDesktop {
                     .and_then(|d| self.stack.get(d as usize))
                 {
                     match can_drag_put_into(pill, dst_pill) {
-                        Ok(()) => (format!("📮 Put into {}", dst_pill.summary), p.ok),
+                        Ok(()) => (
+                            format!("📮 Put into {}", pill_summary_label(dst_pill)),
+                            p.ok,
+                        ),
                         Err(msg) if dst_pill.is_append_only => (msg.to_string(), p.warn),
                         Err(_) => ("Drag to stream, container, or weave".to_string(), p.text_muted),
                     }
@@ -219,27 +222,31 @@ impl SubverseDesktop {
                 } else {
                     ("Drag to stream, container, or weave".to_string(), p.text_muted)
                 };
-                let ghost = container(
-                    column![
-                        row![
-                            text(format!("#{}", pill.index))
-                                .size(10)
-                                .font(Font::MONOSPACE)
-                                .color(p.text_muted),
-                            text(pill.type_name.as_str())
-                                .size(12)
-                                .font(Font::MONOSPACE)
-                                .color(type_color),
-                            text(badge_hint)
-                                .size(10)
-                                .color(hint_color),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                        text(pill.summary.as_str()).size(12).color(p.text_primary),
-                    ]
-                    .spacing(2),
-                )
+                let empty_list = is_empty_list_pill(pill);
+                let mut ghost_top = row![text(format!("#{}", pill.index))
+                    .size(10)
+                    .font(Font::MONOSPACE)
+                    .color(p.text_muted)]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                if !empty_list {
+                    ghost_top = ghost_top.push(
+                        text(pill.type_name.as_str())
+                            .size(12)
+                            .font(Font::MONOSPACE)
+                            .color(type_color),
+                    );
+                }
+                ghost_top = ghost_top.push(text(badge_hint).size(10).color(hint_color));
+                let ghost_summary: Element<'_, Message> = if empty_list {
+                    text("🔳").size(14).font(EMOJI_FONT).into()
+                } else {
+                    text(pill.summary.as_str())
+                        .size(12)
+                        .color(p.text_primary)
+                        .into()
+                };
+                let ghost = container(column![ghost_top, ghost_summary].spacing(2))
                 .padding([6, 10])
                 .style(card_box(dark, true, 8.0));
 

@@ -8,10 +8,11 @@ pub(crate) fn install_subverse_module(
     _keys: &NodeKeys,
     _role_caps: &HashMap<String, StreamWriteCap>,
     prev_subverse_ns: Option<&[u8]>,
+    prev_repl_ns: Option<&[u8]>,
     prev_extra_ns: &[Namespace],
     extra_modules: &[(String, Vec<(&'static str, &'static Builtin)>)],
-) -> (Environment, Option<Vec<u8>>, Vec<Namespace>) {
-    if let Some(old_ns) = prev_subverse_ns {
+) -> (Environment, Option<Vec<u8>>, Option<Vec<u8>>, Vec<Namespace>) {
+    for old_ns in [prev_subverse_ns, prev_repl_ns].into_iter().flatten() {
         env.dictionary.modules.retain(|m| m.as_slice() != old_ns);
         let words_mut = env.dictionary.words.mutate();
         words_mut.retain(|w, _| w.namespace.as_ref().is_none_or(|n| n.as_slice() != old_ns));
@@ -28,7 +29,10 @@ pub(crate) fn install_subverse_module(
         .map(|ns| (*ns).clone());
 
     // Default-enabled pure-kcats REPL convenience module (built strictly on `node` + `ask`).
-    let _ = env.register_module_with_axioms(SUBVERSE_REPL_MODULE_SRC, &[]);
+    let repl_ns = env
+        .register_module_with_axioms(SUBVERSE_REPL_MODULE_SRC, &[])
+        .ok()
+        .map(|ns| (*ns).clone());
 
     let mut new_extra_ns = Vec::with_capacity(extra_modules.len());
     for (src, axioms) in extra_modules {
@@ -36,7 +40,7 @@ pub(crate) fn install_subverse_module(
             new_extra_ns.push(ens);
         }
     }
-    (env, subverse_ns, new_extra_ns)
+    (env, subverse_ns, repl_ns, new_extra_ns)
 }
 
 const WEAVE_NODE_OVERRIDE_SRC: &str =

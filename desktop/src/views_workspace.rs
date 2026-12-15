@@ -115,22 +115,39 @@ impl SubverseDesktop {
         };
 
         let slot_pill = self.stack.get(self.selected_slot as usize);
-        let slot_title = match slot_pill {
+        let slot_title_el: Element<'_, Message> = match slot_pill {
             Some(sp) => {
-                let role = if sp.index == 0 {
-                    "ToS #0"
+                let prefix = if sp.index == 0 {
+                    "ToS #0".to_string()
                 } else if sp.index == 1 {
-                    "NoS #1"
+                    "NoS #1".to_string()
                 } else {
-                    ""
+                    format!("Slot #{}", sp.index)
                 };
-                if role.is_empty() {
-                    format!("Slot #{} · {} ({})", sp.index, sp.type_name, sp.summary)
+                if is_empty_list_pill(sp) {
+                    row![
+                        text(format!("{prefix} ·"))
+                            .size(14)
+                            .font(Font::MONOSPACE)
+                            .color(p.accent),
+                        text("🔳").size(14).font(EMOJI_FONT),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .into()
                 } else {
-                    format!("{role} · {} ({})", sp.type_name, sp.summary)
+                    text(format!("{prefix} · {} ({})", sp.type_name, sp.summary))
+                        .size(14)
+                        .font(Font::MONOSPACE)
+                        .color(p.accent)
+                        .into()
                 }
             }
-            None => format!("Slot #{}", self.selected_slot),
+            None => text(format!("Slot #{}", self.selected_slot))
+                .size(14)
+                .font(Font::MONOSPACE)
+                .color(p.accent)
+                .into(),
         };
 
         let mut header_actions = row![].spacing(6).align_y(Alignment::Center);
@@ -167,15 +184,8 @@ impl SubverseDesktop {
             dark,
         ));
 
-        let header = row![
-            text(slot_title)
-                .size(14)
-                .font(Font::MONOSPACE)
-                .color(p.accent),
-            horizontal_space(),
-            header_actions,
-        ]
-        .align_y(Alignment::Center);
+        let header = row![slot_title_el, horizontal_space(), header_actions]
+            .align_y(Alignment::Center);
 
         let ctx = self.ui_render_ctx(true, DocScope::Inspector);
         let rendered = render_ui_tree(tree, &ctx).map(Message::UiTreeAction);
@@ -200,23 +210,19 @@ impl SubverseDesktop {
                     Err(msg) => (msg.to_string(), p.warn),
                     Ok(()) if is_drop_hovered => (
                         format!(
-                            "Release to put Stack #{} ({}: {}) into {} ({})",
+                            "Release to put Stack #{} ({}) into {}",
                             drag_pill.index,
-                            drag_pill.type_name,
-                            drag_pill.summary,
-                            dst_pill.type_name,
-                            dst_pill.summary
+                            format_pill_colon_label(drag_pill),
+                            format_pill_paren_label(dst_pill)
                         ),
                         p.ok,
                     ),
                     Ok(()) => (
                         format!(
-                            "Drop Stack #{} ({}: {}) here to put into {} ({})",
+                            "Drop Stack #{} ({}) here to put into {}",
                             drag_pill.index,
-                            drag_pill.type_name,
-                            drag_pill.summary,
-                            dst_pill.type_name,
-                            dst_pill.summary
+                            format_pill_colon_label(drag_pill),
+                            format_pill_paren_label(dst_pill)
                         ),
                         p.accent,
                     ),
@@ -470,19 +476,86 @@ impl SubverseDesktop {
         let docs_expanded = self.expanded_doc_weaves.contains(wid);
         let weave_ctx = self.ui_render_ctx(docs_expanded, DocScope::WeaveFeed);
         let items_body: Element<'_, Message> = if self.weave_items.is_empty() {
-            container(
-                text(if has_local_input {
-                    "No items yet. Send input below or drag a value from the Stack Strip."
-                } else {
-                    "No derived items emitted by this weave yet."
-                })
-                .size(12)
-                .color(p.text_muted),
-            )
-            .padding(12)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            let starter_actions: Vec<&SuggestedWord> = if wid != "workspace" {
+                self.suggested_words
+                    .iter()
+                    .filter(|sw| {
+                        sw.spec_summary.starts_with("( 🔳 --")
+                            && (sw.is_peer_word || sw.score >= 50)
+                            && sw.word != "🔳"
+                    })
+                    .take(4)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let hint_el = text(if has_local_input {
+                "No items yet. Send input below or drag a value from the Stack Strip."
+            } else {
+                "No derived items emitted by this weave yet."
+            })
+            .size(12)
+            .color(p.text_muted);
+
+            if starter_actions.is_empty() {
+                container(hint_el)
+                    .padding(12)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            } else {
+                let mut cards_col = column![
+                    text("Quick actions in this weave:")
+                        .size(12)
+                        .color(p.text_primary),
+                ]
+                .spacing(8)
+                .width(Length::Fill);
+                let mut cards_row = row![].spacing(8);
+                for sw in starter_actions {
+                    let subtitle = sw
+                        .doc
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty())
+                        .unwrap_or("Run action onto stack");
+                    let card_content = column![
+                        row![
+                            text(sw.word.as_str()).size(13).font(Font::MONOSPACE),
+                            text(format!("[{}]", sw.module))
+                                .size(10)
+                                .font(Font::MONOSPACE)
+                                .color(if sw.is_peer_word {
+                                    p.peer_accent
+                                } else {
+                                    p.text_muted
+                                }),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                        text(subtitle).size(11).color(p.text_muted),
+                    ]
+                    .spacing(3);
+                    let card_btn = if sw.is_peer_word {
+                        button(card_content)
+                            .padding([8, 12])
+                            .style(peer_word_button(dark, true, 9.0))
+                            .on_press(Message::RunWord(sw.word.clone()))
+                    } else {
+                        button(card_content)
+                            .padding([8, 12])
+                            .style(subtle_button(dark, true, 9.0))
+                            .on_press(Message::RunWord(sw.word.clone()))
+                    };
+                    cards_row = cards_row.push(card_btn);
+                }
+                cards_col = cards_col.push(cards_row.wrap()).push(hint_el);
+                container(cards_col)
+                    .padding(12)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            }
         } else {
             let mut items_col = column![].spacing(10).width(Length::Fill);
             for item in &self.weave_items {
@@ -522,17 +595,24 @@ impl SubverseDesktop {
                 let banner_text = if !drag_pill.can_send_to_weave {
                     format!(
                         "Stack #{} ({}) cannot be sent directly to a weave",
-                        drag_pill.index, drag_pill.type_name
+                        drag_pill.index,
+                        if is_empty_list_pill(drag_pill) {
+                            "🔳"
+                        } else {
+                            drag_pill.type_name.as_str()
+                        }
                     )
                 } else if is_drop_hovered {
                     format!(
-                        "Release to send Stack #{} ({}: {}) to this weave",
-                        drag_pill.index, drag_pill.type_name, drag_pill.summary
+                        "Release to send Stack #{} ({}) to this weave",
+                        drag_pill.index,
+                        format_pill_colon_label(drag_pill)
                     )
                 } else {
                     format!(
-                        "Drop Stack #{} ({}: {}) here to send to this weave",
-                        drag_pill.index, drag_pill.type_name, drag_pill.summary
+                        "Drop Stack #{} ({}) here to send to this weave",
+                        drag_pill.index,
+                        format_pill_colon_label(drag_pill)
                     )
                 };
                 weave_inner = weave_inner.push(
@@ -810,15 +890,21 @@ impl SubverseDesktop {
                     && pill.is_append_only
                     && drop_check.as_ref().is_some_and(|r| r.is_err());
 
-                let mut top_row = row![
-                    text(slot_tag).size(10).font(Font::MONOSPACE).color(p.text_muted),
-                    text(pill.type_name.as_str())
-                        .size(12)
-                        .font(Font::MONOSPACE)
-                        .color(type_color),
-                ]
+                let empty_list = is_empty_list_pill(pill);
+                let mut top_row = row![text(slot_tag)
+                    .size(10)
+                    .font(Font::MONOSPACE)
+                    .color(p.text_muted)]
                 .spacing(5)
                 .align_y(Alignment::Center);
+                if !empty_list {
+                    top_row = top_row.push(
+                        text(pill.type_name.as_str())
+                            .size(12)
+                            .font(Font::MONOSPACE)
+                            .color(type_color),
+                    );
+                }
                 if hovered_valid {
                     top_row = top_row.push(
                         row![
@@ -830,11 +916,16 @@ impl SubverseDesktop {
                     );
                 }
 
-                let mut pill_inner = column![
-                    top_row,
-                    text(pill.summary.as_str()).size(12).color(p.text_primary),
-                ]
-                .spacing(2);
+                let summary_el: Element<'_, Message> = if empty_list {
+                    text("🔳").size(14).font(EMOJI_FONT).into()
+                } else {
+                    text(pill.summary.as_str())
+                        .size(12)
+                        .color(p.text_primary)
+                        .into()
+                };
+
+                let mut pill_inner = column![top_row, summary_el].spacing(2);
 
                 if self.stack_edit_mode {
                     let mut edit_ops = row![].spacing(4).align_y(Alignment::Center);

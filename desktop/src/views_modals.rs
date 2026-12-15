@@ -98,7 +98,7 @@ impl SubverseDesktop {
                 any_insert = true;
                 stack_inserts = stack_inserts.push(
                     button(
-                        text(format!("+ #{} {}: {}", pill.index, pill.type_name, pill.summary))
+                        text(format!("+ #{} {}", pill.index, format_pill_colon_label(pill)))
                             .size(11),
                     )
                     .padding([3, 8])
@@ -407,8 +407,8 @@ impl SubverseDesktop {
             col = col.push(
                 button(
                     text(format!(
-                        "Attach & Send Stack #0 ({}: {}) as Response",
-                        tos.type_name, tos.summary
+                        "Attach & Send Stack #0 ({}) as Response",
+                        format_pill_colon_label(tos)
                     ))
                     .size(12),
                 )
