@@ -11,7 +11,7 @@
 | `android/` | Android Jetpack Compose app (talks to `subverse_core` via UniFFI Kotlin bindings) |
 | `headless/` | CLI/headless node binary for automation, relays, and scripted peers |
 | `connectors/` | External knowledge connectors (`wikipedia.rs`, `wikidata.rs`, `gutenberg.rs`, `connectors.kcats`) |
-| `scripts/` | Dev/build helpers (`run_desktop.sh`, `run_relay_hub.sh`, `sync_android.sh`) |
+| `scripts/` | Dev/build helpers (`run_desktop.sh`, `run_relay_hub.sh`, `sync_android.sh`, `publish_tutorial.kcats`) |
 | `.cargo/config.toml` | Shared Rust build config (`sccache` wrapper + bundled `lld` linker) |
 
 ---
@@ -25,7 +25,7 @@
 | `node_internal.rs` | Non-UniFFI `impl SubverseNode` methods (`init_internal`, persona/workspace helpers, `Drop`) |
 | `keys.rs` | `StreamReadCap`, `StreamWriteCap`, `NodeKeys`, HKDF/DM-slot derivation, `delegate-chain` bundles, drawer provisioning & root identity hydration |
 | `seed.rs` | BIP-39 mnemonic generation/recovery, `PersistedDrawerStateV1`, deterministic master-seed derivation |
-| `weaves.rs` | Workspace weave, custom weave spec parsing & launching, `apply_persisted_weave_item`, starter batteries, pause/resume/hide/delete, peer/group weave creation |
+| `weaves.rs` | Workspace weave, custom weave spec parsing & launching (`[wrap-input?]`, `[role-output]`, `[publisher-root]`/`[stream-key]`), `apply_persisted_weave_item`, starter batteries, pause/resume/hide/delete, peer/group weave creation |
 | `weave_pumps.rs` | Outbound item append, receiver draining, weave input watchers, local input pumps, display pump, preview summaries |
 | `vault_sync.rs` | Vault stream/device/persona item builders & parsers, contacts/settings reconciliation, intro & identity-link gating, `hydrate_weave_inputs_sync` |
 | `mesh_watchers.rs` | DHT slot helpers, own/sibling/public profile watchers, `Snippet` → `view:` stream materializer (`materialize_snippet_event_async`), device manifest sync, DM slot announce/poll, system & role stream watchers, universal commit-bus substream/key watcher, relay dialer, background mesh worker |
@@ -45,7 +45,7 @@
 | `audio.rs` | Audio waveform/metadata helpers |
 | `vcard.rs` | vCard import/export helpers |
 | `visual_hash.rs` | Deterministic visual-hash / avatar generation for IDs and roots |
-| `*.kcats` | Embedded scripts: `subverse.kcats` (pure core: `node`, `ask`, `pump`, `unique-by`, query builders, pure transforms), `subverse_repl.kcats` (default-enabled REPL shortcuts), `batteries.kcats`, `chat_weaver.kcats`, `notify.kcats` |
+| `*.kcats` | Embedded scripts: `subverse.kcats` (pure core: `node`, `ask`, `pump`, `unique-by`, query builders, pure transforms), `subverse_repl.kcats` (default-enabled REPL shortcuts), `batteries.kcats` (starter weaves including `kcats_tutorial`), `chat_weaver.kcats`, `notify.kcats` |
 | `tests.rs` | Unit & P2P integration tests (`#[cfg(test)] mod tests`) |
 
 ---

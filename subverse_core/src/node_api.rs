@@ -1954,14 +1954,16 @@ impl SubverseNode {
                                 &guard.active_root_address,
                                 &wid,
                             );
-                            let custom_tx = guard
+                            let custom_info = guard
                                 .weaves
                                 .get(&wid)
                                 .filter(|w| w.kind == WeaveKind::Custom && w.summary.has_local_input)
-                                .and_then(|w| p_sender(w));
-                            fn p_sender(w: &WeaveInstance) -> Option<flume::Sender<Item>> {
-                                w.local_input_pipe.as_ref().and_then(|p| p.sender.clone())
-                            }
+                                .map(|w| {
+                                    (
+                                        w.local_input_pipe.as_ref().and_then(|p| p.sender.clone()),
+                                        w.wrap_local_input,
+                                    )
+                                });
                             let writable = guard
                                 .weaves
                                 .get(&wid)
@@ -1975,10 +1977,34 @@ impl SubverseNode {
                                     guard.env.stack.len() as u32,
                                     None,
                                 )
-                            } else if let Some(tx) = custom_tx {
-                                remove_slot_if_any(&mut guard);
-                                delivery = RespDelivery::DirectToCustomWeave(tx, resp_item);
-                                (true, None, guard.env.stack.len() as u32, Some(wid))
+                            } else if let Some((tx_opt, wrap_input)) = custom_info {
+                                if !wrap_input && !axiom::is_truthy(&resp_item) {
+                                    (
+                                        false,
+                                        Some(
+                                            "Empty value (🔳 / \"\") cannot be sent to a non-wrapped weave (it would close its input pipe)."
+                                                .to_string(),
+                                        ),
+                                        guard.env.stack.len() as u32,
+                                        None,
+                                    )
+                                } else if let Some(tx) = tx_opt {
+                                    remove_slot_if_any(&mut guard);
+                                    let item_to_send = if wrap_input {
+                                        wrap_weave_input_envelope("reply", resp_item)
+                                    } else {
+                                        resp_item
+                                    };
+                                    delivery = RespDelivery::DirectToCustomWeave(tx, item_to_send);
+                                    (true, None, guard.env.stack.len() as u32, Some(wid))
+                                } else {
+                                    (
+                                        false,
+                                        Some("Selected weave local-input pipe is not open.".to_string()),
+                                        guard.env.stack.len() as u32,
+                                        None,
+                                    )
+                                }
                             } else {
                                 remove_slot_if_any(&mut guard);
                                 if let Some((out_cap, msg_item)) = append_outbound_item_to_weave(
@@ -3132,7 +3158,12 @@ impl SubverseNode {
                 Delivery::Rejected
             } else if w.kind == WeaveKind::Custom {
                 if let Some(tx) = w.local_input_pipe.as_ref().and_then(|p| p.sender.clone()) {
-                    Delivery::DirectToCustomWeave(tx, wire_item)
+                    let item_to_send = if w.wrap_local_input {
+                        wrap_weave_input_envelope("text", wire_item)
+                    } else {
+                        wire_item
+                    };
+                    Delivery::DirectToCustomWeave(tx, item_to_send)
                 } else {
                     Delivery::Rejected
                 }
@@ -3224,32 +3255,60 @@ impl SubverseNode {
                     let active_root = guard.active_root_address.clone();
                     match serialize_for_conversation(&self.db_path, Some(&active_root), vec[idx].clone()) {
                         Ok(wire_item) => {
-                            vec.remove(idx);
-                            set_stack_from_vec(&mut guard.env, vec);
-                            let custom_tx = guard
+                            let custom_info = guard
                                 .weaves
                                 .get(&weave_id)
                                 .filter(|w| w.kind == WeaveKind::Custom)
-                                .and_then(|w| {
-                                    w.local_input_pipe.as_ref().and_then(|p| p.sender.clone())
+                                .map(|w| {
+                                    (
+                                        w.local_input_pipe.as_ref().and_then(|p| p.sender.clone()),
+                                        w.wrap_local_input,
+                                    )
                                 });
-                            if let Some(tx) = custom_tx {
-                                delivery = SlotDelivery::DirectToCustomWeave(tx, wire_item);
-                            } else if let Some((out_cap, msg_item)) = append_outbound_item_to_weave(
-                                &self.db_path,
-                                &mut guard,
-                                &weave_id,
-                                wire_item,
-                            ) {
-                                delivery = SlotDelivery::StreamPublish(peer_assoc, out_cap, msg_item);
+                            if matches!(custom_info, Some((_, false)))
+                                && !axiom::is_truthy(&wire_item)
+                            {
+                                (
+                                    vec.len() as u32,
+                                    false,
+                                    Some(
+                                        "Empty value (🔳 / \"\") cannot be sent to a non-wrapped weave (it would close its input pipe)."
+                                            .to_string(),
+                                    ),
+                                )
                             } else {
-                                delivery = SlotDelivery::LocalOnly;
+                                vec.remove(idx);
+                                set_stack_from_vec(&mut guard.env, vec);
+                                if let Some((Some(tx), wrap_input)) = custom_info {
+                                    let item_to_send = if wrap_input {
+                                        wrap_weave_input_envelope("stack", wire_item)
+                                    } else {
+                                        wire_item
+                                    };
+                                    delivery = SlotDelivery::DirectToCustomWeave(tx, item_to_send);
+                                } else if custom_info.is_none() {
+                                    if let Some((out_cap, msg_item)) = append_outbound_item_to_weave(
+                                        &self.db_path,
+                                        &mut guard,
+                                        &weave_id,
+                                        wire_item,
+                                    ) {
+                                        delivery =
+                                            SlotDelivery::StreamPublish(peer_assoc, out_cap, msg_item);
+                                    } else {
+                                        delivery = SlotDelivery::LocalOnly;
+                                    }
+                                } else {
+                                    delivery = SlotDelivery::LocalOnly;
+                                }
+                                guard.history.push(HistoryEntry {
+                                    action_label: format!(
+                                        "Sent stack item #{slot_idx} to {weave_id}"
+                                    ),
+                                    kcats_source: format!("\"{weave_id}\" weave-pipe 🔀 📮 •🗑️"),
+                                });
+                                (guard.env.stack.len() as u32, true, None)
                             }
-                            guard.history.push(HistoryEntry {
-                                action_label: format!("Sent stack item #{slot_idx} to {weave_id}"),
-                                kcats_source: format!("\"{weave_id}\" weave-pipe 🔀 📮 •🗑️"),
-                            });
-                            (guard.env.stack.len() as u32, true, None)
                         }
                         Err(msg) => (vec.len() as u32, false, Some(msg)),
                     }

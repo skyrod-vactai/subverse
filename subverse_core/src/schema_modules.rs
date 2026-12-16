@@ -802,9 +802,45 @@ fn compile_trampolined_module(
     scope_seeds: &HashSet<String>,
     protected_words: &HashSet<String>,
     is_peer: bool,
+    scoped_input_pipe: Option<Handoff<Item>>,
 ) -> Result<Namespace, String> {
     let mut d_peer = base_weave_dict.clone();
     d_peer.type_oracle = Some(registry.clone());
+    if let Some(pipe) = scoped_input_pipe {
+        let stub_src = "[[send [[spec [[[item payload]] 🔳]] \
+                         [doc \"Sends top-of-stack payload wrapped as a WeaveInput envelope to this weave's local-input pipe.\"] \
+                         [definition [🗑️]]]]]";
+        let helper_ns = d_peer
+            .register_module_with_axioms(stub_src, &[])
+            .map_err(|e| format!("Failed registering scoped send helper: {e:?}"))?;
+        let prefix_items = serialize::parse(
+            "[[[type WeaveInput] [source \"module\"] [value 1️⃣]] 🎒 association]".to_string(),
+        )
+        .ok()
+        .and_then(|mut l| l.pop_front())
+        .and_then(|it| List::try_derive(it).ok())
+        .ok_or_else(|| "Failed parsing scoped send helper body".to_string())?;
+        let mut body_vec: Vec<Item> = prefix_items.iter().cloned().collect();
+        body_vec.push(Item::Handoff(Box::new(pipe)));
+        body_vec.push(Item::Word(fit!("🔀")));
+        body_vec.push(Item::Word(fit!("📮")));
+        body_vec.push(Item::Word(fit!("🗑️")));
+        let helper_list = List::derive_iter(body_vec);
+        let helper_chunk = kcats::compile::compile_with_dict(&helper_list, &d_peer);
+        {
+            let words_mut = d_peer.words.mutate();
+            let helper_key = words_mut
+                .keys()
+                .find(|w| w.namespace == Some(helper_ns) && w.data.as_str() == "send")
+                .cloned()
+                .ok_or_else(|| "Scoped send helper entry missing after registration".to_string())?;
+            let entry = words_mut
+                .get_mut(&helper_key)
+                .ok_or_else(|| "Scoped send helper entry missing after registration".to_string())?;
+            entry.definition = Executable::Derived(Arc::new(helper_chunk));
+        }
+        d_peer.rebuild_lingo();
+    }
     let mod_ns = d_peer
         .register_module_with_axioms(code_src, &[])
         .map_err(|e| format!("Failed compiling KcatsModule: {e:?}"))?;
@@ -918,6 +954,7 @@ pub(crate) fn build_weave_overlay_env(
             &scope_seeds,
             &protected_words,
             is_peer,
+            None,
         ) {
             overlay_namespaces.push(mod_ns);
             if is_peer {
@@ -949,6 +986,12 @@ pub(crate) fn build_weave_overlay_env(
                 let mut scope_seeds: HashSet<String> = w.declared_schemas.iter().cloned().collect();
                 scope_seeds.extend(mod_rec.declared_schemas.iter().cloned());
                 let is_peer = true;
+                let scoped_input_pipe = (w.kind == WeaveKind::Custom
+                    && w.wrap_local_input
+                    && w.summary.has_local_input
+                    && is_weave_writable_by(w, &guard.active_root_address))
+                .then(|| w.local_input_pipe.clone())
+                .flatten();
                 if let Ok(mod_ns) = compile_trampolined_module(
                     &guard.weave_dict,
                     &guard.schema_registry,
@@ -957,6 +1000,7 @@ pub(crate) fn build_weave_overlay_env(
                     &scope_seeds,
                     &protected_words,
                     is_peer,
+                    scoped_input_pipe,
                 ) {
                     overlay_namespaces.push(mod_ns);
                     peer_modules.insert(mod_ns, mod_rec.name);
@@ -974,7 +1018,9 @@ pub(crate) fn build_weave_overlay_env(
             let send_src = format!(
                 "[[send [[spec [[[item payload]] 🔳]] \
                   [doc \"Sends top-of-stack payload into the '{title_safe}' weave.\"] \
-                  [definition [node [weaves input] 🔍 {wid_lit} ask 📤 •🗑️ 🔀 📮 🗑️]]]]]"
+                  [definition [{wid_lit} [[weave_id 1️⃣] [payload 2️⃣]] 🎒 association \
+                               node [weaves send] 🔍 🔀 ask 📤 •🗑️ \
+                               [✅ =] 🛡️ [🗑️ 🗑️] [[message] 🔍 error fail] ⚖️ ▶️]]]]]"
             );
             if let Ok(send_ns) = env.register_module_with_axioms(&send_src, &[]) {
                 overlay_namespaces.push(send_ns);

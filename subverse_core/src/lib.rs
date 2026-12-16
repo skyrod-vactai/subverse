@@ -158,6 +158,8 @@ const SUBVERSE_MODULE_SRC: &str = include_str!("subverse.kcats");
 const SUBVERSE_REPL_MODULE_SRC: &str = include_str!("subverse_repl.kcats");
 const DEFAULT_CHAT_WEAVER_SRC: &str = include_str!("chat_weaver.kcats");
 const BATTERIES_SRC: &str = include_str!("batteries.kcats");
+pub(crate) const DEFAULT_TUTORIAL_PUBLISHER_ROOT: &str =
+    "moZZPse466PNNvWj8QJ65VZZj9kKcNCMH3otS-09zgs";
 
 #[derive(Clone)]
 struct BatteryTemplate {
@@ -167,6 +169,13 @@ struct BatteryTemplate {
     icon: String,
     default_enabled: bool,
     description: String,
+    has_local_input: bool,
+    wrap_local_input: bool,
+    role_output: Option<String>,
+    publisher_root: Option<String>,
+    stream_key: Option<String>,
+    inline_module: Option<Item>,
+    citation_prefix: Option<String>,
     program_item: Item,
     program_source: String,
 }
@@ -215,6 +224,41 @@ static BATTERY_TEMPLATES: Lazy<Vec<BatteryTemplate>> = Lazy::new(|| {
             .get("description")
             .and_then(item_as_str)
             .unwrap_or_default();
+        let has_local_input = entries
+            .get("local-input?")
+            .or_else(|| entries.get("local_input?"))
+            .map(mapper::item_as_bool)
+            .unwrap_or(false);
+        let wrap_local_input = entries
+            .get("wrap-input?")
+            .or_else(|| entries.get("wrap_input?"))
+            .map(mapper::item_as_bool)
+            .unwrap_or(false);
+        let role_output = entries
+            .get("role-output")
+            .or_else(|| entries.get("role_output"))
+            .and_then(item_as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let publisher_root = entries
+            .get("publisher-root")
+            .or_else(|| entries.get("publisher_root"))
+            .and_then(item_as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let stream_key = entries
+            .get("stream-key")
+            .or_else(|| entries.get("stream_key"))
+            .and_then(item_as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let inline_module = entries.get("module").cloned();
+        let citation_prefix = entries
+            .get("citation-prefix")
+            .or_else(|| entries.get("citation_prefix"))
+            .and_then(item_as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let Some(program_item) = entries
             .get("program")
             .cloned()
@@ -230,6 +274,13 @@ static BATTERY_TEMPLATES: Lazy<Vec<BatteryTemplate>> = Lazy::new(|| {
             icon,
             default_enabled,
             description,
+            has_local_input,
+            wrap_local_input,
+            role_output,
+            publisher_root,
+            stream_key,
+            inline_module,
+            citation_prefix,
             program_item,
             program_source,
         });
@@ -254,10 +305,13 @@ pub trait PlatformHost: Send + Sync {
     fn on_event(&self, event: NodeEvent);
 }
 
-const DEFAULT_ROLES: [&str; 5] = ["personas", "weaves", "contacts", "media", "settings"];
+const DEFAULT_ROLES: [&str; 6] = ["personas", "weaves", "contacts", "media", "settings", "tutorial"];
 
 fn is_global_vault_role(role: &str) -> bool {
-    matches!(role, "weaves" | "settings" | "personas" | "backup_manifest")
+    matches!(
+        role,
+        "weaves" | "settings" | "personas" | "tutorial" | "backup_manifest"
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -466,6 +520,8 @@ struct WeaveInstance {
     items: Vec<WeaveRecord>,
     local_input_pipe: Option<Handoff<Item>>,
     local_input_rx: Option<flume::Receiver<Item>>,
+    wrap_local_input: bool,
+    role_output: Option<String>,
     task_handle: Option<Item>,
     citation_prefix: Option<String>,
 }

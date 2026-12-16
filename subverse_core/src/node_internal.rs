@@ -1127,14 +1127,19 @@ impl SubverseNode {
             return Ok(running_id);
         }
         let keys = self.keys_snapshot();
-        let (spec_item, peer_assoc, weave_dict) = {
+        let (spec_item, peer_assoc, weave_dict, anchor_keys_opt) = {
             let guard = self.inner.lock().unwrap();
             let item = guard
                 .handles
                 .get(handle_id)
                 .cloned()
                 .ok_or_else(|| format!("Unknown handle \"{handle_id}\""))?;
-            (item, guard.peer_assoc.clone(), guard.weave_dict.clone())
+            (
+                item,
+                guard.peer_assoc.clone(),
+                guard.weave_dict.clone(),
+                resolve_anchor_keys(&guard, &keys),
+            )
         };
         let mut new_labels = HashMap::new();
         let (mut instance, display_rx) = launch_custom_weave_instance(
@@ -1144,12 +1149,20 @@ impl SubverseNode {
             &mut new_labels,
             &spec_item,
             keys.provisioned.then_some(keys.root_address.as_str()),
+            anchor_keys_opt.as_ref(),
         )?;
         let keys = self.keys_snapshot();
         let weave_id = instance.summary.weave_id.clone();
+        let launched_role_output = instance.role_output.clone();
         let mut writes = Vec::new();
         let self_weak = {
             let mut guard = self.inner.lock().unwrap();
+            ensure_role_output_registered_locked(
+                &keys,
+                &mut guard,
+                launched_role_output.as_deref(),
+                &mut writes,
+            );
             guard.handoff_labels.extend(new_labels);
             if instance.explicit_notify_policy.is_none() {
                 instance.explicit_notify_policy =

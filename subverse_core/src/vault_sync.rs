@@ -1071,6 +1071,8 @@ pub(crate) fn build_weave_spec_item(
     citation_prefix: Option<&str>,
     inline_module: Option<&Item>,
     declared_schemas: &[String],
+    wrap_local_input: bool,
+    role_output: Option<&str>,
 ) -> Item {
     let inputs_list: List = input_caps.iter().map(StreamReadCap::to_item).collect();
     let outputs_list: List = output_caps.iter().map(StreamWriteCap::to_write_item).collect();
@@ -1130,6 +1132,12 @@ pub(crate) fn build_weave_spec_item(
         let s_list: List = declared_schemas.iter().map(|s| s.clone().fit()).collect();
         pairs.push((fit!("schemas"), s_list.fit()));
     }
+    if wrap_local_input {
+        pairs.push((fit!("wrap-input?"), true.fit()));
+    }
+    if let Some(ro) = role_output.filter(|s| !s.trim().is_empty()) {
+        pairs.push((fit!("role-output"), ro.to_string().fit()));
+    }
     assoc::Association::derive_iter(pairs).fit()
 }
 
@@ -1153,6 +1161,8 @@ pub(crate) fn build_weave_spec_from_instance(w: &WeaveInstance) -> Item {
         w.citation_prefix.as_deref(),
         w.inline_module.as_ref(),
         &w.declared_schemas,
+        w.wrap_local_input,
+        w.role_output.as_deref(),
     )
 }
 

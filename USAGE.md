@@ -670,8 +670,8 @@ All external Subverse runtime state (streams, weaves, personas, contacts/follow,
   - `node [peer] 🔍` — libp2p peer handle for base `kcats` P2P words (`peer-peers`, `stream-sync`, `blob-share`, `blob-slice`)
   - `node [follow] 🔍` — follow a root address/identity or stream descriptor
   - `node [streams open] 🔍` — create a new stream (title/metadata), reopen a previously created stream (`id` or `StreamMeta` record), or open a keyed (`[key ...]`) / public (`[role "public"]`) stream
-  - `node [streams roles] 🔍` — active persona's role stream IDs
-  - `node [weaves list|new|input|task|items|pause|resume|hide|show|delete|room|batteries|enable-battery] 🔍`
+  - `node [streams roles] 🔍` — active persona's role stream IDs (including `tutorial_stream`)
+  - `node [weaves list|new|send|input|task|items|pause|resume|hide|show|delete|room|batteries|enable-battery] 🔍`
   - `node [weaves jobs start|list|stop] 🔍`
   - `node [personas list|current|new|anon|act-as|profile|unmask|introduce|encryption-key|shared-secret|trust-scope] 🔍`
   - `node [notify get|set|reset|set-default] 🔍`
@@ -763,7 +763,7 @@ Weaves and `SchemaStream`s can package domain `NodeType` contracts, `kcats` word
 `SchemaModuleRegistry` loads `KcatsModule` definitions from any of three sources:
 1. **JSON `SchemaStream`s** (`graph_node/schemas/*.json`): via `"kcats_module": { "id", "name", "code", "suggest" }` or a `"type": "KcatsModule"` entry in `"nodes"` (optionally linked to schemas via `"part_of"` edges). Global `stream_schema_core_v1` / `stream_schema_subverse_*` modules apply in `"workspace"` (`is_peer_word = false`, group `"Subverse"`), whereas third-party domain schemas stay scoped to matching weaves.
 2. **Peer Public Profile Streams** (`[[role "public"]] stream`): any `[type KcatsModule]` published on a contact's unencrypted public profile stream (`_asserter == peer_root`) is automatically discovered and activated in your 1:1 DM weave with that peer. For example, [`scripts/backup_service.kcats`](scripts/backup_service.kcats) publishes `quota-policy` and its `[suggest]` booster to `[[role "public"]] stream`.
-3. **`[type Weave]` Specs**: reference `[schemas ["<schema_stream_id>" ...]]` or attach an inline `[kcats_module ...]` association directly inside the weave spec.
+3. **`[type Weave]` Specs**: reference `[schemas ["<schema_stream_id>" ...]]` or attach an inline `[module ...]` association directly inside the weave spec.
 
 ### 3. Per-Weave `confine` Overlays, `send`, and `[suggest]` Sandbox
 - **Single Global Stack, Scoped Overlays**: Counterparty and domain modules compile against `weave_dict` (filesystem, sockets, and wallet keys stripped) and run inside a `250,000`-step `confine` trampoline (`spawn` → `evaluate-bounded` → `[stack] 🔍 restore`) over the single global stack. Built-in `kcats`, `Subverse`, and `send` words cannot be shadowed by counterparty modules, and overlay namespaces are stripped after every evaluation so words never leak into `"workspace"` or other weaves.
@@ -795,3 +795,34 @@ Weaves and `SchemaStream`s can package domain `NodeType` contracts, `kcats` word
            decide]]]
 association 📮 🗑️
 ```
+
+---
+
+## Interactive `kcats` Tutorial (`🎓 Learn kcats`)
+
+Subverse bundles an optional, synced interactive tutorial Starter Weave (`kcats_tutorial` / `weave_kcats_tutorial`) backed by `graph_node/schemas/subverse_tutorial.json` (`TutorialLesson` and `TutorialProgress`). Only curriculum metadata (`publisher-root` and `stream-key` `"kcats:tutorial:v1"`) is bundled in binaries/APKs—lessons sync lazily over P2P via deterministic keyed stream discovery (`derive_public_keyed_stream_cap`), and learner progress is stored in a full-fledged, multi-device-synced, F2F-blind-backed-up role stream (`"tutorial"`).
+
+### 1. Enabling & Learning
+- **Enable in UI or REPL**: Click **`🎓 Learn kcats`** under **`+ Starter Weaves`**, or run:
+  ```kcats
+  node [weaves enable-battery] 🔍 "kcats_tutorial" ask 📤 •🗑️
+  ```
+- **Weave-scoped `Tutorial` module commands** (active inside `🎓 Learn kcats` with contextual `[suggest]` ranking):
+  - `check-answer` `( [item candidate] -- )`: submits your top-of-stack result or `[quotation]` to grade against the active lesson (`"value"` equality or sandboxed `functional` `evaluate-bounded` test cases for `"quotation"` challenges).
+  - `starter`: shows a starter expression for the active topic.
+  - `hint`: shows a hint for the active topic.
+  - `topics`: lists all synced topics with completion status (`✅` / `⬜`).
+  - `skip-topic`: marks the active topic completed and advances.
+  - `reset-tutorial`: appends a timestamped `"reset"` record to reset progress across all paired devices back to Lesson 1.1.
+- **Drag-and-Drop & Direct Chat Input**: You can also drag the `ToS` pill from the stack onto the tutorial weave (`send_stack_slot_to_weave`) or type expressions/commands (`hint`, `starter`, `topics`, `skip-topic`, `reset-tutorial`, `50`, `[•🗑️ 👥 *]`) directly in the weave message bar.
+
+### 2. Custom Weave Input Protection & Role Outputs
+- **`[wrap-input? ✅]`**: Wraps every `local-input` delivery (from `send`, `send_stack_slot_to_weave`, `send_to_weave`, or `respond_to_item`) as `[[type WeaveInput] [source "module"|"stack"|"text"|"reply"] [value <payload>]]` association. This ensures falsy payloads like `🔳` (`[]`) or `""` never accidentally trigger `kcats` `Handoff::put` end-of-stream closure. On non-wrapped weaves (`!wrap_local_input`), falsy `🔳`/`""` submissions are rejected cleanly with an error before mutating stack slots or closing the pipe.
+- **`[role-output "tutorial"]`**: Grants the weave write access only to the anchor persona's per-device `"tutorial"` role stream (keeping `WeaveInstance.output_caps` empty so private `signer_edn` material is never serialized into the `"weaves"` role stream). Sibling devices mount `"tutorial"` streams read-only and converge automatically via `TutorialProgress` CRDT timestamps (`updated_at_ms`), while `"tutorial"` is included in `core` tier `backup-offer` manifests for blind F2F backups.
+
+### 3. Publishing or Self-Hosting Curriculum Lessons
+- [`scripts/publish_tutorial.kcats`](scripts/publish_tutorial.kcats) publishes **Chapter 1: Foundations of `kcats`** (8 progressive lessons: Postfix Math, Truthiness, Stack Motion & Shuffles, Shielded Evaluation `🛡️`, Lists/Templates/Unpacking, Associations & `🔍`, Pipeline Combinators `🚜`/`🧲`/`🪗`/`🪜`, and Lazy Generators `reap`/`assemble`) to `[[key "kcats:tutorial:v1"] [role "public"] [encrypted 🔳]] stream`.
+- For local testing or custom curriculum forks, override the bundled publisher root before launching the weave:
+  ```bash
+  SUBVERSE_TUTORIAL_PUBLISHER_ROOT="<your_root_address>" cargo run --bin subverse_desktop
+  ```

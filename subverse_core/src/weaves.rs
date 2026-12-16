@@ -60,6 +60,8 @@ pub(crate) fn ensure_workspace_weave(guard: &mut SessionInner) {
         }],
         local_input_pipe: None,
         local_input_rx: None,
+        wrap_local_input: false,
+        role_output: None,
         task_handle: None,
         citation_prefix: None,
     };
@@ -118,12 +120,104 @@ pub(crate) async fn follow_and_watch_stream_nodes(
     watch_stream_nodes_at(db_path, stream_id, from_seq, true)
 }
 
+pub(crate) fn derive_public_keyed_stream_cap(
+    owner_root: &str,
+    stream_key: &str,
+) -> Result<StreamReadCap, String> {
+    let root_bytes = decode_digest_32(owner_root.trim())
+        .map_err(|e| format!("invalid publisher root '{owner_root}': {e}"))?;
+    let secret = hkdf_derive_32(
+        &root_bytes,
+        b"subverse-keyed-stream-v1",
+        stream_key.trim().as_bytes(),
+    );
+    let (stream_id, key) = derive_stream_capability(&secret);
+    Ok(StreamReadCap {
+        stream_id,
+        pubkey: root_bytes,
+        script_hash: Some(root_bytes),
+        root_id: Some(root_bytes),
+        key: Some(key),
+        secret: Some(secret),
+    })
+}
+
+pub(crate) fn wrap_weave_input_envelope(source: &str, payload: Item) -> Item {
+    assoc::Association::derive_iter([
+        (fit!("type"), fit!("WeaveInput")),
+        (fit!("source"), source.to_string().fit()),
+        (fit!("value"), payload),
+    ])
+    .fit()
+}
+
+pub(crate) fn resolve_anchor_keys(guard: &SessionInner, fallback: &NodeKeys) -> Option<NodeKeys> {
+    let ak = guard
+        .personas_order
+        .first()
+        .and_then(|r| guard.personas_keys.get(r))
+        .unwrap_or(fallback);
+    ak.provisioned.then(|| ak.clone())
+}
+
+fn effective_battery_publisher_root(tpl: &BatteryTemplate) -> Option<String> {
+    if tpl.battery_id == "kcats_tutorial" {
+        if let Ok(env_root) = std::env::var("SUBVERSE_TUTORIAL_PUBLISHER_ROOT") {
+            let trimmed = env_root.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    tpl.publisher_root
+        .clone()
+        .or_else(|| (tpl.battery_id == "kcats_tutorial").then(|| DEFAULT_TUTORIAL_PUBLISHER_ROOT.to_string()))
+}
+
+pub(crate) fn ensure_role_output_registered_locked(
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    role_opt: Option<&str>,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+) {
+    let Some(role) = role_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(ak) = resolve_anchor_keys(guard, keys) else {
+        return;
+    };
+    let already_cap = guard
+        .persona_role_caps
+        .get(&ak.root_address)
+        .and_then(|m| m.get(role))
+        .cloned();
+    let cap = already_cap.unwrap_or_else(|| {
+        let c = ak.derive_role_cap(role);
+        guard
+            .persona_role_caps
+            .entry(ak.root_address.clone())
+            .or_default()
+            .insert(role.to_string(), c.clone());
+        if ak.root_address == keys.root_address {
+            guard.role_caps.insert(role.to_string(), c.clone());
+        }
+        c
+    });
+    if guard.recorded_vault_roles.insert(role.to_string()) {
+        pending_writes.push((ak.vault_cap.clone(), vec![build_vault_stream_item(role, &cap)]));
+    }
+}
+
 pub(crate) struct ParsedCustomWeaveMeta {
     pub(crate) spec: BTreeMap<String, Item>,
     pub(crate) title: String,
     pub(crate) weave_id: String,
     pub(crate) icon: String,
     pub(crate) has_local_input: bool,
+    pub(crate) wrap_local_input: bool,
+    pub(crate) role_output: Option<String>,
+    pub(crate) derived_input_caps: Vec<StreamReadCap>,
+    pub(crate) is_curriculum_battery: bool,
     pub(crate) is_anonymous: bool,
     pub(crate) citation_prefix: Option<String>,
     pub(crate) is_hidden: bool,
@@ -162,21 +256,10 @@ pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCus
         .and_then(item_as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "🧶".to_string());
-    let has_local_input = spec
-        .get("local-input?")
-        .or_else(|| spec.get("local_input?"))
-        .map(mapper::item_as_bool)
-        .unwrap_or(false);
     let is_anonymous = spec
         .get("anonymous?")
         .map(mapper::item_as_bool)
         .unwrap_or(false);
-    let citation_prefix = spec
-        .get("citation-prefix")
-        .or_else(|| spec.get("citation_prefix"))
-        .and_then(item_as_str)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
     let is_hidden = spec
         .get("hidden?")
         .map(mapper::item_as_bool)
@@ -185,7 +268,60 @@ pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCus
         .get("battery_id")
         .and_then(item_as_str)
         .filter(|s| !s.trim().is_empty());
-    let raw_prog = if let Some(tpl) = battery_id.as_deref().and_then(find_battery_template) {
+    let tpl_opt = battery_id.as_deref().and_then(find_battery_template);
+    let has_local_input = spec
+        .get("local-input?")
+        .or_else(|| spec.get("local_input?"))
+        .map(mapper::item_as_bool)
+        .unwrap_or_else(|| tpl_opt.is_some_and(|tpl| tpl.has_local_input));
+    let wrap_local_input = spec
+        .get("wrap-input?")
+        .or_else(|| spec.get("wrap_input?"))
+        .map(mapper::item_as_bool)
+        .unwrap_or_else(|| tpl_opt.is_some_and(|tpl| tpl.wrap_local_input));
+    let role_output = spec
+        .get("role-output")
+        .or_else(|| spec.get("role_output"))
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| tpl_opt.and_then(|tpl| tpl.role_output.clone()));
+    let publisher_root = if let Some(tpl) = tpl_opt {
+        effective_battery_publisher_root(tpl).or_else(|| {
+            spec.get("publisher-root")
+                .or_else(|| spec.get("publisher_root"))
+                .and_then(item_as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+    } else {
+        spec.get("publisher-root")
+            .or_else(|| spec.get("publisher_root"))
+            .and_then(item_as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let stream_key = spec
+        .get("stream-key")
+        .or_else(|| spec.get("stream_key"))
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| tpl_opt.and_then(|tpl| tpl.stream_key.clone()));
+    let citation_prefix = spec
+        .get("citation-prefix")
+        .or_else(|| spec.get("citation_prefix"))
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| tpl_opt.and_then(|tpl| tpl.citation_prefix.clone()));
+    let derived_input_caps = match (publisher_root.as_deref(), stream_key.as_deref()) {
+        (Some(pr), Some(sk)) => vec![derive_public_keyed_stream_cap(pr, sk)?],
+        _ => Vec::new(),
+    };
+    let is_curriculum_battery =
+        tpl_opt.is_some_and(|tpl| tpl.publisher_root.is_some() && tpl.stream_key.is_some());
+    let raw_prog = if let Some(tpl) = tpl_opt {
         tpl.program_item.clone()
     } else {
         spec.get("program")
@@ -206,7 +342,9 @@ pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCus
     };
     let program_source = raw_prog.emit();
     let provenance_override = spec.get("provenance").and_then(item_as_str);
-    let inline_module = spec.get("module").cloned();
+    let inline_module = tpl_opt
+        .and_then(|tpl| tpl.inline_module.clone())
+        .or_else(|| spec.get("module").cloned());
     let declared_schemas: Vec<String> = extract_spec_list(spec.get("schemas"))
         .into_iter()
         .filter_map(|i| item_as_str(&i))
@@ -218,6 +356,10 @@ pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCus
         weave_id,
         icon,
         has_local_input,
+        wrap_local_input,
+        role_output,
+        derived_input_caps,
+        is_curriculum_battery,
         is_anonymous,
         citation_prefix,
         is_hidden,
@@ -238,15 +380,23 @@ pub(crate) fn build_paused_custom_weave_instance(
     let meta = parse_custom_weave_spec_meta(spec_item)?;
     let mut input_caps: Vec<StreamReadCap> = Vec::new();
     let mut raw_input_count = 0u32;
-    for inp in extract_spec_list(meta.spec.get("inputs")) {
-        raw_input_count += 1;
-        if let Some(cap) = StreamReadCap::from_item(&inp) {
-            input_caps.push(cap);
-        } else {
-            let norm = normalize_pairlist_spec(inp);
-            if let Some(cap) = resolve_read_cap_from_spec(db_path, &norm) {
+    if !meta.is_curriculum_battery {
+        for inp in extract_spec_list(meta.spec.get("inputs")) {
+            raw_input_count += 1;
+            if let Some(cap) = StreamReadCap::from_item(&inp) {
                 input_caps.push(cap);
+            } else {
+                let norm = normalize_pairlist_spec(inp);
+                if let Some(cap) = resolve_read_cap_from_spec(db_path, &norm) {
+                    input_caps.push(cap);
+                }
             }
+        }
+    }
+    for cap in meta.derived_input_caps {
+        if !input_caps.iter().any(|c| c.stream_id == cap.stream_id) {
+            raw_input_count += 1;
+            input_caps.push(cap);
         }
     }
     let mut output_caps: Vec<StreamWriteCap> = Vec::new();
@@ -261,13 +411,14 @@ pub(crate) fn build_paused_custom_weave_instance(
             }
         }
     }
+    let display_output_count = raw_output_count + u32::from(meta.role_output.is_some());
     let provenance = meta.provenance_override.unwrap_or_else(|| {
         format!(
             "Custom Weave · {} source{}, {} output{}",
             raw_input_count,
             if raw_input_count == 1 { "" } else { "s" },
-            raw_output_count,
-            if raw_output_count == 1 { "" } else { "s" }
+            display_output_count,
+            if display_output_count == 1 { "" } else { "s" }
         )
     });
     let explicit_notify = meta.explicit_notify;
@@ -294,7 +445,7 @@ pub(crate) fn build_paused_custom_weave_instance(
             provenance,
             preview: "Paused".to_string(),
             source_count: raw_input_count,
-            output_count: raw_output_count,
+            output_count: display_output_count,
             is_running: false,
             is_paused: true,
             is_hidden: meta.is_hidden,
@@ -332,6 +483,8 @@ pub(crate) fn build_paused_custom_weave_instance(
         items: Vec::new(),
         local_input_pipe: None,
         local_input_rx: None,
+        wrap_local_input: meta.wrap_local_input,
+        role_output: meta.role_output,
         task_handle: None,
         citation_prefix: meta.citation_prefix,
     })
@@ -344,6 +497,7 @@ pub(crate) fn launch_custom_weave_instance(
     handoff_labels: &mut HashMap<usize, String>,
     spec_item: &Item,
     owner_candidate: Option<&str>,
+    anchor_keys_opt: Option<&NodeKeys>,
 ) -> Result<(WeaveInstance, flume::Receiver<Item>), String> {
     block_on_tokio(launch_custom_weave_instance_async(
         db_path,
@@ -352,6 +506,7 @@ pub(crate) fn launch_custom_weave_instance(
         handoff_labels,
         spec_item,
         owner_candidate,
+        anchor_keys_opt,
     ))
 }
 
@@ -362,6 +517,7 @@ pub(crate) async fn launch_custom_weave_instance_async(
     handoff_labels: &mut HashMap<usize, String>,
     spec_item: &Item,
     owner_candidate: Option<&str>,
+    anchor_keys_opt: Option<&NodeKeys>,
 ) -> Result<(WeaveInstance, flume::Receiver<Item>), String> {
     let meta = parse_custom_weave_spec_meta(spec_item)?;
     let spec = meta.spec;
@@ -369,6 +525,10 @@ pub(crate) async fn launch_custom_weave_instance_async(
     let weave_id = meta.weave_id;
     let icon = meta.icon;
     let has_local_input = meta.has_local_input;
+    let wrap_local_input = meta.wrap_local_input;
+    let role_output = meta.role_output;
+    let derived_input_caps = meta.derived_input_caps;
+    let is_curriculum_battery = meta.is_curriculum_battery;
     let is_anonymous = meta.is_anonymous;
     let citation_prefix = meta.citation_prefix;
     let is_hidden = meta.is_hidden;
@@ -385,7 +545,28 @@ pub(crate) async fn launch_custom_weave_instance_async(
         .get("owner_root")
         .and_then(item_as_str)
         .filter(|s| !s.trim().is_empty());
-    let effective_owner: Option<String> = if !raw_outputs.is_empty() {
+    let (effective_owner, effective_writer_root): (Option<String>, Option<String>) =
+        if let Some(ref role) = role_output {
+            let ak = anchor_keys_opt.ok_or_else(|| {
+                format!(
+                    "Custom weave \"{title}\" requires provisioned anchor keys for role-output \"{role}\""
+                )
+            })?;
+            let role_cap = ak.derive_role_cap(role);
+            let writer_root = role_cap
+                .root_id
+                .map(|rid| encode_b64(&rid))
+                .unwrap_or_else(|| ak.root_address.clone());
+            (Some(ak.root_address.clone()), Some(writer_root))
+        } else if !raw_outputs.is_empty() {
+            let own = owner_from_spec
+                .clone()
+                .or_else(|| owner_candidate.map(ToString::to_string));
+            (own.clone(), own)
+        } else {
+            (None, None)
+        };
+    let instance_owner_root = if !raw_outputs.is_empty() {
         owner_from_spec.or_else(|| owner_candidate.map(ToString::to_string))
     } else {
         None
@@ -405,91 +586,119 @@ pub(crate) async fn launch_custom_weave_instance_async(
         task_item,
     ) = kcats_db::with_scoped_persona_root(
         effective_owner.clone(),
-        kcats_p2p::with_scoped_writer_root(effective_owner.clone(), async {
+        kcats_p2p::with_scoped_writer_root(effective_writer_root, async {
             let mut resolved_inputs: Vec<Item> = Vec::new();
             let mut input_caps: Vec<StreamReadCap> = Vec::new();
-            for inp in extract_spec_list(spec.get("inputs")) {
-                match inp {
-                    Item::Handoff(_)
-                    | Item::Watch(_)
-                    | Item::Time
-                    | Item::Timer(_)
-                    | Item::GraphWatch(_) => {
-                        resolved_inputs.push(inp);
-                    }
-                    Item::StreamIn(ref s_in) => {
-                        if let Some(cap) =
-                            extract_read_cap_from_pipe(db_path, &inp, &s_in.stream_id)
-                        {
-                            input_caps.push(cap);
+            if !is_curriculum_battery {
+                for inp in extract_spec_list(spec.get("inputs")) {
+                    match inp {
+                        Item::Handoff(_)
+                        | Item::Watch(_)
+                        | Item::Time
+                        | Item::Timer(_)
+                        | Item::GraphWatch(_) => {
+                            resolved_inputs.push(inp);
                         }
-                        let watched = follow_and_watch_stream_nodes(
-                            db_path,
-                            peer_assoc.clone(),
-                            s_in.stream_id.clone().fit(),
-                            &s_in.stream_id,
-                            0,
-                        )
-                        .await
-                        .map_err(|e| format!("new-weave input follow/watch failed: {e}"))?;
-                        if let Some(ref own) = effective_owner {
-                            grant_stream_to_persona(db_path, own, &s_in.stream_id);
-                        }
-                        resolved_inputs.push(Item::GraphWatch(watched));
-                    }
-                    other => {
-                        if let Some(cap) = StreamReadCap::from_item(&other) {
-                            let sid = cap.stream_id.clone();
-                            if effective_owner.is_none() {
-                                let _ = register_read_cap_in_store(db_path, &cap);
+                        Item::StreamIn(ref s_in) => {
+                            if let Some(cap) =
+                                extract_read_cap_from_pipe(db_path, &inp, &s_in.stream_id)
+                            {
+                                input_caps.push(cap);
                             }
-                            let watch_spec = cap.to_watch_spec(0, true);
                             let watched = follow_and_watch_stream_nodes(
                                 db_path,
                                 peer_assoc.clone(),
-                                watch_spec,
-                                &sid,
+                                s_in.stream_id.clone().fit(),
+                                &s_in.stream_id,
                                 0,
                             )
                             .await
                             .map_err(|e| format!("new-weave input follow/watch failed: {e}"))?;
                             if let Some(ref own) = effective_owner {
-                                grant_stream_to_persona(db_path, own, &sid);
+                                grant_stream_to_persona(db_path, own, &s_in.stream_id);
                             }
-                            input_caps.push(cap);
                             resolved_inputs.push(Item::GraphWatch(watched));
-                        } else {
-                            let norm = normalize_pairlist_spec(other);
-                            kcats_p2p::stream_follow(peer_assoc.clone(), norm.clone())
-                                .into_future()
+                        }
+                        other => {
+                            if let Some(cap) = StreamReadCap::from_item(&other) {
+                                let sid = cap.stream_id.clone();
+                                if effective_owner.is_none() {
+                                    let _ = register_read_cap_in_store(db_path, &cap);
+                                }
+                                let watch_spec = cap.to_watch_spec(0, true);
+                                let watched = follow_and_watch_stream_nodes(
+                                    db_path,
+                                    peer_assoc.clone(),
+                                    watch_spec,
+                                    &sid,
+                                    0,
+                                )
                                 .await
-                                .map_err(|e| format!("new-weave input stream-follow failed: {e:?}"))?;
-                            if let Some(cap) = resolve_read_cap_from_spec(db_path, &norm) {
+                                .map_err(|e| format!("new-weave input follow/watch failed: {e}"))?;
                                 if let Some(ref own) = effective_owner {
-                                    grant_stream_to_persona(db_path, own, &cap.stream_id);
+                                    grant_stream_to_persona(db_path, own, &sid);
                                 }
                                 input_caps.push(cap);
-                            }
-                            let constraints =
-                                kcats::types::container::pipe::structural_query::stream_clauses(
-                                    norm,
-                                )
-                                .map_err(|e| {
-                                    format!("new-weave input stream-clauses failed: {e:?}")
-                                })?;
-                            let returns = serialize::parse("[n?]".to_string())
-                                .ok()
-                                .and_then(|mut l| l.pop_front())
-                                .ok_or_else(|| "failed parsing [n?]".to_string())?;
-                            let watched =
-                                kcats_db::graph_watch_at(db_path, constraints, returns, true)
+                                resolved_inputs.push(Item::GraphWatch(watched));
+                            } else {
+                                let norm = normalize_pairlist_spec(other);
+                                kcats_p2p::stream_follow(peer_assoc.clone(), norm.clone())
+                                    .into_future()
+                                    .await
                                     .map_err(|e| {
-                                        format!("new-weave input graph-watch failed: {e:?}")
+                                        format!("new-weave input stream-follow failed: {e:?}")
                                     })?;
-                            resolved_inputs.push(Item::GraphWatch(watched));
+                                if let Some(cap) = resolve_read_cap_from_spec(db_path, &norm) {
+                                    if let Some(ref own) = effective_owner {
+                                        grant_stream_to_persona(db_path, own, &cap.stream_id);
+                                    }
+                                    input_caps.push(cap);
+                                }
+                                let constraints =
+                                    kcats::types::container::pipe::structural_query::stream_clauses(
+                                        norm,
+                                    )
+                                    .map_err(|e| {
+                                        format!("new-weave input stream-clauses failed: {e:?}")
+                                    })?;
+                                let returns = serialize::parse("[n?]".to_string())
+                                    .ok()
+                                    .and_then(|mut l| l.pop_front())
+                                    .ok_or_else(|| "failed parsing [n?]".to_string())?;
+                                let watched =
+                                    kcats_db::graph_watch_at(db_path, constraints, returns, true)
+                                        .map_err(|e| {
+                                            format!("new-weave input graph-watch failed: {e:?}")
+                                        })?;
+                                resolved_inputs.push(Item::GraphWatch(watched));
+                            }
                         }
                     }
                 }
+            }
+            for cap in derived_input_caps {
+                if input_caps.iter().any(|c| c.stream_id == cap.stream_id) {
+                    continue;
+                }
+                let sid = cap.stream_id.clone();
+                if effective_owner.is_none() {
+                    let _ = register_read_cap_in_store(db_path, &cap);
+                }
+                let watch_spec = cap.to_watch_spec(0, true);
+                let watched = follow_and_watch_stream_nodes(
+                    db_path,
+                    peer_assoc.clone(),
+                    watch_spec,
+                    &sid,
+                    0,
+                )
+                .await
+                .map_err(|e| format!("new-weave derived input follow/watch failed: {e}"))?;
+                if let Some(ref own) = effective_owner {
+                    grant_stream_to_persona(db_path, own, &sid);
+                }
+                input_caps.push(cap);
+                resolved_inputs.push(Item::GraphWatch(watched));
             }
 
             let mut resolved_outputs: Vec<Item> = Vec::new();
@@ -534,6 +743,24 @@ pub(crate) async fn launch_custom_weave_instance_async(
                         resolved_outputs.push(opened);
                     }
                 }
+            }
+            if let Some(ref role) = role_output {
+                let ak = anchor_keys_opt.ok_or_else(|| {
+                    format!("missing anchor keys for role-output \"{role}\"")
+                })?;
+                let role_cap = ak.derive_role_cap(role);
+                let opened = kcats_p2p::stream_open(peer_assoc.clone(), role_cap.to_open_opts())
+                    .into_future()
+                    .await
+                    .map_err(|e| {
+                        format!("new-weave role-output '{role}' stream-open failed: {e:?}")
+                    })?;
+                grant_stream_to_persona(db_path, &ak.root_address, &role_cap.stream_id);
+                for slot_hex in &ak.base_known_device_slots {
+                    let sib_cap = ak.derive_role_read_cap_for_slot(role, slot_hex);
+                    grant_stream_to_persona(db_path, &ak.root_address, &sib_cap.stream_id);
+                }
+                resolved_outputs.push(opened);
             }
 
             let (display_sink, display_rx) = Handoff::unbounded_sink();
@@ -637,7 +864,7 @@ pub(crate) async fn launch_custom_weave_instance_async(
         },
         kind: WeaveKind::Custom,
         category: WeaveCategory::Custom,
-        owner_root: effective_owner,
+        owner_root: instance_owner_root,
         linked_local_roots,
         is_paused: false,
         is_hidden,
@@ -659,6 +886,8 @@ pub(crate) async fn launch_custom_weave_instance_async(
         items: Vec::new(),
         local_input_pipe: ui_sink_opt,
         local_input_rx: None,
+        wrap_local_input,
+        role_output,
         task_handle: Some(task_item),
         citation_prefix,
     };
@@ -906,14 +1135,14 @@ pub(crate) fn apply_persisted_weave_item(
             // Never launch or take over writing to a sibling's custom weave outputs.
             return None;
         }
-        let incoming_prog_src = battery_id
-            .as_deref()
-            .and_then(find_battery_template)
-            .map(|tpl| tpl.program_item.emit())
+        let incoming_meta_opt = parse_custom_weave_spec_meta(spec_item).ok();
+        let incoming_prog_src = incoming_meta_opt
+            .as_ref()
+            .map(|m| m.program_source.clone())
             .or_else(|| entries.get("program").map(|p| p.emit()));
         if is_paused {
             if let Ok(mut inst) = build_paused_custom_weave_instance(db_path, spec_item) {
-                if inst.owner_root.is_none() {
+                if inst.owner_root.is_none() && !inst.output_caps.is_empty() {
                     inst.owner_root = effective_owner_root.clone();
                 }
                 for lr in &linked_local_roots {
@@ -951,8 +1180,30 @@ pub(crate) fn apply_persisted_weave_item(
             return None;
         }
         if let Some(ex) = guard.weaves.get_mut(&wid) {
+            let meta_matches = incoming_meta_opt.as_ref().is_some_and(|m| {
+                let same_inline_mod = ex.inline_module.as_ref().map(|x| x.emit())
+                    == m.inline_module.as_ref().map(|x| x.emit());
+                let same_derived_inputs = if m.is_curriculum_battery {
+                    let cur: Vec<&str> = ex.input_caps.iter().map(|c| c.stream_id.as_str()).collect();
+                    let inc: Vec<&str> = m
+                        .derived_input_caps
+                        .iter()
+                        .map(|c| c.stream_id.as_str())
+                        .collect();
+                    cur == inc
+                } else {
+                    true
+                };
+                ex.summary.has_local_input == m.has_local_input
+                    && ex.wrap_local_input == m.wrap_local_input
+                    && ex.role_output == m.role_output
+                    && ex.citation_prefix == m.citation_prefix
+                    && same_inline_mod
+                    && same_derived_inputs
+            });
             if ex.kind == WeaveKind::Custom
                 && ex.program_source == incoming_prog_src
+                && meta_matches
                 && !ex.is_paused
                 && ex.task_handle.is_some()
             {
@@ -960,7 +1211,7 @@ pub(crate) fn apply_persisted_weave_item(
                 ex.summary.avatar_glyph = icon;
                 ex.summary.is_anonymous = is_anonymous;
                 ex.is_hidden = is_hidden;
-                if ex.owner_root.is_none() {
+                if ex.owner_root.is_none() && !ex.output_caps.is_empty() {
                     ex.owner_root = effective_owner_root.clone();
                 }
                 for lr in &linked_local_roots {
@@ -990,6 +1241,7 @@ pub(crate) fn apply_persisted_weave_item(
                 return Some((wid, Vec::new(), None, Vec::new(), Vec::new()));
             }
         }
+        let anchor_keys_opt = resolve_anchor_keys(guard, keys);
         let weave_dict = guard.weave_dict.clone();
         let peer_assoc = guard.peer_assoc.clone();
         let mut new_labels: HashMap<usize, String> = HashMap::new();
@@ -1000,6 +1252,7 @@ pub(crate) fn apply_persisted_weave_item(
             &mut new_labels,
             spec_item,
             effective_owner_root.as_deref(),
+            anchor_keys_opt.as_ref(),
         );
         if let Ok((mut inst, display_rx)) = res {
             guard.handoff_labels.extend(new_labels);
@@ -1264,6 +1517,8 @@ pub(crate) fn apply_persisted_weave_item(
         items: Vec::new(),
         local_input_pipe: Some(pipe),
         local_input_rx: Some(rx),
+        wrap_local_input: false,
+        role_output: None,
         task_handle: None,
         citation_prefix: None,
         owner_root: effective_owner_root,
@@ -1328,14 +1583,57 @@ pub(crate) fn persisted_battery_program_is_stale(spec_item: &Item) -> bool {
     let Some(tpl) = find_battery_template(&bid) else {
         return false;
     };
-    entries
+    if entries
         .get("program")
         .map(|p| p.emit() != tpl.program_item.emit())
         .unwrap_or(true)
+    {
+        return true;
+    }
+    let persisted_inline_mod = entries.get("module").map(|m| m.emit());
+    let expected_inline_mod = tpl.inline_module.as_ref().map(|m| m.emit());
+    if persisted_inline_mod != expected_inline_mod {
+        return true;
+    }
+    let persisted_wrap = entries
+        .get("wrap-input?")
+        .or_else(|| entries.get("wrap_input?"))
+        .map(mapper::item_as_bool)
+        .unwrap_or(false);
+    if persisted_wrap != tpl.wrap_local_input {
+        return true;
+    }
+    let persisted_role_output = entries
+        .get("role-output")
+        .or_else(|| entries.get("role_output"))
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if persisted_role_output != tpl.role_output {
+        return true;
+    }
+    if let (Some(pub_root), Some(sk)) = (effective_battery_publisher_root(tpl), tpl.stream_key.as_deref()) {
+        if let Ok(expected_cap) = derive_public_keyed_stream_cap(&pub_root, sk) {
+            let persisted_sids: Vec<String> = extract_spec_list(entries.get("inputs"))
+                .into_iter()
+                .filter_map(|i| StreamReadCap::from_item(&i).map(|c| c.stream_id))
+                .collect();
+            if !persisted_sids.iter().any(|sid| sid == &expected_cap.stream_id) {
+                return true;
+            }
+        }
+    }
+    let persisted_citation_prefix = entries
+        .get("citation-prefix")
+        .or_else(|| entries.get("citation_prefix"))
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    persisted_citation_prefix != tpl.citation_prefix
 }
 
 pub(crate) fn build_battery_spec_item(b: &BatteryTemplate) -> Item {
-    assoc::Association::derive_iter([
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
         (fit!("weave_id"), b.weave_id.clone().fit()),
         (fit!("title"), b.title.clone().fit()),
         (fit!("icon"), b.icon.clone().fit()),
@@ -1345,8 +1643,29 @@ pub(crate) fn build_battery_spec_item(b: &BatteryTemplate) -> Item {
             format!("Starter Weave · {}", b.battery_id).fit(),
         ),
         (fit!("program"), b.program_item.clone()),
-    ])
-    .fit()
+    ];
+    if b.has_local_input {
+        pairs.push((fit!("local-input?"), fit!("✅")));
+    }
+    if b.wrap_local_input {
+        pairs.push((fit!("wrap-input?"), fit!("✅")));
+    }
+    if let Some(ref role) = b.role_output {
+        pairs.push((fit!("role-output"), role.clone().fit()));
+    }
+    if let Some(pub_root) = effective_battery_publisher_root(b) {
+        pairs.push((fit!("publisher-root"), pub_root.fit()));
+    }
+    if let Some(ref sk) = b.stream_key {
+        pairs.push((fit!("stream-key"), sk.clone().fit()));
+    }
+    if let Some(ref cp) = b.citation_prefix {
+        pairs.push((fit!("citation-prefix"), cp.clone().fit()));
+    }
+    if let Some(ref m) = b.inline_module {
+        pairs.push((fit!("module"), m.clone()));
+    }
+    assoc::Association::derive_iter(pairs).fit()
 }
 
 pub(crate) fn find_battery_template(query: &str) -> Option<&'static BatteryTemplate> {
@@ -1419,6 +1738,7 @@ pub(crate) fn enable_battery_weave_locked(
     }
 
     let spec_item = build_battery_spec_item(tpl);
+    let anchor_keys_opt = resolve_anchor_keys(guard, keys);
     let peer_assoc = guard.peer_assoc.clone();
     let weave_dict = guard.weave_dict.clone();
     let mut new_labels: HashMap<usize, String> = HashMap::new();
@@ -1429,7 +1749,9 @@ pub(crate) fn enable_battery_weave_locked(
         &mut new_labels,
         &spec_item,
         keys.provisioned.then_some(keys.root_address.as_str()),
+        anchor_keys_opt.as_ref(),
     )?;
+    ensure_role_output_registered_locked(keys, guard, tpl.role_output.as_deref(), pending_writes);
     guard.handoff_labels.extend(new_labels);
     if let Some(prev) = guard.weaves.get(&wid) {
         if inst.explicit_notify_policy.is_none() {
@@ -1496,6 +1818,7 @@ pub(crate) fn seed_default_batteries_locked(
             continue;
         }
         let spec_item = build_battery_spec_item(tpl);
+        let anchor_keys_opt = resolve_anchor_keys(guard, keys);
         let peer_assoc = guard.peer_assoc.clone();
         let weave_dict = guard.weave_dict.clone();
         let mut new_labels: HashMap<usize, String> = HashMap::new();
@@ -1506,7 +1829,14 @@ pub(crate) fn seed_default_batteries_locked(
             &mut new_labels,
             &spec_item,
             keys.provisioned.then_some(keys.root_address.as_str()),
+            anchor_keys_opt.as_ref(),
         ) {
+            ensure_role_output_registered_locked(
+                keys,
+                guard,
+                tpl.role_output.as_deref(),
+                pending_writes,
+            );
             guard.handoff_labels.extend(new_labels);
             if inst.explicit_notify_policy.is_none() {
                 inst.explicit_notify_policy =
@@ -1637,6 +1967,7 @@ pub(crate) fn resume_weave_locked(
             }
             let spec_item = spec_item
                 .ok_or_else(|| format!("Custom weave \"{wid}\" has no spec to relaunch."))?;
+            let anchor_keys_opt = resolve_anchor_keys(guard, keys);
             let peer_assoc = guard.peer_assoc.clone();
             let weave_dict = guard.weave_dict.clone();
             let mut new_labels: HashMap<usize, String> = HashMap::new();
@@ -1646,8 +1977,18 @@ pub(crate) fn resume_weave_locked(
                 &weave_dict,
                 &mut new_labels,
                 &spec_item,
-                w_owner_opt.as_deref().or_else(|| keys.provisioned.then_some(keys.root_address.as_str())),
+                w_owner_opt
+                    .as_deref()
+                    .or_else(|| keys.provisioned.then_some(keys.root_address.as_str())),
+                anchor_keys_opt.as_ref(),
             )?;
+            let launched_role_output = inst.role_output.clone();
+            ensure_role_output_registered_locked(
+                keys,
+                guard,
+                launched_role_output.as_deref(),
+                pending_writes,
+            );
             guard.handoff_labels.extend(new_labels);
             let (old_items, old_seen, old_explicit, old_hidden, old_battery) = old_state;
             inst.items = old_items;
@@ -2106,6 +2447,8 @@ pub(crate) fn ensure_peer_weave_locked(
         items: Vec::new(),
         local_input_pipe: Some(dm_pipe),
         local_input_rx: Some(dm_rx),
+        wrap_local_input: false,
+        role_output: None,
         task_handle: None,
         citation_prefix: None,
         owner_root: Some(keys.root_address.clone()),
@@ -2324,6 +2667,8 @@ pub(crate) fn ensure_group_weave_locked(
         items: Vec::new(),
         local_input_pipe: Some(pipe.clone()),
         local_input_rx: Some(rx),
+        wrap_local_input: false,
+        role_output: None,
         task_handle: None,
         citation_prefix: None,
         owner_root: Some(keys.root_address.clone()),

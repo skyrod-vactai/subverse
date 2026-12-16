@@ -1089,9 +1089,13 @@ pub(crate) async fn new_weave_from_spec_async(
     spec_val: Item,
 ) -> Result<Item, String> {
     let keys = node.keys_snapshot();
-    let (peer_assoc, weave_dict) = {
+    let (peer_assoc, weave_dict, anchor_keys_opt) = {
         let guard = node.inner.lock().unwrap();
-        (guard.peer_assoc.clone(), guard.weave_dict.clone())
+        (
+            guard.peer_assoc.clone(),
+            guard.weave_dict.clone(),
+            resolve_anchor_keys(&guard, &keys),
+        )
     };
     let mut new_labels: HashMap<usize, String> = HashMap::new();
     let (mut instance, display_rx) = launch_custom_weave_instance_async(
@@ -1101,13 +1105,21 @@ pub(crate) async fn new_weave_from_spec_async(
         &mut new_labels,
         &spec_val,
         keys.provisioned.then_some(keys.root_address.as_str()),
+        anchor_keys_opt.as_ref(),
     )
     .await?;
     let weave_id = instance.summary.weave_id.clone();
+    let launched_role_output = instance.role_output.clone();
     let keys = node.keys_snapshot();
     let mut writes = Vec::new();
     {
         let mut guard = node.inner.lock().unwrap();
+        ensure_role_output_registered_locked(
+            &keys,
+            &mut guard,
+            launched_role_output.as_deref(),
+            &mut writes,
+        );
         guard.handoff_labels.extend(new_labels);
         if instance.explicit_notify_policy.is_none() {
             instance.explicit_notify_policy =

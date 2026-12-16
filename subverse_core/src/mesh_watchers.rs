@@ -339,6 +339,14 @@ pub(crate) fn hydrate_sibling_role_streams_sync(
         role_caps_frontiers.push(("settings".to_string(), scap, sf, None));
     }
 
+    // 2b. Global `"tutorial"` progress role stream.
+    {
+        let tcap = keys.derive_role_read_cap_for_slot("tutorial", sibling_slot);
+        let tf = register_read_cap_in_store(db_path, &tcap);
+        grant_stream_to_persona(db_path, &keys.root_address, &tcap.stream_id);
+        role_caps_frontiers.push(("tutorial".to_string(), tcap, tf, None));
+    }
+
     // 3. Per-persona `"contacts"` & `"media"` across ALL registered personas.
     let persona_keys_list: Vec<NodeKeys> = guard
         .personas_order
@@ -1838,6 +1846,11 @@ pub(crate) fn spawn_system_stream_watchers(
             None,
         );
     }
+    if let Some(tcap) = anchor_roles.get("tutorial").cloned() {
+        let tf = read_stream_with_frontier(&node.db_path, &tcap.stream_id).1;
+        grant_stream_to_persona(&node.db_path, &anchor_keys.root_address, &tcap.stream_id);
+        spawn_role_stream_watcher(node, "tutorial", tcap.to_read_cap(), tf, false, None);
+    }
 
     // 4. Strictly read-only watchers for all paired sibling device slots
     for slot in &anchor_keys.base_known_device_slots {
@@ -2215,6 +2228,7 @@ pub(crate) fn spawn_role_stream_watcher(
                         }
                     }
                 }
+                "tutorial" => {}
                 _ => {}
             }
         }

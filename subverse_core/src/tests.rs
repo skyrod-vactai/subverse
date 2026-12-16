@@ -7500,7 +7500,7 @@ END:VCARD\r\n";
 
             let catalog = node.starter_weaves();
             assert_eq!(catalog.iter().filter(|s| s.default_enabled && s.installed).count(), 4);
-            assert_eq!(catalog.iter().filter(|s| !s.default_enabled && !s.installed).count(), 4);
+            assert_eq!(catalog.iter().filter(|s| !s.default_enabled && !s.installed).count(), 6);
 
             // Publish a Document twice with the same [id] and once with a distinct [id] into a trusted stream.
             let mk_stream = node.eval_kcats(
@@ -7749,6 +7749,8 @@ END:VCARD\r\n";
             items: Vec::new(),
             local_input_pipe: None,
             local_input_rx: None,
+            wrap_local_input: false,
+            role_output: None,
             task_handle: None,
             citation_prefix: None,
             owner_root: None,
@@ -10104,5 +10106,533 @@ END:VCARD\r\n";
         let _ = std::fs::remove_dir_all(&schemas_dir);
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(&db_svc);
+        let _ = std::fs::remove_file(&hub_db);
+    }
+
+    #[test]
+    fn interactive_kcats_tutorial_syncs_grades_and_replicates_progress_across_devices_and_backups() {
+        struct TutorialEnvGuard {
+            prev: Option<String>,
+        }
+        impl Drop for TutorialEnvGuard {
+            fn drop(&mut self) {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var("SUBVERSE_TUTORIAL_PUBLISHER_ROOT", v),
+                    None => std::env::remove_var("SUBVERSE_TUTORIAL_PUBLISHER_ROOT"),
+                }
+            }
+        }
+        let _env_guard = TutorialEnvGuard {
+            prev: std::env::var("SUBVERSE_TUTORIAL_PUBLISHER_ROOT").ok(),
+        };
+
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_tut_hub_{unique_ns}.db"));
+        let db_pub = std::env::temp_dir().join(format!("subverse_tut_pub_{unique_ns}.db"));
+        let db_laptop = std::env::temp_dir().join(format!("subverse_tut_laptop_{unique_ns}.db"));
+        let db_phone = std::env::temp_dir().join(format!("subverse_tut_phone_{unique_ns}.db"));
+        let db_backup = std::env::temp_dir().join(format!("subverse_tut_backup_{unique_ns}.db"));
+
+        let ks_pub = Arc::new(Mutex::new(HashMap::new()));
+        let ks_laptop = Arc::new(Mutex::new(HashMap::new()));
+        let ks_phone = Arc::new(Mutex::new(HashMap::new()));
+
+        let (publisher, _) = provision_via_onboarding(
+            &cache_dir,
+            &schemas_dir,
+            &db_pub,
+            Arc::clone(&ks_pub),
+            "Tutorial Publisher",
+            "Curriculum Author",
+            "Publishes kcats tutorials",
+        );
+        let pub_root = publisher.keys_snapshot().root_address;
+        std::env::set_var("SUBVERSE_TUTORIAL_PUBLISHER_ROOT", &pub_root);
+
+        let (laptop, _) = provision_via_onboarding(
+            &cache_dir,
+            &schemas_dir,
+            &db_laptop,
+            Arc::clone(&ks_laptop),
+            "Alice Laptop",
+            "Alice",
+            "Learning kcats",
+        );
+        let phone = SubverseNode::new_unprovisioned(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_phone.to_string_lossy().to_string(),
+            "Alice Phone".to_string(),
+            Arc::new(SharedKeystoreHost {
+                store: Arc::clone(&ks_phone),
+            }),
+        );
+        let (backup_prov, _) = provision_via_onboarding(
+            &cache_dir,
+            &schemas_dir,
+            &db_backup,
+            Arc::new(Mutex::new(HashMap::new())),
+            "Vault Backup",
+            "Backup Service",
+            "Blind backup provider",
+        );
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+
+        assert!(publisher.connect_relay(hub_addr.clone()).ok);
+        assert!(laptop.connect_relay(hub_addr.clone()).ok);
+        assert!(phone.connect_relay(hub_addr.clone()).ok);
+        assert!(backup_prov.connect_relay(hub_addr.clone()).ok);
+
+        let pub_addr = extract_assoc_entries(&publisher.inner.lock().unwrap().peer_assoc)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("publisher listen addr");
+        let _ = block_on_tokio(
+            kcats_p2p::peer_connect(laptop.inner.lock().unwrap().peer_assoc.clone(), pub_addr.clone().fit())
+                .into_future(),
+        );
+        let _ = block_on_tokio(
+            kcats_p2p::peer_connect(phone.inner.lock().unwrap().peer_assoc.clone(), pub_addr.clone().fit())
+                .into_future(),
+        );
+
+        // 1. Publish Chapter 1 curriculum using scripts/publish_tutorial.kcats
+        let publish_src = include_str!("../../scripts/publish_tutorial.kcats");
+        let pub_res = publisher.eval_kcats("workspace".to_string(), publish_src.to_string());
+        assert!(pub_res.ok, "publish_tutorial.kcats failed: {:?}", pub_res.error_message);
+        publisher.drop_slot(0);
+
+        // 2. Enable interactive tutorial on Laptop; wait for curriculum sync + Lesson 1.1
+        let en = laptop.enable_battery_weave("kcats_tutorial".to_string());
+        assert!(en.ok, "enable kcats_tutorial failed: {:?}", en.error_message);
+        let item_texts = |node: &SubverseNode| -> Vec<String> {
+            node.weave_items("weave_kcats_tutorial".to_string())
+                .into_iter()
+                .map(|m| {
+                    m.content
+                        .nodes
+                        .iter()
+                        .map(|n| match &n.kind {
+                            UiKind::Text { value, .. } => value.clone(),
+                            UiKind::ProgressBar { label, detail, .. } => {
+                                format!("{label} | {detail}")
+                            }
+                            other => format!("{other:?}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .collect()
+        };
+        let task_diag = |node: &SubverseNode| -> Option<String> {
+            let g = node.inner.lock().unwrap();
+            g.weaves
+                .get("weave_kcats_tutorial")
+                .and_then(|w| match &w.task_handle {
+                    Some(Item::Task(t)) => Some(format!("{:?}", t)),
+                    _ => None,
+                })
+        };
+
+        let mut synced_1_1 = false;
+        for _ in 0..80 {
+            let texts = item_texts(&laptop);
+            let has_lesson = texts.iter().any(|t| t.contains("Lesson 1.1:"));
+            let has_prog = texts.iter().any(|t| t.contains("0/8 topics completed"));
+            if has_lesson && has_prog {
+                synced_1_1 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(
+            synced_1_1,
+            "Laptop did not sync Lesson 1.1 & 0/8 progress bar; lap_task={:?} items={:?}",
+            task_diag(&laptop),
+            item_texts(&laptop)
+        );
+
+        // 3. Verify contextual [suggest] boosts inside weave_kcats_tutorial
+        let empty_sugs = laptop.suggested_words("weave_kcats_tutorial".to_string());
+        assert!(empty_sugs.iter().any(|s| s.word == "starter"));
+        assert!(empty_sugs.iter().any(|s| s.word == "hint"));
+        let push_50 = laptop.eval_kcats("weave_kcats_tutorial".to_string(), "50".to_string());
+        assert!(push_50.ok);
+        let tos_sugs = laptop.suggested_words("weave_kcats_tutorial".to_string());
+        let check_pos = tos_sugs.iter().position(|s| s.word == "check-answer");
+        let starter_pos = tos_sugs.iter().position(|s| s.word == "starter");
+        assert!(
+            check_pos.is_some() && starter_pos.map_or(true, |sp| check_pos.unwrap() < sp),
+            "check-answer must outrank starter when stack is non-empty: {:?}",
+            tos_sugs.iter().take(6).map(|s| &s.word).collect::<Vec<_>>()
+        );
+        laptop.drop_slot(0);
+
+        // 4. Solve Lesson 1.1 via live REPL calculation + check-answer
+        let solve_1 = laptop.eval_kcats(
+            "weave_kcats_tutorial".to_string(),
+            "12 8 + 3 * 10 - check-answer".to_string(),
+        );
+        assert!(solve_1.ok, "solve 1.1 failed: {:?}", solve_1.error_message);
+        let mut at_1_2 = false;
+        for _ in 0..50 {
+            let texts = item_texts(&laptop);
+            if texts.iter().any(|t| t.contains("Lesson 1.2:"))
+                && texts.iter().any(|t| t.contains("1/8 topics completed"))
+            {
+                at_1_2 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(
+            at_1_2,
+            "expected Lesson 1.2 & 1/8; task={:?} got: {:?}",
+            task_diag(&laptop),
+            item_texts(&laptop)
+        );
+
+        // 5. Solve Lesson 1.2 (falsy 🔳) via drag-and-drop `send_stack_slot_to_weave`
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "🔳".to_string()).ok);
+        let drag_res = laptop.send_stack_slot_to_weave(0, "weave_kcats_tutorial".to_string());
+        assert!(drag_res.ok, "drag falsy 🔳 to wrapped tutorial weave failed: {:?}", drag_res.error_message);
+        let mut at_1_3 = false;
+        for _ in 0..50 {
+            let texts = item_texts(&laptop);
+            if texts.iter().any(|t| t.contains("Lesson 1.3:"))
+                && texts.iter().any(|t| t.contains("2/8 topics completed"))
+            {
+                at_1_3 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(
+            at_1_3,
+            "falsy 🔳 submission failed to advance to 1.3; task={:?} got: {:?}",
+            task_diag(&laptop),
+            item_texts(&laptop)
+        );
+
+        // 6. Verify falsy 🔳 is cleanly rejected on a non-wrapped custom weave without killing its pipe
+        let mk_nonwrapped = laptop.eval_kcats(
+            "workspace".to_string(),
+            r#"[[title "NonWrapped"] [weave_id "weave_nonwrapped_test"] [local-input? ✅] [program [👥 [display] 🔍 🔀 [local-input] 🔍 [📤] [•🔀 📮 🔀] ⏳ ▶️ 🗑️ 🗑️]]] association weave"#.to_string(),
+        );
+        assert!(mk_nonwrapped.ok, "nonwrapped weave create failed: {:?}", mk_nonwrapped.error_message);
+        laptop.drop_slot(0);
+        assert!(laptop.eval_kcats("weave_nonwrapped_test".to_string(), "🔳".to_string()).ok);
+        let rej_drag = laptop.send_stack_slot_to_weave(0, "weave_nonwrapped_test".to_string());
+        assert!(!rej_drag.ok, "non-wrapped weave must reject falsy drag-and-drop");
+        assert_eq!(rej_drag.stack_depth, 1, "rejected drag must leave 🔳 on stack");
+        let rej_send = laptop.eval_kcats("weave_nonwrapped_test".to_string(), "send".to_string());
+        assert!(!rej_send.ok, "non-wrapped `🔳 send` must error cleanly");
+        laptop.drop_slot(0);
+        assert!(laptop.eval_kcats("weave_nonwrapped_test".to_string(), r#""still-alive" send"#.to_string()).ok);
+        let mut nw_alive = false;
+        for _ in 0..30 {
+            if laptop
+                .weave_items("weave_nonwrapped_test".to_string())
+                .iter()
+                .any(|m| format!("{:?}", m.content).contains("still-alive"))
+            {
+                nw_alive = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(nw_alive, "non-wrapped weave pipe should still be open after rejected falsy sends");
+
+        // 7. Lesson 1.3 (quotation mode): wrong candidate shows diagnostic, valid advances to 1.4
+        let wrong_quot = laptop.eval_kcats("weave_kcats_tutorial".to_string(), "[🗑️] check-answer".to_string());
+        assert!(wrong_quot.ok, "wrong_quot eval failed: {:?}", wrong_quot.error_message);
+        assert_eq!(wrong_quot.stack_depth, 0, "check-answer must consume [🗑️]: {:?}", laptop.stack_items_edn());
+        let mut saw_diag = false;
+        for _ in 0..40 {
+            if item_texts(&laptop).iter().any(|t| t.contains("Test case failed")) {
+                saw_diag = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        assert!(
+            saw_diag,
+            "expected Test case failed diagnostic; task={:?} stack={:?} items={:?}",
+            task_diag(&laptop),
+            laptop.stack_items_edn(),
+            item_texts(&laptop)
+        );
+
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "[•🗑️ 👥 *] check-answer".to_string()).ok);
+        let mut at_1_4 = false;
+        for _ in 0..50 {
+            let texts = item_texts(&laptop);
+            if texts.iter().any(|t| t.contains("Lesson 1.4:"))
+                && texts.iter().any(|t| t.contains("3/8 topics completed"))
+            {
+                at_1_4 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(
+            at_1_4,
+            "expected Lesson 1.4 & 3/8; task={:?} got: {:?}",
+            task_diag(&laptop),
+            item_texts(&laptop)
+        );
+
+        // 7b. Exercise `hint`, `starter`, and `topics` commands without altering 3/8 completion
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "hint".to_string()).ok);
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "starter".to_string()).ok);
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "topics".to_string()).ok);
+        let mut saw_helpers = false;
+        for _ in 0..40 {
+            let texts = item_texts(&laptop);
+            if texts.iter().any(|t| t.contains("💡 **Hint:**"))
+                && texts.iter().any(|t| t.contains("✏️ **Starter:**"))
+                && texts.iter().any(|t| t.contains("### Topics"))
+                && texts.iter().any(|t| t.contains("3/8 topics completed"))
+            {
+                saw_helpers = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        assert!(
+            saw_helpers,
+            "expected hint/starter/topics output while keeping 3/8; task={:?} got: {:?}",
+            task_diag(&laptop),
+            item_texts(&laptop)
+        );
+
+        // 8. Pair Phone with Laptop; confirm Phone syncs 3/8 progress & Laptop reacts to Phone's solve
+        let PairDeviceStage::WaitingForExistingDevice { qr_payload, .. } =
+            phone.start_pair_new_device()
+        else {
+            panic!("expected phone WaitingForExistingDevice");
+        };
+        assert!(laptop.submit_scanned_pair_qr(qr_payload).ok);
+        let mut sess_id = None;
+        for _ in 0..50 {
+            if let PairDeviceStage::Confirming { session_id, is_authorizer: true, .. } =
+                laptop.device_pair_status()
+            {
+                sess_id = Some(session_id);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(laptop.confirm_device_pairing(sess_id.expect("Laptop Confirming")).ok);
+        let mut phone_ready = false;
+        for _ in 0..70 {
+            if matches!(phone.device_pair_status(), PairDeviceStage::Completed { .. })
+                && phone.onboarding_status().stage == OnboardingStage::Ready
+            {
+                phone_ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(phone_ready, "Phone failed pairing");
+
+        let _ = phone.enable_battery_weave("kcats_tutorial".to_string());
+        let mut phone_at_1_4 = false;
+        for _ in 0..90 {
+            let texts = item_texts(&phone);
+            if texts.iter().any(|t| t.contains("Lesson 1.4:"))
+                && texts.iter().any(|t| t.contains("3/8 topics completed"))
+            {
+                phone_at_1_4 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(
+            phone_at_1_4,
+            "Phone did not converge to Laptop's 3/8 Lesson 1.4 progress; task={:?} got: {:?}",
+            task_diag(&phone),
+            item_texts(&phone)
+        );
+
+        // Solve Lesson 1.4 on Phone -> Laptop must reactively advance to 4/8 & Lesson 1.5!
+        assert!(phone.eval_kcats("weave_kcats_tutorial".to_string(), "[[+] 🛡️ ▶️] check-answer".to_string()).ok);
+        let mut laptop_at_1_5 = false;
+        for _ in 0..90 {
+            let texts = item_texts(&laptop);
+            if texts.iter().any(|t| t.contains("Lesson 1.5:"))
+                && texts.iter().any(|t| t.contains("4/8 topics completed"))
+            {
+                laptop_at_1_5 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(
+            laptop_at_1_5,
+            "Laptop did not reactively advance to 4/8 Lesson 1.5 after Phone solved 1.4; task={:?} got: {:?}",
+            task_diag(&laptop),
+            item_texts(&laptop)
+        );
+
+        // 8b. Exercise `skip-topic` on Laptop (5/8 & Lesson 1.6), verify Phone syncs to 5/8, then `reset-tutorial` on Phone -> Laptop resets to 0/8 & Lesson 1.1
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "skip-topic".to_string()).ok);
+        let mut laptop_at_1_6 = false;
+        for _ in 0..60 {
+            let texts = item_texts(&laptop);
+            if texts.iter().any(|t| t.contains("Lesson 1.6:"))
+                && texts.iter().any(|t| t.contains("5/8 topics completed"))
+            {
+                laptop_at_1_6 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(
+            laptop_at_1_6,
+            "skip-topic failed to advance Laptop to 5/8 Lesson 1.6; task={:?} got: {:?}",
+            task_diag(&laptop),
+            item_texts(&laptop)
+        );
+
+        let mut phone_at_1_6 = false;
+        for _ in 0..90 {
+            let texts = item_texts(&phone);
+            if texts.iter().any(|t| t.contains("Lesson 1.6:"))
+                && texts.iter().any(|t| t.contains("5/8 topics completed"))
+            {
+                phone_at_1_6 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(
+            phone_at_1_6,
+            "Phone did not reactively converge to 5/8 Lesson 1.6 after Laptop ran skip-topic; task={:?} got: {:?}",
+            task_diag(&phone),
+            item_texts(&phone)
+        );
+
+        assert!(phone.eval_kcats("weave_kcats_tutorial".to_string(), "reset-tutorial".to_string()).ok);
+        let mut laptop_reset_1_1 = false;
+        for _ in 0..90 {
+            let texts = item_texts(&laptop);
+            if texts.iter().any(|t| t.contains("Lesson 1.1:"))
+                && texts.iter().any(|t| t.contains("0/8 topics completed"))
+            {
+                laptop_reset_1_1 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(
+            laptop_reset_1_1,
+            "Laptop did not reactively reset to 0/8 Lesson 1.1 after Phone ran reset-tutorial; task={:?} got: {:?}",
+            task_diag(&laptop),
+            item_texts(&laptop)
+        );
+
+        // 9. Verify "tutorial" role stream is included in keyless core BackupTargets & backed up
+        let laptop_addr = extract_assoc_entries(&laptop.inner.lock().unwrap().peer_assoc)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("laptop listen addr");
+        let _ = block_on_tokio(
+            kcats_p2p::peer_connect(backup_prov.inner.lock().unwrap().peer_assoc.clone(), laptop_addr.fit())
+                .into_future(),
+        );
+        let roles_res = laptop.eval_kcats(
+            "workspace".to_string(),
+            "node [streams roles] 🔍 🔳 ask 📤 •🗑️ [tutorial_stream] 🔍".to_string(),
+        );
+        assert!(roles_res.ok);
+        let tut_sid = laptop
+            .inner
+            .lock()
+            .unwrap()
+            .env
+            .stack
+            .front()
+            .and_then(item_as_str)
+            .expect("tutorial_stream id");
+        laptop.drop_slot(0);
+
+        assert!(laptop.eval_kcats("workspace".to_string(), "backup-offer".to_string()).ok);
+        let offer_item = laptop
+            .inner
+            .lock()
+            .unwrap()
+            .env
+            .stack
+            .front()
+            .cloned()
+            .expect("BackupOffer");
+        let offer_e = extract_assoc_entries(&offer_item).unwrap();
+        let manifest_cap = StreamReadCap::from_item(offer_e.get("manifest_stream").unwrap()).unwrap();
+        let (m_items, _) = read_stream_with_frontier(&db_laptop, &manifest_cap.stream_id);
+        assert!(
+            m_items.iter().any(|it| {
+                let te = extract_assoc_entries(it).unwrap();
+                !te.contains_key("key")
+                    && te.get("stream_id").and_then(item_as_str).as_deref() == Some(tut_sid.as_str())
+                    && te.get("tier").and_then(item_as_str).as_deref() == Some("core")
+            }),
+            "backup_manifest must include Laptop's keyless tutorial stream in core tier (sid={tut_sid})"
+        );
+        laptop.drop_slot(0);
+
+        backup_prov.inner.lock().unwrap().env.stack.push_front(offer_item);
+        let acc = backup_prov.eval_kcats("workspace".to_string(), "backup-accept".to_string());
+        assert!(acc.ok, "backup-accept failed: {:?}", acc.error_message);
+        let mut backed_up_tut = false;
+        for _ in 0..60 {
+            let store = kcats_db::open_shared_store(&db_backup).unwrap();
+            let s = store.lock().unwrap();
+            if s.stream_info(&tut_sid).is_ok_and(|info| info.tree_size >= 1) {
+                backed_up_tut = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(backed_up_tut, "Backup provider must replicate blind encrypted tutorial chunks");
+
+        drop(backup_prov);
+        drop(phone);
+        drop(laptop);
+        drop(publisher);
+        let _ = TOKIO_RT.block_on(kcats_p2p::peer_stop(hub_peer).into_future());
+        let _ = std::fs::remove_file(&db_pub);
+        let _ = std::fs::remove_file(&db_laptop);
+        let _ = std::fs::remove_file(&db_phone);
+        let _ = std::fs::remove_file(&db_backup);
         let _ = std::fs::remove_file(&hub_db);
     }

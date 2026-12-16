@@ -233,6 +233,7 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
     let weaves_list = spawn_stream_pipe(&weak, &mut aborts, "weaves/list", handle_weaves_list);
     let weaves_new = spawn_single_pipe(&weak, &mut aborts, "weaves/new", handle_weaves_new);
     let weaves_input = spawn_single_pipe(&weak, &mut aborts, "weaves/input", handle_weaves_input);
+    let weaves_send = spawn_single_pipe(&weak, &mut aborts, "weaves/send", handle_weaves_send);
     let weaves_task = spawn_single_pipe(&weak, &mut aborts, "weaves/task", handle_weaves_task);
     let weaves_items = spawn_stream_pipe(&weak, &mut aborts, "weaves/items", handle_weaves_items);
     let weaves_pause = spawn_single_pipe(&weak, &mut aborts, "weaves/pause", handle_weaves_pause);
@@ -269,6 +270,7 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
         ("list", weaves_list),
         ("new", weaves_new),
         ("input", weaves_input),
+        ("send", weaves_send),
         ("task", weaves_task),
         ("items", weaves_items),
         ("pause", weaves_pause),
@@ -569,6 +571,13 @@ async fn open_keyed_stream(
     }
 
     let open_opts = assoc::Association::derive_iter(pairs).fit();
+    if keys.provisioned {
+        let n = node.clone();
+        let root = keys.root_address.clone();
+        tokio::task::spawn_blocking(move || n.ensure_persona_root_published(&root))
+            .await
+            .map_err(|e| format!("task join error: {e}"))??;
+    }
     let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
     let stream_in = kcats_p2p::with_scoped_writer_root(
         Some(keys.root_address.clone()),
@@ -745,6 +754,7 @@ async fn handle_streams_roles(node: Arc<SubverseNode>, _arg: Item) -> Result<Ite
         (fit!("contacts_stream"), role_id("contacts").fit()),
         (fit!("media_stream"), role_id("media").fit()),
         (fit!("settings_stream"), role_id("settings").fit()),
+        (fit!("tutorial_stream"), role_id("tutorial").fit()),
     ])
     .fit())
 }
@@ -824,6 +834,106 @@ async fn handle_weaves_input(node: Arc<SubverseNode>, raw_wid: Item) -> Result<I
         .clone()
         .map(|h| Item::Handoff(Box::new(h)))
         .ok_or_else(|| format!("Weave '{}' does not have a local-input pipe.", w.summary.title))
+}
+
+async fn handle_weaves_send(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let (wid_item, raw_payload) = extract_pair_arg(
+        arg,
+        "weaves/send",
+        &["weave_id", "id", "target", "weave"],
+        &["payload", "value", "item"],
+    )?;
+    let wid_q = item_as_str(&wid_item)
+        .ok_or_else(|| "weaves/send requires a weave_id or title string.".to_string())?;
+    let active_keys = node.keys_snapshot();
+    if active_keys.provisioned {
+        let needs_pub = {
+            let g = node.inner.lock().unwrap();
+            lookup_weave_id_for_active(&g, &wid_q)
+                .and_then(|wid| g.weaves.get(&wid))
+                .is_some_and(|w| {
+                    is_weave_writable_by(w, &g.active_root_address)
+                        && w.kind != WeaveKind::Custom
+                        && w.kind != WeaveKind::Workspace
+                })
+        };
+        if needs_pub {
+            let n = node.clone();
+            let root = active_keys.root_address.clone();
+            tokio::task::spawn_blocking(move || n.ensure_persona_root_published(&root))
+                .await
+                .map_err(|e| format!("task join error: {e}"))??;
+        }
+    }
+
+    enum Delivery {
+        DirectToCustom(flume::Sender<Item>, Item),
+        StreamPublish(Item, StreamWriteCap, Item),
+        LocalOnly(String),
+    }
+
+    let delivery = {
+        let mut guard = node.inner.lock().unwrap();
+        let peer_assoc = guard.peer_assoc.clone();
+        let wid = lookup_weave_id_for_active(&guard, &wid_q)
+            .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
+        ensure_weave_writable_by_active(&guard, &guard.active_root_address, &wid)?;
+        let active_root = guard.active_root_address.clone();
+        let (is_custom, has_local_input, wrap_local_input, title, custom_tx) = {
+            let w = guard
+                .weaves
+                .get(&wid)
+                .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
+            (
+                w.kind == WeaveKind::Custom,
+                w.summary.has_local_input,
+                w.wrap_local_input,
+                w.summary.title.clone(),
+                w.local_input_pipe.as_ref().and_then(|p| p.sender.clone()),
+            )
+        };
+        if !has_local_input {
+            return Err("This weave does not accept local input.".to_string());
+        }
+        let wire_item = serialize_for_conversation(&node.db_path, Some(&active_root), raw_payload)?;
+        if is_custom {
+            let tx = custom_tx.ok_or_else(|| {
+                format!("Weave '{title}' does not have an open local-input pipe.")
+            })?;
+            let item_to_send = if wrap_local_input {
+                wrap_weave_input_envelope("repl", wire_item)
+            } else if !axiom::is_truthy(&wire_item) {
+                return Err(
+                    "Empty value (🔳 / \"\") cannot be sent to a non-wrapped weave (it would close its input pipe)."
+                        .to_string(),
+                );
+            } else {
+                wire_item
+            };
+            Delivery::DirectToCustom(tx, item_to_send)
+        } else if let Some((out_cap, msg_item)) =
+            append_outbound_item_to_weave(&node.db_path, &mut guard, &wid, wire_item)
+        {
+            Delivery::StreamPublish(peer_assoc, out_cap, msg_item)
+        } else {
+            Delivery::LocalOnly(wid)
+        }
+    };
+
+    match delivery {
+        Delivery::DirectToCustom(tx, item) => {
+            tx.send(item)
+                .map_err(|_| "Weave local-input pipe is closed.".to_string())?;
+        }
+        Delivery::StreamPublish(peer_assoc, out_cap, msg_item) => {
+            flush_pending_writes_async(&peer_assoc, vec![(out_cap, with_relation_edges(msg_item))])
+                .await;
+        }
+        Delivery::LocalOnly(wid) => {
+            node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+        }
+    }
+    Ok(true.fit())
 }
 
 async fn handle_weaves_task(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
