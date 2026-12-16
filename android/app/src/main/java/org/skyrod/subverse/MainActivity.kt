@@ -309,7 +309,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var profileSheetState by remember { mutableStateOf<Pair<ProfileSheetMode, ParsedProfileDraft?>?>(null) }
 
     val voiceRecorder = remember { AndroidVoiceRecorder() }
-    val voicePlayer = remember { AndroidVoicePlayer() }
+    val voicePlayer = remember(context) { AndroidVoicePlayer(context) }
     DisposableEffect(Unit) {
         onDispose {
             voiceRecorder.cancel()

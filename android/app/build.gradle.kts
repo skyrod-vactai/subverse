@@ -80,6 +80,10 @@ dependencies {
     implementation("androidx.camera:camera-view:$cameraxVersion")
     implementation("com.google.zxing:core:3.5.3")
 
+    // Official Jetpack Media3 ExoPlayer + ByteArrayDataSource + FlacExtractor (Apache-2.0, pure Java)
+    val media3Version = "1.8.1"
+    implementation("androidx.media3:media3-exoplayer:$media3Version")
+
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)

@@ -5,6 +5,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.skyrod.subverse.audio.fractionForPosition
+import org.skyrod.subverse.audio.nextPlaybackSpeed
 import org.skyrod.subverse.ffi.CollectionMode
 import org.skyrod.subverse.ffi.MdAnchor
 import org.skyrod.subverse.ffi.StackPill
@@ -57,6 +59,18 @@ class RichViewerUnitTest {
         assertEquals("📎", fileCategoryGlyph("bin", "application/octet-stream"))
         assertEquals("512 B", formatBytesUi(512L))
         assertEquals("2.0 KB", formatBytesUi(2048L))
+    }
+
+    @Test
+    fun audioSpeedAndFractionHelpersClampAndCycle() {
+        assertEquals(1.5f, nextPlaybackSpeed(1.0f), 0.001f)
+        assertEquals(2.0f, nextPlaybackSpeed(1.5f), 0.001f)
+        assertEquals(1.0f, nextPlaybackSpeed(2.0f), 0.001f)
+
+        assertEquals(0f, fractionForPosition(100L, 0L), 0.0001f)
+        assertEquals(0f, fractionForPosition(-50L, 1_000L), 0.0001f)
+        assertEquals(0.4f, fractionForPosition(400L, 1_000L), 0.0001f)
+        assertEquals(1f, fractionForPosition(1_500L, 1_000L), 0.0001f)
     }
 
     @Test
