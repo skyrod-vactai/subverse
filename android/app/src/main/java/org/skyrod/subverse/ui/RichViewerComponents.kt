@@ -53,6 +53,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,7 +65,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
@@ -363,7 +363,9 @@ fun VoiceNoteCard(
     val progress = active?.progress?.coerceIn(0f, 1f) ?: 0f
     val posMs = active?.positionMs ?: 0L
     val declaredDur = audio.durationMs.toLong()
-    val effDurMs = if (declaredDur > 0L) declaredDur else (active?.durationMs ?: 0L)
+    val effDurMs = active?.durationMs?.takeIf { it > 0L }
+        ?: declaredDur.takeIf { it > 0L }
+        ?: 0L
     val speed = active?.speed ?: callbacks.audioSpeed
     val canAttemptPlay = audio.blobReady || audio.reshareAllowed
     val highlighted = node.onStack || node.sealedInTosStream
@@ -449,6 +451,7 @@ fun VoiceNoteCard(
                 ScrubbableWaveform(
                     waveform = audio.waveform,
                     progress = progress,
+                    isActive = active != null,
                     enabled = canAttemptPlay && callbacks.onSeekAudio != null,
                     onSeek = { frac ->
                         callbacks.onSeekAudio?.invoke(
@@ -552,6 +555,7 @@ fun VoiceNoteCard(
 private fun ScrubbableWaveform(
     waveform: ByteArray,
     progress: Float,
+    isActive: Boolean,
     enabled: Boolean,
     onSeek: (Float) -> Unit,
     modifier: Modifier = Modifier
@@ -559,7 +563,7 @@ private fun ScrubbableWaveform(
     val accent = MaterialTheme.colorScheme.primary
     val inactive = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
     val thumbColor = MaterialTheme.colorScheme.onSurface
-    var widthPx by remember { mutableFloatStateOf(1f) }
+    val currentOnSeek by rememberUpdatedState(onSeek)
 
     val bars = remember(waveform) {
         if (waveform.isEmpty()) {
@@ -571,20 +575,19 @@ private fun ScrubbableWaveform(
 
     Canvas(
         modifier = modifier
-            .onSizeChanged { sz -> widthPx = sz.width.toFloat().coerceAtLeast(1f) }
-            .pointerInput(enabled, bars.size) {
+            .pointerInput(enabled) {
                 if (!enabled) return@pointerInput
                 detectTapGestures { offset ->
-                    val frac = (offset.x / widthPx).coerceIn(0f, 1f)
-                    onSeek(frac)
+                    val w = size.width.toFloat().coerceAtLeast(1f)
+                    currentOnSeek((offset.x / w).coerceIn(0f, 1f))
                 }
             }
-            .pointerInput(enabled, bars.size) {
+            .pointerInput(enabled) {
                 if (!enabled) return@pointerInput
                 detectHorizontalDragGestures { change, _ ->
                     change.consume()
-                    val frac = (change.position.x / widthPx).coerceIn(0f, 1f)
-                    onSeek(frac)
+                    val w = size.width.toFloat().coerceAtLeast(1f)
+                    currentOnSeek((change.position.x / w).coerceIn(0f, 1f))
                 }
             }
     ) {
@@ -608,12 +611,14 @@ private fun ScrubbableWaveform(
             )
         }
 
-        if (progress > 0f && progress < 1f) {
-            val px = (progress * size.width).coerceIn(1f, (size.width - 2f).coerceAtLeast(1f))
+        if (isActive || (progress > 0f && progress < 1f)) {
+            val thumbW = 1.5.dp.toPx()
+            val maxX = (size.width - thumbW).coerceAtLeast(0f)
+            val px = (progress.coerceIn(0f, 1f) * maxX).coerceIn(0f, maxX)
             drawRect(
                 color = thumbColor,
                 topLeft = Offset(px, 2.dp.toPx()),
-                size = Size(1.5.dp.toPx(), (size.height - 4.dp.toPx()).coerceAtLeast(4.dp.toPx()))
+                size = Size(thumbW, (size.height - 4.dp.toPx()).coerceAtLeast(4.dp.toPx()))
             )
         }
     }

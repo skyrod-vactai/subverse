@@ -13,6 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlin.math.sqrt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -186,6 +187,8 @@ private class ByteArrayMediaDataSource(
     private val data: ByteArray
 ) : MediaDataSource() {
     override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+        if (size == 0) return 0
+        if (size < 0) return -1
         if (position < 0L || position >= data.size.toLong()) {
             return -1
         }
@@ -200,6 +203,203 @@ private class ByteArrayMediaDataSource(
     override fun getSize(): Long = data.size.toLong()
 
     override fun close() = Unit
+}
+
+internal fun parseFlacDurationMs(data: ByteArray): Long? {
+    var offset = 0
+    if (data.size >= 10 &&
+        data[0] == 'I'.code.toByte() &&
+        data[1] == 'D'.code.toByte() &&
+        data[2] == '3'.code.toByte()
+    ) {
+        val id3Len = 10 + (
+            ((data[6].toInt() and 0x7F) shl 21) or
+                ((data[7].toInt() and 0x7F) shl 14) or
+                ((data[8].toInt() and 0x7F) shl 7) or
+                (data[9].toInt() and 0x7F)
+            )
+        offset = id3Len
+    }
+    if (offset < 0 || offset.toLong() + 42L > data.size.toLong()) return null
+    if (data[offset] != 0x66.toByte() ||
+        data[offset + 1] != 0x4C.toByte() ||
+        data[offset + 2] != 0x61.toByte() ||
+        data[offset + 3] != 0x43.toByte()
+    ) {
+        return null
+    }
+    val blockType = data[offset + 4].toInt() and 0x7F
+    if (blockType != 0) return null
+    val blockLen = ((data[offset + 5].toInt() and 0xFF) shl 16) or
+        ((data[offset + 6].toInt() and 0xFF) shl 8) or
+        (data[offset + 7].toInt() and 0xFF)
+    if (blockLen < 34) return null
+
+    var packed = 0L
+    for (i in 0 until 8) {
+        packed = (packed shl 8) or (data[offset + 18 + i].toLong() and 0xFFL)
+    }
+    val sampleRate = (packed ushr 44) and 0xFFFFFL
+    val totalSamples = packed and 0xFFFFFFFFFL
+    if (sampleRate <= 0L || totalSamples <= 0L) return null
+    return ((totalSamples * 1000L) / sampleRate).coerceAtLeast(1L)
+}
+
+internal fun resolveClipDurationMs(
+    rawBytes: ByteArray?,
+    declaredDurationMs: Long,
+    mediaPlayerDurationMs: Long
+): Long {
+    return rawBytes?.let { parseFlacDurationMs(it) }?.takeIf { it > 0L }
+        ?: declaredDurationMs.takeIf { it > 0L }
+        ?: mediaPlayerDurationMs.takeIf { it > 0L }
+        ?: 1L
+}
+
+internal fun nextPlaybackSpeed(current: Float): Float {
+    return when {
+        abs(current - 1.0f) < 0.05f -> 1.5f
+        abs(current - 1.5f) < 0.05f -> 2.0f
+        else -> 1.0f
+    }
+}
+
+internal fun fractionForPosition(posMs: Long, durMs: Long): Float {
+    if (durMs <= 0L) return 0f
+    return (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
+}
+
+internal class VoicePlaybackClock(
+    private val nowMs: () -> Long
+) {
+    var audioId: String? = null
+        private set
+    var durationMs: Long = 0L
+        private set
+    var playing: Boolean = false
+        private set
+    var speed: Float = 1.0f
+        private set
+
+    private var anchorPositionMs: Long = 0L
+    private var anchorRealtimeMs: Long = 0L
+
+    fun start(
+        audioId: String,
+        durationMs: Long,
+        initialOffsetMs: Long,
+        speed: Float
+    ): ActiveAudioPlayback {
+        val dur = durationMs.coerceAtLeast(1L)
+        val offset = initialOffsetMs.coerceIn(0L, dur)
+        val now = nowMs()
+        this.audioId = audioId
+        this.durationMs = dur
+        this.playing = true
+        this.speed = speed
+        this.anchorPositionMs = offset
+        this.anchorRealtimeMs = now
+        return snapshotAt(now)!!
+    }
+
+    fun pause(): ActiveAudioPlayback? {
+        if (audioId == null) return null
+        val now = nowMs()
+        anchorPositionMs = positionMsAt(now)
+        anchorRealtimeMs = now
+        playing = false
+        return snapshotAt(now)
+    }
+
+    fun resume(
+        updatedDurationMs: Long = durationMs,
+        speed: Float = this.speed
+    ): ActiveAudioPlayback? {
+        if (audioId == null) return null
+        val now = nowMs()
+        val effDur = if (this.durationMs > 0L) {
+            this.durationMs
+        } else {
+            updatedDurationMs.coerceAtLeast(1L)
+        }
+        this.durationMs = effDur
+        if (anchorPositionMs >= effDur) {
+            anchorPositionMs = 0L
+        }
+        this.anchorRealtimeMs = now
+        this.speed = speed
+        this.playing = true
+        return snapshotAt(now)
+    }
+
+    fun seekFraction(
+        fraction: Float,
+        updatedDurationMs: Long = durationMs
+    ): Pair<Long, ActiveAudioPlayback>? {
+        if (audioId == null) return null
+        val clamped = fraction.coerceIn(0f, 1f)
+        val now = nowMs()
+        val effDur = if (this.durationMs > 0L) {
+            this.durationMs
+        } else {
+            updatedDurationMs.coerceAtLeast(1L)
+        }
+        this.durationMs = effDur
+        val targetMs = (effDur.toDouble() * clamped.toDouble()).roundToLong().coerceIn(0L, effDur)
+        anchorPositionMs = targetMs
+        anchorRealtimeMs = now
+        return targetMs to snapshotAt(now)!!
+    }
+
+    fun updateSpeed(newSpeed: Float): ActiveAudioPlayback? {
+        if (audioId == null) return null
+        val now = nowMs()
+        if (playing) {
+            anchorPositionMs = positionMsAt(now)
+            anchorRealtimeMs = now
+        }
+        this.speed = newSpeed
+        return snapshotAt(now)
+    }
+
+    fun rawUnclampedPositionMsAt(now: Long = nowMs()): Long {
+        if (!playing) return anchorPositionMs
+        val delta = (now - anchorRealtimeMs).coerceAtLeast(0L)
+        return anchorPositionMs + (delta.toDouble() * speed.toDouble()).roundToLong()
+    }
+
+    fun positionMsAt(now: Long = nowMs()): Long {
+        return rawUnclampedPositionMsAt(now).coerceIn(0L, durationMs.coerceAtLeast(1L))
+    }
+
+    fun elapsedSinceAnchorMs(now: Long = nowMs()): Long {
+        return (now - anchorRealtimeMs).coerceAtLeast(0L)
+    }
+
+    fun snapshot(now: Long = nowMs()): ActiveAudioPlayback? = snapshotAt(now)
+
+    fun clear() {
+        audioId = null
+        durationMs = 0L
+        playing = false
+        speed = 1.0f
+        anchorPositionMs = 0L
+        anchorRealtimeMs = 0L
+    }
+
+    private fun snapshotAt(now: Long): ActiveAudioPlayback? {
+        val id = audioId ?: return null
+        val dur = durationMs.coerceAtLeast(1L)
+        val pos = positionMsAt(now)
+        return ActiveAudioPlayback(
+            audioId = id,
+            playing = playing,
+            progress = fractionForPosition(pos, dur),
+            positionMs = pos,
+            durationMs = dur,
+            speed = speed
+        )
+    }
 }
 
 /**
@@ -218,41 +418,35 @@ class AndroidVoicePlayer {
     val stickySpeed: StateFlow<Float> = _stickySpeed.asStateFlow()
 
     private var player: MediaPlayer? = null
-    private var activeId: String? = null
-    private var activeDurationMs: Long = 0L
+    private val playbackClock = VoicePlaybackClock { SystemClock.elapsedRealtime() }
+    private var activeRawBytes: ByteArray? = null
+    private var appliedPlayerSpeed: Float = 1.0f
     private var tickerJob: Job? = null
 
     fun playOrToggle(audioId: String, rawBytes: ByteArray, durationMs: Long): Result<Unit> {
         synchronized(lock) {
             val currentPlayer = player
-            if (activeId == audioId && currentPlayer != null) {
+            if (playbackClock.audioId == audioId && currentPlayer != null) {
                 return runCatching {
-                    if (currentPlayer.isPlaying) {
-                        currentPlayer.pause()
+                    if (playbackClock.playing) {
+                        runCatching {
+                            if (currentPlayer.isPlaying) {
+                                currentPlayer.pause()
+                            }
+                        }
                         stopTickerLocked()
-                        val pos = currentPlayer.currentPosition.toLong().coerceAtLeast(0L)
-                        val dur = effectiveDurationLocked(currentPlayer, durationMs)
-                        _activePlayback.value = ActiveAudioPlayback(
-                            audioId = audioId,
-                            playing = false,
-                            progress = fractionFor(pos, dur),
-                            positionMs = pos,
-                            durationMs = dur,
-                            speed = _stickySpeed.value
-                        )
+                        _activePlayback.value = playbackClock.pause()
                     } else {
+                        if (playbackClock.positionMsAt() >= playbackClock.durationMs.coerceAtLeast(1L)) {
+                            currentPlayer.seekTo(0L, MediaPlayer.SEEK_CLOSEST)
+                        }
                         currentPlayer.start()
-                        applySpeedSafelyLocked(currentPlayer, _stickySpeed.value)
-                        val pos = currentPlayer.currentPosition.toLong().coerceAtLeast(0L)
-                        val dur = effectiveDurationLocked(currentPlayer, durationMs)
-                        _activePlayback.value = ActiveAudioPlayback(
-                            audioId = audioId,
-                            playing = true,
-                            progress = fractionFor(pos, dur),
-                            positionMs = pos,
-                            durationMs = dur,
-                            speed = _stickySpeed.value
-                        )
+                        val targetSpeed = _stickySpeed.value
+                        if (abs(targetSpeed - appliedPlayerSpeed) > 0.01f) {
+                            applySpeedSafelyLocked(currentPlayer, targetSpeed)
+                            appliedPlayerSpeed = targetSpeed
+                        }
+                        _activePlayback.value = playbackClock.resume(durationMs, targetSpeed)
                         startTickerLocked()
                     }
                 }
@@ -276,46 +470,39 @@ class AndroidVoicePlayer {
         val clamped = fraction.coerceIn(0f, 1f)
         synchronized(lock) {
             val currentPlayer = player
-            if (activeId == audioId && currentPlayer != null) {
+            if (playbackClock.audioId == audioId && currentPlayer != null) {
                 return runCatching {
-                    val dur = effectiveDurationLocked(currentPlayer, durationMs)
-                    val targetMs = (dur.toDouble() * clamped.toDouble()).roundToInt().coerceAtLeast(0)
-                    currentPlayer.seekTo(targetMs.toLong(), MediaPlayer.SEEK_CLOSEST)
-                    val playing = currentPlayer.isPlaying
-                    _activePlayback.value = ActiveAudioPlayback(
-                        audioId = audioId,
-                        playing = playing,
-                        progress = clamped,
-                        positionMs = targetMs.toLong(),
-                        durationMs = dur,
-                        speed = _stickySpeed.value
-                    )
+                    val (targetMs, snap) = playbackClock.seekFraction(clamped, durationMs)
+                        ?: return@runCatching
+                    currentPlayer.seekTo(targetMs, MediaPlayer.SEEK_CLOSEST)
+                    _activePlayback.value = snap
+                    if (playbackClock.playing && tickerJob?.isActive != true) {
+                        startTickerLocked()
+                    }
                 }
             }
 
             val bytes = rawBytes?.takeIf { it.isNotEmpty() }
                 ?: return Result.success(Unit)
             releasePlayerLocked()
-            val targetMs = (durationMs.toDouble() * clamped.toDouble()).roundToInt().toLong().coerceAtLeast(0L)
-            return startNewClipLocked(audioId, bytes, durationMs, initialOffsetMs = targetMs)
+            val estDur = resolveClipDurationMs(bytes, durationMs, 0L)
+            val targetMs = (estDur.toDouble() * clamped.toDouble()).roundToLong().coerceIn(0L, estDur)
+            return startNewClipLocked(audioId, bytes, estDur, initialOffsetMs = targetMs)
         }
     }
 
     fun cycleSpeed() {
         synchronized(lock) {
-            val cur = _stickySpeed.value
-            val next = when {
-                abs(cur - 1.0f) < 0.05f -> 1.5f
-                abs(cur - 1.5f) < 0.05f -> 2.0f
-                else -> 1.0f
-            }
+            val next = nextPlaybackSpeed(_stickySpeed.value)
             _stickySpeed.value = next
+            val snap = playbackClock.updateSpeed(next)
             val currentPlayer = player
             // Never assign playbackParams on a paused MediaPlayer (Android can auto-start playback).
-            if (currentPlayer != null && runCatching { currentPlayer.isPlaying }.getOrDefault(false)) {
+            if (currentPlayer != null && playbackClock.playing) {
                 applySpeedSafelyLocked(currentPlayer, next)
+                appliedPlayerSpeed = next
             }
-            _activePlayback.value = _activePlayback.value?.copy(speed = next)
+            _activePlayback.value = snap
         }
     }
 
@@ -345,7 +532,8 @@ class AndroidVoicePlayer {
             )
             mp.setDataSource(ByteArrayMediaDataSource(rawBytes))
             mp.prepare()
-            val realDur = mp.duration.toLong().takeIf { it > 0L } ?: durationMs.coerceAtLeast(1L)
+            val mpDur = runCatching { mp.duration.toLong() }.getOrDefault(0L)
+            val realDur = resolveClipDurationMs(rawBytes, durationMs, mpDur)
             val seekTarget = initialOffsetMs.coerceIn(0L, realDur)
             if (seekTarget > 0L) {
                 mp.seekTo(seekTarget, MediaPlayer.SEEK_CLOSEST)
@@ -366,19 +554,16 @@ class AndroidVoicePlayer {
                 true
             }
             mp.start()
-            applySpeedSafelyLocked(mp, _stickySpeed.value)
+            appliedPlayerSpeed = 1.0f
+            val targetSpeed = _stickySpeed.value
+            if (abs(targetSpeed - 1.0f) > 0.01f) {
+                applySpeedSafelyLocked(mp, targetSpeed)
+                appliedPlayerSpeed = targetSpeed
+            }
 
             player = mp
-            activeId = audioId
-            activeDurationMs = realDur
-            _activePlayback.value = ActiveAudioPlayback(
-                audioId = audioId,
-                playing = true,
-                progress = fractionFor(seekTarget, realDur),
-                positionMs = seekTarget,
-                durationMs = realDur,
-                speed = _stickySpeed.value
-            )
+            activeRawBytes = rawBytes
+            _activePlayback.value = playbackClock.start(audioId, realDur, seekTarget, targetSpeed)
             startTickerLocked()
             Result.success(Unit)
         } catch (t: Throwable) {
@@ -396,41 +581,27 @@ class AndroidVoicePlayer {
         }
     }
 
-    private fun effectiveDurationLocked(mp: MediaPlayer, fallbackMs: Long): Long {
-        val mpDur = runCatching { mp.duration.toLong() }.getOrDefault(0L)
-        val eff = maxOf(mpDur, activeDurationMs, fallbackMs)
-        activeDurationMs = eff
-        return eff.coerceAtLeast(1L)
-    }
-
-    private fun fractionFor(posMs: Long, durMs: Long): Float {
-        if (durMs <= 0L) return 0f
-        return (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
-    }
-
     private fun startTickerLocked() {
         tickerJob?.cancel()
         tickerJob = scope.launch {
             while (isActive) {
-                delay(80L)
+                delay(50L)
                 synchronized(lock) {
                     val mp = player ?: return@synchronized
-                    val id = activeId ?: return@synchronized
-                    val isPlaying = runCatching { mp.isPlaying }.getOrDefault(false)
-                    if (!isPlaying) {
+                    if (!playbackClock.playing) {
                         stopTickerLocked()
                         return@synchronized
                     }
-                    val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(0L).coerceAtLeast(0L)
-                    val dur = effectiveDurationLocked(mp, activeDurationMs)
-                    _activePlayback.value = ActiveAudioPlayback(
-                        audioId = id,
-                        playing = true,
-                        progress = fractionFor(pos, dur),
-                        positionMs = pos,
-                        durationMs = dur,
-                        speed = _stickySpeed.value
-                    )
+                    val snap = playbackClock.snapshot() ?: return@synchronized
+                    if (snap.positionMs >= snap.durationMs && playbackClock.elapsedSinceAnchorMs() >= 250L) {
+                        val mpPlaying = runCatching { mp.isPlaying }.getOrDefault(false)
+                        val overrunMs = playbackClock.rawUnclampedPositionMsAt() - snap.durationMs
+                        if (!mpPlaying || overrunMs >= 400L) {
+                            releasePlayerLocked()
+                            return@synchronized
+                        }
+                    }
+                    _activePlayback.value = snap
                 }
             }
         }
@@ -445,8 +616,9 @@ class AndroidVoicePlayer {
         stopTickerLocked()
         val old = player
         player = null
-        activeId = null
-        activeDurationMs = 0L
+        activeRawBytes = null
+        appliedPlayerSpeed = 1.0f
+        playbackClock.clear()
         _activePlayback.value = null
         if (old != null) {
             runCatching { if (old.isPlaying) old.stop() }
