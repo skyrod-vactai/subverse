@@ -62,6 +62,8 @@ pub(crate) fn ensure_workspace_weave(guard: &mut SessionInner) {
         local_input_rx: None,
         task_handle: None,
         citation_prefix: None,
+        focus_id: None,
+        scope_modes: HashMap::new(),
     };
     sync_weave_notify_summary(&mut workspace, &guard.category_defaults);
     guard.weaves.insert("workspace".to_string(), workspace);
@@ -334,6 +336,8 @@ pub(crate) fn build_paused_custom_weave_instance(
         local_input_rx: None,
         task_handle: None,
         citation_prefix: meta.citation_prefix,
+        focus_id: None,
+        scope_modes: HashMap::new(),
     })
 }
 
@@ -661,6 +665,8 @@ pub(crate) async fn launch_custom_weave_instance_async(
         local_input_rx: None,
         task_handle: Some(task_item),
         citation_prefix,
+        focus_id: None,
+        scope_modes: HashMap::new(),
     };
     Ok((instance, display_rx))
 }
@@ -1268,6 +1274,8 @@ pub(crate) fn apply_persisted_weave_item(
         citation_prefix: None,
         owner_root: effective_owner_root,
         linked_local_roots,
+        focus_id: None,
+        scope_modes: HashMap::new(),
     };
     sync_weave_notify_summary(&mut inst, &cat_defaults_copy);
     let (watchers, links, pending_auto): (
@@ -2110,6 +2118,8 @@ pub(crate) fn ensure_peer_weave_locked(
         citation_prefix: None,
         owner_root: Some(keys.root_address.clone()),
         linked_local_roots: Vec::new(),
+        focus_id: None,
+        scope_modes: HashMap::new(),
     };
     sync_weave_notify_summary(&mut inst, &guard.category_defaults);
     let (mut watchers, pending_links, pending_autos): (
@@ -2328,6 +2338,8 @@ pub(crate) fn ensure_group_weave_locked(
         citation_prefix: None,
         owner_root: Some(keys.root_address.clone()),
         linked_local_roots: Vec::new(),
+        focus_id: None,
+        scope_modes: HashMap::new(),
     };
     sync_weave_notify_summary(&mut inst, &guard.category_defaults);
     let watchers: Vec<(String, StreamReadCap, u64)> =

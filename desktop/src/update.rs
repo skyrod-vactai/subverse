@@ -118,23 +118,36 @@ impl SubverseDesktop {
         self.weave_persona_statuses = map;
     }
 
+    pub(crate) fn refresh_active_weave_scope(&mut self, wid: &str) {
+        if wid == "workspace" {
+            self.weave_scope = None;
+            self.weave_items = self.node.weave_items(wid.to_string());
+        } else {
+            let scope = self.node.weave_scope_view(wid.to_string());
+            self.weave_items = scope.items.clone();
+            self.weave_scope = Some(scope);
+        }
+    }
+
     pub(crate) fn refresh_weaves(&mut self) {
         self.weaves = self.node.weaves();
         self.pending_intros = self.node.pending_introductions();
         self.trusted_contacts = self.node.trusted_contacts();
         self.starter_weaves = self.node.starter_weaves();
-        if let Some(ref wid) = self.active_weave_id {
-            if !self.weaves.iter().any(|w| &w.weave_id == wid) {
+        if let Some(wid) = self.active_weave_id.clone() {
+            if !self.weaves.iter().any(|w| w.weave_id == wid) {
                 self.active_weave_id = None;
                 self.weave_items.clear();
+                self.weave_scope = None;
                 self.active_provenance = None;
                 self.confirm_delete_weave = None;
                 self.node.set_active_foreground_weave(None);
             } else {
-                self.weave_items = self.node.weave_items(wid.clone());
-                self.active_provenance = self.node.contact_provenance(wid.clone());
+                self.refresh_active_weave_scope(&wid);
+                self.active_provenance = self.node.contact_provenance(wid);
             }
         } else {
+            self.weave_scope = None;
             self.active_provenance = None;
         }
         self.refresh_personas();
@@ -151,7 +164,7 @@ impl SubverseDesktop {
             self.node.set_active_foreground_weave(Some(wid.clone()));
         }
         self.active_provenance = self.node.contact_provenance(wid.clone());
-        self.weave_items = self.node.weave_items(wid.clone());
+        self.refresh_active_weave_scope(&wid);
         self.refresh_personas();
         if self
             .active_notification
@@ -469,12 +482,28 @@ impl SubverseDesktop {
                 self.confirm_delete_weave = None;
                 self.node.set_active_foreground_weave(None);
                 self.weave_items.clear();
+                self.weave_scope = None;
                 self.refresh_personas();
                 self.refresh_draft_help();
             }
 
             Message::SelectWeave(wid) => {
                 self.select_weave(wid);
+            }
+
+            Message::SetWeaveFocus(wid, focus_id) => {
+                self.node.set_weave_focus(wid, focus_id);
+                self.refresh_weaves();
+            }
+
+            Message::PopWeaveFocus(wid) => {
+                self.node.pop_weave_focus(wid);
+                self.refresh_weaves();
+            }
+
+            Message::SetWeaveScopeMode(wid, mode) => {
+                self.node.set_weave_scope_mode(wid, mode);
+                self.refresh_weaves();
             }
 
             Message::SwitchActivePersona(root) => {
@@ -706,12 +735,7 @@ impl SubverseDesktop {
                     if let Some(wid) = target_wid
                         .filter(|wid| self.weaves.iter().any(|w| &w.weave_id == wid))
                     {
-                        self.confirm_delete_weave = None;
-                        self.active_weave_id = Some(wid.clone());
-                        self.active_provenance = self.node.contact_provenance(wid.clone());
-                        self.node.set_active_foreground_weave(Some(wid.clone()));
-                        self.weave_items = self.node.weave_items(wid);
-                        self.refresh_draft_help();
+                        self.select_weave(wid);
                     }
                 }
             }
@@ -1240,11 +1264,7 @@ impl SubverseDesktop {
                         Ok(wid) => {
                             self.last_error = None;
                             self.refresh_weaves();
-                            self.active_weave_id = Some(wid.clone());
-                            self.active_provenance = self.node.contact_provenance(wid.clone());
-                            self.node.set_active_foreground_weave(Some(wid.clone()));
-                            self.weave_items = self.node.weave_items(wid);
-                            self.refresh_draft_help();
+                            self.select_weave(wid);
                         }
                         Err(err) => {
                             self.last_error = Some(err);
@@ -1253,11 +1273,7 @@ impl SubverseDesktop {
                 }
                 UiAction::OpenRunningWeave(wid) => {
                     self.refresh_weaves();
-                    self.active_weave_id = Some(wid.clone());
-                    self.active_provenance = self.node.contact_provenance(wid.clone());
-                    self.node.set_active_foreground_weave(Some(wid.clone()));
-                    self.weave_items = self.node.weave_items(wid);
-                    self.refresh_draft_help();
+                    self.select_weave(wid);
                 }
                 UiAction::OpenExternalHandle(handle) => {
                     match self.node.open_handle_external(&handle) {
@@ -1624,6 +1640,12 @@ impl SubverseDesktop {
                 }
                 UiAction::IdBadge(action) => {
                     return self.handle_id_badge_action(action);
+                }
+                UiAction::FocusScope { target_id } => {
+                    if let Some(wid) = self.active_weave_id.clone() {
+                        self.node.set_weave_focus(wid, Some(target_id));
+                        self.refresh_weaves();
+                    }
                 }
             },
 

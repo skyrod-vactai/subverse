@@ -96,6 +96,7 @@ import org.skyrod.subverse.ffi.MdBlock
 import org.skyrod.subverse.ffi.MdLink
 import org.skyrod.subverse.ffi.MdSpan
 import org.skyrod.subverse.ffi.ResponseTargetOption
+import org.skyrod.subverse.ffi.ScopeRollup
 import org.skyrod.subverse.ffi.StackPill
 import org.skyrod.subverse.ffi.SubverseNode
 import org.skyrod.subverse.ffi.UiItemRef
@@ -276,6 +277,114 @@ fun RespondsToChip(
 }
 
 @Composable
+fun ScopeRollupBanner(
+    rollup: ScopeRollup,
+    onFocusScope: ((String) -> Unit)?,
+    modifier: Modifier = Modifier
+) {
+    val countLabel = when (val n = rollup.childCount.toInt()) {
+        0 -> "Empty scope"
+        1 -> "1 item"
+        else -> "$n items"
+    }
+    val summaryLabel = if (rollup.descendantCount > rollup.childCount) {
+        "$countLabel (${rollup.descendantCount} total)"
+    } else {
+        countLabel
+    }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = modifier
+            .fillMaxWidth()
+            .then(
+                if (onFocusScope != null) {
+                    Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onFocusScope(rollup.targetId) }
+                } else {
+                    Modifier
+                }
+            )
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "⑂",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = summaryLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    rollup.activeStatus?.let { st ->
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer
+                        ) {
+                            Text(
+                                text = st,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                    if (rollup.latestAtDisplay.isNotBlank()) {
+                        Text(
+                            text = rollup.latestAtDisplay,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                }
+                if (onFocusScope != null) {
+                    Surface(
+                        shape = RoundedCornerShape(7.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer
+                    ) {
+                        Text(
+                            text = "Open ›",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+            if (rollup.latestPreview.isNotBlank()) {
+                Text(
+                    text = rollup.latestPreview,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun RelationsFooterRow(
     itemHandle: String?,
     itemId: String?,
@@ -283,12 +392,14 @@ fun RelationsFooterRow(
     citedByCount: UInt,
     summaryHint: String,
     callbacks: UiRenderCallbacks,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    allowBranch: Boolean = false
 ) {
     val hasRespond = itemHandle != null && callbacks.onStartRespond != null
     val tid = itemId
+    val hasBranch = allowBranch && tid != null && callbacks.onFocusScope != null
     val hasCounts = tid != null && (responseCount > 0u || citedByCount > 0u) && callbacks.onOpenRelations != null
-    if (!hasRespond && !hasCounts) return
+    if (!hasRespond && !hasBranch && !hasCounts) return
 
     Row(
         modifier = modifier,
@@ -306,6 +417,23 @@ fun RelationsFooterRow(
             ) {
                 Text(
                     text = "↩ Respond",
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
+        if (hasBranch) {
+            val targetId = tid!!
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { callbacks.onFocusScope?.invoke(targetId) }
+            ) {
+                Text(
+                    text = "⑂ Branch",
                     style = MaterialTheme.typography.labelSmall,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                 )
@@ -538,13 +666,17 @@ fun VoiceNoteCard(
             }
 
             if (showActions) {
+                if (!callbacks.inStackInspector) {
+                    node.scopeRollup?.let { ScopeRollupBanner(it, callbacks.onFocusScope) }
+                }
                 RelationsFooterRow(
                     itemHandle = node.itemHandle,
                     itemId = node.itemId,
                     responseCount = node.responseCount,
                     citedByCount = node.citedByCount,
                     summaryHint = audio.title,
-                    callbacks = callbacks
+                    callbacks = callbacks,
+                    allowBranch = !callbacks.inStackInspector && node.scopeRollup == null
                 )
             }
         }
@@ -768,13 +900,17 @@ fun MarkdownDocumentCard(
             }
 
             if (showActions) {
+                if (!callbacks.inStackInspector) {
+                    node.scopeRollup?.let { ScopeRollupBanner(it, callbacks.onFocusScope) }
+                }
                 RelationsFooterRow(
                     itemHandle = node.itemHandle,
                     itemId = node.itemId,
                     responseCount = node.responseCount,
                     citedByCount = node.citedByCount,
                     summaryHint = doc.title.ifBlank { "Document" },
-                    callbacks = callbacks
+                    callbacks = callbacks,
+                    allowBranch = !callbacks.inStackInspector && node.scopeRollup == null
                 )
             }
         }
@@ -2120,13 +2256,17 @@ fun FileAttachmentCard(
                     )
                 }
 
+                if (!callbacks.inStackInspector) {
+                    node.scopeRollup?.let { ScopeRollupBanner(it, callbacks.onFocusScope) }
+                }
                 RelationsFooterRow(
                     itemHandle = handle,
                     itemId = node.itemId ?: file.fileId,
                     responseCount = node.responseCount,
                     citedByCount = node.citedByCount,
                     summaryHint = file.filename,
-                    callbacks = callbacks
+                    callbacks = callbacks,
+                    allowBranch = !callbacks.inStackInspector && node.scopeRollup == null
                 )
             }
         }

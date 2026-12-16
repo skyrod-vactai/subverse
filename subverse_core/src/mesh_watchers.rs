@@ -847,10 +847,18 @@ pub(crate) async fn materialize_snippet_event_async(
     fallback_pk: [u8; 32],
     ev_item: &Item,
 ) -> Result<Option<(String, String)>, String> {
-    let Some(e) = extract_assoc_entries(ev_item) else {
+    let raw_snip = unwrap_snippet_item(ev_item);
+    let Some(ref snip_item) = raw_snip else {
         return Ok(None);
     };
-    if e.get("type").and_then(item_as_str).as_deref() != Some("Snippet") {
+    let Some(e) = extract_assoc_entries(snip_item) else {
+        return Ok(None);
+    };
+    if !e
+        .get("type")
+        .and_then(item_as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("Snippet"))
+    {
         return Ok(None);
     }
     let target_id = e
@@ -884,7 +892,10 @@ pub(crate) async fn materialize_snippet_event_async(
         }
     };
 
-    let (nodes, edges) = if op.as_deref() == Some("tombstone") {
+    let (nodes, edges) = if op
+        .as_deref()
+        .is_some_and(|o| o.eq_ignore_ascii_case("tombstone") || o.eq_ignore_ascii_case("delete"))
+    {
         (Vec::new(), Vec::new())
     } else {
         let next_opt = kcats::types::container::pipe::materialize::eval_snippet_on_entity(

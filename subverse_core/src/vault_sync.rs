@@ -1630,11 +1630,99 @@ pub(crate) fn has_same_actor_edge_in_store(
     found
 }
 
+/// Extracts `[type "Snippet"]` either at top level or wrapped inside a `Message`'s `content`/`payload`.
+/// Returns `(target_id, op_opt, code, sent_at_ms, notify_explicit)`.
+pub(crate) fn extract_snippet_from_stream_item(
+    ev_item: &Item,
+) -> Option<(String, Option<String>, String, i64, bool)> {
+    let entries = extract_assoc_entries(ev_item)?;
+    let outer_type = entries
+        .get("type")
+        .and_then(item_as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    let outer_sent = entries
+        .get("sent_at")
+        .and_then(mapper::item_as_i64)
+        .unwrap_or_else(now_epoch_ms);
+    let outer_notify = entries.get("notify").is_some_and(axiom::is_truthy);
+
+    let snip_entries = if outer_type == "snippet" {
+        entries
+    } else if matches!(outer_type.as_str(), "message" | "chatmessage") {
+        let inner = entries
+            .get("content")
+            .or_else(|| entries.get("payload"))
+            .and_then(extract_assoc_entries)?;
+        let inner_type = inner
+            .get("type")
+            .and_then(item_as_str)
+            .unwrap_or_default()
+            .to_lowercase();
+        if inner_type != "snippet" {
+            return None;
+        }
+        inner
+    } else {
+        return None;
+    };
+
+    let target_id = snip_entries
+        .get("target")
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "root".to_string());
+    let op = snip_entries
+        .get("op")
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let code = snip_entries
+        .get("code")
+        .and_then(item_as_str)
+        .unwrap_or_default();
+    let sent_at = snip_entries
+        .get("sent_at")
+        .and_then(mapper::item_as_i64)
+        .unwrap_or(outer_sent);
+    let notify = outer_notify || snip_entries.get("notify").is_some_and(axiom::is_truthy);
+    Some((target_id, op, code, sent_at, notify))
+}
+
+/// Unwraps a top-level or `Message`-wrapped `Snippet` into a raw `[type "Snippet"]` association.
+pub(crate) fn unwrap_snippet_item(ev_item: &Item) -> Option<Item> {
+    let entries = extract_assoc_entries(ev_item)?;
+    let outer_type = entries
+        .get("type")
+        .and_then(item_as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    if outer_type == "snippet" {
+        return Some(ev_item.clone());
+    }
+    if matches!(outer_type.as_str(), "message" | "chatmessage") {
+        let inner = entries.get("content").or_else(|| entries.get("payload"))?;
+        let ie = extract_assoc_entries(inner)?;
+        if ie
+            .get("type")
+            .and_then(item_as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("snippet"))
+        {
+            return Some(inner.clone());
+        }
+    }
+    None
+}
+
 pub(crate) fn parse_message_from_stream_item(
     ev_item: &Item,
     stream_id: &str,
     fallback_seq: usize,
 ) -> Option<(String, i64, Item)> {
+    if extract_snippet_from_stream_item(ev_item).is_some() {
+        return None;
+    }
     let entries = extract_assoc_entries(ev_item)?;
     let t = entries
         .get("type")
@@ -1656,9 +1744,63 @@ pub(crate) fn parse_message_from_stream_item(
     Some((msg_id, sent_at, ev_item.clone()))
 }
 
-pub(crate) fn insert_weave_record_ordered(db_path: &Path, w: &mut WeaveInstance, rec_id: String, sent_at: i64, msg_item: Item) -> bool {
+fn update_weave_preview_from_last(db_path: &Path, w: &mut WeaveInstance, fallback_item: Option<&Item>) {
+    if let Some(last) = w.items.last() {
+        let last_preview = preview_summary_for_weave_record(db_path, w, &last.item);
+        w.preview_update(&last_preview);
+    } else if let Some(fb) = fallback_item {
+        let p = preview_summary_for_weave_record(db_path, w, fb);
+        w.preview_update(&p);
+    }
+}
+
+/// Inserts or in-place replaces a weave record (`[replace ✅]` / `[replace_key "..."]`).
+/// Returns `(changed, was_replacement)`.
+pub(crate) fn insert_or_replace_weave_record(
+    db_path: &Path,
+    w: &mut WeaveInstance,
+    rec_id: String,
+    sent_at: i64,
+    msg_item: Item,
+    stream_dedup_key: Option<String>,
+) -> (bool, bool) {
+    if let Some(sk) = stream_dedup_key {
+        if !w.seen_msg_ids.insert(sk) {
+            return (false, false);
+        }
+    }
+    let meta = extract_weave_item_meta(&rec_id, &msg_item);
+    if let Some(ref rk) = meta.replace_id {
+        if let Some(idx) = w
+            .items
+            .iter()
+            .rposition(|r| r.id == *rk || extract_weave_item_meta(&r.id, &r.item).matches_id(rk))
+        {
+            if w.items[idx].item == msg_item {
+                return (false, true);
+            }
+            w.items[idx].sent_at = w.items[idx].sent_at.max(sent_at);
+            w.items[idx].item = msg_item;
+            update_weave_preview_from_last(db_path, w, None);
+            return (true, true);
+        }
+        let rec = WeaveRecord {
+            id: rk.clone(),
+            sent_at,
+            item: msg_item,
+        };
+        if w.items.last().is_none_or(|last| sent_at >= last.sent_at) {
+            w.items.push(rec);
+        } else {
+            let pos = w.items.partition_point(|existing| existing.sent_at <= sent_at);
+            w.items.insert(pos, rec);
+        }
+        update_weave_preview_from_last(db_path, w, None);
+        return (true, false);
+    }
+
     if !w.seen_msg_ids.insert(rec_id.clone()) {
-        return false;
+        return (false, false);
     }
     let preview = preview_summary_for_weave_record(db_path, w, &msg_item);
     let rec = WeaveRecord {
@@ -1678,7 +1820,168 @@ pub(crate) fn insert_weave_record_ordered(db_path: &Path, w: &mut WeaveInstance,
     } else {
         w.preview_update(&preview);
     }
+    (true, false)
+}
+
+pub(crate) fn prepare_snippet_target_in_weave(
+    w: &WeaveInstance,
+    target_id: &str,
+) -> (Option<usize>, Option<Item>, Option<BTreeMap<String, Item>>, String) {
+    let Some(idx) = w.items.iter().rposition(|r| {
+        r.id == target_id || extract_weave_item_meta(&r.id, &r.item).matches_id(target_id)
+    }) else {
+        return (None, None, None, String::new());
+    };
+    let rec_item = &w.items[idx].item;
+    if let Some(entries) = extract_assoc_entries(rec_item) {
+        let t = entries
+            .get("type")
+            .and_then(item_as_str)
+            .unwrap_or_default()
+            .to_lowercase();
+        if matches!(t.as_str(), "message" | "chatmessage") {
+            for ckey in ["content", "payload"] {
+                if let Some(inner) = entries.get(ckey) {
+                    if extract_assoc_entries(inner).is_some() {
+                        return (
+                            Some(idx),
+                            Some(inner.clone()),
+                            Some(entries),
+                            ckey.to_string(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    (Some(idx), Some(rec_item.clone()), None, String::new())
+}
+
+pub(crate) fn commit_snippet_result_in_weave(
+    db_path: &Path,
+    w: &mut WeaveInstance,
+    target_id: &str,
+    idx_opt: Option<usize>,
+    outer_env_opt: Option<BTreeMap<String, Item>>,
+    content_key: &str,
+    next_opt: Option<Item>,
+    sent_at: i64,
+) -> bool {
+    let Some(next_entity) = next_opt else {
+        if let Some(ref fid) = w.focus_id {
+            if fid == target_id
+                || w.items.iter().any(|r| {
+                    let m = extract_weave_item_meta(&r.id, &r.item);
+                    m.matches_id(target_id) && m.matches_id(fid)
+                })
+            {
+                let mut parent_for_focus = w
+                    .items
+                    .iter()
+                    .find(|r| r.id == *fid || extract_weave_item_meta(&r.id, &r.item).matches_id(fid))
+                    .and_then(|r| extract_weave_item_meta(&r.id, &r.item).parent_id);
+                w.focus_id = parent_for_focus.take();
+            }
+        }
+        let before = w.items.len();
+        w.items.retain(|r| {
+            r.id != target_id && !extract_weave_item_meta(&r.id, &r.item).matches_id(target_id)
+        });
+        let removed = w.items.len() != before;
+        if removed {
+            update_weave_preview_from_last(db_path, w, None);
+        }
+        return removed;
+    };
+
+    let final_item = if let Some(mut env_map) = outer_env_opt {
+        env_map.insert(content_key.to_string(), next_entity);
+        let prev_ts = env_map
+            .get("sent_at")
+            .and_then(mapper::item_as_i64)
+            .unwrap_or(0);
+        if sent_at > prev_ts {
+            env_map.insert("sent_at".to_string(), Item::Int(sent_at));
+        }
+        let pairs: Vec<(assoc::KeyItem, Item)> = env_map
+            .into_iter()
+            .map(|(k, v)| (key_item_from_str(&k), v))
+            .collect();
+        assoc::Association::derive_iter(pairs).fit()
+    } else {
+        next_entity
+    };
+
+    if let Some(idx) = idx_opt.filter(|&i| i < w.items.len()) {
+        if w.items[idx].item == final_item {
+            return false;
+        }
+        w.items[idx].item = final_item;
+        w.items[idx].sent_at = w.items[idx].sent_at.max(sent_at);
+        update_weave_preview_from_last(db_path, w, None);
+        return true;
+    }
+
+    if let Some(idx) = w.items.iter().rposition(|r| {
+        r.id == target_id || extract_weave_item_meta(&r.id, &r.item).matches_id(target_id)
+    }) {
+        if w.items[idx].item == final_item {
+            return false;
+        }
+        w.items[idx].item = final_item;
+        w.items[idx].sent_at = w.items[idx].sent_at.max(sent_at);
+        update_weave_preview_from_last(db_path, w, None);
+        return true;
+    }
+
+    let rec = WeaveRecord {
+        id: target_id.to_string(),
+        sent_at,
+        item: final_item,
+    };
+    if w.items.last().is_none_or(|last| sent_at >= last.sent_at) {
+        w.items.push(rec);
+    } else {
+        let pos = w.items.partition_point(|existing| existing.sent_at <= sent_at);
+        w.items.insert(pos, rec);
+    }
+    update_weave_preview_from_last(db_path, w, None);
     true
+}
+
+pub(crate) fn apply_snippet_to_weave_items_sync(
+    db_path: &Path,
+    w: &mut WeaveInstance,
+    target_id: &str,
+    op: Option<&str>,
+    code: &str,
+    sent_at: i64,
+) -> bool {
+    if op.is_some_and(|o| o.eq_ignore_ascii_case("tombstone") || o.eq_ignore_ascii_case("delete")) {
+        return commit_snippet_result_in_weave(db_path, w, target_id, None, None, "", None, sent_at);
+    }
+    let (idx_opt, current, outer_env_opt, content_key) =
+        prepare_snippet_target_in_weave(w, target_id);
+    let next_opt = match block_on_tokio(
+        kcats::types::container::pipe::materialize::eval_snippet_on_entity(
+            current,
+            code,
+            kcats::types::container::pipe::materialize::DEFAULT_SNIPPET_MAX_STEPS,
+        ),
+    ) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    commit_snippet_result_in_weave(
+        db_path,
+        w,
+        target_id,
+        idx_opt,
+        outer_env_opt,
+        &content_key,
+        next_opt,
+        sent_at,
+    )
 }
 
 pub(crate) struct PendingAutoIntro {
@@ -1712,7 +2015,23 @@ pub(crate) fn hydrate_weave_inputs_sync(
     }
     let caps = w.input_caps.clone();
     let mut to_watch = Vec::new();
-    for cap in caps {
+    enum HydrateOp {
+        Message {
+            stream_id: String,
+            seq: usize,
+            msg_id: String,
+            item: Item,
+        },
+        Snippet {
+            stream_id: String,
+            seq: usize,
+            target_id: String,
+            op: Option<String>,
+            code: String,
+        },
+    }
+    let mut pending_ops: Vec<(i64, usize, usize, HydrateOp)> = Vec::new();
+    for (cap_idx, cap) in caps.into_iter().enumerate() {
         if w.watched_inputs.contains_key(&cap.stream_id) {
             continue;
         }
@@ -1735,6 +2054,21 @@ pub(crate) fn hydrate_weave_inputs_sync(
             }
         }
         for (idx, item) in items.iter().enumerate() {
+            if let Some((target_id, op, code, sent_at, _)) = extract_snippet_from_stream_item(item) {
+                pending_ops.push((
+                    sent_at,
+                    cap_idx,
+                    idx,
+                    HydrateOp::Snippet {
+                        stream_id: cap.stream_id.clone(),
+                        seq: idx,
+                        target_id,
+                        op,
+                        code,
+                    },
+                ));
+                continue;
+            }
             if let Some((msg_id, sent_at, msg_item)) =
                 parse_message_from_stream_item(item, &cap.stream_id, idx)
             {
@@ -1851,16 +2185,53 @@ pub(crate) fn hydrate_weave_inputs_sync(
                         }
                     }
                 }
-                if w.seen_msg_ids.insert(msg_id.clone()) {
-                    w.items.push(WeaveRecord {
-                        id: msg_id,
-                        sent_at,
+                pending_ops.push((
+                    sent_at,
+                    cap_idx,
+                    idx,
+                    HydrateOp::Message {
+                        stream_id: cap.stream_id.clone(),
+                        seq: idx,
+                        msg_id,
                         item: msg_item,
-                    });
-                }
+                    },
+                ));
             }
         }
         to_watch.push((cap, frontier));
+    }
+    pending_ops.sort_by_key(|(ts, cidx, sidx, _)| (*ts, *cidx, *sidx));
+    for (sent_at, _, _, op) in pending_ops {
+        match op {
+            HydrateOp::Message {
+                stream_id,
+                seq,
+                msg_id,
+                item,
+            } => {
+                let sk = format!("seq:{stream_id}:{seq}");
+                let _ = insert_or_replace_weave_record(db_path, w, msg_id, sent_at, item, Some(sk));
+            }
+            HydrateOp::Snippet {
+                stream_id,
+                seq,
+                target_id,
+                op,
+                code,
+            } => {
+                let sk = format!("seq:{stream_id}:{seq}");
+                if w.seen_msg_ids.insert(sk) {
+                    let _ = apply_snippet_to_weave_items_sync(
+                        db_path,
+                        w,
+                        &target_id,
+                        op.as_deref(),
+                        &code,
+                        sent_at,
+                    );
+                }
+            }
+        }
     }
     w.summary.source_count = w.input_caps.len().max(1) as u32;
     w.summary.output_count = w.output_caps.len() as u32;

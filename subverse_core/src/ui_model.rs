@@ -354,6 +354,24 @@ pub enum UiKind {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ScopeCrumb {
+    pub item_id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ScopeRollup {
+    pub target_id: String,
+    pub is_scope: bool,
+    pub child_count: u32,
+    pub descendant_count: u32,
+    pub latest_preview: String,
+    pub latest_at_ms: Option<i64>,
+    pub latest_at_display: String,
+    pub active_status: Option<String>,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct UiNode {
     pub id: u32,
@@ -366,6 +384,7 @@ pub struct UiNode {
     pub cited_by_count: u32,
     pub on_stack: bool,
     pub sealed_in_tos_stream: bool,
+    pub scope_rollup: Option<ScopeRollup>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -440,6 +459,20 @@ pub struct SuggestedWord {
 pub struct WeaveItem {
     pub id: String,
     pub content: UiTree,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct WeaveScopeView {
+    pub weave_id: String,
+    pub focus_id: Option<String>,
+    pub breadcrumbs: Vec<ScopeCrumb>,
+    pub focused_header: Option<WeaveItem>,
+    pub branch_on_input: bool,
+    pub active_mode: CollectionMode,
+    pub supports_table: bool,
+    pub table_columns: Vec<String>,
+    pub items: Vec<WeaveItem>,
+    pub collection_tree: Option<UiTree>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

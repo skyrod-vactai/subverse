@@ -108,6 +108,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.skyrod.subverse.audio.AndroidVoicePlayer
 import org.skyrod.subverse.audio.AndroidVoiceRecorder
+import org.skyrod.subverse.ffi.CollectionMode
 import org.skyrod.subverse.ffi.ContactProvenance
 import org.skyrod.subverse.ffi.DeviceDelegationInfo
 import org.skyrod.subverse.ffi.HistoryEntry
@@ -134,6 +135,7 @@ import org.skyrod.subverse.ffi.UiKind
 import org.skyrod.subverse.ffi.UiTree
 import org.skyrod.subverse.ffi.WeaveItem
 import org.skyrod.subverse.ffi.WeavePersonaStatus
+import org.skyrod.subverse.ffi.WeaveScopeView
 import org.skyrod.subverse.ffi.WeaveSummary
 import org.skyrod.subverse.ffi.WordCompletion
 import org.skyrod.subverse.ffi.WordModuleCount
@@ -271,6 +273,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var starterWeaves by remember { mutableStateOf<List<StarterWeaveInfo>>(emptyList()) }
     var loadedSchemas by remember { mutableStateOf<List<SchemaSummary>>(emptyList()) }
     var weaveItems by remember { mutableStateOf<List<WeaveItem>>(emptyList()) }
+    var weaveScope by remember { mutableStateOf<WeaveScopeView?>(null) }
     var stackPills by remember { mutableStateOf<List<StackPill>>(emptyList()) }
     var selectedSlot by remember { mutableIntStateOf(0) }
     var stackExpanded by remember { mutableStateOf(false) }
@@ -557,6 +560,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             val hasLocalIn = weaveList.find { it.weaveId == wid }?.hasLocalInput == true
             val effectiveKcats = isWs || !hasLocalIn || isKcatsMode
             val items = if (wid != null) node.weaveItems(wid) else emptyList()
+            val scopeView = if (wid != null && !isWs) node.weaveScopeView(wid) else null
             val pills = node.stackStrip()
             val safeSlot = selectedSlot.coerceIn(0, (pills.size - 1).coerceAtLeast(0))
             val tree = if ((isWs || stackExpanded) && pills.isNotEmpty()) {
@@ -621,12 +625,13 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             } else {
                 emptyMap()
             }
-            RefreshSnapshot(weaveList, starters, schemas, items, pills, safeSlot, tree, words, modules, projected, comps, hist, addr, mesh, onb, pubId, qrSt, pairSt, delInfo, prov, openDoc, openRel, pending, trusted, personaList, curPersona, curWeavePersona, allWeavePersonas)
+            RefreshSnapshot(weaveList, starters, schemas, items, scopeView, pills, safeSlot, tree, words, modules, projected, comps, hist, addr, mesh, onb, pubId, qrSt, pairSt, delInfo, prov, openDoc, openRel, pending, trusted, personaList, curPersona, curWeavePersona, allWeavePersonas)
         }
         weaves = snapshot.weaves
         starterWeaves = snapshot.starterWeaves
         loadedSchemas = snapshot.loadedSchemas
         weaveItems = snapshot.items
+        weaveScope = snapshot.weaveScope
         stackPills = snapshot.pills
         selectedSlot = snapshot.safeSlot
         inspectedTree = snapshot.tree
@@ -1004,6 +1009,15 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             showContactInfo = false
             errorBanner = null
             activeWeaveId = targetWid
+        },
+        onFocusScope = { targetId ->
+            val targetWid = activeWeaveId
+            if (targetWid != null && targetWid != "workspace") {
+                scope.launch(Dispatchers.IO) {
+                    node.setWeaveFocus(targetWid, targetId)
+                    withContext(Dispatchers.Main) { refreshTick++ }
+                }
+            }
         }
     )
 
@@ -1066,7 +1080,20 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             showWorkspaceHelp = false
             draggingPill = null
             dragRootOffset = null
-            activeWeaveId = null
+            if (!isWorkspace && weaveScope?.focusId != null) {
+                scope.launch(Dispatchers.IO) {
+                    val popped = node.popWeaveFocus(cidNonNull)
+                    withContext(Dispatchers.Main) {
+                        if (popped) {
+                            refreshTick++
+                        } else {
+                            activeWeaveId = null
+                        }
+                    }
+                }
+            } else {
+                activeWeaveId = null
+            }
         }
 
         val dropStackSlot: (Int) -> Unit = { idx ->
@@ -1985,7 +2012,10 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     ) {
                         val dark = isSystemInDarkTheme()
                         val peerAccent = if (dark) Color(0xFFF59E0B) else Color(0xFFB45309)
-                        val starterActions = if (weaveItems.isEmpty()) {
+                        val activeScope = weaveScope?.takeIf { !isWorkspace && it.weaveId == cidNonNull }
+                        val displayItems = activeScope?.items ?: weaveItems
+                        val isZoomed = activeScope?.focusId != null
+                        val starterActions = if (displayItems.isEmpty() && !isZoomed) {
                             suggestedWords.filter {
                                 it.specSummary.startsWith("( 🔳 --") &&
                                     (it.isPeerWord || it.score >= 50) &&
@@ -1994,91 +2024,277 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         } else {
                             emptyList()
                         }
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            if (starterActions.isNotEmpty()) {
-                                item(key = "quick_actions_header") {
-                                    Text(
-                                        text = "Quick actions in this weave:",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                items(starterActions, key = { "starter_${it.word}" }) { action ->
-                                    Surface(
-                                        onClick = {
-                                            scope.launch(Dispatchers.IO) {
-                                                val outcome = node.evalKcats(cidNonNull, action.word)
-                                                withContext(Dispatchers.Main) {
-                                                    errorBanner = if (outcome.ok) null else outcome.errorMessage
-                                                    stackExpanded = true
-                                                    selectedSlot = 0
-                                                    refreshTick++
-                                                }
-                                            }
-                                        },
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = if (action.isPeerWord) {
-                                            peerAccent.copy(alpha = 0.14f)
-                                        } else {
-                                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-                                        },
-                                        border = BorderStroke(
-                                            1.dp,
-                                            if (action.isPeerWord) {
-                                                peerAccent
-                                            } else {
-                                                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
-                                            }
-                                        ),
-                                        modifier = Modifier.fillMaxWidth()
+                        val scopeForBar = activeScope?.takeIf {
+                            it.focusId != null || it.items.size >= 2 || it.branchOnInput
+                        }
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            if (scopeForBar != null) {
+                                val rootTitle = currentSummary?.title ?: cidNonNull
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
+                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Column(
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        if (activeScope.focusId != null) {
+                                            FilterChip(
+                                                selected = false,
+                                                onClick = {
+                                                    scope.launch(Dispatchers.IO) {
+                                                        node.popWeaveFocus(cidNonNull)
+                                                        withContext(Dispatchers.Main) { refreshTick++ }
+                                                    }
+                                                },
+                                                label = { Text("← Up", style = MaterialTheme.typography.labelSmall) }
+                                            )
+                                        }
+                                        FilterChip(
+                                            selected = activeScope.focusId == null,
+                                            onClick = {
+                                                scope.launch(Dispatchers.IO) {
+                                                    node.setWeaveFocus(cidNonNull, null)
+                                                    withContext(Dispatchers.Main) { refreshTick++ }
+                                                }
+                                            },
+                                            label = {
+                                                Text(
+                                                    rootTitle,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        )
+                                        activeScope.breadcrumbs.forEachIndexed { idx, crumb ->
+                                            Text(
+                                                text = "›",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            FilterChip(
+                                                selected = idx == activeScope.breadcrumbs.lastIndex,
+                                                onClick = {
+                                                    scope.launch(Dispatchers.IO) {
+                                                        node.setWeaveFocus(cidNonNull, crumb.itemId)
+                                                        withContext(Dispatchers.Main) { refreshTick++ }
+                                                    }
+                                                },
+                                                label = {
+                                                    Text(
+                                                        crumb.title,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            )
+                                        }
+                                        if (activeScope.branchOnInput) {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
                                             ) {
                                                 Text(
-                                                    text = action.label,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = if (action.isPeerWord) peerAccent else MaterialTheme.colorScheme.primary,
-                                                    style = MaterialTheme.typography.titleSmall
-                                                )
-                                                Text(
-                                                    text = "[${action.module}]",
-                                                    fontFamily = FontFamily.Monospace,
+                                                    text = "⑂ Input branches",
                                                     style = MaterialTheme.typography.labelSmall,
-                                                    color = if (action.isPeerWord) peerAccent else MaterialTheme.colorScheme.onSurfaceVariant
+                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                                 )
                                             }
-                                            val docLine = action.doc?.trim()?.ifBlank { null }
-                                            if (docLine != null) {
-                                                Text(
-                                                    text = docLine,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    maxLines = 2,
-                                                    overflow = TextOverflow.Ellipsis
+                                        }
+                                    }
+                                    if (activeScope.items.size >= 2) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            FilterChip(
+                                                selected = activeScope.activeMode == CollectionMode.LIST,
+                                                onClick = {
+                                                    scope.launch(Dispatchers.IO) {
+                                                        node.setWeaveScopeMode(cidNonNull, CollectionMode.LIST)
+                                                        withContext(Dispatchers.Main) { refreshTick++ }
+                                                    }
+                                                },
+                                                label = { Text("List", style = MaterialTheme.typography.labelSmall) }
+                                            )
+                                            FilterChip(
+                                                selected = activeScope.activeMode == CollectionMode.GRID,
+                                                onClick = {
+                                                    scope.launch(Dispatchers.IO) {
+                                                        node.setWeaveScopeMode(cidNonNull, CollectionMode.GRID)
+                                                        withContext(Dispatchers.Main) { refreshTick++ }
+                                                    }
+                                                },
+                                                label = { Text("Grid", style = MaterialTheme.typography.labelSmall) }
+                                            )
+                                            if (activeScope.supportsTable) {
+                                                FilterChip(
+                                                    selected = activeScope.activeMode == CollectionMode.TABLE,
+                                                    onClick = {
+                                                        scope.launch(Dispatchers.IO) {
+                                                            node.setWeaveScopeMode(cidNonNull, CollectionMode.TABLE)
+                                                            withContext(Dispatchers.Main) { refreshTick++ }
+                                                        }
+                                                    },
+                                                    label = { Text("Table", style = MaterialTheme.typography.labelSmall) }
                                                 )
                                             }
                                         }
                                     }
                                 }
+                                HorizontalDivider()
                             }
-                            items(weaveItems, key = { it.id }) { item ->
-                                UiTreeView(
-                                    tree = item.content,
-                                    callbacks = uiCallbacks,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                                contentPadding = PaddingValues(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                if (starterActions.isNotEmpty()) {
+                                    item(key = "quick_actions_header") {
+                                        Text(
+                                            text = "Quick actions in this weave:",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    items(starterActions, key = { "starter_${it.word}" }) { action ->
+                                        Surface(
+                                            onClick = {
+                                                scope.launch(Dispatchers.IO) {
+                                                    val outcome = node.evalKcats(cidNonNull, action.word)
+                                                    withContext(Dispatchers.Main) {
+                                                        errorBanner = if (outcome.ok) null else outcome.errorMessage
+                                                        stackExpanded = true
+                                                        selectedSlot = 0
+                                                        refreshTick++
+                                                    }
+                                                }
+                                            },
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = if (action.isPeerWord) {
+                                                peerAccent.copy(alpha = 0.14f)
+                                            } else {
+                                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                            },
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (action.isPeerWord) {
+                                                    peerAccent
+                                                } else {
+                                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                                                }
+                                            ),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Text(
+                                                        text = action.label,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = if (action.isPeerWord) peerAccent else MaterialTheme.colorScheme.primary,
+                                                        style = MaterialTheme.typography.titleSmall
+                                                    )
+                                                    Text(
+                                                        text = "[${action.module}]",
+                                                        fontFamily = FontFamily.Monospace,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = if (action.isPeerWord) peerAccent else MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                                val docLine = action.doc?.trim()?.ifBlank { null }
+                                                if (docLine != null) {
+                                                    Text(
+                                                        text = docLine,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                val headerItem = activeScope
+                                    ?.takeIf { it.focusId != null && !it.branchOnInput }
+                                    ?.focusedHeader
+                                if (headerItem != null) {
+                                    item(key = "focused_header_${activeScope.focusId}") {
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(10.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = "Focused scope",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                                UiTreeView(
+                                                    tree = headerItem.content,
+                                                    callbacks = uiCallbacks,
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                val colTree = activeScope
+                                    ?.takeIf { it.activeMode != CollectionMode.LIST }
+                                    ?.collectionTree
+                                if (colTree != null) {
+                                    item(key = "scope_collection_${activeScope.focusId ?: "root"}_${activeScope.activeMode}") {
+                                        UiTreeView(
+                                            tree = colTree,
+                                            callbacks = uiCallbacks.copy(hideRootCollectionBar = true),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                } else if (isZoomed && displayItems.isEmpty()) {
+                                    item(key = "empty_scope_hint") {
+                                        Text(
+                                            text = "No items in this scope yet. Send input below to reply here.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                } else {
+                                    items(displayItems, key = { it.id }) { item ->
+                                        UiTreeView(
+                                            tree = item.content,
+                                            callbacks = uiCallbacks,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -3198,6 +3414,7 @@ private data class RefreshSnapshot(
     val starterWeaves: List<StarterWeaveInfo>,
     val loadedSchemas: List<SchemaSummary>,
     val items: List<WeaveItem>,
+    val weaveScope: WeaveScopeView?,
     val pills: List<StackPill>,
     val safeSlot: Int,
     val tree: UiTree?,

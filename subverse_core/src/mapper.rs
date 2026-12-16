@@ -2,8 +2,9 @@ use crate::markdown_doc;
 use crate::ui_model::*;
 use crate::word_help;
 use kcats::derivation::*;
+use kcats::fit;
 use kcats::serialize::Emit;
-use kcats::types::container::associative::KeyItem;
+use kcats::types::container::associative::{self as assoc, KeyItem};
 use kcats::types::container::dictionary::{Entry as DictEntry, Executable};
 use kcats::types::container::environment::Environment;
 use kcats::types::container::pipe::db as kcats_db;
@@ -282,6 +283,16 @@ pub fn lookup_item_in_store(db_path: &Path, target_id: &str) -> Option<Item> {
     let props_json: String = guard
         .connection()
         .query_row(sql, [target_id], |row| row.get(0))
+        .or_else(|_| {
+            guard.connection().query_row(
+                "SELECT properties FROM current_nodes \
+                 WHERE LOWER(type) IN ('message', 'chatmessage') \
+                   AND json_extract(properties, '$.content.id') = ?1 \
+                 ORDER BY row_id DESC LIMIT 1",
+                [target_id],
+                |row| row.get(0),
+            )
+        })
         .ok()?;
     item_from_properties_json(&props_json)
 }
@@ -1123,6 +1134,7 @@ pub struct ArenaBuilder<'a> {
     pub known_contact_addrs: &'a HashSet<String>,
     pub intro_statuses: &'a HashMap<String, String>,
     pub relation_counts: &'a HashMap<String, (u32, u32)>,
+    pub scope_rollups: Option<&'a HashMap<String, ScopeRollup>>,
     pub shallow_drilldown: bool,
     pub is_tos_slot: bool,
     pub inspected_slot_index: Option<usize>,
@@ -1192,6 +1204,11 @@ fn format_bytes_preview(bytes: &[u8]) -> String {
 impl<'a> ArenaBuilder<'a> {
     pub fn build_tree(&mut self, item: &Item, register_handles: bool) -> UiTree {
         let root = self.build_node_at_depth(item, register_handles, 0, None);
+        for n in &mut self.nodes {
+            if n.id != root {
+                n.scope_rollup = None;
+            }
+        }
         UiTree {
             root,
             nodes: std::mem::take(&mut self.nodes),
@@ -1273,6 +1290,10 @@ impl<'a> ArenaBuilder<'a> {
     }
 
     fn alloc(&mut self, kind: UiKind, raw_item: Option<&Item>) -> u32 {
+        self.alloc_at_depth(kind, raw_item, 0)
+    }
+
+    fn alloc_at_depth(&mut self, kind: UiKind, raw_item: Option<&Item>, depth: usize) -> u32 {
         let id = self.nodes.len() as u32;
         // Never clone local/ephemeral pipes (especially `Item::Task`) into `handle_registry`,
         // so dropping a Task pill off the stack drops its sole `Arc` and halts it immediately!
@@ -1300,6 +1321,14 @@ impl<'a> ArenaBuilder<'a> {
                 (None, false, false, None, None, 0, 0)
             };
 
+        let scope_rollup = if depth == 0 {
+            item_id
+                .as_deref()
+                .and_then(|cid| self.scope_rollups.and_then(|m| m.get(cid).cloned()))
+        } else {
+            None
+        };
+
         self.nodes.push(UiNode {
             id,
             kind,
@@ -1310,6 +1339,7 @@ impl<'a> ArenaBuilder<'a> {
             cited_by_count,
             on_stack,
             sealed_in_tos_stream: sealed_in_tos,
+            scope_rollup,
         });
         id
     }
@@ -2908,16 +2938,20 @@ impl<'a> ArenaBuilder<'a> {
                     .or_else(|| entries.get("payload"))
                     .or_else(|| entries.get("text"))
                 {
-                    Some(c_item) => self.build_node(c_item, true),
-                    None => self.alloc(
+                    Some(c_item) => self.build_node_at_depth(c_item, true, depth + 1, None),
+                    None => self.alloc_at_depth(
                         UiKind::Text {
                             value: String::new(),
                             monospace: false,
                         },
                         None,
+                        depth + 1,
                     ),
                 };
-                return self.alloc(
+                if let Some(cn) = self.nodes.get_mut(content_node as usize) {
+                    cn.scope_rollup = None;
+                }
+                return self.alloc_at_depth(
                     UiKind::Message {
                         author_id,
                         author_name,
@@ -2927,6 +2961,7 @@ impl<'a> ArenaBuilder<'a> {
                         content_node,
                     },
                     raw_opt,
+                    depth,
                 );
             }
             _ => {}
@@ -3042,6 +3077,17 @@ impl<'a> ArenaBuilder<'a> {
                     | "doc_pubkey"
                     | "responds_to"
                     | "reply_to"
+                    | "part_of"
+                    | "scope?"
+                    | "is_scope"
+                    | "branch_on_input?"
+                    | "branch_on_input"
+                    | "no_branch?"
+                    | "no_branch"
+                    | "replace"
+                    | "replace_key"
+                    | "view_mode"
+                    | "child_view_mode"
             ) {
                 continue;
             }
@@ -3407,6 +3453,156 @@ impl<'a> ArenaBuilder<'a> {
         )
     }
 
+    fn is_skipped_table_col(col: &str) -> bool {
+        matches!(
+            col,
+            "type"
+                | "id"
+                | "doc_id"
+                | "audio_id"
+                | "photo"
+                | "image"
+                | "part_of"
+                | "scope?"
+                | "is_scope"
+                | "branch_on_input?"
+                | "branch_on_input"
+                | "no_branch?"
+                | "no_branch"
+                | "replace"
+                | "replace_key"
+                | "view_mode"
+                | "child_view_mode"
+                | "responds_to"
+                | "reply_to"
+                | "sent_at"
+                | "author_id"
+        )
+    }
+
+    fn unwrap_scope_collection_elem(elem: &Item) -> Item {
+        let Some(outer) = extract_assoc_entries(elem) else {
+            return elem.clone();
+        };
+        let outer_type = outer
+            .get("type")
+            .and_then(item_as_str)
+            .unwrap_or_default()
+            .to_lowercase();
+        if !matches!(outer_type.as_str(), "message" | "chatmessage") {
+            return elem.clone();
+        }
+        let Some(inner_item) = outer.get("content").or_else(|| outer.get("payload")) else {
+            return elem.clone();
+        };
+        let Some(inner) = extract_assoc_entries(inner_item) else {
+            return elem.clone();
+        };
+        if !inner.contains_key("type") {
+            return elem.clone();
+        }
+        let mut pairs: Vec<(KeyItem, Item)> = inner
+            .iter()
+            .map(|(k, v)| (crate::key_item_from_str(k), v.clone()))
+            .collect();
+        if !inner.contains_key("id") && !inner.contains_key("doc_id") && !inner.contains_key("audio_id")
+        {
+            if let Some(oid) = outer.get("id") {
+                pairs.push((fit!("id"), oid.clone()));
+            }
+        }
+        if !inner.contains_key("part_of") {
+            if let Some(po) = outer.get("part_of") {
+                pairs.push((fit!("part_of"), po.clone()));
+            }
+        }
+        assoc::Association::derive_iter(pairs).fit()
+    }
+
+    pub fn build_scope_collection_tree(
+        &mut self,
+        slice_items: &[Item],
+        requested_mode: CollectionMode,
+    ) -> (bool, Vec<String>, Option<UiTree>) {
+        if slice_items.is_empty() {
+            return (false, Vec::new(), None);
+        }
+        self.nodes.clear();
+        let mut child_ids = Vec::with_capacity(slice_items.len());
+        let mut all_images = true;
+        let mut all_cards = true;
+        let mut shared_cols: Vec<String> = Vec::new();
+
+        for (idx, raw) in slice_items.iter().enumerate() {
+            let elem = Self::unwrap_scope_collection_elem(raw);
+            if let Some(entries) = extract_assoc_entries(&elem) {
+                if idx == 0 {
+                    shared_cols = entries
+                        .keys()
+                        .filter(|k| !Self::is_skipped_table_col(k.as_str()))
+                        .cloned()
+                        .collect();
+                } else {
+                    shared_cols.retain(|col| entries.contains_key(col));
+                }
+            } else {
+                all_cards = false;
+            }
+
+            let cid = self.build_node_at_depth(&elem, true, 0, None);
+            match &self.nodes[cid as usize].kind {
+                UiKind::Image { .. } => {
+                    all_cards = false;
+                }
+                UiKind::AssociationCard { .. } => {
+                    all_images = false;
+                }
+                _ => {
+                    all_images = false;
+                    all_cards = false;
+                }
+            }
+            child_ids.push(cid);
+        }
+
+        let supports_table = all_cards && slice_items.len() >= 2 && !shared_cols.is_empty();
+        let table_columns = if supports_table {
+            shared_cols
+        } else {
+            Vec::new()
+        };
+        let default_mode = match requested_mode {
+            CollectionMode::Table if supports_table => CollectionMode::Table,
+            CollectionMode::Table => CollectionMode::List,
+            CollectionMode::Grid => CollectionMode::Grid,
+            CollectionMode::List if all_images && slice_items.len() >= 2 => CollectionMode::List,
+            other => other,
+        };
+        let root = self.alloc_at_depth(
+            UiKind::CollectionView {
+                default_mode,
+                supports_table,
+                table_columns: table_columns.clone(),
+                items: child_ids.clone(),
+                is_set: true,
+                truncated_count: 0,
+            },
+            None,
+            1,
+        );
+        let child_set: HashSet<u32> = child_ids.into_iter().collect();
+        for n in &mut self.nodes {
+            if !child_set.contains(&n.id) {
+                n.scope_rollup = None;
+            }
+        }
+        let tree = UiTree {
+            root,
+            nodes: std::mem::take(&mut self.nodes),
+        };
+        (supports_table, table_columns, Some(tree))
+    }
+
     fn build_collection_node(
         &mut self,
         raw_item: &Item,
@@ -3437,7 +3633,7 @@ impl<'a> ArenaBuilder<'a> {
                 if idx == 0 {
                     shared_cols = entries
                         .keys()
-                        .filter(|k| !matches!(k.as_str(), "type" | "id" | "photo" | "image"))
+                        .filter(|k| !Self::is_skipped_table_col(k.as_str()))
                         .cloned()
                         .collect();
                 } else {
@@ -3475,7 +3671,7 @@ impl<'a> ArenaBuilder<'a> {
         };
         let supports_table = !self.shallow_drilldown && all_cards && list.len() >= 2 && !shared_cols.is_empty();
 
-        self.alloc(
+        self.alloc_at_depth(
             UiKind::CollectionView {
                 default_mode,
                 supports_table,
@@ -3489,6 +3685,7 @@ impl<'a> ArenaBuilder<'a> {
                 truncated_count,
             },
             if register_handle { Some(raw_item) } else { None },
+            depth,
         )
     }
 }

@@ -113,7 +113,8 @@ class RichViewerUnitTest {
             responseCount = 0u,
             citedByCount = 0u,
             onStack = false,
-            sealedInTosStream = false
+            sealedInTosStream = false,
+            scopeRollup = null
         )
 
         assertEquals(

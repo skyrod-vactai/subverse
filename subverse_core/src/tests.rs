@@ -4548,6 +4548,7 @@ END:VCARD\r\n";
                 known_contact_addrs: &known_contact_addrs,
                 intro_statuses,
                 relation_counts: &HashMap::new(),
+                scope_rollups: None,
                 shallow_drilldown: false,
                 is_tos_slot: false,
                 inspected_slot_index: None,
@@ -7753,6 +7754,8 @@ END:VCARD\r\n";
             citation_prefix: None,
             owner_root: None,
             linked_local_roots: Vec::new(),
+            focus_id: None,
+            scope_modes: HashMap::new(),
         };
 
         let summary = build_weave_summary(&inst, &default_category_defaults_map());
@@ -10105,4 +10108,505 @@ END:VCARD\r\n";
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(&db_svc);
         let _ = std::fs::remove_file(&hub_db);
+    }
+
+    fn wait_until<F>(timeout_ms: u64, mut cond: F) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        let iters = (timeout_ms / 40).max(1);
+        for _ in 0..iters {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        cond()
+    }
+
+    fn push_item_to_weave_input(node: &Arc<SubverseNode>, wid: &str, item_expr: &str) {
+        let code = format!(r#"node [weaves input] 🔍 "{wid}" ask 📤 •🗑️ {item_expr} 📮 🗑️"#);
+        let res = node.eval_kcats("workspace".to_string(), code);
+        assert!(res.ok, "push_item_to_weave_input failed: {:?}", res.error_message);
+    }
+
+    fn find_node_by_id<'a>(tree: &'a UiTree, target_id: &str) -> Option<&'a UiNode> {
+        tree.nodes
+            .iter()
+            .find(|n| n.item_id.as_deref() == Some(target_id))
+    }
+
+    fn collect_ui_text(tree: &UiTree) -> String {
+        let mut out = String::new();
+        for n in &tree.nodes {
+            match &n.kind {
+                UiKind::Text { value, .. } => {
+                    out.push_str(value);
+                    out.push('\n');
+                }
+                UiKind::Document { title, .. } => {
+                    out.push_str(title);
+                    out.push('\n');
+                }
+                UiKind::AssociationCard {
+                    title,
+                    type_label,
+                    description,
+                    fields,
+                    ..
+                } => {
+                    if let Some(t) = title {
+                        out.push_str(t);
+                        out.push('\n');
+                    }
+                    if let Some(tl) = type_label {
+                        out.push_str(tl);
+                        out.push('\n');
+                    }
+                    if let Some(d) = description {
+                        out.push_str(d);
+                        out.push('\n');
+                    }
+                    for f in fields {
+                        out.push_str(&f.key);
+                        out.push('=');
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_weave_part_of_scope_zoom_rollups_and_table_projection() {
+        let node = boot_ide_test_node("scope_zoom");
+        let wid = "scope_test";
+        let mk = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[title "Scopes"]
+                [weave_id "scope_test"]
+                [local-input? ✅]
+                [program [👥 [local-input] 🔍 🔀 [display] 🔍 pump]]]
+               association weave 🗑️"#
+                .to_string(),
+        );
+        assert!(mk.ok, "creating scope_test weave failed: {:?}", mk.error_message);
+
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "Workspace"]
+                [id "ws_subverse"]
+                [name "subverse"]
+                [path "/repo/subverse"]
+                [model "pro"]
+                [status "idle"]
+                [scope? ✅]
+                [branch_on_input? ✅]] association"#,
+        );
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "Workspace"]
+                [id "ws_kcats"]
+                [name "kcats"]
+                [path "/repo/kcats"]
+                [model "flash"]
+                [status "running"]
+                [scope? ✅]
+                [branch_on_input? ✅]] association"#,
+        );
+        assert!(wait_until(2000, || node.weave_items(wid.to_string()).len() == 2));
+
+        let root_view = node.weave_scope_view(wid.to_string());
+        assert_eq!(root_view.items.len(), 2);
+        assert!(
+            root_view.supports_table,
+            "Message-wrapped Workspace cards should set supports_table == true"
+        );
+
+        // Add child conversation and grandchild pending ToolApprovalRequest under ws_subverse
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "Document"]
+                [id "conv_1"]
+                [title "Fix sync"]
+                [part_of "ws_subverse"]
+                [body "Investigating sync"]] association"#,
+        );
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "ToolApprovalRequest"]
+                [id "req_1"]
+                [request_id "req_1"]
+                [part_of "conv_1"]
+                [tool "shell"]
+                [command "cargo test"]
+                [status "pending"]] association"#,
+        );
+
+        let rolled_ok = wait_until(2500, || {
+            let v = node.weave_scope_view(wid.to_string());
+            v.items.len() == 2
+                && v.items.iter().any(|it| {
+                    find_node_by_id(&it.content, "ws_subverse").is_some()
+                        && it.content.nodes[it.content.root as usize]
+                            .scope_rollup
+                            .as_ref()
+                            .is_some_and(|r| r.descendant_count == 2 && r.active_status.is_some())
+                })
+        });
+        assert!(rolled_ok, "expected rollup child/grandchild and pending active_status under ws_subverse");
+
+        let rolled = node.weave_scope_view(wid.to_string());
+        assert_eq!(rolled.items.len(), 2, "child/grandchild items must stay scoped out of root");
+        let sub_item = rolled
+            .items
+            .iter()
+            .find(|it| find_node_by_id(&it.content, "ws_subverse").is_some())
+            .expect("ws_subverse item in root");
+        let sub_root = &sub_item.content.nodes[sub_item.content.root as usize];
+        let rollup = sub_root
+            .scope_rollup
+            .as_ref()
+            .expect("ws_subverse root must attach ScopeRollup");
+        assert_eq!(rollup.child_count, 1);
+        assert_eq!(rollup.descendant_count, 2);
+        assert!(
+            rollup.active_status.is_some(),
+            "pending grandchild ToolApprovalRequest must bubble active_status"
+        );
+
+        // Resolving ToolApprovalRequest clears bubbled active_status while "idle" on ws_subverse stays suppressed
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "ToolApprovalRequest"]
+                [id "req_1"]
+                [request_id "req_1"]
+                [part_of "conv_1"]
+                [tool "shell"]
+                [command "cargo test"]
+                [status "approved"]
+                [replace ✅]
+                [replace_key "req_1"]] association"#,
+        );
+        let cleared_ok = wait_until(2500, || {
+            let v = node.weave_scope_view(wid.to_string());
+            v.items
+                .iter()
+                .find(|it| find_node_by_id(&it.content, "ws_subverse").is_some())
+                .and_then(|it| it.content.nodes[it.content.root as usize].scope_rollup.as_ref())
+                .is_some_and(|r| r.active_status.is_none())
+        });
+        let after_resolve = node.weave_scope_view(wid.to_string());
+        let sub_item_2 = after_resolve
+            .items
+            .iter()
+            .find(|it| find_node_by_id(&it.content, "ws_subverse").is_some())
+            .expect("ws_subverse item after resolve");
+        let rollup_2 = sub_item_2.content.nodes[sub_item_2.content.root as usize]
+            .scope_rollup
+            .as_ref()
+            .expect("rollup present");
+        assert!(cleared_ok);
+        assert_eq!(
+            rollup_2.active_status, None,
+            "resolved request and idle workspace must not show active_status"
+        );
+
+        // Zoom into ws_subverse -> breadcrumbs + child filtering
+        node.set_weave_focus(wid.to_string(), Some("ws_subverse".to_string()));
+        let zoomed = node.weave_scope_view(wid.to_string());
+        assert_eq!(zoomed.focus_id.as_deref(), Some("ws_subverse"));
+        assert_eq!(zoomed.breadcrumbs.len(), 1);
+        assert_eq!(zoomed.breadcrumbs[0].item_id, "ws_subverse");
+        assert!(zoomed.branch_on_input);
+        assert_eq!(zoomed.items.len(), 1);
+        assert!(find_node_by_id(&zoomed.items[0].content, "conv_1").is_some());
+
+        // Pop back to root and test Table projection mode
+        assert!(node.pop_weave_focus(wid.to_string()));
+        assert!(!node.pop_weave_focus(wid.to_string()));
+        node.set_weave_scope_mode(wid.to_string(), CollectionMode::Table);
+        let table_view = node.weave_scope_view(wid.to_string());
+        assert_eq!(table_view.active_mode, CollectionMode::Table);
+        assert!(
+            table_view.collection_tree.is_some(),
+            "Table mode with 2 Workspace cards must produce collection_tree"
+        );
+    }
+
+    #[test]
+    fn test_branch_on_input_and_no_branch_override() {
+        let node = boot_ide_test_node("branch_on_input");
+        let jr = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [weaves room] 🔍 "branch_room" ask 📤 •🗑️"#.to_string(),
+        );
+        assert!(jr.ok, "join-room failed: {:?}", jr.error_message);
+        node.drop_slot(0);
+        let wid_owned = node
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id.starts_with("room:") || w.title.contains("branch_room"))
+            .expect("room weave")
+            .weave_id;
+        let wid = wid_owned.as_str();
+
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "Workspace"]
+                [id "ws_subverse"]
+                [name "subverse"]
+                [scope? ✅]
+                [branch_on_input? ✅]] association"#,
+        );
+        assert!(wait_until(2000, || node.weave_items(wid.to_string()).len() == 1));
+        node.set_weave_focus(wid.to_string(), Some("ws_subverse".to_string()));
+
+        // Control packet with [no_branch? ✅] stays focused on ws_subverse
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "AgyControl"]
+                [action "set_model"]
+                [value "pro"]
+                [no_branch? ✅]] association"#,
+        );
+        assert!(wait_until(2000, || {
+            node.weave_scope_view(wid.to_string()).items.len() == 1
+        }));
+        let v_ctrl = node.weave_scope_view(wid.to_string());
+        assert_eq!(v_ctrl.focus_id.as_deref(), Some("ws_subverse"));
+        assert_eq!(v_ctrl.items.len(), 1);
+
+        // Normal text prompt on a branch_on_input? scope auto-zooms focus to the new prompt
+        node.send_to_weave(wid.to_string(), "Fix bug in bridge".to_string());
+        assert!(wait_until(2000, || {
+            node.weave_scope_view(wid.to_string()).focus_id.as_deref() != Some("ws_subverse")
+        }));
+        let v_convo = node.weave_scope_view(wid.to_string());
+        let convo_id = v_convo.focus_id.clone().expect("auto-branched convo focus_id");
+        assert_eq!(v_convo.breadcrumbs.len(), 2);
+        assert_eq!(v_convo.breadcrumbs[0].item_id, "ws_subverse");
+        assert_eq!(v_convo.breadcrumbs[1].item_id, convo_id);
+        assert!(v_convo.focused_header.is_some());
+
+        // Follow-up text inside convo_id stays focused on convo_id without further branching
+        node.send_to_weave(wid.to_string(), "Check unit tests too".to_string());
+        assert!(wait_until(2000, || !node.weave_scope_view(wid.to_string()).items.is_empty()));
+        let v_follow = node.weave_scope_view(wid.to_string());
+        assert_eq!(v_follow.focus_id.as_deref(), Some(convo_id.as_str()));
+        assert_eq!(v_follow.items.len(), 1);
+    }
+
+    #[test]
+    fn test_peer_replace_and_snippet_materialization_live_and_hydrated() {
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let hub_db = std::env::temp_dir().join(format!("subverse_snip_hub_{unique_ns}.db"));
+        let db_a = std::env::temp_dir().join(format!("subverse_snip_a_{unique_ns}.db"));
+        let db_b = std::env::temp_dir().join(format!("subverse_snip_b_{unique_ns}.db"));
+        let _ = std::fs::remove_file(&hub_db);
+        let _ = std::fs::remove_file(&db_a);
+        let _ = std::fs::remove_file(&db_b);
+
+        let node_a = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_a.to_string_lossy().to_string(),
+            "Node A".to_string(),
+            Arc::new(MockHost),
+        );
+        let ks_b = Arc::new(Mutex::new(HashMap::new()));
+        let node_b = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_b.to_string_lossy().to_string(),
+            "Node B".to_string(),
+            Arc::new(SharedKeystoreHost {
+                store: Arc::clone(&ks_b),
+            }),
+        );
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(node_a.connect_relay(hub_addr.clone()).ok);
+        assert!(node_b.connect_relay(hub_addr).ok);
+
+        introduce_via_qr(&node_a, &node_b, "Node B", "Node A", true);
+        let a_root = node_a.public_identity().address;
+        let b_root = node_b.public_identity().address;
+        let dm_on_a = format!("peer:{}", &b_root[..16.min(b_root.len())]);
+        let dm_on_b = format!("peer:{}", &a_root[..16.min(a_root.len())]);
+
+        // Initial AgentTurn + in-place [replace ✅] + Snippet patch + temp item + delete Snippet
+        push_item_to_weave_input(
+            &node_a,
+            &dm_on_a,
+            r#"[[type "AgentTurn"]
+                [id "turn_1"]
+                [replace ✅]
+                [replace_key "turn_1"]
+                [text "hello"]
+                [status "streaming"]] association"#,
+        );
+        assert!(wait_until(6000, || node_b.weave_items(dm_on_b.clone()).len() == 1));
+
+        push_item_to_weave_input(
+            &node_a,
+            &dm_on_a,
+            r#"[[type "AgentTurn"]
+                [id "turn_1"]
+                [replace ✅]
+                [replace_key "turn_1"]
+                [text "hello world"]
+                [status "streaming"]] association"#,
+        );
+        push_item_to_weave_input(
+            &node_a,
+            &dm_on_a,
+            r#"[[type "Snippet"]
+                [target "turn_1"]
+                [code "[status] \"done\" assign"]] association"#,
+        );
+        push_item_to_weave_input(
+            &node_a,
+            &dm_on_a,
+            r#"[[type "StatusNote"]
+                [id "tmp_1"]
+                [text "temporary indicator"]] association"#,
+        );
+        assert!(wait_until(6000, || {
+            node_b
+                .weave_items(dm_on_b.clone())
+                .iter()
+                .any(|it| collect_ui_text(&it.content).contains("temporary indicator"))
+        }));
+        push_item_to_weave_input(
+            &node_a,
+            &dm_on_a,
+            r#"[[type "Snippet"]
+                [target "tmp_1"]
+                [op "delete"]
+                [code ""]] association"#,
+        );
+
+        let live_ok = wait_until(6000, || {
+            let items = node_b.weave_items(dm_on_b.clone());
+            if items.len() != 1 {
+                return false;
+            }
+            let txt = collect_ui_text(&items[0].content);
+            txt.contains("hello world") && txt.contains("done") && !txt.contains("temporary indicator")
+        });
+        assert!(live_ok, "Node B live watcher must materialize replace, Snippet, and delete Snippet; got: {:?}", node_b.weave_items(dm_on_b.clone()));
+
+        // Reopen Node B on same SQLite DB to verify `hydrate_weave_inputs_sync` chronological replay
+        std::thread::sleep(Duration::from_millis(200));
+        drop(node_b);
+        let node_b_reopened = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_b.to_string_lossy().to_string(),
+            "Node B".to_string(),
+            Arc::new(SharedKeystoreHost {
+                store: Arc::clone(&ks_b),
+            }),
+        );
+        let hydrated_ok = wait_until(4000, || {
+            let items = node_b_reopened.weave_items(dm_on_b.clone());
+            if items.len() != 1 {
+                return false;
+            }
+            let txt = collect_ui_text(&items[0].content);
+            txt.contains("hello world") && txt.contains("done")
+        });
+        assert!(hydrated_ok, "hydrated weave after reopen must match live materialized state");
+
+        drop(node_a);
+        drop(node_b_reopened);
+        let _ = TOKIO_RT.block_on(kcats_p2p::peer_stop(hub_peer).into_future());
+        let _ = std::fs::remove_file(&db_a);
+        let _ = std::fs::remove_file(&db_b);
+        let _ = std::fs::remove_file(&hub_db);
+    }
+
+    #[test]
+    fn test_multihop_responds_to_relations() {
+        let node = boot_ide_test_node("multihop_rel");
+        let jr = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [weaves room] 🔍 "rel_chain_room" ask 📤 •🗑️"#.to_string(),
+        );
+        assert!(jr.ok, "join-room failed: {:?}", jr.error_message);
+        node.drop_slot(0);
+        let wid_owned = node
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id.starts_with("room:") || w.title.contains("branch_room"))
+            .expect("room weave")
+            .weave_id;
+        let wid = wid_owned.as_str();
+
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "Note"] [id "m1"] [text "Root msg"]] association"#,
+        );
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "Note"] [id "m2"] [responds_to "m1"] [text "Reply 1"]] association"#,
+        );
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "Note"] [id "m3"] [responds_to "m2"] [text "Reply 2"]] association"#,
+        );
+        assert!(wait_until(3000, || node.weave_items(wid.to_string()).len() == 3));
+        let got_2 = wait_until(2000, || {
+            node.inspect_item_relations("m1".to_string()).responses.len() == 2
+        });
+
+        let rels = node.inspect_item_relations("m1".to_string());
+        assert!(
+            got_2 && rels.responses.len() == 2,
+            "m1 must include transitive m2 and m3 replies, got {}: {:?}",
+            rels.responses.len(),
+            rels.responses
+                .iter()
+                .map(|r| r.id.clone())
+                .collect::<Vec<_>>()
+        );
+        let m1_tree = node
+            .inspect_item_by_handle_or_id("m1".to_string())
+            .expect("m1 UiTree");
+        assert_eq!(m1_tree.nodes[m1_tree.root as usize].response_count, 2);
     }

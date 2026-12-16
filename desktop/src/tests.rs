@@ -2103,6 +2103,7 @@
             cited_by_count: 0,
             on_stack: false,
             sealed_in_tos_stream: false,
+            scope_rollup: None,
         };
 
         assert_eq!(

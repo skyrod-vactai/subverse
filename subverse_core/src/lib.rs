@@ -468,6 +468,8 @@ struct WeaveInstance {
     local_input_rx: Option<flume::Receiver<Item>>,
     task_handle: Option<Item>,
     citation_prefix: Option<String>,
+    focus_id: Option<String>,
+    scope_modes: HashMap<String, CollectionMode>,
 }
 
 fn category_for_weave(weave_id: &str, kind: WeaveKind) -> WeaveCategory {

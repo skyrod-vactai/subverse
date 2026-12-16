@@ -207,7 +207,7 @@ pub(crate) fn append_outbound_item_to_weave(
         .map(|(subj, _)| format!("🔗 Sent introduction to {subj}"))
         .unwrap_or_else(|| preview_summary_for_item(db_path, &item));
 
-    let (is_anon, out_cap_opt, peer_announce, owner_root_for_weave) = {
+    let (is_anon, out_cap_opt, peer_announce, owner_root_for_weave, current_focus_id, focused_branch_on_input) = {
         let Some(weave) = guard.weaves.get_mut(weave_id) else {
             return None;
         };
@@ -217,11 +217,27 @@ pub(crate) fn append_outbound_item_to_weave(
         } else {
             None
         };
+        let fid = weave.focus_id.clone();
+        let branch_on_in = fid
+            .as_deref()
+            .and_then(|target| {
+                weave
+                    .items
+                    .iter()
+                    .rev()
+                    .find(|r| {
+                        r.id == target || extract_weave_item_meta(&r.id, &r.item).matches_id(target)
+                    })
+                    .map(|r| extract_weave_item_meta(&r.id, &r.item).branch_on_input)
+            })
+            .unwrap_or(false);
         (
             weave.summary.is_anonymous,
             weave.output_caps.first().cloned(),
             ann,
             weave.owner_root.clone(),
+            fid,
+            branch_on_in,
         )
     };
     if let Some((peer_root, peer_dh_pub)) = peer_announce {
@@ -247,19 +263,68 @@ pub(crate) fn append_outbound_item_to_weave(
         owner_root_for_weave.unwrap_or_else(|| guard.public_identity.address.clone())
     };
 
-    // Unpack optional `[type ReplyText]` wrapper and hoist `[responds_to ...]` onto Message envelope
-    let (content_item, responds_to_opt) = if let Some(ie) = extract_assoc_entries(&item) {
-        let itype = ie.get("type").and_then(item_as_str).unwrap_or_default();
-        let rto = ie.get("responds_to").or_else(|| ie.get("reply_to")).cloned();
-        if itype.eq_ignore_ascii_case("replytext") {
-            let txt = ie.get("text").cloned().unwrap_or_else(|| item.clone());
-            (txt, rto)
-        } else {
-            (item, rto)
+    // Pass top-level or wrapped `Snippet` items through directly without `part_of` or `branch_on_input` wrapping.
+    if let Some((target_id, op_opt, code, snip_sent, _)) = extract_snippet_from_stream_item(&item) {
+        let mut snip_item = unwrap_snippet_item(&item).unwrap_or(item);
+        if let Some(se) = extract_assoc_entries(&snip_item) {
+            let mut pairs: Vec<(assoc::KeyItem, Item)> = se
+                .into_iter()
+                .map(|(k, v)| (key_item_from_str(&k), v))
+                .collect();
+            if !pairs.iter().any(|(k, _)| mapper::key_to_string(k) == "id") {
+                let snip_id = format!("snip_{}_{}", sent_at_ms, seq_num);
+                pairs.push((fit!("id"), snip_id.fit()));
+            }
+            if !pairs.iter().any(|(k, _)| mapper::key_to_string(k) == "sent_at") {
+                pairs.push((fit!("sent_at"), Item::Int(sent_at_ms)));
+            }
+            snip_item = assoc::Association::derive_iter(pairs).fit();
         }
-    } else {
-        (item, None)
-    };
+        if let Some(out_cap) = out_cap_opt {
+            return Some((out_cap, snip_item));
+        }
+        if let Some(weave) = guard.weaves.get_mut(weave_id) {
+            let _ = apply_snippet_to_weave_items_sync(
+                db_path,
+                weave,
+                &target_id,
+                op_opt.as_deref(),
+                &code,
+                snip_sent,
+            );
+        }
+        return None;
+    }
+
+    let outbound_meta = extract_weave_item_meta("", &item);
+    let effective_part_of = outbound_meta.parent_id.clone().or(current_focus_id);
+
+    // Unpack optional `[type ReplyText]` wrapper and hoist `[responds_to ...]` / `[part_of ...]` onto Message envelope
+    let (content_item, responds_to_opt, replace_flag, replace_key_opt) =
+        if let Some(ie) = extract_assoc_entries(&item) {
+            let itype = ie.get("type").and_then(item_as_str).unwrap_or_default();
+            let rto = ie.get("responds_to").or_else(|| ie.get("reply_to")).cloned();
+            let rep_flag = ie.get("replace").is_some_and(axiom::is_truthy);
+            let rep_key = ie
+                .get("replace_key")
+                .and_then(item_as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if itype.eq_ignore_ascii_case("replytext") {
+                let txt = ie.get("text").cloned().unwrap_or_else(|| item.clone());
+                (txt, rto, rep_flag, rep_key)
+            } else {
+                (item, rto, rep_flag, rep_key)
+            }
+        } else {
+            (item, None, false, None)
+        };
+
+    let is_identity_link_proof = extract_assoc_entries(&content_item).is_some_and(|ce| {
+        ce.get("type")
+            .and_then(item_as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("identitylinkproof"))
+    });
 
     if let Some(out_cap) = out_cap_opt {
         let mut rand_id = [0u8; 16];
@@ -272,7 +337,7 @@ pub(crate) fn append_outbound_item_to_weave(
         let msg_id = format!("msg_{}", hex::encode(rand_id));
         let mut msg_pairs = vec![
             (fit!("type"), fit!("Message")),
-            (fit!("id"), msg_id.fit()),
+            (fit!("id"), msg_id.clone().fit()),
             (fit!("author_id"), author_id.fit()),
             (fit!("sent_at"), Item::Int(sent_at_ms)),
             (fit!("content"), content_item),
@@ -280,28 +345,81 @@ pub(crate) fn append_outbound_item_to_weave(
         if let Some(rto) = responds_to_opt {
             msg_pairs.push((fit!("responds_to"), rto));
         }
+        if let Some(ref pid) = effective_part_of {
+            if !is_identity_link_proof {
+                msg_pairs.push((fit!("part_of"), pid.clone().fit()));
+            }
+        }
+        if replace_flag {
+            msg_pairs.push((fit!("replace"), true.fit()));
+        }
+        if let Some(rk) = replace_key_opt {
+            msg_pairs.push((fit!("replace_key"), rk.fit()));
+        }
         let msg_item: Item = assoc::Association::derive_iter(msg_pairs).fit();
+        if !is_identity_link_proof {
+            if let Some(weave) = guard.weaves.get_mut(weave_id) {
+                let _ = insert_or_replace_weave_record(
+                    db_path,
+                    weave,
+                    msg_id.clone(),
+                    sent_at_ms,
+                    msg_item.clone(),
+                    None,
+                );
+                if focused_branch_on_input
+                    && !outbound_meta.no_branch
+                    && outbound_meta.replace_id.is_none()
+                {
+                    let out_canon = mapper::canonical_target_id_for_item(&msg_item).unwrap_or(msg_id);
+                    weave.focus_id = Some(out_canon);
+                }
+            }
+        }
         return Some((out_cap, msg_item));
     }
 
     // Local-only weaves without a backing output stream
+    let local_id = format!("m_{seq_num}");
     let mut local_msg = make_message_item(&author_id, "You", sent_at_ms, content_item);
-    if let Some(rto) = responds_to_opt {
-        if let Some(me) = extract_assoc_entries(&local_msg) {
-            let mut pairs: Vec<(assoc::KeyItem, Item)> = me
-                .into_iter()
-                .map(|(k, v)| (key_item_from_str(&k), v))
-                .collect();
-            pairs.push((fit!("responds_to"), rto));
-            local_msg = assoc::Association::derive_iter(pairs).fit();
+    if let Some(me) = extract_assoc_entries(&local_msg) {
+        let mut pairs: Vec<(assoc::KeyItem, Item)> = me
+            .into_iter()
+            .map(|(k, v)| (key_item_from_str(&k), v))
+            .collect();
+        if !pairs.iter().any(|(k, _)| mapper::key_to_string(k) == "id") {
+            pairs.push((fit!("id"), local_id.clone().fit()));
         }
+        if let Some(rto) = responds_to_opt {
+            pairs.push((fit!("responds_to"), rto));
+        }
+        if let Some(ref pid) = effective_part_of {
+            pairs.push((fit!("part_of"), pid.clone().fit()));
+        }
+        if replace_flag {
+            pairs.push((fit!("replace"), true.fit()));
+        }
+        if let Some(rk) = replace_key_opt {
+            pairs.push((fit!("replace_key"), rk.fit()));
+        }
+        local_msg = assoc::Association::derive_iter(pairs).fit();
     }
     if let Some(weave) = guard.weaves.get_mut(weave_id) {
-        weave.items.push(WeaveRecord {
-            id: format!("m_{seq_num}"),
-            sent_at: sent_at_ms,
-            item: local_msg,
-        });
+        let _ = insert_or_replace_weave_record(
+            db_path,
+            weave,
+            local_id.clone(),
+            sent_at_ms,
+            local_msg.clone(),
+            None,
+        );
+        if focused_branch_on_input
+            && !outbound_meta.no_branch
+            && outbound_meta.replace_id.is_none()
+        {
+            let out_canon = mapper::canonical_target_id_for_item(&local_msg).unwrap_or(local_id);
+            weave.focus_id = Some(out_canon);
+        }
     }
     None
 }
@@ -339,7 +457,8 @@ pub(crate) fn drain_weave_receivers(
             append_outbound_item_to_weave(db_path, guard, &wid, wire_item)
         {
             stream_writes.push((out_cap, with_relation_edges(msg_item)));
-        } else if !touched.contains(&wid) {
+        }
+        if !touched.contains(&wid) {
             touched.push(wid);
         }
     }
@@ -420,6 +539,101 @@ pub(crate) fn spawn_weave_input_watchers(
                             );
                         }
                     }
+                }
+                if let Some((target_id, op_opt, code, snip_sent, notify_explicit)) =
+                    extract_snippet_from_stream_item(&ev_item)
+                {
+                    let seq_key = format!("seq:{sid_task}:{seq_idx}");
+                    let already_seen = {
+                        let mut g = node_live.inner.lock().unwrap();
+                        g.weaves
+                            .get_mut(&wid_task)
+                            .is_none_or(|w| !w.seen_msg_ids.insert(seq_key))
+                    };
+                    if already_seen {
+                        continue;
+                    }
+                    if let Some(snip_item) = unwrap_snippet_item(&ev_item) {
+                        let _ = materialize_snippet_event_async(
+                            &node_live.db_path,
+                            &sid_task,
+                            cap.pubkey,
+                            &snip_item,
+                        )
+                        .await;
+                    }
+                    let is_tombstone = op_opt.as_deref().is_some_and(|o| {
+                        o.eq_ignore_ascii_case("tombstone") || o.eq_ignore_ascii_case("delete")
+                    });
+                    let changed = if is_tombstone {
+                        let mut g = node_live.inner.lock().unwrap();
+                        g.weaves.get_mut(&wid_task).is_some_and(|w| {
+                            commit_snippet_result_in_weave(
+                                &node_live.db_path,
+                                w,
+                                &target_id,
+                                None,
+                                None,
+                                "",
+                                None,
+                                snip_sent,
+                            )
+                        })
+                    } else {
+                        let (idx_opt, current, outer_env_opt, content_key) = {
+                            let g = node_live.inner.lock().unwrap();
+                            g.weaves
+                                .get(&wid_task)
+                                .map(|w| prepare_snippet_target_in_weave(w, &target_id))
+                                .unwrap_or((None, None, None, String::new()))
+                        };
+                        let next_res = kcats::types::container::pipe::materialize::eval_snippet_on_entity(
+                            current,
+                            &code,
+                            kcats::types::container::pipe::materialize::DEFAULT_SNIPPET_MAX_STEPS,
+                        )
+                        .await;
+                        if let Ok(next_opt) = next_res {
+                            let mut g = node_live.inner.lock().unwrap();
+                            g.weaves.get_mut(&wid_task).is_some_and(|w| {
+                                commit_snippet_result_in_weave(
+                                    &node_live.db_path,
+                                    w,
+                                    &target_id,
+                                    idx_opt,
+                                    outer_env_opt,
+                                    &content_key,
+                                    next_opt,
+                                    snip_sent,
+                                )
+                            })
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        node_live.host.on_event(NodeEvent::WeaveUpdated {
+                            weave_id: wid_task.clone(),
+                        });
+                        if is_unseen && notify_explicit {
+                            let node_eval = Arc::clone(&node_live);
+                            let wid_eval = wid_task.clone();
+                            let msg_for_notify = ev_item.clone();
+                            let notif_body =
+                                message_body_for_notification(&node_live.db_path, &ev_item, None, None);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                maybe_evaluate_and_emit_notification(
+                                    &node_eval,
+                                    &wid_eval,
+                                    &msg_for_notify,
+                                    &notif_body,
+                                    snip_sent,
+                                );
+                            })
+                            .await;
+                        }
+                    }
+                    continue;
                 }
                 let Some((msg_id, sent_at, msg_item)) =
                     parse_message_from_stream_item(&ev_item, &sid_task, seq_idx)
@@ -671,7 +885,7 @@ pub(crate) fn spawn_weave_input_watchers(
                     .unwrap_or_default();
                 let db_author_names = load_subverse_identity_names(&node_live.db_path);
                 let msg_for_notify = msg_item.clone();
-                let (notif_body, inserted, watch_sender_root) = {
+                let (notif_body, inserted, was_replacement, watch_sender_root) = {
                     let mut g = node_live.inner.lock().unwrap();
                     let mut author_names = db_author_names;
                     author_names.insert(self_root.clone(), g.public_identity.display_name.clone());
@@ -691,12 +905,20 @@ pub(crate) fn spawn_weave_input_watchers(
                         && !local_identity_list(&g).contains(&msg_author_id)
                         && decode_digest_32(&msg_author_id).is_ok()
                         && !g.watched_public_profiles.contains_key(&msg_author_id);
-                    let ins = if let Some(w) = g.weaves.get_mut(&wid_task) {
-                        insert_weave_record_ordered(&node_live.db_path, w, msg_id, sent_at, msg_item)
+                    let seq_key = format!("seq:{sid_task}:{seq_idx}");
+                    let (ins, was_rep) = if let Some(w) = g.weaves.get_mut(&wid_task) {
+                        insert_or_replace_weave_record(
+                            &node_live.db_path,
+                            w,
+                            msg_id,
+                            sent_at,
+                            msg_item,
+                            Some(seq_key),
+                        )
                     } else {
-                        false
+                        (false, false)
                     };
-                    (nb, ins, if need_profile { Some(msg_author_id) } else { None })
+                    (nb, ins, was_rep, if need_profile { Some(msg_author_id) } else { None })
                 };
                 if let Some(sender_root) = watch_sender_root {
                     spawn_public_profile_watcher(&node_live, &sender_root);
@@ -705,7 +927,7 @@ pub(crate) fn spawn_weave_input_watchers(
                     node_live.host.on_event(NodeEvent::WeaveUpdated {
                         weave_id: wid_task.clone(),
                     });
-                    if is_unseen {
+                    if is_unseen && !was_replacement {
                         let node_eval = Arc::clone(&node_live);
                         let wid_eval = wid_task.clone();
                         let _ = tokio::task::spawn_blocking(move || {
@@ -793,11 +1015,10 @@ pub(crate) fn spawn_weave_local_input_pumps(node: &Arc<SubverseNode>) {
                         let _ = node_live.ensure_persona_root_published(&active_r);
                     }
                     flush_pending_writes_async(&peer_assoc, vec![(out_cap, with_relation_edges(msg_item))]).await;
-                } else {
-                    node_live.host.on_event(NodeEvent::WeaveUpdated {
-                        weave_id: wid_task.clone(),
-                    });
                 }
+                node_live.host.on_event(NodeEvent::WeaveUpdated {
+                    weave_id: wid_task.clone(),
+                });
             }
         });
         let ah = join.abort_handle();
@@ -902,10 +1123,23 @@ pub(crate) fn spawn_weave_display_pump(
                             && !w.summary.has_local_input
                             && !w.program_item.as_ref().is_some_and(contains_ephemeral_item));
                     w.preview_update(&preview_str);
-                    let replaced = if let Some(existing) = replace_id
-                        .as_deref()
-                        .and_then(|rk| w.items.iter_mut().find(|r| r.id == rk))
+                    let replaced = if let Some((target_id, op_opt, code, snip_sent, _)) =
+                        extract_snippet_from_stream_item(&item)
                     {
+                        let _ = apply_snippet_to_weave_items_sync(
+                            &node.db_path,
+                            w,
+                            &target_id,
+                            op_opt.as_deref(),
+                            &code,
+                            snip_sent,
+                        );
+                        true
+                    } else if let Some(existing) = replace_id.as_deref().and_then(|rk| {
+                        w.items.iter_mut().rev().find(|r| {
+                            r.id == rk || extract_weave_item_meta(&r.id, &r.item).matches_id(rk)
+                        })
+                    }) {
                         existing.sent_at = sent_at;
                         existing.item = item;
                         true

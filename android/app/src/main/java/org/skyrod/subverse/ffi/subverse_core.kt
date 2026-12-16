@@ -1000,6 +1000,14 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
 
 
 
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1156,6 +1164,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_personas(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_pop_weave_focus(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     fun uniffi_subverse_core_fn_method_subversenode_preview_markdown_draft(`ptr`: Pointer,`title`: RustBuffer.ByValue,`summary`: RustBuffer.ByValue,`markdownBody`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_public_identity(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1198,10 +1208,14 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_set_shipping_address(`ptr`: Pointer,`address`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_subverse_core_fn_method_subversenode_set_weave_focus(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`focusId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_set_weave_hidden(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`hidden`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_set_weave_notify_policy(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`predicate`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_set_weave_scope_mode(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`mode`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_shipping_address(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_skip_seed_backup_accepting_risk(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1247,6 +1261,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_method_subversenode_weave_items(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_weave_persona_status(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_weave_scope_view(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_weaves(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1486,6 +1502,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_personas(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_pop_weave_focus(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_preview_markdown_draft(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_public_identity(
@@ -1528,9 +1546,13 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_set_shipping_address(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_set_weave_focus(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_set_weave_hidden(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_set_weave_notify_policy(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_set_weave_scope_mode(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_shipping_address(
     ): Short
@@ -1577,6 +1599,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_weave_items(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_weave_persona_status(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_weave_scope_view(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_weaves(
     ): Short
@@ -1786,6 +1810,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_personas() != 20066.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_pop_weave_focus() != 37801.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_preview_markdown_draft() != 39961.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1849,10 +1876,16 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_set_shipping_address() != 55927.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_set_weave_focus() != 240.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_set_weave_hidden() != 51410.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_set_weave_notify_policy() != 30567.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_set_weave_scope_mode() != 37579.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_shipping_address() != 18561.toShort()) {
@@ -1922,6 +1955,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_weave_persona_status() != 4382.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_weave_scope_view() != 47543.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_weaves() != 12909.toShort()) {
@@ -3076,6 +3112,12 @@ public interface SubverseNodeInterface {
     fun `personas`(): List<PersonaInfo>
     
     /**
+     * Pops `focus_id` one level up to its parent `part_of` scope (or `None` root).
+     * Returns `true` if `focus_id` changed.
+     */
+    fun `popWeaveFocus`(`weaveId`: kotlin.String): kotlin.Boolean
+    
+    /**
      * Renders a transient Markdown document draft (`UiTree`) for the composer's live split preview,
      * resolving any referenced `subverse:<id>` media/citations from the current Stack or GraphStore.
      */
@@ -3136,9 +3178,19 @@ public interface SubverseNodeInterface {
     
     fun `setShippingAddress`(`address`: kotlin.String)
     
+    /**
+     * Sets the active right-pane `part_of` zoom cursor (`None` = weave root) for `weave_id`.
+     */
+    fun `setWeaveFocus`(`weaveId`: kotlin.String, `focusId`: kotlin.String?)
+    
     fun `setWeaveHidden`(`weaveId`: kotlin.String, `hidden`: kotlin.Boolean): EvalOutcome
     
     fun `setWeaveNotifyPolicy`(`weaveId`: kotlin.String, `predicate`: kotlin.String?): EvalOutcome
+    
+    /**
+     * Sets the display projection mode (`List | Grid | Table`) for the active scope of `weave_id`.
+     */
+    fun `setWeaveScopeMode`(`weaveId`: kotlin.String, `mode`: CollectionMode)
     
     fun `shippingAddress`(): kotlin.String
     
@@ -3195,6 +3247,12 @@ public interface SubverseNodeInterface {
     fun `weaveItems`(`weaveId`: kotlin.String): List<WeaveItem>
     
     fun `weavePersonaStatus`(`weaveId`: kotlin.String): WeavePersonaStatus?
+    
+    /**
+     * Returns the scoped slice, breadcrumb chain, rollup metadata, and optional `CollectionView`
+     * projection for `weave_id` at its active `focus_id`.
+     */
+    fun `weaveScopeView`(`weaveId`: kotlin.String): WeaveScopeView
     
     fun `weaves`(): List<WeaveSummary>
     
@@ -3958,6 +4016,22 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
 
     
     /**
+     * Pops `focus_id` one level up to its parent `part_of` scope (or `None` root).
+     * Returns `true` if `focus_id` changed.
+     */override fun `popWeaveFocus`(`weaveId`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_pop_weave_focus(
+        it, FfiConverterString.lower(`weaveId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Renders a transient Markdown document draft (`UiTree`) for the composer's live split preview,
      * resolving any referenced `subverse:<id>` media/citations from the current Stack or GraphStore.
      */override fun `previewMarkdownDraft`(`title`: kotlin.String, `summary`: kotlin.String, `markdownBody`: kotlin.String): UiTree {
@@ -4220,6 +4294,20 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     
     
 
+    
+    /**
+     * Sets the active right-pane `part_of` zoom cursor (`None` = weave root) for `weave_id`.
+     */override fun `setWeaveFocus`(`weaveId`: kotlin.String, `focusId`: kotlin.String?)
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_set_weave_focus(
+        it, FfiConverterString.lower(`weaveId`),FfiConverterOptionalString.lower(`focusId`),_status)
+}
+    }
+    
+    
+
     override fun `setWeaveHidden`(`weaveId`: kotlin.String, `hidden`: kotlin.Boolean): EvalOutcome {
             return FfiConverterTypeEvalOutcome.lift(
     callWithPointer {
@@ -4242,6 +4330,20 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     )
     }
+    
+
+    
+    /**
+     * Sets the display projection mode (`List | Grid | Table`) for the active scope of `weave_id`.
+     */override fun `setWeaveScopeMode`(`weaveId`: kotlin.String, `mode`: CollectionMode)
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_set_weave_scope_mode(
+        it, FfiConverterString.lower(`weaveId`),FfiConverterTypeCollectionMode.lower(`mode`),_status)
+}
+    }
+    
     
 
     override fun `shippingAddress`(): kotlin.String {
@@ -4522,6 +4624,22 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     callWithPointer {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_weave_persona_status(
+        it, FfiConverterString.lower(`weaveId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Returns the scoped slice, breadcrumb chain, rollup metadata, and optional `CollectionView`
+     * projection for `weave_id` at its active `focus_id`.
+     */override fun `weaveScopeView`(`weaveId`: kotlin.String): WeaveScopeView {
+            return FfiConverterTypeWeaveScopeView.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_weave_scope_view(
         it, FfiConverterString.lower(`weaveId`),_status)
 }
     }
@@ -5770,6 +5888,94 @@ public object FfiConverterTypeSchemaSummary: FfiConverterRustBuffer<SchemaSummar
 
 
 
+data class ScopeCrumb (
+    var `itemId`: kotlin.String, 
+    var `title`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeScopeCrumb: FfiConverterRustBuffer<ScopeCrumb> {
+    override fun read(buf: ByteBuffer): ScopeCrumb {
+        return ScopeCrumb(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ScopeCrumb) = (
+            FfiConverterString.allocationSize(value.`itemId`) +
+            FfiConverterString.allocationSize(value.`title`)
+    )
+
+    override fun write(value: ScopeCrumb, buf: ByteBuffer) {
+            FfiConverterString.write(value.`itemId`, buf)
+            FfiConverterString.write(value.`title`, buf)
+    }
+}
+
+
+
+data class ScopeRollup (
+    var `targetId`: kotlin.String, 
+    var `isScope`: kotlin.Boolean, 
+    var `childCount`: kotlin.UInt, 
+    var `descendantCount`: kotlin.UInt, 
+    var `latestPreview`: kotlin.String, 
+    var `latestAtMs`: kotlin.Long?, 
+    var `latestAtDisplay`: kotlin.String, 
+    var `activeStatus`: kotlin.String?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeScopeRollup: FfiConverterRustBuffer<ScopeRollup> {
+    override fun read(buf: ByteBuffer): ScopeRollup {
+        return ScopeRollup(
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalLong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ScopeRollup) = (
+            FfiConverterString.allocationSize(value.`targetId`) +
+            FfiConverterBoolean.allocationSize(value.`isScope`) +
+            FfiConverterUInt.allocationSize(value.`childCount`) +
+            FfiConverterUInt.allocationSize(value.`descendantCount`) +
+            FfiConverterString.allocationSize(value.`latestPreview`) +
+            FfiConverterOptionalLong.allocationSize(value.`latestAtMs`) +
+            FfiConverterString.allocationSize(value.`latestAtDisplay`) +
+            FfiConverterOptionalString.allocationSize(value.`activeStatus`)
+    )
+
+    override fun write(value: ScopeRollup, buf: ByteBuffer) {
+            FfiConverterString.write(value.`targetId`, buf)
+            FfiConverterBoolean.write(value.`isScope`, buf)
+            FfiConverterUInt.write(value.`childCount`, buf)
+            FfiConverterUInt.write(value.`descendantCount`, buf)
+            FfiConverterString.write(value.`latestPreview`, buf)
+            FfiConverterOptionalLong.write(value.`latestAtMs`, buf)
+            FfiConverterString.write(value.`latestAtDisplay`, buf)
+            FfiConverterOptionalString.write(value.`activeStatus`, buf)
+    }
+}
+
+
+
 data class SpecSlotCheck (
     var `slotIndex`: kotlin.UInt, 
     var `expectedType`: kotlin.String, 
@@ -6202,7 +6408,8 @@ data class UiNode (
     var `responseCount`: kotlin.UInt, 
     var `citedByCount`: kotlin.UInt, 
     var `onStack`: kotlin.Boolean, 
-    var `sealedInTosStream`: kotlin.Boolean
+    var `sealedInTosStream`: kotlin.Boolean, 
+    var `scopeRollup`: ScopeRollup?
 ) {
     
     companion object
@@ -6223,6 +6430,7 @@ public object FfiConverterTypeUiNode: FfiConverterRustBuffer<UiNode> {
             FfiConverterUInt.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterOptionalTypeScopeRollup.read(buf),
         )
     }
 
@@ -6235,7 +6443,8 @@ public object FfiConverterTypeUiNode: FfiConverterRustBuffer<UiNode> {
             FfiConverterUInt.allocationSize(value.`responseCount`) +
             FfiConverterUInt.allocationSize(value.`citedByCount`) +
             FfiConverterBoolean.allocationSize(value.`onStack`) +
-            FfiConverterBoolean.allocationSize(value.`sealedInTosStream`)
+            FfiConverterBoolean.allocationSize(value.`sealedInTosStream`) +
+            FfiConverterOptionalTypeScopeRollup.allocationSize(value.`scopeRollup`)
     )
 
     override fun write(value: UiNode, buf: ByteBuffer) {
@@ -6248,6 +6457,7 @@ public object FfiConverterTypeUiNode: FfiConverterRustBuffer<UiNode> {
             FfiConverterUInt.write(value.`citedByCount`, buf)
             FfiConverterBoolean.write(value.`onStack`, buf)
             FfiConverterBoolean.write(value.`sealedInTosStream`, buf)
+            FfiConverterOptionalTypeScopeRollup.write(value.`scopeRollup`, buf)
     }
 }
 
@@ -6482,6 +6692,70 @@ public object FfiConverterTypeWeavePersonaStatus: FfiConverterRustBuffer<WeavePe
             FfiConverterSequenceTypePersonaBadgeInfo.write(value.`linkedPersonas`, buf)
             FfiConverterTypePersonaBadgeInfo.write(value.`activePersona`, buf)
             FfiConverterBoolean.write(value.`writableByActive`, buf)
+    }
+}
+
+
+
+data class WeaveScopeView (
+    var `weaveId`: kotlin.String, 
+    var `focusId`: kotlin.String?, 
+    var `breadcrumbs`: List<ScopeCrumb>, 
+    var `focusedHeader`: WeaveItem?, 
+    var `branchOnInput`: kotlin.Boolean, 
+    var `activeMode`: CollectionMode, 
+    var `supportsTable`: kotlin.Boolean, 
+    var `tableColumns`: List<kotlin.String>, 
+    var `items`: List<WeaveItem>, 
+    var `collectionTree`: UiTree?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeWeaveScopeView: FfiConverterRustBuffer<WeaveScopeView> {
+    override fun read(buf: ByteBuffer): WeaveScopeView {
+        return WeaveScopeView(
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceTypeScopeCrumb.read(buf),
+            FfiConverterOptionalTypeWeaveItem.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterTypeCollectionMode.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceTypeWeaveItem.read(buf),
+            FfiConverterOptionalTypeUiTree.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: WeaveScopeView) = (
+            FfiConverterString.allocationSize(value.`weaveId`) +
+            FfiConverterOptionalString.allocationSize(value.`focusId`) +
+            FfiConverterSequenceTypeScopeCrumb.allocationSize(value.`breadcrumbs`) +
+            FfiConverterOptionalTypeWeaveItem.allocationSize(value.`focusedHeader`) +
+            FfiConverterBoolean.allocationSize(value.`branchOnInput`) +
+            FfiConverterTypeCollectionMode.allocationSize(value.`activeMode`) +
+            FfiConverterBoolean.allocationSize(value.`supportsTable`) +
+            FfiConverterSequenceString.allocationSize(value.`tableColumns`) +
+            FfiConverterSequenceTypeWeaveItem.allocationSize(value.`items`) +
+            FfiConverterOptionalTypeUiTree.allocationSize(value.`collectionTree`)
+    )
+
+    override fun write(value: WeaveScopeView, buf: ByteBuffer) {
+            FfiConverterString.write(value.`weaveId`, buf)
+            FfiConverterOptionalString.write(value.`focusId`, buf)
+            FfiConverterSequenceTypeScopeCrumb.write(value.`breadcrumbs`, buf)
+            FfiConverterOptionalTypeWeaveItem.write(value.`focusedHeader`, buf)
+            FfiConverterBoolean.write(value.`branchOnInput`, buf)
+            FfiConverterTypeCollectionMode.write(value.`activeMode`, buf)
+            FfiConverterBoolean.write(value.`supportsTable`, buf)
+            FfiConverterSequenceString.write(value.`tableColumns`, buf)
+            FfiConverterSequenceTypeWeaveItem.write(value.`items`, buf)
+            FfiConverterOptionalTypeUiTree.write(value.`collectionTree`, buf)
     }
 }
 
@@ -9065,6 +9339,38 @@ public object FfiConverterOptionalTypePersonaInfo: FfiConverterRustBuffer<Person
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeScopeRollup: FfiConverterRustBuffer<ScopeRollup?> {
+    override fun read(buf: ByteBuffer): ScopeRollup? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeScopeRollup.read(buf)
+    }
+
+    override fun allocationSize(value: ScopeRollup?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeScopeRollup.allocationSize(value)
+        }
+    }
+
+    override fun write(value: ScopeRollup?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeScopeRollup.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeUiItemRef: FfiConverterRustBuffer<UiItemRef?> {
     override fun read(buf: ByteBuffer): UiItemRef? {
         if (buf.get().toInt() == 0) {
@@ -9119,6 +9425,38 @@ public object FfiConverterOptionalTypeUiTree: FfiConverterRustBuffer<UiTree?> {
         } else {
             buf.put(1)
             FfiConverterTypeUiTree.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeWeaveItem: FfiConverterRustBuffer<WeaveItem?> {
+    override fun read(buf: ByteBuffer): WeaveItem? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeWeaveItem.read(buf)
+    }
+
+    override fun allocationSize(value: WeaveItem?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeWeaveItem.allocationSize(value)
+        }
+    }
+
+    override fun write(value: WeaveItem?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeWeaveItem.write(value, buf)
         }
     }
 }
@@ -9607,6 +9945,34 @@ public object FfiConverterSequenceTypeSchemaSummary: FfiConverterRustBuffer<List
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeSchemaSummary.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeScopeCrumb: FfiConverterRustBuffer<List<ScopeCrumb>> {
+    override fun read(buf: ByteBuffer): List<ScopeCrumb> {
+        val len = buf.getInt()
+        return List<ScopeCrumb>(len) {
+            FfiConverterTypeScopeCrumb.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<ScopeCrumb>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeScopeCrumb.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<ScopeCrumb>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeScopeCrumb.write(it, buf)
         }
     }
 }

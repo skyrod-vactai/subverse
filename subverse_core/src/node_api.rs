@@ -2086,6 +2086,7 @@ impl SubverseNode {
                         known_contact_addrs: &known_contact_addrs,
                         intro_statuses,
                         relation_counts: &rel_counts,
+                        scope_rollups: None,
                         shallow_drilldown: false,
                         is_tos_slot: false,
                         inspected_slot_index: None,
@@ -2474,6 +2475,7 @@ impl SubverseNode {
                     known_contact_addrs: &known_contact_addrs,
                     intro_statuses,
                     relation_counts: &rel_counts,
+                    scope_rollups: None,
                     shallow_drilldown: false,
                     is_tos_slot: false,
                     inspected_slot_index: None,
@@ -2486,6 +2488,216 @@ impl SubverseNode {
                 }
             })
             .collect()
+    }
+
+    /// Returns the scoped slice, breadcrumb chain, rollup metadata, and optional `CollectionView`
+    /// projection for `weave_id` at its active `focus_id`.
+    pub fn weave_scope_view(&self, weave_id: String) -> WeaveScopeView {
+        let db_names = load_subverse_identity_names(&self.db_path);
+        let rel_counts = load_relation_counts(&self.db_path);
+        let mut guard = self.inner.lock().unwrap();
+        let stack_snapshot = stack_to_vec(&guard.env);
+        let local_ids = local_identity_list(&guard);
+        let author_names = build_known_author_names(db_names, &guard);
+        let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
+
+        let computed = match guard.weaves.get(&weave_id) {
+            Some(w) => compute_weave_scope_data(&self.db_path, w),
+            None => {
+                return WeaveScopeView {
+                    weave_id,
+                    focus_id: None,
+                    breadcrumbs: Vec::new(),
+                    focused_header: None,
+                    branch_on_input: false,
+                    active_mode: CollectionMode::List,
+                    supports_table: false,
+                    table_columns: Vec::new(),
+                    items: Vec::new(),
+                    collection_tree: None,
+                };
+            }
+        };
+
+        let db_path = &self.db_path;
+        let SessionInner {
+            ref mut handles,
+            ref mut next_handle_seq,
+            ref handoff_labels,
+            ref intro_statuses,
+            ref subverse_module_ns,
+            ..
+        } = *guard;
+
+        let focused_header = computed.focused_header_record.as_ref().map(|rec| {
+            let mut builder = ArenaBuilder {
+                db_path,
+                nodes: Vec::new(),
+                handle_registry: handles,
+                slot_drills: None,
+                next_handle_seq,
+                stack_items: &stack_snapshot,
+                handoff_labels,
+                local_identities: &local_ids,
+                author_names: &author_names,
+                known_contact_addrs: &known_contact_addrs,
+                intro_statuses,
+                relation_counts: &rel_counts,
+                scope_rollups: None,
+                shallow_drilldown: false,
+                is_tos_slot: false,
+                inspected_slot_index: None,
+                subverse_ns: subverse_module_ns.as_deref(),
+            };
+            WeaveItem {
+                id: rec.id.clone(),
+                content: builder.build_tree(&rec.item, true),
+            }
+        });
+
+        let items: Vec<WeaveItem> = computed
+            .slice_records
+            .iter()
+            .map(|rec| {
+                let mut builder = ArenaBuilder {
+                    db_path,
+                    nodes: Vec::new(),
+                    handle_registry: handles,
+                    slot_drills: None,
+                    next_handle_seq,
+                    stack_items: &stack_snapshot,
+                    handoff_labels,
+                    local_identities: &local_ids,
+                    author_names: &author_names,
+                    known_contact_addrs: &known_contact_addrs,
+                    intro_statuses,
+                    relation_counts: &rel_counts,
+                    scope_rollups: Some(&computed.rollups),
+                    shallow_drilldown: false,
+                    is_tos_slot: false,
+                    inspected_slot_index: None,
+                    subverse_ns: subverse_module_ns.as_deref(),
+                };
+                WeaveItem {
+                    id: rec.id.clone(),
+                    content: builder.build_tree(&rec.item, true),
+                }
+            })
+            .collect();
+
+        let slice_raw_items: Vec<Item> = computed
+            .slice_records
+            .iter()
+            .map(|r| r.item.clone())
+            .collect();
+        let (supports_table, table_columns, collection_tree) = {
+            let mut builder = ArenaBuilder {
+                db_path,
+                nodes: Vec::new(),
+                handle_registry: handles,
+                slot_drills: None,
+                next_handle_seq,
+                stack_items: &stack_snapshot,
+                handoff_labels,
+                local_identities: &local_ids,
+                author_names: &author_names,
+                known_contact_addrs: &known_contact_addrs,
+                intro_statuses,
+                relation_counts: &rel_counts,
+                scope_rollups: Some(&computed.rollups),
+                shallow_drilldown: false,
+                is_tos_slot: false,
+                inspected_slot_index: None,
+                subverse_ns: subverse_module_ns.as_deref(),
+            };
+            builder.build_scope_collection_tree(&slice_raw_items, computed.active_mode)
+        };
+
+        WeaveScopeView {
+            weave_id,
+            focus_id: computed.effective_focus_id,
+            breadcrumbs: computed.breadcrumbs,
+            focused_header,
+            branch_on_input: computed.branch_on_input,
+            active_mode: computed.active_mode,
+            supports_table,
+            table_columns,
+            items,
+            collection_tree,
+        }
+    }
+
+    /// Sets the active right-pane `part_of` zoom cursor (`None` = weave root) for `weave_id`.
+    pub fn set_weave_focus(&self, weave_id: String, focus_id: Option<String>) {
+        let next_focus = focus_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let changed = {
+            let mut guard = self.inner.lock().unwrap();
+            if let Some(w) = guard.weaves.get_mut(&weave_id) {
+                if w.focus_id != next_focus {
+                    w.focus_id = next_focus;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.host.on_event(NodeEvent::WeaveUpdated { weave_id });
+        }
+    }
+
+    /// Pops `focus_id` one level up to its parent `part_of` scope (or `None` root).
+    /// Returns `true` if `focus_id` changed.
+    pub fn pop_weave_focus(&self, weave_id: String) -> bool {
+        let popped = {
+            let mut guard = self.inner.lock().unwrap();
+            let Some(w) = guard.weaves.get_mut(&weave_id) else {
+                return false;
+            };
+            let Some(ref cur_fid) = w.focus_id else {
+                return false;
+            };
+            let parent = w
+                .items
+                .iter()
+                .rev()
+                .find(|r| {
+                    r.id == *cur_fid || extract_weave_item_meta(&r.id, &r.item).matches_id(cur_fid)
+                })
+                .and_then(|r| extract_weave_item_meta(&r.id, &r.item).parent_id)
+                .filter(|pid| {
+                    w.items.iter().any(|r| {
+                        r.id == *pid || extract_weave_item_meta(&r.id, &r.item).matches_id(pid)
+                    })
+                });
+            w.focus_id = parent;
+            true
+        };
+        if popped {
+            self.host.on_event(NodeEvent::WeaveUpdated { weave_id });
+        }
+        popped
+    }
+
+    /// Sets the display projection mode (`List | Grid | Table`) for the active scope of `weave_id`.
+    pub fn set_weave_scope_mode(&self, weave_id: String, mode: CollectionMode) {
+        let updated = {
+            let mut guard = self.inner.lock().unwrap();
+            if let Some(w) = guard.weaves.get_mut(&weave_id) {
+                let scope_key = w.focus_id.clone().unwrap_or_default();
+                w.scope_modes.insert(scope_key, mode);
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.host.on_event(NodeEvent::WeaveUpdated { weave_id });
+        }
     }
 
     /// Returns the horizontal Stack Strip ordered ToS-first (`index = 0` on the left).
@@ -2532,6 +2744,7 @@ impl SubverseNode {
             known_contact_addrs: &known_contact_addrs,
             intro_statuses,
             relation_counts: &rel_counts,
+            scope_rollups: None,
             shallow_drilldown: true,
             is_tos_slot: index == 0,
             inspected_slot_index: Some(index as usize),
@@ -2633,6 +2846,7 @@ impl SubverseNode {
             known_contact_addrs: &known_contact_addrs,
             intro_statuses,
             relation_counts: &rel_counts,
+            scope_rollups: None,
             shallow_drilldown: false,
             is_tos_slot: false,
             inspected_slot_index: None,
@@ -2821,6 +3035,7 @@ impl SubverseNode {
             known_contact_addrs: &known_contact_addrs,
             intro_statuses,
             relation_counts: &rel_counts,
+            scope_rollups: None,
             shallow_drilldown: false,
             is_tos_slot: false,
             inspected_slot_index: None,
@@ -3132,7 +3347,8 @@ impl SubverseNode {
                 Delivery::Rejected
             } else if w.kind == WeaveKind::Custom {
                 if let Some(tx) = w.local_input_pipe.as_ref().and_then(|p| p.sender.clone()) {
-                    Delivery::DirectToCustomWeave(tx, wire_item)
+                    let scoped = attach_part_of_if_assoc(wire_item, w.focus_id.as_deref());
+                    Delivery::DirectToCustomWeave(tx, scoped)
                 } else {
                     Delivery::Rejected
                 }
@@ -3152,6 +3368,8 @@ impl SubverseNode {
             }
             Delivery::StreamPublish(peer_assoc, out_cap, msg_item) => {
                 flush_pending_writes_sync(&peer_assoc, vec![(out_cap, with_relation_edges(msg_item))]);
+                self.host
+                    .on_event(NodeEvent::WeaveUpdated { weave_id });
             }
             Delivery::LocalOnly => {
                 self.host
@@ -3231,10 +3449,14 @@ impl SubverseNode {
                                 .get(&weave_id)
                                 .filter(|w| w.kind == WeaveKind::Custom)
                                 .and_then(|w| {
-                                    w.local_input_pipe.as_ref().and_then(|p| p.sender.clone())
+                                    w.local_input_pipe
+                                        .as_ref()
+                                        .and_then(|p| p.sender.clone())
+                                        .map(|tx| (tx, w.focus_id.clone()))
                                 });
-                            if let Some(tx) = custom_tx {
-                                delivery = SlotDelivery::DirectToCustomWeave(tx, wire_item);
+                            if let Some((tx, fid_opt)) = custom_tx {
+                                let scoped = attach_part_of_if_assoc(wire_item, fid_opt.as_deref());
+                                delivery = SlotDelivery::DirectToCustomWeave(tx, scoped);
                             } else if let Some((out_cap, msg_item)) = append_outbound_item_to_weave(
                                 &self.db_path,
                                 &mut guard,
@@ -3264,6 +3486,7 @@ impl SubverseNode {
             }
             SlotDelivery::StreamPublish(peer_assoc, out_cap, msg_item) => {
                 flush_pending_writes_sync(&peer_assoc, vec![(out_cap, with_relation_edges(msg_item))]);
+                self.host.on_event(NodeEvent::WeaveUpdated { weave_id });
             }
             SlotDelivery::LocalOnly => {
                 self.host.on_event(NodeEvent::WeaveUpdated { weave_id });
@@ -5805,4 +6028,22 @@ impl SubverseNode {
             },
         }
     }
+}
+
+fn attach_part_of_if_assoc(item: Item, focus_id: Option<&str>) -> Item {
+    let Some(fid) = focus_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return item;
+    };
+    let Some(entries) = extract_assoc_entries(&item) else {
+        return item;
+    };
+    if entries.contains_key("part_of") {
+        return item;
+    }
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = entries
+        .into_iter()
+        .map(|(k, v)| (key_item_from_str(&k), v))
+        .collect();
+    pairs.push((fit!("part_of"), fid.to_string().fit()));
+    assoc::Association::derive_iter(pairs).fit()
 }

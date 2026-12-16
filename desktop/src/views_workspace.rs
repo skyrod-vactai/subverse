@@ -485,9 +485,108 @@ impl SubverseDesktop {
         let weave_header = row![title_el, horizontal_space(), header_actions]
             .align_y(Alignment::Center);
 
+        let scope_opt = (wid != "workspace")
+            .then(|| self.weave_scope.as_ref().filter(|s| s.weave_id == wid))
+            .flatten();
+
         let docs_expanded = self.expanded_doc_weaves.contains(wid);
         let weave_ctx = self.ui_render_ctx(docs_expanded, DocScope::WeaveFeed);
-        let items_body: Element<'_, Message> = if self.weave_items.is_empty() {
+        let mut grid_table_ctx = self.ui_render_ctx(docs_expanded, DocScope::WeaveFeed);
+        grid_table_ctx.hide_root_collection_bar = true;
+
+        let display_items: &[subverse_core::WeaveItem] = scope_opt
+            .map(|s| s.items.as_slice())
+            .unwrap_or(self.weave_items.as_slice());
+        let is_zoomed = scope_opt.and_then(|s| s.focus_id.as_ref()).is_some();
+
+        let scope_bar: Option<Element<'_, Message>> = scope_opt.and_then(|scope| {
+            let show_bar =
+                scope.focus_id.is_some() || scope.items.len() >= 2 || scope.branch_on_input;
+            if !show_bar {
+                return None;
+            }
+            let root_title = summary_opt
+                .map(|w| w.title.as_str())
+                .unwrap_or(wid)
+                .to_string();
+            let mut nav = row![].spacing(6).align_y(Alignment::Center);
+            if scope.focus_id.is_some() {
+                nav = nav.push(
+                    button(text("← Up").size(11))
+                        .padding([3, 8])
+                        .style(subtle_button(dark, false, 6.0))
+                        .on_press(Message::PopWeaveFocus(wid.to_string())),
+                );
+            }
+            nav = nav.push(
+                button(text(root_title).size(11))
+                    .padding([3, 8])
+                    .style(subtle_button(dark, scope.focus_id.is_none(), 6.0))
+                    .on_press(Message::SetWeaveFocus(wid.to_string(), None)),
+            );
+            for (idx, crumb) in scope.breadcrumbs.iter().enumerate() {
+                let is_last = idx + 1 == scope.breadcrumbs.len();
+                nav = nav.push(text("›").size(12).color(p.text_muted));
+                nav = nav.push(
+                    button(text(crumb.title.as_str()).size(11))
+                        .padding([3, 8])
+                        .style(subtle_button(dark, is_last, 6.0))
+                        .on_press(Message::SetWeaveFocus(
+                            wid.to_string(),
+                            Some(crumb.item_id.clone()),
+                        )),
+                );
+            }
+            if scope.branch_on_input {
+                nav = nav.push(
+                    container(text("⑂ Input starts new branch").size(10).color(p.accent))
+                        .padding([2, 7])
+                        .style(chip_box(dark, 5.0)),
+                );
+            }
+
+            let mut mode_bar = row![].spacing(4).align_y(Alignment::Center);
+            if scope.items.len() >= 2 {
+                for (label, mode) in [
+                    ("List", subverse_core::CollectionMode::List),
+                    ("Grid", subverse_core::CollectionMode::Grid),
+                ] {
+                    mode_bar = mode_bar.push(
+                        button(text(label).size(11))
+                            .padding([3, 8])
+                            .style(subtle_button(dark, scope.active_mode == mode, 6.0))
+                            .on_press(Message::SetWeaveScopeMode(wid.to_string(), mode)),
+                    );
+                }
+                if scope.supports_table {
+                    mode_bar = mode_bar.push(
+                        button(text("Table").size(11))
+                            .padding([3, 8])
+                            .style(subtle_button(
+                                dark,
+                                scope.active_mode == subverse_core::CollectionMode::Table,
+                                6.0,
+                            ))
+                            .on_press(Message::SetWeaveScopeMode(
+                                wid.to_string(),
+                                subverse_core::CollectionMode::Table,
+                            )),
+                    );
+                }
+            }
+
+            Some(
+                container(
+                    row![nav.wrap(), horizontal_space(), mode_bar].align_y(Alignment::Center),
+                )
+                .padding([5, 8])
+                .width(Length::Fill)
+                .style(chip_box(dark, 7.0))
+                .into(),
+            )
+        });
+
+        let items_body: Element<'_, Message> = if display_items.is_empty() && !is_zoomed {
             let starter_actions: Vec<&SuggestedWord> = if wid != "workspace" {
                 self.suggested_words
                     .iter()
@@ -570,10 +669,55 @@ impl SubverseDesktop {
             }
         } else {
             let mut items_col = column![].spacing(10).width(Length::Fill);
-            for item in &self.weave_items {
-                items_col = items_col.push(
-                    render_ui_tree(&item.content, &weave_ctx).map(Message::UiTreeAction),
-                );
+            if let Some(scope) = scope_opt {
+                if scope.focus_id.is_some() && !scope.branch_on_input {
+                    if let Some(ref header) = scope.focused_header {
+                        items_col = items_col.push(
+                            container(
+                                column![
+                                    text("Focused scope")
+                                        .size(10)
+                                        .font(Font::MONOSPACE)
+                                        .color(p.accent),
+                                    render_ui_tree(&header.content, &weave_ctx)
+                                        .map(Message::UiTreeAction),
+                                ]
+                                .spacing(6)
+                                .width(Length::Fill),
+                            )
+                            .padding(8)
+                            .width(Length::Fill)
+                            .style(card_box(dark, false, 8.0)),
+                        );
+                    }
+                }
+                if let Some(col_tree) = scope
+                    .collection_tree
+                    .as_ref()
+                    .filter(|_| scope.active_mode != subverse_core::CollectionMode::List)
+                {
+                    items_col = items_col.push(
+                        render_ui_tree(col_tree, &grid_table_ctx).map(Message::UiTreeAction),
+                    );
+                } else if display_items.is_empty() {
+                    items_col = items_col.push(
+                        text("No items in this scope yet. Send input below to reply here.")
+                            .size(12)
+                            .color(p.text_muted),
+                    );
+                } else {
+                    for item in display_items {
+                        items_col = items_col.push(
+                            render_ui_tree(&item.content, &weave_ctx).map(Message::UiTreeAction),
+                        );
+                    }
+                }
+            } else {
+                for item in display_items {
+                    items_col = items_col.push(
+                        render_ui_tree(&item.content, &weave_ctx).map(Message::UiTreeAction),
+                    );
+                }
             }
             scrollable(
                 container(items_col)
@@ -601,6 +745,10 @@ impl SubverseDesktop {
         let mut weave_inner = column![weave_header, horizontal_rule(1)]
             .spacing(8)
             .height(Length::Fill);
+
+        if let Some(sb) = scope_bar {
+            weave_inner = weave_inner.push(sb);
+        }
 
         if let Some(drag_pill) = active_drag_pill {
             if allow_local_write {
