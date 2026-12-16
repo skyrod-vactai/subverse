@@ -776,6 +776,7 @@ Weaves and `SchemaStream`s can package domain `NodeType` contracts, `kcats` word
   - Counterparty module chips render with a distinct warm amber/gold accent (`is_peer_word = true`).
   - Empty non-workspace weaves display clickable **First Action** cards for top boosted 0-arity actions.
   - Clicking a word chip (`ChipWordClicked` on Desktop, chip tap on Android) executes immediately when the editor is empty and inserts into the draft when the editor already contains text.
+  - **Android Personal Workspace**: Moves REPL guidance and starter expressions (`node`, `schemas graph-query`, `photos trusted graph-query`, `contacts trusted graph-query`, `identity graph-query`, `peers`, QR introduction) behind the top-bar **`?`** button (`WorkspaceHelpDialog`), dedicating the full screen to the Object Browser (`UiTreeView`), compact Stack strip, expandable module-filtered Word Suggest palette with long-press `[spec]` inspector and live prefix/alias completions, `[ ]` / `" "` / `🔳` quick-insert pills, and multi-line REPL input box.
 
 ### Example: Publishing a Public Counterparty `KcatsModule`
 ```kcats

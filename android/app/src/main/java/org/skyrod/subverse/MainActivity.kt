@@ -135,6 +135,8 @@ import org.skyrod.subverse.ffi.UiTree
 import org.skyrod.subverse.ffi.WeaveItem
 import org.skyrod.subverse.ffi.WeavePersonaStatus
 import org.skyrod.subverse.ffi.WeaveSummary
+import org.skyrod.subverse.ffi.WordCompletion
+import org.skyrod.subverse.ffi.WordModuleCount
 import org.skyrod.subverse.ui.DocumentReaderDialog
 import org.skyrod.subverse.ui.CopyIdChip
 import org.skyrod.subverse.ui.GettingStartedScreen
@@ -147,6 +149,7 @@ import org.skyrod.subverse.ui.MarkdownDocComposerDialog
 import org.skyrod.subverse.ui.OnlineIntroConfirmDialog
 import org.skyrod.subverse.ui.PersonaBadgeButton
 import org.skyrod.subverse.ui.PersonaProfileSheet
+import org.skyrod.subverse.ui.PersonalWorkspaceBody
 import org.skyrod.subverse.ui.ProfileSheetMode
 import org.skyrod.subverse.ui.QrIntroduceSheet
 import org.skyrod.subverse.ui.ReceptionBarsButton
@@ -157,8 +160,11 @@ import org.skyrod.subverse.ui.UiRenderCallbacks
 import org.skyrod.subverse.ui.UiTreeView
 import org.skyrod.subverse.ui.VisualHashBadge
 import org.skyrod.subverse.ui.UpgradeDelegationDialog
+import org.skyrod.subverse.ui.WorkspaceHelpButton
+import org.skyrod.subverse.ui.WorkspaceHelpDialog
 import org.skyrod.subverse.ui.isEmptyListPill
 import org.skyrod.subverse.ui.rememberDecodedBitmap
+import org.skyrod.subverse.ui.scanKcatsDraftPrefix
 import org.skyrod.subverse.ui.stackPillDisplaySummary
 
 class MainActivity : ComponentActivity() {
@@ -270,13 +276,18 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var stackExpanded by remember { mutableStateOf(false) }
     var inspectedTree by remember { mutableStateOf<UiTree?>(null) }
     var suggestedWords by remember { mutableStateOf<List<SuggestedWord>>(emptyList()) }
+    var wordModules by remember { mutableStateOf<List<WordModuleCount>>(emptyList()) }
+    var draftProjectedTypes by remember { mutableStateOf<List<String>>(emptyList()) }
+    var wordCompletions by remember { mutableStateOf<List<WordCompletion>>(emptyList()) }
     var historyEntries by remember { mutableStateOf<List<HistoryEntry>>(emptyList()) }
 
     var isKcatsMode by remember { mutableStateOf(false) }
     var composerText by remember { mutableStateOf("") }
+    var composerCursor by remember { mutableIntStateOf(0) }
     var errorBanner by remember { mutableStateOf<String?>(null) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var showContactInfo by remember { mutableStateOf(false) }
+    var showWorkspaceHelp by remember { mutableStateOf(false) }
     var showNetDialog by remember { mutableStateOf(false) }
     var showPersonaSheet by remember { mutableStateOf(false) }
     var showHistorySheet by remember { mutableStateOf(false) }
@@ -542,16 +553,37 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             val starters = node.starterWeaves()
             val schemas = node.loadedSchemas()
             val wid = activeWeaveId
+            val isWs = wid == "workspace"
+            val hasLocalIn = weaveList.find { it.weaveId == wid }?.hasLocalInput == true
+            val effectiveKcats = isWs || !hasLocalIn || isKcatsMode
             val items = if (wid != null) node.weaveItems(wid) else emptyList()
             val pills = node.stackStrip()
             val safeSlot = selectedSlot.coerceIn(0, (pills.size - 1).coerceAtLeast(0))
-            val tree = if (stackExpanded && pills.isNotEmpty()) {
+            val tree = if ((isWs || stackExpanded) && pills.isNotEmpty()) {
                 node.inspectSlot(safeSlot.toUInt())
             } else {
                 null
             }
-            val words = if (wid != null) {
-                if (isKcatsMode) node.suggestWordsForDraft(wid, composerText).words else node.suggestedWords(wid)
+            val draftBefore = if (effectiveKcats) {
+                composerText.substring(0, composerCursor.coerceIn(0, composerText.length))
+            } else {
+                ""
+            }
+            val wordRes = if (wid != null) {
+                node.suggestWordsForDraft(wid, draftBefore)
+            } else {
+                null
+            }
+            val words = wordRes?.words ?: emptyList()
+            val modules = wordRes?.modules ?: emptyList()
+            val projected = if (effectiveKcats) wordRes?.draftProjectedTypes ?: emptyList() else emptyList()
+            val comps = if (wid != null && effectiveKcats) {
+                val scan = scanKcatsDraftPrefix(draftBefore)
+                if (!scan.inString && !scan.inComment && scan.trailingPrefix.isNotEmpty()) {
+                    node.completeKcatsToken(wid, scan.trailingPrefix, draftBefore)
+                } else {
+                    emptyList()
+                }
             } else {
                 emptyList()
             }
@@ -589,7 +621,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             } else {
                 emptyMap()
             }
-            RefreshSnapshot(weaveList, starters, schemas, items, pills, safeSlot, tree, words, hist, addr, mesh, onb, pubId, qrSt, pairSt, delInfo, prov, openDoc, openRel, pending, trusted, personaList, curPersona, curWeavePersona, allWeavePersonas)
+            RefreshSnapshot(weaveList, starters, schemas, items, pills, safeSlot, tree, words, modules, projected, comps, hist, addr, mesh, onb, pubId, qrSt, pairSt, delInfo, prov, openDoc, openRel, pending, trusted, personaList, curPersona, curWeavePersona, allWeavePersonas)
         }
         weaves = snapshot.weaves
         starterWeaves = snapshot.starterWeaves
@@ -599,6 +631,9 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         selectedSlot = snapshot.safeSlot
         inspectedTree = snapshot.tree
         suggestedWords = snapshot.words
+        wordModules = snapshot.wordModules
+        draftProjectedTypes = snapshot.draftProjectedTypes
+        wordCompletions = snapshot.wordCompletions
         historyEntries = snapshot.history
         shippingAddress = snapshot.shippingAddress
         peerMesh = snapshot.peerMesh
@@ -625,12 +660,30 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         weavePersonaStatuses = snapshot.weavePersonaStatuses
     }
 
-    LaunchedEffect(activeWeaveId, isKcatsMode, composerText) {
+    LaunchedEffect(activeWeaveId, isKcatsMode, composerText, composerCursor, weaves) {
         val wid = activeWeaveId
-        if (wid != null && isKcatsMode) {
-            suggestedWords = withContext(Dispatchers.IO) {
-                node.suggestWordsForDraft(wid, composerText).words
+        val isWs = wid == "workspace"
+        val hasLocalIn = weaves.find { it.weaveId == wid }?.hasLocalInput == true
+        val effectiveKcats = isWs || !hasLocalIn || isKcatsMode
+        if (wid != null && effectiveKcats) {
+            val draftBefore = composerText.substring(0, composerCursor.coerceIn(0, composerText.length))
+            val (res, comps) = withContext(Dispatchers.IO) {
+                val wordRes = node.suggestWordsForDraft(wid, draftBefore)
+                val scan = scanKcatsDraftPrefix(draftBefore)
+                val completions = if (!scan.inString && !scan.inComment && scan.trailingPrefix.isNotEmpty()) {
+                    node.completeKcatsToken(wid, scan.trailingPrefix, draftBefore)
+                } else {
+                    emptyList()
+                }
+                wordRes to completions
             }
+            suggestedWords = res.words
+            wordModules = res.modules
+            draftProjectedTypes = res.draftProjectedTypes
+            wordCompletions = comps
+        } else {
+            wordCompletions = emptyList()
+            draftProjectedTypes = emptyList()
         }
     }
 
@@ -809,7 +862,13 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         onTapHandle = { h ->
             scope.launch(Dispatchers.IO) {
                 node.tapItemHandle(h)
-                withContext(Dispatchers.Main) { refreshTick++ }
+                withContext(Dispatchers.Main) {
+                    selectedSlot = 0
+                    if (activeWeaveId != "workspace") {
+                        stackExpanded = true
+                    }
+                    refreshTick++
+                }
             }
         },
         onPayInvoice = { invId ->
@@ -1004,9 +1063,95 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         val hasLocalInput = currentSummary?.hasLocalInput == true
 
         BackHandler {
+            showWorkspaceHelp = false
             draggingPill = null
             dragRootOffset = null
             activeWeaveId = null
+        }
+
+        val dropStackSlot: (Int) -> Unit = { idx ->
+            scope.launch(Dispatchers.IO) {
+                node.dropSlot(idx.toUInt())
+                withContext(Dispatchers.Main) { refreshTick++ }
+            }
+        }
+        val reorderStackSlots: (Int, Int) -> Unit = { from, to ->
+            scope.launch(Dispatchers.IO) {
+                node.reorderStack(from.toUInt(), to.toUInt())
+                withContext(Dispatchers.Main) {
+                    selectedSlot = to.coerceAtLeast(0)
+                    refreshTick++
+                }
+            }
+        }
+        val putSlotIntoContainerAction: (Int, Int) -> Unit = { valIdx, contIdx ->
+            scope.launch(Dispatchers.IO) {
+                val out = node.putInto(valIdx.toUInt(), contIdx.toUInt())
+                withContext(Dispatchers.Main) {
+                    errorBanner = if (out.ok) null else out.errorMessage
+                    refreshTick++
+                }
+            }
+        }
+        val runKcatsWord: (String) -> Unit = { w ->
+            scope.launch(Dispatchers.IO) {
+                val outcome = node.evalKcats(cidNonNull, w)
+                withContext(Dispatchers.Main) {
+                    errorBanner = if (outcome.ok) null else outcome.errorMessage
+                    if (outcome.ok) {
+                        selectedSlot = 0
+                    }
+                    if (!isWorkspace && w in setOf("node", "peers", "launch", "stream", "weave")) {
+                        stackExpanded = true
+                        selectedSlot = 0
+                    }
+                    refreshTick++
+                }
+            }
+        }
+        val submitComposerInput: () -> Unit = {
+            val text = composerText.trim()
+            if (text.isNotEmpty()) {
+                composerText = ""
+                composerCursor = 0
+                scope.launch(Dispatchers.IO) {
+                    if (isWorkspace || !hasLocalInput || isKcatsMode) {
+                        val outcome = node.evalKcats(cidNonNull, text)
+                        withContext(Dispatchers.Main) {
+                            errorBanner = if (outcome.ok) null else outcome.errorMessage
+                            if (outcome.ok) {
+                                selectedSlot = 0
+                            }
+                            refreshTick++
+                        }
+                    } else {
+                        node.sendToWeave(cidNonNull, text)
+                        withContext(Dispatchers.Main) {
+                            errorBanner = null
+                            refreshTick++
+                        }
+                    }
+                }
+            }
+        }
+        val stopVoiceRecordingToStack: () -> Unit = {
+            scope.launch(Dispatchers.IO) {
+                val (sr, pcm) = voiceRecorder.stop()
+                val outcome = node.ingestVoiceNotePcm("Voice Note", sr.toUInt(), pcm)
+                withContext(Dispatchers.Main) {
+                    if (outcome.ok) {
+                        errorBanner = null
+                        statusBanner = "Saved Voice Note onto Stack (ToS)"
+                        if (!isWorkspace) {
+                            stackExpanded = true
+                        }
+                        selectedSlot = 0
+                        refreshTick++
+                    } else {
+                        errorBanner = outcome.errorMessage
+                    }
+                }
+            }
         }
 
         Box(modifier = Modifier.fillMaxSize()) {
@@ -1028,7 +1173,12 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
-                                IconButton(onClick = { activeWeaveId = null }) {
+                                IconButton(
+                                    onClick = {
+                                        showWorkspaceHelp = false
+                                        activeWeaveId = null
+                                    }
+                                ) {
                                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Weaves")
                                 }
                                 val peerRoot = currentSummary?.peerRootAddress?.takeIf { it.isNotBlank() }
@@ -1044,7 +1194,13 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(10.dp))
-                                        .clickable { showContactInfo = !showContactInfo }
+                                        .clickable {
+                                            if (isWorkspace) {
+                                                showWorkspaceHelp = true
+                                            } else {
+                                                showContactInfo = !showContactInfo
+                                            }
+                                        }
                                         .padding(horizontal = 6.dp, vertical = 4.dp)
                                 ) {
                                     if (peerRoot == null) {
@@ -1076,6 +1232,10 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
+                                if (isWorkspace) {
+                                    WorkspaceHelpButton(onClick = { showWorkspaceHelp = true })
+                                }
+
                                 if (!isWorkspace && hasLocalInput) {
                                     IconButton(
                                         onClick = {
@@ -1651,20 +1811,112 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     }
                 },
                 bottomBar = {
-                    StackWorkbenchDock(
+                    if (!isWorkspace) {
+                        StackWorkbenchDock(
+                            pills = stackPills,
+                            selectedSlot = selectedSlot,
+                            expanded = stackExpanded,
+                            inspectedTree = inspectedTree,
+                            suggestedWords = suggestedWords,
+                            completions = if (!hasLocalInput || isKcatsMode) wordCompletions else emptyList(),
+                            isWorkspace = false,
+                            hasLocalInput = hasLocalInput,
+                            isKcatsMode = isKcatsMode,
+                            composerText = composerText,
+                            composerCursor = composerCursor,
+                            weaveTitle = currentSummary?.title ?: "",
+                            isRecording = isRecording,
+                            recordingElapsedMs = recordingElapsedMs,
+                            recordingBars = recordingBars,
+                            uiCallbacks = uiCallbacks,
+                            onDockTopYChanged = { y -> dockTopRootY = y },
+                            onPillDragUpdate = { pill, rootPos ->
+                                draggingPill = pill
+                                dragRootOffset = rootPos
+                            },
+                            onPillDropAtRoot = { slotIdx, rootPos ->
+                                if (hasLocalInput && rootPos.y < dockTopRootY) {
+                                    scope.launch(Dispatchers.IO) {
+                                        val outcome = node.sendStackSlotToWeave(slotIdx.toUInt(), cidNonNull)
+                                        withContext(Dispatchers.Main) {
+                                            errorBanner = if (outcome.ok) null else outcome.errorMessage
+                                            refreshTick++
+                                        }
+                                    }
+                                }
+                            },
+                            onSendSlotToWeave = { slotIdx ->
+                                if (hasLocalInput) {
+                                    scope.launch(Dispatchers.IO) {
+                                        val outcome = node.sendStackSlotToWeave(slotIdx.toUInt(), cidNonNull)
+                                        withContext(Dispatchers.Main) {
+                                            errorBanner = if (outcome.ok) null else outcome.errorMessage
+                                            refreshTick++
+                                        }
+                                    }
+                                }
+                            },
+                            onToggleExpand = { stackExpanded = !stackExpanded },
+                            onSelectSlot = { idx ->
+                                if (stackExpanded && selectedSlot == idx) {
+                                    stackExpanded = false
+                                } else {
+                                    selectedSlot = idx
+                                    stackExpanded = true
+                                }
+                            },
+                            onDropSlot = dropStackSlot,
+                            onReorderStack = reorderStackSlots,
+                            onPutIntoContainer = putSlotIntoContainerAction,
+                            onOpenHistory = { showHistorySheet = true },
+                            onRunWord = runKcatsWord,
+                            onToggleInputMode = {
+                                if (hasLocalInput) {
+                                    isKcatsMode = !isKcatsMode
+                                }
+                            },
+                            onComposerChange = {
+                                composerText = it
+                                composerCursor = it.length
+                            },
+                            onComposerStateChange = { text, cursor ->
+                                composerText = text
+                                composerCursor = cursor
+                            },
+                            onSubmitInput = submitComposerInput,
+                            onStartVoiceRecording = { requestOrStartVoiceRecording() },
+                            onStopVoiceRecording = stopVoiceRecordingToStack,
+                            onCancelVoiceRecording = {
+                                voiceRecorder.cancel()
+                                statusBanner = "Canceled voice recording"
+                            },
+                            onOpenDocComposer = { showDocComposer = true },
+                            onPickImage = { imagePickerLauncher.launch("image/*") },
+                            onAttachFile = { filePickerLauncher.launch(arrayOf("*/*")) }
+                        )
+                    }
+                }
+            ) { innerPadding ->
+                if (isWorkspace) {
+                    PersonalWorkspaceBody(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding),
                         pills = stackPills,
                         selectedSlot = selectedSlot,
-                        expanded = stackExpanded,
                         inspectedTree = inspectedTree,
                         suggestedWords = suggestedWords,
-                        isWorkspace = isWorkspace,
-                        hasLocalInput = hasLocalInput,
-                        isKcatsMode = isKcatsMode,
+                        wordModules = wordModules,
+                        draftProjectedTypes = draftProjectedTypes,
+                        completions = wordCompletions,
                         composerText = composerText,
-                        weaveTitle = currentSummary?.title ?: "",
+                        composerCursor = composerCursor,
                         isRecording = isRecording,
                         recordingElapsedMs = recordingElapsedMs,
                         recordingBars = recordingBars,
+                        draggingPill = draggingPill,
+                        dragRootOffset = dragRootOffset,
+                        dockTopRootY = dockTopRootY,
                         uiCallbacks = uiCallbacks,
                         onDockTopYChanged = { y -> dockTopRootY = y },
                         onPillDragUpdate = { pill, rootPos ->
@@ -1672,116 +1924,28 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             dragRootOffset = rootPos
                         },
                         onPillDropAtRoot = { slotIdx, rootPos ->
-                            if (!isWorkspace && hasLocalInput && rootPos.y < dockTopRootY) {
-                                scope.launch(Dispatchers.IO) {
-                                    val outcome = node.sendStackSlotToWeave(slotIdx.toUInt(), cidNonNull)
-                                    withContext(Dispatchers.Main) {
-                                        errorBanner = if (outcome.ok) null else outcome.errorMessage
-                                        refreshTick++
-                                    }
-                                }
+                            val targetPill = stackPills.getOrNull(selectedSlot)
+                            if (rootPos.y < dockTopRootY &&
+                                slotIdx != selectedSlot &&
+                                targetPill?.isContainer == true
+                            ) {
+                                putSlotIntoContainerAction(slotIdx, selectedSlot)
                             }
                         },
-                        onSendSlotToWeave = { slotIdx ->
-                            if (!isWorkspace && hasLocalInput) {
-                                scope.launch(Dispatchers.IO) {
-                                    val outcome = node.sendStackSlotToWeave(slotIdx.toUInt(), cidNonNull)
-                                    withContext(Dispatchers.Main) {
-                                        errorBanner = if (outcome.ok) null else outcome.errorMessage
-                                        refreshTick++
-                                    }
-                                }
-                            }
-                        },
-                        onToggleExpand = { stackExpanded = !stackExpanded },
-                        onSelectSlot = { idx ->
-                            if (stackExpanded && selectedSlot == idx) {
-                                stackExpanded = false
-                            } else {
-                                selectedSlot = idx
-                                stackExpanded = true
-                            }
-                        },
-                        onDropSlot = { idx ->
-                            scope.launch(Dispatchers.IO) {
-                                node.dropSlot(idx.toUInt())
-                                withContext(Dispatchers.Main) { refreshTick++ }
-                            }
-                        },
-                        onReorderStack = { from, to ->
-                            scope.launch(Dispatchers.IO) {
-                                node.reorderStack(from.toUInt(), to.toUInt())
-                                withContext(Dispatchers.Main) {
-                                    selectedSlot = to.coerceAtLeast(0)
-                                    refreshTick++
-                                }
-                            }
-                        },
-                        onPutIntoContainer = { valIdx, contIdx ->
-                            scope.launch(Dispatchers.IO) {
-                                node.putInto(valIdx.toUInt(), contIdx.toUInt())
-                                withContext(Dispatchers.Main) { refreshTick++ }
-                            }
-                        },
+                        onSelectSlot = { idx -> selectedSlot = idx },
+                        onDropSlot = dropStackSlot,
+                        onReorderStack = reorderStackSlots,
+                        onPutIntoContainer = putSlotIntoContainerAction,
                         onOpenHistory = { showHistorySheet = true },
-                        onRunWord = { w ->
-                            scope.launch(Dispatchers.IO) {
-                                val outcome = node.evalKcats(cidNonNull, w)
-                                withContext(Dispatchers.Main) {
-                                    errorBanner = if (outcome.ok) null else outcome.errorMessage
-                                    if (w in setOf("node", "peers", "launch", "stream", "weave")) {
-                                        stackExpanded = true
-                                        selectedSlot = 0
-                                    }
-                                    refreshTick++
-                                }
-                            }
+                        onOpenHelp = { showWorkspaceHelp = true },
+                        onRunWord = runKcatsWord,
+                        onComposerStateChange = { text, cursor ->
+                            composerText = text
+                            composerCursor = cursor
                         },
-                        onToggleInputMode = {
-                            if (!isWorkspace && hasLocalInput) {
-                                isKcatsMode = !isKcatsMode
-                            }
-                        },
-                        onComposerChange = { composerText = it },
-                        onSubmitInput = {
-                            val text = composerText.trim()
-                            if (text.isNotEmpty()) {
-                                composerText = ""
-                                scope.launch(Dispatchers.IO) {
-                                    if (isWorkspace || !hasLocalInput || isKcatsMode) {
-                                        val outcome = node.evalKcats(cidNonNull, text)
-                                        withContext(Dispatchers.Main) {
-                                            errorBanner = if (outcome.ok) null else outcome.errorMessage
-                                            refreshTick++
-                                        }
-                                    } else {
-                                        node.sendToWeave(cidNonNull, text)
-                                        withContext(Dispatchers.Main) {
-                                            errorBanner = null
-                                            refreshTick++
-                                        }
-                                    }
-                                }
-                            }
-                        },
+                        onSubmitInput = submitComposerInput,
                         onStartVoiceRecording = { requestOrStartVoiceRecording() },
-                        onStopVoiceRecording = {
-                            scope.launch(Dispatchers.IO) {
-                                val (sr, pcm) = voiceRecorder.stop()
-                                val outcome = node.ingestVoiceNotePcm("Voice Note", sr.toUInt(), pcm)
-                                withContext(Dispatchers.Main) {
-                                    if (outcome.ok) {
-                                        errorBanner = null
-                                        statusBanner = "Saved Voice Note onto Stack (ToS)"
-                                        stackExpanded = true
-                                        selectedSlot = 0
-                                        refreshTick++
-                                    } else {
-                                        errorBanner = outcome.errorMessage
-                                    }
-                                }
-                            }
-                        },
+                        onStopVoiceRecording = stopVoiceRecordingToStack,
                         onCancelVoiceRecording = {
                             voiceRecorder.cancel()
                             statusBanner = "Canceled voice recording"
@@ -1790,165 +1954,164 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         onPickImage = { imagePickerLauncher.launch("image/*") },
                         onAttachFile = { filePickerLauncher.launch(arrayOf("*/*")) }
                     )
-                }
-            ) { innerPadding ->
-                val hoveringWeave = !isWorkspace &&
-                    hasLocalInput &&
-                    draggingPill != null &&
-                    dragRootOffset != null &&
-                    dragRootOffset!!.y < dockTopRootY
+                } else {
+                    val hoveringWeave = hasLocalInput &&
+                        draggingPill != null &&
+                        dragRootOffset != null &&
+                        dragRootOffset!!.y < dockTopRootY
 
-                val dropBorderColor = when {
-                    !hoveringWeave -> null
-                    draggingPill?.canSendToWeave == true -> MaterialTheme.colorScheme.primary
-                    else -> MaterialTheme.colorScheme.error
-                }
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                        .background(MaterialTheme.colorScheme.background)
-                        .then(
-                            if (dropBorderColor != null) {
-                                Modifier.border(
-                                    width = 2.5.dp,
-                                    color = dropBorderColor,
-                                    shape = RoundedCornerShape(12.dp)
-                                )
-                            } else {
-                                Modifier
-                            }
-                        )
-                ) {
-                    val dark = isSystemInDarkTheme()
-                    val peerAccent = if (dark) Color(0xFFF59E0B) else Color(0xFFB45309)
-                    val starterActions = if (!isWorkspace && weaveItems.isEmpty()) {
-                        suggestedWords.filter {
-                            it.specSummary.startsWith("( 🔳 --") &&
-                                (it.isPeerWord || it.score >= 50) &&
-                                it.word != "🔳"
-                        }.take(4)
-                    } else {
-                        emptyList()
+                    val dropBorderColor = when {
+                        !hoveringWeave -> null
+                        draggingPill?.canSendToWeave == true -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.error
                     }
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding)
+                            .background(MaterialTheme.colorScheme.background)
+                            .then(
+                                if (dropBorderColor != null) {
+                                    Modifier.border(
+                                        width = 2.5.dp,
+                                        color = dropBorderColor,
+                                        shape = RoundedCornerShape(12.dp)
+                                    )
+                                } else {
+                                    Modifier
+                                }
+                            )
                     ) {
-                        if (starterActions.isNotEmpty()) {
-                            item(key = "quick_actions_header") {
-                                Text(
-                                    text = "Quick actions in this weave:",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            items(starterActions, key = { "starter_${it.word}" }) { action ->
-                                Surface(
-                                    onClick = {
-                                        scope.launch(Dispatchers.IO) {
-                                            val outcome = node.evalKcats(cidNonNull, action.word)
-                                            withContext(Dispatchers.Main) {
-                                                errorBanner = if (outcome.ok) null else outcome.errorMessage
-                                                stackExpanded = true
-                                                selectedSlot = 0
-                                                refreshTick++
+                        val dark = isSystemInDarkTheme()
+                        val peerAccent = if (dark) Color(0xFFF59E0B) else Color(0xFFB45309)
+                        val starterActions = if (weaveItems.isEmpty()) {
+                            suggestedWords.filter {
+                                it.specSummary.startsWith("( 🔳 --") &&
+                                    (it.isPeerWord || it.score >= 50) &&
+                                    it.word != "🔳"
+                            }.take(4)
+                        } else {
+                            emptyList()
+                        }
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            if (starterActions.isNotEmpty()) {
+                                item(key = "quick_actions_header") {
+                                    Text(
+                                        text = "Quick actions in this weave:",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                items(starterActions, key = { "starter_${it.word}" }) { action ->
+                                    Surface(
+                                        onClick = {
+                                            scope.launch(Dispatchers.IO) {
+                                                val outcome = node.evalKcats(cidNonNull, action.word)
+                                                withContext(Dispatchers.Main) {
+                                                    errorBanner = if (outcome.ok) null else outcome.errorMessage
+                                                    stackExpanded = true
+                                                    selectedSlot = 0
+                                                    refreshTick++
+                                                }
                                             }
-                                        }
-                                    },
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = if (action.isPeerWord) {
-                                        peerAccent.copy(alpha = 0.14f)
-                                    } else {
-                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-                                    },
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (action.isPeerWord) {
-                                            peerAccent
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = if (action.isPeerWord) {
+                                            peerAccent.copy(alpha = 0.14f)
                                         } else {
-                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
-                                        }
-                                    ),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                        },
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (action.isPeerWord) {
+                                                peerAccent
+                                            } else {
+                                                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                                            }
+                                        ),
+                                        modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
-                                            Text(
-                                                text = action.label,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (action.isPeerWord) peerAccent else MaterialTheme.colorScheme.primary,
-                                                style = MaterialTheme.typography.titleSmall
-                                            )
-                                            Text(
-                                                text = "[${action.module}]",
-                                                fontFamily = FontFamily.Monospace,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = if (action.isPeerWord) peerAccent else MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                        val docLine = action.doc?.trim()?.ifBlank { null }
-                                        if (docLine != null) {
-                                            Text(
-                                                text = docLine,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Text(
+                                                    text = action.label,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (action.isPeerWord) peerAccent else MaterialTheme.colorScheme.primary,
+                                                    style = MaterialTheme.typography.titleSmall
+                                                )
+                                                Text(
+                                                    text = "[${action.module}]",
+                                                    fontFamily = FontFamily.Monospace,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (action.isPeerWord) peerAccent else MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            val docLine = action.doc?.trim()?.ifBlank { null }
+                                            if (docLine != null) {
+                                                Text(
+                                                    text = docLine,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
                                         }
                                     }
                                 }
                             }
+                            items(weaveItems, key = { it.id }) { item ->
+                                UiTreeView(
+                                    tree = item.content,
+                                    callbacks = uiCallbacks,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
                         }
-                        items(weaveItems, key = { it.id }) { item ->
-                            UiTreeView(
-                                tree = item.content,
-                                callbacks = uiCallbacks,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                    }
 
-                    if (hoveringWeave && draggingPill != null) {
-                        val canSend = draggingPill!!.canSendToWeave
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = if (canSend) {
-                                MaterialTheme.colorScheme.primaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.errorContainer
-                            },
-                            contentColor = if (canSend) {
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onErrorContainer
-                            },
-                            shadowElevation = 4.dp,
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(14.dp)
-                        ) {
-                            Text(
-                                text = if (canSend) {
-                                    "Release to send ${stackPillDisplaySummary(draggingPill!!)} to ${currentSummary?.title ?: cidNonNull}"
+                        if (hoveringWeave && draggingPill != null) {
+                            val canSend = draggingPill!!.canSendToWeave
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (canSend) {
+                                    MaterialTheme.colorScheme.primaryContainer
                                 } else {
-                                    "Local pipe (${stackPillDisplaySummary(draggingPill!!)}) cannot be sent to weave"
+                                    MaterialTheme.colorScheme.errorContainer
                                 },
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                            )
+                                contentColor = if (canSend) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onErrorContainer
+                                },
+                                shadowElevation = 4.dp,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(14.dp)
+                            ) {
+                                Text(
+                                    text = if (canSend) {
+                                        "Release to send ${stackPillDisplaySummary(draggingPill!!)} to ${currentSummary?.title ?: cidNonNull}"
+                                    } else {
+                                        "Local pipe (${stackPillDisplaySummary(draggingPill!!)}) cannot be sent to weave"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -2817,6 +2980,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         .clickable {
                                             isKcatsMode = true
                                             composerText = h.kcatsSource
+                                            composerCursor = h.kcatsSource.length
                                             showHistorySheet = false
                                         }
                                 ) {
@@ -2858,7 +3022,9 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         .fillMaxWidth()
                                         .clickable {
                                             isKcatsMode = true
-                                            composerText = "\"${s.name}\" schema"
+                                            val snippet = "\"${s.name}\" schema"
+                                            composerText = snippet
+                                            composerCursor = snippet.length
                                             showHistorySheet = false
                                         }
                                 ) {
@@ -2889,6 +3055,37 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 }
             }
         }
+    }
+
+    if (showWorkspaceHelp && activeWeaveId == "workspace") {
+        val wsSummary = weaves.find { it.weaveId == "workspace" }
+        WorkspaceHelpDialog(
+            schemaCount = loadedSchemas.size,
+            provenanceText = wsSummary?.provenance.orEmpty(),
+            onDismiss = { showWorkspaceHelp = false },
+            onRunExpression = { expr ->
+                showWorkspaceHelp = false
+                scope.launch(Dispatchers.IO) {
+                    val outcome = node.evalKcats("workspace", expr)
+                    withContext(Dispatchers.Main) {
+                        errorBanner = if (outcome.ok) null else outcome.errorMessage
+                        if (outcome.ok) {
+                            selectedSlot = 0
+                        }
+                        refreshTick++
+                    }
+                }
+            },
+            onLoadExpression = { expr ->
+                composerText = expr
+                composerCursor = expr.length
+                showWorkspaceHelp = false
+            },
+            onOpenQrIntro = {
+                showWorkspaceHelp = false
+                showQrIntroSheet = true
+            }
+        )
     }
 
     inspectedProgram?.let { (progTitle, progSource) ->
@@ -3005,6 +3202,9 @@ private data class RefreshSnapshot(
     val safeSlot: Int,
     val tree: UiTree?,
     val words: List<SuggestedWord>,
+    val wordModules: List<WordModuleCount>,
+    val draftProjectedTypes: List<String>,
+    val wordCompletions: List<WordCompletion>,
     val history: List<HistoryEntry>,
     val shippingAddress: String,
     val peerMesh: PeerMeshStatus,

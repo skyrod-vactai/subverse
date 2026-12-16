@@ -85,7 +85,7 @@ Root package: `android/app/src/main/java/org/skyrod/subverse/`
 | `SubverseNotifications.kt` | Android notification channels & delivery |
 | `audio/AndroidAudioController.kt` | Android audio record/play |
 | `ui/UiNodeRenderer.kt` | Renders `UiNode` trees in Jetpack Compose |
-| `ui/WorkbenchComponents.kt` | Compose kcats workbench, stack pills, completions |
+| `ui/WorkbenchComponents.kt` | Personal Workspace full-height Object Browser, `?` REPL help dialog, module-filtered word palette, stack pills, and live token/alias completions |
 | `ui/RichViewerComponents.kt` | Rich media / document / file attachment viewers |
 | `ui/OnboardingAndIntroSheets.kt` | Onboarding, QR pairing, and brokered-intro sheets |
 | `ui/PersonaProfileSheet.kt` | Compose sheet for creating named personas & editing public profiles |
