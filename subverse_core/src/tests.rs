@@ -10724,3 +10724,63 @@ END:VCARD\r\n";
             ok
         }));
     }
+
+    #[test]
+    fn test_weaves_wait_wakes_immediately_on_weave_update_and_times_out_cleanly() {
+        let node = boot_ide_test_node("weaves_wait");
+        let jr = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [weaves room] 🔍 "wait_room" ask 📤 •🗑️"#.to_string(),
+        );
+        assert!(jr.ok, "room creation failed: {:?}", jr.error_message);
+        node.drop_slot(0);
+        let wid = node
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id.starts_with("room:") || w.title.contains("wait_room"))
+            .expect("room weave")
+            .weave_id;
+
+        let read_wait_seq_changed = |expr: String| -> (i64, bool) {
+            let r = node.eval_kcats("workspace".to_string(), expr);
+            assert!(r.ok, "weaves/wait failed: {:?}", r.error_message);
+            let item = node.inner.lock().unwrap().env.stack.front().unwrap().clone();
+            node.drop_slot(0);
+            let entries = extract_assoc_entries(&item).unwrap();
+            let seq = entries.get("seq").and_then(mapper::item_as_i64).unwrap();
+            let ch = entries.get("changed?").is_some_and(axiom::is_truthy);
+            (seq, ch)
+        };
+
+        // 1. Immediate poll with timeout_ms=0 returns current sequence without blocking
+        let (s0, ch0) = read_wait_seq_changed(
+            "[[timeout_ms 0]] association node [weaves wait] 🔍 🔀 ask 📤 •🗑️".to_string(),
+        );
+        assert!(s0 >= 1 && !ch0);
+
+        // 2. Short wait at current sequence times out cleanly with changed? = false
+        let (s1, ch1) = read_wait_seq_changed(format!(
+            "[[since {s0}] [timeout_ms 40]] association node [weaves wait] 🔍 🔀 ask 📤 •🗑️"
+        ));
+        assert_eq!(s1, s0);
+        assert!(!ch1);
+
+        // 3. Pushing an item into the room weave wakes `weaves/wait` immediately
+        let n_clone = Arc::clone(&node);
+        let wid_clone = wid.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            n_clone.send_to_weave(wid_clone, "wake up".to_string());
+        });
+        let started = std::time::Instant::now();
+        let (s2, ch2) = read_wait_seq_changed(format!(
+            "[[since {s0}] [timeout_ms 5000]] association node [weaves wait] 🔍 🔀 ask 📤 •🗑️"
+        ));
+        assert!(ch2, "expected weaves/wait to wake with changed?=true");
+        assert!(s2 > s0, "expected incremented weave sequence");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1500),
+            "expected prompt wake, took {:?}",
+            started.elapsed()
+        );
+    }

@@ -810,7 +810,7 @@ Weaves stay contact/source-oriented on the left sidebar while organizing arbitra
 - **`List | Grid | Table` projection modes**: Switch per-scope view mode from the weave header bar. **`Table`** mode unwraps `Message`-wrapped associations into structured comparison columns with per-row **`Open ›`**, **`⑂ Branch`**, and **`+`** (push onto stack) actions.
 - **Headless / `kcats` scope parity**:
   - From any weave REPL/workbench: `<card_or_id> focus`, `unfocus`, `scope`, `"table" scope-mode`, and `<scope_card_or_id> <msg_or_assoc> in-scope send`.
-  - From the global workspace or `subverse -i` IPC: `"Antigravity" weave-scope`, `[[weave "Antigravity"] [focus "ws_subverse"] [mode "table"]] association weave-focus` (`node [weaves scope]` / `node [weaves focus]`), `[[weave "Antigravity"] [focus "ws_subverse"]] association node [weaves items] 🔍 🔀 ask liberator collect 🔀 🗑️`, and `<scope> children trusted graph-query`.
+  - From the global workspace or `subverse -i` IPC: `"Antigravity" weave-scope`, `[[weave "Antigravity"] [focus "ws_subverse"] [mode "table"]] association weave-focus` (`node [weaves scope]` / `node [weaves focus]`), `[[since 1] [timeout_ms 15000]] association node [weaves wait] 🔍 🔀 ask 📤 •🗑️` (event-driven wake on `WeaveUpdated`), `[[weave "Antigravity"] [focus "ws_subverse"]] association node [weaves items] 🔍 🔀 ask liberator collect 🔀 🗑️`, and `<scope> children trusted graph-query`.
 - **Live in-place updates (`[replace ✅]` & `Snippet`)**:
   - Items with `[replace ✅]` and `[replace_key "<key>"]` update an existing item in place both live and when hydrating from `subverse.db`.
   - `[type Snippet]` events patch an existing target (`[target "<id>"]`) via `[code "[status] \"thinking\" assign"]`, or remove it via `[op "tombstone"]` (also accepts `"delete"`).
@@ -836,7 +836,7 @@ Talk to local Antigravity SDK workspace agents directly from Desktop or Android 
 
 ### 1. Prerequisites & Running the Daemon
 
-1. Build the headless Subverse binary:
+1. Build the headless Subverse binary (debug build is used by default; if you also build `--release`, `run_bridge.sh` prefers it automatically when up to date):
    ```bash
    export RUSTUP_HOME="/home/v/.rustup" CARGO_HOME="/home/v/.cargo" PATH="/home/v/.cargo/bin:${PATH}"
    cargo build --manifest-path headless/Cargo.toml

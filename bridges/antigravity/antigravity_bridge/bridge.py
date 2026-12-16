@@ -803,12 +803,37 @@ class AntigravityBridge:
 
     async def run_forever(self, *, poll_interval: float = 0.25, stop_event: asyncio.Event | None = None) -> None:
         ev = stop_event or asyncio.Event()
+        last_seq, _ = await self.client.wait_weave_change(since_seq=None, timeout_ms=0)
+        await self.poll_once()
         while not ev.is_set():
+            if self._active_turn_tasks and not self.pending_approvals:
+                # Leave stdio RPC lock uncontended while an active turn streams chunks
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=poll_interval)
+                except asyncio.TimeoutError:
+                    pass
+                last_seq, _ = await self.client.wait_weave_change(since_seq=None, timeout_ms=0)
+                await self.poll_once()
+                continue
+
+            wait_ms = 1000 if self.pending_approvals else 15000
+            wait_task = asyncio.create_task(
+                self.client.wait_weave_change(since_seq=last_seq, timeout_ms=wait_ms)
+            )
+            stop_task = asyncio.create_task(ev.wait())
+            done, pending = await asyncio.wait(
+                {wait_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for p in pending:
+                p.cancel()
+            if stop_task in done and ev.is_set():
+                try:
+                    await wait_task
+                except BaseException:
+                    pass
+                break
+            last_seq, _ = await wait_task
             await self.poll_once()
-            try:
-                await asyncio.wait_for(ev.wait(), timeout=poll_interval)
-            except asyncio.TimeoutError:
-                pass
 
 
 def _parse_workspace_arg(raw: str) -> tuple[str, str]:

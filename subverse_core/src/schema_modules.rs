@@ -40,6 +40,9 @@ struct CachedSchemaGraph {
     schema_deps: HashMap<String, HashSet<String>>,
     module_scopes: HashMap<Namespace, HashSet<String>>,
     functional_dict: Option<Dictionary>,
+    compiled_trampolines:
+        HashMap<(String, bool), (Namespace, Vec<(kcats::types::Word, DictEntry)>)>,
+    compiled_overlays: HashMap<String, (Namespace, Vec<(kcats::types::Word, DictEntry)>)>,
 }
 
 pub(crate) struct SchemaModuleRegistry {
@@ -81,9 +84,13 @@ impl SchemaModuleRegistry {
         let mut guard = self.cache.lock().unwrap();
         let func_dict = guard.functional_dict.take();
         let scopes = std::mem::take(&mut guard.module_scopes);
+        let trampolines = std::mem::take(&mut guard.compiled_trampolines);
+        let overlays = std::mem::take(&mut guard.compiled_overlays);
         *guard = loaded;
         guard.functional_dict = func_dict;
         guard.module_scopes = scopes;
+        guard.compiled_trampolines = trampolines;
+        guard.compiled_overlays = overlays;
         true
     }
 
@@ -384,6 +391,8 @@ fn load_schema_graph_from_store(
         schema_deps,
         module_scopes: HashMap::new(),
         functional_dict: None,
+        compiled_trampolines: HashMap::new(),
+        compiled_overlays: HashMap::new(),
     }
 }
 
@@ -803,62 +812,83 @@ fn compile_trampolined_module(
     protected_words: &HashSet<String>,
     is_peer: bool,
 ) -> Result<Namespace, String> {
-    let mut d_peer = base_weave_dict.clone();
-    d_peer.type_oracle = Some(registry.clone());
-    let mod_ns = d_peer
-        .register_module_with_axioms(code_src, &[])
-        .map_err(|e| format!("Failed compiling KcatsModule: {e:?}"))?;
+    let cache_key = (code_src.to_string(), is_peer);
+    let cached = registry
+        .cache
+        .lock()
+        .unwrap()
+        .compiled_trampolines
+        .get(&cache_key)
+        .cloned();
+
+    let (mod_ns, installed_entries) = if let Some(hit) = cached {
+        hit
+    } else {
+        let mut d_peer = base_weave_dict.clone();
+        d_peer.type_oracle = Some(registry.clone());
+        let mod_ns = d_peer
+            .register_module_with_axioms(code_src, &[])
+            .map_err(|e| format!("Failed compiling KcatsModule: {e:?}"))?;
+
+        let inner_words: Vec<(kcats::types::Word, DictEntry)> = d_peer
+            .words
+            .iter()
+            .filter(|(w, _)| w.namespace == Some(mod_ns))
+            .map(|(w, e)| (w.clone(), e.clone()))
+            .collect();
+
+        let eval_word: kcats::types::Word = fit!("evaluate-bounded");
+        let spawn_word: kcats::types::Word = fit!("spawn");
+        let lookup_word: kcats::types::Word = fit!("🔍");
+        let restore_word: kcats::types::Word = fit!("restore");
+        let stack_list_item = Item::List(Box::new(List::derive_iter([Item::Word(fit!("stack"))])));
+
+        let mut installed_entries: Vec<(kcats::types::Word, DictEntry)> = Vec::new();
+        for (ns_word, inner_entry) in inner_words {
+            let w_name = ns_word.data.as_str();
+            if w_name.starts_with('_') {
+                continue;
+            }
+            if is_peer && protected_words.contains(w_name) {
+                continue;
+            }
+            let Ok(call_word) = kcats::types::Word::try_derive(w_name) else {
+                continue;
+            };
+            let tramp_list: List = List::derive_iter([
+                Item::Dictionary(Box::new(d_peer.clone())),
+                Item::List(Box::new(List::derive_iter([Item::Word(call_word)]))),
+                Item::Word(spawn_word.clone()),
+                Item::Int(250_000),
+                Item::Word(eval_word.clone()),
+                stack_list_item.clone(),
+                Item::Word(lookup_word.clone()),
+                Item::Word(restore_word.clone()),
+            ]);
+            let chunk = kcats::compile::compile_with_dict(&tramp_list, target_dict);
+            installed_entries.push((
+                ns_word,
+                DictEntry {
+                    examples: inner_entry.examples,
+                    spec: inner_entry.spec,
+                    definition: Executable::Derived(Arc::new(chunk)),
+                    namespace: mod_ns,
+                    doc: inner_entry.doc,
+                    names: inner_entry.names,
+                },
+            ));
+        }
+
+        registry
+            .cache
+            .lock()
+            .unwrap()
+            .compiled_trampolines
+            .insert(cache_key, (mod_ns, installed_entries.clone()));
+        (mod_ns, installed_entries)
+    };
+
     registry.register_module_scope(mod_ns, scope_seeds.clone());
-
-    let inner_words: Vec<(kcats::types::Word, DictEntry)> = d_peer
-        .words
-        .iter()
-        .filter(|(w, _)| w.namespace == Some(mod_ns))
-        .map(|(w, e)| (w.clone(), e.clone()))
-        .collect();
-
-    let eval_word: kcats::types::Word = fit!("evaluate-bounded");
-    let spawn_word: kcats::types::Word = fit!("spawn");
-    let lookup_word: kcats::types::Word = fit!("🔍");
-    let restore_word: kcats::types::Word = fit!("restore");
-    let stack_list_item = Item::List(Box::new(List::derive_iter([Item::Word(fit!("stack"))])));
-
-    let mut installed_entries: Vec<(kcats::types::Word, DictEntry)> = Vec::new();
-    for (ns_word, inner_entry) in inner_words {
-        let w_name = ns_word.data.as_str();
-        if w_name.starts_with('_') {
-            continue;
-        }
-        if is_peer && protected_words.contains(w_name) {
-            continue;
-        }
-        let Ok(call_word) = kcats::types::Word::try_derive(w_name) else {
-            continue;
-        };
-        let tramp_list: List = List::derive_iter([
-            Item::Dictionary(Box::new(d_peer.clone())),
-            Item::List(Box::new(List::derive_iter([Item::Word(call_word)]))),
-            Item::Word(spawn_word.clone()),
-            Item::Int(250_000),
-            Item::Word(eval_word.clone()),
-            stack_list_item.clone(),
-            Item::Word(lookup_word.clone()),
-            Item::Word(restore_word.clone()),
-        ]);
-        let chunk = kcats::compile::compile_with_dict(&tramp_list, target_dict);
-        installed_entries.push((
-            ns_word,
-            DictEntry {
-                examples: inner_entry.examples,
-                spec: inner_entry.spec,
-                definition: Executable::Derived(Arc::new(chunk)),
-                namespace: mod_ns,
-                doc: inner_entry.doc,
-                names: inner_entry.names,
-            },
-        ));
-    }
-
     {
         let words_mut = target_dict.words.mutate();
         for (k, v) in installed_entries {
@@ -867,7 +897,6 @@ fn compile_trampolined_module(
     }
     target_dict.modules.retain(|m| *m != mod_ns);
     target_dict.modules.push(mod_ns);
-    target_dict.rebuild_lingo();
     Ok(mod_ns)
 }
 
@@ -997,10 +1026,53 @@ pub(crate) fn build_weave_overlay_env(
                [doc \"Sets '{title_safe}' active scope view mode (\\\"list\\\", \\\"grid\\\", or \\\"table\\\").\"] \
                [definition [[[weave {wid_lit}] [mode 1️⃣]] 🎒 association node [weaves focus] 🔍 🔀 ask 📤 •🗑️]]]]{writable_send}]"
         );
-        if let Ok(overlay_ns) = env.register_module_with_axioms(&overlay_src, &[]) {
+        let cached_overlay = guard
+            .schema_registry
+            .cache
+            .lock()
+            .unwrap()
+            .compiled_overlays
+            .get(&overlay_src)
+            .cloned();
+        let compiled_overlay = if let Some(hit) = cached_overlay {
+            Some(hit)
+        } else {
+            let mut tmp_dict = env.dictionary.clone();
+            if let Ok(overlay_ns) = tmp_dict.register_module_with_axioms(&overlay_src, &[]) {
+                let entries: Vec<(kcats::types::Word, DictEntry)> = tmp_dict
+                    .words
+                    .iter()
+                    .filter(|(w, _)| w.namespace == Some(overlay_ns))
+                    .map(|(w, e)| (w.clone(), e.clone()))
+                    .collect();
+                guard
+                    .schema_registry
+                    .cache
+                    .lock()
+                    .unwrap()
+                    .compiled_overlays
+                    .insert(overlay_src, (overlay_ns, entries.clone()));
+                Some((overlay_ns, entries))
+            } else {
+                None
+            }
+        };
+        if let Some((overlay_ns, entries)) = compiled_overlay {
+            {
+                let words_mut = env.dictionary.words.mutate();
+                for (k, v) in entries {
+                    words_mut.insert(k, v);
+                }
+            }
+            env.dictionary.modules.retain(|m| *m != overlay_ns);
+            env.dictionary.modules.push(overlay_ns);
             overlay_namespaces.push(overlay_ns);
             local_modules.insert(overlay_ns, "Subverse".to_string());
         }
+    }
+
+    if !overlay_namespaces.is_empty() {
+        env.dictionary.rebuild_lingo();
     }
 
     WeaveOverlayEnv {

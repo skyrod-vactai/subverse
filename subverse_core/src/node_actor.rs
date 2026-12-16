@@ -237,6 +237,7 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
     let weaves_items = spawn_stream_pipe(&weak, &mut aborts, "weaves/items", handle_weaves_items);
     let weaves_scope = spawn_single_pipe(&weak, &mut aborts, "weaves/scope", handle_weaves_scope);
     let weaves_focus = spawn_single_pipe(&weak, &mut aborts, "weaves/focus", handle_weaves_focus);
+    let weaves_wait = spawn_single_pipe(&weak, &mut aborts, "weaves/wait", handle_weaves_wait);
     let weaves_pause = spawn_single_pipe(&weak, &mut aborts, "weaves/pause", handle_weaves_pause);
     let weaves_resume =
         spawn_single_pipe(&weak, &mut aborts, "weaves/resume", handle_weaves_resume);
@@ -275,6 +276,7 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
         ("items", weaves_items),
         ("scope", weaves_scope),
         ("focus", weaves_focus),
+        ("wait", weaves_wait),
         ("pause", weaves_pause),
         ("resume", weaves_resume),
         ("hide", weaves_hide),
@@ -1169,6 +1171,58 @@ async fn handle_weaves_items(node: Arc<SubverseNode>, raw_wid: Item) -> Result<V
         });
     }
     Ok(items_out)
+}
+
+async fn handle_weaves_wait(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let (since_opt, timeout_ms): (Option<u64>, u64) =
+        if matches!(arg, Item::Nothing) || !axiom::is_truthy(&arg) {
+            (None, 15_000)
+        } else if let Item::Int(n) = arg {
+            ((n >= 0).then_some(n as u64), 15_000)
+        } else if let Some(e) = extract_assoc_entries(&arg) {
+            let since = e
+                .get("since")
+                .or_else(|| e.get("since_seq"))
+                .and_then(mapper::item_as_i64)
+                .filter(|&n| n >= 0)
+                .map(|n| n as u64);
+            let tout = e
+                .get("timeout_ms")
+                .or_else(|| e.get("timeout-ms"))
+                .and_then(mapper::item_as_i64)
+                .unwrap_or(15_000)
+                .clamp(0, 120_000) as u64;
+            (since, tout)
+        } else {
+            return Err(
+                "weaves/wait expects 🔳, sequence integer, or [[since ...] [timeout_ms ...]] association."
+                    .to_string(),
+            );
+        };
+
+    let mut rx = node.weave_seq_tx.subscribe();
+    let cur = *rx.borrow_and_update();
+    if since_opt.is_some_and(|s| s != cur) || timeout_ms == 0 {
+        let changed = since_opt.is_some_and(|s| s != cur);
+        return Ok(assoc::Association::derive_iter([
+            (fit!("type"), fit!("WeaveWait")),
+            (fit!("seq"), Item::Int(cur as i64)),
+            (fit!("changed?"), changed.fit()),
+        ])
+        .fit());
+    }
+
+    let (seq_out, changed) =
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), rx.changed()).await {
+            Ok(Ok(())) => (*rx.borrow(), true),
+            _ => (*rx.borrow(), false),
+        };
+    Ok(assoc::Association::derive_iter([
+        (fit!("type"), fit!("WeaveWait")),
+        (fit!("seq"), Item::Int(seq_out as i64)),
+        (fit!("changed?"), changed.fit()),
+    ])
+    .fit())
 }
 
 async fn run_weave_lifecycle_op<F>(node: Arc<SubverseNode>, op: F) -> Result<Item, String>

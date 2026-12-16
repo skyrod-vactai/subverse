@@ -536,6 +536,25 @@ async def test_antigravity_bridge_full_p2p_workflow(tmp_path: Path):
             )
 
         await wait_for(check_turbo_second, timeout=15.0, poll_bridge=bridge)
+
+        # 7. Event-driven `run_forever` wakes cleanly on `wait_weave_change` and stops fast on `stop_event`
+        stop_ev = asyncio.Event()
+        runner_task = asyncio.create_task(bridge.run_forever(stop_event=stop_ev))
+        await asyncio.sleep(0.15)
+        calls_before_ev = len(mock_backend.calls)
+        await user_client.send_weave_assoc(
+            dm_on_user,
+            {
+                "type": "Note",
+                "id": "event_driven_wake_1",
+                "part_of": "convo_sub_1",
+                "text": "Verify event-driven run_forever",
+            },
+        )
+        await wait_for(lambda: len(mock_backend.calls) >= calls_before_ev + 1, timeout=15.0)
+        await bridge.wait_for_active_turns()
+        stop_ev.set()
+        await asyncio.wait_for(runner_task, timeout=3.0)
     finally:
         await bridge.aclose()
         await user_client.close()

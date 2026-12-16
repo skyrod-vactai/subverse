@@ -10,10 +10,27 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .kcats_format import decode_kcats_bytes, kcats_str, to_kcats, unwrap_kcats_assoc
+from .kcats_format import (
+    decode_kcats_bytes,
+    is_kcats_truthy,
+    kcats_str,
+    to_kcats,
+    unwrap_kcats_assoc,
+)
 
 
-DEFAULT_HEADLESS_BIN = Path(__file__).resolve().parents[3] / "headless" / "target" / "debug" / "subverse"
+def _resolve_default_headless_bin() -> Path:
+    target_dir = Path(__file__).resolve().parents[3] / "headless" / "target"
+    rel = target_dir / "release" / "subverse"
+    dbg = target_dir / "debug" / "subverse"
+    if rel.exists() and (not dbg.exists() or rel.stat().st_mtime >= dbg.stat().st_mtime):
+        return rel
+    if dbg.exists():
+        return dbg
+    return rel
+
+
+DEFAULT_HEADLESS_BIN = _resolve_default_headless_bin()
 
 
 class SubverseEvalError(RuntimeError):
@@ -138,11 +155,11 @@ class SubverseHeadlessClient:
                 except Exception:
                     pass
             try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
+                await asyncio.wait_for(proc.wait(), timeout=0.5)
             except asyncio.TimeoutError:
                 proc.terminate()
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
                 except asyncio.TimeoutError:
                     proc.kill()
                     await proc.wait()
@@ -363,3 +380,17 @@ class SubverseHeadlessClient:
     async def graph_query(self, constraints_kcats: str, returns_kcats: str) -> list[dict[str, Any]]:
         res = await self.eval_json(f"{constraints_kcats} {returns_kcats} graph-query")
         return res if isinstance(res, list) else []
+
+    async def wait_weave_change(
+        self, *, since_seq: int | None = None, timeout_ms: int = 15000
+    ) -> tuple[int, bool]:
+        """Blocks on `node [weaves wait]` until weaves change or timeout expires."""
+        spec: dict[str, Any] = {"timeout_ms": timeout_ms}
+        if since_seq is not None:
+            spec["since"] = since_seq
+        res = await self.eval_json(f"node [weaves wait] 🔍 {to_kcats(spec)} ask 📤 •🗑️")
+        if isinstance(res, dict):
+            seq = int(res.get("seq", since_seq or 0))
+            changed = is_kcats_truthy(res.get("changed?"))
+            return seq, changed
+        return (since_seq or 0), False
