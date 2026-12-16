@@ -1,0 +1,73 @@
+[[type KcatsModule]
+ [id "module_antigravity_bridge_v1"]
+ [name "Antigravity"]
+ [code
+  [[_ctrl [[spec [[[string value] [string action]] [association]]]
+           [definition
+            [[[type "AgyControl"] [action 2️⃣] [value 1️⃣] [no_branch? ✅]] 🎒 association]]]]
+   [_req-reply [[spec [[[boolean approved] [association req]] [association]]]
+                [definition
+                 [🔀
+                  👥 [content request_id] 🔍
+                  👥 ☯️ [🗑️ 👥 [request_id] 🔍] 🔳 ⚖️ ▶️
+                  👥 ☯️ [🗑️ 👥 [content id] 🔍] 🔳 ⚖️ ▶️
+                  👥 ☯️ [🗑️ 👥 [id] 🔍] 🔳 ⚖️ ▶️
+                  👥 ☯️ [🗑️ "latest"] 🔳 ⚖️ ▶️
+                  •🗑️
+                  [[type "ToolApprovalResponse"] [request_id 1️⃣] [approved 2️⃣] [no_branch? ✅]] 🎒 association]]]]
+   [model-auto [[spec [🔳 [association]]]
+                [doc "Switch Antigravity model to Auto (adds no-branch tag)."]
+                [definition ["set_model" "auto" _ctrl]]]]
+   [model-pro [[spec [🔳 [association]]]
+               [doc "Switch Antigravity model to Pro (adds no-branch tag)."]
+               [definition ["set_model" "pro" _ctrl]]]]
+   [model-flash [[spec [🔳 [association]]]
+                 [doc "Switch Antigravity model to Flash (adds no-branch tag)."]
+                 [definition ["set_model" "flash" _ctrl]]]]
+   [effort-low [[spec [🔳 [association]]]
+                [doc "Set Antigravity thinking effort to Low (no-branch)."]
+                [definition ["set_effort" "low" _ctrl]]]]
+   [effort-medium [[spec [🔳 [association]]]
+                   [doc "Set Antigravity thinking effort to Medium (no-branch)."]
+                   [definition ["set_effort" "medium" _ctrl]]]]
+   [effort-high [[spec [🔳 [association]]]
+                 [doc "Set Antigravity thinking effort to High (no-branch)."]
+                 [definition ["set_effort" "high" _ctrl]]]]
+   [policy-strict [[spec [🔳 [association]]]
+                   [doc "Set safety policy to Strict: read-only, approve every edit/shell call."]
+                   [definition ["set_policy" "strict" _ctrl]]]]
+   [policy-confirm [[spec [🔳 [association]]]
+                    [doc "Set safety policy to Confirm: edits allowed in workspace, approve shell commands."]
+                    [definition ["set_policy" "confirm" _ctrl]]]]
+   [policy-autonomous [[spec [🔳 [association]]]
+                       [doc "Set safety policy to Autonomous inside configured workspaces."]
+                       [definition ["set_policy" "autonomous" _ctrl]]]]
+   [agy-status [[spec [🔳 [association]]]
+                [doc "Request current Antigravity workspace, model, policy, and staging status."]
+                [definition ["status" "now" _ctrl]]]]
+   [agy-send [[spec [🔳 [association]]]
+              [doc "Flush staged attachments in this scope to Antigravity immediately."]
+              [definition ["flush_staged" "now" _ctrl]]]]
+   [agy-clear-staged [[spec [🔳 [association]]]
+                      [doc "Discard staged attachments waiting in this scope."]
+                      [definition ["clear_staged" "now" _ctrl]]]]
+   [approve-latest [[spec [🔳 [association]]]
+                    [doc "Approve the most recent pending ToolApprovalRequest in this scope."]
+                    [definition [[[type "ToolApprovalResponse"] [request_id "latest"] [approved ✅] [no_branch? ✅]] association]]]]
+   [deny-latest [[spec [🔳 [association]]]
+                 [doc "Deny the most recent pending ToolApprovalRequest in this scope."]
+                 [definition [[[type "ToolApprovalResponse"] [request_id "latest"] [approved 🔳] [no_branch? ✅]] association]]]]
+   [approve [[spec [[[association req]] [association]]]
+             [doc "Approve the selected ToolApprovalRequest (tap + then approve)."]
+             [definition [✅ _req-reply]]]]
+   [deny [[spec [[[association req]] [association]]]
+          [doc "Deny the selected ToolApprovalRequest (tap + then deny)."]
+          [definition [🔳 _req-reply]]]]]]
+ [suggest
+  [[stack] 🔍
+   [[[empty?] [🗑️ [[agy-status 95] [agy-send 90] [policy-confirm 85] [model-pro 82] [model-flash 80] [approve-latest 75] [deny-latest 70]]]]
+    [[first [schema_type] 🔍 ["AgyControl" "ToolApprovalResponse"] 🔀 contains?] [🗑️ [[send 135]]]]
+    [[first [schema_type] 🔍 "ToolApprovalRequest" =] [🗑️ [[approve 130] [deny 125]]]]
+    [[✅] [🗑️ 🔳]]]
+   decide]]]
+association

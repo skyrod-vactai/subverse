@@ -1311,10 +1311,11 @@ pub(crate) async fn follow_target_async(
 
         let now = now_epoch_ms();
         let mut writes: Vec<(StreamWriteCap, Vec<Item>)> = Vec::new();
-        let (merged_slots, dm_weave_id_opt, dm_watchers): (
+        let (merged_slots, dm_weave_id_opt, dm_watchers, dm_dh_pk): (
             Vec<String>,
             Option<String>,
             Vec<(String, StreamReadCap, u64)>,
+            [u8; 32],
         ) = {
             let mut guard = node.inner.lock().unwrap();
             let dh_pk = found_dh
@@ -1391,10 +1392,26 @@ pub(crate) async fn follow_target_async(
             } else {
                 (None, Vec::new())
             };
-            (slots, dm_wid_opt, watchers)
+            (slots, dm_wid_opt, watchers, dh_pk)
         };
         flush_pending_writes_async(&peer_assoc, writes).await;
         spawn_public_profile_watcher(&node, &target_root);
+        if dm_weave_id_opt.is_some() && dm_dh_pk != [0u8; 32] {
+            announce_dm_slot_async(&node, Some(keys.root_address.clone()), &target_root, dm_dh_pk)
+                .await;
+            poll_peer_dm_slots_async(&node).await;
+            node.wake_mesh_worker();
+            let weak = Arc::downgrade(&node);
+            TOKIO_RT.spawn(async move {
+                for delay_ms in [400u64, 1200, 2500] {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let Some(n) = weak.upgrade() else {
+                        return;
+                    };
+                    poll_peer_dm_slots_async(&n).await;
+                }
+            });
+        }
         if !dm_watchers.is_empty() {
             spawn_weave_input_watchers(&node, dm_watchers);
             spawn_weave_local_input_pumps(&node);

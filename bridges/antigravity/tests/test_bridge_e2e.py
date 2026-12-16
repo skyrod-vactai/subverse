@@ -1,0 +1,427 @@
+"""Real multi-node P2P integration tests for the Antigravity <-> Subverse bridge."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from antigravity_bridge.backend import MockAntigravityBackend
+from antigravity_bridge.bridge import AntigravityBridge, DEFAULT_WORKSPACES
+from antigravity_bridge.kcats_format import to_kcats, unwrap_kcats_assoc
+from antigravity_bridge.subverse_client import DEFAULT_HEADLESS_BIN, SubverseHeadlessClient
+
+
+pytestmark = pytest.mark.asyncio
+
+SAMPLE_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00"
+    b"\x00\x04\x00\x01\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+async def wait_for(predicate, *, timeout: float = 15.0, poll_bridge: AntigravityBridge | None = None):
+    deadline = asyncio.get_running_loop().time() + timeout
+    last_exc: Exception | None = None
+    while asyncio.get_running_loop().time() < deadline:
+        if poll_bridge is not None:
+            await poll_bridge.poll_once()
+        try:
+            res = await predicate() if asyncio.iscoroutinefunction(predicate) else predicate()
+            if res:
+                return res
+        except Exception as exc:
+            last_exc = exc
+        await asyncio.sleep(0.12)
+    raise AssertionError(f"Condition timed out after {timeout}s (last_exc={last_exc!r})")
+
+
+def _unwrap_item(item: dict[str, Any]) -> tuple[dict[str, Any], Any]:
+    raw_content = item.get("content", item)
+    if isinstance(raw_content, list):
+        u = unwrap_kcats_assoc(raw_content)
+        if u:
+            raw_content = u
+    return item, raw_content
+
+
+def _find_by_id(items: list[dict[str, Any]], target_id: str) -> dict[str, Any] | None:
+    for it in reversed(items):
+        outer, inner = _unwrap_item(it)
+        if outer.get("id") == target_id or (isinstance(inner, dict) and inner.get("id") == target_id):
+            return it
+    return None
+
+
+@pytest.mark.skipif(not DEFAULT_HEADLESS_BIN.exists(), reason="headless subverse binary not built")
+async def test_antigravity_bridge_full_p2p_workflow(tmp_path: Path):
+    bridge_dir = tmp_path / "bridge_node"
+    user_dir = tmp_path / "user_node"
+
+    bridge_client = SubverseHeadlessClient(
+        data_dir=bridge_dir,
+        name="Antigravity",
+        listen_addrs=["/ip4/127.0.0.1/tcp/0"],
+        no_default_relay=True,
+        no_mdns=True,
+        print_invite=True,
+        auto_accept_invites=True,
+    )
+    user_client = SubverseHeadlessClient(
+        data_dir=user_dir,
+        name="UserNode",
+        listen_addrs=["/ip4/127.0.0.1/tcp/0"],
+        no_default_relay=True,
+        no_mdns=True,
+        print_invite=False,
+        auto_accept_invites=True,
+    )
+
+    mock_backend = MockAntigravityBackend()
+    bridge = AntigravityBridge(
+        client=bridge_client,
+        backend=mock_backend,
+        workspaces=list(DEFAULT_WORKSPACES),
+    )
+
+    try:
+        await asyncio.gather(bridge.start(), user_client.start())
+
+        bridge_peer = await bridge_client.peer_info()
+        user_peer = await user_client.peer_info()
+        bridge_addrs = bridge_peer.get("addrs") or []
+        bridge_pid = bridge_peer.get("peer-id") or ""
+        assert bridge_addrs and bridge_pid
+        dial_addr = bridge_addrs[0]
+        if "/p2p/" not in dial_addr:
+            dial_addr = f"{dial_addr}/p2p/{bridge_pid}"
+
+        await user_client.connect_peer(dial_addr)
+
+        bridge_root = bridge.root_address
+        user_persona = await user_client.current_persona()
+        user_root = str(user_persona["address"])
+
+        # Reciprocal follow with [dm ✅] opens encrypted P2P DM weaves and syncs public KcatsModule
+        await bridge_client.follow_peer(user_root, display_name="UserNode", open_dm=True)
+        await user_client.follow_peer(bridge_root, display_name="Antigravity", open_dm=True)
+
+        dm_on_user = f"peer:{bridge_root[:16]}"
+        dm_on_bridge = f"peer:{user_root[:16]}"
+
+        # 1. Verify Workspace cards seed into DM weave & KcatsModule syncs to UserNode
+        async def check_seeded():
+            items = await user_client.weave_items(dm_on_user)
+            ids = set()
+            for it in items:
+                _, inner = _unwrap_item(it)
+                if isinstance(inner, dict) and inner.get("id"):
+                    ids.add(inner["id"])
+            expected = {f"ws_{slug}" for slug, _ in DEFAULT_WORKSPACES}
+            return expected.issubset(ids)
+
+        await wait_for(check_seeded, timeout=15.0, poll_bridge=bridge)
+
+        # Verify KcatsModule synced onto UserNode's SQLite graph
+        async def check_module_synced():
+            rows = await user_client.graph_query(
+                '[[m? KcatsModule [[name "Antigravity"]]]]', "[m?]"
+            )
+            return len(rows) > 0
+
+        await wait_for(check_module_synced, timeout=15.0, poll_bridge=bridge)
+
+        # Verify workspace card has scope? and branch_on_input? enabled
+        user_items = await user_client.weave_items(dm_on_user)
+        ws_sub = _find_by_id(user_items, "ws_subverse")
+        assert ws_sub is not None
+        _, ws_sub_inner = _unwrap_item(ws_sub)
+        assert ws_sub_inner["path"] == "/home/v/workspace/subverse"
+        assert ws_sub_inner["policy"] == "confirm"
+        assert ws_sub_inner["model"] == "auto"
+
+        # 2. Multi-workspace & multi-conversation isolation + Snippet status updates
+        await user_client.send_weave_assoc(
+            dm_on_user,
+            {
+                "type": "Note",
+                "id": "convo_sub_1",
+                "part_of": "ws_subverse",
+                "text": "Explain weave scope zoom",
+            },
+        )
+        await wait_for(lambda: len(mock_backend.calls) >= 1, timeout=15.0, poll_bridge=bridge)
+        await bridge.wait_for_active_turns()
+        assert mock_backend.calls[0].convo_id == "convo_sub_1"
+        assert mock_backend.calls[0].config.workspace_slug == "subverse"
+        assert mock_backend.calls[0].config.workspace_path == "/home/v/workspace/subverse"
+
+        # Verify response Document landed inside convo_sub_1 scope and ws_subverse status settled to idle
+        async def check_reply_1():
+            items = await user_client.weave_items(dm_on_user)
+            has_doc = any(
+                it.get("part_of") == "convo_sub_1"
+                and isinstance(_unwrap_item(it)[1], dict)
+                and "Explain weave scope zoom" in str(_unwrap_item(it)[1].get("body", ""))
+                for it in items
+            )
+            ws_item = _find_by_id(items, "ws_subverse")
+            ws_idle = ws_item is not None and _unwrap_item(ws_item)[1].get("status") == "idle"
+            return has_doc and ws_idle
+
+        await wait_for(check_reply_1, timeout=15.0, poll_bridge=bridge)
+
+        # Follow-up in convo_sub_1 keeps same convo_id
+        await user_client.send_weave_assoc(
+            dm_on_user,
+            {
+                "type": "Note",
+                "id": "followup_1",
+                "part_of": "convo_sub_1",
+                "text": "And what about Android?",
+            },
+        )
+        await wait_for(lambda: len(mock_backend.calls) >= 2, timeout=15.0, poll_bridge=bridge)
+        await bridge.wait_for_active_turns()
+        assert mock_backend.calls[1].convo_id == "convo_sub_1"
+
+        # Start second conversation in kcats workspace
+        await user_client.send_weave_assoc(
+            dm_on_user,
+            {
+                "type": "Note",
+                "id": "convo_kcats_1",
+                "part_of": "ws_kcats",
+                "text": "Check lint rules",
+            },
+        )
+        await wait_for(lambda: len(mock_backend.calls) >= 3, timeout=15.0, poll_bridge=bridge)
+        await bridge.wait_for_active_turns()
+        assert mock_backend.calls[2].convo_id == "convo_kcats_1"
+        assert mock_backend.calls[2].config.workspace_path == "/home/v/workspace/kcats"
+
+        # 3. Attachment staging: solo Image does NOT submit to backend until prompt text or agy-send arrives
+        calls_before_img = len(mock_backend.calls)
+        b64_png = base64.urlsafe_b64encode(SAMPLE_PNG).decode("ascii").rstrip("=")
+        blob_expr = (
+            f'[[type "Blob"] '
+            f'[blob (#b64 "{b64_png}" [] blob-put)]]'
+        )
+        # Put blob into UserNode CAS, share via DHT/peer, and send Image association
+        blob_meta = await user_client.eval_json(
+            f'#b64 "{b64_png}" [] blob-put '
+            f'👥 node [peer] 🔍 🔀 blob-share 🗑️'
+        )
+        assert isinstance(blob_meta, dict)
+        await user_client.send_weave_item(
+            dm_on_user,
+            to_kcats(
+                {
+                    "type": "Image",
+                    "id": "img_stage_1",
+                    "mime_type": "image/png",
+                    "alt": "ui.png",
+                    "part_of": "convo_sub_1",
+                    "blob": blob_meta,
+                }
+            ),
+        )
+
+        async def check_staged_notice():
+            items = await user_client.weave_items(dm_on_user)
+            return _find_by_id(items, "staged_convo_sub_1") is not None
+
+        await wait_for(check_staged_notice, timeout=15.0, poll_bridge=bridge)
+        # Poll a few extra ticks to confirm image alone NEVER calls backend
+        for _ in range(4):
+            await bridge.poll_once()
+            await asyncio.sleep(0.1)
+        assert len(mock_backend.calls) == calls_before_img
+
+        # Now send prompt text -> bundles image bytes + clears staging notice
+        await user_client.send_weave_assoc(
+            dm_on_user,
+            {
+                "type": "Note",
+                "id": "img_prompt_1",
+                "part_of": "convo_sub_1",
+                "text": "Describe this UI screenshot",
+            },
+        )
+        await wait_for(
+            lambda: len(mock_backend.calls) >= calls_before_img + 1,
+            timeout=15.0,
+            poll_bridge=bridge,
+        )
+        await bridge.wait_for_active_turns()
+        img_call = mock_backend.calls[-1]
+        assert img_call.prompt == "Describe this UI screenshot"
+        assert len(img_call.attachments) == 1
+        assert img_call.attachments[0].data == SAMPLE_PNG
+
+        async def check_staged_cleared():
+            items = await user_client.weave_items(dm_on_user)
+            return _find_by_id(items, "staged_convo_sub_1") is None
+
+        await wait_for(check_staged_cleared, timeout=15.0, poll_bridge=bridge)
+
+        # Also test top-level [type File] + `agy-send` (`flush_staged`) without prompt text
+        calls_before_flush = len(mock_backend.calls)
+        file_bytes = b"hello subverse"
+        b64_file = base64.urlsafe_b64encode(file_bytes).decode("ascii").rstrip("=")
+        file_blob_meta = await user_client.eval_json(
+            f'#b64 "{b64_file}" [] blob-put '
+            f'👥 node [peer] 🔍 🔀 blob-share 🗑️'
+        )
+        assert isinstance(file_blob_meta, dict)
+        await user_client.send_weave_assoc(
+            dm_on_user,
+            {
+                **file_blob_meta,
+                "type": "File",
+                "id": "file_stage_2",
+                "filename": "notes.txt",
+                "mime_type": "text/plain",
+                "part_of": "convo_kcats_1",
+            },
+        )
+        await wait_for(
+            lambda: len(bridge.staged_attachments.get("convo_kcats_1", [])) == 1,
+            timeout=15.0,
+            poll_bridge=bridge,
+        )
+        await user_client.send_weave_assoc(
+            dm_on_user,
+            {
+                "type": "AgyControl",
+                "action": "flush_staged",
+                "value": "now",
+                "part_of": "convo_kcats_1",
+                "no_branch?": True,
+            },
+        )
+        await wait_for(
+            lambda: len(mock_backend.calls) >= calls_before_flush + 1,
+            timeout=15.0,
+            poll_bridge=bridge,
+        )
+        await bridge.wait_for_active_turns()
+        assert len(mock_backend.calls[-1].attachments) == 1
+        assert mock_backend.calls[-1].attachments[0].kind == "file"
+        assert mock_backend.calls[-1].attachments[0].filename == "notes.txt"
+        assert mock_backend.calls[-1].attachments[0].data == file_bytes
+
+        # 4. In-weave `policy-confirm` ToolApprovalRequest pause -> approve-latest -> resume & replace
+        calls_before_shell = len(mock_backend.calls)
+        await user_client.send_weave_assoc(
+            dm_on_user,
+            {
+                "type": "Note",
+                "id": "shell_ask_1",
+                "part_of": "convo_sub_1",
+                "text": "RUN_SHELL: cargo test --lib",
+            },
+        )
+
+        async def check_pending_approval():
+            items = await user_client.weave_items(dm_on_user)
+            req = None
+            for it in items:
+                _, inner = _unwrap_item(it)
+                if isinstance(inner, dict) and inner.get("type") == "ToolApprovalRequest":
+                    req = inner
+            ws_item = _find_by_id(items, "ws_subverse")
+            ws_status = _unwrap_item(ws_item)[1].get("status") if ws_item else None
+            return req is not None and req.get("status") == "pending" and ws_status == "awaiting approval"
+
+        await wait_for(check_pending_approval, timeout=15.0, poll_bridge=bridge)
+        assert len(mock_backend.calls) == calls_before_shell + 1
+        # Turn is paused waiting on Future!
+        assert bridge.pending_approvals
+
+        # Send `approve-latest` equivalent with [no_branch? ✅]
+        await user_client.send_weave_assoc(
+            dm_on_user,
+            {
+                "type": "ToolApprovalResponse",
+                "request_id": "latest",
+                "approved": True,
+                "part_of": "convo_sub_1",
+                "no_branch?": True,
+            },
+        )
+        await wait_for(lambda: not bridge.pending_approvals, timeout=15.0, poll_bridge=bridge)
+        await bridge.wait_for_active_turns()
+
+        async def check_approved_and_resumed():
+            items = await user_client.weave_items(dm_on_user)
+            req_done = False
+            reply_done = False
+            for it in items:
+                _, inner = _unwrap_item(it)
+                if isinstance(inner, dict) and inner.get("type") == "ToolApprovalRequest":
+                    if inner.get("status") == "approved":
+                        req_done = True
+                if isinstance(inner, dict) and "Command approved and executed: `cargo test --lib`" in str(inner.get("body", "")):
+                    reply_done = True
+            ws_item = _find_by_id(items, "ws_subverse")
+            ws_idle = ws_item is not None and _unwrap_item(ws_item)[1].get("status") == "idle"
+            return req_done and reply_done and ws_idle
+
+        await wait_for(check_approved_and_resumed, timeout=15.0, poll_bridge=bridge)
+
+        # 5. Control commands (`set_model`, `set_effort`, `set_policy`) update Workspace & inherit into new convo
+        for action, value in [("set_model", "pro"), ("set_effort", "medium"), ("set_policy", "strict")]:
+            await user_client.send_weave_assoc(
+                dm_on_user,
+                {
+                    "type": "AgyControl",
+                    "action": action,
+                    "value": value,
+                    "part_of": "ws_subverse",
+                    "no_branch?": True,
+                },
+            )
+
+        async def check_ws_updated():
+            items = await user_client.weave_items(dm_on_user)
+            ws_item = _find_by_id(items, "ws_subverse")
+            if ws_item is None:
+                return False
+            _, inner = _unwrap_item(ws_item)
+            return (
+                inner.get("model") == "pro"
+                and inner.get("effort") == "medium"
+                and inner.get("policy") == "strict"
+            )
+
+        await wait_for(check_ws_updated, timeout=15.0, poll_bridge=bridge)
+
+        calls_before_ctrl_convo = len(mock_backend.calls)
+        await user_client.send_weave_assoc(
+            dm_on_user,
+            {
+                "type": "Note",
+                "id": "convo_sub_strict",
+                "part_of": "ws_subverse",
+                "text": "Inspect strict settings",
+            },
+        )
+        await wait_for(
+            lambda: len(mock_backend.calls) >= calls_before_ctrl_convo + 1,
+            timeout=15.0,
+            poll_bridge=bridge,
+        )
+        await bridge.wait_for_active_turns()
+        last_call = mock_backend.calls[-1]
+        assert last_call.convo_id == "convo_sub_strict"
+        assert last_call.config.model == "pro"
+        assert last_call.config.effort == "medium"
+        assert last_call.config.policy == "strict"
+    finally:
+        await bridge.aclose()
+        await user_client.close()

@@ -1,0 +1,723 @@
+"""Bidirectional Antigravity <-> Subverse bridge daemon & CLI."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import signal
+import uuid
+from pathlib import Path
+from typing import Any
+
+from .backend import (
+    AgentBackend,
+    ApprovalRequestInfo,
+    LiveAntigravityBackend,
+    ScopeConfig,
+    StagedAttachment,
+    TurnUpdate,
+)
+from .kcats_format import decode_kcats_bytes, is_kcats_truthy, kcats_str, unwrap_kcats_assoc
+from .subverse_client import DEFAULT_HEADLESS_BIN, SubverseHeadlessClient
+
+
+DEFAULT_WORKSPACES: list[tuple[str, str]] = [
+    ("subverse", "/home/v/workspace/subverse"),
+    ("kcats", "/home/v/workspace/kcats"),
+    ("graph_node", "/home/jweiss/workspace/graph_node"),
+    ("homeassistant", "/home/jweiss/workspace/homeassistant"),
+]
+
+AGY_MODULE_PATH = Path(__file__).resolve().parents[1] / "agy_module.kcats"
+
+
+def _ws_id(slug: str) -> str:
+    return f"ws_{slug}"
+
+
+def _format_turn_markdown(update: TurnUpdate) -> str:
+    sections: list[str] = []
+    if update.thoughts.strip():
+        quoted = "\n".join(f"> {line}" for line in update.thoughts.strip().splitlines())
+        sections.append(f"**Thoughts**\n\n{quoted}")
+    if update.tool_summary:
+        tools_md = "\n".join(f"- `{line}`" for line in update.tool_summary)
+        sections.append(f"**Tools**\n\n{tools_md}")
+    if update.text.strip():
+        sections.append(update.text.strip())
+    elif not update.done:
+        sections.append("_Thinking…_")
+    return "\n\n---\n\n".join(sections) if sections else "_Working…_"
+
+
+class AntigravityBridge:
+    """Drives a Subverse node and routes scoped DM items to Antigravity sessions."""
+
+    def __init__(
+        self,
+        *,
+        client: SubverseHeadlessClient,
+        backend: AgentBackend,
+        workspaces: list[tuple[str, str]] | None = None,
+        state_path: str | Path | None = None,
+        module_path: str | Path = AGY_MODULE_PATH,
+    ) -> None:
+        self.client = client
+        self.backend = backend
+        self.workspaces = workspaces or list(DEFAULT_WORKSPACES)
+        self.workspace_map: dict[str, str] = {slug: path for slug, path in self.workspaces}
+        self.default_slug = self.workspaces[0][0]
+        self.state_path = Path(state_path) if state_path else (client.data_dir / "bridge_state.json")
+        self.module_path = Path(module_path)
+
+        self.root_address: str = ""
+        self.module_published: bool = False
+        self.seeded_weaves: set[str] = set()
+        self.processed_ids: set[str] = set()
+
+        # Parent pointers (item_id / canon_id -> part_of) so deeply nested turns stay in convo/workspace
+        self.item_parents: dict[str, str] = {}
+        self.convo_to_workspace: dict[str, str] = {}
+        self.workspace_configs: dict[str, ScopeConfig] = {
+            slug: ScopeConfig(workspace_slug=slug, workspace_path=path)
+            for slug, path in self.workspaces
+        }
+        self.convo_configs: dict[str, ScopeConfig] = {}
+
+        # Per-scope attachment queue: wait until text or `agy-send` arrives
+        self.staged_attachments: dict[str, list[StagedAttachment]] = {}
+        self.staged_notice_present: set[str] = set()
+
+        # Pending approvals keyed by request_id -> (weave_id, convo_id, ws_id, info, future)
+        self.pending_approvals: dict[
+            str, tuple[str, str, str, ApprovalRequestInfo, asyncio.Future[bool]]
+        ] = {}
+        self.pending_order: list[str] = []
+        self._active_turn_tasks: set[asyncio.Task[None]] = set()
+        self._load_state()
+
+    def _load_state(self) -> None:
+        if not self.state_path.exists():
+            return
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        self.module_published = bool(raw.get("module_published", False))
+        self.seeded_weaves = set(raw.get("seeded_weaves", []))
+        self.processed_ids = set(raw.get("processed_ids", []))
+        self.item_parents = dict(raw.get("item_parents", {}))
+        self.convo_to_workspace = dict(raw.get("convo_to_workspace", {}))
+
+    def _save_state(self) -> None:
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "module_published": self.module_published,
+            "seeded_weaves": sorted(self.seeded_weaves),
+            "processed_ids": sorted(self.processed_ids),
+            "item_parents": self.item_parents,
+            "convo_to_workspace": self.convo_to_workspace,
+        }
+        self.state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    async def start(self) -> None:
+        await self.client.start()
+        persona = await self.client.current_persona()
+        self.root_address = str(persona.get("address", ""))
+        if not self.module_published and self.module_path.exists():
+            await self.client.publish_module_file(self.module_path)
+            self.module_published = True
+            self._save_state()
+
+    async def aclose(self) -> None:
+        for t in list(self._active_turn_tasks):
+            t.cancel()
+        for t in list(self._active_turn_tasks):
+            try:
+                await t
+            except BaseException:
+                pass
+        await self.backend.aclose()
+        await self.client.close()
+
+    async def _seed_workspaces_in_weave(self, weave_id: str) -> None:
+        for slug, path in self.workspaces:
+            wid = _ws_id(slug)
+            cfg = self.workspace_configs[slug]
+            await self.client.send_weave_assoc(
+                weave_id,
+                {
+                    "type": "Workspace",
+                    "id": wid,
+                    "name": slug,
+                    "title": slug,
+                    "path": path,
+                    "model": cfg.model,
+                    "effort": cfg.effort,
+                    "policy": cfg.policy,
+                    "status": "idle",
+                    "scope?": True,
+                    "branch_on_input?": True,
+                    "replace": True,
+                    "replace_key": wid,
+                },
+            )
+        self.seeded_weaves.add(weave_id)
+        self._save_state()
+
+    def _canonical_ids(self, item: dict[str, Any]) -> tuple[str, str, dict[str, Any] | str, str | None, str | None]:
+        """Returns `(msg_id, canon_id, content, part_of, author_id)`."""
+        msg_id = str(item.get("id") or "")
+        author_id = item.get("author_id")
+        if isinstance(author_id, str):
+            author_str: str | None = author_id
+        else:
+            author_str = None
+
+        content = item.get("content", item)
+        if not isinstance(content, (dict, str, list)):
+            content = item
+        if isinstance(content, list):
+            content_u = unwrap_kcats_assoc(content)
+            content = content_u if content_u else content
+
+        canon_id = ""
+        if isinstance(content, dict):
+            canon_id = str(content.get("id") or content.get("doc_id") or "")
+        if not canon_id:
+            canon_id = msg_id
+
+        part_of = item.get("part_of")
+        if not part_of and isinstance(content, dict):
+            part_of = content.get("part_of")
+        part_of_str = str(part_of) if isinstance(part_of, str) and part_of else None
+        return msg_id, canon_id, content, part_of_str, author_str
+
+    def _resolve_workspace_and_convo(
+        self, canon_id: str, part_of: str | None, *, no_branch: bool
+    ) -> tuple[str, str, str]:
+        """Returns `(workspace_slug, scope_id, convo_id)`.
+
+        When focused on `ws_<slug>`, normal prompts open a new `convo_id = canon_id` while
+        `no_branch` control/approval packets stay attached to `scope_id = ws_<slug>`.
+        """
+        # Walk up `part_of` chain to see if an ancestor already mapped to a workspace/convo
+        cur = part_of
+        visited: set[str] = set()
+        found_convo: str | None = None
+        found_ws: str | None = None
+        while cur and cur not in visited:
+            visited.add(cur)
+            if cur.startswith("ws_") and cur[3:] in self.workspace_map:
+                found_ws = cur[3:]
+                break
+            if cur in self.convo_to_workspace:
+                found_convo = cur
+                found_ws = self.convo_to_workspace[cur]
+                break
+            cur = self.item_parents.get(cur)
+
+        if part_of and part_of.startswith("ws_") and part_of[3:] in self.workspace_map:
+            slug = part_of[3:]
+            if no_branch:
+                return slug, part_of, part_of
+            convo_id = canon_id
+            self.convo_to_workspace[convo_id] = slug
+            return slug, convo_id, convo_id
+
+        if found_convo and found_ws:
+            return found_ws, found_convo, found_convo
+
+        slug = found_ws or self.default_slug
+        if no_branch and part_of:
+            return slug, part_of, part_of
+        convo_id = part_of if part_of else canon_id
+        self.convo_to_workspace[convo_id] = slug
+        return slug, convo_id, convo_id
+
+    def _get_scope_config(self, slug: str, scope_id: str) -> ScopeConfig:
+        base = self.workspace_configs[slug]
+        if scope_id == _ws_id(slug):
+            return base
+        cfg = self.convo_configs.get(scope_id)
+        if cfg is None:
+            cfg = ScopeConfig(
+                workspace_slug=base.workspace_slug,
+                workspace_path=base.workspace_path,
+                model=base.model,
+                effort=base.effort,
+                policy=base.policy,
+            )
+            self.convo_configs[scope_id] = cfg
+        return cfg
+
+    async def _patch_workspace_card(self, weave_id: str, slug: str, patch_kcats: str) -> None:
+        await self.client.send_weave_snippet(weave_id, _ws_id(slug), patch_kcats)
+
+    async def _emit_status_card(self, weave_id: str, scope_id: str, slug: str) -> None:
+        cfg = self._get_scope_config(slug, scope_id)
+        staged_cnt = len(self.staged_attachments.get(scope_id, []))
+        card_id = f"status_{scope_id}"
+        await self.client.send_weave_assoc(
+            weave_id,
+            {
+                "type": "AgyStatus",
+                "id": card_id,
+                "part_of": scope_id,
+                "workspace": slug,
+                "path": cfg.workspace_path,
+                "model": cfg.model,
+                "effort": cfg.effort,
+                "policy": cfg.policy,
+                "staged_attachments": staged_cnt,
+                "no_branch?": True,
+                "replace": True,
+                "replace_key": card_id,
+            },
+        )
+
+    async def _handle_approval_response(
+        self, weave_id: str, scope_id: str, content: dict[str, Any]
+    ) -> None:
+        req_id = str(content.get("request_id") or "latest")
+        approved = is_kcats_truthy(content.get("approved"))
+
+        target_req_id: str | None = None
+        if req_id != "latest" and req_id in self.pending_approvals:
+            target_req_id = req_id
+        else:
+            # Prefer matching pending request in the exact scope, then anywhere in this weave
+            for cand in reversed(self.pending_order):
+                entry = self.pending_approvals.get(cand)
+                if entry and entry[0] == weave_id and (scope_id == _ws_id(entry[2].removeprefix("ws_")) or entry[1] == scope_id):
+                    target_req_id = cand
+                    break
+            if target_req_id is None:
+                for cand in reversed(self.pending_order):
+                    entry = self.pending_approvals.get(cand)
+                    if entry and entry[0] == weave_id:
+                        target_req_id = cand
+                        break
+
+        if target_req_id is None:
+            return
+        w_id, c_id, ws_id, info, fut = self.pending_approvals.pop(target_req_id)
+        if target_req_id in self.pending_order:
+            self.pending_order.remove(target_req_id)
+
+        status_str = "approved" if approved else "denied"
+        await self.client.send_weave_assoc(
+            w_id,
+            {
+                "type": "ToolApprovalRequest",
+                "id": target_req_id,
+                "request_id": target_req_id,
+                "part_of": c_id,
+                "tool": info.tool_name,
+                "command": info.command_or_summary,
+                "reason": info.reason,
+                "status": status_str,
+                "no_branch?": True,
+                "replace": True,
+                "replace_key": target_req_id,
+            },
+        )
+        if not fut.done():
+            fut.set_result(approved)
+
+    def _pop_staged_for_turn(self, slug: str, convo_id: str) -> list[StagedAttachment]:
+        atts: list[StagedAttachment] = []
+        ws_key = _ws_id(slug)
+        if ws_key in self.staged_attachments and ws_key != convo_id:
+            atts.extend(self.staged_attachments.pop(ws_key, []))
+        atts.extend(self.staged_attachments.pop(convo_id, []))
+        return atts
+
+    async def _clear_staged_notice(self, weave_id: str, scope_id: str) -> None:
+        notice_id = f"staged_{scope_id}"
+        if notice_id in self.staged_notice_present:
+            self.staged_notice_present.discard(notice_id)
+            await self.client.send_weave_snippet(weave_id, notice_id, "", op="tombstone")
+
+    async def _stage_attachment(
+        self, weave_id: str, scope_id: str, att: StagedAttachment
+    ) -> None:
+        self.staged_attachments.setdefault(scope_id, []).append(att)
+        cnt = len(self.staged_attachments[scope_id])
+        notice_id = f"staged_{scope_id}"
+        self.staged_notice_present.add(notice_id)
+        await self.client.send_weave_assoc(
+            weave_id,
+            {
+                "type": "StagingNotice",
+                "id": notice_id,
+                "part_of": scope_id,
+                "staged_count": cnt,
+                "summary": f"📎 {cnt} attachment(s) staged — send prompt text or run agy-send",
+                "no_branch?": True,
+                "replace": True,
+                "replace_key": notice_id,
+            },
+        )
+
+    async def _extract_attachment(
+        self, canon_id: str, content: dict[str, Any]
+    ) -> StagedAttachment | None:
+        ctype = str(content.get("type") or "").lower()
+        if ctype == "image":
+            kind = "image"
+            filename = str(
+                content.get("filename")
+                or content.get("name")
+                or content.get("alt")
+                or f"{canon_id}.png"
+            )
+            mime = str(content.get("mime_type") or "image/png")
+        elif ctype in ("file", "fileattachment"):
+            kind = "file"
+            filename = str(
+                content.get("filename")
+                or content.get("name")
+                or content.get("alt")
+                or f"{canon_id}.bin"
+            )
+            mime = str(content.get("mime_type") or "application/octet-stream")
+        else:
+            return None
+
+        raw_bytes = b""
+        blob_val = content.get("blob")
+        blob_dict = unwrap_kcats_assoc(blob_val) if isinstance(blob_val, (dict, list)) else {}
+        if blob_dict:
+            raw_bytes = await self.client.export_blob_bytes(blob_dict)
+        elif content.get("merkle_root"):
+            raw_bytes = await self.client.export_blob_bytes(content)
+        elif content.get("blob_stream_id"):
+            raw_bytes = await self.client.export_substream_blob_bytes(content)
+        elif "data" in content and content["data"] is not None:
+            raw_bytes = decode_kcats_bytes(content["data"])
+        return StagedAttachment(
+            attachment_id=canon_id,
+            kind=kind,
+            filename=filename,
+            mime_type=mime,
+            data=raw_bytes,
+        )
+
+    def _spawn_turn(
+        self,
+        *,
+        weave_id: str,
+        slug: str,
+        convo_id: str,
+        prompt: str,
+        attachments: list[StagedAttachment],
+    ) -> None:
+        task = asyncio.create_task(
+            self._run_turn_task(
+                weave_id=weave_id,
+                slug=slug,
+                convo_id=convo_id,
+                prompt=prompt,
+                attachments=attachments,
+            )
+        )
+        self._active_turn_tasks.add(task)
+        task.add_done_callback(self._active_turn_tasks.discard)
+
+    async def _run_turn_task(
+        self,
+        *,
+        weave_id: str,
+        slug: str,
+        convo_id: str,
+        prompt: str,
+        attachments: list[StagedAttachment],
+    ) -> None:
+        turn_id = f"turn_{uuid.uuid4().hex[:10]}"
+        cfg = self._get_scope_config(slug, convo_id)
+        await self._patch_workspace_card(weave_id, slug, '[status] "thinking" assign')
+
+        async def on_update(update: TurnUpdate) -> None:
+            await self.client.send_weave_assoc(
+                weave_id,
+                {
+                    "type": "Document",
+                    "id": turn_id,
+                    "title": f"Antigravity ({slug})",
+                    "part_of": convo_id,
+                    "body": _format_turn_markdown(update),
+                    "replace": True,
+                    "replace_key": turn_id,
+                },
+            )
+
+        async def on_approval(info: ApprovalRequestInfo) -> bool:
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[bool] = loop.create_future()
+            self.pending_approvals[info.request_id] = (
+                weave_id,
+                convo_id,
+                _ws_id(slug),
+                info,
+                fut,
+            )
+            self.pending_order.append(info.request_id)
+            await self._patch_workspace_card(
+                weave_id, slug, '[status] "awaiting approval" assign'
+            )
+            await self.client.send_weave_assoc(
+                weave_id,
+                {
+                    "type": "ToolApprovalRequest",
+                    "id": info.request_id,
+                    "request_id": info.request_id,
+                    "part_of": convo_id,
+                    "tool": info.tool_name,
+                    "command": info.command_or_summary,
+                    "reason": info.reason,
+                    "status": "pending",
+                    "no_branch?": True,
+                    "replace": True,
+                    "replace_key": info.request_id,
+                },
+            )
+            try:
+                return await fut
+            finally:
+                await self._patch_workspace_card(
+                    weave_id, slug, '[status] "thinking" assign'
+                )
+
+        try:
+            await self.backend.run_turn(
+                convo_id=convo_id,
+                config=cfg,
+                prompt=prompt,
+                attachments=attachments,
+                on_update=on_update,
+                on_approval=on_approval,
+            )
+        except Exception as exc:
+            await on_update(TurnUpdate(text=f"Error running Antigravity turn: `{exc}`", done=True))
+        finally:
+            await self._patch_workspace_card(weave_id, slug, '[status] "idle" assign')
+
+    async def _handle_control(
+        self, weave_id: str, slug: str, scope_id: str, content: dict[str, Any]
+    ) -> None:
+        action = str(content.get("action") or "")
+        value = str(content.get("value") or "")
+        cfg = self._get_scope_config(slug, scope_id)
+
+        if action == "set_model" and value:
+            cfg.model = value
+            if scope_id == _ws_id(slug):
+                await self._patch_workspace_card(weave_id, slug, f"[model] {kcats_str(value)} assign")
+            await self._emit_status_card(weave_id, scope_id, slug)
+        elif action == "set_effort" and value:
+            cfg.effort = value
+            if scope_id == _ws_id(slug):
+                await self._patch_workspace_card(weave_id, slug, f"[effort] {kcats_str(value)} assign")
+            await self._emit_status_card(weave_id, scope_id, slug)
+        elif action == "set_policy" and value:
+            cfg.policy = value
+            if scope_id == _ws_id(slug):
+                await self._patch_workspace_card(weave_id, slug, f"[policy] {kcats_str(value)} assign")
+            await self._emit_status_card(weave_id, scope_id, slug)
+        elif action == "status":
+            await self._emit_status_card(weave_id, scope_id, slug)
+        elif action == "clear_staged":
+            self.staged_attachments.pop(scope_id, None)
+            await self._clear_staged_notice(weave_id, scope_id)
+            await self._emit_status_card(weave_id, scope_id, slug)
+        elif action == "flush_staged":
+            atts = self._pop_staged_for_turn(slug, scope_id)
+            await self._clear_staged_notice(weave_id, scope_id)
+            if scope_id != _ws_id(slug):
+                await self._clear_staged_notice(weave_id, _ws_id(slug))
+            if not atts:
+                await self._emit_status_card(weave_id, scope_id, slug)
+                return
+            self._spawn_turn(
+                weave_id=weave_id,
+                slug=slug,
+                convo_id=scope_id,
+                prompt="Please inspect the attached file(s).",
+                attachments=atts,
+            )
+
+    async def poll_once(self) -> None:
+        weaves = await self.client.list_weaves()
+        for w in weaves:
+            wid = str(w.get("weave_id") or "")
+            if not wid.startswith("peer:"):
+                continue
+            if wid not in self.seeded_weaves:
+                await self._seed_workspaces_in_weave(wid)
+
+            items = await self.client.weave_items(wid)
+            for item in items:
+                msg_id, canon_id, content, part_of, author_id = self._canonical_ids(item)
+                if not msg_id:
+                    continue
+                if part_of:
+                    self.item_parents[canon_id] = part_of
+                    self.item_parents[msg_id] = part_of
+
+                if author_id == self.root_address:
+                    continue
+                if msg_id in self.processed_ids:
+                    continue
+                self.processed_ids.add(msg_id)
+                self._save_state()
+
+                # Ignore non-user bridge system messages or control metadata without body
+                no_branch = is_kcats_truthy(item.get("no_branch?")) or (
+                    isinstance(content, dict) and is_kcats_truthy(content.get("no_branch?"))
+                )
+                ctype = content.get("type", "").lower() if isinstance(content, dict) else ""
+                if ctype in ("identitylinkproof", "workspace", "snippet", "agystatus", "stagingnotice", "toolapprovalrequest"):
+                    continue
+
+                if ctype == "toolapprovalresponse":
+                    slug, scope_id, _ = self._resolve_workspace_and_convo(canon_id, part_of, no_branch=True)
+                    await self._handle_approval_response(wid, scope_id, content)  # type: ignore[arg-type]
+                    continue
+
+                if ctype == "agycontrol":
+                    slug, scope_id, _ = self._resolve_workspace_and_convo(canon_id, part_of, no_branch=True)
+                    await self._handle_control(wid, slug, scope_id, content)  # type: ignore[arg-type]
+                    continue
+
+                slug, scope_id, convo_id = self._resolve_workspace_and_convo(
+                    canon_id, part_of, no_branch=no_branch
+                )
+
+                # Solo Image or File/FileAttachment -> stage without invoking backend
+                if isinstance(content, dict) and ctype in ("image", "file", "fileattachment"):
+                    att = await self._extract_attachment(canon_id, content)
+                    if att is not None:
+                        await self._stage_attachment(wid, convo_id, att)
+                    continue
+
+                # Extract prompt text from string or Document/association
+                prompt = ""
+                if isinstance(content, str):
+                    prompt = content.strip()
+                elif isinstance(content, dict):
+                    prompt = str(
+                        content.get("body")
+                        or content.get("text")
+                        or content.get("prompt")
+                        or content.get("title")
+                        or ""
+                    ).strip()
+
+                if not prompt:
+                    continue
+
+                atts = self._pop_staged_for_turn(slug, convo_id)
+                await self._clear_staged_notice(wid, convo_id)
+                await self._clear_staged_notice(wid, _ws_id(slug))
+                self._spawn_turn(
+                    weave_id=wid,
+                    slug=slug,
+                    convo_id=convo_id,
+                    prompt=prompt,
+                    attachments=atts,
+                )
+
+    async def wait_for_active_turns(self, timeout: float = 10.0) -> None:
+        if not self._active_turn_tasks:
+            return
+        await asyncio.wait_for(
+            asyncio.gather(*list(self._active_turn_tasks), return_exceptions=True),
+            timeout=timeout,
+        )
+
+    async def run_forever(self, *, poll_interval: float = 0.25, stop_event: asyncio.Event | None = None) -> None:
+        ev = stop_event or asyncio.Event()
+        while not ev.is_set():
+            await self.poll_once()
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=poll_interval)
+            except asyncio.TimeoutError:
+                pass
+
+
+def _parse_workspace_arg(raw: str) -> tuple[str, str]:
+    if "=" in raw:
+        slug, path = raw.split("=", 1)
+        return slug.strip(), path.strip()
+    p = Path(raw).resolve()
+    return p.name, str(p)
+
+
+async def _async_main(args: argparse.Namespace) -> None:
+    workspaces = [_parse_workspace_arg(w) for w in args.workspace] if args.workspace else list(DEFAULT_WORKSPACES)
+    client = SubverseHeadlessClient(
+        data_dir=args.data_dir,
+        name=args.name,
+        headless_bin=args.headless_bin,
+        schemas_dir=args.schemas_dir,
+        listen_addrs=args.listen or [],
+        relays=args.relay or [],
+        no_default_relay=args.no_default_relay,
+        no_mdns=args.no_mdns,
+        print_invite=True,
+        auto_accept_invites=True,
+    )
+    backend = LiveAntigravityBackend(app_data_dir=str(Path(args.data_dir) / "antigravity"))
+    bridge = AntigravityBridge(client=client, backend=backend, workspaces=workspaces)
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    await bridge.start()
+    print(f"Antigravity bridge online!")
+    print(f"Root Address: {bridge.root_address}")
+    if client.startup_info.qr_invite:
+        print(f"QR Invite:    {client.startup_info.qr_invite}")
+    for addr in client.startup_info.listen_addrs:
+        print(f"Listen:       {addr}")
+    print(f"Workspaces:   {', '.join(f'{s}={p}' for s, p in workspaces)}")
+
+    try:
+        await bridge.run_forever(poll_interval=args.poll_interval, stop_event=stop_event)
+    finally:
+        await bridge.aclose()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Antigravity <-> Subverse P2P bridge")
+    parser.add_argument(
+        "--data-dir",
+        default=str(Path(__file__).resolve().parents[1] / ".bridge_data"),
+        help="Subverse node data directory",
+    )
+    parser.add_argument("--name", default="Antigravity", help="Subverse display name")
+    parser.add_argument("--headless-bin", default=str(DEFAULT_HEADLESS_BIN), help="Path to `subverse` binary")
+    parser.add_argument("--schemas-dir", default=None, help="Optional graph_node schemas directory")
+    parser.add_argument("--listen", action="append", help="libp2p listen multiaddr")
+    parser.add_argument("--relay", action="append", help="libp2p relay multiaddr")
+    parser.add_argument("--no-default-relay", action="store_true")
+    parser.add_argument("--no-mdns", action="store_true")
+    parser.add_argument(
+        "--workspace",
+        action="append",
+        help="Workspace slug=/path/to/dir (repeatable; defaults to user workspaces)",
+    )
+    parser.add_argument("--poll-interval", type=float, default=0.25)
+    args = parser.parse_args()
+    asyncio.run(_async_main(args))
+
+
+if __name__ == "__main__":
+    main()

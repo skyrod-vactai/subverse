@@ -844,14 +844,28 @@ async fn handle_weaves_items(node: Arc<SubverseNode>, raw_wid: Item) -> Result<V
     let wid_q = item_as_str(&raw_wid).ok_or_else(|| {
         "weaves/items requires a weave_id or title string.".to_string()
     })?;
-    let guard = node.inner.lock().unwrap();
-    let wid = lookup_weave_id_for_active(&guard, &wid_q)
-        .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
-    let w = guard
-        .weaves
-        .get(&wid)
-        .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
-    Ok(w.items.iter().map(|r| r.item.clone()).collect())
+    let (items_out, needs_dm_slot_poll) = {
+        let guard = node.inner.lock().unwrap();
+        let wid = lookup_weave_id_for_active(&guard, &wid_q)
+            .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
+        let w = guard
+            .weaves
+            .get(&wid)
+            .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
+        let items = w.items.iter().map(|r| r.item.clone()).collect();
+        let poll_needed = w.kind == WeaveKind::Peer && w.input_caps.len() <= 2;
+        (items, poll_needed)
+    };
+    if needs_dm_slot_poll {
+        let weak = Arc::downgrade(&node);
+        TOKIO_RT.spawn(async move {
+            let Some(n) = weak.upgrade() else {
+                return;
+            };
+            crate::mesh_watchers::poll_peer_dm_slots_async(&n).await;
+        });
+    }
+    Ok(items_out)
 }
 
 async fn run_weave_lifecycle_op<F>(node: Arc<SubverseNode>, op: F) -> Result<Item, String>

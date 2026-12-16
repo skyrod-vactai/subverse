@@ -795,3 +795,88 @@ Weaves and `SchemaStream`s can package domain `NodeType` contracts, `kcats` word
            decide]]]
 association 📮 🗑️
 ```
+
+---
+
+## Scoped Weaves (`part_of`), Branching (`branch_on_input?`), & Collection Views (`List | Grid | Table`)
+
+Weaves stay contact/source-oriented on the left sidebar while organizing arbitrarily nested topics, workspace threads, and comparisons inside the weave itself using generic graph fields:
+
+- **Scope containers (`[scope? ✅]` & `[part_of "<parent_id>"]`)**: Any association carrying `[scope? ✅]` can be zoomed into as a nested scope (`Open ›`), filtering the main canvas to direct children with `[part_of "<parent_id>"]` and displaying a `ScopeRollup` banner summarizing descendant counts. Desktop and Android display the active breadcrumb path at the top of the weave, and Android's hardware/gesture back button pops one scope at a time.
+- **Branching on input (`[branch_on_input? ✅]` & `[no_branch? ✅]`)**:
+  - When a scope card sets `[branch_on_input? ✅]`, normal user messages sent inside that scope remain anchored with `[part_of "<focus_id>"]` so the first message starts a distinct conversation branch; follow-up items sent while zoomed into that child branch share `[part_of "<child_id>"]`.
+  - Tap **`⑂ Branch`** on any weave item to zoom into a branch rooted at that item.
+  - Control/reply associations marked `[no_branch? ✅]` (such as Antigravity `AgyControl` or `ToolApprovalResponse` packets) stay attached to the active scope without opening a new branch.
+- **`List | Grid | Table` projection modes**: Switch per-scope view mode from the weave header bar. **`Table`** mode unwraps `Message`-wrapped associations into structured comparison columns with per-row **`Open ›`**, **`⑂ Branch`**, and **`+`** (push onto stack) actions.
+- **Live in-place updates (`[replace ✅]` & `Snippet`)**:
+  - Items with `[replace ✅]` and `[replace_key "<key>"]` update an existing item in place both live and when hydrating from `subverse.db`.
+  - `[type Snippet]` events patch an existing target (`[target "<id>"]`) via `[code "[status] \"thinking\" assign"]`, or remove it via `[op "tombstone"]` (also accepts `"delete"`).
+
+```kcats
+;; Seed a branchable scope card and patch it in place later
+[[type "Workspace"] [id "ws_subverse"] [title "subverse"]
+ [status "idle"] [scope? ✅] [branch_on_input? ✅]
+ [replace ✅] [replace_key "ws_subverse"]] association send
+
+[[type "Snippet"] [target "ws_subverse"] [code "[status] \"thinking\" assign"]] association send
+[[type "Snippet"] [target "staged_notice_1"] [op "tombstone"] [code ""]] association send
+```
+
+---
+
+## Antigravity Workspace Bridge (`bridges/antigravity/`)
+
+Talk to local Antigravity SDK workspace agents directly from Desktop or Android over an E2EE Subverse DM weave.
+
+### 1. Prerequisites & Running the Daemon
+
+1. Build the headless Subverse binary:
+   ```bash
+   export RUSTUP_HOME="/home/v/.rustup" CARGO_HOME="/home/v/.cargo" PATH="/home/v/.cargo/bin:${PATH}"
+   cargo build --manifest-path headless/Cargo.toml
+   ```
+2. Install the bridge virtualenv (`Python >= 3.12`):
+   ```bash
+   cd bridges/antigravity
+   python3 -m venv .venv
+   .venv/bin/pip install -e .
+   ```
+3. Launch the bridge daemon (auto-accepts pairing invites and prints the Root Address, libp2p Listen addrs, and QR Invite):
+   ```bash
+   ./bridges/antigravity/run_bridge.sh
+   ```
+   By default [`bridges/antigravity/run_bridge.sh`](bridges/antigravity/run_bridge.sh) stores node state in `bridges/antigravity/.bridge_data` (`SUBVERSE_BRIDGE_DATA_DIR` to override) and pre-configures four workspaces (`subverse`, `kcats`, `graph_node`, `homeassistant`) at `model=auto`, `effort=high`, `policy=confirm`. Override or pass custom workspaces via CLI flags:
+   ```bash
+   bridges/antigravity/.venv/bin/python -m antigravity_bridge.bridge \
+     --data-dir ~/.local/share/subverse-agy-bridge \
+     --workspace myproj=/path/to/myproj
+   ```
+
+### 2. Pairing & Navigating Workspaces / Conversations
+
+1. Pair your Desktop or Android node with the bridge using the printed **QR Invite** (recommended), or follow its printed **Root Address** (`[[address "<root>"] [dm ✅]] association` via `node [follow]`).
+2. Once paired, open the `Antigravity` DM weave:
+   - The bridge seeds one `Workspace` scope card (`ws_<slug>`) per workspace with `[scope? ✅]`, `[branch_on_input? ✅]`, and live `status` (`idle`, `thinking`, `awaiting approval`), plus publishes [`bridges/antigravity/agy_module.kcats`](bridges/antigravity/agy_module.kcats) onto `[[role "public"]] stream`.
+   - Tap **`Open ›`** on a workspace (e.g. `ws_subverse`) and send a prompt: each prompt sent at the workspace level starts an isolated conversation (`convo_id = canon_id`) and streams intermediate thoughts/tool calls/Markdown replies into a replaceable `Document` inside that conversation scope.
+   - Tap **`Open ›`** on an existing conversation to continue that same Antigravity session with follow-up prompts.
+
+### 3. Attachment Staging (`Image`, `File`, `FileAttachment`)
+
+Sending an `Image`, `File` (`merkle_root` CAS blob), or legacy `blob_stream_id` attachment by itself **does not** submit to Antigravity immediately:
+
+- The bridge stages the bytes per conversation scope and posts a replaceable `StagingNotice` (`📎 N attachment(s) staged — send prompt text or run agy-send`).
+- Sending your follow-up text prompt bundles all staged images/files into that turn and tombstones the `StagingNotice`.
+- To inspect staged attachments without extra text, send `agy-send`; to discard them, send `agy-clear-staged`.
+
+### 4. Counterparty Controls & Tool Approvals (`agy_module.kcats`)
+
+When inside the `Antigravity` DM weave (focused on either a `ws_<slug>` workspace card or a specific conversation), the counterparty `"Antigravity"` `KcatsModule` adds amber suggestion chips tagged `[no_branch? ✅]`:
+
+- **Model**: `model-auto` (`gemini-4-hydrogen`), `model-pro` (`gemini-2.5-pro`), `model-flash` (`gemini-2.5-flash`)
+- **Thinking effort**: `effort-low`, `effort-medium`, `effort-high`
+- **Security policy**:
+  - `policy-confirm` *(default)*: file edits inside the workspace run autonomously; shell commands pause and post a `ToolApprovalRequest` card in the weave (`status = "awaiting approval"`).
+  - `policy-strict`: read-only by default; approve every edit or shell command.
+  - `policy-autonomous`: allow tool calls inside configured workspaces without pausing.
+- **Status & staging**: `agy-status`, `agy-send`, `agy-clear-staged`
+- **Approvals**: `approve-latest` / `deny-latest` respond directly in the active scope, or push a specific `ToolApprovalRequest` onto the stack (**`+`**) and tap `approve` or `deny` followed by `send`.
