@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -20,6 +21,7 @@ from google.antigravity import (
     LocalAgentConfig,
     ModelTarget,
     ThinkingLevel,
+    VertexEndpoint,
     from_bytes,
     models,
     types,
@@ -49,13 +51,17 @@ class StagedAttachment:
     data: bytes
 
 
+def is_turbo_policy(policy_name: str) -> bool:
+    return policy_name in ("turbo", "autonomous")
+
+
 @dataclass
 class ScopeConfig:
     workspace_slug: str
     workspace_path: str
     model: str = "auto"
     effort: str = "high"
-    policy: str = "confirm"  # "strict" | "confirm" | "autonomous"
+    policy: str = "confirm"  # "strict" | "confirm" | "turbo"
 
 
 @dataclass
@@ -141,6 +147,7 @@ class LiveAntigravityBackend(AgentBackend):
         self.app_data_dir = str(app_data_dir) if app_data_dir else None
         self._sessions: dict[str, tuple[tuple[str, str, str, str], Agent, str | None]] = {}
         self._approval_hooks: dict[str, Callable[[ApprovalRequestInfo], Awaitable[bool]]] = {}
+        self._live_configs: dict[str, ScopeConfig] = {}
 
     def _resolve_model(self, name: str) -> str:
         return MODEL_NAME_MAP.get(name, name or models.DEFAULT_MODEL)
@@ -163,6 +170,9 @@ class LiveAntigravityBackend(AgentBackend):
         async def ask_user_handler(
             call: types.ToolCall, reason: str | None = None
         ) -> bool:
+            live_cfg = self._live_configs.get(convo_id)
+            if live_cfg is not None and is_turbo_policy(live_cfg.policy):
+                return True
             cb = self._approval_hooks.get(convo_id)
             if cb is None:
                 return False
@@ -183,7 +193,7 @@ class LiveAntigravityBackend(AgentBackend):
             )
             return await cb(info)
 
-        if config.policy == "autonomous":
+        if is_turbo_policy(config.policy):
             policies = [policy.allow_all()]
         elif config.policy == "strict":
             policies = policy.safe_defaults(handler=ask_user_handler)
@@ -192,12 +202,17 @@ class LiveAntigravityBackend(AgentBackend):
 
         model_name = self._resolve_model(config.model)
         level = EFFORT_LEVEL_MAP.get(config.effort, ThinkingLevel.HIGH)
-        target = ModelTarget(
-            name=model_name,
-            endpoint=GeminiAPIEndpoint(
-                options=GeminiModelOptions(thinking_level=level)
-            ),
+        use_vertex = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("1", "true") or (
+            not os.environ.get("GEMINI_API_KEY")
+            and bool(os.environ.get("GOOGLE_CLOUD_PROJECT"))
+            and bool(os.environ.get("GOOGLE_CLOUD_LOCATION"))
         )
+        endpoint = (
+            VertexEndpoint(options=GeminiModelOptions(thinking_level=level))
+            if use_vertex
+            else GeminiAPIEndpoint(options=GeminiModelOptions(thinking_level=level))
+        )
+        target = ModelTarget(name=model_name, endpoint=endpoint)
         cfg = LocalAgentConfig(
             workspaces=[config.workspace_path],
             capabilities=CapabilitiesConfig(
@@ -231,6 +246,7 @@ class LiveAntigravityBackend(AgentBackend):
         on_approval: Callable[[ApprovalRequestInfo], Awaitable[bool]],
     ) -> TurnUpdate:
         self._approval_hooks[convo_id] = on_approval
+        self._live_configs[convo_id] = config
         try:
             agent = await self._get_or_start_agent(convo_id, config)
             content = _build_content_parts(config.workspace_path, prompt, attachments)

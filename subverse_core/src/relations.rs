@@ -792,6 +792,14 @@ struct SubtreeStats {
 }
 
 pub(crate) fn compute_weave_scope_data(db_path: &Path, w: &WeaveInstance) -> ComputedScopeData {
+    compute_weave_scope_data_for(db_path, w, None)
+}
+
+pub(crate) fn compute_weave_scope_data_for(
+    db_path: &Path,
+    w: &WeaveInstance,
+    focus_override: Option<Option<&str>>,
+) -> ComputedScopeData {
     let n = w.items.len();
     let metas: Vec<WeaveItemMeta> = w
         .items
@@ -826,10 +834,11 @@ pub(crate) fn compute_weave_scope_data(db_path: &Path, w: &WeaveInstance) -> Com
         }
     }
 
-    let focus_idx: Option<usize> = w
-        .focus_id
-        .as_deref()
-        .and_then(|fid| id_to_idx.get(fid).copied());
+    let requested_focus: Option<&str> = match focus_override {
+        Some(ov) => ov.map(str::trim).filter(|s| !s.is_empty()),
+        None => w.focus_id.as_deref(),
+    };
+    let focus_idx: Option<usize> = requested_focus.and_then(|fid| id_to_idx.get(fid).copied());
     let effective_focus_id: Option<String> = focus_idx.map(|i| metas[i].canonical_id.clone());
 
     let mut breadcrumbs: Vec<ScopeCrumb> = Vec::new();

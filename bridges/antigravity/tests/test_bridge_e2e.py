@@ -422,6 +422,120 @@ async def test_antigravity_bridge_full_p2p_workflow(tmp_path: Path):
         assert last_call.config.model == "pro"
         assert last_call.config.effort == "medium"
         assert last_call.config.policy == "strict"
+
+        # 6. Headless scope parity (weave-focus / weave-scope / in-scope) + plain-text `approve` & `/turbo`
+        focused_scope = await user_client.eval_json(
+            f'[[weave "{dm_on_user}"] [focus "ws_subverse"] [mode "table"]] association node [weaves focus] 🔍 🔀 ask 📤 •🗑️'
+        )
+        assert isinstance(focused_scope, dict)
+        assert focused_scope.get("type") == "WeaveScope"
+        assert focused_scope.get("focus_id") == "ws_subverse"
+        assert focused_scope.get("mode") == "table"
+
+        live_scope = await user_client.eval_json(f'"{dm_on_user}" weave-scope')
+        assert isinstance(live_scope, dict)
+        assert live_scope.get("focus_id") == "ws_subverse"
+
+        # Pure `in-scope` targeting ws_kcats without zooming UI first
+        calls_before_in_scope = len(mock_backend.calls)
+        await user_client.eval_json(
+            f'node [weaves input] 🔍 "{dm_on_user}" ask 📤 •🗑️ "ws_kcats" "Test in-scope word" in-scope 📮 🗑️ "ok"'
+        )
+        await wait_for(
+            lambda: len(mock_backend.calls) >= calls_before_in_scope + 1,
+            timeout=15.0,
+            poll_bridge=bridge,
+        )
+        await bridge.wait_for_active_turns()
+        assert mock_backend.calls[-1].config.workspace_path == "/home/v/workspace/kcats"
+        assert mock_backend.calls[-1].prompt == "Test in-scope word"
+
+        # Plain-text "approve" unblocks a paused ToolApprovalRequest in ws_kcats
+        calls_before_plain_approve = len(mock_backend.calls)
+        await user_client.send_weave_assoc(
+            dm_on_user,
+            {
+                "type": "Note",
+                "id": "shell_plain_ask",
+                "part_of": "convo_kcats_1",
+                "text": "RUN_SHELL: echo three",
+            },
+        )
+        await wait_for(lambda: bool(bridge.pending_approvals), timeout=15.0, poll_bridge=bridge)
+        await user_client.send_weave_assoc(
+            dm_on_user,
+            {
+                "type": "Note",
+                "id": "plain_approve_reply",
+                "part_of": "convo_kcats_1",
+                "text": "approve",
+            },
+        )
+        await wait_for(lambda: not bridge.pending_approvals, timeout=15.0, poll_bridge=bridge)
+        await bridge.wait_for_active_turns()
+        assert len(mock_backend.calls) == calls_before_plain_approve + 1
+
+        # `/turbo` mid-turn auto-approves the pending ToolApprovalRequest AND keeps future commands unpaused
+        calls_before_turbo = len(mock_backend.calls)
+        await user_client.send_weave_assoc(
+            dm_on_user,
+            {
+                "type": "Note",
+                "id": "shell_turbo_ask_1",
+                "part_of": "convo_sub_1",
+                "text": "RUN_SHELL: echo one",
+            },
+        )
+        await wait_for(lambda: bool(bridge.pending_approvals), timeout=15.0, poll_bridge=bridge)
+        await user_client.send_weave_assoc(
+            dm_on_user,
+            {
+                "type": "Note",
+                "id": "turbo_switch_cmd",
+                "part_of": "convo_sub_1",
+                "text": "/turbo",
+            },
+        )
+        await wait_for(lambda: not bridge.pending_approvals, timeout=15.0, poll_bridge=bridge)
+        await bridge.wait_for_active_turns()
+
+        async def check_turbo_unblocked():
+            items = await user_client.weave_items(dm_on_user)
+            return any(
+                isinstance(_unwrap_item(it)[1], dict)
+                and "Command approved and executed: `echo one`" in str(_unwrap_item(it)[1].get("body", ""))
+                for it in items
+            )
+
+        await wait_for(check_turbo_unblocked, timeout=15.0, poll_bridge=bridge)
+
+        # Next shell command under `/turbo` completes with zero approval pause
+        await user_client.send_weave_assoc(
+            dm_on_user,
+            {
+                "type": "Note",
+                "id": "shell_turbo_ask_2",
+                "part_of": "convo_sub_1",
+                "text": "RUN_SHELL: echo two",
+            },
+        )
+        await wait_for(
+            lambda: len(mock_backend.calls) >= calls_before_turbo + 2,
+            timeout=15.0,
+            poll_bridge=bridge,
+        )
+        await bridge.wait_for_active_turns()
+        assert not bridge.pending_approvals
+
+        async def check_turbo_second():
+            items = await user_client.weave_items(dm_on_user)
+            return any(
+                isinstance(_unwrap_item(it)[1], dict)
+                and "Command approved and executed: `echo two`" in str(_unwrap_item(it)[1].get("body", ""))
+                for it in items
+            )
+
+        await wait_for(check_turbo_second, timeout=15.0, poll_bridge=bridge)
     finally:
         await bridge.aclose()
         await user_client.close()

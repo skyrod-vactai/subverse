@@ -10610,3 +10610,117 @@ END:VCARD\r\n";
             .expect("m1 UiTree");
         assert_eq!(m1_tree.nodes[m1_tree.root as usize].response_count, 2);
     }
+
+    #[test]
+    fn test_headless_weave_scope_focus_mode_and_in_scope_parity() {
+        let node = boot_ide_test_node("headless_scope_parity");
+        let jr = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [weaves room] 🔍 "scope_parity" ask 📤 •🗑️"#.to_string(),
+        );
+        assert!(jr.ok, "room creation failed: {:?}", jr.error_message);
+        node.drop_slot(0);
+        let wid_owned = node
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id.starts_with("room:") || w.title.contains("scope_parity"))
+            .expect("room weave")
+            .weave_id;
+        let wid = wid_owned.as_str();
+        let wid_lit = serde_json::to_string(wid).unwrap();
+
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "Workspace"]
+                [id "ws_subverse"]
+                [name "subverse"]
+                [scope? ✅]
+                [branch_on_input? ✅]] association"#,
+        );
+        push_item_to_weave_input(
+            &node,
+            wid,
+            r#"[[type "Note"]
+                [id "convo_1"]
+                [part_of "ws_subverse"]
+                [text "Initial thread"]] association"#,
+        );
+        assert!(wait_until(2000, || node.weave_items(wid.to_string()).len() == 2));
+
+        // 1. `weave-scope` at root sees 1 sliced item (`ws_subverse`) and its ScopeRollup
+        let sc = node.eval_kcats(
+            "workspace".to_string(),
+            format!(r#"{wid_lit} weave-scope encodejson"#),
+        );
+        assert!(sc.ok, "weave-scope failed: {:?}", sc.error_message);
+        let scope_json: serde_json::Value =
+            serde_json::from_str(&node.stack_items_edn().join(" ").trim_matches('"').replace("\\\"", "\""))
+                .unwrap_or_else(|_| {
+                    let s = match node.inner.lock().unwrap().env.stack.front().unwrap() {
+                        Item::String(st) => st.to_string(),
+                        other => panic!("expected json string, got {other:?}"),
+                    };
+                    serde_json::from_str(&s).unwrap()
+                });
+        assert_eq!(scope_json["type"], "WeaveScope");
+        assert!(scope_json["focus_id"].is_null() || scope_json["focus_id"] == serde_json::json!([]));
+        assert_eq!(scope_json["items"].as_array().unwrap().len(), 1);
+        assert_eq!(scope_json["rollups"].as_array().unwrap().len(), 1);
+        assert_eq!(scope_json["rollups"][0]["target_id"], "ws_subverse");
+        assert_eq!(scope_json["rollups"][0]["child_count"], 1);
+        node.drop_slot(0);
+
+        // 2. `node [weaves items]` keeps string unscoped (2) and scopes association (1)
+        let it_r = node.eval_kcats(
+            "workspace".to_string(),
+            format!(
+                r#"[[weave {wid_lit}] [focus "ws_subverse"]] association node [weaves items] 🔍 🔀 ask liberator collect 🔀 🗑️ 📏"#
+            ),
+        );
+        assert!(it_r.ok, "scoped weaves/items failed: {:?}", it_r.error_message);
+        assert_eq!(node.stack_items_edn()[0], "1");
+        node.drop_slot(0);
+
+        // 3. Overlay `focus`, `scope-mode`, `scope`, `unfocus` drive WeaveScopeView in lockstep
+        let f1 = node.eval_kcats(wid.to_string(), r#""ws_subverse" focus 🗑️"#.to_string());
+        assert!(f1.ok, "overlay focus failed: {:?}", f1.error_message);
+        assert_eq!(
+            node.weave_scope_view(wid.to_string()).focus_id.as_deref(),
+            Some("ws_subverse")
+        );
+
+        let m1 = node.eval_kcats(wid.to_string(), r#""table" scope-mode 🗑️"#.to_string());
+        assert!(m1.ok, "overlay scope-mode failed: {:?}", m1.error_message);
+        assert_eq!(
+            node.weave_scope_view(wid.to_string()).active_mode,
+            CollectionMode::Table
+        );
+
+        let u1 = node.eval_kcats(wid.to_string(), "unfocus 🗑️".to_string());
+        assert!(u1.ok, "overlay unfocus failed: {:?}", u1.error_message);
+        assert_eq!(node.weave_scope_view(wid.to_string()).focus_id, None);
+
+        let f2 = node.eval_kcats(wid.to_string(), r#""ws_subverse" focus 🗑️ 🔳 focus 🗑️"#.to_string());
+        assert!(f2.ok, "overlay root reset failed: {:?}", f2.error_message);
+        assert_eq!(node.weave_scope_view(wid.to_string()).focus_id, None);
+
+        // 4. Pure `in-scope` unwraps Message-wrapped scope card and sends [part_of "ws_subverse"]
+        let is1 = node.eval_kcats(
+            wid.to_string(),
+            r#"[[type "Message"] [id "msg_wrap"]] association [content] [[type "Workspace"] [id "ws_subverse"]] association assign "Explain parity" in-scope send"#.to_string(),
+        );
+        assert!(is1.ok, "in-scope send failed: {:?}", is1.error_message);
+        assert!(wait_until(2000, || node.weave_items(wid.to_string()).len() == 3));
+        assert!(wait_until(2000, || {
+            let scoped = node.eval_kcats(
+                "workspace".to_string(),
+                r#""ws_subverse" children graph-query 📏"#.to_string(),
+            );
+            let ok = scoped.ok && node.stack_items_edn().first().is_some_and(|s| s == "2");
+            if !node.stack_items_edn().is_empty() {
+                node.drop_slot(0);
+            }
+            ok
+        }));
+    }

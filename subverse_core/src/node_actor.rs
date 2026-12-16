@@ -235,6 +235,8 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
     let weaves_input = spawn_single_pipe(&weak, &mut aborts, "weaves/input", handle_weaves_input);
     let weaves_task = spawn_single_pipe(&weak, &mut aborts, "weaves/task", handle_weaves_task);
     let weaves_items = spawn_stream_pipe(&weak, &mut aborts, "weaves/items", handle_weaves_items);
+    let weaves_scope = spawn_single_pipe(&weak, &mut aborts, "weaves/scope", handle_weaves_scope);
+    let weaves_focus = spawn_single_pipe(&weak, &mut aborts, "weaves/focus", handle_weaves_focus);
     let weaves_pause = spawn_single_pipe(&weak, &mut aborts, "weaves/pause", handle_weaves_pause);
     let weaves_resume =
         spawn_single_pipe(&weak, &mut aborts, "weaves/resume", handle_weaves_resume);
@@ -271,6 +273,8 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
         ("input", weaves_input),
         ("task", weaves_task),
         ("items", weaves_items),
+        ("scope", weaves_scope),
+        ("focus", weaves_focus),
         ("pause", weaves_pause),
         ("resume", weaves_resume),
         ("hide", weaves_hide),
@@ -840,10 +844,300 @@ async fn handle_weaves_task(node: Arc<SubverseNode>, raw_wid: Item) -> Result<It
     Ok(w.task_handle.clone().unwrap_or(Item::Nothing))
 }
 
+fn resolve_focus_target_id(item: &Item) -> Option<String> {
+    if matches!(item, Item::Nothing) || !axiom::is_truthy(item) {
+        return None;
+    }
+    if let Some(s) = item_as_str(item) {
+        let t = s.trim();
+        return (!t.is_empty()).then(|| t.to_string());
+    }
+    if let Some(e) = extract_assoc_entries(item) {
+        if let Some(tid) = e
+            .get("target_id")
+            .and_then(item_as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(tid);
+        }
+        return mapper::canonical_target_id_for_entries(&e)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    None
+}
+
+fn parse_collection_mode_str(s: &str) -> Result<CollectionMode, String> {
+    match s {
+        "list" => Ok(CollectionMode::List),
+        "grid" => Ok(CollectionMode::Grid),
+        "table" => Ok(CollectionMode::Table),
+        _ => Err(format!(
+            "Unsupported scope mode '{s}' (expected \"list\", \"grid\", or \"table\")."
+        )),
+    }
+}
+
+fn collection_mode_str(mode: CollectionMode) -> &'static str {
+    match mode {
+        CollectionMode::List => "list",
+        CollectionMode::Grid => "grid",
+        CollectionMode::Table => "table",
+    }
+}
+
+fn build_weave_scope_item(
+    db_path: &Path,
+    wid: &str,
+    w: &WeaveInstance,
+    focus_override: Option<Option<&str>>,
+) -> Item {
+    let computed = compute_weave_scope_data_for(db_path, w, focus_override);
+    let breadcrumbs: List = computed
+        .breadcrumbs
+        .iter()
+        .map(|c| {
+            assoc::Association::derive_iter([
+                (fit!("id"), c.item_id.clone().fit()),
+                (fit!("title"), c.title.clone().fit()),
+            ])
+            .fit()
+        })
+        .collect();
+    let header_item = computed
+        .focused_header_record
+        .as_ref()
+        .map(|r| r.item.clone())
+        .unwrap_or(Item::Nothing);
+    let slice_items: List = computed
+        .slice_records
+        .iter()
+        .map(|r| r.item.clone())
+        .collect();
+    let mut seen_rollups: HashSet<String> = HashSet::new();
+    let mut rollups_vec: Vec<Item> = Vec::new();
+    for rec in &computed.slice_records {
+        let meta = extract_weave_item_meta(&rec.id, &rec.item);
+        let ru_opt = computed
+            .rollups
+            .get(&meta.canonical_id)
+            .or_else(|| computed.rollups.get(&rec.id))
+            .or_else(|| {
+                meta.outer_id
+                    .as_deref()
+                    .and_then(|oid| computed.rollups.get(oid))
+            });
+        if let Some(ru) = ru_opt {
+            if seen_rollups.insert(ru.target_id.clone()) {
+                let status_val = ru
+                    .active_status
+                    .as_ref()
+                    .map(|s| s.clone().fit())
+                    .unwrap_or(Item::Nothing);
+                rollups_vec.push(
+                    assoc::Association::derive_iter([
+                        (fit!("type"), fit!("ScopeRollup")),
+                        (fit!("target_id"), ru.target_id.clone().fit()),
+                        (fit!("is_scope?"), ru.is_scope.fit()),
+                        (fit!("child_count"), Item::Int(ru.child_count as i64)),
+                        (
+                            fit!("descendant_count"),
+                            Item::Int(ru.descendant_count as i64),
+                        ),
+                        (fit!("latest_preview"), ru.latest_preview.clone().fit()),
+                        (fit!("active_status"), status_val),
+                    ])
+                    .fit(),
+                );
+            }
+        }
+    }
+    let rollups_list: List = rollups_vec.into_iter().collect();
+    let focus_val = computed
+        .effective_focus_id
+        .map(|s| s.fit())
+        .unwrap_or(Item::Nothing);
+    assoc::Association::derive_iter([
+        (fit!("type"), fit!("WeaveScope")),
+        (fit!("weave_id"), wid.to_string().fit()),
+        (fit!("title"), w.summary.title.clone().fit()),
+        (fit!("focus_id"), focus_val),
+        (fit!("branch_on_input?"), computed.branch_on_input.fit()),
+        (
+            fit!("mode"),
+            collection_mode_str(computed.active_mode).to_string().fit(),
+        ),
+        (fit!("breadcrumbs"), breadcrumbs.fit()),
+        (fit!("header"), header_item),
+        (fit!("items"), slice_items.fit()),
+        (fit!("rollups"), rollups_list.fit()),
+    ])
+    .fit()
+}
+
+async fn handle_weaves_scope(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let (wid_q, focus_override): (String, Option<Option<String>>) =
+        if let Some(s) = item_as_str(&arg) {
+            (s, None)
+        } else if let Some(e) = extract_assoc_entries(&arg) {
+            let wid_q = e
+                .get("weave")
+                .or_else(|| e.get("weave_id"))
+                .and_then(item_as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "weaves/scope association requires [weave \"...\"] or [weave_id \"...\"]."
+                        .to_string()
+                })?;
+            let ov = e
+                .get("focus")
+                .or_else(|| e.get("target"))
+                .map(resolve_focus_target_id);
+            (wid_q, ov)
+        } else {
+            return Err(
+                "weaves/scope requires a weave_id/title string or [[weave ...] ...] association."
+                    .to_string(),
+            );
+        };
+    let (scope_item, needs_dm_slot_poll) = {
+        let guard = node.inner.lock().unwrap();
+        let wid = lookup_weave_id_for_active(&guard, &wid_q)
+            .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
+        let w = guard
+            .weaves
+            .get(&wid)
+            .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
+        let ov_ref = focus_override.as_ref().map(|o| o.as_deref());
+        let item = build_weave_scope_item(&node.db_path, &wid, w, ov_ref);
+        let poll_needed = w.kind == WeaveKind::Peer && w.input_caps.len() <= 2;
+        (item, poll_needed)
+    };
+    if needs_dm_slot_poll {
+        let weak = Arc::downgrade(&node);
+        TOKIO_RT.spawn(async move {
+            let Some(n) = weak.upgrade() else {
+                return;
+            };
+            crate::mesh_watchers::poll_peer_dm_slots_async(&n).await;
+        });
+    }
+    Ok(scope_item)
+}
+
+async fn handle_weaves_focus(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let (wid, scope_item, changed) = {
+        let mut guard = node.inner.lock().unwrap();
+        let (wid_q, do_pop, set_focus, set_mode): (
+            String,
+            bool,
+            Option<Option<String>>,
+            Option<CollectionMode>,
+        ) = if let Some(s) = item_as_str(&arg) {
+            (s, false, Some(None), None)
+        } else if let Some(e) = extract_assoc_entries(&arg) {
+            let wid_q = e
+                .get("weave")
+                .or_else(|| e.get("weave_id"))
+                .and_then(item_as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "weaves/focus association requires [weave \"...\"] or [weave_id \"...\"]."
+                        .to_string()
+                })?;
+            let do_pop = e.get("pop").is_some_and(axiom::is_truthy);
+            let set_focus = if do_pop {
+                None
+            } else {
+                e.get("focus")
+                    .or_else(|| e.get("target"))
+                    .map(resolve_focus_target_id)
+            };
+            let set_mode = match e.get("mode").and_then(item_as_str) {
+                Some(m_str) => Some(parse_collection_mode_str(
+                    m_str.trim().to_ascii_lowercase().as_str(),
+                )?),
+                None => None,
+            };
+            (wid_q, do_pop, set_focus, set_mode)
+        } else {
+            return Err(
+                "weaves/focus requires a weave_id/title string or [[weave ...] ...] association."
+                    .to_string(),
+            );
+        };
+        let wid = lookup_weave_id_for_active(&guard, &wid_q)
+            .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
+        let w = guard
+            .weaves
+            .get_mut(&wid)
+            .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
+        let mut ch = false;
+        if do_pop {
+            if let Some(ref cur_fid) = w.focus_id {
+                let parent = w
+                    .items
+                    .iter()
+                    .rev()
+                    .find(|r| {
+                        r.id == *cur_fid
+                            || extract_weave_item_meta(&r.id, &r.item).matches_id(cur_fid)
+                    })
+                    .and_then(|r| extract_weave_item_meta(&r.id, &r.item).parent_id)
+                    .filter(|pid| {
+                        w.items.iter().any(|r| {
+                            r.id == *pid
+                                || extract_weave_item_meta(&r.id, &r.item).matches_id(pid)
+                        })
+                    });
+                w.focus_id = parent;
+                ch = true;
+            }
+        } else if let Some(next_focus) = set_focus {
+            if w.focus_id != next_focus {
+                w.focus_id = next_focus;
+                ch = true;
+            }
+        }
+        if let Some(mode) = set_mode {
+            let scope_key = w.focus_id.clone().unwrap_or_default();
+            if w.scope_modes.get(&scope_key).copied() != Some(mode) {
+                w.scope_modes.insert(scope_key, mode);
+                ch = true;
+            }
+        }
+        let scope_item = build_weave_scope_item(&node.db_path, &wid, w, None);
+        (wid, scope_item, ch)
+    };
+    if changed {
+        node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+    }
+    Ok(scope_item)
+}
+
 async fn handle_weaves_items(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Vec<Item>, String> {
-    let wid_q = item_as_str(&raw_wid).ok_or_else(|| {
-        "weaves/items requires a weave_id or title string.".to_string()
-    })?;
+    let (wid_q, scoped, focus_override): (String, bool, Option<Option<String>>) =
+        if let Some(s) = item_as_str(&raw_wid) {
+            (s, false, None)
+        } else if let Some(e) = extract_assoc_entries(&raw_wid) {
+            let wid_q = e
+                .get("weave")
+                .or_else(|| e.get("weave_id"))
+                .and_then(item_as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "weaves/items association requires [weave \"...\"] or [weave_id \"...\"]."
+                        .to_string()
+                })?;
+            let ov = e
+                .get("focus")
+                .or_else(|| e.get("target"))
+                .map(resolve_focus_target_id);
+            (wid_q, true, ov)
+        } else {
+            return Err("weaves/items requires a weave_id/title string or association.".to_string());
+        };
     let (items_out, needs_dm_slot_poll) = {
         let guard = node.inner.lock().unwrap();
         let wid = lookup_weave_id_for_active(&guard, &wid_q)
@@ -852,7 +1146,16 @@ async fn handle_weaves_items(node: Arc<SubverseNode>, raw_wid: Item) -> Result<V
             .weaves
             .get(&wid)
             .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
-        let items = w.items.iter().map(|r| r.item.clone()).collect();
+        let items = if scoped {
+            let ov_ref = focus_override.as_ref().map(|o| o.as_deref());
+            compute_weave_scope_data_for(&node.db_path, w, ov_ref)
+                .slice_records
+                .into_iter()
+                .map(|r| r.item)
+                .collect()
+        } else {
+            w.items.iter().map(|r| r.item.clone()).collect()
+        };
         let poll_needed = w.kind == WeaveKind::Peer && w.input_caps.len() <= 2;
         (items, poll_needed)
     };

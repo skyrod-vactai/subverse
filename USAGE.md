@@ -808,6 +808,9 @@ Weaves stay contact/source-oriented on the left sidebar while organizing arbitra
   - Tap **`⑂ Branch`** on any weave item to zoom into a branch rooted at that item.
   - Control/reply associations marked `[no_branch? ✅]` (such as Antigravity `AgyControl` or `ToolApprovalResponse` packets) stay attached to the active scope without opening a new branch.
 - **`List | Grid | Table` projection modes**: Switch per-scope view mode from the weave header bar. **`Table`** mode unwraps `Message`-wrapped associations into structured comparison columns with per-row **`Open ›`**, **`⑂ Branch`**, and **`+`** (push onto stack) actions.
+- **Headless / `kcats` scope parity**:
+  - From any weave REPL/workbench: `<card_or_id> focus`, `unfocus`, `scope`, `"table" scope-mode`, and `<scope_card_or_id> <msg_or_assoc> in-scope send`.
+  - From the global workspace or `subverse -i` IPC: `"Antigravity" weave-scope`, `[[weave "Antigravity"] [focus "ws_subverse"] [mode "table"]] association weave-focus` (`node [weaves scope]` / `node [weaves focus]`), `[[weave "Antigravity"] [focus "ws_subverse"]] association node [weaves items] 🔍 🔀 ask liberator collect 🔀 🗑️`, and `<scope> children trusted graph-query`.
 - **Live in-place updates (`[replace ✅]` & `Snippet`)**:
   - Items with `[replace ✅]` and `[replace_key "<key>"]` update an existing item in place both live and when hydrating from `subverse.db`.
   - `[type Snippet]` events patch an existing target (`[target "<id>"]`) via `[code "[status] \"thinking\" assign"]`, or remove it via `[op "tombstone"]` (also accepts `"delete"`).
@@ -820,6 +823,9 @@ Weaves stay contact/source-oriented on the left sidebar while organizing arbitra
 
 [[type "Snippet"] [target "ws_subverse"] [code "[status] \"thinking\" assign"]] association send
 [[type "Snippet"] [target "staged_notice_1"] [op "tombstone"] [code ""]] association send
+
+;; Headless/stack-driven alternative: push a Workspace card onto stack and ask directly
+"Summarize scope zoom" in-scope send
 ```
 
 ---
@@ -843,13 +849,15 @@ Talk to local Antigravity SDK workspace agents directly from Desktop or Android 
    ```
 3. Launch the bridge daemon (auto-accepts pairing invites and prints the Root Address, libp2p Listen addrs, and QR Invite):
    ```bash
-   ./bridges/antigravity/run_bridge.sh
+   GEMINI_API_KEY="your_key" ./bridges/antigravity/run_bridge.sh
    ```
-   By default [`bridges/antigravity/run_bridge.sh`](bridges/antigravity/run_bridge.sh) stores node state in `bridges/antigravity/.bridge_data` (`SUBVERSE_BRIDGE_DATA_DIR` to override) and pre-configures four workspaces (`subverse`, `kcats`, `graph_node`, `homeassistant`) at `model=auto`, `effort=high`, `policy=confirm`. Override or pass custom workspaces via CLI flags:
+   (Or authenticate via Vertex AI using `GOOGLE_GENAI_USE_VERTEXAI=1`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION`.)
+   By default [`bridges/antigravity/run_bridge.sh`](bridges/antigravity/run_bridge.sh) stores node state in `bridges/antigravity/.bridge_data` (`SUBVERSE_BRIDGE_DATA_DIR` to override) and pre-configures four workspaces (`subverse`, `kcats`, `graph_node`, `homeassistant`) at `model=auto`, `effort=high`, `policy=confirm`. Override or pass custom workspaces and default policy (`--default-policy turbo` or `SUBVERSE_AGY_POLICY=turbo`):
    ```bash
-   bridges/antigravity/.venv/bin/python -m antigravity_bridge.bridge \
-     --data-dir ~/.local/share/subverse-agy-bridge \
-     --workspace myproj=/path/to/myproj
+   SUBVERSE_AGY_POLICY=turbo GEMINI_API_KEY="your_key" \
+     bridges/antigravity/.venv/bin/python -m antigravity_bridge.bridge \
+       --data-dir ~/.local/share/subverse-agy-bridge \
+       --workspace myproj=/path/to/myproj
    ```
 
 ### 2. Pairing & Navigating Workspaces / Conversations
@@ -877,6 +885,9 @@ When inside the `Antigravity` DM weave (focused on either a `ws_<slug>` workspac
 - **Security policy**:
   - `policy-confirm` *(default)*: file edits inside the workspace run autonomously; shell commands pause and post a `ToolApprovalRequest` card in the weave (`status = "awaiting approval"`).
   - `policy-strict`: read-only by default; approve every edit or shell command.
-  - `policy-autonomous`: allow tool calls inside configured workspaces without pausing.
+  - `policy-turbo`: auto-approve shell commands & file edits inside configured workspaces (switching to Turbo mid-turn also immediately unblocks pending approvals in that scope).
 - **Status & staging**: `agy-status`, `agy-send`, `agy-clear-staged`
-- **Approvals**: `approve-latest` / `deny-latest` respond directly in the active scope, or push a specific `ToolApprovalRequest` onto the stack (**`+`**) and tap `approve` or `deny` followed by `send`.
+- **Approvals & chat shortcuts**:
+  - Run `approve-latest` / `deny-latest` followed by `send`, OR push a specific `ToolApprovalRequest` onto the stack (`+`) and run `approve` / `deny` + `send`.
+  - Plain-text replies in chat also work directly (`approve`, `yes`, `y`, `ok` or `deny`, `no`, `n`) without branching a new conversation, as do slash shortcuts (`/turbo`, `/confirm`, `/strict`, `/pro`, `/flash`, `/auto`, `/effort low|medium|high`, `/status`, `/send`, `/clear`).
+  - With a `Workspace` card pushed onto the stack (`+`): click `focus` to zoom the weave into that workspace, or type a prompt string `"..."` followed by `in-scope` + `send`.

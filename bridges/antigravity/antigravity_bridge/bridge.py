@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
+import os
 import signal
 import uuid
 from pathlib import Path
@@ -62,25 +64,28 @@ class AntigravityBridge:
         workspaces: list[tuple[str, str]] | None = None,
         state_path: str | Path | None = None,
         module_path: str | Path = AGY_MODULE_PATH,
+        default_policy: str = "confirm",
     ) -> None:
         self.client = client
         self.backend = backend
         self.workspaces = workspaces or list(DEFAULT_WORKSPACES)
         self.workspace_map: dict[str, str] = {slug: path for slug, path in self.workspaces}
         self.default_slug = self.workspaces[0][0]
+        self.default_policy = "turbo" if default_policy == "autonomous" else default_policy
         self.state_path = Path(state_path) if state_path else (client.data_dir / "bridge_state.json")
         self.module_path = Path(module_path)
 
         self.root_address: str = ""
-        self.module_published: bool = False
+        self.published_module_sha256: str = ""
         self.seeded_weaves: set[str] = set()
+        self._synced_cards_this_boot: set[str] = set()
         self.processed_ids: set[str] = set()
 
         # Parent pointers (item_id / canon_id -> part_of) so deeply nested turns stay in convo/workspace
         self.item_parents: dict[str, str] = {}
         self.convo_to_workspace: dict[str, str] = {}
         self.workspace_configs: dict[str, ScopeConfig] = {
-            slug: ScopeConfig(workspace_slug=slug, workspace_path=path)
+            slug: ScopeConfig(workspace_slug=slug, workspace_path=path, policy=self.default_policy)
             for slug, path in self.workspaces
         }
         self.convo_configs: dict[str, ScopeConfig] = {}
@@ -104,20 +109,55 @@ class AntigravityBridge:
             raw = json.loads(self.state_path.read_text(encoding="utf-8"))
         except Exception:
             return
-        self.module_published = bool(raw.get("module_published", False))
+        self.published_module_sha256 = str(raw.get("published_module_sha256") or "")
         self.seeded_weaves = set(raw.get("seeded_weaves", []))
         self.processed_ids = set(raw.get("processed_ids", []))
         self.item_parents = dict(raw.get("item_parents", {}))
         self.convo_to_workspace = dict(raw.get("convo_to_workspace", {}))
+        for slug, cfg_raw in (raw.get("workspace_configs") or {}).items():
+            if slug in self.workspace_configs and isinstance(cfg_raw, dict):
+                cfg = self.workspace_configs[slug]
+                if cfg_raw.get("model"):
+                    cfg.model = str(cfg_raw["model"])
+                if cfg_raw.get("effort"):
+                    cfg.effort = str(cfg_raw["effort"])
+                if cfg_raw.get("policy"):
+                    pol = str(cfg_raw["policy"])
+                    cfg.policy = "turbo" if pol == "autonomous" else pol
+        for cid, cfg_raw in (raw.get("convo_configs") or {}).items():
+            if isinstance(cfg_raw, dict):
+                slug = str(cfg_raw.get("workspace_slug") or "")
+                if slug in self.workspace_map:
+                    pol = str(cfg_raw.get("policy") or self.workspace_configs[slug].policy)
+                    self.convo_configs[cid] = ScopeConfig(
+                        workspace_slug=slug,
+                        workspace_path=self.workspace_map[slug],
+                        model=str(cfg_raw.get("model") or self.workspace_configs[slug].model),
+                        effort=str(cfg_raw.get("effort") or self.workspace_configs[slug].effort),
+                        policy="turbo" if pol == "autonomous" else pol,
+                    )
 
     def _save_state(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "module_published": self.module_published,
+            "published_module_sha256": self.published_module_sha256,
             "seeded_weaves": sorted(self.seeded_weaves),
             "processed_ids": sorted(self.processed_ids),
             "item_parents": self.item_parents,
             "convo_to_workspace": self.convo_to_workspace,
+            "workspace_configs": {
+                slug: {"model": c.model, "effort": c.effort, "policy": c.policy}
+                for slug, c in self.workspace_configs.items()
+            },
+            "convo_configs": {
+                cid: {
+                    "workspace_slug": c.workspace_slug,
+                    "model": c.model,
+                    "effort": c.effort,
+                    "policy": c.policy,
+                }
+                for cid, c in self.convo_configs.items()
+            },
         }
         self.state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
@@ -125,10 +165,12 @@ class AntigravityBridge:
         await self.client.start()
         persona = await self.client.current_persona()
         self.root_address = str(persona.get("address", ""))
-        if not self.module_published and self.module_path.exists():
-            await self.client.publish_module_file(self.module_path)
-            self.module_published = True
-            self._save_state()
+        if self.module_path.exists():
+            mod_sha = hashlib.sha256(self.module_path.read_bytes()).hexdigest()
+            if self.published_module_sha256 != mod_sha:
+                await self.client.publish_module_file(self.module_path)
+                self.published_module_sha256 = mod_sha
+                self._save_state()
 
     async def aclose(self) -> None:
         for t in list(self._active_turn_tasks):
@@ -164,6 +206,7 @@ class AntigravityBridge:
                 },
             )
         self.seeded_weaves.add(weave_id)
+        self._synced_cards_this_boot.add(weave_id)
         self._save_state()
 
     def _canonical_ids(self, item: dict[str, Any]) -> tuple[str, str, dict[str, Any] | str, str | None, str | None]:
@@ -230,8 +273,9 @@ class AntigravityBridge:
             return found_ws, found_convo, found_convo
 
         slug = found_ws or self.default_slug
-        if no_branch and part_of:
-            return slug, part_of, part_of
+        if no_branch:
+            target = part_of if part_of else _ws_id(slug)
+            return slug, target, target
         convo_id = part_of if part_of else canon_id
         self.convo_to_workspace[convo_id] = slug
         return slug, convo_id, convo_id
@@ -317,6 +361,7 @@ class AntigravityBridge:
                 "tool": info.tool_name,
                 "command": info.command_or_summary,
                 "reason": info.reason,
+                "hint": "Reply 'approve' or 'deny' (or '/turbo' to auto-approve commands), or run: approve-latest send",
                 "status": status_str,
                 "no_branch?": True,
                 "replace": True,
@@ -477,6 +522,7 @@ class AntigravityBridge:
                     "tool": info.tool_name,
                     "command": info.command_or_summary,
                     "reason": info.reason,
+                    "hint": "Reply 'approve' or 'deny' (or '/turbo' to auto-approve commands), or run: approve-latest send",
                     "status": "pending",
                     "no_branch?": True,
                     "replace": True,
@@ -504,8 +550,73 @@ class AntigravityBridge:
         finally:
             await self._patch_workspace_card(weave_id, slug, '[status] "idle" assign')
 
+    async def _auto_approve_pending_for_scope(
+        self, weave_id: str, slug: str, scope_id: str, *, include_all_in_weave: bool = False
+    ) -> None:
+        matching: list[str] = []
+        ws_id = _ws_id(slug)
+        for cand in list(self.pending_order):
+            entry = self.pending_approvals.get(cand)
+            if not entry or entry[0] != weave_id:
+                continue
+            if include_all_in_weave or entry[1] == scope_id or entry[2] == scope_id or scope_id == ws_id:
+                matching.append(cand)
+        for req_id in matching:
+            await self._handle_approval_response(weave_id, scope_id, {"request_id": req_id, "approved": True})
+
+    def _matching_pending_for_scope(self, weave_id: str, part_of: str | None) -> str | None:
+        if not self.pending_order:
+            return None
+        resolved_scope = part_of
+        cur = part_of
+        seen: set[str] = set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            if cur in self.convo_to_workspace or cur.startswith("ws_"):
+                resolved_scope = cur
+                break
+            cur = self.item_parents.get(cur)
+        for cand in reversed(self.pending_order):
+            entry = self.pending_approvals.get(cand)
+            if not entry or entry[0] != weave_id:
+                continue
+            if resolved_scope is None or entry[1] == resolved_scope or entry[2] == resolved_scope:
+                return cand
+        for cand in reversed(self.pending_order):
+            entry = self.pending_approvals.get(cand)
+            if entry and entry[0] == weave_id:
+                return cand
+        return None
+
+    @staticmethod
+    def _parse_slash_control(prompt: str) -> tuple[str, str] | None:
+        parts = prompt.strip().lower().split()
+        if not parts or not parts[0].startswith("/"):
+            return None
+        cmd = parts[0]
+        arg = parts[1] if len(parts) > 1 else ""
+        if cmd in ("/turbo", "/autonomous"):
+            return ("set_policy", "turbo")
+        if cmd == "/confirm":
+            return ("set_policy", "confirm")
+        if cmd == "/strict":
+            return ("set_policy", "strict")
+        if cmd in ("/pro", "/flash", "/auto"):
+            return ("set_model", cmd[1:])
+        if cmd == "/model" and arg in ("auto", "pro", "flash"):
+            return ("set_model", arg)
+        if cmd == "/effort" and arg in ("low", "medium", "high"):
+            return ("set_effort", arg)
+        if cmd == "/status":
+            return ("status", "now")
+        if cmd == "/send":
+            return ("flush_staged", "now")
+        if cmd == "/clear":
+            return ("clear_staged", "now")
+        return None
+
     async def _handle_control(
-        self, weave_id: str, slug: str, scope_id: str, content: dict[str, Any]
+        self, weave_id: str, slug: str, scope_id: str, content: dict[str, Any], *, from_root: bool = False
     ) -> None:
         action = str(content.get("action") or "")
         value = str(content.get("value") or "")
@@ -515,16 +626,37 @@ class AntigravityBridge:
             cfg.model = value
             if scope_id == _ws_id(slug):
                 await self._patch_workspace_card(weave_id, slug, f"[model] {kcats_str(value)} assign")
+            self._save_state()
             await self._emit_status_card(weave_id, scope_id, slug)
         elif action == "set_effort" and value:
             cfg.effort = value
             if scope_id == _ws_id(slug):
                 await self._patch_workspace_card(weave_id, slug, f"[effort] {kcats_str(value)} assign")
+            self._save_state()
             await self._emit_status_card(weave_id, scope_id, slug)
         elif action == "set_policy" and value:
-            cfg.policy = value
-            if scope_id == _ws_id(slug):
-                await self._patch_workspace_card(weave_id, slug, f"[policy] {kcats_str(value)} assign")
+            norm_pol = "turbo" if value == "autonomous" else value
+            cfg.policy = norm_pol
+            target_slugs = list(self.workspace_map.keys()) if (from_root and norm_pol == "turbo") else [slug]
+            for s in target_slugs:
+                if scope_id == _ws_id(s) or from_root:
+                    self.workspace_configs[s].policy = norm_pol
+                    await self._patch_workspace_card(weave_id, s, f"[policy] {kcats_str(norm_pol)} assign")
+            if norm_pol == "turbo":
+                ws_id = _ws_id(slug)
+                for cid, ccfg in self.convo_configs.items():
+                    if from_root or cid == scope_id or (scope_id == ws_id and ccfg.workspace_slug == slug):
+                        ccfg.policy = "turbo"
+                for _, entry in list(self.pending_approvals.items()):
+                    if entry[0] == weave_id and (from_root or entry[1] == scope_id or entry[2] == scope_id or scope_id == ws_id):
+                        pending_slug = entry[2].removeprefix("ws_")
+                        self._get_scope_config(pending_slug, entry[1]).policy = "turbo"
+                self._save_state()
+                await self._auto_approve_pending_for_scope(
+                    weave_id, slug, scope_id, include_all_in_weave=from_root
+                )
+            else:
+                self._save_state()
             await self._emit_status_card(weave_id, scope_id, slug)
         elif action == "status":
             await self._emit_status_card(weave_id, scope_id, slug)
@@ -554,7 +686,7 @@ class AntigravityBridge:
             wid = str(w.get("weave_id") or "")
             if not wid.startswith("peer:"):
                 continue
-            if wid not in self.seeded_weaves:
+            if wid not in self.seeded_weaves or wid not in self._synced_cards_this_boot:
                 await self._seed_workspaces_in_weave(wid)
 
             items = await self.client.weave_items(wid)
@@ -588,21 +720,22 @@ class AntigravityBridge:
 
                 if ctype == "agycontrol":
                     slug, scope_id, _ = self._resolve_workspace_and_convo(canon_id, part_of, no_branch=True)
-                    await self._handle_control(wid, slug, scope_id, content)  # type: ignore[arg-type]
+                    await self._handle_control(
+                        wid, slug, scope_id, content, from_root=(part_of is None)  # type: ignore[arg-type]
+                    )
                     continue
-
-                slug, scope_id, convo_id = self._resolve_workspace_and_convo(
-                    canon_id, part_of, no_branch=no_branch
-                )
 
                 # Solo Image or File/FileAttachment -> stage without invoking backend
                 if isinstance(content, dict) and ctype in ("image", "file", "fileattachment"):
+                    slug, scope_id, convo_id = self._resolve_workspace_and_convo(
+                        canon_id, part_of, no_branch=no_branch
+                    )
                     att = await self._extract_attachment(canon_id, content)
                     if att is not None:
                         await self._stage_attachment(wid, convo_id, att)
                     continue
 
-                # Extract prompt text from string or Document/association
+                # Extract prompt text before conversation resolution so approvals & `/...` shortcuts stay `no_branch`
                 prompt = ""
                 if isinstance(content, str):
                     prompt = content.strip()
@@ -617,6 +750,37 @@ class AntigravityBridge:
 
                 if not prompt:
                     continue
+
+                prompt_low = prompt.lower()
+                if prompt_low in ("y", "yes", "approve", "approved", "ok", "n", "no", "deny", "denied"):
+                    pending_req = self._matching_pending_for_scope(wid, part_of)
+                    if pending_req is not None:
+                        await self._handle_approval_response(
+                            wid,
+                            part_of or pending_req,
+                            {
+                                "request_id": pending_req,
+                                "approved": prompt_low in ("y", "yes", "approve", "approved", "ok"),
+                            },
+                        )
+                        continue
+
+                slash_ctrl = self._parse_slash_control(prompt)
+                if slash_ctrl is not None:
+                    act, val = slash_ctrl
+                    slug, scope_id, _ = self._resolve_workspace_and_convo(canon_id, part_of, no_branch=True)
+                    await self._handle_control(
+                        wid,
+                        slug,
+                        scope_id,
+                        {"action": act, "value": val},
+                        from_root=(part_of is None),
+                    )
+                    continue
+
+                slug, scope_id, convo_id = self._resolve_workspace_and_convo(
+                    canon_id, part_of, no_branch=no_branch
+                )
 
                 atts = self._pop_staged_for_turn(slug, convo_id)
                 await self._clear_staged_notice(wid, convo_id)
@@ -670,7 +834,12 @@ async def _async_main(args: argparse.Namespace) -> None:
         auto_accept_invites=True,
     )
     backend = LiveAntigravityBackend(app_data_dir=str(Path(args.data_dir) / "antigravity"))
-    bridge = AntigravityBridge(client=client, backend=backend, workspaces=workspaces)
+    bridge = AntigravityBridge(
+        client=client,
+        backend=backend,
+        workspaces=workspaces,
+        default_policy=args.default_policy,
+    )
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -715,6 +884,12 @@ def main() -> None:
         help="Workspace slug=/path/to/dir (repeatable; defaults to user workspaces)",
     )
     parser.add_argument("--poll-interval", type=float, default=0.25)
+    parser.add_argument(
+        "--default-policy",
+        default=os.environ.get("SUBVERSE_AGY_POLICY", "confirm"),
+        choices=["strict", "confirm", "turbo", "autonomous"],
+        help="Default safety policy for new workspaces (env: SUBVERSE_AGY_POLICY)",
+    )
     args = parser.parse_args()
     asyncio.run(_async_main(args))
 

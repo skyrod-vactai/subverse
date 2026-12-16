@@ -71,6 +71,28 @@
                           ⚖️ ▶️
                           [[s? r? cites t?] [t? [[id 1️⃣]]]] 🎒
                           [s?]]]]]
+  [children [[spec [[[[association string] target]] [list list]]]
+             [doc "Query builder for items directly inside target scope (`part_of`; compose with `trusted`, `graph-query`, or `graph-watch`)."]
+             [definition [[string?] 🛡️ [🗑️]
+                          [[[[content id] 🔍] [🔳] 🩹 ▶️] 🛡️
+                           [•🗑️]
+                           [[target_id id doc_id audio_id stream_id] [or or or or] 🤹 •🗑️]
+                           ⚖️ ▶️]
+                          ⚖️ ▶️
+                          [[s? [[part_of 1️⃣]]]] 🎒
+                          [s?]]]]]
+  [in-scope [[spec [[[[association string] payload] [[association string] scope]] [association]]]
+             [doc "Pure transform attaching `[part_of <scope_id>]` referencing scope (NoS) onto payload (ToS), wrapping plain strings as a Note."]
+             [definition [[[string?] 🛡️ [🗑️]
+                           [[[[content id] 🔍] [🔳] 🩹 ▶️] 🛡️
+                            [•🗑️]
+                            [[target_id id doc_id audio_id stream_id] [or or or or] 🤹 •🗑️]
+                            ⚖️ ▶️]
+                           ⚖️ ▶️] 🪄
+                          [string?] 🛡️
+                          [🗑️ [[type "Note"] [text 1️⃣] [part_of 2️⃣]] 🎒 association]
+                          [🔀 [part_of] 🔀 assign]
+                          ⚖️ ▶️]]]]
   [item-ref [[spec [[[[association string] target]] [ItemRef]]]
              [doc "Builds a canonical ItemRef association targeting an item or ID string."]
              [definition [[string?] 🛡️

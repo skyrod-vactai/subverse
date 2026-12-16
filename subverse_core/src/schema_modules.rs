@@ -901,6 +901,10 @@ pub(crate) fn build_weave_overlay_env(
         .map(|w| w.data.to_string())
         .collect();
     protected_words.insert("send".to_string());
+    protected_words.insert("focus".to_string());
+    protected_words.insert("unfocus".to_string());
+    protected_words.insert("scope".to_string());
+    protected_words.insert("scope-mode".to_string());
 
     let local_roots: HashSet<String> = guard.personas_keys.keys().cloned().collect();
     let weave_opt = guard.weaves.get(weave_id);
@@ -967,19 +971,35 @@ pub(crate) fn build_weave_overlay_env(
             }
         }
 
-        if w.summary.has_local_input && is_weave_writable_by(w, &guard.active_root_address) {
-            let wid_lit =
-                serde_json::to_string(weave_id).unwrap_or_else(|_| format!("\"{weave_id}\""));
-            let title_safe = w.summary.title.replace('"', "'");
-            let send_src = format!(
-                "[[send [[spec [[[item payload]] 🔳]] \
-                  [doc \"Sends top-of-stack payload into the '{title_safe}' weave.\"] \
-                  [definition [node [weaves input] 🔍 {wid_lit} ask 📤 •🗑️ 🔀 📮 🗑️]]]]]"
-            );
-            if let Ok(send_ns) = env.register_module_with_axioms(&send_src, &[]) {
-                overlay_namespaces.push(send_ns);
-                local_modules.insert(send_ns, "Subverse".to_string());
-            }
+        let wid_lit =
+            serde_json::to_string(weave_id).unwrap_or_else(|_| format!("\"{weave_id}\""));
+        let title_safe = w.summary.title.replace('"', "'");
+        let writable_send = if w.summary.has_local_input && is_weave_writable_by(w, &guard.active_root_address) {
+            format!(
+                " [send [[spec [[[item payload]] 🔳]] \
+                   [doc \"Sends top-of-stack payload into the '{title_safe}' weave.\"] \
+                   [definition [node [weaves input] 🔍 {wid_lit} ask 📤 •🗑️ 🔀 📮 🗑️]]]]"
+            )
+        } else {
+            String::new()
+        };
+        let overlay_src = format!(
+            "[[focus [[spec [[[[association string boolean] target]] [WeaveScope]]] \
+               [doc \"Zooms '{title_safe}' into a part_of scope item or ID (pass 🔳 for weave root).\"] \
+               [definition [[[weave {wid_lit}] [focus 1️⃣]] 🎒 association node [weaves focus] 🔍 🔀 ask 📤 •🗑️]]]] \
+              [unfocus [[spec [🔳 [WeaveScope]]] \
+               [doc \"Pops one part_of scope level up in '{title_safe}'.\"] \
+               [definition [[[weave {wid_lit}] [pop ✅]] association node [weaves focus] 🔍 🔀 ask 📤 •🗑️]]]] \
+              [scope [[spec [🔳 [WeaveScope]]] \
+               [doc \"Returns the active part_of WeaveScope of '{title_safe}'.\"] \
+               [definition [node [weaves scope] 🔍 {wid_lit} ask 📤 •🗑️]]]] \
+              [scope-mode [[spec [[[string mode]] [WeaveScope]]] \
+               [doc \"Sets '{title_safe}' active scope view mode (\\\"list\\\", \\\"grid\\\", or \\\"table\\\").\"] \
+               [definition [[[weave {wid_lit}] [mode 1️⃣]] 🎒 association node [weaves focus] 🔍 🔀 ask 📤 •🗑️]]]]{writable_send}]"
+        );
+        if let Ok(overlay_ns) = env.register_module_with_axioms(&overlay_src, &[]) {
+            overlay_namespaces.push(overlay_ns);
+            local_modules.insert(overlay_ns, "Subverse".to_string());
         }
     }
 

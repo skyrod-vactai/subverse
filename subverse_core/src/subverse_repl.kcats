@@ -5,6 +5,12 @@
           [doc "Polymorphic weave launcher: accepts either a Weave spec association or a Stream/Pipe (creating a live stream viewer) via `node [weaves new]`."]
           [definition [[pipe?] 🛡️ [🗑️ stream-view-spec] when ▶️
                        node [weaves new] 🔍 🔀 ask 📤 •🗑️]]]]
+  [weave-scope [[spec [[[[association string] weave-or-spec]] [WeaveScope]]]
+                [doc "Inspects a weave's scoped slice, breadcrumbs, mode, and rollups (`\"Antigravity\"` or `[[weave \"...\"] [focus \"...\"]]`) via `node [weaves scope]`."]
+                [definition [node [weaves scope] 🔍 🔀 ask 📤 •🗑️]]]]
+  [weave-focus [[spec [[[[association string] spec-or-weave]] [WeaveScope]]]
+                [doc "Updates a weave's `part_of` focus or display mode (`[[weave \"...\"] [focus \"...\"]]`, `[pop ✅]`, `[mode \"table\"]`, or weave string to reset root) via `node [weaves focus]`."]
+                [definition [node [weaves focus] 🔍 🔀 ask 📤 •🗑️]]]]
   [persona [[spec [[[[string association list] spec]] [Persona]]]
             [doc "Creates and activates a new named persona via `node [personas new]`."]
             [definition [node [personas new] 🔍 🔀 ask 📤 •🗑️]]]]

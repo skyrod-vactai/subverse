@@ -1,5 +1,7 @@
 [[type KcatsModule]
  [id "module_antigravity_bridge_v1"]
+ [replace ✅]
+ [replace_key "module_antigravity_bridge_v1"]
  [name "Antigravity"]
  [code
   [[_ctrl [[spec [[[string value] [string action]] [association]]]
@@ -39,9 +41,9 @@
    [policy-confirm [[spec [🔳 [association]]]
                     [doc "Set safety policy to Confirm: edits allowed in workspace, approve shell commands."]
                     [definition ["set_policy" "confirm" _ctrl]]]]
-   [policy-autonomous [[spec [🔳 [association]]]
-                       [doc "Set safety policy to Autonomous inside configured workspaces."]
-                       [definition ["set_policy" "autonomous" _ctrl]]]]
+   [policy-turbo [[spec [🔳 [association]]]
+                  [doc "Set safety policy to Turbo: auto-approve shell commands & edits in workspace."]
+                  [definition ["set_policy" "turbo" _ctrl]]]]
    [agy-status [[spec [🔳 [association]]]
                 [doc "Request current Antigravity workspace, model, policy, and staging status."]
                 [definition ["status" "now" _ctrl]]]]
@@ -65,9 +67,11 @@
           [definition [🔳 _req-reply]]]]]]
  [suggest
   [[stack] 🔍
-   [[[empty?] [🗑️ [[agy-status 95] [agy-send 90] [policy-confirm 85] [model-pro 82] [model-flash 80] [approve-latest 75] [deny-latest 70]]]]
-    [[first [schema_type] 🔍 ["AgyControl" "ToolApprovalResponse"] 🔀 contains?] [🗑️ [[send 135]]]]
-    [[first [schema_type] 🔍 "ToolApprovalRequest" =] [🗑️ [[approve 130] [deny 125]]]]
+   [[[empty?] [🗑️ [[approve-latest 110] [policy-turbo 105] [agy-status 95] [agy-send 90] [policy-confirm 85] [model-pro 82] [model-flash 80] [deny-latest 70]]]]
+    [[[📏 1 >] 🛡️ [🗑️ second [schema_type] 🔍 "Workspace" =] [🗑️ 🔳] ⚖️ ▶️] [🗑️ [[in-scope 120]]]]
+    [[first [schema_type] 🔍 "Workspace" =] [🗑️ [[focus 120]]]]
+    [[first [schema_type] 🔍 ["AgyControl" "ToolApprovalResponse" "Note"] 🔀 contains?] [🗑️ [[send 120]]]]
+    [[first [schema_type] 🔍 "ToolApprovalRequest" =] [🗑️ [[approve 120] [deny 115]]]]
     [[✅] [🗑️ 🔳]]]
    decide]]]
 association
