@@ -7756,6 +7756,8 @@ END:VCARD\r\n";
             linked_local_roots: Vec::new(),
             focus_id: None,
             scope_modes: HashMap::new(),
+            snippet_bases: HashMap::new(),
+            snippet_logs: HashMap::new(),
         };
 
         let summary = build_weave_summary(&inst, &default_category_defaults_map());
@@ -10783,4 +10785,409 @@ END:VCARD\r\n";
             "expected prompt wake, took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn test_weave_item_notify_override_only_notifies_on_final_response_and_suppresses_backup_status() {
+        struct RecordingHost {
+            store: Mutex<HashMap<String, Vec<u8>>>,
+            notifications: Mutex<Vec<NotificationPayload>>,
+        }
+        impl RecordingHost {
+            fn new() -> Self {
+                Self {
+                    store: Mutex::new(HashMap::new()),
+                    notifications: Mutex::new(Vec::new()),
+                }
+            }
+            fn take_notifications(&self) -> Vec<NotificationPayload> {
+                std::mem::take(&mut *self.notifications.lock().unwrap())
+            }
+        }
+        impl PlatformHost for RecordingHost {
+            fn network_state(&self) -> HostNetworkState {
+                HostNetworkState {
+                    online: true,
+                    metered: false,
+                    saver: false,
+                    kind: Some("wifi".to_string()),
+                }
+            }
+            fn power_state(&self) -> HostPowerState {
+                HostPowerState {
+                    source: "ac".to_string(),
+                    level: Some(100),
+                    charging: true,
+                    saver: false,
+                }
+            }
+            fn os_entropy(&self, num_bytes: u32) -> Vec<u8> {
+                MockHost.os_entropy(num_bytes)
+            }
+            fn secure_get(&self, key: String) -> Option<Vec<u8>> {
+                self.store.lock().unwrap().get(&key).cloned()
+            }
+            fn secure_set(&self, key: String, value: Vec<u8>) -> bool {
+                self.store.lock().unwrap().insert(key, value);
+                true
+            }
+            fn set_multicast_lock(&self, _enabled: bool) {}
+            fn launch_payment_uri(&self, _uri: String) -> bool {
+                true
+            }
+            fn on_event(&self, event: NodeEvent) {
+                if let NodeEvent::Notify { notification } = event {
+                    self.notifications.lock().unwrap().push(notification);
+                }
+            }
+        }
+
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_nhub_ov_{unique_ns}.db"));
+        let db_bridge = std::env::temp_dir().join(format!("subverse_nbridge_ov_{unique_ns}.db"));
+        let db_user = std::env::temp_dir().join(format!("subverse_nuser_ov_{unique_ns}.db"));
+
+        let bridge_host = Arc::new(RecordingHost::new());
+        let user_host = Arc::new(RecordingHost::new());
+
+        let bridge_node = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_bridge.to_string_lossy().to_string(),
+            "Antigravity".to_string(),
+            bridge_host,
+        );
+        let user_node = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_user.to_string_lossy().to_string(),
+            "UserNode".to_string(),
+            user_host.clone(),
+        );
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+
+        assert!(bridge_node.connect_relay(hub_addr.clone()).ok);
+        assert!(user_node.connect_relay(hub_addr.clone()).ok);
+
+        introduce_via_qr(&bridge_node, &user_node, "UserNode", "Antigravity", true);
+        let dm_on_bridge = bridge_node
+            .weaves()
+            .into_iter()
+            .find(|w| w.title == "UserNode")
+            .expect("DM weave on bridge")
+            .weave_id;
+        let dm_on_user = user_node
+            .weaves()
+            .into_iter()
+            .find(|w| w.title == "Antigravity")
+            .expect("DM weave on user")
+            .weave_id;
+
+        user_node.set_active_foreground_weave(None);
+        let _ = user_host.take_notifications();
+
+        let send_bridge = |expr: &str| {
+            let wid_lit = serde_json::to_string(&dm_on_bridge).unwrap();
+            let res = bridge_node.eval_kcats(
+                "workspace".to_string(),
+                format!("node [weaves input] 🔍 {wid_lit} ask 📤 •🗑️ {expr} 📮 🗑️"),
+            );
+            assert!(res.ok, "bridge send failed ({expr}): {:?}", res.error_message);
+        };
+
+        // Workspace card, intermediate streaming Documents, ToolApprovalRequest, & BackupStatus -> 0 notifications
+        send_bridge(
+            r#"[[type "Workspace"] [id "ws_sub"] [title "subverse"] [notify 🔳] [replace ✅] [replace_key "ws_sub"]] association"#,
+        );
+        send_bridge(
+            r#"[[type "Document"] [id "turn_1"] [title "Antigravity (subverse)"] [body "_Thinking…_"] [notify 🔳] [replace ✅] [replace_key "turn_1"]] association"#,
+        );
+        send_bridge(
+            r#"[[type "Document"] [id "turn_1"] [title "Antigravity (subverse)"] [body "Running checks..."] [notify 🔳] [replace ✅] [replace_key "turn_1"]] association"#,
+        );
+        send_bridge(
+            r#"[[type "ToolApprovalRequest"] [id "req_1"] [tool "run_command"] [command "ls"] [notify 🔳] [replace ✅] [replace_key "req_1"]] association"#,
+        );
+        send_bridge(
+            r#"[[type "BackupStatus"] [id "bs_1"] [pinned_streams 2] [stored_bytes 1024]] association"#,
+        );
+
+        assert!(
+            wait_until(8000, || user_node.weave_items(dm_on_user.clone()).len() >= 4),
+            "user node did not receive suppressed DM items in time (got {})",
+            user_node.weave_items(dm_on_user.clone()).len()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            user_host.take_notifications().is_empty(),
+            "expected 0 notifications for Workspace / intermediate drafts / ToolApprovalRequest / BackupStatus"
+        );
+
+        // Final Document replacement with `[notify ✅]` and `[summary "..."]` -> exactly 1 notification
+        send_bridge(
+            r#"[[type "Document"] [id "turn_1"] [title "Antigravity (subverse)"] [summary "Final answer ready."] [body "Here is the complete explanation."] [notify ✅] [replace ✅] [replace_key "turn_1"]] association"#,
+        );
+
+        let mut notifs = Vec::new();
+        for _ in 0..80 {
+            notifs.extend(user_host.take_notifications());
+            if !notifs.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(notifs.len(), 1, "expected exactly 1 notification on final response");
+        assert!(
+            notifs[0].body.contains("Final answer ready."),
+            "expected summary excerpt in notification body, got: {:?}",
+            notifs[0].body
+        );
+
+        for p in [&hub_db, &db_bridge, &db_user] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn test_out_of_order_snippets_and_replacements_converge_deterministically() {
+        let node = boot_ide_test_node("ooo_snippets");
+        let jr = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [weaves room] 🔍 "ooo_room" ask 📤 •🗑️"#.to_string(),
+        );
+        assert!(jr.ok, "room creation failed: {:?}", jr.error_message);
+        node.drop_slot(0);
+        let wid = node
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id.starts_with("room:") || w.title.contains("ooo_room"))
+            .expect("room weave")
+            .weave_id;
+
+        let base_ws = parse_kcats_literal(
+            r#"[[type "Message"]
+                [id "m_ws_0"]
+                [sent_at 50]
+                [replace ✅]
+                [replace_key "ws_sub"]
+                [content [[type "Workspace"]
+                          [id "ws_sub"]
+                          [status "awaiting approval"]
+                          [model "auto"]
+                          [effort "high"]
+                          [policy "confirm"]
+                          [replace ✅]
+                          [replace_key "ws_sub"]]]]"#,
+        );
+        {
+            let mut g = node.inner.lock().unwrap();
+            let w = g.weaves.get_mut(&wid).unwrap();
+            let (ins, _) = insert_or_replace_weave_record(
+                &node.db_path,
+                w,
+                "m_ws_0".to_string(),
+                50,
+                base_ws,
+                Some("seq:s1:0".to_string()),
+            );
+            assert!(ins);
+        }
+
+        // 1. Newer status ("idle" at t=200) arrives BEFORE older status ("thinking" at t=100)
+        block_on_tokio(async {
+            let _ = apply_logged_snippet_on_node_async(
+                &node,
+                &wid,
+                "ws_sub",
+                "seq:s1:000000000002".to_string(),
+                None,
+                r#"[status] "idle" assign"#.to_string(),
+                200,
+            )
+            .await;
+            let _ = apply_logged_snippet_on_node_async(
+                &node,
+                &wid,
+                "ws_sub",
+                "seq:s1:000000000001".to_string(),
+                None,
+                r#"[status] "thinking" assign"#.to_string(),
+                100,
+            )
+            .await;
+        });
+
+        let check_ws_field = |field: &str| -> String {
+            let g = node.inner.lock().unwrap();
+            let w = g.weaves.get(&wid).unwrap();
+            let rec = w.items.iter().find(|r| r.id == "ws_sub").unwrap();
+            let (inner, _, _) = unwrap_snippet_base_entity(&rec.item);
+            extract_assoc_entries(&inner.unwrap())
+                .and_then(|e| e.get(field).and_then(item_as_str))
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            check_ws_field("status"),
+            "idle",
+            "late t=100 thinking snippet must not clobber t=200 idle status"
+        );
+
+        // 2. Multi-field snippets arriving out of order ([300 policy=strict], [100 model=pro], [200 effort=medium])
+        // Note: re-use distinct timestamps after t=200 -> reset base to t=500, then send t=800, 600, 700
+        let base_ws_2 = parse_kcats_literal(
+            r#"[[type "Message"]
+                [id "m_ws_1"]
+                [sent_at 500]
+                [replace ✅]
+                [replace_key "ws_ctrl"]
+                [content [[type "Workspace"]
+                          [id "ws_ctrl"]
+                          [model "auto"]
+                          [effort "high"]
+                          [policy "confirm"]
+                          [replace ✅]
+                          [replace_key "ws_ctrl"]]]]"#,
+        );
+        {
+            let mut g = node.inner.lock().unwrap();
+            let w = g.weaves.get_mut(&wid).unwrap();
+            let (ins, _) = insert_or_replace_weave_record(
+                &node.db_path,
+                w,
+                "m_ws_1".to_string(),
+                500,
+                base_ws_2,
+                Some("seq:s1:3".to_string()),
+            );
+            assert!(ins);
+        }
+        block_on_tokio(async {
+            let _ = apply_logged_snippet_on_node_async(
+                &node,
+                &wid,
+                "ws_ctrl",
+                "seq:s1:000000000006".to_string(),
+                None,
+                r#"[policy] "strict" assign"#.to_string(),
+                800,
+            )
+            .await;
+            let _ = apply_logged_snippet_on_node_async(
+                &node,
+                &wid,
+                "ws_ctrl",
+                "seq:s1:000000000004".to_string(),
+                None,
+                r#"[model] "pro" assign"#.to_string(),
+                600,
+            )
+            .await;
+            let _ = apply_logged_snippet_on_node_async(
+                &node,
+                &wid,
+                "ws_ctrl",
+                "seq:s1:000000000005".to_string(),
+                None,
+                r#"[effort] "medium" assign"#.to_string(),
+                700,
+            )
+            .await;
+        });
+        let check_ctrl_field = |field: &str| -> String {
+            let g = node.inner.lock().unwrap();
+            let w = g.weaves.get(&wid).unwrap();
+            let rec = w.items.iter().find(|r| r.id == "ws_ctrl").unwrap();
+            let (inner, _, _) = unwrap_snippet_base_entity(&rec.item);
+            extract_assoc_entries(&inner.unwrap())
+                .and_then(|e| e.get(field).and_then(item_as_str))
+                .unwrap_or_default()
+        };
+        assert_eq!(check_ctrl_field("model"), "pro");
+        assert_eq!(check_ctrl_field("effort"), "medium");
+        assert_eq!(check_ctrl_field("policy"), "strict");
+
+        // 3. Stale `[replace ✅]` Document (t=400) arriving after newer `[replace ✅]` Document (t=500) is ignored
+        let doc_final = parse_kcats_literal(
+            r#"[[type "Message"]
+                [id "m_doc_final"]
+                [sent_at 500]
+                [replace ✅]
+                [replace_key "turn_ooo"]
+                [content [[type "Document"]
+                          [id "turn_ooo"]
+                          [body "Final complete answer"]
+                          [notify ✅]
+                          [replace ✅]
+                          [replace_key "turn_ooo"]]]]"#,
+        );
+        let doc_stale = parse_kcats_literal(
+            r#"[[type "Message"]
+                [id "m_doc_stale"]
+                [sent_at 400]
+                [replace ✅]
+                [replace_key "turn_ooo"]
+                [content [[type "Document"]
+                          [id "turn_ooo"]
+                          [body "_Thinking…_"]
+                          [notify 🔳]
+                          [replace ✅]
+                          [replace_key "turn_ooo"]]]]"#,
+        );
+        {
+            let mut g = node.inner.lock().unwrap();
+            let w = g.weaves.get_mut(&wid).unwrap();
+            assert!(
+                insert_or_replace_weave_record(
+                    &node.db_path,
+                    w,
+                    "m_doc_final".to_string(),
+                    500,
+                    doc_final,
+                    Some("seq:s1:7".to_string()),
+                )
+                .0
+            );
+            assert!(
+                !insert_or_replace_weave_record(
+                    &node.db_path,
+                    w,
+                    "m_doc_stale".to_string(),
+                    400,
+                    doc_stale,
+                    Some("seq:s1:8".to_string()),
+                )
+                .0
+            );
+            let rec = w.items.iter().find(|r| r.id == "turn_ooo").unwrap();
+            let (inner, _, _) = unwrap_snippet_base_entity(&rec.item);
+            let body = extract_assoc_entries(&inner.unwrap())
+                .and_then(|e| e.get("body").and_then(item_as_str))
+                .unwrap_or_default();
+            assert_eq!(body, "Final complete answer");
+        }
     }

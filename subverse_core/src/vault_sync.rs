@@ -1771,18 +1771,37 @@ pub(crate) fn insert_or_replace_weave_record(
     }
     let meta = extract_weave_item_meta(&rec_id, &msg_item);
     if let Some(ref rk) = meta.replace_id {
+        let prev_base_ts = w.snippet_bases.get(rk).map(|(ts, _)| *ts);
         if let Some(idx) = w
             .items
             .iter()
             .rposition(|r| r.id == *rk || extract_weave_item_meta(&r.id, &r.item).matches_id(rk))
         {
+            let has_only_snippet_placeholder =
+                prev_base_ts.is_none() && w.snippet_logs.contains_key(rk);
+            let effective_prev_base_ts = prev_base_ts
+                .or_else(|| (!has_only_snippet_placeholder).then_some(w.items[idx].sent_at));
+            if effective_prev_base_ts.is_some_and(|bts| sent_at < bts) {
+                return (false, true);
+            }
+            w.snippet_bases
+                .insert(rk.clone(), (sent_at, msg_item.clone()));
+            if let Some(log) = w.snippet_logs.get_mut(rk) {
+                log.retain(|s| s.sent_at > sent_at);
+            }
             if w.items[idx].item == msg_item {
+                w.items[idx].sent_at = w.items[idx].sent_at.max(sent_at);
                 return (false, true);
             }
             w.items[idx].sent_at = w.items[idx].sent_at.max(sent_at);
             w.items[idx].item = msg_item;
             update_weave_preview_from_last(db_path, w, None);
             return (true, true);
+        }
+        w.snippet_bases
+            .insert(rk.clone(), (sent_at, msg_item.clone()));
+        if let Some(log) = w.snippet_logs.get_mut(rk) {
+            log.retain(|s| s.sent_at > sent_at);
         }
         let rec = WeaveRecord {
             id: rk.clone(),
@@ -1823,16 +1842,9 @@ pub(crate) fn insert_or_replace_weave_record(
     (true, false)
 }
 
-pub(crate) fn prepare_snippet_target_in_weave(
-    w: &WeaveInstance,
-    target_id: &str,
-) -> (Option<usize>, Option<Item>, Option<BTreeMap<String, Item>>, String) {
-    let Some(idx) = w.items.iter().rposition(|r| {
-        r.id == target_id || extract_weave_item_meta(&r.id, &r.item).matches_id(target_id)
-    }) else {
-        return (None, None, None, String::new());
-    };
-    let rec_item = &w.items[idx].item;
+pub(crate) fn unwrap_snippet_base_entity(
+    rec_item: &Item,
+) -> (Option<Item>, Option<BTreeMap<String, Item>>, String) {
     if let Some(entries) = extract_assoc_entries(rec_item) {
         let t = entries
             .get("type")
@@ -1843,18 +1855,26 @@ pub(crate) fn prepare_snippet_target_in_weave(
             for ckey in ["content", "payload"] {
                 if let Some(inner) = entries.get(ckey) {
                     if extract_assoc_entries(inner).is_some() {
-                        return (
-                            Some(idx),
-                            Some(inner.clone()),
-                            Some(entries),
-                            ckey.to_string(),
-                        );
+                        return (Some(inner.clone()), Some(entries), ckey.to_string());
                     }
                 }
             }
         }
     }
-    (Some(idx), Some(rec_item.clone()), None, String::new())
+    (Some(rec_item.clone()), None, String::new())
+}
+
+pub(crate) fn prepare_snippet_target_in_weave(
+    w: &WeaveInstance,
+    target_id: &str,
+) -> (Option<usize>, Option<Item>, Option<BTreeMap<String, Item>>, String) {
+    let Some(idx) = w.items.iter().rposition(|r| {
+        r.id == target_id || extract_weave_item_meta(&r.id, &r.item).matches_id(target_id)
+    }) else {
+        return (None, None, None, String::new());
+    };
+    let (entity, outer_env, content_key) = unwrap_snippet_base_entity(&w.items[idx].item);
+    (Some(idx), entity, outer_env, content_key)
 }
 
 pub(crate) fn commit_snippet_result_in_weave(

@@ -1820,6 +1820,45 @@
             // 4. UiAction::OpenWeave navigates to target weave
             let _ = app.update(Message::UiTreeAction(UiAction::OpenWeave(room_wid.clone())));
             assert_eq!(app.active_weave_id.as_deref(), Some(room_wid.as_str()));
+
+            // 5. Burst of queued NodeEvents drains & coalesces in a single update() while preserving Notify
+            let (tx, rx) = flume::unbounded();
+            app.event_rx = rx;
+            app.active_notification = None;
+            for _ in 0..12 {
+                tx.send(NodeEvent::WeaveUpdated {
+                    weave_id: "bg_other_weave".to_string(),
+                })
+                .unwrap();
+            }
+            tx.send(NodeEvent::WeaveUpdated {
+                weave_id: room_wid.clone(),
+            })
+            .unwrap();
+            tx.send(NodeEvent::Notify {
+                notification: NotificationPayload {
+                    weave_id: room_wid.clone(),
+                    weave_title: "room1".to_string(),
+                    avatar_glyph: "💬".to_string(),
+                    category: subverse_core::WeaveCategory::Group,
+                    sender_name: Some("Antigravity".to_string()),
+                    title: "Batched".to_string(),
+                    body: "Drained together".to_string(),
+                    urgent: false,
+                    timestamp_ms: 3,
+                },
+            })
+            .unwrap();
+            let first = app.event_rx.recv().unwrap();
+            let _ = app.update(Message::NodeEvent(first));
+            assert!(
+                app.event_rx.is_empty(),
+                "expected all queued NodeEvents to drain in one coalesced update()"
+            );
+            assert_eq!(
+                app.active_notification.as_ref().map(|n| n.body.as_str()),
+                Some("Drained together")
+            );
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

@@ -64,6 +64,8 @@ pub(crate) fn ensure_workspace_weave(guard: &mut SessionInner) {
         citation_prefix: None,
         focus_id: None,
         scope_modes: HashMap::new(),
+        snippet_bases: HashMap::new(),
+        snippet_logs: HashMap::new(),
     };
     sync_weave_notify_summary(&mut workspace, &guard.category_defaults);
     guard.weaves.insert("workspace".to_string(), workspace);
@@ -338,6 +340,8 @@ pub(crate) fn build_paused_custom_weave_instance(
         citation_prefix: meta.citation_prefix,
         focus_id: None,
         scope_modes: HashMap::new(),
+        snippet_bases: HashMap::new(),
+        snippet_logs: HashMap::new(),
     })
 }
 
@@ -667,6 +671,8 @@ pub(crate) async fn launch_custom_weave_instance_async(
         citation_prefix,
         focus_id: None,
         scope_modes: HashMap::new(),
+        snippet_bases: HashMap::new(),
+        snippet_logs: HashMap::new(),
     };
     Ok((instance, display_rx))
 }
@@ -1276,6 +1282,8 @@ pub(crate) fn apply_persisted_weave_item(
         linked_local_roots,
         focus_id: None,
         scope_modes: HashMap::new(),
+        snippet_bases: HashMap::new(),
+        snippet_logs: HashMap::new(),
     };
     sync_weave_notify_summary(&mut inst, &cat_defaults_copy);
     let (watchers, links, pending_auto): (
@@ -2120,6 +2128,8 @@ pub(crate) fn ensure_peer_weave_locked(
         linked_local_roots: Vec::new(),
         focus_id: None,
         scope_modes: HashMap::new(),
+        snippet_bases: HashMap::new(),
+        snippet_logs: HashMap::new(),
     };
     sync_weave_notify_summary(&mut inst, &guard.category_defaults);
     let (mut watchers, pending_links, pending_autos): (
@@ -2340,6 +2350,8 @@ pub(crate) fn ensure_group_weave_locked(
         linked_local_roots: Vec::new(),
         focus_id: None,
         scope_modes: HashMap::new(),
+        snippet_bases: HashMap::new(),
+        snippet_logs: HashMap::new(),
     };
     sync_weave_notify_summary(&mut inst, &guard.category_defaults);
     let watchers: Vec<(String, StreamReadCap, u64)> =

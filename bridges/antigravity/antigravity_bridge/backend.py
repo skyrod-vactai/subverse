@@ -29,6 +29,8 @@ from google.antigravity import (
 from google.antigravity.hooks import policy
 
 
+DEFAULT_STREAM_EMIT_INTERVAL_S = float(os.environ.get("SUBVERSE_AGY_STREAM_INTERVAL", "1.5"))
+
 MODEL_NAME_MAP: dict[str, str] = {
     "auto": models.DEFAULT_MODEL,
     "pro": "gemini-2.5-pro",
@@ -143,10 +145,17 @@ def _build_content_parts(
 class LiveAntigravityBackend(AgentBackend):
     """Live Google Antigravity SDK backend supporting streaming, models, efforts, and tool policies."""
 
-    def __init__(self, *, app_data_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        app_data_dir: str | Path | None = None,
+        stream_emit_interval: float = DEFAULT_STREAM_EMIT_INTERVAL_S,
+    ) -> None:
         self.app_data_dir = str(app_data_dir) if app_data_dir else None
+        self.stream_emit_interval = max(0.0, float(stream_emit_interval))
         self._sessions: dict[str, tuple[tuple[str, str, str, str], Agent, str | None]] = {}
         self._approval_hooks: dict[str, Callable[[ApprovalRequestInfo], Awaitable[bool]]] = {}
+        self._flush_hooks: dict[str, Callable[[], Awaitable[None]]] = {}
         self._live_configs: dict[str, ScopeConfig] = {}
 
     def _resolve_model(self, name: str) -> str:
@@ -191,6 +200,9 @@ class LiveAntigravityBackend(AgentBackend):
                 args=args_dict,
                 reason=reason or "",
             )
+            flush_cb = self._flush_hooks.get(convo_id)
+            if flush_cb is not None:
+                await flush_cb()
             return await cb(info)
 
         if is_turbo_policy(config.policy):
@@ -256,37 +268,63 @@ class LiveAntigravityBackend(AgentBackend):
             text_buf: list[str] = []
             tools_log: list[str] = []
             last_emit = 0.0
+            last_emitted_sig: tuple[int, int, int] | None = None
+            dirty = False
 
-            async def maybe_emit(force: bool = False) -> None:
-                nonlocal last_emit
-                now = time.monotonic()
-                if force or now - last_emit >= 0.18:
-                    last_emit = now
-                    await on_update(
-                        TurnUpdate(
-                            thoughts="".join(thoughts_buf),
-                            tool_summary=list(tools_log),
-                            text="".join(text_buf),
-                            done=False,
-                        )
+            async def emit_current(*, done: bool) -> None:
+                nonlocal last_emit, last_emitted_sig, dirty
+                thoughts_s = "".join(thoughts_buf)
+                text_s = "".join(text_buf)
+                tools_copy = list(tools_log)
+                last_emit = time.monotonic()
+                last_emitted_sig = (len(thoughts_s), len(tools_copy), len(text_s))
+                dirty = False
+                await on_update(
+                    TurnUpdate(
+                        thoughts=thoughts_s,
+                        tool_summary=tools_copy,
+                        text=text_s,
+                        done=done,
                     )
+                )
+
+            async def maybe_emit(*, flush_dirty: bool = False) -> None:
+                nonlocal dirty
+                dirty = True
+                cur_sig = (
+                    sum(len(t) for t in thoughts_buf),
+                    len(tools_log),
+                    sum(len(t) for t in text_buf),
+                )
+                if cur_sig == last_emitted_sig:
+                    dirty = False
+                    return
+                now = time.monotonic()
+                if (flush_dirty and dirty) or (now - last_emit >= self.stream_emit_interval):
+                    await emit_current(done=False)
+
+            async def flush_before_approval() -> None:
+                if dirty:
+                    await maybe_emit(flush_dirty=True)
+
+            self._flush_hooks[convo_id] = flush_before_approval
 
             async for chunk in resp.chunks:
                 if isinstance(chunk, types.Thought):
                     thoughts_buf.append(chunk.text)
-                    await maybe_emit(False)
+                    await maybe_emit()
                 elif isinstance(chunk, types.Text):
                     text_buf.append(chunk.text)
-                    await maybe_emit(False)
+                    await maybe_emit()
                 elif isinstance(chunk, types.ToolCall):
                     tname = getattr(chunk.name, "value", str(chunk.name))
                     tools_log.append(f"▶ {tname}")
-                    await maybe_emit(True)
+                    await maybe_emit()
                 elif isinstance(chunk, types.ToolResult):
                     tname = getattr(chunk.name, "value", str(chunk.name))
                     status = f"ERR: {chunk.error}" if chunk.error else "ok"
                     tools_log.append(f"✓ {tname} ({status})")
-                    await maybe_emit(True)
+                    await maybe_emit()
 
             final = TurnUpdate(
                 thoughts="".join(thoughts_buf),
@@ -297,6 +335,7 @@ class LiveAntigravityBackend(AgentBackend):
             await on_update(final)
             return final
         finally:
+            self._flush_hooks.pop(convo_id, None)
             self._approval_hooks.pop(convo_id, None)
 
     async def aclose(self) -> None:

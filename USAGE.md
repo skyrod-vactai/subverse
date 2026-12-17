@@ -813,13 +813,14 @@ Weaves stay contact/source-oriented on the left sidebar while organizing arbitra
   - From the global workspace or `subverse -i` IPC: `"Antigravity" weave-scope`, `[[weave "Antigravity"] [focus "ws_subverse"] [mode "table"]] association weave-focus` (`node [weaves scope]` / `node [weaves focus]`), `[[since 1] [timeout_ms 15000]] association node [weaves wait] 🔍 🔀 ask 📤 •🗑️` (event-driven wake on `WeaveUpdated`), `[[weave "Antigravity"] [focus "ws_subverse"]] association node [weaves items] 🔍 🔀 ask liberator collect 🔀 🗑️`, and `<scope> children trusted graph-query`.
 - **Live in-place updates (`[replace ✅]` & `Snippet`)**:
   - Items with `[replace ✅]` and `[replace_key "<key>"]` update an existing item in place both live and when hydrating from `subverse.db`.
+  - Per-item `[notify ✅]` / `[notify 🔳]` overrides default replacement suppression (`notify 🔳` suppresses notifications on intermediate streaming drafts or status cards; `notify ✅` emits a notification once the final response arrives, using `[summary "..."]` as the excerpt for `Document` items).
   - `[type Snippet]` events patch an existing target (`[target "<id>"]`) via `[code "[status] \"thinking\" assign"]`, or remove it via `[op "tombstone"]` (also accepts `"delete"`).
 
 ```kcats
 ;; Seed a branchable scope card and patch it in place later
 [[type "Workspace"] [id "ws_subverse"] [title "subverse"]
  [status "idle"] [scope? ✅] [branch_on_input? ✅]
- [replace ✅] [replace_key "ws_subverse"]] association send
+ [notify 🔳] [replace ✅] [replace_key "ws_subverse"]] association send
 
 [[type "Snippet"] [target "ws_subverse"] [code "[status] \"thinking\" assign"]] association send
 [[type "Snippet"] [target "staged_notice_1"] [op "tombstone"] [code ""]] association send
@@ -836,11 +837,12 @@ Talk to local Antigravity SDK workspace agents directly from Desktop or Android 
 
 ### 1. Prerequisites & Running the Daemon
 
-1. Build the headless Subverse binary (debug build is used by default; if you also build `--release`, `run_bridge.sh` prefers it automatically when up to date):
+1. Build the headless Subverse binary (`release` recommended for low stream crypto CPU; `run_bridge.sh` prefers `release` automatically when present and up to date, falling back to `debug`):
    ```bash
    export RUSTUP_HOME="/home/v/.rustup" CARGO_HOME="/home/v/.cargo" PATH="/home/v/.cargo/bin:${PATH}"
-   cargo build --manifest-path headless/Cargo.toml
+   cargo build --release --manifest-path headless/Cargo.toml
    ```
+   To launch Subverse Desktop with matching release optimizations, run `./scripts/run_desktop.sh` (`--release` is now default; pass `-d` / `--debug` for debug builds).
 2. Install the bridge virtualenv (`Python >= 3.12`):
    ```bash
    cd bridges/antigravity
@@ -865,7 +867,7 @@ Talk to local Antigravity SDK workspace agents directly from Desktop or Android 
 1. Pair your Desktop or Android node with the bridge using the printed **QR Invite** (recommended), or follow its printed **Root Address** (`[[address "<root>"] [dm ✅]] association` via `node [follow]`).
 2. Once paired, open the `Antigravity` DM weave:
    - The bridge seeds one `Workspace` scope card (`ws_<slug>`) per workspace with `[scope? ✅]`, `[branch_on_input? ✅]`, and live `status` (`idle`, `thinking`, `awaiting approval`), plus publishes [`bridges/antigravity/agy_module.kcats`](bridges/antigravity/agy_module.kcats) onto `[[role "public"]] stream`.
-   - Tap **`Open ›`** on a workspace (e.g. `ws_subverse`) and send a prompt: each prompt sent at the workspace level starts an isolated conversation (`convo_id = canon_id`) and streams intermediate thoughts/tool calls/Markdown replies into a replaceable `Document` inside that conversation scope.
+   - Tap **`Open ›`** on a workspace (e.g. `ws_subverse`) and send a prompt: each prompt sent at the workspace level starts an isolated conversation (`convo_id = canon_id`) and streams intermediate thoughts/tool calls/Markdown replies into a replaceable `Document` inside that conversation scope (throttled via `SUBVERSE_AGY_STREAM_INTERVAL`, default `1.5` seconds). Intermediate updates, `Workspace` / `AgyStatus` / `StagingNotice` cards, and `ToolApprovalRequest` cards set `notify: false`; only the completed response (`done=True`) sets `notify: true` with a `[summary "..."]` excerpt so desktop/Android notifications fire once per answer.
    - Tap **`Open ›`** on an existing conversation to continue that same Antigravity session with follow-up prompts.
 
 ### 3. Attachment Staging (`Image`, `File`, `FileAttachment`)

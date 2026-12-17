@@ -11,7 +11,7 @@ import pytest
 
 from antigravity_bridge.backend import MockAntigravityBackend
 from antigravity_bridge.bridge import AntigravityBridge, DEFAULT_WORKSPACES
-from antigravity_bridge.kcats_format import to_kcats, unwrap_kcats_assoc
+from antigravity_bridge.kcats_format import is_kcats_truthy, to_kcats, unwrap_kcats_assoc
 from antigravity_bridge.subverse_client import DEFAULT_HEADLESS_BIN, SubverseHeadlessClient
 
 
@@ -143,6 +143,7 @@ async def test_antigravity_bridge_full_p2p_workflow(tmp_path: Path):
         assert ws_sub_inner["path"] == "/home/v/workspace/subverse"
         assert ws_sub_inner["policy"] == "confirm"
         assert ws_sub_inner["model"] == "auto"
+        assert "notify" in ws_sub_inner and not is_kcats_truthy(ws_sub_inner.get("notify"))
 
         # 2. Multi-workspace & multi-conversation isolation + Snippet status updates
         await user_client.send_weave_assoc(
@@ -163,15 +164,23 @@ async def test_antigravity_bridge_full_p2p_workflow(tmp_path: Path):
         # Verify response Document landed inside convo_sub_1 scope and ws_subverse status settled to idle
         async def check_reply_1():
             items = await user_client.weave_items(dm_on_user)
-            has_doc = any(
-                it.get("part_of") == "convo_sub_1"
-                and isinstance(_unwrap_item(it)[1], dict)
-                and "Explain weave scope zoom" in str(_unwrap_item(it)[1].get("body", ""))
-                for it in items
-            )
+            doc_inner = None
+            for it in items:
+                _, inner = _unwrap_item(it)
+                if (
+                    it.get("part_of") == "convo_sub_1"
+                    and isinstance(inner, dict)
+                    and "Explain weave scope zoom" in str(inner.get("body", ""))
+                ):
+                    doc_inner = inner
             ws_item = _find_by_id(items, "ws_subverse")
             ws_idle = ws_item is not None and _unwrap_item(ws_item)[1].get("status") == "idle"
-            return has_doc and ws_idle
+            return (
+                doc_inner is not None
+                and is_kcats_truthy(doc_inner.get("notify"))
+                and bool(str(doc_inner.get("summary") or "").strip())
+                and ws_idle
+            )
 
         await wait_for(check_reply_1, timeout=15.0, poll_bridge=bridge)
 
@@ -336,7 +345,13 @@ async def test_antigravity_bridge_full_p2p_workflow(tmp_path: Path):
                     req = inner
             ws_item = _find_by_id(items, "ws_subverse")
             ws_status = _unwrap_item(ws_item)[1].get("status") if ws_item else None
-            return req is not None and req.get("status") == "pending" and ws_status == "awaiting approval"
+            return (
+                req is not None
+                and req.get("status") == "pending"
+                and "notify" in req
+                and not is_kcats_truthy(req.get("notify"))
+                and ws_status == "awaiting approval"
+            )
 
         await wait_for(check_pending_approval, timeout=15.0, poll_bridge=bridge)
         assert len(mock_backend.calls) == calls_before_shell + 1

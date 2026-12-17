@@ -12,7 +12,7 @@
 | `headless/` | CLI/headless node binary for automation, relays, and scripted peers |
 | `bridges/antigravity/` | Bidirectional Antigravity SDK <-> Subverse headless P2P bridge & counterparty `agy_module.kcats` |
 | `connectors/` | External knowledge connectors (`wikipedia.rs`, `wikidata.rs`, `gutenberg.rs`, `connectors.kcats`) |
-| `scripts/` | Dev/build helpers (`run_desktop.sh`, `run_relay_hub.sh`, `sync_android.sh`) |
+| `scripts/` | Dev/build helpers (`run_desktop.sh` defaulting to `--release`, `run_relay_hub.sh`, `sync_android.sh`) |
 | `.cargo/config.toml` | Shared Rust build config (`sccache` wrapper + bundled `lld` linker) |
 
 ---
@@ -27,7 +27,7 @@
 | `keys.rs` | `StreamReadCap`, `StreamWriteCap`, `NodeKeys`, HKDF/DM-slot derivation, `delegate-chain` bundles, drawer provisioning & root identity hydration |
 | `seed.rs` | BIP-39 mnemonic generation/recovery, `PersistedDrawerStateV1`, deterministic master-seed derivation |
 | `weaves.rs` | Workspace weave, custom weave spec parsing & launching, `apply_persisted_weave_item`, starter batteries, pause/resume/hide/delete, peer/group weave creation |
-| `weave_pumps.rs` | Outbound item append, `[replace ✅]` & `Snippet` display-pump materialization, receiver draining, `branch_on_input?` auto-parenting, weave watchers & preview summaries |
+| `weave_pumps.rs` | Outbound item append, `[replace ✅]` & `Snippet` display-pump materialization, receiver draining, `branch_on_input?` auto-parenting, per-item `[notify ✅/🔳]` overrides & `BackupStatus` suppression, weave watchers & preview summaries |
 | `vault_sync.rs` | Vault stream/device/persona item builders & parsers, contacts/settings reconciliation, intro & identity-link gating, `hydrate_weave_inputs_sync` |
 | `mesh_watchers.rs` | DHT slot helpers, own/sibling/public profile watchers, `Snippet` → `view:` stream materializer (`materialize_snippet_event_async`), device manifest sync, DM slot announce/poll, system & role stream watchers, universal commit-bus substream/key watcher, relay dialer, background mesh worker |
 | `pairing_qr.rs` | Multi-device pairing offer/grant payloads & watcher, onboarding status snapshot, QR presenter/scanner handshakes, trusted intro commit & auto-intros |
@@ -56,7 +56,7 @@
 | File | Responsibility |
 |---|---|
 | `main.rs` | Entry point (`main()`), `SubverseDesktop` state struct, `Message` enum, `boot()` |
-| `update.rs` | `SubverseDesktop::update`, `subscription`, event handling, and state mutation helpers |
+| `update.rs` | `SubverseDesktop::update` (event-coalesced `NodeEvent` draining & scope-filtered `refresh_for_weave_updates`), `subscription`, event handling, and state mutation helpers |
 | `views_chrome.rs` | Top-level `view()`, top bar, collapsible top drawers (settings/contacts/identities/etc.), left sidebar |
 | `views_workspace.rs` | Stack inspector canvas, active weave breadcrumb + `List \| Grid \| Table` view & inspector, kcats workbench/REPL |
 | `views_modals.rs` | Doc composer, doc reader, relations, and response modals + `modal_backdrop` |
@@ -102,8 +102,8 @@ Root package: `android/app/src/main/java/org/skyrod/subverse/`
 | `run_bridge.sh` | Launcher script wiring `.venv`, `headless/target/{release,debug}/subverse` (preferring `release` when present and current), and default workspaces (`subverse`, `kcats`, `graph_node`, `homeassistant`) |
 | `antigravity_bridge/kcats_format.py` | Python <-> `kcats` encoder (`Word`-keyed nested associations via `assign` and `#b64` bytes) & decoder |
 | `antigravity_bridge/subverse_client.py` | Async length-prefixed `subverse -i` IPC client (`follow_peer`, `send_weave_*`, CAS `export_blob_bytes` & `export_substream_blob_bytes`, `graph_query`) |
-| `antigravity_bridge/backend.py` | `AgentBackend` interface, `LiveAntigravityBackend` (`google-antigravity` SDK streaming, effort/model/turbo/confirm hooks, `GEMINI_API_KEY`/Vertex), & `MockAntigravityBackend` |
-| `antigravity_bridge/bridge.py` | `AntigravityBridge` daemon & CLI: seeds `Workspace` cards, resolves `part_of` threads, stages solo attachments, streams `[replace ✅]` replies, handles `/turbo` & `approve`/`deny` shortcuts & pauses for `ToolApprovalRequest` |
+| `antigravity_bridge/backend.py` | `AgentBackend` interface, `LiveAntigravityBackend` (`google-antigravity` SDK throttled streaming via `SUBVERSE_AGY_STREAM_INTERVAL`, effort/model/turbo/confirm hooks, `GEMINI_API_KEY`/Vertex), & `MockAntigravityBackend` |
+| `antigravity_bridge/bridge.py` | `AntigravityBridge` daemon & CLI: seeds `Workspace` cards, resolves `part_of` threads, stages solo attachments, streams `[replace ✅]` replies (`[notify ✅]` on final response only), handles `/turbo` & `approve`/`deny` shortcuts & pauses for `ToolApprovalRequest` |
 | `tests/test_bridge_e2e.py` | Two-node real P2P DM + CAS integration test covering workspace seeding, headless scope parity, multi-convo isolation, staging, `agy-send`, `/turbo`, shell approval, & policy inheritance |
 
 ---

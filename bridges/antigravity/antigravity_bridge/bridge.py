@@ -38,6 +38,20 @@ def _ws_id(slug: str) -> str:
     return f"ws_{slug}"
 
 
+def _summarize_turn_excerpt(update: TurnUpdate) -> str:
+    text = update.text.strip()
+    if not text:
+        return ""
+    for line in text.splitlines():
+        cleaned = line.strip().lstrip("#>*-`").strip()
+        cleaned = " ".join(cleaned.split())
+        if cleaned:
+            if len(cleaned) > 160:
+                return cleaned[:159].rstrip() + "…"
+            return cleaned
+    return ""
+
+
 def _format_turn_markdown(update: TurnUpdate) -> str:
     sections: list[str] = []
     if update.thoughts.strip():
@@ -201,6 +215,7 @@ class AntigravityBridge:
                     "status": "idle",
                     "scope?": True,
                     "branch_on_input?": True,
+                    "notify": False,
                     "replace": True,
                     "replace_key": wid,
                 },
@@ -316,6 +331,7 @@ class AntigravityBridge:
                 "policy": cfg.policy,
                 "staged_attachments": staged_cnt,
                 "no_branch?": True,
+                "notify": False,
                 "replace": True,
                 "replace_key": card_id,
             },
@@ -364,6 +380,7 @@ class AntigravityBridge:
                 "hint": "Reply 'approve' or 'deny' (or '/turbo' to auto-approve commands), or run: approve-latest send",
                 "status": status_str,
                 "no_branch?": True,
+                "notify": False,
                 "replace": True,
                 "replace_key": target_req_id,
             },
@@ -401,6 +418,7 @@ class AntigravityBridge:
                 "staged_count": cnt,
                 "summary": f"📎 {cnt} attachment(s) staged — send prompt text or run agy-send",
                 "no_branch?": True,
+                "notify": False,
                 "replace": True,
                 "replace_key": notice_id,
             },
@@ -485,18 +503,20 @@ class AntigravityBridge:
         await self._patch_workspace_card(weave_id, slug, '[status] "thinking" assign')
 
         async def on_update(update: TurnUpdate) -> None:
-            await self.client.send_weave_assoc(
-                weave_id,
-                {
-                    "type": "Document",
-                    "id": turn_id,
-                    "title": f"Antigravity ({slug})",
-                    "part_of": convo_id,
-                    "body": _format_turn_markdown(update),
-                    "replace": True,
-                    "replace_key": turn_id,
-                },
-            )
+            doc: dict[str, Any] = {
+                "type": "Document",
+                "id": turn_id,
+                "title": f"Antigravity ({slug})",
+                "part_of": convo_id,
+                "body": _format_turn_markdown(update),
+                "notify": bool(update.done),
+                "replace": True,
+                "replace_key": turn_id,
+            }
+            excerpt = _summarize_turn_excerpt(update)
+            if excerpt:
+                doc["summary"] = excerpt
+            await self.client.send_weave_assoc(weave_id, doc)
 
         async def on_approval(info: ApprovalRequestInfo) -> bool:
             loop = asyncio.get_running_loop()
@@ -525,6 +545,7 @@ class AntigravityBridge:
                     "hint": "Reply 'approve' or 'deny' (or '/turbo' to auto-approve commands), or run: approve-latest send",
                     "status": "pending",
                     "no_branch?": True,
+                    "notify": False,
                     "replace": True,
                     "replace_key": info.request_id,
                 },
@@ -808,12 +829,15 @@ class AntigravityBridge:
         while not ev.is_set():
             if self._active_turn_tasks and not self.pending_approvals:
                 # Leave stdio RPC lock uncontended while an active turn streams chunks
+                active_wait = max(poll_interval, 1.25)
                 try:
-                    await asyncio.wait_for(ev.wait(), timeout=poll_interval)
+                    await asyncio.wait_for(ev.wait(), timeout=active_wait)
                 except asyncio.TimeoutError:
                     pass
-                last_seq, _ = await self.client.wait_weave_change(since_seq=None, timeout_ms=0)
-                await self.poll_once()
+                new_seq, _ = await self.client.wait_weave_change(since_seq=last_seq, timeout_ms=0)
+                if new_seq != last_seq:
+                    last_seq = new_seq
+                    await self.poll_once()
                 continue
 
             wait_ms = 1000 if self.pending_approvals else 15000
