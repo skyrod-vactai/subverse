@@ -801,6 +801,17 @@ impl SubverseDesktop {
         weave_inner = weave_inner.push(items_body);
 
         if allow_local_write {
+            let input_placeholder = if scope_opt.is_some_and(|s| s.branch_on_input) {
+                let scope_name = scope_opt
+                    .and_then(|s| s.breadcrumbs.last().map(|b| b.title.as_str()))
+                    .or_else(|| summary_opt.map(|w| w.title.as_str()))
+                    .unwrap_or(wid);
+                format!("Start new conversation in {scope_name} (Enter to send)…")
+            } else if is_zoomed {
+                "Reply in this conversation (Enter to send)…".to_string()
+            } else {
+                "Send input to weave (Enter to send)…".to_string()
+            };
             let input_dock = row![
                 with_tooltip(
                     button(text("📝").size(15).font(EMOJI_FONT))
@@ -854,7 +865,7 @@ impl SubverseDesktop {
                     "Attach & send any file (or drop onto window)",
                     dark,
                 ),
-                text_input("Send input to weave (Enter to send)…", &self.input_draft)
+                text_input(&input_placeholder, &self.input_draft)
                     .size(13)
                     .on_input(Message::InputDraftChanged)
                     .on_submit(Message::SendToWeave)

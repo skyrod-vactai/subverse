@@ -325,7 +325,7 @@ pub(crate) fn effective_quota_bytes(db_path: &Path, acc: &BackupAcceptanceRecord
 }
 
 /// Loads `NodeType` -> `half_life` (in seconds) from loaded schemas in `GraphStore`.
-fn load_schema_half_lives(store: &graph_store::GraphStore) -> HashMap<String, i64> {
+pub(crate) fn load_schema_half_lives(store: &graph_store::GraphStore) -> HashMap<String, i64> {
     let mut map = HashMap::new();
     let Ok(mut stmt) = store.connection().prepare(
         "SELECT name, CAST(json_extract(properties, '$.half_life') AS INTEGER)
@@ -345,9 +345,44 @@ fn load_schema_half_lives(store: &graph_store::GraphStore) -> HashMap<String, i6
     map
 }
 
+/// Extracts an explicit per-node `half_life` (or `half_life_seconds`) integer override from
+/// stored `nodes.properties` JSON or embedded `_kcats` EDN.
+fn extract_properties_half_life(props: &str) -> Option<i64> {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(props) {
+        if let Some(hl) = val
+            .get("half_life")
+            .or_else(|| val.get("half_life_seconds"))
+            .and_then(|v| v.as_i64())
+            .filter(|&v| v > 0)
+        {
+            return Some(hl);
+        }
+    }
+    for pat in [
+        "[half_life ",
+        "[half_life_seconds ",
+        "\"half_life\":",
+        "\"half_life_seconds\":",
+    ] {
+        let mut search_from = 0;
+        while let Some(pos) = props[search_from..].find(pat) {
+            let after = &props[search_from + pos + pat.len()..];
+            let trimmed = after.trim_start();
+            let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(hl) = digits.parse::<i64>() {
+                if hl > 0 {
+                    return Some(hl);
+                }
+            }
+            search_from += pos + pat.len();
+        }
+    }
+    None
+}
+
 /// Computes the longest schema `half_life` (in seconds) across all live node types in `stream_id`,
-/// plus an approximate byte size and latest timestamp.
-fn measure_stream_for_backup(
+/// honoring per-node `half_life` overrides when present, plus approximate byte size and latest timestamp.
+pub(crate) fn measure_stream_for_backup(
     store: &graph_store::GraphStore,
     stream_id: &str,
     tier: &str,
@@ -398,14 +433,21 @@ fn measure_stream_for_backup(
 
     let mut longest_hl: Option<i64> = None;
     if let Ok(mut stmt) = store.connection().prepare(
-        "SELECT DISTINCT type FROM nodes WHERE identity_id = ?1 AND op = 'upsert'",
+        "SELECT type, CASE WHEN instr(properties, 'half_life') > 0 THEN properties ELSE NULL END
+         FROM current_nodes WHERE identity_id = ?1",
     ) {
-        if let Ok(rows) = stmt.query_map([ident_id], |r| r.get::<_, String>(0)) {
-            for ty in rows.flatten() {
+        if let Ok(rows) =
+            stmt.query_map([ident_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+        {
+            for (ty, props_opt) in rows.flatten() {
                 if ty == "StreamMeta" {
                     continue;
                 }
-                if let Some(&hl) = schema_half_lives.get(&ty) {
+                if let Some(hl) = props_opt
+                    .as_deref()
+                    .and_then(extract_properties_half_life)
+                    .or_else(|| schema_half_lives.get(&ty).copied())
+                {
                     longest_hl = Some(longest_hl.map_or(hl, |cur| cur.max(hl)));
                 }
             }

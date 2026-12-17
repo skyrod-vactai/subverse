@@ -11721,3 +11721,112 @@ END:VCARD\r\n";
             assert_eq!(body, "Final complete answer");
         }
     }
+
+    #[test]
+    fn reply_text_replace_half_life_and_live_doc_reader() {
+        let node = boot_ide_test_node("reply_text_hl_doc_reader");
+        let jr = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [weaves room] 🔍 "step_room" ask 📤 •🗑️"#.to_string(),
+        );
+        assert!(jr.ok, "room creation failed: {:?}", jr.error_message);
+        node.drop_slot(0);
+        let wid = node
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id.starts_with("room:") || w.title.contains("step_room"))
+            .expect("room weave")
+            .weave_id;
+        node.set_active_foreground_weave(Some(wid.clone()));
+
+        let wid_lit = serde_json::to_string(&wid).unwrap();
+        let send_room = |expr: &str| {
+            let res = node.eval_kcats(
+                "workspace".to_string(),
+                format!("node [weaves input] 🔍 {wid_lit} ask 📤 •🗑️ {expr} 📮 🗑️"),
+            );
+            assert!(res.ok, "room send failed ({expr}): {:?}", res.error_message);
+        };
+
+        // 1. ReplyText with replace ✅ + replace_key + half_life + no_branch? hoists metadata and replaces in-place
+        send_room(
+            r#"[[type "ReplyText"] [id "step_1"] [text "💭 Thinking step 1..."] [no_branch? ✅] [notify 🔳] [half_life 3600] [replace ✅] [replace_key "step_1"]] association"#,
+        );
+        send_room(
+            r#"[[type "ReplyText"] [id "step_1"] [text "💭 Thinking done."] [no_branch? ✅] [notify 🔳] [half_life 3600] [replace ✅] [replace_key "step_1"]] association"#,
+        );
+        {
+            let g = node.inner.lock().unwrap();
+            let w = g.weaves.get(&wid).unwrap();
+            assert_eq!(w.items.len(), 1, "ReplyText replace should keep 1 record, got {}", w.items.len());
+            let entries = extract_assoc_entries(&w.items[0].item).expect("message entries");
+            assert_eq!(entries.get("content").and_then(item_as_str).as_deref(), Some("💭 Thinking done."));
+            assert_eq!(entries.get("half_life").and_then(mapper::item_as_i64), Some(3600));
+            assert!(entries.get("no_branch?").is_some_and(axiom::is_truthy));
+            assert!(entries.get("notify").is_some_and(|v| !axiom::is_truthy(v)));
+            assert_eq!(entries.get("replace_key").and_then(item_as_str).as_deref(), Some("step_1"));
+        }
+
+        // 2. Open Document handle resolves live updates when inspected by either doc_id OR initial handle
+        send_room(
+            r#"[[type "Document"] [id "doc_live_1"] [title "Live Doc"] [body "Draft v1"] [notify 🔳] [replace ✅] [replace_key "doc_live_1"]] association"#,
+        );
+        let weave_items = node.weave_items(wid.clone());
+        let doc_item = weave_items
+            .iter()
+            .rev()
+            .find(|wi| {
+                let root = &wi.content.nodes[wi.content.root as usize];
+                matches!(&root.kind, UiKind::Message { .. })
+                    && wi.content.nodes.iter().any(|n| matches!(&n.kind, UiKind::Document { doc_id, .. } if doc_id == "doc_live_1"))
+            })
+            .expect("live doc weave item");
+        let doc_node = doc_item
+            .content
+            .nodes
+            .iter()
+            .find(|n| matches!(&n.kind, UiKind::Document { doc_id, .. } if doc_id == "doc_live_1"))
+            .unwrap();
+        let initial_handle = doc_node
+            .item_handle
+            .clone()
+            .or_else(|| doc_item.content.nodes[doc_item.content.root as usize].item_handle.clone())
+            .expect("document item_handle");
+
+        send_room(
+            r#"[[type "Document"] [id "doc_live_1"] [title "Live Doc"] [body "Final v2"] [notify ✅] [replace ✅] [replace_key "doc_live_1"]] association"#,
+        );
+
+        for lookup in ["doc_live_1".to_string(), initial_handle] {
+            let tree = node.inspect_item_by_handle_or_id(lookup.clone()).expect("live tree");
+            let root = &tree.nodes[tree.root as usize];
+            match &root.kind {
+                UiKind::Document { raw_markdown, .. } => {
+                    assert_eq!(raw_markdown, "Final v2", "lookup {lookup} returned stale markdown");
+                }
+                other => panic!("expected UiKind::Document for {lookup}, got {other:?}"),
+            }
+        }
+
+        // 3. Per-node half_life override is honored by measure_stream_for_backup
+        let sr = node.eval_kcats(
+            "workspace".to_string(),
+            r#""Step Log" stream 👥 stream-info [id] 🔍 🔀 [[type Message] [id "s1"] [half_life 3600] [content "step"]] association 📮 🗑️"#.to_string(),
+        );
+        assert!(sr.ok, "step stream write failed: {:?}", sr.error_message);
+        let step_sid = node
+            .inner
+            .lock()
+            .unwrap()
+            .env
+            .stack
+            .front()
+            .and_then(item_as_str)
+            .expect("step stream sid");
+        node.drop_slot(0);
+        let shared = kcats_db::open_shared_store(&node.db_path).expect("shared store");
+        let store = shared.lock().unwrap();
+        let schema_hl = load_schema_half_lives(&store);
+        let (measured_hl, _, _) = measure_stream_for_backup(&store, &step_sid, "data", &schema_hl, 0);
+        assert_eq!(measured_hl, 3600);
+    }

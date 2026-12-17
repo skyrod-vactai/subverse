@@ -69,8 +69,56 @@ pub(crate) struct WeaveItemMeta {
 
 impl WeaveItemMeta {
     pub(crate) fn matches_id(&self, id: &str) -> bool {
-        self.canonical_id == id || self.outer_id.as_deref() == Some(id)
+        self.canonical_id == id
+            || self.outer_id.as_deref() == Some(id)
+            || self.replace_id.as_deref() == Some(id)
     }
+}
+
+/// Looks up the latest live materialized record matching `target_id` across active/known weaves.
+pub(crate) fn lookup_live_weave_item(guard: &SessionInner, target_id: &str) -> Option<Item> {
+    let clean = target_id.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some(ref fg_wid) = guard.active_foreground_weave {
+        if let Some(w) = guard.weaves.get(fg_wid) {
+            if let Some(rec) = w
+                .items
+                .iter()
+                .rev()
+                .find(|r| r.id == clean || extract_weave_item_meta(&r.id, &r.item).matches_id(clean))
+            {
+                return Some(rec.item.clone());
+            }
+        }
+    }
+    for wid in &guard.weave_order {
+        if guard.active_foreground_weave.as_deref() == Some(wid.as_str()) {
+            continue;
+        }
+        if let Some(w) = guard.weaves.get(wid) {
+            if let Some(rec) = w
+                .items
+                .iter()
+                .rev()
+                .find(|r| r.id == clean || extract_weave_item_meta(&r.id, &r.item).matches_id(clean))
+            {
+                return Some(rec.item.clone());
+            }
+        }
+    }
+    for w in guard.weaves.values() {
+        if let Some(rec) = w
+            .items
+            .iter()
+            .rev()
+            .find(|r| r.id == clean || extract_weave_item_meta(&r.id, &r.item).matches_id(clean))
+        {
+            return Some(rec.item.clone());
+        }
+    }
+    None
 }
 
 fn unwrap_message_content_entries(entries: &BTreeMap<String, Item>) -> Option<BTreeMap<String, Item>> {

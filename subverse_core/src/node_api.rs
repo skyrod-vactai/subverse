@@ -1732,6 +1732,7 @@ impl SubverseNode {
                 .handles
                 .get(&target_handle)
                 .cloned()
+                .or_else(|| lookup_live_weave_item(&guard, &target_handle))
                 .or_else(|| mapper::lookup_item_in_store(&self.db_path, &target_handle));
             let Some(target_item) = target_item_opt else {
                 let d = guard.env.stack.len() as u32;
@@ -2791,14 +2792,27 @@ impl SubverseNode {
         let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
 
         let base_key = handle_or_id.split('#').next().unwrap_or(&handle_or_id);
-        let raw = guard
-            .handles
-            .get(&handle_or_id)
-            .cloned()
+        let raw = lookup_live_weave_item(&guard, &handle_or_id)
             .or_else(|| {
                 (base_key != handle_or_id)
-                    .then(|| guard.handles.get(base_key).cloned())
+                    .then(|| lookup_live_weave_item(&guard, base_key))
                     .flatten()
+            })
+            .or_else(|| {
+                guard
+                    .handles
+                    .get(&handle_or_id)
+                    .or_else(|| {
+                        (base_key != handle_or_id)
+                            .then(|| guard.handles.get(base_key))
+                            .flatten()
+                    })
+                    .map(|h_item| {
+                        let cid = mapper::canonical_target_id_for_item(h_item)
+                            .or_else(|| extract_weave_item_meta("", h_item).replace_id);
+                        cid.and_then(|id| lookup_live_weave_item(&guard, &id))
+                            .unwrap_or_else(|| h_item.clone())
+                    })
             })
             .or_else(|| mapper::lookup_item_in_store(&self.db_path, &handle_or_id))
             .or_else(|| {
@@ -2828,7 +2842,7 @@ impl SubverseNode {
                             .to_lowercase();
                         let inner_matches =
                             mapper::canonical_target_id_for_entries(&inner_entries)
-                                .is_some_and(|cid| cid == handle_or_id);
+                                .is_some_and(|cid| cid == handle_or_id || cid == base_key);
                         if matches!(
                             inner_type.as_str(),
                             "document" | "documentsummary" | "article" | "blogpost"

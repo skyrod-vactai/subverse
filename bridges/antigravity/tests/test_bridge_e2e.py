@@ -9,13 +9,11 @@ from typing import Any
 
 import pytest
 
-from antigravity_bridge.backend import MockAntigravityBackend
+from antigravity_bridge.backend import MockAntigravityBackend, sdk_conversation_id_for_scope
 from antigravity_bridge.bridge import AntigravityBridge, DEFAULT_WORKSPACES
 from antigravity_bridge.kcats_format import is_kcats_truthy, to_kcats, unwrap_kcats_assoc
 from antigravity_bridge.subverse_client import DEFAULT_HEADLESS_BIN, SubverseHeadlessClient
 
-
-pytestmark = pytest.mark.asyncio
 
 SAMPLE_PNG = (
     b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
@@ -57,6 +55,7 @@ def _find_by_id(items: list[dict[str, Any]], target_id: str) -> dict[str, Any] |
     return None
 
 
+@pytest.mark.asyncio
 @pytest.mark.skipif(not DEFAULT_HEADLESS_BIN.exists(), reason="headless subverse binary not built")
 async def test_antigravity_bridge_full_p2p_workflow(tmp_path: Path):
     bridge_dir = tmp_path / "bridge_node"
@@ -161,22 +160,30 @@ async def test_antigravity_bridge_full_p2p_workflow(tmp_path: Path):
         assert mock_backend.calls[0].config.workspace_slug == "subverse"
         assert mock_backend.calls[0].config.workspace_path == "/home/v/workspace/subverse"
 
-        # Verify response Document landed inside convo_sub_1 scope and ws_subverse status settled to idle
+        # Verify separate Thought (1h half_life, notify=False) + response Document (notify=True) landed in convo_sub_1
         async def check_reply_1():
             items = await user_client.weave_items(dm_on_user)
+            thought_msg = None
             doc_inner = None
             for it in items:
                 _, inner = _unwrap_item(it)
-                if (
-                    it.get("part_of") == "convo_sub_1"
-                    and isinstance(inner, dict)
-                    and "Explain weave scope zoom" in str(inner.get("body", ""))
-                ):
+                if it.get("part_of") != "convo_sub_1":
+                    continue
+                if isinstance(inner, str) and "Analyzing in subverse" in inner:
+                    thought_msg = it
+                if isinstance(inner, dict) and "Explain weave scope zoom" in str(inner.get("body", "")):
                     doc_inner = inner
             ws_item = _find_by_id(items, "ws_subverse")
             ws_idle = ws_item is not None and _unwrap_item(ws_item)[1].get("status") == "idle"
+            rto = thought_msg.get("responds_to") if thought_msg else None
+            rto_dict = unwrap_kcats_assoc(rto) if isinstance(rto, (dict, list)) else {}
             return (
-                doc_inner is not None
+                thought_msg is not None
+                and thought_msg.get("half_life") == 3600
+                and "notify" in thought_msg
+                and not is_kcats_truthy(thought_msg.get("notify"))
+                and rto_dict.get("target_id") == "convo_sub_1"
+                and doc_inner is not None
                 and is_kcats_truthy(doc_inner.get("notify"))
                 and bool(str(doc_inner.get("summary") or "").strip())
                 and ws_idle
@@ -555,21 +562,92 @@ async def test_antigravity_bridge_full_p2p_workflow(tmp_path: Path):
         # 7. Event-driven `run_forever` wakes cleanly on `wait_weave_change` and stops fast on `stop_event`
         stop_ev = asyncio.Event()
         runner_task = asyncio.create_task(bridge.run_forever(stop_event=stop_ev))
-        await asyncio.sleep(0.15)
-        calls_before_ev = len(mock_backend.calls)
-        await user_client.send_weave_assoc(
-            dm_on_user,
-            {
-                "type": "Note",
-                "id": "event_driven_wake_1",
-                "part_of": "convo_sub_1",
-                "text": "Verify event-driven run_forever",
-            },
-        )
-        await wait_for(lambda: len(mock_backend.calls) >= calls_before_ev + 1, timeout=15.0)
-        await bridge.wait_for_active_turns()
-        stop_ev.set()
-        await asyncio.wait_for(runner_task, timeout=3.0)
+        try:
+            await asyncio.sleep(0.15)
+            calls_before_ev = len(mock_backend.calls)
+            await user_client.send_weave_assoc(
+                dm_on_user,
+                {
+                    "type": "Note",
+                    "id": "event_driven_wake_1",
+                    "part_of": "convo_sub_1",
+                    "text": "Verify event-driven run_forever",
+                },
+            )
+            await wait_for(lambda: len(mock_backend.calls) >= calls_before_ev + 1, timeout=15.0)
+            await bridge.wait_for_active_turns()
+
+            # 8. Mid-turn non-final Document -> Tool (1h half_life) -> Final Document ordering + `responds_to` routing
+            await user_client.send_weave_assoc(
+                dm_on_user,
+                {
+                    "type": "Note",
+                    "id": "mid_doc_prompt",
+                    "part_of": "convo_sub_1",
+                    "text": "MID_DOC: Scope Design",
+                },
+            )
+
+            async def check_mid_doc_sequence():
+                items = await user_client.weave_items(dm_on_user)
+                seq: list[str] = []
+                mid_doc_notify = None
+                final_doc_notify = None
+                tool_hl = None
+                for it in items:
+                    if it.get("part_of") != "convo_sub_1":
+                        continue
+                    _, inner = _unwrap_item(it)
+                    if isinstance(inner, dict) and inner.get("title") == "Plan: Scope Design":
+                        seq.append("mid_doc")
+                        mid_doc_notify = is_kcats_truthy(inner.get("notify"))
+                        assert "half_life" not in it
+                    elif isinstance(inner, str) and "`view_file`" in inner and "✓" in inner:
+                        seq.append("tool")
+                        tool_hl = it.get("half_life")
+                    elif isinstance(inner, dict) and "Finished verification for `Scope Design`." in str(inner.get("body", "")):
+                        seq.append("final_doc")
+                        final_doc_notify = is_kcats_truthy(inner.get("notify"))
+                return (
+                    seq == ["mid_doc", "tool", "final_doc"]
+                    and mid_doc_notify is False
+                    and tool_hl == 3600
+                    and final_doc_notify is True
+                )
+
+            await wait_for(check_mid_doc_sequence, timeout=15.0)
+
+            # `responds_to` targeting an existing convo item while in workspace scope continues the same convo
+            calls_before_respond = len(mock_backend.calls)
+            await user_client.send_weave_assoc(
+                dm_on_user,
+                {
+                    "type": "ReplyText",
+                    "id": "reply_via_respond",
+                    "part_of": "ws_subverse",
+                    "text": "Follow up via Respond button",
+                    "responds_to": {
+                        "type": "ItemRef",
+                        "target_id": "convo_sub_1",
+                        "target_type": "Note",
+                        "title": "Explain weave scope zoom",
+                    },
+                },
+            )
+            await wait_for(lambda: len(mock_backend.calls) >= calls_before_respond + 1, timeout=15.0)
+            await bridge.wait_for_active_turns()
+            assert mock_backend.calls[-1].convo_id == "convo_sub_1"
+            assert "Explain weave scope zoom" in mock_backend.calls[-1].prior_context
+            assert "MID_DOC: Scope Design" in mock_backend.calls[-1].prior_context
+        finally:
+            stop_ev.set()
+            await asyncio.wait_for(runner_task, timeout=3.0)
     finally:
         await bridge.aclose()
         await user_client.close()
+
+
+def test_sdk_conversation_id_format():
+    cid = sdk_conversation_id_for_scope("msg_017c37296fa9f08e00f5ee99dc4dfae8")
+    assert len(cid) == 32
+    assert all(c in "0123456789abcdef" for c in cid)

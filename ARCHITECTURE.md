@@ -103,8 +103,8 @@ Root package: `android/app/src/main/java/org/skyrod/subverse/`
 | `run_bridge.sh` | Launcher script that auto-bootstraps/repairs `.venv`, builds/updates `headless/target/release/subverse`, defaults node state to `~/.local/share/subverse_agy_bridge` (migrating legacy `.bridge_data`), and configures default workspaces |
 | `antigravity_bridge/kcats_format.py` | Python <-> `kcats` encoder (`Word`-keyed nested associations via `assign` and `#b64` bytes) & decoder |
 | `antigravity_bridge/subverse_client.py` | Async length-prefixed `subverse -i` IPC client (`follow_peer`, `send_weave_*`, CAS `export_blob_bytes` & `export_substream_blob_bytes`, `graph_query`) |
-| `antigravity_bridge/backend.py` | `AgentBackend` interface, `LiveAntigravityBackend` (`google-antigravity` SDK throttled streaming via `SUBVERSE_AGY_STREAM_INTERVAL`, effort/model/turbo/confirm hooks, `GEMINI_API_KEY`/Vertex), & `MockAntigravityBackend` |
-| `antigravity_bridge/bridge.py` | `AntigravityBridge` daemon & CLI: seeds `Workspace` cards, resolves `part_of` threads, stages solo attachments, streams `[replace ✅]` replies (`[notify ✅]` on final response only), handles `/turbo` & `approve`/`deny` shortcuts & pauses for `ToolApprovalRequest` |
+| `antigravity_bridge/backend.py` | `AgentBackend` interface, `LiveAntigravityBackend` (`google-antigravity` SDK with persistent `save_dir` `CREATE_OR_RESUME` sessions, chronological `Thought`/`Tool`/`Document` streaming via `SUBVERSE_AGY_STREAM_INTERVAL`, effort/model/turbo/confirm hooks, `GEMINI_API_KEY`/Vertex), & `MockAntigravityBackend` |
+| `antigravity_bridge/bridge.py` | `AntigravityBridge` daemon & CLI: seeds `Workspace` cards, resolves `part_of`/`responds_to` threads, serializes per-convo turns with history fallback, emits live `ReplyText` thoughts/tools (`--step-half-life` 1h default) & mid-turn/final `Document`s, stages attachments, handles `/turbo` & `approve`/`deny` |
 | `tests/test_bridge_e2e.py` | Two-node real P2P DM + CAS integration test covering workspace seeding, headless scope parity, multi-convo isolation, staging, `agy-send`, `/turbo`, shell approval, & policy inheritance |
 
 ---

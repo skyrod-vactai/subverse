@@ -376,13 +376,13 @@ pub(crate) fn append_outbound_item_to_weave(
     let outbound_meta = extract_weave_item_meta("", &item);
     let effective_part_of = outbound_meta.parent_id.clone().or(current_focus_id);
 
-    // Unpack optional `[type ReplyText]` wrapper and hoist `[responds_to ...]` / `[part_of ...]` onto Message envelope
-    let (content_item, responds_to_opt, replace_flag, replace_key_opt, notify_opt) =
+    // Unpack optional `[type ReplyText]` wrapper and hoist `[responds_to ...]` / `[part_of ...]` / `[half_life ...]` / `[no_branch? ...]` onto Message envelope
+    let (content_item, responds_to_opt, replace_flag, replace_key_opt, notify_opt, half_life_opt, no_branch_flag) =
         if let Some(ie) = extract_assoc_entries(&item) {
             let itype = ie.get("type").and_then(item_as_str).unwrap_or_default();
             let rto = ie.get("responds_to").or_else(|| ie.get("reply_to")).cloned();
             let rep_flag = ie.get("replace").is_some_and(axiom::is_truthy);
-            let rep_key = ie
+            let mut rep_key = ie
                 .get("replace_key")
                 .and_then(item_as_str)
                 .map(|s| s.trim().to_string())
@@ -391,14 +391,30 @@ pub(crate) fn append_outbound_item_to_weave(
                 .get("notify")
                 .or_else(|| ie.get("notify?"))
                 .map(axiom::is_truthy);
+            let hl_opt = ie
+                .get("half_life")
+                .or_else(|| ie.get("half_life_seconds"))
+                .and_then(mapper::item_as_i64)
+                .filter(|&v| v > 0);
+            let no_br = ie
+                .get("no_branch?")
+                .or_else(|| ie.get("no_branch"))
+                .is_some_and(axiom::is_truthy);
             if itype.eq_ignore_ascii_case("replytext") {
+                if rep_flag && rep_key.is_none() {
+                    rep_key = ie
+                        .get("id")
+                        .and_then(item_as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
                 let txt = ie.get("text").cloned().unwrap_or_else(|| item.clone());
-                (txt, rto, rep_flag, rep_key, notify_flag)
+                (txt, rto, rep_flag, rep_key, notify_flag, hl_opt, no_br)
             } else {
-                (item, rto, rep_flag, rep_key, notify_flag)
+                (item, rto, rep_flag, rep_key, notify_flag, hl_opt, no_br)
             }
         } else {
-            (item, None, false, None, None)
+            (item, None, false, None, None, None, false)
         };
 
     let is_identity_link_proof = extract_assoc_entries(&content_item).is_some_and(|ce| {
@@ -439,6 +455,12 @@ pub(crate) fn append_outbound_item_to_weave(
         }
         if let Some(notify_val) = notify_opt {
             msg_pairs.push((fit!("notify"), notify_val.fit()));
+        }
+        if let Some(hl) = half_life_opt {
+            msg_pairs.push((fit!("half_life"), Item::Int(hl)));
+        }
+        if no_branch_flag {
+            msg_pairs.push((fit!("no_branch?"), true.fit()));
         }
         let msg_item: Item = assoc::Association::derive_iter(msg_pairs).fit();
         if !is_identity_link_proof {
@@ -488,6 +510,12 @@ pub(crate) fn append_outbound_item_to_weave(
         }
         if let Some(notify_val) = notify_opt {
             pairs.push((fit!("notify"), notify_val.fit()));
+        }
+        if let Some(hl) = half_life_opt {
+            pairs.push((fit!("half_life"), Item::Int(hl)));
+        }
+        if no_branch_flag {
+            pairs.push((fit!("no_branch?"), true.fit()));
         }
         local_msg = assoc::Association::derive_iter(pairs).fit();
     }

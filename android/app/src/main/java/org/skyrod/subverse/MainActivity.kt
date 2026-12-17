@@ -602,9 +602,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             val delInfo = node.deviceDelegationInfo()
             val prov = if (wid != null) node.contactProvenance(wid) else null
             val openDoc = docReaderState?.let { dr ->
-                val lookup = dr.itemHandle ?: dr.docId
-                val updatedTree = node.inspectItemByHandleOrId(lookup)
-                    ?: node.inspectItemByHandleOrId(dr.docId)
+                val updatedTree = dr.docId.takeIf { it.isNotBlank() }?.let { node.inspectItemByHandleOrId(it) }
+                    ?: dr.itemHandle?.let { node.inspectItemByHandleOrId(it) }
                 val updatedRel = node.inspectItemRelations(dr.docId)
                 updatedTree to updatedRel
             }

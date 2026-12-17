@@ -3086,6 +3086,10 @@ impl<'a> ArenaBuilder<'a> {
                     | "no_branch"
                     | "replace"
                     | "replace_key"
+                    | "half_life"
+                    | "half_life_seconds"
+                    | "notify"
+                    | "notify?"
                     | "view_mode"
                     | "child_view_mode"
             ) {

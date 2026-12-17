@@ -7,12 +7,16 @@ from typing import TYPE_CHECKING, Any
 from .backend import (
     AgentBackend,
     ApprovalRequestInfo,
+    DocumentStepEvent,
     LiveAntigravityBackend,
     MockAntigravityBackend,
     RecordedCall,
     ScopeConfig,
     StagedAttachment,
-    TurnUpdate,
+    ThoughtStepEvent,
+    ToolStepEvent,
+    TurnStepEvent,
+    sdk_conversation_id_for_scope,
 )
 from .subverse_client import SubverseEvalError, SubverseHeadlessClient
 
@@ -33,6 +37,7 @@ __all__ = [
     "AntigravityBridge",
     "ApprovalRequestInfo",
     "DEFAULT_WORKSPACES",
+    "DocumentStepEvent",
     "LiveAntigravityBackend",
     "MockAntigravityBackend",
     "RecordedCall",
@@ -40,5 +45,8 @@ __all__ = [
     "StagedAttachment",
     "SubverseEvalError",
     "SubverseHeadlessClient",
-    "TurnUpdate",
+    "ThoughtStepEvent",
+    "ToolStepEvent",
+    "TurnStepEvent",
+    "sdk_conversation_id_for_scope",
 ]

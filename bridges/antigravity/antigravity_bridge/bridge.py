@@ -15,10 +15,13 @@ from typing import Any
 from .backend import (
     AgentBackend,
     ApprovalRequestInfo,
+    DocumentStepEvent,
     LiveAntigravityBackend,
     ScopeConfig,
     StagedAttachment,
-    TurnUpdate,
+    ThoughtStepEvent,
+    ToolStepEvent,
+    TurnStepEvent,
 )
 from .kcats_format import decode_kcats_bytes, is_kcats_truthy, kcats_str, unwrap_kcats_assoc
 from .subverse_client import DEFAULT_HEADLESS_BIN, SubverseHeadlessClient
@@ -31,6 +34,8 @@ DEFAULT_WORKSPACES: list[tuple[str, str]] = [
     ("homeassistant", "/home/jweiss/workspace/homeassistant"),
 ]
 
+DEFAULT_STEP_HALF_LIFE_SECS = int(os.environ.get("SUBVERSE_AGY_STEP_HALF_LIFE", "3600"))
+
 AGY_MODULE_PATH = Path(__file__).resolve().parents[1] / "agy_module.kcats"
 
 
@@ -38,33 +43,33 @@ def _ws_id(slug: str) -> str:
     return f"ws_{slug}"
 
 
-def _summarize_turn_excerpt(update: TurnUpdate) -> str:
-    text = update.text.strip()
-    if not text:
-        return ""
-    for line in text.splitlines():
-        cleaned = line.strip().lstrip("#>*-`").strip()
-        cleaned = " ".join(cleaned.split())
-        if cleaned:
-            if len(cleaned) > 160:
-                return cleaned[:159].rstrip() + "…"
-            return cleaned
-    return ""
+def _make_prompt_ref(target_id: str, author_id: str | None, prompt: str) -> dict[str, Any]:
+    clean = " ".join(prompt.split())
+    excerpt = (clean[:71].rstrip() + "…") if len(clean) > 72 else clean
+    return {
+        "type": "ItemRef",
+        "target_id": target_id,
+        "author_id": author_id or "",
+        "title": excerpt or target_id,
+        "excerpt": excerpt or target_id,
+    }
 
 
-def _format_turn_markdown(update: TurnUpdate) -> str:
-    sections: list[str] = []
-    if update.thoughts.strip():
-        quoted = "\n".join(f"> {line}" for line in update.thoughts.strip().splitlines())
-        sections.append(f"**Thoughts**\n\n{quoted}")
-    if update.tool_summary:
-        tools_md = "\n".join(f"- `{line}`" for line in update.tool_summary)
-        sections.append(f"**Tools**\n\n{tools_md}")
-    if update.text.strip():
-        sections.append(update.text.strip())
-    elif not update.done:
-        sections.append("_Thinking…_")
-    return "\n\n---\n\n".join(sections) if sections else "_Working…_"
+def _format_thought_text(text: str) -> str:
+    clean = text.strip()
+    return f"💭 {clean}" if clean else "💭 Thinking…"
+
+
+def _format_tool_text(ev: ToolStepEvent) -> str:
+    icon = {"running": "▶", "ok": "✓", "error": "✗"}.get(ev.status, "•")
+    head = f"{icon} `{ev.tool_name}`"
+    if ev.summary:
+        head += f": {ev.summary}"
+    if ev.error:
+        return f"{head}\nERR: {ev.error}"
+    if ev.output_preview:
+        return f"{head}\n{ev.output_preview}"
+    return head
 
 
 class AntigravityBridge:
@@ -79,6 +84,7 @@ class AntigravityBridge:
         state_path: str | Path | None = None,
         module_path: str | Path = AGY_MODULE_PATH,
         default_policy: str = "confirm",
+        step_half_life_secs: int = DEFAULT_STEP_HALF_LIFE_SECS,
     ) -> None:
         self.client = client
         self.backend = backend
@@ -86,6 +92,7 @@ class AntigravityBridge:
         self.workspace_map: dict[str, str] = {slug: path for slug, path in self.workspaces}
         self.default_slug = self.workspaces[0][0]
         self.default_policy = "turbo" if default_policy == "autonomous" else default_policy
+        self.step_half_life_secs = max(60, int(step_half_life_secs))
         self.state_path = Path(state_path) if state_path else (client.data_dir / "bridge_state.json")
         self.module_path = Path(module_path)
 
@@ -114,6 +121,7 @@ class AntigravityBridge:
         ] = {}
         self.pending_order: list[str] = []
         self._active_turn_tasks: set[asyncio.Task[None]] = set()
+        self._convo_locks: dict[str, asyncio.Lock] = {}
         self._load_state()
 
     def _load_state(self) -> None:
@@ -252,36 +260,69 @@ class AntigravityBridge:
         part_of_str = str(part_of) if isinstance(part_of, str) and part_of else None
         return msg_id, canon_id, content, part_of_str, author_str
 
+    @staticmethod
+    def _extract_responds_to_id(
+        item: dict[str, Any], content: dict[str, Any] | str | list[Any]
+    ) -> str | None:
+        raw_resp = item.get("responds_to") or item.get("reply_to")
+        if not raw_resp and isinstance(content, dict):
+            raw_resp = content.get("responds_to") or content.get("reply_to")
+        if isinstance(raw_resp, str) and raw_resp.strip():
+            return raw_resp.strip()
+        if isinstance(raw_resp, (dict, list)):
+            rdict = unwrap_kcats_assoc(raw_resp)
+            rt = str(rdict.get("target_id") or rdict.get("id") or "").strip()
+            if rt:
+                return rt
+        return None
+
+    def _walk_to_convo(self, start_id: str | None) -> tuple[str | None, str | None]:
+        """Walks `item_parents` / `convo_to_workspace` returning `(found_convo, found_ws)`."""
+        cur = start_id
+        visited: set[str] = set()
+        while cur and cur not in visited:
+            visited.add(cur)
+            if cur.startswith("ws_") and cur[3:] in self.workspace_map:
+                return None, cur[3:]
+            if cur in self.convo_to_workspace:
+                return cur, self.convo_to_workspace[cur]
+            cur = self.item_parents.get(cur)
+        return None, None
+
     def _resolve_workspace_and_convo(
-        self, canon_id: str, part_of: str | None, *, no_branch: bool
+        self,
+        canon_id: str,
+        part_of: str | None,
+        *,
+        no_branch: bool,
+        responds_to_id: str | None = None,
     ) -> tuple[str, str, str]:
         """Returns `(workspace_slug, scope_id, convo_id)`.
 
         When focused on `ws_<slug>`, normal prompts open a new `convo_id = canon_id` while
         `no_branch` control/approval packets stay attached to `scope_id = ws_<slug>`.
         """
-        # Walk up `part_of` chain to see if an ancestor already mapped to a workspace/convo
-        cur = part_of
-        visited: set[str] = set()
-        found_convo: str | None = None
-        found_ws: str | None = None
-        while cur and cur not in visited:
-            visited.add(cur)
-            if cur.startswith("ws_") and cur[3:] in self.workspace_map:
-                found_ws = cur[3:]
-                break
-            if cur in self.convo_to_workspace:
-                found_convo = cur
-                found_ws = self.convo_to_workspace[cur]
-                break
-            cur = self.item_parents.get(cur)
+        if (
+            not no_branch
+            and responds_to_id
+            and not responds_to_id.startswith("ws_")
+            and (part_of is None or part_of.startswith("ws_"))
+        ):
+            r_convo, r_ws = self._walk_to_convo(responds_to_id)
+            if r_convo and r_ws:
+                self.item_parents[canon_id] = r_convo
+                return r_ws, r_convo, r_convo
+
+        found_convo, found_ws = self._walk_to_convo(part_of)
 
         if part_of and part_of.startswith("ws_") and part_of[3:] in self.workspace_map:
             slug = part_of[3:]
             if no_branch:
                 return slug, part_of, part_of
             convo_id = canon_id
-            self.convo_to_workspace[convo_id] = slug
+            if self.convo_to_workspace.get(convo_id) != slug:
+                self.convo_to_workspace[convo_id] = slug
+                self._save_state()
             return slug, convo_id, convo_id
 
         if found_convo and found_ws:
@@ -292,7 +333,9 @@ class AntigravityBridge:
             target = part_of if part_of else _ws_id(slug)
             return slug, target, target
         convo_id = part_of if part_of else canon_id
-        self.convo_to_workspace[convo_id] = slug
+        if self.convo_to_workspace.get(convo_id) != slug:
+            self.convo_to_workspace[convo_id] = slug
+            self._save_state()
         return slug, convo_id, convo_id
 
     def _get_scope_config(self, slug: str, scope_id: str) -> ScopeConfig:
@@ -330,6 +373,7 @@ class AntigravityBridge:
                 "effort": cfg.effort,
                 "policy": cfg.policy,
                 "staged_attachments": staged_cnt,
+                "half_life": self.step_half_life_secs,
                 "no_branch?": True,
                 "notify": False,
                 "replace": True,
@@ -379,6 +423,7 @@ class AntigravityBridge:
                 "reason": info.reason,
                 "hint": "Reply 'approve' or 'deny' (or '/turbo' to auto-approve commands), or run: approve-latest send",
                 "status": status_str,
+                "half_life": self.step_half_life_secs,
                 "no_branch?": True,
                 "notify": False,
                 "replace": True,
@@ -417,6 +462,7 @@ class AntigravityBridge:
                 "part_of": scope_id,
                 "staged_count": cnt,
                 "summary": f"📎 {cnt} attachment(s) staged — send prompt text or run agy-send",
+                "half_life": self.step_half_life_secs,
                 "no_branch?": True,
                 "notify": False,
                 "replace": True,
@@ -476,6 +522,8 @@ class AntigravityBridge:
         convo_id: str,
         prompt: str,
         attachments: list[StagedAttachment],
+        prompt_ref: dict[str, Any] | None = None,
+        prior_context: str = "",
     ) -> None:
         task = asyncio.create_task(
             self._run_turn_task(
@@ -484,6 +532,8 @@ class AntigravityBridge:
                 convo_id=convo_id,
                 prompt=prompt,
                 attachments=attachments,
+                prompt_ref=prompt_ref,
+                prior_context=prior_context,
             )
         )
         self._active_turn_tasks.add(task)
@@ -497,44 +547,78 @@ class AntigravityBridge:
         convo_id: str,
         prompt: str,
         attachments: list[StagedAttachment],
+        prompt_ref: dict[str, Any] | None = None,
+        prior_context: str = "",
     ) -> None:
-        turn_id = f"turn_{uuid.uuid4().hex[:10]}"
-        cfg = self._get_scope_config(slug, convo_id)
-        await self._patch_workspace_card(weave_id, slug, '[status] "thinking" assign')
+        lock = self._convo_locks.setdefault(convo_id, asyncio.Lock())
+        async with lock:
+            turn_id = f"turn_{uuid.uuid4().hex[:10]}"
+            cfg = self._get_scope_config(slug, convo_id)
+            await self._patch_workspace_card(weave_id, slug, '[status] "thinking" assign')
 
-        async def on_update(update: TurnUpdate) -> None:
-            doc: dict[str, Any] = {
-                "type": "Document",
-                "id": turn_id,
-                "title": f"Antigravity ({slug})",
-                "part_of": convo_id,
-                "body": _format_turn_markdown(update),
-                "notify": bool(update.done),
-                "replace": True,
-                "replace_key": turn_id,
-            }
-            excerpt = _summarize_turn_excerpt(update)
-            if excerpt:
-                doc["summary"] = excerpt
-            await self.client.send_weave_assoc(weave_id, doc)
+            async def on_event(ev: TurnStepEvent) -> None:
+                if isinstance(ev, ThoughtStepEvent):
+                    payload: dict[str, Any] = {
+                        "type": "ReplyText",
+                        "id": ev.item_key,
+                        "text": _format_thought_text(ev.text),
+                        "part_of": convo_id,
+                        "no_branch?": True,
+                        "notify": False,
+                        "half_life": self.step_half_life_secs,
+                        "replace": True,
+                        "replace_key": ev.item_key,
+                    }
+                    if prompt_ref:
+                        payload["responds_to"] = prompt_ref
+                    await self.client.send_weave_assoc(weave_id, payload)
+                elif isinstance(ev, ToolStepEvent):
+                    payload = {
+                        "type": "ReplyText",
+                        "id": ev.item_key,
+                        "text": _format_tool_text(ev),
+                        "part_of": convo_id,
+                        "no_branch?": True,
+                        "notify": False,
+                        "half_life": self.step_half_life_secs,
+                        "replace": True,
+                        "replace_key": ev.item_key,
+                    }
+                    if prompt_ref:
+                        payload["responds_to"] = prompt_ref
+                    await self.client.send_weave_assoc(weave_id, payload)
+                elif isinstance(ev, DocumentStepEvent):
+                    doc: dict[str, Any] = {
+                        "type": "Document",
+                        "id": ev.item_key,
+                        "title": ev.title,
+                        "part_of": convo_id,
+                        "body": ev.body,
+                        "notify": bool(ev.is_final and ev.done),
+                        "replace": True,
+                        "replace_key": ev.item_key,
+                    }
+                    if ev.summary:
+                        doc["summary"] = ev.summary
+                    if prompt_ref:
+                        doc["responds_to"] = prompt_ref
+                    await self.client.send_weave_assoc(weave_id, doc)
 
-        async def on_approval(info: ApprovalRequestInfo) -> bool:
-            loop = asyncio.get_running_loop()
-            fut: asyncio.Future[bool] = loop.create_future()
-            self.pending_approvals[info.request_id] = (
-                weave_id,
-                convo_id,
-                _ws_id(slug),
-                info,
-                fut,
-            )
-            self.pending_order.append(info.request_id)
-            await self._patch_workspace_card(
-                weave_id, slug, '[status] "awaiting approval" assign'
-            )
-            await self.client.send_weave_assoc(
-                weave_id,
-                {
+            async def on_approval(info: ApprovalRequestInfo) -> bool:
+                loop = asyncio.get_running_loop()
+                fut: asyncio.Future[bool] = loop.create_future()
+                self.pending_approvals[info.request_id] = (
+                    weave_id,
+                    convo_id,
+                    _ws_id(slug),
+                    info,
+                    fut,
+                )
+                self.pending_order.append(info.request_id)
+                await self._patch_workspace_card(
+                    weave_id, slug, '[status] "awaiting approval" assign'
+                )
+                req_assoc: dict[str, Any] = {
                     "type": "ToolApprovalRequest",
                     "id": info.request_id,
                     "request_id": info.request_id,
@@ -544,32 +628,47 @@ class AntigravityBridge:
                     "reason": info.reason,
                     "hint": "Reply 'approve' or 'deny' (or '/turbo' to auto-approve commands), or run: approve-latest send",
                     "status": "pending",
+                    "half_life": self.step_half_life_secs,
                     "no_branch?": True,
                     "notify": False,
                     "replace": True,
                     "replace_key": info.request_id,
-                },
-            )
-            try:
-                return await fut
-            finally:
-                await self._patch_workspace_card(
-                    weave_id, slug, '[status] "thinking" assign'
-                )
+                }
+                if prompt_ref:
+                    req_assoc["responds_to"] = prompt_ref
+                await self.client.send_weave_assoc(weave_id, req_assoc)
+                try:
+                    return await fut
+                finally:
+                    await self._patch_workspace_card(
+                        weave_id, slug, '[status] "thinking" assign'
+                    )
 
-        try:
-            await self.backend.run_turn(
-                convo_id=convo_id,
-                config=cfg,
-                prompt=prompt,
-                attachments=attachments,
-                on_update=on_update,
-                on_approval=on_approval,
-            )
-        except Exception as exc:
-            await on_update(TurnUpdate(text=f"Error running Antigravity turn: `{exc}`", done=True))
-        finally:
-            await self._patch_workspace_card(weave_id, slug, '[status] "idle" assign')
+            try:
+                await self.backend.run_turn(
+                    turn_id=turn_id,
+                    convo_id=convo_id,
+                    config=cfg,
+                    prompt=prompt,
+                    attachments=attachments,
+                    on_event=on_event,
+                    on_approval=on_approval,
+                    prior_context=prior_context,
+                )
+            except Exception as exc:
+                err_txt = f"Error running Antigravity turn: `{exc}`"
+                await on_event(
+                    DocumentStepEvent(
+                        item_key=f"{turn_id}_err",
+                        title=f"Antigravity ({slug})",
+                        body=err_txt,
+                        summary=err_txt[:160],
+                        is_final=True,
+                        done=True,
+                    )
+                )
+            finally:
+                await self._patch_workspace_card(weave_id, slug, '[status] "idle" assign')
 
     async def _auto_approve_pending_for_scope(
         self, weave_id: str, slug: str, scope_id: str, *, include_all_in_weave: bool = False
@@ -701,6 +800,105 @@ class AntigravityBridge:
                 attachments=atts,
             )
 
+    def _belongs_to_convo(self, canon_id: str, part_of: str | None, convo_id: str) -> bool:
+        if canon_id == convo_id or part_of == convo_id:
+            return True
+        cur = part_of
+        visited: set[str] = set()
+        while cur and cur not in visited and len(visited) < 32:
+            visited.add(cur)
+            if cur == convo_id:
+                return True
+            if cur.startswith("ws_"):
+                return False
+            cur = self.item_parents.get(cur)
+        return False
+
+    def _build_prior_thread_context(
+        self, items: list[dict[str, Any]], convo_id: str, exclude_ids: set[str]
+    ) -> str:
+        lines: list[str] = []
+        for it in items:
+            mid, cid, content, pof, aid = self._canonical_ids(it)
+            if not mid or mid in exclude_ids or cid in exclude_ids:
+                continue
+            if not self._belongs_to_convo(cid, pof, convo_id):
+                continue
+            hl = it.get("half_life")
+            if hl is None and isinstance(content, dict):
+                hl = content.get("half_life")
+            if isinstance(hl, (int, float)) and 0 < int(hl) <= self.step_half_life_secs:
+                continue
+            ctype = content.get("type", "").lower() if isinstance(content, dict) else ""
+            if ctype in (
+                "identitylinkproof",
+                "workspace",
+                "snippet",
+                "agystatus",
+                "stagingnotice",
+                "toolapprovalrequest",
+                "toolapprovalresponse",
+                "agycontrol",
+            ):
+                continue
+            if aid != self.root_address:
+                txt = ""
+                if isinstance(content, str):
+                    txt = content.strip()
+                elif isinstance(content, dict):
+                    txt = str(
+                        content.get("body")
+                        or content.get("text")
+                        or content.get("prompt")
+                        or ""
+                    ).strip()
+                if not txt or txt.startswith("/"):
+                    continue
+                if txt.lower() in ("y", "yes", "approve", "approved", "ok", "n", "no", "deny", "denied"):
+                    continue
+                lines.append(f"User: {txt}")
+            elif isinstance(content, dict) and ctype in ("document", "documentsummary", "article", "blogpost"):
+                body = str(content.get("body") or content.get("text") or "").strip()
+                if (
+                    not body
+                    or body.startswith("Error running Antigravity turn:")
+                    or body == "_Completed._"
+                ):
+                    continue
+                title = str(content.get("title") or "Assistant").strip()
+                lines.append(f"Assistant ({title}): {body}")
+
+        if not lines:
+            return ""
+
+        def _clip_entry(entry: str) -> str:
+            return entry if len(entry) <= 2000 else (entry[:1999] + "…")
+
+        if len(lines) <= 12:
+            candidates = lines
+            root_entry: str | None = None
+        else:
+            root_entry = _clip_entry(lines[0])
+            candidates = lines[-12:]
+
+        budget = 12000 - (len(root_entry) + 40 if root_entry else 0)
+        kept: list[str] = []
+        total_chars = 0
+        for entry in reversed(candidates):
+            clipped = _clip_entry(entry)
+            if total_chars + len(clipped) > budget and kept:
+                break
+            kept.append(clipped)
+            total_chars += len(clipped)
+        kept.reverse()
+
+        if root_entry is not None:
+            omitted = len(lines) - 1 - len(kept)
+            if omitted > 0:
+                return "\n\n".join([root_entry, f"[… {omitted} earlier message(s) omitted …]", *kept])
+            return "\n\n".join([root_entry, *kept])
+        return "\n\n".join(kept)
+
     async def poll_once(self) -> None:
         weaves = await self.client.list_weaves()
         for w in weaves:
@@ -715,6 +913,7 @@ class AntigravityBridge:
                 msg_id, canon_id, content, part_of, author_id = self._canonical_ids(item)
                 if not msg_id:
                     continue
+                responds_to_id = self._extract_responds_to_id(item, content)
                 if part_of:
                     self.item_parents[canon_id] = part_of
                     self.item_parents[msg_id] = part_of
@@ -735,12 +934,16 @@ class AntigravityBridge:
                     continue
 
                 if ctype == "toolapprovalresponse":
-                    slug, scope_id, _ = self._resolve_workspace_and_convo(canon_id, part_of, no_branch=True)
+                    slug, scope_id, _ = self._resolve_workspace_and_convo(
+                        canon_id, part_of, no_branch=True, responds_to_id=responds_to_id
+                    )
                     await self._handle_approval_response(wid, scope_id, content)  # type: ignore[arg-type]
                     continue
 
                 if ctype == "agycontrol":
-                    slug, scope_id, _ = self._resolve_workspace_and_convo(canon_id, part_of, no_branch=True)
+                    slug, scope_id, _ = self._resolve_workspace_and_convo(
+                        canon_id, part_of, no_branch=True, responds_to_id=responds_to_id
+                    )
                     await self._handle_control(
                         wid, slug, scope_id, content, from_root=(part_of is None)  # type: ignore[arg-type]
                     )
@@ -749,7 +952,7 @@ class AntigravityBridge:
                 # Solo Image or File/FileAttachment -> stage without invoking backend
                 if isinstance(content, dict) and ctype in ("image", "file", "fileattachment"):
                     slug, scope_id, convo_id = self._resolve_workspace_and_convo(
-                        canon_id, part_of, no_branch=no_branch
+                        canon_id, part_of, no_branch=no_branch, responds_to_id=responds_to_id
                     )
                     att = await self._extract_attachment(canon_id, content)
                     if att is not None:
@@ -789,7 +992,9 @@ class AntigravityBridge:
                 slash_ctrl = self._parse_slash_control(prompt)
                 if slash_ctrl is not None:
                     act, val = slash_ctrl
-                    slug, scope_id, _ = self._resolve_workspace_and_convo(canon_id, part_of, no_branch=True)
+                    slug, scope_id, _ = self._resolve_workspace_and_convo(
+                        canon_id, part_of, no_branch=True, responds_to_id=responds_to_id
+                    )
                     await self._handle_control(
                         wid,
                         slug,
@@ -800,18 +1005,24 @@ class AntigravityBridge:
                     continue
 
                 slug, scope_id, convo_id = self._resolve_workspace_and_convo(
-                    canon_id, part_of, no_branch=no_branch
+                    canon_id, part_of, no_branch=no_branch, responds_to_id=responds_to_id
                 )
 
                 atts = self._pop_staged_for_turn(slug, convo_id)
                 await self._clear_staged_notice(wid, convo_id)
                 await self._clear_staged_notice(wid, _ws_id(slug))
+                prompt_ref = _make_prompt_ref(canon_id, author_id, prompt)
+                prior_context = self._build_prior_thread_context(
+                    items, convo_id, exclude_ids={msg_id, canon_id}
+                )
                 self._spawn_turn(
                     weave_id=wid,
                     slug=slug,
                     convo_id=convo_id,
                     prompt=prompt,
                     attachments=atts,
+                    prompt_ref=prompt_ref,
+                    prior_context=prior_context,
                 )
 
     async def wait_for_active_turns(self, timeout: float = 10.0) -> None:
@@ -882,12 +1093,16 @@ async def _async_main(args: argparse.Namespace) -> None:
         print_invite=True,
         auto_accept_invites=True,
     )
-    backend = LiveAntigravityBackend(app_data_dir=str(Path(args.data_dir) / "antigravity"))
+    backend = LiveAntigravityBackend(
+        app_data_dir=str(Path(args.data_dir) / "antigravity"),
+        save_dir=str(Path(args.data_dir) / "antigravity_sessions"),
+    )
     bridge = AntigravityBridge(
         client=client,
         backend=backend,
         workspaces=workspaces,
         default_policy=args.default_policy,
+        step_half_life_secs=args.step_half_life,
     )
 
     stop_event = asyncio.Event()
@@ -947,6 +1162,12 @@ def main() -> None:
         default=os.environ.get("SUBVERSE_AGY_POLICY", "confirm"),
         choices=["strict", "confirm", "turbo", "autonomous"],
         help="Default safety policy for new workspaces (env: SUBVERSE_AGY_POLICY)",
+    )
+    parser.add_argument(
+        "--step-half-life",
+        type=int,
+        default=DEFAULT_STEP_HALF_LIFE_SECS,
+        help="Half-life (seconds) assigned to ephemeral thinking/tool/status steps (env: SUBVERSE_AGY_STEP_HALF_LIFE, default: 3600)",
     )
     args = parser.parse_args()
     asyncio.run(_async_main(args))

@@ -289,12 +289,15 @@ impl SubverseDesktop {
 
     pub(crate) fn refresh_open_modals_relations(&mut self) {
         if let Some(ref mut dr) = self.doc_reader {
-            let lookup = dr.item_handle.clone().unwrap_or_else(|| dr.doc_id.clone());
-            if let Some(tree) = self
-                .node
-                .inspect_item_by_handle_or_id(lookup)
-                .or_else(|| self.node.inspect_item_by_handle_or_id(dr.doc_id.clone()))
-            {
+            let tree_opt = (!dr.doc_id.is_empty())
+                .then(|| self.node.inspect_item_by_handle_or_id(dr.doc_id.clone()))
+                .flatten()
+                .or_else(|| {
+                    dr.item_handle
+                        .clone()
+                        .and_then(|h| self.node.inspect_item_by_handle_or_id(h))
+                });
+            if let Some(tree) = tree_opt {
                 dr.tree = tree;
             }
             dr.relations = self.node.inspect_item_relations(dr.doc_id.clone());
