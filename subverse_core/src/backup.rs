@@ -572,7 +572,10 @@ pub(crate) async fn refresh_backup_manifest_async(
             est_total = est_total.saturating_add(est_bytes);
 
             if let Some(&(prev_hl, prev_bytes)) = existing.get(&sid) {
-                if prev_hl == hl && prev_bytes == est_bytes {
+                let small_growth = prev_bytes > 0
+                    && est_bytes.abs_diff(prev_bytes) < 1_048_576
+                    && est_bytes < prev_bytes.saturating_mul(2);
+                if prev_hl == hl && (prev_bytes == est_bytes || small_growth) {
                     continue;
                 }
             }
@@ -960,12 +963,13 @@ pub(crate) async fn reconcile_backup_acceptance_async(
         head_fp_parts.join(",")
     );
 
+    let status_id = format!("backup_status_{}", acceptance.manifest_stream_id);
     let mut status_pairs: Vec<(assoc::KeyItem, Item)> = vec![
         (fit!("type"), fit!("BackupStatus")),
-        (
-            fit!("id"),
-            format!("backup_status_{}", acceptance.manifest_stream_id).fit(),
-        ),
+        (fit!("id"), status_id.clone().fit()),
+        (fit!("replace"), true.fit()),
+        (fit!("replace_key"), status_id.fit()),
+        (fit!("notify"), false.fit()),
         (
             fit!("manifest_stream_id"),
             acceptance.manifest_stream_id.clone().fit(),

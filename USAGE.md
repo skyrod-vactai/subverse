@@ -842,3 +842,101 @@ Both clients support native text selection across messages, Object Browser value
 ### Android (`org.skyrod.subverse`)
 - **Select & Copy**: Long-press any readable text in weave messages, the Object Browser, Markdown documents/reader, word help inspector cards, network/contact info sheets, status/error banners, inspected weave programs, SAS codes, or History/Schema sheets, drag the selection handles, and tap **Copy** in the system toolbar.
 - Interactive controls inside cards (buttons, filter chips, visual hash copy badges, and the invoice slide-to-pay track) isolate gestures via `DisableSelection` so tapping them never fights text selection.
+
+---
+
+## Scoped Weaves (`part_of`), Branching (`branch_on_input?`), & Collection Views (`List | Grid | Table`)
+
+Weaves stay contact/source-oriented on the left sidebar while organizing arbitrarily nested topics, workspace threads, and comparisons inside the weave itself using generic graph fields:
+
+- **Scope containers (`[scope? ✅]` & `[part_of "<parent_id>"]`)**: Any association carrying `[scope? ✅]` can be zoomed into as a nested scope (`Open ›`), filtering the main canvas to direct children with `[part_of "<parent_id>"]` and displaying a `ScopeRollup` banner summarizing descendant counts. Desktop and Android display the active breadcrumb path at the top of the weave, and Android's hardware/gesture back button pops one scope at a time.
+- **Branching on input (`[branch_on_input? ✅]` & `[no_branch? ✅]`)**:
+  - When a scope card sets `[branch_on_input? ✅]`, normal user messages sent inside that scope remain anchored with `[part_of "<focus_id>"]` so the first message starts a distinct conversation branch; follow-up items sent while zoomed into that child branch share `[part_of "<child_id>"]`.
+  - Tap **`⑂ Branch`** on any weave item to zoom into a branch rooted at that item.
+  - Control/reply associations marked `[no_branch? ✅]` (such as Antigravity `AgyControl` or `ToolApprovalResponse` packets) stay attached to the active scope without opening a new branch.
+- **`List | Grid | Table` projection modes**: Switch per-scope view mode from the weave header bar. **`Table`** mode unwraps `Message`-wrapped associations into structured comparison columns with per-row **`Open ›`**, **`⑂ Branch`**, and **`+`** (push onto stack) actions.
+- **Headless / `kcats` scope parity**:
+  - From any weave REPL/workbench: `<card_or_id> focus`, `unfocus`, `scope`, `"table" scope-mode`, and `<scope_card_or_id> <msg_or_assoc> in-scope send`.
+  - From the global workspace or `subverse -i` IPC: `"Antigravity" weave-scope`, `[[weave "Antigravity"] [focus "ws_subverse"] [mode "table"]] association weave-focus` (`node [weaves scope]` / `node [weaves focus]`), `[[since 1] [timeout_ms 15000]] association node [weaves wait] 🔍 🔀 ask 📤 •🗑️` (event-driven wake on `WeaveUpdated`), `[[weave "Antigravity"] [focus "ws_subverse"]] association node [weaves items] 🔍 🔀 ask liberator collect 🔀 🗑️`, and `<scope> children trusted graph-query`.
+- **Live in-place updates (`[replace ✅]` & `Snippet`)**:
+  - Items with `[replace ✅]` and `[replace_key "<key>"]` update an existing item in place both live and when hydrating from `subverse.db`.
+  - Per-item `[notify ✅]` / `[notify 🔳]` overrides default replacement suppression (`notify 🔳` suppresses notifications on intermediate streaming drafts or status cards; `notify ✅` emits a notification once the final response arrives, using `[summary "..."]` as the excerpt for `Document` items).
+  - `[type Snippet]` events patch an existing target (`[target "<id>"]`) via `[code "[status] \"thinking\" assign"]`, or remove it via `[op "tombstone"]` (also accepts `"delete"`).
+
+```kcats
+;; Seed a branchable scope card and patch it in place later
+[[type "Workspace"] [id "ws_subverse"] [title "subverse"]
+ [status "idle"] [scope? ✅] [branch_on_input? ✅]
+ [notify 🔳] [replace ✅] [replace_key "ws_subverse"]] association send
+
+[[type "Snippet"] [target "ws_subverse"] [code "[status] \"thinking\" assign"]] association send
+[[type "Snippet"] [target "staged_notice_1"] [op "tombstone"] [code ""]] association send
+
+;; Headless/stack-driven alternative: push a Workspace card onto stack and ask directly
+"Summarize scope zoom" in-scope send
+```
+
+---
+
+## Antigravity Workspace Bridge (`bridges/antigravity/`)
+
+Talk to local Antigravity SDK workspace agents directly from Desktop or Android over an E2EE Subverse DM weave.
+
+### 1. Prerequisites & Running the Daemon
+
+1. Build the headless Subverse binary (`release` recommended for low stream crypto CPU; `run_bridge.sh` prefers `release` automatically when present and up to date, falling back to `debug`):
+   ```bash
+   export RUSTUP_HOME="/home/v/.rustup" CARGO_HOME="/home/v/.cargo" PATH="/home/v/.cargo/bin:${PATH}"
+   cargo build --release --manifest-path headless/Cargo.toml
+   ```
+   To launch Subverse Desktop with matching release optimizations, run `./scripts/run_desktop.sh` (`--release` is now default; pass `-d` / `--debug` for debug builds).
+2. Install the bridge virtualenv (`Python >= 3.12`):
+   ```bash
+   cd bridges/antigravity
+   python3 -m venv .venv
+   .venv/bin/pip install -e .
+   ```
+3. Launch the bridge daemon (auto-accepts pairing invites and prints the Root Address, libp2p Listen addrs, and QR Invite):
+   ```bash
+   GEMINI_API_KEY="your_key" ./bridges/antigravity/run_bridge.sh
+   ```
+   (Or authenticate via Vertex AI using `GOOGLE_GENAI_USE_VERTEXAI=1`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION`.)
+   By default [`bridges/antigravity/run_bridge.sh`](bridges/antigravity/run_bridge.sh) stores node state in `bridges/antigravity/.bridge_data` (`SUBVERSE_BRIDGE_DATA_DIR` to override) and pre-configures four workspaces (`subverse`, `kcats`, `graph_node`, `homeassistant`) at `model=auto`, `effort=high`, `policy=confirm`. Override or pass custom workspaces and default policy (`--default-policy turbo` or `SUBVERSE_AGY_POLICY=turbo`):
+   ```bash
+   SUBVERSE_AGY_POLICY=turbo GEMINI_API_KEY="your_key" \
+     bridges/antigravity/.venv/bin/python -m antigravity_bridge.bridge \
+       --data-dir ~/.local/share/subverse-agy-bridge \
+       --workspace myproj=/path/to/myproj
+   ```
+
+### 2. Pairing & Navigating Workspaces / Conversations
+
+1. Pair your Desktop or Android node with the bridge using the printed **QR Invite** (recommended), or follow its printed **Root Address** (`[[address "<root>"] [dm ✅]] association` via `node [follow]`).
+2. Once paired, open the `Antigravity` DM weave:
+   - The bridge seeds one `Workspace` scope card (`ws_<slug>`) per workspace with `[scope? ✅]`, `[branch_on_input? ✅]`, and live `status` (`idle`, `thinking`, `awaiting approval`), plus publishes [`bridges/antigravity/agy_module.kcats`](bridges/antigravity/agy_module.kcats) onto `[[role "public"]] stream`.
+   - Tap **`Open ›`** on a workspace (e.g. `ws_subverse`) and send a prompt: each prompt sent at the workspace level starts an isolated conversation (`convo_id = canon_id`) and streams intermediate thoughts/tool calls/Markdown replies into a replaceable `Document` inside that conversation scope (throttled via `SUBVERSE_AGY_STREAM_INTERVAL`, default `1.5` seconds). Intermediate updates, `Workspace` / `AgyStatus` / `StagingNotice` cards, and `ToolApprovalRequest` cards set `notify: false`; only the completed response (`done=True`) sets `notify: true` with a `[summary "..."]` excerpt so desktop/Android notifications fire once per answer.
+   - Tap **`Open ›`** on an existing conversation to continue that same Antigravity session with follow-up prompts.
+
+### 3. Attachment Staging (`Image`, `File`, `FileAttachment`)
+
+Sending an `Image`, `File` (`merkle_root` CAS blob), or legacy `blob_stream_id` attachment by itself **does not** submit to Antigravity immediately:
+
+- The bridge stages the bytes per conversation scope and posts a replaceable `StagingNotice` (`📎 N attachment(s) staged — send prompt text or run agy-send`).
+- Sending your follow-up text prompt bundles all staged images/files into that turn and tombstones the `StagingNotice`.
+- To inspect staged attachments without extra text, send `agy-send`; to discard them, send `agy-clear-staged`.
+
+### 4. Counterparty Controls & Tool Approvals (`agy_module.kcats`)
+
+When inside the `Antigravity` DM weave (focused on either a `ws_<slug>` workspace card or a specific conversation), the counterparty `"Antigravity"` `KcatsModule` adds amber suggestion chips tagged `[no_branch? ✅]`:
+
+- **Model**: `model-auto` (`gemini-4-hydrogen`), `model-pro` (`gemini-2.5-pro`), `model-flash` (`gemini-2.5-flash`)
+- **Thinking effort**: `effort-low`, `effort-medium`, `effort-high`
+- **Security policy**:
+  - `policy-confirm` *(default)*: file edits inside the workspace run autonomously; shell commands pause and post a `ToolApprovalRequest` card in the weave (`status = "awaiting approval"`).
+  - `policy-strict`: read-only by default; approve every edit or shell command.
+  - `policy-turbo`: auto-approve shell commands & file edits inside configured workspaces (switching to Turbo mid-turn also immediately unblocks pending approvals in that scope).
+- **Status & staging**: `agy-status`, `agy-send`, `agy-clear-staged`
+- **Approvals & chat shortcuts**:
+  - Run `approve-latest` / `deny-latest` followed by `send`, OR push a specific `ToolApprovalRequest` onto the stack (`+`) and run `approve` / `deny` + `send`.
+  - Plain-text replies in chat also work directly (`approve`, `yes`, `y`, `ok` or `deny`, `no`, `n`) without branching a new conversation, as do slash shortcuts (`/turbo`, `/confirm`, `/strict`, `/pro`, `/flash`, `/auto`, `/effort low|medium|high`, `/status`, `/send`, `/clear`).
+  - With a `Workspace` card pushed onto the stack (`+`): click `focus` to zoom the weave into that workspace, or type a prompt string `"..."` followed by `in-scope` + `send`.

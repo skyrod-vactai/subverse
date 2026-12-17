@@ -333,6 +333,7 @@ impl SubverseDesktop {
             doc_scope,
             expand_documents_inline,
             in_stack_inspector: matches!(doc_scope, DocScope::Inspector),
+            hide_root_collection_bar: false,
             dark: self.dark_mode,
         }
     }

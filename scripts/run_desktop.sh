@@ -3,18 +3,20 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: run_desktop.sh [--build-only|-b] [CARGO_ARGS...]
+Usage: run_desktop.sh [--build-only|-b] [--debug|-d|--release|-r] [CARGO_ARGS...]
 
-Build and launch Subverse Desktop (or only build the binary with --build-only).
+Build and launch Subverse Desktop (defaults to optimized --release build).
 
 Options:
   -b, --build-only   Build the subverse-desktop binary without launching it
+  -d, --debug        Build/run the debug profile instead of release
+  -r, --release      Build/run the release profile (default)
   -h, --help         Show this help message
 EOF
 }
 
 BUILD_ONLY=0
-PROFILE_DIR="debug"
+PROFILE_DIR="release"
 CARGO_ARGS=()
 
 while [ "$#" -gt 0 ]; do
@@ -26,9 +28,11 @@ while [ "$#" -gt 0 ]; do
       usage
       exit 0
       ;;
+    -d|--debug)
+      PROFILE_DIR="debug"
+      ;;
     -r|--release)
       PROFILE_DIR="release"
-      CARGO_ARGS+=("$1")
       ;;
     *)
       CARGO_ARGS+=("$1")
@@ -37,11 +41,16 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+if [ "${PROFILE_DIR}" = "release" ]; then
+  CARGO_ARGS=(--release "${CARGO_ARGS[@]+${CARGO_ARGS[@]}}")
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DESKTOP_DIR="${REPO_ROOT}/desktop"
 
 if [ -d "/home/v/.rustup" ] && [ -x "/home/v/.cargo/bin/cargo" ]; then
   export RUSTUP_HOME="/home/v/.rustup"
+  export CARGO_HOME="${CARGO_HOME:-/home/v/.cargo}"
   export PATH="/home/v/.cargo/bin:${PATH}"
 fi
 

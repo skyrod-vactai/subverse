@@ -76,6 +76,46 @@ impl SubverseNode {
     }
 }
 
+struct WeaveSeqPlatformHost {
+    inner: Arc<dyn PlatformHost>,
+    weave_seq_tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl PlatformHost for WeaveSeqPlatformHost {
+    fn network_state(&self) -> HostNetworkState {
+        self.inner.network_state()
+    }
+    fn power_state(&self) -> HostPowerState {
+        self.inner.power_state()
+    }
+    fn os_entropy(&self, num_bytes: u32) -> Vec<u8> {
+        self.inner.os_entropy(num_bytes)
+    }
+    fn secure_get(&self, key: String) -> Option<Vec<u8>> {
+        self.inner.secure_get(key)
+    }
+    fn secure_set(&self, key: String, value: Vec<u8>) -> bool {
+        self.inner.secure_set(key, value)
+    }
+    fn set_multicast_lock(&self, enabled: bool) {
+        self.inner.set_multicast_lock(enabled);
+    }
+    fn launch_payment_uri(&self, uri: String) -> bool {
+        self.inner.launch_payment_uri(uri)
+    }
+    fn on_event(&self, event: NodeEvent) {
+        if matches!(
+            event,
+            NodeEvent::WeaveUpdated { .. }
+                | NodeEvent::PeersChanged { .. }
+                | NodeEvent::QrIntroChanged
+        ) {
+            self.weave_seq_tx.send_modify(|s| *s = s.wrapping_add(1));
+        }
+        self.inner.on_event(event);
+    }
+}
+
 impl SubverseNode {
     pub(crate) fn init_internal(
         cache_path: String,
@@ -118,6 +158,11 @@ impl SubverseNode {
     ) -> Arc<Self> {
         let include_workspace_weave = mode == InitMode::InteractiveWithWorkspace;
         let auto_provision = mode == InitMode::HeadlessClean;
+        let (weave_seq_tx, _weave_seq_rx) = tokio::sync::watch::channel(1u64);
+        let host: Arc<dyn PlatformHost> = Arc::new(WeaveSeqPlatformHost {
+            inner: host,
+            weave_seq_tx: weave_seq_tx.clone(),
+        });
 
         let db_path_buf = PathBuf::from(&db_path);
         if let Some(parent) = db_path_buf.parent() {
@@ -658,6 +703,7 @@ impl SubverseNode {
             last_multicast_lock: std::sync::atomic::AtomicBool::new(false),
             use_default_relay,
             mesh_wake_tx,
+            weave_seq_tx,
             eval_lock: Mutex::new(()),
             inner: Mutex::new(inner),
         });

@@ -494,6 +494,14 @@ impl WeaveKind {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LoggedWeaveSnippet {
+    pub(crate) sent_at: i64,
+    pub(crate) order_key: String,
+    pub(crate) op: Option<String>,
+    pub(crate) code: String,
+}
+
 struct WeaveInstance {
     summary: WeaveSummary,
     kind: WeaveKind,
@@ -524,6 +532,10 @@ struct WeaveInstance {
     role_output: Option<String>,
     task_handle: Option<Item>,
     citation_prefix: Option<String>,
+    focus_id: Option<String>,
+    scope_modes: HashMap<String, CollectionMode>,
+    snippet_bases: HashMap<String, (i64, Item)>,
+    snippet_logs: HashMap<String, Vec<LoggedWeaveSnippet>>,
 }
 
 fn category_for_weave(weave_id: &str, kind: WeaveKind) -> WeaveCategory {
@@ -727,6 +739,7 @@ pub struct SubverseNode {
     last_multicast_lock: std::sync::atomic::AtomicBool,
     use_default_relay: bool,
     mesh_wake_tx: tokio::sync::watch::Sender<u64>,
+    pub(crate) weave_seq_tx: tokio::sync::watch::Sender<u64>,
     eval_lock: Mutex<()>,
     inner: Mutex<SessionInner>,
 }

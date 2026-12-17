@@ -17,8 +17,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock};
 use subverse_core::{
-    CollectionMode, MdAnchor, MdBlock, MdLink, MdSpan, StackPill, UiItemRef, UiKind, UiNode,
-    UiTree,
+    CollectionMode, MdAnchor, MdBlock, MdLink, MdSpan, ScopeRollup, StackPill, UiItemRef,
+    UiKind, UiNode, UiTree,
 };
 
 #[derive(Clone)]
@@ -118,6 +118,7 @@ pub struct UiRenderCtx<'a> {
     pub doc_scope: DocScope,
     pub expand_documents_inline: bool,
     pub in_stack_inspector: bool,
+    pub hide_root_collection_bar: bool,
     pub dark: bool,
 }
 
@@ -189,6 +190,9 @@ pub enum UiAction {
     CopyExternalUrl(String),
     CopyCodeBlock(String),
     IdBadge(IdBadgeAction),
+    FocusScope {
+        target_id: String,
+    },
 }
 
 pub fn render_ui_tree<'a>(tree: &'a UiTree, ctx: &UiRenderCtx<'a>) -> Element<'a, UiAction> {
@@ -467,12 +471,18 @@ fn render_ui_node<'a>(
             card_col = card_col.push(info_row);
 
             if show_actions {
+                if !ctx.in_stack_inspector {
+                    if let Some(ref sr) = node.scope_rollup {
+                        card_col = card_col.push(scope_rollup_banner(sr, dark));
+                    }
+                }
                 if let Some(rel_bar) = relations_footer_row(
                     node.item_handle.as_ref(),
                     node.item_id.as_ref(),
                     node.response_count,
                     node.cited_by_count,
                     title.clone(),
+                    !ctx.in_stack_inspector && node.scope_rollup.is_none(),
                     dark,
                 ) {
                     card_col = card_col.push(rel_bar);
@@ -674,12 +684,18 @@ fn render_ui_node<'a>(
                     );
                 }
 
+                if !ctx.in_stack_inspector {
+                    if let Some(ref sr) = node.scope_rollup {
+                        card_col = card_col.push(scope_rollup_banner(sr, dark));
+                    }
+                }
                 if let Some(rel_bar) = relations_footer_row(
                     node.item_handle.as_ref(),
                     node.item_id.as_ref(),
                     node.response_count,
                     node.cited_by_count,
                     filename.clone(),
+                    !ctx.in_stack_inspector && node.scope_rollup.is_none(),
                     dark,
                 ) {
                     card_col = card_col.push(rel_bar);
@@ -854,12 +870,18 @@ fn render_ui_node<'a>(
             }
 
             if show_actions {
+                if !ctx.in_stack_inspector {
+                    if let Some(ref sr) = node.scope_rollup {
+                        card_col = card_col.push(scope_rollup_banner(sr, dark));
+                    }
+                }
                 if let Some(rel_bar) = relations_footer_row(
                     node.item_handle.as_ref(),
                     node.item_id.as_ref(),
                     node.response_count,
                     node.cited_by_count,
                     title.clone(),
+                    !ctx.in_stack_inspector && node.scope_rollup.is_none(),
                     dark,
                 ) {
                     card_col = card_col.push(rel_bar);
@@ -984,12 +1006,18 @@ fn render_ui_node<'a>(
 
             body = body.push(footer);
             if show_actions {
+                if !ctx.in_stack_inspector {
+                    if let Some(ref sr) = node.scope_rollup {
+                        body = body.push(scope_rollup_banner(sr, dark));
+                    }
+                }
                 if let Some(rel_bar) = relations_footer_row(
                     node.item_handle.as_ref(),
                     node.item_id.as_ref(),
                     node.response_count,
                     node.cited_by_count,
                     alt.clone(),
+                    !ctx.in_stack_inspector && node.scope_rollup.is_none(),
                     dark,
                 ) {
                     body = body.push(rel_bar);
@@ -1079,6 +1107,11 @@ fn render_ui_node<'a>(
                 }
             }
             bubble_col = bubble_col.push(inner);
+            if show_actions && !ctx.in_stack_inspector {
+                if let Some(ref sr) = node.scope_rollup {
+                    bubble_col = bubble_col.push(scope_rollup_banner(sr, dark));
+                }
+            }
 
             let bubble = container(bubble_col)
                 .padding([8, 12])
@@ -1087,7 +1120,15 @@ fn render_ui_node<'a>(
                 .style(message_bubble_box(dark, *is_own));
 
             let rel_footer = if show_actions {
-                relations_footer_row(eff_handle, eff_id, resp_cnt, cite_cnt, summary_hint, dark)
+                relations_footer_row(
+                    eff_handle,
+                    eff_id,
+                    resp_cnt,
+                    cite_cnt,
+                    summary_hint,
+                    !ctx.in_stack_inspector && node.scope_rollup.is_none(),
+                    dark,
+                )
             } else {
                 None
             };
@@ -1607,12 +1648,18 @@ fn render_ui_node<'a>(
             }
 
             if show_actions {
+                if !ctx.in_stack_inspector {
+                    if let Some(ref sr) = node.scope_rollup {
+                        card_col = card_col.push(scope_rollup_banner(sr, dark));
+                    }
+                }
                 if let Some(rel_bar) = relations_footer_row(
                     node.item_handle.as_ref(),
                     node.item_id.as_ref(),
                     node.response_count,
                     node.cited_by_count,
                     heading.to_string(),
+                    !ctx.in_stack_inspector && node.scope_rollup.is_none(),
                     dark,
                 ) {
                     card_col = card_col.push(rel_bar);
@@ -1835,15 +1882,19 @@ fn render_ui_node<'a>(
             is_set,
             truncated_count,
         } => {
-            let active_mode = ctx
-                .mode_overrides
-                .get(&node.id)
-                .copied()
-                .unwrap_or(*default_mode);
+            let ignore_overrides = ctx.hide_root_collection_bar && node.id == tree.root;
+            let active_mode = if ignore_overrides {
+                *default_mode
+            } else {
+                ctx.mode_overrides
+                    .get(&node.id)
+                    .copied()
+                    .unwrap_or(*default_mode)
+            };
 
             let mut outer = column![].spacing(8).width(Length::Fill);
 
-            if items.len() >= 2 || *is_set || *truncated_count > 0 {
+            if !ignore_overrides && (items.len() >= 2 || *is_set || *truncated_count > 0) {
                 let mut mode_bar = row![].spacing(6).align_y(Alignment::Center);
                 if items.len() >= 2 {
                     mode_bar = mode_bar.push(
@@ -1917,7 +1968,13 @@ fn render_ui_node<'a>(
 
             match active_mode {
                 CollectionMode::Table if *supports_table => {
-                    outer = outer.push(render_comparison_table(tree, table_columns, items, dark));
+                    outer = outer.push(render_comparison_table(
+                        tree,
+                        table_columns,
+                        items,
+                        ctx.in_stack_inspector,
+                        dark,
+                    ));
                 }
                 CollectionMode::Grid => {
                     let mut grid_col = column![].spacing(8);
@@ -2440,15 +2497,80 @@ fn responds_to_chip<'a>(parent: &'a UiItemRef, dark: bool) -> Element<'a, UiActi
     .into()
 }
 
+fn scope_rollup_banner<'a>(rollup: &'a ScopeRollup, dark: bool) -> Element<'a, UiAction> {
+    let p = Palette::for_theme(dark);
+    let count_lbl = match rollup.child_count {
+        0 => "Empty scope".to_string(),
+        1 => "1 item".to_string(),
+        n => format!("{n} items"),
+    };
+    let summary_lbl = if rollup.descendant_count > rollup.child_count {
+        format!("{count_lbl} ({} total)", rollup.descendant_count)
+    } else {
+        count_lbl
+    };
+
+    let mut top = row![
+        text("⑂").size(12).font(EMOJI_FONT).color(p.accent),
+        text(summary_lbl).size(11).color(p.text_primary),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    if let Some(ref status) = rollup.active_status {
+        top = top.push(
+            container(text(status.as_str()).size(10).color(p.warn))
+                .padding([1, 6])
+                .style(chip_box(dark, 4.0)),
+        );
+    }
+
+    if !rollup.latest_at_display.is_empty() {
+        top = top.push(
+            text(rollup.latest_at_display.as_str())
+                .size(10)
+                .color(p.text_muted),
+        );
+    }
+
+    top = top.push(horizontal_space());
+    top = top.push(
+        button(text("Open ›").size(11))
+            .padding([2, 8])
+            .style(subtle_button(dark, true, 6.0))
+            .on_press(UiAction::FocusScope {
+                target_id: rollup.target_id.clone(),
+            }),
+    );
+
+    let mut col = column![top].spacing(3).width(Length::Fill);
+    if !rollup.latest_preview.is_empty() {
+        col = col.push(
+            text(rollup.latest_preview.as_str())
+                .size(11)
+                .color(p.text_muted),
+        );
+    }
+
+    container(col)
+        .padding([6, 10])
+        .width(Length::Fill)
+        .style(chip_box(dark, 6.0))
+        .into()
+}
+
 fn relations_footer_row<'a>(
     item_handle: Option<&String>,
     item_id: Option<&String>,
     response_count: u32,
     cited_by_count: u32,
     summary_hint: String,
+    allow_branch: bool,
     dark: bool,
 ) -> Option<Element<'a, UiAction>> {
+    let can_branch = allow_branch && item_id.is_some();
     if item_handle.is_none()
+        && !can_branch
         && (item_id.is_none() || (response_count == 0 && cited_by_count == 0))
     {
         return None;
@@ -2466,6 +2588,16 @@ fn relations_footer_row<'a>(
         );
     }
     if let Some(tid) = item_id {
+        if allow_branch {
+            r = r.push(
+                button(text("⑂ Branch").size(11))
+                    .padding([2, 8])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(UiAction::FocusScope {
+                        target_id: tid.clone(),
+                    }),
+            );
+        }
         if response_count > 0 {
             r = r.push(
                 button(text(format!("💬 {response_count}")).size(11))
@@ -2551,6 +2683,7 @@ fn render_comparison_table<'a>(
     tree: &'a UiTree,
     table_columns: &'a [String],
     items: &'a [u32],
+    in_stack_inspector: bool,
     dark: bool,
 ) -> Element<'a, UiAction> {
     let p = Palette::for_theme(dark);
@@ -2581,12 +2714,19 @@ fn render_comparison_table<'a>(
             .width(Length::Fixed(180.0)),
         );
     }
-    header = header.push(container(text("")).width(Length::Fixed(52.0)));
+    header = header.push(container(text("")).width(Length::Fixed(128.0)));
     table_rows = table_rows.push(header);
 
     for item_id in items {
         let Some(item_node) = tree.nodes.get(*item_id as usize) else {
             continue;
+        };
+        let card_node = match &item_node.kind {
+            UiKind::Message { content_node, .. } => tree
+                .nodes
+                .get(*content_node as usize)
+                .unwrap_or(item_node),
+            _ => item_node,
         };
         let UiKind::AssociationCard {
             ref title,
@@ -2595,7 +2735,7 @@ fn render_comparison_table<'a>(
             ref description,
             ref fields,
             ..
-        } = item_node.kind
+        } = card_node.kind
         else {
             continue;
         };
@@ -2634,14 +2774,42 @@ fn render_comparison_table<'a>(
             );
         }
 
-        if let Some(ref h) = item_node.item_handle {
-            r = r.push(plus_stack_button(
+        let mut actions = row![].spacing(4).align_y(Alignment::Center);
+        let eff_id = item_node.item_id.as_ref().or(card_node.item_id.as_ref());
+        let eff_handle = item_node
+            .item_handle
+            .as_ref()
+            .or(card_node.item_handle.as_ref());
+        if !in_stack_inspector {
+            if let Some(ref sr) = item_node.scope_rollup {
+                actions = actions.push(
+                    button(text("Open ›").size(11))
+                        .padding([2, 8])
+                        .style(subtle_button(dark, false, 6.0))
+                        .on_press(UiAction::FocusScope {
+                            target_id: sr.target_id.clone(),
+                        }),
+                );
+            } else if let Some(tid) = eff_id {
+                actions = actions.push(
+                    button(text("⑂ Branch").size(11))
+                        .padding([2, 8])
+                        .style(subtle_button(dark, false, 6.0))
+                        .on_press(UiAction::FocusScope {
+                            target_id: tid.clone(),
+                        }),
+                );
+            }
+        }
+        if let Some(h) = eff_handle {
+            actions = actions.push(plus_stack_button(
                 h,
-                item_node.on_stack,
-                item_node.sealed_in_tos_stream,
+                item_node.on_stack || card_node.on_stack,
+                item_node.sealed_in_tos_stream || card_node.sealed_in_tos_stream,
                 dark,
             ));
         }
+        r = r.push(container(actions).width(Length::Fixed(128.0)));
         table_rows = table_rows.push(
             container(r)
                 .padding([6, 8])

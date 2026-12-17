@@ -10,8 +10,9 @@
 | `desktop/` | Native desktop GUI built with `iced` (links `subverse_core` directly) |
 | `android/` | Android Jetpack Compose app (talks to `subverse_core` via UniFFI Kotlin bindings) |
 | `headless/` | CLI/headless node binary for automation, relays, and scripted peers |
+| `bridges/antigravity/` | Bidirectional Antigravity SDK <-> Subverse headless P2P bridge & counterparty `agy_module.kcats` |
 | `connectors/` | External knowledge connectors (`wikipedia.rs`, `wikidata.rs`, `gutenberg.rs`, `connectors.kcats`) |
-| `scripts/` | Dev/build helpers (`run_desktop.sh`, `run_relay_hub.sh`, `sync_android.sh`, `publish_tutorial.kcats`) |
+| `scripts/` | Dev/build helpers (`run_desktop.sh` defaulting to `--release`, `run_relay_hub.sh`, `sync_android.sh`, `publish_tutorial.kcats`) |
 | `.cargo/config.toml` | Shared Rust build config (`sccache` wrapper + bundled `lld` linker) |
 
 ---
@@ -26,26 +27,26 @@
 | `keys.rs` | `StreamReadCap`, `StreamWriteCap`, `NodeKeys`, HKDF/DM-slot derivation, `delegate-chain` bundles, drawer provisioning & root identity hydration |
 | `seed.rs` | BIP-39 mnemonic generation/recovery, `PersistedDrawerStateV1`, deterministic master-seed derivation |
 | `weaves.rs` | Workspace weave, custom weave spec parsing & launching (`[wrap-input?]`, `[role-output]`, `[publisher-root]`/`[stream-key]`), `apply_persisted_weave_item`, starter batteries, pause/resume/hide/delete, peer/group weave creation |
-| `weave_pumps.rs` | Outbound item append, receiver draining, weave input watchers, local input pumps, display pump, preview summaries |
+| `weave_pumps.rs` | Outbound item append, `[replace ✅]` & `Snippet` display-pump materialization, receiver draining, `branch_on_input?` auto-parenting, per-item `[notify ✅/🔳]` overrides & `BackupStatus` suppression, weave watchers & preview summaries |
 | `vault_sync.rs` | Vault stream/device/persona item builders & parsers, contacts/settings reconciliation, intro & identity-link gating, `hydrate_weave_inputs_sync` |
 | `mesh_watchers.rs` | DHT slot helpers, own/sibling/public profile watchers, `Snippet` → `view:` stream materializer (`materialize_snippet_event_async`), device manifest sync, DM slot announce/poll, system & role stream watchers, universal commit-bus substream/key watcher, relay dialer, background mesh worker |
 | `pairing_qr.rs` | Multi-device pairing offer/grant payloads & watcher, onboarding status snapshot, QR presenter/scanner handshakes, trusted intro commit & auto-intros |
 | `intro.rs` | Introduction / brokered-introduction protocol primitives & payload codecs |
-| `node_actor.rs` | Single `node` (`AXIOM_NODE` / `AXIOM_WEAVE_NODE`) `kcats` axiom & async actor bridging per-action `handoff` pipes (`streams`, `weaves`, `personas`, `follow`, `notify`, `os`) to `SubverseNode` |
+| `node_actor.rs` | Single `node` (`AXIOM_NODE` / `AXIOM_WEAVE_NODE`) `kcats` axiom & async actor bridging per-action `handoff` pipes (`streams`, `weaves/{scope,focus,wait,items,...}`, `personas`, `follow`, `notify`, `os`) to `SubverseNode` |
 | `axioms.rs` | Async domain helpers called by `node_actor.rs`, persona & intro-party resolvers, profile spec parser |
 | `blobs.rs` | Blob/image/audio/file stream builders, attachment filename/MIME/open-safety checks, unified substream extractor & commit-driven recursive substream/key scanner (`scan_commits_for_keys_and_substreams`), read/write cap store registration |
 | `backup.rs` | F2F blind backup manifest (`BackupTarget`), DM `BackupOffer`/`BackupAcceptance`/`BackupStatus`, per-contact MB/`% free` quota enforcement & `half_life` decay eviction |
-| `relations.rs` | Author identity name lookup, relation counts, item refs, reply/citation edge extraction & queries |
+| `relations.rs` | Author identity name lookup, relation counts, item refs, `part_of`/reply/citation edge extraction & recursive scope counts |
 | `notifications.rs` | `install_subverse_module`, sandbox revoked-word lists, notify policy prefs & predicate evaluation |
-| `ui_model.rs` | Platform-neutral `UiNode` / `UiAction` / snapshot types exported over UniFFI to Desktop & Android |
-| `mapper.rs` | Maps `kcats` `Item`s and weave records into `UiNode` trees (`ui_model.rs`) |
+| `ui_model.rs` | Platform-neutral `UiNode` / `UiAction` (`FocusScope`), `WeaveScopeView`, `ScopeRollup`, `CollectionMode`, and snapshot types exported over UniFFI |
+| `mapper.rs` | Maps `kcats` `Item`s and weave records into `UiNode` trees (`ui_model.rs`) & computes scoped `part_of` projections/rollups |
 | `markdown_doc.rs` | Markdown document parsing, anchor extraction, and `UiNode` rendering |
-| `schema_modules.rs` | `SchemaModuleRegistry` $O(1)$ `TypeOracle` (`NodeType`, `composed_of`, `required_fields`, `_schema`/`<b64>/Type` disambiguation), per-weave `KcatsModule` bounded `confine` overlays & `send`, pure-`functional` `[suggest]` score booster |
+| `schema_modules.rs` | `SchemaModuleRegistry` $O(1)$ `TypeOracle` & compiled module/overlay cache (`compiled_trampolines`/`compiled_overlays`), per-weave `KcatsModule` `confine` overlays (`focus`/`unfocus`/`scope`/`scope-mode`/`send`), pure-`functional` `[suggest]` booster |
 | `word_help.rs` | `kcats` word completion, dictionary docs, continuous stack + `[suggest]` scoring, counterparty `is_peer_word` tagging |
 | `audio.rs` | Audio waveform/metadata helpers |
 | `vcard.rs` | vCard import/export helpers |
 | `visual_hash.rs` | Deterministic visual-hash / avatar generation for IDs and roots |
-| `*.kcats` | Embedded scripts: `subverse.kcats` (pure core: `node`, `ask`, `pump`, `unique-by`, query builders, pure transforms), `subverse_repl.kcats` (default-enabled REPL shortcuts), `batteries.kcats` (starter weaves including `kcats_tutorial`), `chat_weaver.kcats`, `notify.kcats` |
+| `*.kcats` | Embedded scripts: `subverse.kcats` (pure core: `node`, `ask`, `pump`, `unique-by`, `children`, `in-scope`, query builders, pure transforms), `subverse_repl.kcats` (`weave-scope`, `weave-focus`, default-enabled REPL shortcuts), `batteries.kcats` (starter weaves including `kcats_tutorial`), `chat_weaver.kcats`, `notify.kcats` |
 | `tests.rs` | Unit & P2P integration tests (`#[cfg(test)] mod tests`) |
 
 ---
@@ -55,11 +56,11 @@
 | File | Responsibility |
 |---|---|
 | `main.rs` | Entry point (`main()`), `SubverseDesktop` state struct, `Message` enum, `boot()` |
-| `update.rs` | `SubverseDesktop::update`, `subscription`, event handling, and state mutation helpers |
+| `update.rs` | `SubverseDesktop::update` (event-coalesced `NodeEvent` draining & scope-filtered `refresh_for_weave_updates`), `subscription`, event handling, and state mutation helpers |
 | `views_chrome.rs` | Top-level `view()`, top bar, collapsible top drawers (settings/contacts/identities/etc.), left sidebar |
-| `views_workspace.rs` | Stack inspector canvas, active weave + inspector view, kcats workbench/REPL |
+| `views_workspace.rs` | Stack inspector canvas, active weave breadcrumb + `List \| Grid \| Table` view & inspector, kcats workbench/REPL |
 | `views_modals.rs` | Doc composer, doc reader, relations, and response modals + `modal_backdrop` |
-| `ui_tree.rs` | Renders `subverse_core::ui_model::UiNode` trees into `iced` widgets |
+| `ui_tree.rs` | Renders `subverse_core::ui_model::UiNode` trees (`ScopeRollup`, `CollectionMode::Table`, `FocusScope` `⑂ Branch`) into `iced` widgets |
 | `selectable_text.rs` | Selectable plain/rich text widgets (`SelectableText`, `SelectableRich`) with drag, double/triple-click, Shift+Click, `Ctrl+C`/`Ctrl+A`, Primary clipboard, and right-click context menu |
 | `tooltips.rs` | Word chips, rich completion tooltips, drag-drop checks, `FindDocAnchorOffset` |
 | `file_io.rs` | Image/file ingestion from disk, save-file chooser, external viewer spawning |
@@ -79,18 +80,32 @@ Root package: `android/app/src/main/java/org/skyrod/subverse/`
 | File | Responsibility |
 |---|---|
 | `ffi/subverse_core.kt` | **Generated** UniFFI Kotlin bindings (regenerate via `scripts/sync_android.sh`, never hand-edit) |
-| `MainActivity.kt` | Top-level Compose scaffold, navigation, modals, event wiring |
+| `MainActivity.kt` | Top-level Compose scaffold, `weaveScope` stack & `BackHandler`, navigation, modals, event wiring |
 | `SubverseRuntime.kt` | Singleton lifecycle wrapper around `SubverseNode` |
 | `AndroidPlatformHost.kt` | Android implementation of `PlatformHost` (network/power/multicast/prefs) |
 | `SubverseMeshService.kt` / `SubverseSyncJobService.kt` / `SubverseBootReceiver.kt` | Background mesh foreground service & periodic sync |
 | `SubverseNotifications.kt` | Android notification channels & delivery |
 | `audio/AndroidAudioController.kt` | Android audio record/play |
-| `ui/UiNodeRenderer.kt` | Renders `UiNode` trees in Jetpack Compose |
+| `ui/UiNodeRenderer.kt` | Renders `UiNode` trees (`ScopeRollup` banner, `FocusScope` / `⑂ Branch`, collection modes) in Jetpack Compose |
 | `ui/WorkbenchComponents.kt` | Personal Workspace full-height Object Browser, `?` REPL help dialog, module-filtered word palette, stack pills, and live token/alias completions |
-| `ui/RichViewerComponents.kt` | Rich media / document / file attachment viewers |
+| `ui/RichViewerComponents.kt` | Rich media, comparison `Table`, document, and file attachment viewers |
 | `ui/OnboardingAndIntroSheets.kt` | Onboarding, QR pairing, and brokered-intro sheets |
 | `ui/PersonaProfileSheet.kt` | Compose sheet for creating named personas & editing public profiles |
 | `ui/VisualHashBadge.kt` | Compose visual-hash avatar badge |
+
+---
+
+## `bridges/antigravity/` Module Map
+
+| File | Responsibility |
+|---|---|
+| `agy_module.kcats` | Counterparty `KcatsModule` (`Antigravity`) published to `[[role "public"]] stream`: `model-*`, `effort-*`, `policy-*` (`policy-turbo`), `agy-status`, `agy-send`, `agy-clear-staged`, `approve*`/`deny*`, and stack-aware `[suggest]` rules |
+| `run_bridge.sh` | Launcher script wiring `.venv`, `headless/target/{release,debug}/subverse` (preferring `release` when present and current), and default workspaces (`subverse`, `kcats`, `graph_node`, `homeassistant`) |
+| `antigravity_bridge/kcats_format.py` | Python <-> `kcats` encoder (`Word`-keyed nested associations via `assign` and `#b64` bytes) & decoder |
+| `antigravity_bridge/subverse_client.py` | Async length-prefixed `subverse -i` IPC client (`follow_peer`, `send_weave_*`, CAS `export_blob_bytes` & `export_substream_blob_bytes`, `graph_query`) |
+| `antigravity_bridge/backend.py` | `AgentBackend` interface, `LiveAntigravityBackend` (`google-antigravity` SDK throttled streaming via `SUBVERSE_AGY_STREAM_INTERVAL`, effort/model/turbo/confirm hooks, `GEMINI_API_KEY`/Vertex), & `MockAntigravityBackend` |
+| `antigravity_bridge/bridge.py` | `AntigravityBridge` daemon & CLI: seeds `Workspace` cards, resolves `part_of` threads, stages solo attachments, streams `[replace ✅]` replies (`[notify ✅]` on final response only), handles `/turbo` & `approve`/`deny` shortcuts & pauses for `ToolApprovalRequest` |
+| `tests/test_bridge_e2e.py` | Two-node real P2P DM + CAS integration test covering workspace seeding, headless scope parity, multi-convo isolation, staging, `agy-send`, `/turbo`, shell approval, & policy inheritance |
 
 ---
 

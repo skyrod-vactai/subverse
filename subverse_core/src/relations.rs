@@ -53,7 +53,200 @@ pub(crate) fn load_subverse_identity_names(db_path: &Path) -> HashMap<String, St
     best.into_iter().map(|(k, (_, _, v))| (k, v)).collect()
 }
 
-/// Loads live `(response_count, cited_by_count)` per target entity ID from `GraphStore` `current_edges`.
+/// Extracted metadata for scope routing, in-place replacement, and rollup badges on any weave item.
+#[derive(Debug, Clone)]
+pub(crate) struct WeaveItemMeta {
+    pub(crate) canonical_id: String,
+    pub(crate) outer_id: Option<String>,
+    pub(crate) parent_id: Option<String>,
+    pub(crate) replace_id: Option<String>,
+    pub(crate) explicit_scope: bool,
+    pub(crate) branch_on_input: bool,
+    pub(crate) no_branch: bool,
+    pub(crate) status_badge: Option<String>,
+    pub(crate) hinted_mode: Option<CollectionMode>,
+}
+
+impl WeaveItemMeta {
+    pub(crate) fn matches_id(&self, id: &str) -> bool {
+        self.canonical_id == id || self.outer_id.as_deref() == Some(id)
+    }
+}
+
+fn unwrap_message_content_entries(entries: &BTreeMap<String, Item>) -> Option<BTreeMap<String, Item>> {
+    let t = entries
+        .get("type")
+        .and_then(item_as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    if matches!(t.as_str(), "message" | "chatmessage") {
+        entries
+            .get("content")
+            .or_else(|| entries.get("payload"))
+            .and_then(extract_assoc_entries)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn extract_part_of_id_from_entries(entries: &BTreeMap<String, Item>) -> Option<String> {
+    let raw = entries.get("part_of")?;
+    let id = match raw {
+        Item::String(s) => s.trim().to_string(),
+        Item::Word(w) => w.data.trim().to_string(),
+        other => extract_assoc_entries(other)
+            .and_then(|re| {
+                re.get("target_id")
+                    .or_else(|| re.get("id"))
+                    .and_then(item_as_str)
+            })
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+    };
+    if id.is_empty() {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+fn assoc_truthy(entries: &BTreeMap<String, Item>, keys: &[&str]) -> bool {
+    keys.iter()
+        .any(|k| entries.get(*k).is_some_and(axiom::is_truthy))
+}
+
+fn assoc_nonempty_str(entries: &BTreeMap<String, Item>, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| entries.get(*k).and_then(item_as_str))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_collection_mode_str(raw: &str) -> Option<CollectionMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "table" => Some(CollectionMode::Table),
+        "grid" => Some(CollectionMode::Grid),
+        "list" | "timeline" | "single" => Some(CollectionMode::List),
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_weave_item_meta(rec_id: &str, item: &Item) -> WeaveItemMeta {
+    let Some(entries) = extract_assoc_entries(item) else {
+        return WeaveItemMeta {
+            canonical_id: rec_id.to_string(),
+            outer_id: None,
+            parent_id: None,
+            replace_id: None,
+            explicit_scope: false,
+            branch_on_input: false,
+            no_branch: false,
+            status_badge: None,
+            hinted_mode: None,
+        };
+    };
+    let outer_id = entries
+        .get("id")
+        .or_else(|| entries.get("doc_id"))
+        .or_else(|| entries.get("audio_id"))
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let canonical_id = mapper::canonical_target_id_for_entries(&entries)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| rec_id.to_string());
+    let inner_opt = unwrap_message_content_entries(&entries);
+
+    let parent_id = extract_part_of_id_from_entries(&entries)
+        .or_else(|| inner_opt.as_ref().and_then(extract_part_of_id_from_entries))
+        .filter(|pid| pid != &canonical_id && outer_id.as_deref() != Some(pid.as_str()));
+
+    let replace_key = assoc_nonempty_str(&entries, &["replace_key"])
+        .or_else(|| inner_opt.as_ref().and_then(|ie| assoc_nonempty_str(ie, &["replace_key"])));
+    let wants_replace = assoc_truthy(&entries, &["replace"])
+        || inner_opt
+            .as_ref()
+            .is_some_and(|ie| assoc_truthy(ie, &["replace"]));
+    let replace_id = replace_key.or_else(|| {
+        if wants_replace && !canonical_id.is_empty() {
+            Some(canonical_id.clone())
+        } else {
+            None
+        }
+    });
+
+    let explicit_scope = assoc_truthy(&entries, &["scope?", "is_scope"])
+        || inner_opt
+            .as_ref()
+            .is_some_and(|ie| assoc_truthy(ie, &["scope?", "is_scope"]));
+    let branch_on_input = assoc_truthy(&entries, &["branch_on_input?", "branch_on_input"])
+        || inner_opt
+            .as_ref()
+            .is_some_and(|ie| assoc_truthy(ie, &["branch_on_input?", "branch_on_input"]));
+    let no_branch = assoc_truthy(&entries, &["no_branch?", "no_branch"])
+        || inner_opt
+            .as_ref()
+            .is_some_and(|ie| assoc_truthy(ie, &["no_branch?", "no_branch"]));
+
+    let raw_status = assoc_nonempty_str(&entries, &["active_status"])
+        .or_else(|| inner_opt.as_ref().and_then(|ie| assoc_nonempty_str(ie, &["active_status"])))
+        .or_else(|| {
+            if let Some(ref ie) = inner_opt {
+                let itype = ie.get("type").and_then(item_as_str).unwrap_or_default();
+                if !itype.is_empty() {
+                    return assoc_nonempty_str(ie, &["status"]);
+                }
+            }
+            let otype = entries
+                .get("type")
+                .and_then(item_as_str)
+                .unwrap_or_default()
+                .to_lowercase();
+            if !otype.is_empty() && !matches!(otype.as_str(), "message" | "chatmessage") {
+                assoc_nonempty_str(&entries, &["status"])
+            } else {
+                None
+            }
+        });
+    let entity_type_low = inner_opt
+        .as_ref()
+        .and_then(|ie| ie.get("type").and_then(item_as_str))
+        .or_else(|| entries.get("type").and_then(item_as_str))
+        .unwrap_or_default()
+        .to_lowercase();
+    let status_badge = raw_status.filter(|s| {
+        let low = s.trim().to_ascii_lowercase();
+        if entity_type_low == "toolapprovalrequest"
+            && matches!(low.as_str(), "approved" | "denied" | "resolved")
+        {
+            return false;
+        }
+        !matches!(low.as_str(), "idle" | "done" | "completed")
+    });
+
+    let hinted_mode = assoc_nonempty_str(&entries, &["child_view_mode", "view_mode"])
+        .or_else(|| {
+            inner_opt
+                .as_ref()
+                .and_then(|ie| assoc_nonempty_str(ie, &["child_view_mode", "view_mode"]))
+        })
+        .and_then(|raw| parse_collection_mode_str(&raw));
+
+    WeaveItemMeta {
+        canonical_id,
+        outer_id,
+        parent_id,
+        replace_id,
+        explicit_scope,
+        branch_on_input,
+        no_branch,
+        status_badge,
+        hinted_mode,
+    }
+}
+
+/// Loads live `(response_count, cited_by_count)` per target entity ID from `GraphStore` `current_edges`,
+/// counting full transitive `responds_to`/`replies_to` thread descendants cycle-safely.
 /// Must NOT be called while holding `self.inner`.
 pub(crate) fn load_relation_counts(db_path: &Path) -> HashMap<String, (u32, u32)> {
     let mut counts: HashMap<String, (u32, u32)> = HashMap::new();
@@ -64,27 +257,55 @@ pub(crate) fn load_relation_counts(db_path: &Path) -> HashMap<String, (u32, u32)
         return counts;
     };
     let Ok(mut stmt) = store.connection().prepare(
-        "SELECT relation, target_id, COUNT(DISTINCT source_id) \
+        "SELECT relation, source_id, target_id \
          FROM current_edges \
-         WHERE relation IN ('responds_to', 'replies_to', 'cites') \
-         GROUP BY relation, target_id",
+         WHERE relation IN ('responds_to', 'replies_to', 'cites')",
     ) else {
         return counts;
     };
+    let mut cite_sources: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut reply_adj: HashMap<String, Vec<String>> = HashMap::new();
     if let Ok(rows) = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
-            row.get::<_, u32>(2)?,
+            row.get::<_, String>(2)?,
         ))
     }) {
-        for r in rows.flatten() {
-            let entry = counts.entry(r.1).or_insert((0, 0));
-            if r.0 == "cites" {
-                entry.1 = entry.1.saturating_add(r.2);
+        for (rel, src, dst) in rows.flatten() {
+            if rel == "cites" {
+                cite_sources.entry(dst).or_default().insert(src);
             } else {
-                entry.0 = entry.0.saturating_add(r.2);
+                reply_adj.entry(dst).or_default().push(src);
             }
+        }
+    }
+    for (tid, srcs) in &cite_sources {
+        let entry = counts.entry(tid.clone()).or_insert((0, 0));
+        entry.1 = srcs.len() as u32;
+    }
+    for tid in reply_adj.keys() {
+        let mut visited: HashSet<&str> = HashSet::new();
+        visited.insert(tid.as_str());
+        let mut queue: std::collections::VecDeque<(&str, usize)> = std::collections::VecDeque::new();
+        queue.push_back((tid.as_str(), 0));
+        let mut resp_total = 0u32;
+        while let Some((cur, depth)) = queue.pop_front() {
+            if depth >= 64 {
+                continue;
+            }
+            if let Some(children) = reply_adj.get(cur) {
+                for child in children {
+                    if visited.insert(child.as_str()) {
+                        resp_total = resp_total.saturating_add(1);
+                        queue.push_back((child.as_str(), depth + 1));
+                    }
+                }
+            }
+        }
+        if resp_total > 0 {
+            let entry = counts.entry(tid.clone()).or_insert((0, 0));
+            entry.0 = resp_total;
         }
     }
     counts
@@ -179,7 +400,6 @@ pub(crate) fn extract_relation_edges_from_item(item: &Item) -> Vec<Item> {
     let Some(canon_src) = mapper::canonical_target_id_for_entries(&entries) else {
         return out;
     };
-    let outer_id = entries.get("id").and_then(item_as_str).unwrap_or_else(|| canon_src.clone());
 
     let mut push_edge = |src_id: &str, rel: &str, dst_id: &str| {
         if src_id.is_empty() || dst_id.is_empty() || src_id == dst_id {
@@ -196,15 +416,18 @@ pub(crate) fn extract_relation_edges_from_item(item: &Item) -> Vec<Item> {
         out.push(edge_item);
     };
 
+    let extract_reply_target = |r_item: &Item| -> Option<String> {
+        item_as_str(r_item).or_else(|| {
+            extract_assoc_entries(r_item).and_then(|re| {
+                re.get("target_id")
+                    .or_else(|| re.get("id"))
+                    .and_then(item_as_str)
+            })
+        })
+    };
     if let Some(r_item) = entries.get("responds_to").or_else(|| entries.get("reply_to")) {
-        if let Some(re) = extract_assoc_entries(r_item) {
-            if let Some(tid) = re
-                .get("target_id")
-                .or_else(|| re.get("id"))
-                .and_then(item_as_str)
-            {
-                push_edge(&outer_id, "responds_to", &tid);
-            }
+        if let Some(tid) = extract_reply_target(r_item) {
+            push_edge(&canon_src, "responds_to", &tid);
         }
     }
 
@@ -225,18 +448,21 @@ pub(crate) fn extract_relation_edges_from_item(item: &Item) -> Vec<Item> {
     };
     collect_citations(&entries, &canon_src, &mut push_edge);
 
+    if let Some(pid) = extract_part_of_id_from_entries(&entries) {
+        push_edge(&canon_src, "part_of", &pid);
+    }
+
     if let Some(inner) = entries.get("content").or_else(|| entries.get("payload")) {
         if let Some(ie) = extract_assoc_entries(inner) {
+            if entries.get("part_of").is_none() {
+                if let Some(pid) = extract_part_of_id_from_entries(&ie) {
+                    push_edge(&canon_src, "part_of", &pid);
+                }
+            }
             if entries.get("responds_to").or_else(|| entries.get("reply_to")).is_none() {
                 if let Some(r_item) = ie.get("responds_to").or_else(|| ie.get("reply_to")) {
-                    if let Some(re) = extract_assoc_entries(r_item) {
-                        if let Some(tid) = re
-                            .get("target_id")
-                            .or_else(|| re.get("id"))
-                            .and_then(item_as_str)
-                        {
-                            push_edge(&outer_id, "responds_to", &tid);
-                        }
+                    if let Some(tid) = extract_reply_target(r_item) {
+                        push_edge(&canon_src, "responds_to", &tid);
                     }
                 }
             }
@@ -254,8 +480,19 @@ pub(crate) fn with_relation_edges(msg_item: Item) -> Vec<Item> {
     items
 }
 
-/// Queries `current_edges` (plus loaded weave items as fallback) for all items responding to
-/// (`responds_to`/`replies_to`) or citing (`cites`) `target_id`.
+fn item_sent_at_ms_for_sort(item: &Item) -> i64 {
+    let Some(e) = extract_assoc_entries(item) else {
+        return 0;
+    };
+    e.get("sent_at")
+        .or_else(|| e.get("published_at"))
+        .or_else(|| e.get("timestamp"))
+        .and_then(mapper::item_as_i64)
+        .unwrap_or(0)
+}
+
+/// Queries `current_edges` (plus loaded weave items as fallback) for all items transitively responding to
+/// (`responds_to`/`replies_to`) or directly citing (`cites`) `target_id`.
 pub(crate) fn query_item_relations(
     db_path: &Path,
     target_id: &str,
@@ -267,22 +504,83 @@ pub(crate) fn query_item_relations(
     if let Ok(shared) = kcats_db::open_shared_store(db_path) {
         if let Ok(store) = shared.lock() {
             if let Ok(mut stmt) = store.connection().prepare(
-                "SELECT relation, source_id FROM current_edges \
-                 WHERE target_id = ?1 AND relation IN ('responds_to', 'replies_to', 'cites') \
-                 ORDER BY timestamp ASC, id ASC",
+                "WITH RECURSIVE thread_replies(src_id, path, depth) AS ( \
+                     SELECT source_id, ',' || ?1 || ',' || source_id || ',', 1 \
+                     FROM current_edges \
+                     WHERE target_id = ?1 AND relation IN ('responds_to', 'replies_to') \
+                     UNION ALL \
+                     SELECT e.source_id, t.path || e.source_id || ',', t.depth + 1 \
+                     FROM current_edges e \
+                     JOIN thread_replies t ON e.target_id = t.src_id \
+                     WHERE e.relation IN ('responds_to', 'replies_to') \
+                       AND t.depth < 64 \
+                       AND INSTR(t.path, ',' || e.source_id || ',') = 0 \
+                 ) \
+                 SELECT src_id FROM thread_replies ORDER BY depth ASC",
             ) {
-                if let Ok(rows) = stmt.query_map([target_id], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                }) {
-                    for (rel, src) in rows.flatten() {
-                        if rel == "cites" {
-                            if !cite_ids.contains(&src) {
-                                cite_ids.push(src);
-                            }
-                        } else if !response_ids.contains(&src) {
+                if let Ok(rows) = stmt.query_map([target_id], |row| row.get::<_, String>(0)) {
+                    for src in rows.flatten() {
+                        if !response_ids.contains(&src) {
                             response_ids.push(src);
                         }
                     }
+                }
+            }
+            if let Ok(mut stmt) = store.connection().prepare(
+                "SELECT source_id FROM current_edges \
+                 WHERE target_id = ?1 AND relation = 'cites' \
+                 ORDER BY timestamp ASC, id ASC",
+            ) {
+                if let Ok(rows) = stmt.query_map([target_id], |row| row.get::<_, String>(0)) {
+                    for src in rows.flatten() {
+                        if !cite_ids.contains(&src) {
+                            cite_ids.push(src);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also include transitive in-memory fallback weave edges so local-only/uncommitted threads work cleanly.
+    let mut fb_adj: HashMap<String, Vec<String>> = HashMap::new();
+    for w in fallback_weaves.values() {
+        for rec in &w.items {
+            for edge in extract_relation_edges_from_item(&rec.item) {
+                if let Some(ee) = extract_assoc_entries(&edge) {
+                    let rel = ee.get("relation").and_then(item_as_str).unwrap_or_default();
+                    let src = ee.get("source").and_then(item_as_str).unwrap_or_default();
+                    let dst = ee.get("target").and_then(item_as_str).unwrap_or_default();
+                    if (rel == "responds_to" || rel == "replies_to")
+                        && !src.is_empty()
+                        && !dst.is_empty()
+                    {
+                        fb_adj.entry(dst).or_default().push(src);
+                    }
+                }
+            }
+        }
+    }
+    let mut fb_visited: HashSet<String> = HashSet::new();
+    fb_visited.insert(target_id.to_string());
+    let mut fb_queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
+    fb_queue.push_back((target_id.to_string(), 0));
+    for existing in &response_ids {
+        if fb_visited.insert(existing.clone()) {
+            fb_queue.push_back((existing.clone(), 1));
+        }
+    }
+    while let Some((cur, depth)) = fb_queue.pop_front() {
+        if depth >= 64 {
+            continue;
+        }
+        if let Some(children) = fb_adj.get(&cur) {
+            for ch in children {
+                if fb_visited.insert(ch.clone()) {
+                    if !response_ids.contains(ch) {
+                        response_ids.push(ch.clone());
+                    }
+                    fb_queue.push_back((ch.clone(), depth + 1));
                 }
             }
         }
@@ -304,10 +602,11 @@ pub(crate) fn query_item_relations(
         None
     };
 
-    let responses: Vec<Item> = response_ids
+    let mut responses: Vec<Item> = response_ids
         .iter()
         .filter_map(|sid| resolve_source(sid))
         .collect();
+    responses.sort_by_key(item_sent_at_ms_for_sort);
     let cited_by: Vec<Item> = cite_ids
         .iter()
         .filter_map(|sid| resolve_source(sid))
@@ -424,4 +723,293 @@ pub(crate) fn should_hold_multicast_lock(
     app_foreground: bool,
 ) -> bool {
     should_hold_multicast_lock_for(net, pow, app_foreground, !cfg!(test))
+}
+
+pub(crate) struct ComputedScopeData {
+    pub(crate) effective_focus_id: Option<String>,
+    pub(crate) breadcrumbs: Vec<ScopeCrumb>,
+    pub(crate) focused_header_record: Option<WeaveRecord>,
+    pub(crate) branch_on_input: bool,
+    pub(crate) active_mode: CollectionMode,
+    pub(crate) slice_records: Vec<WeaveRecord>,
+    pub(crate) rollups: HashMap<String, ScopeRollup>,
+}
+
+fn truncate_chars_40(s: &str) -> String {
+    let clean = s.trim();
+    let mut chars = clean.chars();
+    let head: String = chars.by_ref().take(40).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn scope_crumb_title(db_path: &Path, w: &WeaveInstance, item: &Item) -> String {
+    if let Some(entries) = extract_assoc_entries(item) {
+        let inner = unwrap_message_content_entries(&entries);
+        let pick = |m: &BTreeMap<String, Item>| {
+            m.get("title")
+                .or_else(|| m.get("name"))
+                .or_else(|| m.get("caption"))
+                .or_else(|| m.get("summary"))
+                .and_then(item_as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(t) = inner.as_ref().and_then(pick).or_else(|| pick(&entries)) {
+            return truncate_chars_40(&t);
+        }
+    }
+    let fallback = preview_summary_for_weave_record(db_path, w, item);
+    let cleaned = truncate_chars_40(&fallback);
+    if cleaned.is_empty() {
+        "Item".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn is_image_weave_item(item: &Item) -> bool {
+    let Some(entries) = extract_assoc_entries(item) else {
+        return false;
+    };
+    let check_type = |m: &BTreeMap<String, Item>| {
+        m.get("type")
+            .and_then(item_as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("image") || t.eq_ignore_ascii_case("photo"))
+    };
+    check_type(&entries) || unwrap_message_content_entries(&entries).is_some_and(|ie| check_type(&ie))
+}
+
+#[derive(Clone)]
+struct SubtreeStats {
+    descendant_count: u32,
+    latest_ts: i64,
+    latest_idx: usize,
+    active_status: Option<(i64, String)>,
+}
+
+pub(crate) fn compute_weave_scope_data(db_path: &Path, w: &WeaveInstance) -> ComputedScopeData {
+    compute_weave_scope_data_for(db_path, w, None)
+}
+
+pub(crate) fn compute_weave_scope_data_for(
+    db_path: &Path,
+    w: &WeaveInstance,
+    focus_override: Option<Option<&str>>,
+) -> ComputedScopeData {
+    let n = w.items.len();
+    let metas: Vec<WeaveItemMeta> = w
+        .items
+        .iter()
+        .map(|r| extract_weave_item_meta(&r.id, &r.item))
+        .collect();
+
+    let mut id_to_idx: HashMap<String, usize> = HashMap::with_capacity(n * 2);
+    for (i, r) in w.items.iter().enumerate() {
+        id_to_idx.insert(r.id.clone(), i);
+        id_to_idx.insert(metas[i].canonical_id.clone(), i);
+        if let Some(ref oid) = metas[i].outer_id {
+            id_to_idx.insert(oid.clone(), i);
+        }
+    }
+
+    let parent_idx: Vec<Option<usize>> = metas
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            m.parent_id
+                .as_deref()
+                .and_then(|pid| id_to_idx.get(pid).copied())
+                .filter(|&pidx| pidx != i)
+        })
+        .collect();
+
+    let mut children_of: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, pidx_opt) in parent_idx.iter().enumerate() {
+        if let Some(pidx) = pidx_opt {
+            children_of.entry(*pidx).or_default().push(i);
+        }
+    }
+
+    let requested_focus: Option<&str> = match focus_override {
+        Some(ov) => ov.map(str::trim).filter(|s| !s.is_empty()),
+        None => w.focus_id.as_deref(),
+    };
+    let focus_idx: Option<usize> = requested_focus.and_then(|fid| id_to_idx.get(fid).copied());
+    let effective_focus_id: Option<String> = focus_idx.map(|i| metas[i].canonical_id.clone());
+
+    let mut breadcrumbs: Vec<ScopeCrumb> = Vec::new();
+    if let Some(mut cur) = focus_idx {
+        let mut chain: Vec<usize> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+        while seen.insert(cur) && chain.len() < 32 {
+            chain.push(cur);
+            if let Some(p) = parent_idx[cur] {
+                cur = p;
+            } else {
+                break;
+            }
+        }
+        chain.reverse();
+        for idx in chain {
+            breadcrumbs.push(ScopeCrumb {
+                item_id: metas[idx].canonical_id.clone(),
+                title: scope_crumb_title(db_path, w, &w.items[idx].item),
+            });
+        }
+    }
+
+    // Cycle-safe memoized subtree aggregation
+    let mut memo: Vec<Option<SubtreeStats>> = vec![None; n];
+    fn eval_stats(
+        i: usize,
+        w: &WeaveInstance,
+        metas: &[WeaveItemMeta],
+        children_of: &HashMap<usize, Vec<usize>>,
+        memo: &mut [Option<SubtreeStats>],
+        visiting: &mut HashSet<usize>,
+    ) -> SubtreeStats {
+        if let Some(ref cached) = memo[i] {
+            return cached.clone();
+        }
+        if !visiting.insert(i) {
+            return SubtreeStats {
+                descendant_count: 0,
+                latest_ts: w.items[i].sent_at,
+                latest_idx: i,
+                active_status: metas[i].status_badge.clone().map(|s| (w.items[i].sent_at, s)),
+            };
+        }
+        let mut desc_count: u32 = 0;
+        let mut best_ts: i64 = w.items[i].sent_at;
+        let mut best_idx: usize = i;
+        let mut best_child_status: Option<(i64, String)> = None;
+
+        if let Some(children) = children_of.get(&i) {
+            for &c in children {
+                let cs = eval_stats(c, w, metas, children_of, memo, visiting);
+                desc_count = desc_count.saturating_add(1).saturating_add(cs.descendant_count);
+                if (cs.latest_ts, cs.latest_idx) > (best_ts, best_idx) || best_idx == i {
+                    best_ts = cs.latest_ts;
+                    best_idx = cs.latest_idx;
+                }
+                if let Some((sts, ref sbadge)) = cs.active_status {
+                    if best_child_status
+                        .as_ref()
+                        .is_none_or(|(prev_ts, _)| sts >= *prev_ts)
+                    {
+                        best_child_status = Some((sts, sbadge.clone()));
+                    }
+                }
+            }
+        }
+        visiting.remove(&i);
+        let active_status = best_child_status
+            .or_else(|| metas[i].status_badge.clone().map(|s| (w.items[i].sent_at, s)));
+        let res = SubtreeStats {
+            descendant_count: desc_count,
+            latest_ts: best_ts,
+            latest_idx: best_idx,
+            active_status,
+        };
+        memo[i] = Some(res.clone());
+        res
+    }
+
+    let mut visiting: HashSet<usize> = HashSet::new();
+    for i in 0..n {
+        let _ = eval_stats(i, w, &metas, &children_of, &mut memo, &mut visiting);
+    }
+
+    let mut rollups: HashMap<String, ScopeRollup> = HashMap::new();
+    for i in 0..n {
+        let child_count = children_of.get(&i).map_or(0, |v| v.len()) as u32;
+        if child_count == 0 && !metas[i].explicit_scope {
+            continue;
+        }
+        let st = memo[i].as_ref().unwrap();
+        let (latest_preview, latest_at_ms, latest_at_display) = if child_count > 0 && st.latest_idx != i {
+            let raw_prev = preview_summary_for_weave_record(db_path, w, &w.items[st.latest_idx].item);
+            let mut chars = raw_prev.chars();
+            let head: String = chars.by_ref().take(64).collect();
+            let prev = if chars.next().is_some() {
+                format!("{head}…")
+            } else {
+                head
+            };
+            let ts = st.latest_ts;
+            (prev, Some(ts), mapper::format_epoch_ms(ts))
+        } else {
+            (String::new(), None, String::new())
+        };
+        let ru = ScopeRollup {
+            target_id: metas[i].canonical_id.clone(),
+            is_scope: metas[i].explicit_scope || child_count > 0,
+            child_count,
+            descendant_count: st.descendant_count,
+            latest_preview,
+            latest_at_ms,
+            latest_at_display,
+            active_status: st.active_status.as_ref().map(|(_, s)| s.clone()),
+        };
+        rollups.insert(metas[i].canonical_id.clone(), ru.clone());
+        rollups.insert(w.items[i].id.clone(), ru.clone());
+        if let Some(ref oid) = metas[i].outer_id {
+            rollups.insert(oid.clone(), ru);
+        }
+    }
+
+    let mut slice_indices: Vec<usize> = (0..n)
+        .filter(|&i| match focus_idx {
+            None => metas[i].parent_id.is_none(),
+            Some(fidx) => parent_idx[i] == Some(fidx),
+        })
+        .collect();
+
+    if slice_indices.len() >= 2
+        && slice_indices
+            .iter()
+            .all(|&i| rollups.contains_key(&metas[i].canonical_id))
+    {
+        slice_indices.sort_by(|&a, &b| {
+            let ta = memo[a].as_ref().map_or(w.items[a].sent_at, |s| s.latest_ts);
+            let tb = memo[b].as_ref().map_or(w.items[b].sent_at, |s| s.latest_ts);
+            (tb, w.items[b].sent_at, b).cmp(&(ta, w.items[a].sent_at, a))
+        });
+    }
+
+    let branch_on_input = focus_idx.is_some_and(|fidx| metas[fidx].branch_on_input);
+    let scope_key = effective_focus_id.as_deref().unwrap_or("");
+    let active_mode = w
+        .scope_modes
+        .get(scope_key)
+        .copied()
+        .or_else(|| focus_idx.and_then(|fidx| metas[fidx].hinted_mode))
+        .unwrap_or_else(|| {
+            if slice_indices.len() >= 2
+                && slice_indices
+                    .iter()
+                    .all(|&i| is_image_weave_item(&w.items[i].item))
+            {
+                CollectionMode::Grid
+            } else {
+                CollectionMode::List
+            }
+        });
+
+    let focused_header_record = focus_idx.map(|fidx| w.items[fidx].clone());
+    let slice_records: Vec<WeaveRecord> = slice_indices.into_iter().map(|i| w.items[i].clone()).collect();
+
+    ComputedScopeData {
+        effective_focus_id,
+        breadcrumbs,
+        focused_header_record,
+        branch_on_input,
+        active_mode,
+        slice_records,
+        rollups,
+    }
 }

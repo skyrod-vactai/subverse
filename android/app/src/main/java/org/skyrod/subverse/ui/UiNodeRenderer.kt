@@ -89,7 +89,9 @@ data class UiRenderCallbacks(
     val onOpenImageLightbox: ((title: String, bytes: ByteArray) -> Unit)? = null,
     val onOpenFileFromStack: ((itemHandle: String, filename: String, mimeType: String) -> Unit)? = null,
     val onSaveFileFromStack: ((itemHandle: String, filename: String, mimeType: String) -> Unit)? = null,
-    val inStackInspector: Boolean = false
+    val inStackInspector: Boolean = false,
+    val onFocusScope: ((targetId: String) -> Unit)? = null,
+    val hideRootCollectionBar: Boolean = false
 )
 
 @Composable
@@ -349,13 +351,17 @@ fun UiNodeView(
                         }
                     }
                     if (showActions) {
+                        if (!callbacks.inStackInspector) {
+                            node.scopeRollup?.let { ScopeRollupBanner(it, callbacks.onFocusScope) }
+                        }
                         RelationsFooterRow(
                             itemHandle = node.itemHandle,
                             itemId = node.itemId,
                             responseCount = node.responseCount,
                             citedByCount = node.citedByCount,
                             summaryHint = k.alt,
-                            callbacks = callbacks
+                            callbacks = callbacks,
+                            allowBranch = !callbacks.inStackInspector && node.scopeRollup == null
                         )
                     }
                 }
@@ -539,6 +545,9 @@ fun UiNodeView(
                                 showActions = false
                             )
                         }
+                        if (showActions && !callbacks.inStackInspector) {
+                            node.scopeRollup?.let { ScopeRollupBanner(it, callbacks.onFocusScope) }
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -551,7 +560,8 @@ fun UiNodeView(
                                     responseCount = respCnt,
                                     citedByCount = citeCnt,
                                     summaryHint = summaryHint,
-                                    callbacks = callbacks
+                                    callbacks = callbacks,
+                                    allowBranch = !callbacks.inStackInspector && node.scopeRollup == null
                                 )
                             } else {
                                 Spacer(modifier = Modifier.width(1.dp))
@@ -1068,13 +1078,17 @@ fun UiNodeView(
                     }
 
                     if (showActions) {
+                        if (!callbacks.inStackInspector) {
+                            node.scopeRollup?.let { ScopeRollupBanner(it, callbacks.onFocusScope) }
+                        }
                         RelationsFooterRow(
                             itemHandle = node.itemHandle,
                             itemId = node.itemId,
                             responseCount = node.responseCount,
                             citedByCount = node.citedByCount,
                             summaryHint = k.title ?: k.typeLabel ?: "Record",
-                            callbacks = callbacks
+                            callbacks = callbacks,
+                            allowBranch = !callbacks.inStackInspector && node.scopeRollup == null
                         )
                     }
                 }
@@ -1085,7 +1099,9 @@ fun UiNodeView(
             var mode by remember(k.defaultMode) { mutableStateOf(k.defaultMode) }
 
             Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (k.items.size >= 2) {
+                val ignoreOverrides = callbacks.hideRootCollectionBar && node.id == tree.root
+                val activeMode = if (ignoreOverrides) k.defaultMode else mode
+                if (!ignoreOverrides && k.items.size >= 2) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1099,18 +1115,18 @@ fun UiNodeView(
                         DisableSelection {
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 FilterChip(
-                                    selected = mode == CollectionMode.LIST,
+                                    selected = activeMode == CollectionMode.LIST,
                                     onClick = { mode = CollectionMode.LIST },
                                     label = { Text("List", style = MaterialTheme.typography.labelSmall) }
                                 )
                                 FilterChip(
-                                    selected = mode == CollectionMode.GRID,
+                                    selected = activeMode == CollectionMode.GRID,
                                     onClick = { mode = CollectionMode.GRID },
                                     label = { Text("Grid", style = MaterialTheme.typography.labelSmall) }
                                 )
                                 if (k.supportsTable) {
                                     FilterChip(
-                                        selected = mode == CollectionMode.TABLE,
+                                        selected = activeMode == CollectionMode.TABLE,
                                         onClick = { mode = CollectionMode.TABLE },
                                         label = { Text("Compare", style = MaterialTheme.typography.labelSmall) }
                                     )
@@ -1120,9 +1136,9 @@ fun UiNodeView(
                     }
                 }
 
-                when (mode) {
+                when (activeMode) {
                     CollectionMode.TABLE -> {
-                        ComparisonTableView(tree = tree, collection = k)
+                        ComparisonTableView(tree = tree, collection = k, callbacks = callbacks)
                     }
                     CollectionMode.GRID -> {
                         val rows = k.items.chunked(2)
@@ -1352,11 +1368,33 @@ fun UiNodeView(
 }
 
 @Composable
-private fun ComparisonTableView(tree: UiTree, collection: UiKind.CollectionView) {
-    val cards = collection.items.mapNotNull { id ->
-        tree.nodes.getOrNull(id.toInt())?.kind as? UiKind.AssociationCard
+private fun ComparisonTableView(
+    tree: UiTree,
+    collection: UiKind.CollectionView,
+    callbacks: UiRenderCallbacks
+) {
+    data class TableEntry(
+        val rawNode: UiNode,
+        val cardNode: UiNode,
+        val card: UiKind.AssociationCard
+    )
+
+    val entries = collection.items.mapNotNull { id ->
+        val raw = tree.nodes.getOrNull(id.toInt()) ?: return@mapNotNull null
+        val unwrapped = (raw.kind as? UiKind.Message)?.let {
+            tree.nodes.getOrNull(it.contentNode.toInt())
+        } ?: raw
+        val card = unwrapped.kind as? UiKind.AssociationCard ?: return@mapNotNull null
+        TableEntry(raw, unwrapped, card)
     }
-    if (cards.isEmpty()) return
+    if (entries.isEmpty()) return
+
+    val hasMetric = entries.any { it.card.metricNode != null }
+    val hasActionRow = entries.any { e ->
+        (!callbacks.inStackInspector && callbacks.onFocusScope != null &&
+            (e.rawNode.scopeRollup != null || (e.rawNode.itemId ?: e.cardNode.itemId) != null)) ||
+            (e.rawNode.itemHandle ?: e.cardNode.itemHandle) != null
+    }
 
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -1373,9 +1411,9 @@ private fun ComparisonTableView(tree: UiTree, collection: UiKind.CollectionView)
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.width(80.dp)
                 )
-                cards.forEach { c ->
+                entries.forEach { e ->
                     Text(
-                        text = c.title ?: "Item",
+                        text = e.card.title ?: e.card.typeLabel ?: "Item",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.width(120.dp),
@@ -1385,26 +1423,31 @@ private fun ComparisonTableView(tree: UiTree, collection: UiKind.CollectionView)
                 }
             }
             HorizontalDivider()
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    text = "price",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.width(80.dp)
-                )
-                cards.forEach { c ->
-                    val priceStr = c.metricNode?.toInt()
-                        ?.let { tree.nodes.getOrNull(it)?.kind as? UiKind.Money }
-                        ?.amountDisplay ?: "—"
+            if (hasMetric) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
-                        text = priceStr,
+                        text = "price",
                         style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.width(120.dp)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.width(80.dp)
                     )
+                    entries.forEach { e ->
+                        val priceStr = e.card.metricNode?.toInt()
+                            ?.let { tree.nodes.getOrNull(it) }
+                            ?.let { mNode ->
+                                scalarTextPreview(mNode)
+                                    ?: (mNode.kind as? UiKind.Money)?.amountDisplay
+                            } ?: "—"
+                        Text(
+                            text = priceStr,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.width(120.dp)
+                        )
+                    }
                 }
             }
-            collection.tableColumns.filter { it != "name" && it != "price" }.forEach { col ->
+            collection.tableColumns.filter { it != "name" && it != "title" && it != "price" }.forEach { col ->
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
                         text = col,
@@ -1412,10 +1455,14 @@ private fun ComparisonTableView(tree: UiTree, collection: UiKind.CollectionView)
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.width(80.dp)
                     )
-                    cards.forEach { c ->
-                        val cell = c.fields.find { it.key == col }
-                            ?.let { tree.nodes.getOrNull(it.valueNode.toInt()) }
-                            ?.let { scalarTextPreview(it) } ?: "—"
+                    entries.forEach { e ->
+                        val cell = if (col == "description") {
+                            e.card.description ?: "—"
+                        } else {
+                            e.card.fields.find { it.key == col }
+                                ?.let { tree.nodes.getOrNull(it.valueNode.toInt()) }
+                                ?.let { scalarTextPreview(it) } ?: "—"
+                        }
                         Text(
                             text = cell,
                             style = MaterialTheme.typography.bodySmall,
@@ -1423,6 +1470,73 @@ private fun ComparisonTableView(tree: UiTree, collection: UiKind.CollectionView)
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                }
+            }
+            if (hasActionRow) {
+                HorizontalDivider()
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Action",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.width(80.dp)
+                    )
+                    entries.forEach { e ->
+                        val effId = e.rawNode.itemId ?: e.cardNode.itemId
+                        val effHandle = e.rawNode.itemHandle ?: e.cardNode.itemHandle
+                        DisableSelection {
+                            Row(
+                                modifier = Modifier.width(120.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (!callbacks.inStackInspector && callbacks.onFocusScope != null) {
+                                    val sr = e.rawNode.scopeRollup
+                                    if (sr != null) {
+                                        Surface(
+                                            shape = RoundedCornerShape(7.dp),
+                                            color = MaterialTheme.colorScheme.primaryContainer,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(7.dp))
+                                                .clickable { callbacks.onFocusScope.invoke(sr.targetId) }
+                                        ) {
+                                            Text(
+                                                text = "Open ›",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    } else if (effId != null) {
+                                        Surface(
+                                            shape = RoundedCornerShape(7.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(7.dp))
+                                                .clickable { callbacks.onFocusScope.invoke(effId) }
+                                        ) {
+                                            Text(
+                                                text = "⑂ Branch",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                if (effHandle != null) {
+                                    PlusStackButton(
+                                        onStack = e.rawNode.onStack || e.cardNode.onStack,
+                                        sealedInStream = e.rawNode.sealedInTosStream || e.cardNode.sealedInTosStream,
+                                        onClick = { callbacks.onTapHandle(effHandle) }
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
