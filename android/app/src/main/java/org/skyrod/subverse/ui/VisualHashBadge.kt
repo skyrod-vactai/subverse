@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
@@ -525,25 +526,27 @@ fun VisualHashBadge(
     val haptic = LocalHapticFeedback.current
     var showPeek by remember { mutableStateOf(false) }
 
-    VisualHashAvatar(
-        rootId = rootId,
-        size = size,
-        modifier = modifier
-            .clip(CircleShape)
-            .combinedClickable(
-                onClick = {
-                    if (onClickOverride != null) {
-                        onClickOverride()
-                    } else {
-                        copyIdToClipboard(context, label, rootId)
+    DisableSelection {
+        VisualHashAvatar(
+            rootId = rootId,
+            size = size,
+            modifier = modifier
+                .clip(CircleShape)
+                .combinedClickable(
+                    onClick = {
+                        if (onClickOverride != null) {
+                            onClickOverride()
+                        } else {
+                            copyIdToClipboard(context, label, rootId)
+                        }
+                    },
+                    onLongClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        showPeek = true
                     }
-                },
-                onLongClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    showPeek = true
-                }
-            )
-    )
+                )
+        )
+    }
 
     if (showPeek) {
         PeekIdDialog(
@@ -567,27 +570,29 @@ fun CopyIdChip(
     val haptic = LocalHapticFeedback.current
     var showPeek by remember { mutableStateOf(false) }
 
-    Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
-            .combinedClickable(
-                onClick = { copyIdToClipboard(context, label, rawId) },
-                onLongClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    showPeek = true
-                }
+    DisableSelection {
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = modifier
+                .clip(RoundedCornerShape(8.dp))
+                .combinedClickable(
+                    onClick = { copyIdToClipboard(context, label, rawId) },
+                    onLongClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        showPeek = true
+                    }
+                )
+        ) {
+            Text(
+                text = chipText,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
             )
-    ) {
-        Text(
-            text = chipText,
-            style = MaterialTheme.typography.labelSmall,
-            fontFamily = FontFamily.Monospace,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-        )
+        }
     }
 
     if (showPeek) {

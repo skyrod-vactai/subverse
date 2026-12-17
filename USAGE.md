@@ -826,3 +826,19 @@ Subverse bundles an optional, synced interactive tutorial Starter Weave (`kcats_
   ```bash
   SUBVERSE_TUTORIAL_PUBLISHER_ROOT="<your_root_address>" cargo run --bin subverse_desktop
   ```
+
+---
+
+## Selectable Text & Copy
+
+Both clients support native text selection across messages, Object Browser values/cards/tables/programs, Markdown documents, pinned word help, inspector/mesh/identity panels, banners, errors, SAS codes, and command/schema history. Buttons, clickable navigation chips/badges, hover tooltips, and 12-word recovery backup seed cards stay non-selectable so clicks and gestures behave cleanly.
+
+### Desktop (`subverse_desktop`)
+- **Select**: Click and drag across plain or formatted Markdown text, **double-click** to select a word (including hyphenated `kcats` identifiers such as `graph-query`), **triple-click** to select a line, **`Shift+Click`** to extend an existing selection, or press **`Ctrl+A`** / **`Cmd+A`** while focused.
+- **Copy & Linux Primary Selection**: Press **`Ctrl+C`** / **`Cmd+C`** to copy the active selection to both the standard clipboard and the X11/Wayland Primary selection (releasing a drag, double/triple-click, or `Select All` also populates Primary selection for middle-click paste).
+- **Right-click Menu**: Right-click any selectable text to open an inline **Copy** / **Select All** overlay menu (`Esc` or clicking outside dismisses the menu and clears focus).
+- **Markdown Links**: Clicking a citation, anchor, or copy-URL span (`<= 3 px` movement) activates the link; dragging across a link (`> 3 px`) selects the underlying text instead. Focusing the Workbench editor automatically unfocuses and clears active text selections.
+
+### Android (`org.skyrod.subverse`)
+- **Select & Copy**: Long-press any readable text in weave messages, the Object Browser, Markdown documents/reader, word help inspector cards, network/contact info sheets, status/error banners, inspected weave programs, SAS codes, or History/Schema sheets, drag the selection handles, and tap **Copy** in the system toolbar.
+- Interactive controls inside cards (buttons, filter chips, visual hash copy badges, and the invoice slide-to-pay track) isolate gestures via `DisableSelection` so tapping them never fights text selection.

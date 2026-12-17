@@ -1,5 +1,6 @@
 #[allow(unused_imports)]
 use crate::*;
+use crate::selectable_text::selectable_text;
 #[allow(unused_imports)]
 use iced::widget::column;
 
@@ -152,9 +153,11 @@ impl SubverseDesktop {
             let (w, h) = lb.dimensions;
             let modal_header = row![
                 text("🖼️").size(16).font(EMOJI_FONT),
-                text(lb.title.as_str()).size(15).color(p.text_primary),
+                selectable_text(lb.title.as_str())
+                    .size(15)
+                    .color(p.text_primary),
                 horizontal_space(),
-                text(format!("{w}×{h} · Scroll to zoom, drag to pan"))
+                selectable_text(format!("{w}×{h} · Scroll to zoom, drag to pan"))
                     .size(12)
                     .font(Font::MONOSPACE)
                     .color(p.text_muted),
@@ -524,8 +527,10 @@ impl SubverseDesktop {
         container(
             row![
                 column![
-                    text("Subverse Workbench").size(16).color(p.text_primary),
-                    text(context_subtitle)
+                    selectable_text("Subverse Workbench")
+                        .size(16)
+                        .color(p.text_primary),
+                    selectable_text(context_subtitle)
                         .size(11)
                         .font(Font::MONOSPACE)
                         .color(p.text_muted),
@@ -565,7 +570,9 @@ impl SubverseDesktop {
 
                 let mut col = column![
                     row![
-                        text("P2P Mesh & Relay Hub").size(14).color(p.text_primary),
+                        selectable_text("P2P Mesh & Relay Hub")
+                            .size(14)
+                            .color(p.text_primary),
                         horizontal_space(),
                         button(text("↻ Refresh").size(11))
                             .padding([3, 8])
@@ -574,9 +581,12 @@ impl SubverseDesktop {
                     ]
                     .align_y(Alignment::Center),
                     row![
-                        text("Local Mesh Peer").size(12).color(p.text_muted),
+                        selectable_text("Local Mesh Peer").size(12).color(p.text_muted),
                         if self.mesh.peer_id.is_empty() {
-                            text("initializing…").size(11).color(p.text_muted).into()
+                            selectable_text("initializing…")
+                                .size(11)
+                                .color(p.text_muted)
+                                .into()
                         } else {
                             visual_hash::copy_id_chip(
                                 &self.mesh.peer_id,
@@ -589,18 +599,18 @@ impl SubverseDesktop {
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
-                    text(format!(
+                    selectable_text(format!(
                         "Role: {}  ·  NAT: {}  ·  Known Peers: {}",
                         self.mesh.relay_role, self.mesh.nat_status, self.mesh.known_peer_count
                     ))
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(p.text_muted),
+                    selectable_text(format!("Listen: {addrs}"))
                         .size(11)
                         .font(Font::MONOSPACE)
                         .color(p.text_muted),
-                    text(format!("Listen: {addrs}"))
-                        .size(11)
-                        .font(Font::MONOSPACE)
-                        .color(p.text_muted),
-                    text(format!("Connected Peers: {peers_txt}"))
+                    selectable_text(format!("Connected Peers: {peers_txt}"))
                         .size(11)
                         .font(Font::MONOSPACE)
                         .color(p.text_muted),
@@ -635,7 +645,7 @@ impl SubverseDesktop {
                 .spacing(6);
 
                 if let Some(ref note) = self.status_note {
-                    col = col.push(text(note.as_str()).size(11).color(p.ok));
+                    col = col.push(selectable_text(note.as_str()).size(11).color(p.ok));
                 }
                 col.into()
             }
@@ -833,15 +843,17 @@ impl SubverseDesktop {
                 ));
                 profile_head = profile_head.push(
                     column![
-                        text(format!(
+                        selectable_text(format!(
                             "{}  ({})",
                             self.identity.display_name, self.identity.handle
                         ))
                         .size(14)
                         .color(p.text_primary),
-                        text("Click badge to copy Root ID · Hold or right-click to inspect")
-                            .size(11)
-                            .color(p.text_muted),
+                        selectable_text(
+                            "Click badge to copy Root ID · Hold or right-click to inspect"
+                        )
+                        .size(11)
+                        .color(p.text_muted),
                     ]
                     .spacing(1),
                 );
@@ -863,7 +875,7 @@ impl SubverseDesktop {
                     );
                 } else {
                     profile_head = profile_head.push(
-                        text(format!(
+                        selectable_text(format!(
                             "🛡️ {}-hop Direct · {} Device(s)",
                             self.delegation_info.hop_depth.max(1),
                             self.delegation_info.known_device_count.max(1)
@@ -875,7 +887,7 @@ impl SubverseDesktop {
 
                 let mut drawer_col = column![
                     profile_head,
-                    text(self.identity.bio.as_str())
+                    selectable_text(self.identity.bio.as_str())
                         .size(12)
                         .color(p.text_muted),
                     acting_bar,
@@ -1014,13 +1026,17 @@ impl SubverseDesktop {
                                 column![
                                     row![
                                         text(s.icon.as_str()).size(14).font(EMOJI_FONT),
-                                        text(s.title.as_str()).size(12).color(p.text_primary),
+                                        selectable_text(s.title.as_str())
+                                            .size(12)
+                                            .color(p.text_primary),
                                         horizontal_space(),
                                         action_btn,
                                     ]
                                     .spacing(6)
                                     .align_y(Alignment::Center),
-                                    text(s.description.as_str()).size(11).color(p.text_muted),
+                                    selectable_text(s.description.as_str())
+                                        .size(11)
+                                        .color(p.text_muted),
                                 ]
                                 .spacing(4),
                             )
@@ -1036,8 +1052,10 @@ impl SubverseDesktop {
                     list = list.push(
                         container(
                             column![
-                                text("No weaves yet").size(14).color(p.text_primary),
-                                text(
+                                selectable_text("No weaves yet")
+                                    .size(14)
+                                    .color(p.text_primary),
+                                selectable_text(
                                     "Weaves start empty with zero mockups. Connect a Subverse peer over LAN (mDNS) or a Relay Hub, add a Starter Weave above, or run `weave` in the Workbench."
                                 )
                                 .size(12)
@@ -1252,10 +1270,10 @@ impl SubverseDesktop {
                         list = list.push(
                             container(
                                 column![
-                                    text(entry.action_label.as_str())
+                                    selectable_text(entry.action_label.as_str())
                                         .size(11)
                                         .color(p.text_muted),
-                                    text(entry.kcats_source.as_str())
+                                    selectable_text(entry.kcats_source.as_str())
                                         .size(12)
                                         .font(Font::MONOSPACE)
                                         .color(p.text_primary),

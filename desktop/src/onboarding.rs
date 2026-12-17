@@ -1,3 +1,4 @@
+use crate::selectable_text::selectable_text;
 use crate::theme::{
     card_box, chip_box, panel_box, primary_button, subtle_button, txt as text, Palette, EMOJI_FONT,
 };
@@ -678,7 +679,7 @@ pub fn view_onboarding_overlay<'a>(
                             container(
                                 row![
                                     text(sas_emoji.as_str()).size(26).font(EMOJI_FONT),
-                                    text(format!("SAS: {sas_code}"))
+                                    selectable_text(format!("SAS: {sas_code}"))
                                         .size(20)
                                         .font(Font::MONOSPACE)
                                         .color(p.accent),
@@ -693,7 +694,7 @@ pub fn view_onboarding_overlay<'a>(
                     }
                     PairDeviceStage::Failed { message } => {
                         col = col.push(
-                            text(format!("Pairing failed: {message}"))
+                            selectable_text(format!("Pairing failed: {message}"))
                                 .size(13)
                                 .color(p.danger),
                         );
@@ -907,7 +908,7 @@ pub fn view_onboarding_overlay<'a>(
     let mut outer = column![card_body].spacing(10);
     if let Some(ref err) = ui.error {
         outer = outer.push(
-            container(text(err.as_str()).size(12).color(p.danger))
+            container(selectable_text(err.as_str()).size(12).color(p.danger))
                 .padding([8, 10])
                 .width(Length::Fill)
                 .style(chip_box(dark, 6.0)),
@@ -1034,7 +1035,7 @@ pub fn view_qr_intro_modal<'a>(
             container(
                 row![
                     text(sas_emoji.as_str()).size(26).font(EMOJI_FONT),
-                    text(format!("Code: {sas_code}"))
+                    selectable_text(format!("Code: {sas_code}"))
                         .size(20)
                         .font(Font::MONOSPACE)
                         .color(p.accent),
@@ -1182,7 +1183,7 @@ pub fn view_qr_intro_modal<'a>(
     }
     outer = outer.push(body);
     if let Some(ref err) = ui.qr_error {
-        outer = outer.push(text(err.as_str()).size(12).color(p.danger));
+        outer = outer.push(selectable_text(err.as_str()).size(12).color(p.danger));
     }
 
     container(
@@ -1449,7 +1450,7 @@ pub fn view_broker_intro_modal<'a>(
         );
 
         if let Some(ref err) = state.error {
-            col = col.push(text(err.as_str()).size(12).color(p.danger));
+            col = col.push(selectable_text(err.as_str()).size(12).color(p.danger));
         }
 
         let ready = matches!(
@@ -1516,7 +1517,7 @@ pub fn view_link_device_modal<'a>(
             container(
                 row![
                     text(sas_emoji.as_str()).size(26).font(EMOJI_FONT),
-                    text(format!("Code: {sas_code}"))
+                    selectable_text(format!("Code: {sas_code}"))
                         .size(20)
                         .font(Font::MONOSPACE)
                         .color(p.accent),
@@ -1565,7 +1566,7 @@ pub fn view_link_device_modal<'a>(
 
     let mut outer = column![header, horizontal_rule(1), body].spacing(10);
     if let Some(ref err) = ui.pair_error {
-        outer = outer.push(text(err.as_str()).size(12).color(p.danger));
+        outer = outer.push(selectable_text(err.as_str()).size(12).color(p.danger));
     }
 
     container(
@@ -1650,7 +1651,7 @@ pub fn view_upgrade_delegation_modal<'a>(
     .spacing(10);
 
     if let Some(ref err) = ui.upgrade_error {
-        col = col.push(text(err.as_str()).size(12).color(p.danger));
+        col = col.push(selectable_text(err.as_str()).size(12).color(p.danger));
     }
 
     container(
@@ -1901,7 +1902,7 @@ pub fn view_persona_profile_modal<'a>(
     let mut outer = column![card_body].spacing(10);
     if let Some(ref err) = ui.error {
         outer = outer.push(
-            container(text(err.as_str()).size(12).color(p.danger))
+            container(selectable_text(err.as_str()).size(12).color(p.danger))
                 .padding([8, 10])
                 .width(Length::Fill)
                 .style(chip_box(dark, 6.0)),

@@ -2314,3 +2314,759 @@
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    mod selectable_text_harness {
+        use crate::selectable_text::{
+            extract_selection_text, word_bounds_at, SelectableRich, SelectableText,
+        };
+        use iced::advanced::clipboard::{self, Clipboard};
+        use iced::advanced::graphics::text::Paragraph as GraphicsParagraph;
+        use iced::advanced::layout::{self, Layout};
+        use iced::advanced::renderer::{self, Quad};
+        use iced::advanced::text::{self, LineHeight, Paragraph as _, Shaping, Span, Wrapping};
+        use iced::advanced::widget::{tree::Tree, Operation, Widget};
+        use iced::advanced::{mouse, Shell};
+        use iced::event::{self, Event};
+        use iced::keyboard::{self, key, Modifiers};
+        use iced::{
+            alignment, Background, Color, Font, Length, Pixels, Point, Rectangle, Size,
+            Transformation,
+        };
+
+        #[derive(Default)]
+        struct RecordingClipboard {
+            standard: Option<String>,
+            primary: Option<String>,
+        }
+
+        impl Clipboard for RecordingClipboard {
+            fn read(&self, kind: clipboard::Kind) -> Option<String> {
+                match kind {
+                    clipboard::Kind::Standard => self.standard.clone(),
+                    clipboard::Kind::Primary => self.primary.clone(),
+                }
+            }
+
+            fn write(&mut self, kind: clipboard::Kind, contents: String) {
+                match kind {
+                    clipboard::Kind::Standard => self.standard = Some(contents),
+                    clipboard::Kind::Primary => self.primary = Some(contents),
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct MockTextRenderer;
+
+        impl renderer::Renderer for MockTextRenderer {
+            fn start_layer(&mut self, _bounds: Rectangle) {}
+            fn end_layer(&mut self) {}
+            fn start_transformation(&mut self, _transformation: Transformation) {}
+            fn end_transformation(&mut self) {}
+            fn fill_quad(&mut self, _quad: Quad, _background: impl Into<Background>) {}
+            fn clear(&mut self) {}
+        }
+
+        impl text::Renderer for MockTextRenderer {
+            type Font = Font;
+            type Paragraph = GraphicsParagraph;
+            type Editor = iced::advanced::graphics::text::Editor;
+
+            const ICON_FONT: Self::Font = Font::DEFAULT;
+            const CHECKMARK_ICON: char = '✓';
+            const ARROW_DOWN_ICON: char = '▼';
+
+            fn default_font(&self) -> Self::Font {
+                Font::DEFAULT
+            }
+
+            fn default_size(&self) -> Pixels {
+                Pixels(14.0)
+            }
+
+            fn fill_paragraph(
+                &mut self,
+                _text: &Self::Paragraph,
+                _position: Point,
+                _color: Color,
+                _clip_bounds: Rectangle,
+            ) {
+            }
+
+            fn fill_editor(
+                &mut self,
+                _editor: &Self::Editor,
+                _position: Point,
+                _color: Color,
+                _clip_bounds: Rectangle,
+            ) {
+            }
+
+            fn fill_text(
+                &mut self,
+                _text: text::Text<String, Self::Font>,
+                _position: Point,
+                _color: Color,
+                _clip_bounds: Rectangle,
+            ) {
+            }
+        }
+
+        fn measure_width(s: &str, size: f32) -> f32 {
+            let p = GraphicsParagraph::with_text(text::Text {
+                content: s,
+                bounds: Size::new(1000.0, 100.0),
+                size: Pixels(size),
+                line_height: LineHeight::default(),
+                font: Font::DEFAULT,
+                horizontal_alignment: alignment::Horizontal::Left,
+                vertical_alignment: alignment::Vertical::Top,
+                shaping: Shaping::Advanced,
+                wrapping: Wrapping::None,
+            });
+            p.min_bounds().width
+        }
+
+        fn key_cmd(ch: &'static str) -> Event {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(ch.into()),
+                modified_key: keyboard::Key::Character(ch.into()),
+                physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers: Modifiers::CTRL,
+                text: None,
+            })
+        }
+
+        fn dispatch<Msg, W>(
+            w: &mut W,
+            tree: &mut Tree,
+            node: &layout::Node,
+            event: Event,
+            cursor: mouse::Cursor,
+            clipboard: &mut dyn Clipboard,
+            messages: &mut Vec<Msg>,
+        ) -> event::Status
+        where
+            W: Widget<Msg, iced::Theme, MockTextRenderer>,
+        {
+            let renderer = MockTextRenderer;
+            let mut shell = Shell::new(messages);
+            let viewport = Rectangle::with_size(Size::new(800.0, 600.0));
+            w.on_event(
+                tree,
+                event,
+                Layout::new(node),
+                cursor,
+                &renderer,
+                clipboard,
+                &mut shell,
+                &viewport,
+            )
+        }
+
+        fn layout_plain<'a>(
+            w: &SelectableText<'a, iced::Theme, MockTextRenderer>,
+            tree: &mut Tree,
+        ) -> layout::Node {
+            let renderer = MockTextRenderer;
+            Widget::<(), iced::Theme, MockTextRenderer>::layout(
+                w,
+                tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(400.0, 200.0)),
+            )
+        }
+
+        fn left_click_at<Msg, W>(
+            w: &mut W,
+            tree: &mut Tree,
+            node: &layout::Node,
+            pos: Point,
+            cb: &mut RecordingClipboard,
+            msgs: &mut Vec<Msg>,
+        ) where
+            W: Widget<Msg, iced::Theme, MockTextRenderer>,
+        {
+            dispatch(
+                w,
+                tree,
+                node,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                mouse::Cursor::Available(pos),
+                cb,
+                msgs,
+            );
+            dispatch(
+                w,
+                tree,
+                node,
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                mouse::Cursor::Available(pos),
+                cb,
+                msgs,
+            );
+        }
+
+        #[test]
+        fn selectable_text_drag_copy_primary_and_utf8_emoji() {
+            assert_eq!(word_bounds_at("graph-query 🚀 café", 5), (0, 11));
+            assert_eq!(word_bounds_at("graph-query 🚀 café", 17), (17, 22));
+
+            let content = "Hello 🚀 café world";
+            let mut widget = SelectableText::<iced::Theme, MockTextRenderer>::new(content)
+                .size(16)
+                .width(Length::Fixed(400.0));
+            let mut tree = Tree::new(&widget as &dyn Widget<(), iced::Theme, MockTextRenderer>);
+            let node = layout_plain(&widget, &mut tree);
+            let b = node.bounds();
+            let mid_y = b.y + b.height / 2.0;
+
+            let mut cb = RecordingClipboard::default();
+            let mut msgs = Vec::<()>::new();
+
+            let p0 = Point::new(b.x + 1.0, mid_y);
+            let p1 = Point::new(b.x + b.width - 1.0, mid_y);
+
+            assert_eq!(
+                dispatch(
+                    &mut widget,
+                    &mut tree,
+                    &node,
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    mouse::Cursor::Available(p0),
+                    &mut cb,
+                    &mut msgs,
+                ),
+                event::Status::Captured
+            );
+            assert_eq!(
+                dispatch(
+                    &mut widget,
+                    &mut tree,
+                    &node,
+                    Event::Mouse(mouse::Event::CursorMoved { position: p1 }),
+                    mouse::Cursor::Available(p1),
+                    &mut cb,
+                    &mut msgs,
+                ),
+                event::Status::Captured
+            );
+            assert_eq!(
+                dispatch(
+                    &mut widget,
+                    &mut tree,
+                    &node,
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                    mouse::Cursor::Available(p1),
+                    &mut cb,
+                    &mut msgs,
+                ),
+                event::Status::Captured
+            );
+
+            let primary = cb.primary.clone().expect("primary clipboard after drag");
+            assert!(
+                primary.starts_with("Hello") && primary.contains("🚀") && primary.contains("café"),
+                "expected multi-byte/emoji substring, got {primary:?}"
+            );
+
+            assert_eq!(
+                dispatch(
+                    &mut widget,
+                    &mut tree,
+                    &node,
+                    key_cmd("c"),
+                    mouse::Cursor::Available(p1),
+                    &mut cb,
+                    &mut msgs,
+                ),
+                event::Status::Captured
+            );
+            assert_eq!(cb.standard.as_deref(), Some(primary.as_str()));
+
+            let p = GraphicsParagraph::with_text(text::Text {
+                content,
+                bounds: Size::new(400.0, 200.0),
+                size: Pixels(16.0),
+                line_height: LineHeight::default(),
+                font: Font::DEFAULT,
+                horizontal_alignment: alignment::Horizontal::Left,
+                vertical_alignment: alignment::Vertical::Top,
+                shaping: Shaping::Advanced,
+                wrapping: Wrapping::Word,
+            });
+            let extracted = extract_selection_text(
+                p.buffer(),
+                Some((
+                    iced::advanced::graphics::text::cosmic_text::Cursor::new(0, 7),
+                    iced::advanced::graphics::text::cosmic_text::Cursor::new(0, 15),
+                )),
+            );
+            assert!(extracted.is_some());
+        }
+
+        #[test]
+        fn selectable_text_double_triple_ctrl_a_outside_clear_and_focus_descendant() {
+            let content = "alpha graph-query beta\nsecond line";
+            let mut widget = SelectableText::<iced::Theme, MockTextRenderer>::new(content)
+                .size(16)
+                .width(Length::Fixed(400.0));
+            let mut tree = Tree::new(&widget as &dyn Widget<(), iced::Theme, MockTextRenderer>);
+            let node = layout_plain(&widget, &mut tree);
+            let b = node.bounds();
+
+            let w_before = measure_width("alpha ", 16.0);
+            let w_after = measure_width("alpha graph-query", 16.0);
+            let word_pt = Point::new(b.x + (w_before + w_after) / 2.0, b.y + 8.0);
+
+            let mut cb = RecordingClipboard::default();
+            let mut msgs = Vec::<()>::new();
+
+            // Double-click selects hyphenated word `graph-query`.
+            left_click_at(&mut widget, &mut tree, &node, word_pt, &mut cb, &mut msgs);
+            left_click_at(&mut widget, &mut tree, &node, word_pt, &mut cb, &mut msgs);
+            assert_eq!(cb.primary.as_deref(), Some("graph-query"));
+
+            // Triple-click selects entire first line.
+            left_click_at(&mut widget, &mut tree, &node, word_pt, &mut cb, &mut msgs);
+            assert_eq!(cb.primary.as_deref(), Some("alpha graph-query beta"));
+
+            // Ctrl+A selects all lines.
+            assert_eq!(
+                dispatch(
+                    &mut widget,
+                    &mut tree,
+                    &node,
+                    key_cmd("a"),
+                    mouse::Cursor::Available(word_pt),
+                    &mut cb,
+                    &mut msgs,
+                ),
+                event::Status::Captured
+            );
+            assert_eq!(cb.primary.as_deref(), Some(content));
+
+            // Left-click outside clears selection/focus and returns Ignored.
+            let outside_pt = Point::new(b.x + b.width + 40.0, b.y + 8.0);
+            assert_eq!(
+                dispatch(
+                    &mut widget,
+                    &mut tree,
+                    &node,
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    mouse::Cursor::Available(outside_pt),
+                    &mut cb,
+                    &mut msgs,
+                ),
+                event::Status::Ignored
+            );
+            cb.standard = None;
+            assert_eq!(
+                dispatch(
+                    &mut widget,
+                    &mut tree,
+                    &node,
+                    key_cmd("c"),
+                    mouse::Cursor::Available(outside_pt),
+                    &mut cb,
+                    &mut msgs,
+                ),
+                event::Status::Ignored
+            );
+            assert_eq!(cb.standard, None);
+
+            // Outside right-click also clears selection/focus and returns Ignored.
+            left_click_at(&mut widget, &mut tree, &node, word_pt, &mut cb, &mut msgs);
+            dispatch(
+                &mut widget,
+                &mut tree,
+                &node,
+                key_cmd("a"),
+                mouse::Cursor::Available(word_pt),
+                &mut cb,
+                &mut msgs,
+            );
+            assert_eq!(
+                dispatch(
+                    &mut widget,
+                    &mut tree,
+                    &node,
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+                    mouse::Cursor::Available(outside_pt),
+                    &mut cb,
+                    &mut msgs,
+                ),
+                event::Status::Ignored
+            );
+            assert_eq!(
+                dispatch(
+                    &mut widget,
+                    &mut tree,
+                    &node,
+                    key_cmd("c"),
+                    mouse::Cursor::Available(outside_pt),
+                    &mut cb,
+                    &mut msgs,
+                ),
+                event::Status::Ignored
+            );
+            assert_eq!(cb.standard, None);
+
+            // FocusDescendant targeting workbench editor unfocuses/clears outside SelectableText.
+            left_click_at(&mut widget, &mut tree, &node, word_pt, &mut cb, &mut msgs);
+            dispatch(
+                &mut widget,
+                &mut tree,
+                &node,
+                key_cmd("a"),
+                mouse::Cursor::Available(word_pt),
+                &mut cb,
+                &mut msgs,
+            );
+            let mut focus_op = crate::tooltips::FocusDescendant::new(
+                crate::tooltips::workbench_editor_container_id().into(),
+            );
+            let other_id: iced::advanced::widget::Id =
+                iced::advanced::widget::Id::new("other_widget");
+            let renderer = MockTextRenderer;
+            <crate::tooltips::FocusDescendant as Operation<()>>::container(
+                &mut focus_op,
+                Some(&other_id),
+                b,
+                &mut |op| {
+                    Widget::<(), iced::Theme, MockTextRenderer>::operate(
+                        &widget,
+                        &mut tree,
+                        Layout::new(&node),
+                        &renderer,
+                        op,
+                    );
+                },
+            );
+            assert_eq!(
+                dispatch(
+                    &mut widget,
+                    &mut tree,
+                    &node,
+                    key_cmd("c"),
+                    mouse::Cursor::Available(word_pt),
+                    &mut cb,
+                    &mut msgs,
+                ),
+                event::Status::Ignored
+            );
+            assert_eq!(cb.standard, None);
+        }
+
+        #[test]
+        fn selectable_rich_link_click_vs_drag() {
+            let spans = [
+                Span::new("see "),
+                Span::new("citation").link("cit-1".to_string()),
+                Span::new(" tail"),
+            ];
+            let mut widget =
+                SelectableRich::<String, iced::Theme, MockTextRenderer>::with_spans(spans)
+                    .size(16)
+                    .width(Length::Fixed(400.0));
+            let mut tree =
+                Tree::new(&widget as &dyn Widget<String, iced::Theme, MockTextRenderer>);
+            let renderer = MockTextRenderer;
+            let node = widget.layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(400.0, 200.0)),
+            );
+            let b = node.bounds();
+
+            let w_see = measure_width("see ", 16.0);
+            let w_cit = measure_width("see citation", 16.0);
+            let cit_mid = Point::new(b.x + (w_see + w_cit) / 2.0, b.y + b.height / 2.0);
+            let near_pt = Point::new(cit_mid.x + 2.0, cit_mid.y);
+
+            let mut cb = RecordingClipboard::default();
+            let mut msgs = Vec::<String>::new();
+
+            // Click within <= 3px deadband publishes link message.
+            dispatch(
+                &mut widget,
+                &mut tree,
+                &node,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                mouse::Cursor::Available(cit_mid),
+                &mut cb,
+                &mut msgs,
+            );
+            dispatch(
+                &mut widget,
+                &mut tree,
+                &node,
+                Event::Mouse(mouse::Event::CursorMoved { position: near_pt }),
+                mouse::Cursor::Available(near_pt),
+                &mut cb,
+                &mut msgs,
+            );
+            dispatch(
+                &mut widget,
+                &mut tree,
+                &node,
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                mouse::Cursor::Available(near_pt),
+                &mut cb,
+                &mut msgs,
+            );
+            assert_eq!(msgs, vec!["cit-1".to_string()]);
+
+            // Drag > 3px selects text into Primary clipboard and suppresses link activation.
+            msgs.clear();
+            cb.primary = None;
+            let drag_end = Point::new(cit_mid.x + 30.0, cit_mid.y);
+            dispatch(
+                &mut widget,
+                &mut tree,
+                &node,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                mouse::Cursor::Available(cit_mid),
+                &mut cb,
+                &mut msgs,
+            );
+            dispatch(
+                &mut widget,
+                &mut tree,
+                &node,
+                Event::Mouse(mouse::Event::CursorMoved { position: drag_end }),
+                mouse::Cursor::Available(drag_end),
+                &mut cb,
+                &mut msgs,
+            );
+            dispatch(
+                &mut widget,
+                &mut tree,
+                &node,
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                mouse::Cursor::Available(drag_end),
+                &mut cb,
+                &mut msgs,
+            );
+            assert!(msgs.is_empty(), "drag > 3px must not trigger link click");
+            assert!(
+                cb.primary.is_some(),
+                "drag > 3px should populate Primary clipboard"
+            );
+        }
+
+        #[test]
+        fn selectable_text_and_rich_clear_selection_on_content_change() {
+            let renderer = MockTextRenderer;
+            let limits = layout::Limits::new(Size::ZERO, Size::new(400.0, 200.0));
+            let mut cb = RecordingClipboard::default();
+            let mut msgs = Vec::<()>::new();
+
+            let mut w1 = SelectableText::<iced::Theme, MockTextRenderer>::new("first content")
+                .size(16)
+                .width(Length::Fixed(400.0));
+            let mut t1 = Tree::new(&w1 as &dyn Widget<(), iced::Theme, MockTextRenderer>);
+            let n1 = layout_plain(&w1, &mut t1);
+            let b1 = n1.bounds();
+            let pt1 = Point::new(b1.x + 8.0, b1.y + 8.0);
+            left_click_at(&mut w1, &mut t1, &n1, pt1, &mut cb, &mut msgs);
+            dispatch(
+                &mut w1,
+                &mut t1,
+                &n1,
+                key_cmd("a"),
+                mouse::Cursor::Available(pt1),
+                &mut cb,
+                &mut msgs,
+            );
+            assert_eq!(
+                dispatch(
+                    &mut w1,
+                    &mut t1,
+                    &n1,
+                    key_cmd("c"),
+                    mouse::Cursor::Available(pt1),
+                    &mut cb,
+                    &mut msgs,
+                ),
+                event::Status::Captured
+            );
+            assert_eq!(cb.standard.as_deref(), Some("first content"));
+
+            let w2 = SelectableText::<iced::Theme, MockTextRenderer>::new("replaced content")
+                .size(16)
+                .width(Length::Fixed(400.0));
+            let mut w2_mut = w2;
+            let n2 = layout_plain(&w2_mut, &mut t1);
+            cb.standard = None;
+            assert_eq!(
+                dispatch(
+                    &mut w2_mut,
+                    &mut t1,
+                    &n2,
+                    key_cmd("c"),
+                    mouse::Cursor::Available(pt1),
+                    &mut cb,
+                    &mut msgs,
+                ),
+                event::Status::Ignored
+            );
+            assert_eq!(cb.standard, None);
+
+            let mut rich_msgs = Vec::<String>::new();
+            let spans1 = [Span::new("alpha")];
+            let mut rw1 =
+                SelectableRich::<String, iced::Theme, MockTextRenderer>::with_spans(spans1)
+                    .size(16)
+                    .width(Length::Fixed(400.0));
+            let mut rt =
+                Tree::new(&rw1 as &dyn Widget<String, iced::Theme, MockTextRenderer>);
+            let rn1 = rw1.layout(&mut rt, &renderer, &limits);
+            left_click_at(&mut rw1, &mut rt, &rn1, pt1, &mut cb, &mut rich_msgs);
+            dispatch(
+                &mut rw1,
+                &mut rt,
+                &rn1,
+                key_cmd("a"),
+                mouse::Cursor::Available(pt1),
+                &mut cb,
+                &mut rich_msgs,
+            );
+            assert_eq!(cb.primary.as_deref(), Some("alpha"));
+
+            let spans2 = [Span::new("beta")];
+            let mut rw2 =
+                SelectableRich::<String, iced::Theme, MockTextRenderer>::with_spans(spans2)
+                    .size(16)
+                    .width(Length::Fixed(400.0));
+            let rn2 = rw2.layout(&mut rt, &renderer, &limits);
+            cb.standard = None;
+            assert_eq!(
+                dispatch(
+                    &mut rw2,
+                    &mut rt,
+                    &rn2,
+                    key_cmd("c"),
+                    mouse::Cursor::Available(pt1),
+                    &mut cb,
+                    &mut rich_msgs,
+                ),
+                event::Status::Ignored
+            );
+            assert_eq!(cb.standard, None);
+        }
+
+        #[test]
+        fn selectable_text_context_menu_overlay_copy_and_select_all() {
+            let content = "line one\nline two";
+            let mut widget = SelectableText::<iced::Theme, MockTextRenderer>::new(content)
+                .size(16)
+                .width(Length::Fixed(400.0));
+            let mut tree = Tree::new(&widget as &dyn Widget<(), iced::Theme, MockTextRenderer>);
+            let renderer = MockTextRenderer;
+            let node = layout_plain(&widget, &mut tree);
+            let b = node.bounds();
+            let click_pt = Point::new(b.x + 12.0, b.y + 8.0);
+            let mut cb = RecordingClipboard::default();
+            let mut msgs = Vec::<()>::new();
+
+            // First right-click (no selection): overlay shows only "Select All" at index 0.
+            assert_eq!(
+                dispatch(
+                    &mut widget,
+                    &mut tree,
+                    &node,
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+                    mouse::Cursor::Available(click_pt),
+                    &mut cb,
+                    &mut msgs,
+                ),
+                event::Status::Captured
+            );
+            {
+                let mut ov = widget
+                    .overlay(
+                        &mut tree,
+                        Layout::new(&node),
+                        &renderer,
+                        iced::Vector::ZERO,
+                    )
+                    .expect("context menu overlay");
+                let ov_node = ov.layout(&renderer, Size::new(500.0, 500.0));
+                let item0 = ov_node.bounds().center();
+                let mut shell = Shell::new(&mut msgs);
+                assert_eq!(
+                    ov.on_event(
+                        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                        Layout::new(&ov_node),
+                        mouse::Cursor::Available(item0),
+                        &renderer,
+                        &mut cb,
+                        &mut shell,
+                    ),
+                    event::Status::Captured
+                );
+            }
+            assert!(cb.primary.as_deref() == Some(content));
+            assert!(Widget::<(), iced::Theme, MockTextRenderer>::overlay(
+                &mut widget,
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                iced::Vector::ZERO
+            )
+            .is_none());
+
+            // Second right-click (with active selection): index 0 is now "Copy".
+            assert_eq!(
+                dispatch(
+                    &mut widget,
+                    &mut tree,
+                    &node,
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+                    mouse::Cursor::Available(click_pt),
+                    &mut cb,
+                    &mut msgs,
+                ),
+                event::Status::Captured
+            );
+            cb.standard = None;
+            cb.primary = None;
+            {
+                let mut ov = widget
+                    .overlay(
+                        &mut tree,
+                        Layout::new(&node),
+                        &renderer,
+                        iced::Vector::ZERO,
+                    )
+                    .expect("context menu overlay with Copy");
+                let ov_node = ov.layout(&renderer, Size::new(500.0, 500.0));
+                let ob = ov_node.bounds();
+                let copy_pt = Point::new(ob.center_x(), ob.y + 18.0);
+                let mut shell = Shell::new(&mut msgs);
+                assert_eq!(
+                    ov.on_event(
+                        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                        Layout::new(&ov_node),
+                        mouse::Cursor::Available(copy_pt),
+                        &renderer,
+                        &mut cb,
+                        &mut shell,
+                    ),
+                    event::Status::Captured
+                );
+            }
+            assert_eq!(cb.standard.as_deref(), Some(content));
+            assert!(cb.primary.as_deref() == Some(content));
+            assert!(Widget::<(), iced::Theme, MockTextRenderer>::overlay(
+                &mut widget,
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                iced::Vector::ZERO
+            )
+            .is_none());
+        }
+    }

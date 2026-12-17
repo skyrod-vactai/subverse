@@ -33,6 +33,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -596,34 +598,38 @@ fun WorkspaceHelpDialog(
                 } else {
                     baseLead
                 }
-                Text(
-                    text = desc,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                SelectionContainer {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = desc,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
 
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(
-                            text = "• Tap a word chip to run it (when input is empty) or insert it into your draft.",
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                        Text(
-                            text = "• Long-press any word chip to inspect its [spec], stack checks, and examples.",
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                        Text(
-                            text = "• Type prefixes or English aliases (e.g. map, get, len) for live emoji completions.",
-                            style = MaterialTheme.typography.labelSmall
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "• Tap a word chip to run it (when input is empty) or insert it into your draft.",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                                Text(
+                                    text = "• Long-press any word chip to inspect its [spec], stack checks, and examples.",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                                Text(
+                                    text = "• Type prefixes or English aliases (e.g. map, get, len) for live emoji completions.",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -861,130 +867,141 @@ private fun KcatsWordInspectorCard(
             .fillMaxWidth()
             .padding(horizontal = 10.dp, vertical = 4.dp)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+        SelectionContainer {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Text(
-                    text = info.word,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                info.matchedAlias?.takeIf { it.isNotBlank() }?.let { alias ->
-                    Text(
-                        text = "· $alias",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Text(
-                    text = "[${info.module}]",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = if (info.isPeerWord) peerAccent else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                DockMiniChip(label = "Insert", active = false, onClick = onInsert)
-                DockMiniChip(label = "▶ Run", active = true, onClick = onRun)
-                IconButton(
-                    onClick = onClose,
-                    modifier = Modifier.size(24.dp)
-                ) {
-                    Icon(
-                        Icons.Default.Close,
-                        contentDescription = "Close Word Help",
-                        modifier = Modifier.size(14.dp)
-                    )
-                }
-            }
-
-            if (info.specSummary.isNotBlank()) {
-                Text(
-                    text = info.specSummary,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = accent
-                )
-            }
-
-            if (info.slotChecks.isNotEmpty()) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    info.slotChecks.forEach { sc ->
-                        val slotLbl = if (sc.slotIndex == 0u) "ToS" else "#${sc.slotIndex}"
-                        val actual = sc.actualType ?: "<empty>"
-                        val param = sc.paramName?.let { " $it" } ?: ""
-                        val mark = if (sc.matches) "✓" else "✗"
-                        Text(
-                            text = "$mark $slotLbl: $actual vs ${sc.expectedType}$param",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = if (sc.matches) okColor else MaterialTheme.colorScheme.error
-                        )
-                    }
-                }
-            }
-
-            info.doc?.trim()?.takeIf { it.isNotEmpty() }?.let { docStr ->
-                Text(
-                    text = docStr,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            if (info.examples.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    info.examples.take(2).forEach { ex ->
-                        val descPart = ex.description?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
-                        Text(
-                            text = "${ex.code} => ${ex.expected}$descPart",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-
-            if (info.bridges.isNotEmpty()) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = "Bridge:",
+                        text = info.word,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    info.matchedAlias?.takeIf { it.isNotBlank() }?.let { alias ->
+                        Text(
+                            text = "· $alias",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Text(
+                        text = "[${info.module}]",
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
-                        color = warnColor
+                        color = if (info.isPeerWord) peerAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    info.bridges.forEach { bridge ->
-                        DockMiniChip(
-                            label = bridge.code,
-                            active = true,
-                            onClick = { onApplyBridge(bridge.code) }
+                    DisableSelection {
+                        DockMiniChip(label = "Insert", active = false, onClick = onInsert)
+                        DockMiniChip(label = "▶ Run", active = true, onClick = onRun)
+                        IconButton(
+                            onClick = onClose,
+                            modifier = Modifier.size(24.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = "Close Word Help",
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (info.specSummary.isNotBlank()) {
+                    Text(
+                        text = info.specSummary,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = accent
+                    )
+                }
+
+                if (info.slotChecks.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        info.slotChecks.forEach { sc ->
+                            val slotLbl = if (sc.slotIndex == 0u) "ToS" else "#${sc.slotIndex}"
+                            val actual = sc.actualType ?: "<empty>"
+                            val param = sc.paramName?.let { " $it" } ?: ""
+                            val mark = if (sc.matches) "✓" else "✗"
+                            Text(
+                                text = "$mark $slotLbl: $actual vs ${sc.expectedType}$param",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (sc.matches) okColor else MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+
+                info.doc?.trim()?.takeIf { it.isNotEmpty() }?.let { docStr ->
+                    Text(
+                        text = docStr,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                if (info.examples.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        info.examples.take(2).forEach { ex ->
+                            val descPart = ex.description?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
+                            Text(
+                                text = "${ex.code} => ${ex.expected}$descPart",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                if (info.bridges.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Bridge:",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = warnColor
                         )
+                        DisableSelection {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                info.bridges.forEach { bridge ->
+                                    DockMiniChip(
+                                        label = bridge.code,
+                                        active = true,
+                                        onClick = { onApplyBridge(bridge.code) }
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1862,29 +1879,36 @@ fun PersonalWorkspaceBody(
                             1 -> "NoS #1"
                             else -> "#$selectedSlot"
                         }
-                        Text(
-                            text = slotLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            color = accent
-                        )
-                        if (selectedPill != null) {
-                            if (isEmptyListPill(selectedPill)) {
-                                Text(text = "🔳", style = MaterialTheme.typography.labelLarge)
-                            } else {
-                                TypeIconBadge(typeName = selectedPill.typeName, hue = selectedPill.typeHue)
+                        SelectionContainer(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = slotLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    color = accent
+                                )
+                                if (selectedPill != null) {
+                                    if (isEmptyListPill(selectedPill)) {
+                                        Text(text = "🔳", style = MaterialTheme.typography.labelLarge)
+                                    } else {
+                                        DisableSelection {
+                                            TypeIconBadge(typeName = selectedPill.typeName, hue = selectedPill.typeHue)
+                                        }
+                                    }
+                                    Text(
+                                        text = "${selectedPill.typeName} · ${selectedPill.summary}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
                             }
-                            Text(
-                                text = "${selectedPill.typeName} · ${selectedPill.summary}",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontFamily = FontFamily.Monospace,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                        } else {
-                            Spacer(modifier = Modifier.weight(1f))
                         }
 
                         if (pills.size >= 2) {

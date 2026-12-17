@@ -1,5 +1,6 @@
 #[allow(unused_imports)]
 use crate::*;
+use crate::selectable_text::selectable_text;
 #[allow(unused_imports)]
 use iced::widget::column;
 
@@ -155,6 +156,28 @@ pub(crate) fn slim_scrollbar() -> scrollable::Scrollbar {
         .spacing(4)
 }
 
+fn word_detail_text<'a>(
+    content: impl iced::widget::text::IntoFragment<'a>,
+    size: u16,
+    font: Option<Font>,
+    color: Color,
+    selectable: bool,
+) -> Element<'a, Message> {
+    if selectable {
+        let mut t = selectable_text(content).size(size).color(color);
+        if let Some(f) = font {
+            t = t.font(f);
+        }
+        t.into()
+    } else {
+        let mut t = text(content).size(size).color(color);
+        if let Some(f) = font {
+            t = t.font(f);
+        }
+        t.into()
+    }
+}
+
 pub(crate) fn append_word_details_to_col<'a>(
     mut col: Column<'a, Message>,
     spec_summary: &'a str,
@@ -162,15 +185,17 @@ pub(crate) fn append_word_details_to_col<'a>(
     doc: Option<&'a String>,
     examples: &'a [subverse_core::WordExample],
     dark: bool,
+    selectable: bool,
 ) -> Column<'a, Message> {
     let p = Palette::for_theme(dark);
     if !spec_summary.is_empty() {
-        col = col.push(
-            text(spec_summary)
-                .size(12)
-                .font(Font::MONOSPACE)
-                .color(p.accent),
-        );
+        col = col.push(word_detail_text(
+            spec_summary,
+            12,
+            Some(Font::MONOSPACE),
+            p.accent,
+            selectable,
+        ));
     }
 
     if !slot_checks.is_empty() {
@@ -188,15 +213,16 @@ pub(crate) fn append_word_details_to_col<'a>(
                 .map(|n| format!(" {n}"))
                 .unwrap_or_default();
             let mark = if sc.matches { "✓" } else { "✗" };
-            checks_col = checks_col.push(
-                text(format!(
+            checks_col = checks_col.push(word_detail_text(
+                format!(
                     "{mark} {slot_lbl}: {actual}  vs  {}{param}",
                     sc.expected_type
-                ))
-                .size(11)
-                .font(Font::MONOSPACE)
-                .color(if sc.matches { p.ok } else { p.danger }),
-            );
+                ),
+                11,
+                Some(Font::MONOSPACE),
+                if sc.matches { p.ok } else { p.danger },
+                selectable,
+            ));
         }
         col = col.push(checks_col);
     }
@@ -204,24 +230,42 @@ pub(crate) fn append_word_details_to_col<'a>(
     if let Some(doc_str) = doc {
         let trimmed = doc_str.trim();
         if !trimmed.is_empty() {
-            col = col.push(text(trimmed).size(12).color(p.text_primary));
+            col = col.push(word_detail_text(
+                trimmed,
+                12,
+                None,
+                p.text_primary,
+                selectable,
+            ));
         }
     }
 
     if !examples.is_empty() {
-        let mut ex_col = column![text("Examples:")
-            .size(11)
-            .font(Font::MONOSPACE)
-            .color(p.text_muted)]
+        let mut ex_col = column![word_detail_text(
+            "Examples:",
+            11,
+            Some(Font::MONOSPACE),
+            p.text_muted,
+            selectable,
+        )]
         .spacing(2);
         for ex in examples.iter().take(3) {
-            let mut ex_row = row![text(format!("{}  =>  {}", ex.code, ex.expected))
-                .size(11)
-                .font(Font::MONOSPACE)
-                .color(p.text_primary)]
+            let mut ex_row = row![word_detail_text(
+                format!("{}  =>  {}", ex.code, ex.expected),
+                11,
+                Some(Font::MONOSPACE),
+                p.text_primary,
+                selectable,
+            )]
             .spacing(6);
             if let Some(ref desc) = ex.description {
-                ex_row = ex_row.push(text(format!("· {desc}")).size(11).color(p.text_muted));
+                ex_row = ex_row.push(word_detail_text(
+                    format!("· {desc}"),
+                    11,
+                    None,
+                    p.text_muted,
+                    selectable,
+                ));
             }
             ex_col = ex_col.push(ex_row);
         }
@@ -263,6 +307,7 @@ pub(crate) fn build_word_rich_tooltip<'a>(sw: &'a SuggestedWord, dark: bool) -> 
         sw.doc.as_ref(),
         &sw.examples,
         dark,
+        false,
     )
     .into()
 }
@@ -302,6 +347,7 @@ pub(crate) fn build_completion_rich_tooltip<'a>(c: &'a WordCompletion, dark: boo
         c.doc.as_ref(),
         &c.examples,
         dark,
+        false,
     );
     if !c.fits_stack && !c.bridges.is_empty() {
         let mut br_col = column![text("Stack bridges:")

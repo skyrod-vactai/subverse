@@ -1,3 +1,4 @@
+use crate::selectable_text::{selectable_rich_text, selectable_text};
 use crate::theme::{
     card_box, chip_box, hue_to_color, message_bubble_box, primary_button, subtle_button,
     txt as text, with_tooltip, Palette, EMOJI_FONT,
@@ -7,8 +8,8 @@ use iced::font::{Style as FontStyle, Weight as FontWeight};
 use iced::mouse;
 use iced::widget::text::LineHeight;
 use iced::widget::{
-    button, canvas, column, container, horizontal_rule, horizontal_space, image, mouse_area,
-    rich_text, row, scrollable, span, Canvas,
+    button, canvas, column, container, horizontal_rule, horizontal_space, image, mouse_area, row,
+    scrollable, span, Canvas,
 };
 use iced::{Alignment, Color, ContentFit, Element, Font, Length, Padding, Point, Rectangle, Size};
 use std::borrow::Cow;
@@ -212,14 +213,14 @@ fn render_ui_node<'a>(
 
     match &node.kind {
         UiKind::Text { value, monospace } => {
-            let mut t = text(value.as_str()).size(14).color(p.text_primary);
+            let mut t = selectable_text(value.as_str()).size(14).color(p.text_primary);
             if *monospace {
                 t = t.font(Font::MONOSPACE);
             }
             t.into()
         }
 
-        UiKind::Number { value } => text(value.as_str())
+        UiKind::Number { value } => selectable_text(value.as_str())
             .size(14)
             .font(Font::MONOSPACE)
             .color(p.accent)
@@ -229,7 +230,7 @@ fn render_ui_node<'a>(
             text(if *value { "✅" } else { "🔳" })
                 .size(14)
                 .font(EMOJI_FONT),
-            text(if *value { "true" } else { "false" })
+            selectable_text(if *value { "true" } else { "false" })
                 .size(13)
                 .font(Font::MONOSPACE)
                 .color(if *value { p.ok } else { p.text_muted }),
@@ -238,15 +239,16 @@ fn render_ui_node<'a>(
         .align_y(Alignment::Center)
         .into(),
 
-        UiKind::Money { amount_display, .. } => text(amount_display.as_str())
+        UiKind::Money { amount_display, .. } => selectable_text(amount_display.as_str())
             .size(15)
             .font(Font::MONOSPACE)
             .color(p.ok)
             .into(),
 
-        UiKind::Timestamp { display, .. } => {
-            text(display.as_str()).size(12).color(p.text_muted).into()
-        }
+        UiKind::Timestamp { display, .. } => selectable_text(display.as_str())
+            .size(12)
+            .color(p.text_muted)
+            .into(),
 
         UiKind::ProgressBar {
             label,
@@ -265,9 +267,9 @@ fn render_ui_node<'a>(
             let border_color = p.border_subtle;
             column![
                 row![
-                    text(label.as_str()).size(12).color(p.text_primary),
+                    selectable_text(label.as_str()).size(12).color(p.text_primary),
                     horizontal_space(),
-                    text(detail.as_str())
+                    selectable_text(detail.as_str())
                         .size(11)
                         .font(Font::MONOSPACE)
                         .color(p.text_muted),
@@ -296,7 +298,9 @@ fn render_ui_node<'a>(
         UiKind::Location { address, .. } => {
             let mut r = row![
                 text("📍").size(16).font(EMOJI_FONT),
-                text(address.as_str()).size(13).color(p.text_primary),
+                selectable_text(address.as_str())
+                    .size(13)
+                    .color(p.text_primary),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -440,8 +444,8 @@ fn render_ui_node<'a>(
             let mut info_row = row![
                 text("🎙️").size(15).font(EMOJI_FONT),
                 column![
-                    text(title.as_str()).size(13).color(p.text_primary),
-                    text(meta_parts.join(" · "))
+                    selectable_text(title.as_str()).size(13).color(p.text_primary),
+                    selectable_text(meta_parts.join(" · "))
                         .size(11)
                         .font(Font::MONOSPACE)
                         .color(p.text_muted),
@@ -492,7 +496,9 @@ fn render_ui_node<'a>(
                 .unwrap_or_default();
             let mut r = row![
                 text("🎬").size(16).font(EMOJI_FONT),
-                text(format!("{title}{dur}")).size(13).color(p.text_primary),
+                selectable_text(format!("{title}{dur}"))
+                    .size(13)
+                    .color(p.text_primary),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -537,9 +543,11 @@ fn render_ui_node<'a>(
                 text(glyph).size(18).font(EMOJI_FONT),
                 column![
                     row![
-                        text(filename.as_str()).size(14).color(p.text_primary),
+                        selectable_text(filename.as_str())
+                            .size(14)
+                            .color(p.text_primary),
                         container(
-                            text(mime_type.as_str())
+                            selectable_text(mime_type.as_str())
                                 .size(10)
                                 .font(Font::MONOSPACE)
                                 .color(p.accent),
@@ -570,7 +578,7 @@ fn render_ui_node<'a>(
                         if !reshare_allowed {
                             meta.push("🔒 Eyes-only".to_string());
                         }
-                        text(meta.join(" · "))
+                        selectable_text(meta.join(" · "))
                             .size(11)
                             .font(Font::MONOSPACE)
                             .color(p.text_muted)
@@ -750,7 +758,7 @@ fn render_ui_node<'a>(
                 ));
             }
             top_bar = top_bar
-                .push(text(meta_line).size(11).color(p.text_muted))
+                .push(selectable_text(meta_line).size(11).color(p.text_muted))
                 .push(horizontal_space())
                 .push(
                     button(
@@ -781,7 +789,7 @@ fn render_ui_node<'a>(
 
             let title_size = if ctx.expand_documents_inline { 19 } else { 16 };
             card_col = card_col.push(
-                text(title.as_str())
+                selectable_text(title.as_str())
                     .size(title_size)
                     .font(Font {
                         weight: FontWeight::Bold,
@@ -813,7 +821,7 @@ fn render_ui_node<'a>(
                 }
                 if !summary.is_empty() {
                     preview_row = preview_row.push(
-                        text(summary.as_str())
+                        selectable_text(summary.as_str())
                             .size(13)
                             .color(p.text_muted)
                             .width(Length::Fill),
@@ -935,7 +943,7 @@ fn render_ui_node<'a>(
                     container(
                         row![
                             text(icon).size(16).font(EMOJI_FONT),
-                            text(status_msg).size(12).color(p.text_muted),
+                            selectable_text(status_msg).size(12).color(p.text_muted),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
@@ -950,9 +958,11 @@ fn render_ui_node<'a>(
                 meta_parts.push("🔒 Eyes-only".to_string());
             }
 
-            let mut info_col = column![text(alt.as_str()).size(14).color(p.text_primary)].spacing(2);
+            let mut info_col =
+                column![selectable_text(alt.as_str()).size(14).color(p.text_primary)].spacing(2);
             if !meta_parts.is_empty() {
-                info_col = info_col.push(text(meta_parts.join(" · ")).size(12).color(p.text_muted));
+                info_col = info_col
+                    .push(selectable_text(meta_parts.join(" · ")).size(12).color(p.text_muted));
             }
 
             let mut footer = row![
@@ -1011,7 +1021,7 @@ fn render_ui_node<'a>(
 
             container(
                 row![
-                    text(code.as_str())
+                    selectable_text(code.as_str())
                         .size(13)
                         .font(Font::MONOSPACE)
                         .color(p.text_primary)
@@ -1090,8 +1100,11 @@ fn render_ui_node<'a>(
                         bottom_row = bottom_row.push(rf);
                     }
                     if !sent_at_display.is_empty() {
-                        bottom_row = bottom_row
-                            .push(text(sent_at_display.as_str()).size(10).color(p.text_muted));
+                        bottom_row = bottom_row.push(
+                            selectable_text(sent_at_display.as_str())
+                                .size(10)
+                                .color(p.text_muted),
+                        );
                     }
                     msg_col = msg_col.push(container(bottom_row).padding([0, 4]));
                 }
@@ -1122,12 +1135,15 @@ fn render_ui_node<'a>(
                         ));
                     }
                     if !author_name.is_empty() {
-                        meta_row =
-                            meta_row.push(text(author_name.as_str()).size(11).color(p.accent));
+                        meta_row = meta_row
+                            .push(selectable_text(author_name.as_str()).size(11).color(p.accent));
                     }
                     if !sent_at_display.is_empty() {
-                        meta_row = meta_row
-                            .push(text(sent_at_display.as_str()).size(10).color(p.text_muted));
+                        meta_row = meta_row.push(
+                            selectable_text(sent_at_display.as_str())
+                                .size(10)
+                                .color(p.text_muted),
+                        );
                     }
                     msg_col = msg_col.push(container(meta_row).padding([0, 4]));
                 }
@@ -1147,23 +1163,20 @@ fn render_ui_node<'a>(
             direction,
             hint,
         } => {
-            let mut header = row![
-                text(format!("⇄ Pipe ({direction}) · {label}"))
-                    .size(14)
-                    .color(p.accent),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center);
-            if node.item_handle.is_some() {
-                header = header.push(text("↗").size(12).color(p.accent));
-            }
-            let body = column![
-                header,
-                text(hint.as_str()).size(12).color(p.text_muted),
-            ]
-            .spacing(4);
-
             if let Some(ref handle) = node.item_handle {
+                let header = row![
+                    text(format!("⇄ Pipe ({direction}) · {label}"))
+                        .size(14)
+                        .color(p.accent),
+                    text("↗").size(12).color(p.accent),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                let body = column![
+                    header,
+                    text(hint.as_str()).size(12).color(p.text_muted),
+                ]
+                .spacing(4);
                 let btn = button(body)
                     .padding(10)
                     .width(Length::Fill)
@@ -1171,6 +1184,13 @@ fn render_ui_node<'a>(
                     .on_press(UiAction::TapHandle(handle.clone()));
                 with_tooltip(btn, "Push pipe onto stack".to_string(), dark)
             } else {
+                let body = column![
+                    selectable_text(format!("⇄ Pipe ({direction}) · {label}"))
+                        .size(14)
+                        .color(p.accent),
+                    selectable_text(hint.as_str()).size(12).color(p.text_muted),
+                ]
+                .spacing(4);
                 container(body)
                     .padding(10)
                     .width(Length::Fill)
@@ -1188,9 +1208,11 @@ fn render_ui_node<'a>(
         } => {
             let total_items = substreams.len() as u32 + *truncated_count;
             let mut header = row![
-                text(format!("🌊 {title}")).size(14).color(p.text_primary),
+                selectable_text(format!("🌊 {title}"))
+                    .size(14)
+                    .color(p.text_primary),
                 horizontal_space(),
-                text(format!(
+                selectable_text(format!(
                     "Append-only · {} items · {}",
                     total_items,
                     format_bytes(*total_bytes)
@@ -1234,14 +1256,20 @@ fn render_ui_node<'a>(
                 }
                 item_row = item_row.push(
                     column![
-                        text(sub.title.as_str()).size(13).color(p.text_primary),
-                        text(meta).size(11).color(p.text_muted),
+                        selectable_text(sub.title.as_str())
+                            .size(13)
+                            .color(p.text_primary),
+                        selectable_text(meta).size(11).color(p.text_muted),
                     ]
                     .spacing(1),
                 );
                 item_row = item_row.push(horizontal_space());
                 if !sub.include_key {
-                    item_row = item_row.push(text("🔒 Key withheld").size(11).color(p.warn));
+                    item_row = item_row.push(
+                        selectable_text("🔒 Key withheld")
+                            .size(11)
+                            .color(p.warn),
+                    );
                 }
                 col = col.push(
                     container(item_row)
@@ -1252,7 +1280,7 @@ fn render_ui_node<'a>(
             }
             if *truncated_count > 0 {
                 col = col.push(
-                    text(format!("… +{truncated_count} more items"))
+                    selectable_text(format!("… +{truncated_count} more items"))
                         .size(11)
                         .font(Font::MONOSPACE)
                         .color(p.text_muted),
@@ -1277,9 +1305,11 @@ fn render_ui_node<'a>(
         } => {
             let status_txt = if *paid { "✓ Paid" } else { "Unpaid" };
             let mut header_row = row![
-                text("⚡ Lightning Invoice").size(14).color(p.text_primary),
+                selectable_text("⚡ Lightning Invoice")
+                    .size(14)
+                    .color(p.text_primary),
                 horizontal_space(),
-                text(status_txt)
+                selectable_text(status_txt)
                     .size(12)
                     .color(if *paid { p.ok } else { p.warn }),
             ]
@@ -1296,9 +1326,9 @@ fn render_ui_node<'a>(
             let mut col = column![
                 header_row,
                 row![
-                    text("Total").size(13).color(p.text_muted),
+                    selectable_text("Total").size(13).color(p.text_muted),
                     horizontal_space(),
-                    text(format!("{fiat_display} ({sats} sats)"))
+                    selectable_text(format!("{fiat_display} ({sats} sats)"))
                         .size(14)
                         .font(Font::MONOSPACE)
                         .color(p.text_primary),
@@ -1307,11 +1337,15 @@ fn render_ui_node<'a>(
             .spacing(6);
 
             if !memo.is_empty() {
-                col = col.push(text(memo.as_str()).size(12).color(p.text_muted));
+                col = col.push(selectable_text(memo.as_str()).size(12).color(p.text_muted));
             }
             if let Some(addr) = shipping_address {
                 if !addr.is_empty() {
-                    col = col.push(text(format!("Ship to: {addr}")).size(12).color(p.text_muted));
+                    col = col.push(
+                        selectable_text(format!("Ship to: {addr}"))
+                            .size(12)
+                            .color(p.text_muted),
+                    );
                 }
             }
             if !paid {
@@ -1374,9 +1408,9 @@ fn render_ui_node<'a>(
                         dark,
                         UiAction::IdBadge
                     ),
-                    text(headline).size(14).color(p.text_primary),
+                    selectable_text(headline).size(14).color(p.text_primary),
                     horizontal_space(),
-                    text(status_badge.0).size(12).color(status_badge.1),
+                    selectable_text(status_badge.0).size(12).color(status_badge.1),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
@@ -1386,10 +1420,14 @@ fn render_ui_node<'a>(
             if let Some(ref note_str) = note {
                 if !note_str.trim().is_empty() {
                     col = col.push(
-                        container(text(format!("\"{note_str}\"")).size(12).color(p.text_muted))
-                            .padding([5, 9])
-                            .width(Length::Fill)
-                            .style(chip_box(dark, 6.0)),
+                        container(
+                            selectable_text(format!("\"{note_str}\""))
+                                .size(12)
+                                .color(p.text_muted),
+                        )
+                        .padding([5, 9])
+                        .width(Length::Fill)
+                        .style(chip_box(dark, 6.0)),
                     );
                 }
             }
@@ -1468,20 +1506,27 @@ fn render_ui_node<'a>(
                 .or(type_label.as_deref())
                 .unwrap_or("Association");
             let mut title_col = column![].spacing(2);
-            let mut heading_row = row![text(heading).size(14).color(p.text_primary)]
-                .spacing(8)
-                .align_y(Alignment::Center);
+            let mut heading_row =
+                row![selectable_text(heading).size(14).color(p.text_primary)]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
             if let (Some(_), Some(t_lbl)) = (title.as_deref(), type_label.as_deref()) {
                 heading_row = heading_row.push(
-                    container(text(t_lbl).size(11).font(Font::MONOSPACE).color(p.accent))
-                        .padding([2, 6])
-                        .style(chip_box(dark, 5.0)),
+                    container(
+                        selectable_text(t_lbl)
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                            .color(p.accent),
+                    )
+                    .padding([2, 6])
+                    .style(chip_box(dark, 5.0)),
                 );
             }
             title_col = title_col.push(heading_row);
             if let Some(desc) = description {
                 if !desc.is_empty() {
-                    title_col = title_col.push(text(desc.as_str()).size(12).color(p.text_muted));
+                    title_col = title_col
+                        .push(selectable_text(desc.as_str()).size(12).color(p.text_muted));
                 }
             }
             top_left = top_left.push(title_col);
@@ -1522,7 +1567,7 @@ fn render_ui_node<'a>(
                         } else {
                             field_rows = field_rows.push(
                                 column![
-                                    text(format!("{}:", f.key))
+                                    selectable_text(format!("{}:", f.key))
                                         .size(11)
                                         .font(Font::MONOSPACE)
                                         .color(p.text_muted),
@@ -1540,11 +1585,13 @@ fn render_ui_node<'a>(
                         r = r.push(
                             container(
                                 row![
-                                    text(format!("{k}:"))
+                                    selectable_text(format!("{k}:"))
                                         .size(11)
                                         .font(Font::MONOSPACE)
                                         .color(p.text_muted),
-                                    text(v.clone()).size(12).color(p.text_primary),
+                                    selectable_text(v.clone())
+                                        .size(12)
+                                        .color(p.text_primary),
                                 ]
                                 .spacing(4)
                                 .align_y(Alignment::Center),
@@ -1593,7 +1640,7 @@ fn render_ui_node<'a>(
                 hue_to_color(*type_hue, dark)
             };
             let mut header_left = row![container(
-                text(type_label)
+                selectable_text(type_label)
                     .size(11)
                     .font(Font::MONOSPACE)
                     .color(badge_color),
@@ -1605,7 +1652,7 @@ fn render_ui_node<'a>(
 
             if let Some(sub) = subtitle {
                 header_left = header_left.push(
-                    text(sub)
+                    selectable_text(sub)
                         .size(13)
                         .color(if *is_error { p.danger } else { p.text_primary }),
                 );
@@ -1631,7 +1678,7 @@ fn render_ui_node<'a>(
                 };
                 let is_pure_emoji_key =
                     !r.key.is_ascii() && !r.key.chars().any(|c| c.is_ascii_alphanumeric());
-                let key_text = text(&r.key)
+                let key_text = selectable_text(&r.key)
                     .size(if is_pure_emoji_key { 15 } else { 12 })
                     .font(if is_pure_emoji_key {
                         EMOJI_FONT
@@ -1661,14 +1708,17 @@ fn render_ui_node<'a>(
                     if is_compact_val {
                         row![
                             val_el,
-                            text(hint).size(11).color(p.text_muted).width(Length::Fill),
+                            selectable_text(hint)
+                                .size(11)
+                                .color(p.text_muted)
+                                .width(Length::Fill),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center)
                         .width(Length::Fill)
                         .into()
                     } else {
-                        column![val_el, text(hint).size(11).color(p.text_muted)]
+                        column![val_el, selectable_text(hint).size(11).color(p.text_muted)]
                             .spacing(3)
                             .width(Length::Fill)
                             .into()
@@ -1687,7 +1737,7 @@ fn render_ui_node<'a>(
 
             if *truncated_count > 0 {
                 body_rows = body_rows.push(
-                    text(format!("… +{truncated_count} more entries"))
+                    selectable_text(format!("… +{truncated_count} more entries"))
                         .size(11)
                         .font(Font::MONOSPACE)
                         .color(p.text_muted),
@@ -1747,14 +1797,14 @@ fn render_ui_node<'a>(
         UiKind::BytesView { byte_len, preview } => {
             let mut r = row![
                 container(
-                    text(format_bytes(*byte_len))
+                    selectable_text(format_bytes(*byte_len))
                         .size(11)
                         .font(Font::MONOSPACE)
                         .color(p.accent),
                 )
                 .padding([2, 7])
                 .style(chip_box(dark, 6.0)),
-                text(preview)
+                selectable_text(preview)
                     .size(12)
                     .font(Font::MONOSPACE)
                     .color(p.text_primary)
@@ -1845,7 +1895,7 @@ fn render_ui_node<'a>(
                     format!("{} items", items.len())
                 };
                 let mut top = row![
-                    text(count_label)
+                    selectable_text(count_label)
                         .size(12)
                         .font(Font::MONOSPACE)
                         .color(p.text_muted),
@@ -1891,7 +1941,7 @@ fn render_ui_node<'a>(
                 _ => {
                     if items.is_empty() {
                         let empty_el: Element<'a, UiAction> = if *is_set {
-                            text("Empty set")
+                            selectable_text("Empty set")
                                 .size(13)
                                 .font(Font::MONOSPACE)
                                 .color(p.text_muted)
@@ -1910,7 +1960,7 @@ fn render_ui_node<'a>(
                                 } else {
                                     list_col = list_col.push(
                                         row![
-                                            text(format!("[{idx}]"))
+                                            selectable_text(format!("[{idx}]"))
                                                 .size(11)
                                                 .font(Font::MONOSPACE)
                                                 .color(p.text_muted)
@@ -1930,7 +1980,7 @@ fn render_ui_node<'a>(
 
             if *truncated_count > 0 {
                 outer = outer.push(
-                    text(format!("… +{truncated_count} more items"))
+                    selectable_text(format!("… +{truncated_count} more items"))
                         .size(11)
                         .font(Font::MONOSPACE)
                         .color(p.text_muted),
@@ -2041,7 +2091,7 @@ pub fn render_md_blocks<'a>(
             MdBlock::CodeBlock { lang, code } => {
                 let lang_lbl = lang.as_deref().filter(|s| !s.is_empty()).unwrap_or("code");
                 let code_header = row![
-                    text(lang_lbl)
+                    selectable_text(lang_lbl)
                         .size(11)
                         .font(Font::MONOSPACE)
                         .color(p.text_muted),
@@ -2055,7 +2105,7 @@ pub fn render_md_blocks<'a>(
                 container(
                     column![
                         code_header,
-                        text(code.as_str())
+                        selectable_text(code.as_str())
                             .size(12.5)
                             .font(Font::MONOSPACE)
                             .color(p.text_primary),
@@ -2081,9 +2131,11 @@ pub fn render_md_blocks<'a>(
                         container(
                             row![
                                 text("⏳").size(14).font(EMOJI_FONT),
-                                text(format!("Syncing embedded media (subverse:{ref_id})…"))
-                                    .size(12)
-                                    .color(p.text_muted),
+                                selectable_text(format!(
+                                    "Syncing embedded media (subverse:{ref_id})…"
+                                ))
+                                .size(12)
+                                .color(p.text_muted),
                             ]
                             .spacing(8)
                             .align_y(Alignment::Center),
@@ -2094,7 +2146,8 @@ pub fn render_md_blocks<'a>(
                     );
                 }
                 if !caption.trim().is_empty() {
-                    embed_col = embed_col.push(text(caption.as_str()).size(11).color(p.text_muted));
+                    embed_col = embed_col
+                        .push(selectable_text(caption.as_str()).size(11).color(p.text_muted));
                 }
                 embed_col.into()
             }
@@ -2107,7 +2160,10 @@ pub fn render_md_blocks<'a>(
                 container(
                     row![
                         text("🛡️").size(14).font(EMOJI_FONT),
-                        text(desc).size(12).color(p.warn).width(Length::Fill),
+                        selectable_text(desc)
+                            .size(12)
+                            .color(p.warn)
+                            .width(Length::Fill),
                         button(text("📋 Copy URL").size(11))
                             .padding([2, 8])
                             .style(subtle_button(dark, false, 5.0))
@@ -2235,7 +2291,7 @@ fn render_md_spans<'a>(
         .iter()
         .map(|s| md_span_to_iced(s, p, size_px, force_bold, force_italic))
         .collect();
-    let rich_el: Element<'a, MdLink> = rich_text(iced_spans)
+    let rich_el: Element<'a, MdLink> = selectable_rich_text(iced_spans)
         .size(size_px)
         .line_height(line_height)
         .color(p.text_primary)
@@ -2501,7 +2557,7 @@ fn render_comparison_table<'a>(
     let mut table_rows = column![].spacing(6);
 
     let mut header = row![container(
-        text("Item")
+        selectable_text("Item")
             .size(12)
             .font(Font::MONOSPACE)
             .color(p.accent)
@@ -2517,7 +2573,7 @@ fn render_comparison_table<'a>(
     for col_name in &extra_cols {
         header = header.push(
             container(
-                text(col_name.as_str())
+                selectable_text(col_name.as_str())
                     .size(12)
                     .font(Font::MONOSPACE)
                     .color(p.accent),
@@ -2548,8 +2604,10 @@ fn render_comparison_table<'a>(
             .as_deref()
             .or(type_label.as_deref())
             .unwrap_or("Record");
-        let mut r = row![container(text(row_title).size(12).color(p.text_primary))
-            .width(Length::Fixed(180.0))]
+        let mut r = row![container(
+            selectable_text(row_title).size(12).color(p.text_primary)
+        )
+        .width(Length::Fixed(180.0))]
         .spacing(12)
         .align_y(Alignment::Center);
 
@@ -2571,7 +2629,7 @@ fn render_comparison_table<'a>(
             };
 
             r = r.push(
-                container(text(cell_val).size(12).color(p.text_muted))
+                container(selectable_text(cell_val).size(12).color(p.text_muted))
                     .width(Length::Fixed(180.0)),
             );
         }

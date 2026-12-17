@@ -1,6 +1,7 @@
 mod audio_io;
 mod onboarding;
 mod platform;
+mod selectable_text;
 mod theme;
 mod ui_tree;
 mod visual_hash;

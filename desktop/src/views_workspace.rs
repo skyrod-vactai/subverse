@@ -1,5 +1,6 @@
 #[allow(unused_imports)]
 use crate::*;
+use crate::selectable_text::selectable_text;
 #[allow(unused_imports)]
 use iced::widget::column;
 
@@ -11,8 +12,8 @@ impl SubverseDesktop {
         let Some(ref tree) = self.inspected_tree else {
             return container(
                 column![
-                    text("Stack Inspector").size(16).color(p.text_primary),
-                    text(format!(
+                    selectable_text("Stack Inspector").size(16).color(p.text_primary),
+                    selectable_text(format!(
                         "Stack is empty. {} core graph_node schemas are loaded in local subverse.db.",
                         self.schemas.len()
                     ))
@@ -138,7 +139,7 @@ impl SubverseDesktop {
                 };
                 if is_empty_list_pill(sp) {
                     row![
-                        text(format!("{prefix} ·"))
+                        selectable_text(format!("{prefix} ·"))
                             .size(14)
                             .font(Font::MONOSPACE)
                             .color(p.accent),
@@ -148,14 +149,14 @@ impl SubverseDesktop {
                     .align_y(Alignment::Center)
                     .into()
                 } else {
-                    text(format!("{prefix} · {} ({})", sp.type_name, sp.summary))
+                    selectable_text(format!("{prefix} · {} ({})", sp.type_name, sp.summary))
                         .size(14)
                         .font(Font::MONOSPACE)
                         .color(p.accent)
                         .into()
                 }
             }
-            None => text(format!("Slot #{}", self.selected_slot))
+            None => selectable_text(format!("Slot #{}", self.selected_slot))
                 .size(14)
                 .font(Font::MONOSPACE)
                 .color(p.accent)
@@ -297,13 +298,16 @@ impl SubverseDesktop {
                 };
             row![
                 header_avatar,
-                text(w.title.as_str()).size(15).color(p.text_primary),
+                selectable_text(w.title.as_str()).size(15).color(p.text_primary),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
             .into()
         } else {
-            text(wid.to_string()).size(15).color(p.text_primary).into()
+            selectable_text(wid.to_string())
+                .size(15)
+                .color(p.text_primary)
+                .into()
         };
         let has_local_input = summary_opt.map(|w| w.has_local_input).unwrap_or(false);
         let writable_by_active = self
@@ -331,7 +335,7 @@ impl SubverseDesktop {
                 "🤝 Trusted".to_string()
             };
             header_actions = header_actions.push(
-                container(text(prov_txt).size(11).color(p.ok))
+                container(selectable_text(prov_txt).size(11).color(p.ok))
                     .padding([2, 7])
                     .style(chip_box(dark, 6.0)),
             );
@@ -364,7 +368,7 @@ impl SubverseDesktop {
         if !io_badge.is_empty() {
             header_actions = header_actions.push(
                 container(
-                    text(io_badge)
+                    selectable_text(io_badge)
                         .size(10)
                         .font(Font::MONOSPACE)
                         .color(p.text_muted),
@@ -728,7 +732,10 @@ impl SubverseDesktop {
                 "🔒 Read-only while acting as {} — owned by {}",
                 self.active_persona.display_name, owner_lbl
             );
-            let mut lock_row = row![text(lock_msg).size(12).color(p.warn), horizontal_space()]
+            let mut lock_row = row![
+                selectable_text(lock_msg).size(12).color(p.warn),
+                horizontal_space(),
+            ]
                 .spacing(8)
                 .align_y(Alignment::Center);
             if let Some(owner) = owner_opt {
@@ -1271,7 +1278,7 @@ impl SubverseDesktop {
                 let is_pure_emoji =
                     !word_txt.is_ascii() && !word_txt.chars().any(|c| c.is_ascii_alphanumeric());
                 let detail_header = row![
-                    text(word_txt)
+                    selectable_text(word_txt)
                         .size(if is_pure_emoji { 18 } else { 14 })
                         .font(if is_pure_emoji {
                             EMOJI_FONT
@@ -1279,7 +1286,7 @@ impl SubverseDesktop {
                             Font::MONOSPACE
                         })
                         .color(p.text_primary),
-                    text(format!("[{module_txt}]"))
+                    selectable_text(format!("[{module_txt}]"))
                         .size(11)
                         .font(Font::MONOSPACE)
                         .color(p.text_muted),
@@ -1303,6 +1310,7 @@ impl SubverseDesktop {
                     doc_opt,
                     examples_slice,
                     dark,
+                    true,
                 );
                 spec_col = spec_col.push(
                     container(detail_col)
@@ -1328,7 +1336,7 @@ impl SubverseDesktop {
             container(
                 container(
                     row![
-                        text(format!("Error: {err}"))
+                        selectable_text(format!("Error: {err}"))
                             .size(12)
                             .font(Font::MONOSPACE)
                             .color(p.danger)

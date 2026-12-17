@@ -45,6 +45,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -1371,17 +1372,19 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                                 size = 40.dp
                                             )
                                         }
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = summary?.provenance ?: "",
-                                                style = MaterialTheme.typography.bodySmall
-                                            )
-                                            if (contactRoot != null) {
+                                        SelectionContainer(modifier = Modifier.weight(1f)) {
+                                            Column {
                                                 Text(
-                                                    text = "Tap badge to copy · Long-press to inspect ID",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    text = summary?.provenance ?: "",
+                                                    style = MaterialTheme.typography.bodySmall
                                                 )
+                                                if (contactRoot != null) {
+                                                    Text(
+                                                        text = "Tap badge to copy · Long-press to inspect ID",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
                                             }
                                         }
                                         TextButton(onClick = { showContactInfo = false }) {
@@ -1399,12 +1402,14 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                             modifier = Modifier.fillMaxWidth(),
                                             verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Text(
-                                                text = viaLabel,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
+                                            SelectionContainer {
+                                                Text(
+                                                    text = viaLabel,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
                                             Text(
                                                 text = "Allow ${prov.localName} to introduce me to others",
                                                 style = MaterialTheme.typography.bodySmall
@@ -1687,31 +1692,35 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                             }
                                         }
 
-                                        Text(
-                                            text = "Words: all · silent · mentions · [\"kw\"] keywords · 5 min-trust · [Invoice Stream] kinds · \"Alice\" from",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
+                                        SelectionContainer {
+                                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                Text(
+                                                    text = "Words: all · silent · mentions · [\"kw\"] keywords · 5 min-trust · [Invoice Stream] kinds · \"Alice\" from",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
 
-                                        if (!policyFeedback.isNullOrBlank()) {
-                                            Text(
-                                                text = policyFeedback!!,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = if (policyFeedbackError) {
-                                                    MaterialTheme.colorScheme.error
-                                                } else {
-                                                    MaterialTheme.colorScheme.primary
+                                                if (!policyFeedback.isNullOrBlank()) {
+                                                    Text(
+                                                        text = policyFeedback!!,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = if (policyFeedbackError) {
+                                                            MaterialTheme.colorScheme.error
+                                                        } else {
+                                                            MaterialTheme.colorScheme.primary
+                                                        }
+                                                    )
                                                 }
-                                            )
-                                        }
 
-                                        val runtimeErr = summary.lastNotifyError
-                                        if (!runtimeErr.isNullOrBlank()) {
-                                            Text(
-                                                text = "Last predicate runtime error: $runtimeErr",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.error
-                                            )
+                                                val runtimeErr = summary.lastNotifyError
+                                                if (!runtimeErr.isNullOrBlank()) {
+                                                    Text(
+                                                        text = "Last predicate runtime error: $runtimeErr",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.error
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1729,13 +1738,14 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Text(
-                                        text = statusBanner ?: "",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
+                                    SelectionContainer(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = statusBanner ?: "",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     TextButton(
                                         onClick = {
                                             val textToCopy = statusBanner.orEmpty()
@@ -1773,13 +1783,14 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Text(
-                                        text = errorBanner ?: "",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 3,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
+                                    SelectionContainer(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = errorBanner ?: "",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 3,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     TextButton(
                                         onClick = {
                                             val textToCopy = errorBanner.orEmpty()
@@ -2267,29 +2278,33 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             )
                         }
                     }
-                    Text(
-                        text = "Role: ${peerMesh.relayRole} · NAT: ${peerMesh.natStatus} · Known: ${peerMesh.knownPeerCount}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "Connected Peers (${peerMesh.connectedPeers.size}): " +
-                            if (peerMesh.connectedPeers.isEmpty()) {
-                                "none yet"
-                            } else {
-                                peerMesh.connectedPeers.joinToString(", ") { it.take(16) + "…" }
-                            },
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    if (peerMesh.listenAddrs.isNotEmpty()) {
-                        Text(
-                            text = "Listen: ${peerMesh.listenAddrs.take(3).joinToString(", ")}",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    SelectionContainer {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "Role: ${peerMesh.relayRole} · NAT: ${peerMesh.natStatus} · Known: ${peerMesh.knownPeerCount}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "Connected Peers (${peerMesh.connectedPeers.size}): " +
+                                    if (peerMesh.connectedPeers.isEmpty()) {
+                                        "none yet"
+                                    } else {
+                                        peerMesh.connectedPeers.joinToString(", ") { it.take(16) + "…" }
+                                    },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            if (peerMesh.listenAddrs.isNotEmpty()) {
+                                Text(
+                                    text = "Listen: ${peerMesh.listenAddrs.take(3).joinToString(", ")}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
                     OutlinedTextField(
                         value = peerAddrInput,
@@ -2345,11 +2360,13 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         }
                     }
                     if (!meshFeedback.isNullOrBlank()) {
-                        Text(
-                            text = meshFeedback!!,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = meshFeedback!!,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
                 }
             },
@@ -2984,13 +3001,15 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                             showHistorySheet = false
                                         }
                                 ) {
-                                    Column(modifier = Modifier.padding(10.dp)) {
-                                        Text(h.actionLabel, style = MaterialTheme.typography.labelSmall)
-                                        Text(
-                                            text = "> ${h.kcatsSource}",
-                                            fontFamily = FontFamily.Monospace,
-                                            style = MaterialTheme.typography.bodySmall
-                                        )
+                                    SelectionContainer {
+                                        Column(modifier = Modifier.padding(10.dp)) {
+                                            Text(h.actionLabel, style = MaterialTheme.typography.labelSmall)
+                                            Text(
+                                                text = "> ${h.kcatsSource}",
+                                                fontFamily = FontFamily.Monospace,
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -3028,24 +3047,26 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                             showHistorySheet = false
                                         }
                                 ) {
-                                    Column(
-                                        modifier = Modifier.padding(10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                                    ) {
-                                        Text(
-                                            text = s.name,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontFamily = FontFamily.Monospace
-                                        )
-                                        if (s.description.isNotBlank()) {
+                                    SelectionContainer {
+                                        Column(
+                                            modifier = Modifier.padding(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
                                             Text(
-                                                text = s.description,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis
+                                                text = s.name,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontFamily = FontFamily.Monospace
                                             )
+                                            if (s.description.isNotBlank()) {
+                                                Text(
+                                                    text = s.description,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -3098,14 +3119,16 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = progSource,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier
-                            .verticalScroll(rememberScrollState())
-                            .padding(10.dp)
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = progSource,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier
+                                .verticalScroll(rememberScrollState())
+                                .padding(10.dp)
+                        )
+                    }
                 }
             },
             confirmButton = {

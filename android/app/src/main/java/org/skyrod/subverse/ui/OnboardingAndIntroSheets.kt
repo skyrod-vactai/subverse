@@ -45,6 +45,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -605,22 +606,26 @@ fun GettingStartedScreen(
                                         ) {
                                             Text(pairStage.sasEmoji, style = MaterialTheme.typography.headlineMedium)
                                             Spacer(modifier = Modifier.width(12.dp))
-                                            Text(
-                                                text = "SAS: ${pairStage.sasCode}",
-                                                style = MaterialTheme.typography.titleLarge,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontWeight = FontWeight.Bold
-                                            )
+                                            SelectionContainer {
+                                                Text(
+                                                    text = "SAS: ${pairStage.sasCode}",
+                                                    style = MaterialTheme.typography.titleLarge,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
                                         }
                                     }
                                 }
 
                                 is PairDeviceStage.Failed -> {
-                                    Text(
-                                        text = pairStage.message,
-                                        color = MaterialTheme.colorScheme.error,
-                                        style = MaterialTheme.typography.bodyMedium
-                                    )
+                                    SelectionContainer {
+                                        Text(
+                                            text = pairStage.message,
+                                            color = MaterialTheme.colorScheme.error,
+                                            style = MaterialTheme.typography.bodyMedium
+                                        )
+                                    }
                                 }
 
                                 else -> {
@@ -1042,11 +1047,13 @@ fun GettingStartedScreen(
                     contentColor = MaterialTheme.colorScheme.onErrorContainer,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = errorMsg!!,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(10.dp)
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = errorMsg!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
                 }
             }
         }
@@ -1284,12 +1291,14 @@ fun QrIntroduceSheet(
                         ) {
                             Text(qrStage.sasEmoji, style = MaterialTheme.typography.headlineMedium)
                             Spacer(modifier = Modifier.width(12.dp))
-                            Text(
-                                text = "SAS: ${qrStage.sasCode}",
-                                style = MaterialTheme.typography.titleLarge,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold
-                            )
+                            SelectionContainer {
+                                Text(
+                                    text = "SAS: ${qrStage.sasCode}",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                     Row(
@@ -1352,11 +1361,13 @@ fun QrIntroduceSheet(
                 }
 
                 is QrIntroStage.Failed -> {
-                    Text(
-                        text = qrStage.message,
-                        color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodyMedium
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = qrStage.message,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
                 }
 
                 else -> {
@@ -1365,11 +1376,13 @@ fun QrIntroduceSheet(
             }
 
             if (!errorMsg.isNullOrBlank()) {
-                Text(
-                    text = errorMsg!!,
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodySmall
-                )
+                SelectionContainer {
+                    Text(
+                        text = errorMsg!!,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
             }
             Spacer(modifier = Modifier.height(12.dp))
         }
@@ -1411,12 +1424,14 @@ fun OnlineIntroConfirmDialog(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = "\"$note\"",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = "\"$note\"",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
                     }
                 }
                 OutlinedTextField(
@@ -1604,11 +1619,13 @@ fun IntroduceContactsSheet(
                 )
 
                 errorMsg?.let { err ->
-                    Text(
-                        text = err,
-                        color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = err,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                 }
 
                 val canSend = partyA != null && partyB != null && partyA != partyB && !sending
@@ -1709,12 +1726,14 @@ fun LinkNewDeviceSheet(
                             ) {
                                 Text(pairStage.sasEmoji, style = MaterialTheme.typography.headlineMedium)
                                 Spacer(modifier = Modifier.width(12.dp))
-                                Text(
-                                    text = "SAS: ${pairStage.sasCode}",
-                                    style = MaterialTheme.typography.titleLarge,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                SelectionContainer {
+                                    Text(
+                                        text = "SAS: ${pairStage.sasCode}",
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                         }
                         Button(
@@ -1807,11 +1826,13 @@ fun LinkNewDeviceSheet(
 
             val displayError = errorMsg ?: (pairStage as? PairDeviceStage.Failed)?.message
             if (!displayError.isNullOrBlank()) {
-                Text(
-                    text = displayError,
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodySmall
-                )
+                SelectionContainer {
+                    Text(
+                        text = displayError,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
             }
             Spacer(modifier = Modifier.height(12.dp))
         }
@@ -1864,11 +1885,13 @@ fun UpgradeDelegationDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (!errorMsg.isNullOrBlank()) {
-                    Text(
-                        text = errorMsg!!,
-                        color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = errorMsg!!,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                 }
             }
         },

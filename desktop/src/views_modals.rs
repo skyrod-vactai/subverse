@@ -1,5 +1,6 @@
 #[allow(unused_imports)]
 use crate::*;
+use crate::selectable_text::selectable_text;
 #[allow(unused_imports)]
 use iced::widget::column;
 
@@ -39,7 +40,7 @@ impl SubverseDesktop {
 
         if let Some(ref err) = comp.error {
             col = col.push(
-                container(text(err.as_str()).size(12).color(p.danger))
+                container(selectable_text(err.as_str()).size(12).color(p.danger))
                     .padding([6, 10])
                     .width(Length::Fill)
                     .style(chip_box(dark, 6.0)),
@@ -176,7 +177,7 @@ impl SubverseDesktop {
 
         let mut header = row![
             text("📖").size(16).font(EMOJI_FONT),
-            text(dr.relations.target_title.as_str())
+            selectable_text(dr.relations.target_title.as_str())
                 .size(15)
                 .color(p.text_primary),
             horizontal_space(),
@@ -227,15 +228,17 @@ impl SubverseDesktop {
 
         body = body.push(horizontal_rule(1));
         body = body.push(
-            text(format!("💬 Responses ({})", dr.relations.responses.len()))
+            selectable_text(format!("💬 Responses ({})", dr.relations.responses.len()))
                 .size(14)
                 .color(p.text_primary),
         );
         if dr.relations.responses.is_empty() {
             body = body.push(
-                text("No responses yet — click ↩ Respond to reply with text, voice note, or document.")
-                    .size(12)
-                    .color(p.text_muted),
+                selectable_text(
+                    "No responses yet — click ↩ Respond to reply with text, voice note, or document.",
+                )
+                .size(12)
+                .color(p.text_muted),
             );
         } else {
             for r in &dr.relations.responses {
@@ -246,7 +249,7 @@ impl SubverseDesktop {
         if !dr.relations.cited_by.is_empty() {
             body = body.push(horizontal_rule(1));
             body = body.push(
-                text(format!("🔗 Cited by ({})", dr.relations.cited_by.len()))
+                selectable_text(format!("🔗 Cited by ({})", dr.relations.cited_by.len()))
                     .size(14)
                     .color(p.text_primary),
             );
@@ -281,7 +284,7 @@ impl SubverseDesktop {
 
         let header = row![
             text("💬").size(16).font(EMOJI_FONT),
-            text(format!(
+            selectable_text(format!(
                 "Thread & Citations — {}",
                 rm.view.target_title
             ))
@@ -303,12 +306,16 @@ impl SubverseDesktop {
         }
 
         body = body.push(
-            text(format!("💬 Responses ({})", rm.view.responses.len()))
+            selectable_text(format!("💬 Responses ({})", rm.view.responses.len()))
                 .size(13)
                 .color(p.text_primary),
         );
         if rm.view.responses.is_empty() {
-            body = body.push(text("No responses recorded yet.").size(12).color(p.text_muted));
+            body = body.push(
+                selectable_text("No responses recorded yet.")
+                    .size(12)
+                    .color(p.text_muted),
+            );
         } else {
             for r in &rm.view.responses {
                 body = body.push(render_ui_tree(&r.content, &compact_ctx).map(Message::UiTreeAction));
@@ -318,7 +325,7 @@ impl SubverseDesktop {
         if !rm.view.cited_by.is_empty() {
             body = body.push(horizontal_rule(1));
             body = body.push(
-                text(format!("🔗 Cited by ({})", rm.view.cited_by.len()))
+                selectable_text(format!("🔗 Cited by ({})", rm.view.cited_by.len()))
                     .size(13)
                     .color(p.text_primary),
             );
@@ -352,7 +359,7 @@ impl SubverseDesktop {
         let p = Palette::for_theme(dark);
 
         let header = row![
-            text(format!("↩ Respond to: {}", draft.target_summary))
+            selectable_text(format!("↩ Respond to: {}", draft.target_summary))
                 .size(15)
                 .color(p.text_primary),
             horizontal_space(),
@@ -419,7 +426,7 @@ impl SubverseDesktop {
         }
 
         if let Some(ref err) = draft.error {
-            col = col.push(text(err.as_str()).size(12).color(p.danger));
+            col = col.push(selectable_text(err.as_str()).size(12).color(p.danger));
         }
 
         container(col)

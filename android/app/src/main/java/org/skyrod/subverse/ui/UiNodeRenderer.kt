@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
@@ -98,13 +100,15 @@ fun UiTreeView(
 ) {
     val rootIdx = tree.root.toInt()
     if (rootIdx in tree.nodes.indices) {
-        UiNodeView(
-            tree = tree,
-            node = tree.nodes[rootIdx],
-            callbacks = callbacks,
-            showActions = true,
-            modifier = modifier
-        )
+        SelectionContainer(modifier = modifier) {
+            UiNodeView(
+                tree = tree,
+                node = tree.nodes[rootIdx],
+                callbacks = callbacks,
+                showActions = true,
+                modifier = Modifier
+            )
+        }
     }
 }
 
@@ -576,24 +580,34 @@ fun UiNodeView(
             } else {
                 modifier.fillMaxWidth()
             }
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f)),
-                color = accentColor.copy(alpha = 0.08f),
-                modifier = cardModifier
-            ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = if (handle != null) "⇄ Pipe (${k.direction}) · ${k.label} ↗" else "⇄ Pipe (${k.direction}) · ${k.label}",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = k.hint,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+            val pipeSurface: @Composable () -> Unit = {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f)),
+                    color = accentColor.copy(alpha = 0.08f),
+                    modifier = cardModifier
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = if (handle != null) "⇄ Pipe (${k.direction}) · ${k.label} ↗" else "⇄ Pipe (${k.direction}) · ${k.label}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = k.hint,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
+            }
+            if (handle != null) {
+                DisableSelection { pipeSurface() }
+            } else {
+                pipeSurface()
             }
         }
 
@@ -890,15 +904,17 @@ fun UiNodeView(
                         }
                     }
                     if (isPending && (onAcceptIntro != null || onIgnoreIntro != null)) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (onAcceptIntro != null) {
-                                Button(onClick = { onAcceptIntro(k) }) {
-                                    Text("Add Contact…")
+                        DisableSelection {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (onAcceptIntro != null) {
+                                    Button(onClick = { onAcceptIntro(k) }) {
+                                        Text("Add Contact…")
+                                    }
                                 }
-                            }
-                            if (onIgnoreIntro != null) {
-                                OutlinedButton(onClick = { onIgnoreIntro(k.inviteId) }) {
-                                    Text("Ignore")
+                                if (onIgnoreIntro != null) {
+                                    OutlinedButton(onClick = { onIgnoreIntro(k.inviteId) }) {
+                                        Text("Ignore")
+                                    }
                                 }
                             }
                         }
@@ -907,12 +923,14 @@ fun UiNodeView(
                             !k.subjectWeaveId.isNullOrBlank() &&
                             onOpenWeave != null
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End
-                        ) {
-                            OutlinedButton(onClick = { onOpenWeave(k.subjectWeaveId!!) }) {
-                                Text("Open Weave →")
+                        DisableSelection {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                OutlinedButton(onClick = { onOpenWeave(k.subjectWeaveId!!) }) {
+                                    Text("Open Weave →")
+                                }
                             }
                         }
                     }
@@ -1078,23 +1096,25 @@ fun UiNodeView(
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            FilterChip(
-                                selected = mode == CollectionMode.LIST,
-                                onClick = { mode = CollectionMode.LIST },
-                                label = { Text("List", style = MaterialTheme.typography.labelSmall) }
-                            )
-                            FilterChip(
-                                selected = mode == CollectionMode.GRID,
-                                onClick = { mode = CollectionMode.GRID },
-                                label = { Text("Grid", style = MaterialTheme.typography.labelSmall) }
-                            )
-                            if (k.supportsTable) {
+                        DisableSelection {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 FilterChip(
-                                    selected = mode == CollectionMode.TABLE,
-                                    onClick = { mode = CollectionMode.TABLE },
-                                    label = { Text("Compare", style = MaterialTheme.typography.labelSmall) }
+                                    selected = mode == CollectionMode.LIST,
+                                    onClick = { mode = CollectionMode.LIST },
+                                    label = { Text("List", style = MaterialTheme.typography.labelSmall) }
                                 )
+                                FilterChip(
+                                    selected = mode == CollectionMode.GRID,
+                                    onClick = { mode = CollectionMode.GRID },
+                                    label = { Text("Grid", style = MaterialTheme.typography.labelSmall) }
+                                )
+                                if (k.supportsTable) {
+                                    FilterChip(
+                                        selected = mode == CollectionMode.TABLE,
+                                        onClick = { mode = CollectionMode.TABLE },
+                                        label = { Text("Compare", style = MaterialTheme.typography.labelSmall) }
+                                    )
+                                }
                             }
                         }
                     }
@@ -1268,11 +1288,13 @@ fun UiNodeView(
                 val clickMod = node.itemHandle?.let { handle ->
                     modifier.clickable { onTapHandle(handle) }
                 } ?: modifier
-                Text(
-                    text = "🔳",
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = clickMod
-                )
+                DisableSelection {
+                    Text(
+                        text = "🔳",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = clickMod
+                    )
+                }
             } else {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -1524,39 +1546,41 @@ fun SlideToPayTrack(
     var progress by remember { mutableFloatStateOf(0f) }
     var triggered by remember { mutableStateOf(false) }
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(44.dp)
-            .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
-            .padding(horizontal = 10.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Slider(
-            value = progress,
-            onValueChange = { next ->
-                if (!triggered) {
-                    progress = next
-                    if (next >= 0.94f) {
-                        triggered = true
-                        progress = 1f
-                        onConfirmed()
+    DisableSelection {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
+                .padding(horizontal = 10.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Slider(
+                value = progress,
+                onValueChange = { next ->
+                    if (!triggered) {
+                        progress = next
+                        if (next >= 0.94f) {
+                            triggered = true
+                            progress = 1f
+                            onConfirmed()
+                        }
                     }
-                }
-            },
-            onValueChangeFinished = {
-                if (!triggered && progress < 0.94f) {
-                    progress = 0f
-                }
-            },
-            modifier = Modifier.fillMaxWidth()
-        )
+                },
+                onValueChangeFinished = {
+                    if (!triggered && progress < 0.94f) {
+                        progress = 0f
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
     }
 }
