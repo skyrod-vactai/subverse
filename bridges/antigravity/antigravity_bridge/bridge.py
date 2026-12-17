@@ -913,12 +913,21 @@ async def _async_main(args: argparse.Namespace) -> None:
         await bridge.aclose()
 
 
+def _default_bridge_data_dir() -> Path:
+    override = os.environ.get("SUBVERSE_BRIDGE_DATA_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    return base / "subverse_agy_bridge"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Antigravity <-> Subverse P2P bridge")
     parser.add_argument(
         "--data-dir",
-        default=str(Path(__file__).resolve().parents[1] / ".bridge_data"),
-        help="Subverse node data directory",
+        default=str(_default_bridge_data_dir()),
+        help="Subverse node data directory (default: $SUBVERSE_BRIDGE_DATA_DIR or ~/.local/share/subverse_agy_bridge)",
     )
     parser.add_argument("--name", default="Antigravity", help="Subverse display name")
     parser.add_argument("--headless-bin", default=str(DEFAULT_HEADLESS_BIN), help="Path to `subverse` binary")

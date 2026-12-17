@@ -884,29 +884,25 @@ Talk to local Antigravity SDK workspace agents directly from Desktop or Android 
 
 ### 1. Prerequisites & Running the Daemon
 
-1. Build the headless Subverse binary (`release` recommended for low stream crypto CPU; `run_bridge.sh` prefers `release` automatically when present and up to date, falling back to `debug`):
-   ```bash
-   export RUSTUP_HOME="/home/v/.rustup" CARGO_HOME="/home/v/.cargo" PATH="/home/v/.cargo/bin:${PATH}"
-   cargo build --release --manifest-path headless/Cargo.toml
-   ```
-   To launch Subverse Desktop with matching release optimizations, run `./scripts/run_desktop.sh` (`--release` is now default; pass `-d` / `--debug` for debug builds).
-2. Install the bridge virtualenv (`Python >= 3.12`):
-   ```bash
-   cd bridges/antigravity
-   python3 -m venv .venv
-   .venv/bin/pip install -e .
-   ```
-3. Launch the bridge daemon (auto-accepts pairing invites and prints the Root Address, libp2p Listen addrs, and QR Invite):
+1. **Zero-setup worktree launcher (`run_bridge.sh`)**: Running `./bridges/antigravity/run_bridge.sh` automatically bootstraps/repairs `bridges/antigravity/.venv` (using `uv` if available, falling back to `python3 -m venv` + `pip`) and builds/updates `headless/target/release/subverse` (`SUBVERSE_BRIDGE_PROFILE=debug` or explicit `HEADLESS_BIN=...` to override), so switching `git worktree`s works with no manual setup:
    ```bash
    GEMINI_API_KEY="your_key" ./bridges/antigravity/run_bridge.sh
    ```
    (Or authenticate via Vertex AI using `GOOGLE_GENAI_USE_VERTEXAI=1`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION`.)
-   By default [`bridges/antigravity/run_bridge.sh`](bridges/antigravity/run_bridge.sh) stores node state in `bridges/antigravity/.bridge_data` (`SUBVERSE_BRIDGE_DATA_DIR` to override) and pre-configures four workspaces (`subverse`, `kcats`, `graph_node`, `homeassistant`) at `model=auto`, `effort=high`, `policy=confirm`. Override or pass custom workspaces and default policy (`--default-policy turbo` or `SUBVERSE_AGY_POLICY=turbo`):
+   To launch Subverse Desktop with matching release optimizations, run `./scripts/run_desktop.sh` (`--release` is default; pass `-d` / `--debug` for debug builds).
+2. **Worktree-persistent state & defaults**: Both [`bridges/antigravity/run_bridge.sh`](bridges/antigravity/run_bridge.sh) and `antigravity_bridge.bridge` store node state in `${XDG_DATA_HOME:-~/.local/share}/subverse_agy_bridge` (`SUBVERSE_BRIDGE_DATA_DIR` or `--data-dir` to override) so paired contacts and conversation history persist across worktrees, with automatic one-time migration from legacy `bridges/antigravity/.bridge_data` if present. `run_bridge.sh` pre-configures four workspaces (`subverse`, `kcats`, `graph_node`, `homeassistant`) at `model=auto`, `effort=high`, `policy=confirm`. Override or pass custom workspaces and default policy (`--default-policy turbo` or `SUBVERSE_AGY_POLICY=turbo`):
    ```bash
    SUBVERSE_AGY_POLICY=turbo GEMINI_API_KEY="your_key" \
-     bridges/antigravity/.venv/bin/python -m antigravity_bridge.bridge \
-       --data-dir ~/.local/share/subverse-agy-bridge \
+     ./bridges/antigravity/run_bridge.sh \
+       --data-dir ~/.local/share/subverse_agy_bridge \
+       --default-policy turbo \
        --workspace myproj=/path/to/myproj
+   ```
+3. **Manual Python / Rust setup (optional, e.g., to run `pytest` directly)**:
+   ```bash
+   export RUSTUP_HOME="/home/v/.rustup" CARGO_HOME="/home/v/.cargo" PATH="/home/v/.cargo/bin:${PATH}"
+   cargo build --release --manifest-path headless/Cargo.toml
+   cd bridges/antigravity && uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
    ```
 
 ### 2. Pairing & Navigating Workspaces / Conversations

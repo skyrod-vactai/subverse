@@ -100,7 +100,7 @@ Root package: `android/app/src/main/java/org/skyrod/subverse/`
 | File | Responsibility |
 |---|---|
 | `agy_module.kcats` | Counterparty `KcatsModule` (`Antigravity`) published to `[[role "public"]] stream`: `model-*`, `effort-*`, `policy-*` (`policy-turbo`), `agy-status`, `agy-send`, `agy-clear-staged`, `approve*`/`deny*`, and stack-aware `[suggest]` rules |
-| `run_bridge.sh` | Launcher script wiring `.venv`, `headless/target/{release,debug}/subverse` (preferring `release` when present and current), and default workspaces (`subverse`, `kcats`, `graph_node`, `homeassistant`) |
+| `run_bridge.sh` | Launcher script that auto-bootstraps/repairs `.venv`, builds/updates `headless/target/release/subverse`, defaults node state to `~/.local/share/subverse_agy_bridge` (migrating legacy `.bridge_data`), and configures default workspaces |
 | `antigravity_bridge/kcats_format.py` | Python <-> `kcats` encoder (`Word`-keyed nested associations via `assign` and `#b64` bytes) & decoder |
 | `antigravity_bridge/subverse_client.py` | Async length-prefixed `subverse -i` IPC client (`follow_peer`, `send_weave_*`, CAS `export_blob_bytes` & `export_substream_blob_bytes`, `graph_query`) |
 | `antigravity_bridge/backend.py` | `AgentBackend` interface, `LiveAntigravityBackend` (`google-antigravity` SDK throttled streaming via `SUBVERSE_AGY_STREAM_INTERVAL`, effort/model/turbo/confirm hooks, `GEMINI_API_KEY`/Vertex), & `MockAntigravityBackend` |
