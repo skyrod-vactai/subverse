@@ -11830,3 +11830,40 @@ END:VCARD\r\n";
         let (measured_hl, _, _) = measure_stream_for_backup(&store, &step_sid, "data", &schema_hl, 0);
         assert_eq!(measured_hl, 3600);
     }
+
+    #[test]
+    fn test_backup_target_blind_follow_spec_only_tags_true_root_streams() {
+        let root_id = [0x42u8; 32];
+        let root_sid = encode_b64(&root_id);
+        let make_record = |stream_id: &str, pubkey: [u8; 32], encrypted: bool| BackupTargetRecord {
+            stream_id: stream_id.to_string(),
+            pubkey,
+            root_id: Some(root_id),
+            script_hash: Some(root_id),
+            encrypted,
+            tier: "pinned".to_string(),
+            half_life: 0,
+            estimated_bytes: 1024,
+            updated_at_ms: 1,
+        };
+
+        // Case A: true root stream (unencrypted, script_hash == root_id, pubkey == root_id,
+        // stream_id == encode_b64(root_id)) must be tagged [kind "root"].
+        let spec_a = make_record(&root_sid, root_id, false).to_blind_follow_spec();
+        let entries_a = extract_assoc_entries(&spec_a).expect("assoc");
+        assert_eq!(
+            entries_a.get("kind").and_then(item_as_str).as_deref(),
+            Some("root")
+        );
+
+        // Cases B-D: non-root stream_id, encrypted stream, or mismatched pubkey must omit "kind".
+        for record in [
+            make_record("lgiKC-FjqMdjQEj9KgCgS8KRkO1o8acCTYm19wc2ZxE", root_id, false),
+            make_record(&root_sid, root_id, true),
+            make_record(&root_sid, [0x99u8; 32], false),
+        ] {
+            let spec = record.to_blind_follow_spec();
+            let entries = extract_assoc_entries(&spec).expect("assoc");
+            assert!(entries.get("kind").is_none());
+        }
+    }

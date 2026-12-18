@@ -115,7 +115,13 @@ impl BackupTargetRecord {
             (fit!("encrypted"), Item::derive(self.encrypted)),
             (fit!("share"), true.fit()),
         ];
-        if !self.encrypted && self.root_id.is_some() && self.script_hash == self.root_id {
+        let is_root_stream = !self.encrypted
+            && self.root_id.is_some_and(|rid| {
+                self.script_hash == Some(rid)
+                    && self.pubkey == rid
+                    && encode_b64(&rid) == self.stream_id
+            });
+        if is_root_stream {
             pairs.push((fit!("kind"), fit!("root")));
         }
         if let Some(sh) = self.script_hash {
