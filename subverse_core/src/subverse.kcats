@@ -1,5 +1,5 @@
 [[node [[spec [🔳 [association]]]
-        [doc "Returns this SubverseNode's self-describing capability pipe tree (peer, follow, streams, weaves, personas, notify, os)."]]]
+        [doc "Returns this SubverseNode's self-describing capability pipe tree (peer, follow, streams, weaves, personas, notify, gc, backup, os)."]]]
   [ask [[spec [[item pipe] [pipe]]]
         [doc "Sends payload (ToS) to a Subverse node action pipe (NoS) with a fresh reply handoff and returns the reply/promise receiver pipe."]
         [definition [handoff 👥 receiver [sender] 🪄 ⚓

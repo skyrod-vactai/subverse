@@ -22,6 +22,7 @@ mod mesh_watchers;
 mod axioms;
 mod node_actor;
 mod backup;
+mod gc;
 mod schema_modules;
 
 #[allow(unused_imports)]
@@ -37,6 +38,7 @@ use mesh_watchers::*;
 use axioms::*;
 use node_actor::*;
 use backup::*;
+use gc::*;
 use schema_modules::*;
 
 #[cfg(test)]
@@ -687,6 +689,7 @@ struct SessionInner {
     seeded_batteries: Vec<String>,
     backup_acceptances: HashMap<String, BackupAcceptanceRecord>,
     last_emitted_backup_status: HashMap<String, String>,
+    gc_state: GcController,
     auto_seed_batteries: bool,
     history: Vec<HistoryEntry>,
     handles: HashMap<String, Item>,

@@ -1,7 +1,7 @@
 #[allow(unused_imports)]
 use crate::*;
 
-const DEFAULT_HALF_LIFE_SECS: i64 = 31_536_000; // 1 year fallback
+const DEFAULT_HALF_LIFE_SECS: i64 = graph_store::DEFAULT_SCHEMA_HALF_LIFE_SECS; // ~2 months (60d) fallback
 const CORE_HALF_LIFE_SECS: i64 = 788_940_000; // 25 years (matches core schemas)
 const DEFAULT_QUOTA_FREE_PCT: f64 = 5.0;
 const FALLBACK_QUOTA_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB if free-disk probe unavailable

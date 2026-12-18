@@ -580,6 +580,7 @@ impl SubverseNode {
             seeded_batteries,
             backup_acceptances,
             last_emitted_backup_status: HashMap::new(),
+            gc_state: GcController::from_host(&host),
             auto_seed_batteries: mode != InitMode::HeadlessClean,
             history: Vec::new(),
             handles: HashMap::new(),
@@ -742,6 +743,7 @@ impl SubverseNode {
         }
 
         spawn_background_mesh_worker(Arc::downgrade(&node));
+        spawn_periodic_gc_worker(&node);
         node
     }
 

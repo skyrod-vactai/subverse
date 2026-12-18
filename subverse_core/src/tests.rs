@@ -2363,17 +2363,27 @@ END:VCARD\r\n";
         );
         recv_node.set_active_foreground_weave(None);
 
-        // 5. REPL words (`notify-when`, `notify-policy`, `reset-notify`), `min-trust`, and sandbox safety
+        // 5. `node [notify policy|default]` swap semantics (`[]` read, `[[...]]` set returning old, `[🔳]` reset)
         let nw_res = recv_node.eval_kcats(
             "workspace".to_string(),
-            r#"node [notify set] 🔍 ["party" [["pizza" "urgent"] keywords]] ask 📤 •🗑️"#.to_string(),
+            r#"node [notify policy] 🔍 ["party" [[["pizza" "urgent"] keywords]]] ask 📤 •🗑️"#.to_string(),
         );
-        assert!(nw_res.ok, "notify-when failed: {:?}", nw_res.error_message);
+        assert!(nw_res.ok, "notify/policy swap failed: {:?}", nw_res.error_message);
+        // Must have returned the original inherited policy (`[all]`)
+        assert!(recv_node.eval_kcats("workspace".to_string(), "emit".to_string()).ok);
+        let old_pol_tree = recv_node.inspect_slot(0).expect("emitted old policy on ToS");
+        assert!(
+            matches!(
+                &old_pol_tree.nodes[old_pol_tree.root as usize].kind,
+                UiKind::Text { value, .. } if value.contains("all")
+            ),
+            "expected returned previous notify policy to contain 'all'"
+        );
         recv_node.drop_slot(0);
 
         let pol_res = recv_node.eval_kcats(
             "workspace".to_string(),
-            r#"node [notify get] 🔍 "party" ask 📤 •🗑️"#.to_string(),
+            r#"node [notify policy] 🔍 ["party" []] ask 📤 •🗑️"#.to_string(),
         );
         assert!(pol_res.ok);
         assert!(recv_node.eval_kcats("workspace".to_string(), "emit".to_string()).ok);
@@ -11866,4 +11876,158 @@ END:VCARD\r\n";
             let entries = extract_assoc_entries(&spec).expect("assoc");
             assert!(entries.get("kind").is_none());
         }
+    }
+
+    #[test]
+    fn gc_node_pipes_swap_semantics_now_promise_and_periodic_worker() {
+        let node = boot_ide_test_node("gc_pipes_and_periodic");
+
+        // 1. Verify `node [gc threshold]` swap semantics: `[]` reads, `[10]` resets & returns old, `[inc]` increments & returns old
+        let swap_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#"
+            node [gc threshold] 🔍 [] ask 📤 •🗑️
+            node [gc threshold] 🔍 [10] ask 📤 •🗑️
+            node [gc threshold] 🔍 [inc] ask 📤 •🗑️
+            node [gc threshold] 🔍 [7] ask 📤 •🗑️
+            node [gc threshold] 🔍 [] ask 📤 •🗑️
+            [t4 t3 t2 t1 t0] label
+            "#
+            .to_string(),
+        );
+        assert!(swap_res.ok, "threshold swap failed: {:?}", swap_res.error_message);
+        {
+            let g = node.inner.lock().unwrap();
+            let entries = extract_assoc_entries(g.env.stack.front().expect("assoc")).expect("assoc");
+            assert_eq!(entries.get("t0").and_then(mapper::item_as_i64), Some(7));
+            assert_eq!(entries.get("t1").and_then(mapper::item_as_i64), Some(7));
+            assert_eq!(entries.get("t2").and_then(mapper::item_as_i64), Some(10));
+            assert_eq!(entries.get("t3").and_then(mapper::item_as_i64), Some(11));
+            assert_eq!(entries.get("t4").and_then(mapper::item_as_i64), Some(7));
+        }
+        node.drop_slot(0);
+
+        // 2. Verify `node [gc space-pct]` defaults to `🔳` (constant mode) and swaps cleanly
+        let sp_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#"
+            node [gc space-pct] 🔍 [] ask 📤 •🗑️
+            node [gc space-pct] 🔍 [15] ask 📤 •🗑️
+            node [gc space-pct] 🔍 [🔳] ask 📤 •🗑️
+            node [gc space-pct] 🔍 [] ask 📤 •🗑️
+            [s3 s2 s1 s0] label
+            "#
+            .to_string(),
+        );
+        assert!(sp_res.ok, "space-pct swap failed: {:?}", sp_res.error_message);
+        {
+            let g = node.inner.lock().unwrap();
+            let entries = extract_assoc_entries(g.env.stack.front().expect("assoc")).expect("assoc");
+            assert!(matches!(entries.get("s0"), Some(Item::List(l)) if l.is_empty()));
+            assert!(matches!(entries.get("s1"), Some(Item::List(l)) if l.is_empty()));
+            assert_eq!(entries.get("s2").and_then(mapper::item_as_i64), Some(15));
+            assert!(matches!(entries.get("s3"), Some(Item::List(l)) if l.is_empty()));
+        }
+        node.drop_slot(0);
+
+        // 3. Falsy payload to `node [gc now]` is a no-op returning `🔳`
+        let noop_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [gc now] 🔍 🔳 ask 📤 •🗑️"#.to_string(),
+        );
+        assert!(noop_res.ok);
+        {
+            let g = node.inner.lock().unwrap();
+            assert!(matches!(g.env.stack.front(), Some(Item::List(l)) if l.is_empty()));
+        }
+        node.drop_slot(0);
+
+        // 4. Populate old & coupled nodes, then send truthy `✅` to `node [gc now]` and inspect `GcStats`
+        let seed_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#"
+            "GcTestStream" stream stream-info [id] 🔍
+            👥 [[type "EmailMessage"] [id "em_star"] [subject "Keep"] [sent_at "2020-01-01T00:00:00Z"] [is_starred ✅]] graph-node 🗑️
+            👥 [[type "Message"] [id "msg_star_half"] [text "Protected by co_expire"] [timestamp "2020-01-01T00:00:00Z"]] graph-node 🗑️
+            👥 [[source "em_star"] [relation "composed_of"] [target "msg_star_half"]] graph-edge 🗑️
+            👥 [[type "Message"] [id "msg_expired_1"] [text "Old ephemeral"] [timestamp "2020-01-01T00:00:00Z"]] graph-node 🗑️
+            [[type "Message"] [id "msg_fresh_1"] [text "Fresh chat"] [timestamp "2099-01-01T00:00:00Z"]] graph-node 🗑️
+            "#
+            .to_string(),
+        );
+        assert!(seed_res.ok, "seed failed: {:?}", seed_res.error_message);
+
+        let now_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [gc now] 🔍 ✅ ask 📤 •🗑️"#.to_string(),
+        );
+        assert!(now_res.ok, "gc now failed: {:?}", now_res.error_message);
+        {
+            let g = node.inner.lock().unwrap();
+            let stats = extract_assoc_entries(g.env.stack.front().expect("GcStats")).expect("assoc");
+            assert_eq!(stats.get("type").and_then(item_as_str).as_deref(), Some("GcStats"));
+            assert_eq!(stats.get("nodes_expired").and_then(mapper::item_as_i64), Some(1));
+            assert!(stats.get("db_bytes").and_then(mapper::item_as_i64).unwrap_or(0) > 0);
+            assert!(stats.get("free_disk_bytes").and_then(mapper::item_as_i64).unwrap_or(0) > 0);
+        }
+        node.drop_slot(0);
+
+        // Verify `em_star`, `msg_star_half`, and `msg_fresh_1` survived while `msg_expired_1` expired
+        let check_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#"
+            [[m? Message]] [[mid m?.id]] graph-query
+            [[mid] 🔍] 🚜 ▶️ 🔳 sort
+            "#
+            .to_string(),
+        );
+        assert!(check_res.ok, "check_res failed: {:?}", check_res.error_message);
+        {
+            let g = node.inner.lock().unwrap();
+            let Item::List(ids) = g.env.stack.front().expect("list") else {
+                panic!("expected list of Message IDs");
+            };
+            let strs: Vec<String> = ids.iter().filter_map(item_as_str).collect();
+            assert!(strs.contains(&"msg_star_half".to_string()), "got {strs:?}");
+            assert!(strs.contains(&"msg_fresh_1".to_string()), "got {strs:?}");
+            assert!(!strs.contains(&"msg_expired_1".to_string()), "got {strs:?}");
+        }
+        node.drop_slot(0);
+
+        // 5. Verify periodic background GC job runs automatically when `interval` is swapped to `1` second
+        let seed2 = node.eval_kcats(
+            "workspace".to_string(),
+            r#"
+            "GcTestStream" stream stream-info [id] 🔍
+            [[type "Message"] [id "msg_periodic_old"] [text "Sweep me on timer"] [timestamp "2020-01-01T00:00:00Z"]] graph-node 🗑️
+            node [gc interval] 🔍 [1] ask 📤 •🗑️ 🗑️
+            "#
+            .to_string(),
+        );
+        assert!(seed2.ok, "periodic seed failed: {:?}", seed2.error_message);
+
+        let mut swept = false;
+        for _ in 0..25 {
+            std::thread::sleep(Duration::from_millis(120));
+            let q = node.eval_kcats(
+                "workspace".to_string(),
+                r#"[[m? Message [[id "msg_periodic_old"]]]] [[mid m?.id]] graph-query 📏"#.to_string(),
+            );
+            assert!(q.ok);
+            let cnt = node
+                .inner
+                .lock()
+                .unwrap()
+                .env
+                .stack
+                .front()
+                .and_then(mapper::item_as_i64)
+                .unwrap_or(1);
+            node.drop_slot(0);
+            if cnt == 0 {
+                swept = true;
+                break;
+            }
+        }
+        assert!(swept, "periodic background GC job did not sweep expired node within 3s");
     }

@@ -359,21 +359,33 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
         ("trust-scope", personas_trust_scope.clone()),
     ]);
 
-    // --- notify ---
-    let notify_get = spawn_single_pipe(&weak, &mut aborts, "notify/get", handle_notify_get);
-    let notify_set = spawn_single_pipe(&weak, &mut aborts, "notify/set", handle_notify_set);
-    let notify_reset = spawn_single_pipe(&weak, &mut aborts, "notify/reset", handle_notify_reset);
-    let notify_set_default = spawn_single_pipe(
+    // --- notify (swap-semantic policy & category default pipes) ---
+    let notify_policy =
+        spawn_single_pipe(&weak, &mut aborts, "notify/policy", handle_notify_policy_swap);
+    let notify_default = spawn_single_pipe(
         &weak,
         &mut aborts,
-        "notify/set-default",
-        handle_notify_set_default,
+        "notify/default",
+        handle_notify_default_swap,
     );
     let notify_assoc = assoc_from_pairs(vec![
-        ("get", notify_get),
-        ("set", notify_set),
-        ("reset", notify_reset),
-        ("set-default", notify_set_default),
+        ("policy", notify_policy),
+        ("default", notify_default),
+    ]);
+
+    // --- gc (periodic half-life mark-and-sweep GC + swap-semantic config pipes) ---
+    let gc_now = spawn_single_pipe(&weak, &mut aborts, "gc/now", handle_gc_now);
+    let gc_threshold =
+        spawn_single_pipe(&weak, &mut aborts, "gc/threshold", handle_gc_threshold_swap);
+    let gc_interval =
+        spawn_single_pipe(&weak, &mut aborts, "gc/interval", handle_gc_interval_swap);
+    let gc_space_pct =
+        spawn_single_pipe(&weak, &mut aborts, "gc/space-pct", handle_gc_space_pct_swap);
+    let gc_assoc = assoc_from_pairs(vec![
+        ("now", gc_now),
+        ("threshold", gc_threshold),
+        ("interval", gc_interval),
+        ("space-pct", gc_space_pct),
     ]);
 
     // --- os ---
@@ -404,6 +416,7 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
         ("weaves", weaves_assoc),
         ("personas", personas_assoc),
         ("notify", notify_assoc),
+        ("gc", gc_assoc),
         ("os", os_assoc),
         ("backup", backup_assoc),
     ]);
@@ -1827,63 +1840,139 @@ async fn handle_personas_trust_scope(node: Arc<SubverseNode>, _arg: Item) -> Res
 }
 
 // ---------------------------------------------------------------------------
-// Notify handlers
+// Notify handlers (swap semantics: `[target [prog]]` runs `prog` on `[old_val]`
+// and returns a copy of `old_val`; `[]` reads, `[🔳]` resets to inherited/factory default)
 // ---------------------------------------------------------------------------
 
-async fn handle_notify_get(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
-    let wid_q = item_as_str(&raw_wid)
-        .ok_or_else(|| "notify/get requires a weave_id or title string.".to_string())?;
-    let guard = node.inner.lock().unwrap();
-    let wid = lookup_weave_id_flexible(&guard.weaves, &wid_q)
-        .ok_or_else(|| format!("Unknown weave: \"{wid_q}\""))?;
-    let w = guard
-        .weaves
-        .get(&wid)
-        .ok_or_else(|| format!("Unknown weave: \"{wid_q}\""))?;
-    let pred_src = w
-        .explicit_notify_policy
-        .clone()
-        .or_else(|| guard.category_defaults.get(&w.category).cloned())
-        .unwrap_or_else(|| default_predicate_for_category(w.category).to_string());
-    let parsed = serialize::parse(pred_src)
+fn extract_swap_target_and_prog(
+    arg: Item,
+    op: &str,
+    target_keys: &[&str],
+) -> Result<(String, Item), String> {
+    if let Some(s) = item_as_str(&arg) {
+        return Ok((s, List::new().fit()));
+    }
+    if let Some(entries) = extract_assoc_entries(&arg) {
+        let tgt = target_keys
+            .iter()
+            .find_map(|k| entries.get(*k).and_then(item_as_str))
+            .ok_or_else(|| format!("{op} assoc requires [{} ...]", target_keys[0]))?;
+        let prog = entries
+            .get("program")
+            .or_else(|| entries.get("swap"))
+            .or_else(|| entries.get("predicate"))
+            .cloned()
+            .unwrap_or_else(|| List::new().fit());
+        return Ok((tgt, prog));
+    }
+    if let Item::List(l) = arg {
+        if l.len() == 1 {
+            let tgt = item_as_str(l.index(0))
+                .ok_or_else(|| format!("{op} target must be a string."))?;
+            return Ok((tgt, List::new().fit()));
+        }
+        if l.len() == 2 {
+            let tgt = item_as_str(l.index(0))
+                .ok_or_else(|| format!("{op} target must be a string."))?;
+            return Ok((tgt, l.index(1).clone()));
+        }
+    }
+    Err(format!(
+        "{op} expects [target [prog]] (or bare target string to read)."
+    ))
+}
+
+fn parse_policy_item(pred_src: String) -> Item {
+    serialize::parse(pred_src)
         .ok()
         .and_then(|mut l| l.pop_front())
         .unwrap_or_else(|| {
             let fallback: Vec<Item> = vec![fit!("all")];
             List::derive_iter(fallback).fit()
-        });
-    Ok(parsed)
+        })
 }
 
-async fn handle_notify_set(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
-    let (raw_w, prog) = extract_pair_arg(
-        arg,
-        "notify/set",
-        &["weave", "weave_id"],
-        &["predicate", "program"],
-    )?;
-    let wid_q = item_as_str(&raw_w).ok_or_else(|| "weave-id must be a string.".to_string())?;
-    set_notify_when_async(node, wid_q, prog).await
+async fn handle_notify_policy_swap(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    use kcats::types::container::pipe::materialize::{
+        eval_swap_program, DEFAULT_SNIPPET_MAX_STEPS,
+    };
+
+    let (wid_q, prog) = extract_swap_target_and_prog(arg, "notify/policy", &["weave", "weave_id"])?;
+    let old_policy = {
+        let guard = node.inner.lock().unwrap();
+        let wid = lookup_weave_id_flexible(&guard.weaves, &wid_q)
+            .ok_or_else(|| format!("Unknown weave: \"{wid_q}\""))?;
+        let w = guard
+            .weaves
+            .get(&wid)
+            .ok_or_else(|| format!("Unknown weave: \"{wid_q}\""))?;
+        let pred_src = w
+            .explicit_notify_policy
+            .clone()
+            .or_else(|| guard.category_defaults.get(&w.category).cloned())
+            .unwrap_or_else(|| default_predicate_for_category(w.category).to_string());
+        parse_policy_item(pred_src)
+    };
+
+    if matches!(&prog, Item::List(l) if l.is_empty()) {
+        return Ok(old_policy);
+    }
+
+    let next_policy = eval_swap_program(old_policy.clone(), prog, DEFAULT_SNIPPET_MAX_STEPS)
+        .await
+        .map_err(|e| format!("notify/policy swap failed: {e:?}"))?;
+
+    if matches!(&next_policy, Item::List(l) if l.is_empty()) {
+        let _ = reset_notify_async(node, wid_q).await?;
+    } else {
+        let _ = set_notify_when_async(node, wid_q, next_policy).await?;
+    }
+    Ok(old_policy)
 }
 
-async fn handle_notify_reset(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
-    let wid_q = item_as_str(&raw_wid)
-        .ok_or_else(|| "notify/reset requires a weave_id or title string.".to_string())?;
-    reset_notify_async(node, wid_q).await
-}
+async fn handle_notify_default_swap(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    use kcats::types::container::pipe::materialize::{
+        eval_swap_program, DEFAULT_SNIPPET_MAX_STEPS,
+    };
 
-async fn handle_notify_set_default(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
-    let (raw_c, prog) =
-        extract_pair_arg(arg, "notify/set-default", &["category"], &["predicate", "program"])?;
-    let cat_str = item_as_str(&raw_c).ok_or_else(|| "category must be a string.".to_string())?;
+    let (cat_str, prog) = extract_swap_target_and_prog(arg, "notify/default", &["category"])?;
     let Some(cat) = parse_category_key(&cat_str) else {
         return Err(format!(
             "Unknown category '{cat_str}' (expected dm, group, merchant, agent, custom)."
         ));
     };
-    let pred_src = item_to_predicate_source(&prog);
-    let (canon, _) = parse_notify_predicate_quotation(&pred_src)?;
-    let prefs_bytes = {
+
+    let old_default = {
+        let guard = node.inner.lock().unwrap();
+        let pred_src = guard
+            .category_defaults
+            .get(&cat)
+            .cloned()
+            .unwrap_or_else(|| default_predicate_for_category(cat).to_string());
+        parse_policy_item(pred_src)
+    };
+
+    if matches!(&prog, Item::List(l) if l.is_empty()) {
+        return Ok(old_default);
+    }
+
+    let next_default = eval_swap_program(old_default.clone(), prog, DEFAULT_SNIPPET_MAX_STEPS)
+        .await
+        .map_err(|e| format!("notify/default swap failed: {e:?}"))?;
+
+    let prefs_bytes = if matches!(&next_default, Item::List(l) if l.is_empty()) {
+        let mut guard = node.inner.lock().unwrap();
+        guard.category_defaults.remove(&cat);
+        let cat_defaults = guard.category_defaults.clone();
+        for w in guard.weaves.values_mut() {
+            if w.category == cat {
+                sync_weave_notify_summary(w, &cat_defaults);
+            }
+        }
+        serialize_notify_prefs_bytes(&guard)
+    } else {
+        let pred_src = item_to_predicate_source(&next_default);
+        let (canon, _) = parse_notify_predicate_quotation(&pred_src)?;
         let mut guard = node.inner.lock().unwrap();
         guard.category_defaults.insert(cat, canon);
         let cat_defaults = guard.category_defaults.clone();
@@ -1894,10 +1983,11 @@ async fn handle_notify_set_default(node: Arc<SubverseNode>, arg: Item) -> Result
         }
         serialize_notify_prefs_bytes(&guard)
     };
+
     if let Some(bytes) = prefs_bytes {
         let _ = node.host.secure_set(NOTIFY_PREFS_KEY.to_string(), bytes);
     }
-    Ok(true.fit())
+    Ok(old_default)
 }
 
 // ---------------------------------------------------------------------------

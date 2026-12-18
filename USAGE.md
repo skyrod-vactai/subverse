@@ -674,7 +674,13 @@ All external Subverse runtime state (streams, weaves, personas, contacts/follow,
   - `node [weaves list|new|send|input|task|items|pause|resume|hide|show|delete|room|batteries|enable-battery] 🔍`
   - `node [weaves jobs start|list|stop] 🔍`
   - `node [personas list|current|new|anon|act-as|profile|unmask|introduce|encryption-key|shared-secret|trust-scope] 🔍`
-  - `node [notify get|set|reset|set-default] 🔍`
+  - `node [notify policy|default] 🔍` — swap-semantic notification predicate pipes (`["party" []]` reads, `["party" [[["pizza"] keywords]]]` updates & returns previous policy, `["party" [🔳]]` resets to inherited/factory default)
+  - `node [gc now|threshold|interval|space-pct] 🔍` — periodic half-life mark-and-sweep GC:
+    - `node [gc now] 🔍 ✅ ask 📤 •🗑️`: triggers an immediate sweep for any truthy payload and returns a `GcStats` association (`nodes_expired`, `edges_expired`, `view_nodes_deleted`, `threshold`, `effective_threshold`, `db_bytes`, `free_disk_bytes`, `total_disk_bytes`, `details`; supports `[dry_run ✅]`); falsy `🔳` is a no-op returning `🔳`.
+    - `node [gc threshold] 🔍`: swap pipe on base half-life multiplier (default `7`; send `[]` to inspect, `[10]` to set to `10`, `[inc]` to increment — always returns a copy of the previous value).
+    - `node [gc interval] 🔍`: swap pipe on periodic background GC interval in seconds (default `3600`; `[0]` or `[🔳]` pauses background sweeps).
+    - `node [gc space-pct] 🔍`: swap pipe on optional target disk-space budget percentage (`🔳` default = constant threshold; setting e.g. `[5]` smoothly lowers `effective_threshold` toward `1.0` as `db_bytes` approaches 5% of volume capacity).
+  - `node [backup offer|accept|status|health|sync] 🔍`
   - `node [os open] 🔍` *(TODO: migrate OS/platform pipes such as external file open and power/battery status into base `kcats`)*
 - **`ask`** `( pipe payload -- reply-pipe )`: pure `kcats` helper that sends `[[arg payload] [reply tx]]` into `pipe` and returns the `rx` promise/stream pipe.
   - Single-value actions send 1 item then close (`📤 •🗑️`).

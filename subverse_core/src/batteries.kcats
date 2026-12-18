@@ -176,7 +176,7 @@
              [sandbox-dict
               [dictionary [words]
                [[aead-open aead-seal animate attend blob-file blob-get blob-info blob-put
-                 blob-share blob-slice blob-sync cache cursor-get cursor-set cypher
+                 blob-share blob-slice blob-sync cache cursor cypher
                  cypher-write decache default-peer dht-get dht-put file-in file-out
                  graph-activate graph-edge graph-frontier graph-fts graph-node
                  graph-query graph-stream graph-tombstone graph-view-apply

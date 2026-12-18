@@ -2256,10 +2256,10 @@ impl SubverseNode {
                         guard
                             .persisted_weave_policies
                             .insert(weave_id.clone(), canon.clone());
-                        format!("\"{weave_id}\" {canon} notify-when")
+                        format!("node [notify policy] 🔍 [\"{weave_id}\" [{canon}]] ask 📤 •🗑️")
                     } else {
                         guard.persisted_weave_policies.remove(&weave_id);
-                        format!("\"{weave_id}\" reset-notify")
+                        format!("node [notify policy] 🔍 [\"{weave_id}\" [🔳]] ask 📤 •🗑️")
                     };
                     guard.history.push(HistoryEntry {
                         action_label: if parsed_opt.is_some() {
