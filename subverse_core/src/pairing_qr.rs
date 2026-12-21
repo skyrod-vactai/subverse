@@ -16,6 +16,20 @@ pub(crate) struct PairGrantPersonaMeta {
     pub(crate) avatar_glyph: String,
     pub(crate) root_address: String,
     pub(crate) root_published: bool,
+    #[serde(default)]
+    pub(crate) root_pk: [u8; 32],
+    #[serde(default)]
+    pub(crate) grant_edn: String,
+    #[serde(default)]
+    pub(crate) persona_dh_sk: [u8; 32],
+    #[serde(default)]
+    pub(crate) persona_dh_pk: [u8; 32],
+    #[serde(default)]
+    pub(crate) persona_group_secret: [u8; 32],
+    #[serde(default)]
+    pub(crate) persona_slot_key: [u8; 32],
+    #[serde(default)]
+    pub(crate) cold_recovery_box: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -23,7 +37,22 @@ pub(crate) struct PairGrantPayload {
     pub(crate) grant_edn: String,
     pub(crate) root_pk: [u8; 32],
     pub(crate) vault_master_secret: [u8; 32],
-    pub(crate) persona_drawer_secret: [u8; 32],
+    #[serde(default)]
+    pub(crate) cold_recovery_dh_pk: [u8; 32],
+    #[serde(default)]
+    pub(crate) slot_token_key: [u8; 32],
+    #[serde(default)]
+    pub(crate) assigned_device_slot: String,
+    #[serde(default)]
+    pub(crate) assigned_slot_path: Vec<u32>,
+    #[serde(default)]
+    pub(crate) vault_epoch: u32,
+    #[serde(default)]
+    pub(crate) historical_vault_secrets: Vec<(u32, [u8; 32])>,
+    #[serde(default)]
+    pub(crate) persona0_group_secret: [u8; 32],
+    #[serde(default)]
+    pub(crate) persona0_slot_key: [u8; 32],
     pub(crate) persona_dh_sk: [u8; 32],
     pub(crate) persona_dh_pk: [u8; 32],
     pub(crate) known_device_slots: Vec<String>,
@@ -214,7 +243,7 @@ pub(crate) fn spawn_pair_new_device_watcher(
                     let Some(nl) = weak_node.upgrade() else {
                         return;
                     };
-                    let (ephem_sk, new_wpk, new_wsk, new_slot) = {
+                    let (ephem_sk, new_wpk, new_wsk, new_wdh_sk_opt, new_wdh_pk_opt, new_slot) = {
                         let g = nl.inner.lock().unwrap();
                         if g.pair_session.session_id != session_id {
                             return;
@@ -227,7 +256,14 @@ pub(crate) fn spawn_pair_new_device_watcher(
                         ) else {
                             return;
                         };
-                        (esk, wpk, wsk, slot)
+                        (
+                            esk,
+                            wpk,
+                            wsk,
+                            g.pair_session.new_working_dh_sk,
+                            g.pair_session.new_working_dh_pk,
+                            slot,
+                        )
                     };
                     let Ok(pt) = intro::open_qr_envelope(
                         &ephem_sk,
@@ -268,14 +304,23 @@ pub(crate) fn spawn_pair_new_device_watcher(
                         }
                     }
 
-                    let (_w_sk_unused, w_dh_seed) = seed::derive_device_working_seeds(
-                        &payload.persona_drawer_secret,
-                        &new_slot,
-                    );
-                    let (working_dh_sk, working_dh_pk) = dh_keypair_from_seed(&*w_dh_seed);
+                    let (working_dh_sk, working_dh_pk) = match (new_wdh_sk_opt, new_wdh_pk_opt) {
+                        (Some(sk), Some(pk)) if pk != [0u8; 32] => (sk, pk),
+                        _ => {
+                            let Ok(rng_seed) = seed::os_csprng_32() else {
+                                return;
+                            };
+                            dh_keypair_from_seed(&*rng_seed)
+                        }
+                    };
+                    let assigned_slot = if !payload.assigned_device_slot.trim().is_empty() {
+                        payload.assigned_device_slot.trim().to_ascii_lowercase()
+                    } else {
+                        new_slot
+                    };
                     let mut known_slots = payload.known_device_slots.clone();
-                    if !known_slots.contains(&new_slot) {
-                        known_slots.push(new_slot.clone());
+                    if !known_slots.contains(&assigned_slot) {
+                        known_slots.push(assigned_slot.clone());
                     }
 
                     let anchor_meta = payload.personas.iter().find(|p| p.index == 0);
@@ -299,28 +344,60 @@ pub(crate) fn spawn_pair_new_device_watcher(
                         working_dh_pk,
                         persona_dh_sk: payload.persona_dh_sk,
                         persona_dh_pk: payload.persona_dh_pk,
+                        persona_group_secret: payload.persona0_group_secret,
+                        persona_slot_key: payload.persona0_slot_key,
+                        cold_recovery_box: Vec::new(),
                         hop_depth,
                         child_hash,
                     }];
                     for pm in &payload.personas {
-                        if pm.index == 0 || pm.cold_derived {
+                        if pm.index == 0 || pm.grant_edn.is_empty() {
                             continue;
                         }
-                        if let Ok(mut rec) = mint_drawer_persona_record(
-                            &payload.persona_drawer_secret,
-                            &new_slot,
-                            pm.index,
-                            pm.is_anonymous,
-                            pm.label.clone(),
-                            pm.avatar_glyph.clone(),
-                        ) {
-                            if rec.root_address == pm.root_address {
-                                rec.root_published = pm.root_published;
-                                paired_personas.push(rec);
+                        if pm.grant_edn.contains("secret") {
+                            continue;
+                        }
+                        if let Ok((p_bundle, _p_lock, _p_signer, p_rid, p_ch, p_hop)) =
+                            complete_kcats_chain_grant(&pm.grant_edn, &new_wpk, &new_wsk)
+                        {
+                            let p_addr = encode_b64(&p_rid);
+                            if p_addr == pm.root_address {
+                                paired_personas.push(seed::PersistedPersonaRecord {
+                                    index: pm.index,
+                                    is_anonymous: pm.is_anonymous,
+                                    cold_derived: pm.cold_derived,
+                                    label: pm.label.clone(),
+                                    avatar_glyph: pm.avatar_glyph.clone(),
+                                    root_published: pm.root_published,
+                                    root_address: p_addr,
+                                    root_id_bytes: p_rid,
+                                    root_pk: pm.root_pk,
+                                    deleg_bundle_edn: p_bundle,
+                                    working_sk: new_wsk,
+                                    working_pk: new_wpk,
+                                    working_dh_sk,
+                                    working_dh_pk,
+                                    persona_dh_sk: pm.persona_dh_sk,
+                                    persona_dh_pk: pm.persona_dh_pk,
+                                    persona_group_secret: pm.persona_group_secret,
+                                    persona_slot_key: pm.persona_slot_key,
+                                    cold_recovery_box: pm.cold_recovery_box.clone(),
+                                    hop_depth: p_hop,
+                                    child_hash: p_ch,
+                                });
                             }
                         }
                     }
 
+                    let slot_token_key = if payload.slot_token_key != [0u8; 32] {
+                        payload.slot_token_key
+                    } else {
+                        hkdf_derive_32(
+                            &payload.vault_master_secret,
+                            b"subverse-slot-token-v1",
+                            b"base",
+                        )
+                    };
                     let mut drawer = seed::PersistedDrawerStateV1 {
                         root_address: root_address.clone(),
                         root_id_bytes,
@@ -331,8 +408,13 @@ pub(crate) fn spawn_pair_new_device_watcher(
                         working_dh_sk,
                         working_dh_pk,
                         vault_master_secret: payload.vault_master_secret,
-                        persona_drawer_secret: payload.persona_drawer_secret,
-                        device_slot_hex: new_slot.clone(),
+                        cold_recovery_dh_pk: payload.cold_recovery_dh_pk,
+                        slot_token_key,
+                        slot_path: payload.assigned_slot_path.clone(),
+                        pair_child_counter: 0,
+                        vault_epoch: payload.vault_epoch,
+                        historical_vault_secrets: payload.historical_vault_secrets.clone(),
+                        device_slot_hex: assigned_slot,
                         profile_completed: true,
                         hop_depth,
                         persona_dh_sk: payload.persona_dh_sk,

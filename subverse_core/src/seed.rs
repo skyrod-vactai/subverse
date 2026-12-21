@@ -1,7 +1,7 @@
 //! Multi-source fail-closed entropy mixer, BIP-39 12-word mnemonic engine,
 //! and Drawer-Split key hierarchy (`master_seed` & `root_sk` wiped post-delegation).
 
-use graph_store::hkdf_derive_32;
+use graph_store::{aead_open, aead_seal, dh_keypair_from_seed, dh_shared_secret, hkdf_derive_32};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha512};
@@ -332,12 +332,16 @@ pub fn master_seed_from_bip39(bip39_seed: &[u8; 64]) -> Zeroizing<[u8; 32]> {
     ))
 }
 
-/// Derives the cold primary root Ed25519 signing seed (`persona/0`), `vault_master_secret`,
-/// and `persona_drawer_secret` from `master_seed`.
+/// Derives the cold primary root Ed25519 signing seed (`persona/0`), epoch-0 `vault_master_secret`,
+/// `slot_token_key`, `cold_recovery_dh_seed`, and `persona/0` auxiliary secrets from `master_seed`.
 pub struct EphemeralMasterSecrets {
     pub root_sk_seed: Zeroizing<[u8; 32]>,
     pub vault_master_secret: Zeroizing<[u8; 32]>,
-    pub persona_drawer_secret: Zeroizing<[u8; 32]>,
+    pub slot_token_key: Zeroizing<[u8; 32]>,
+    pub cold_recovery_dh_seed: Zeroizing<[u8; 32]>,
+    pub persona0_dh_seed: Zeroizing<[u8; 32]>,
+    pub persona0_group_secret: Zeroizing<[u8; 32]>,
+    pub persona0_slot_key: Zeroizing<[u8; 32]>,
 }
 
 pub fn derive_master_hierarchy(master_seed: &[u8; 32]) -> EphemeralMasterSecrets {
@@ -351,42 +355,40 @@ pub fn derive_master_hierarchy(master_seed: &[u8; 32]) -> EphemeralMasterSecrets
         b"subverse-vault-v1",
         b"master",
     ));
-    let persona_drawer_secret = Zeroizing::new(hkdf_derive_32(
+    let slot_token_key = Zeroizing::new(hkdf_derive_32(
+        &*vault_master_secret,
+        b"subverse-slot-token-v1",
+        b"base",
+    ));
+    let cold_recovery_dh_seed = Zeroizing::new(hkdf_derive_32(
         master_seed,
-        b"subverse-drawer-v1",
-        b"personas",
+        b"subverse-cold-recovery-x25519-v1",
+        b"root",
+    ));
+    let persona0_dh_seed = Zeroizing::new(hkdf_derive_32(
+        master_seed,
+        b"subverse-persona0-dh-v2",
+        b"dh",
+    ));
+    let persona0_group_secret = Zeroizing::new(hkdf_derive_32(
+        master_seed,
+        b"subverse-persona0-group-v2",
+        b"group",
+    ));
+    let persona0_slot_key = Zeroizing::new(hkdf_derive_32(
+        master_seed,
+        b"subverse-persona0-slot-v2",
+        b"slot",
     ));
     EphemeralMasterSecrets {
         root_sk_seed,
         vault_master_secret,
-        persona_drawer_secret,
+        slot_token_key,
+        cold_recovery_dh_seed,
+        persona0_dh_seed,
+        persona0_group_secret,
+        persona0_slot_key,
     }
-}
-
-/// Derives per-device hot working signing & X25519 encryption seeds from `persona_drawer_secret`
-/// and `device_slot_hex` (without needing `master_seed` or `root_sk`!).
-pub fn derive_device_working_seeds(
-    persona_drawer_secret: &[u8; 32],
-    device_slot_hex: &str,
-) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
-    let info = format!("persona/0/device/{device_slot_hex}");
-    let working_sk_seed = Zeroizing::new(hkdf_derive_32(
-        persona_drawer_secret,
-        b"subverse-working-ed25519-v1",
-        info.as_bytes(),
-    ));
-    let working_dh_seed = Zeroizing::new(hkdf_derive_32(
-        persona_drawer_secret,
-        b"subverse-working-x25519-v1",
-        info.as_bytes(),
-    ));
-    (working_sk_seed, working_dh_seed)
-}
-
-/// Derives the shared persona-level X25519 encryption seed from `persona_drawer_secret`
-/// so all paired devices of a persona can read the single inbound DM stream per counterparty.
-pub fn derive_persona_dh_seed(persona_drawer_secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
-    derive_persona_dh_seed_for_index(persona_drawer_secret, 0)
 }
 
 /// Derives the cold root Ed25519 signing seed for persona `index` from `master_seed`
@@ -403,59 +405,73 @@ pub fn derive_cold_persona_root_seed(
     ))
 }
 
-/// Derives an on-device drawer persona root Ed25519 signing seed (`index >= 1`) from
-/// `persona_drawer_secret`, enabling unlimited named & anonymous breadth without touching `master_seed`.
-pub fn derive_drawer_persona_root_seed(
-    persona_drawer_secret: &[u8; 32],
+/// Derives `(dh_seed, group_secret, slot_key)` for a `cold_derived` persona from `master_seed`.
+pub fn derive_cold_persona_aux_secrets(
+    master_seed: &[u8; 32],
     index: u32,
-) -> Zeroizing<[u8; 32]> {
+) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+    if index == 0 {
+        let h = derive_master_hierarchy(master_seed);
+        return (h.persona0_dh_seed, h.persona0_group_secret, h.persona0_slot_key);
+    }
     let info = format!("persona/{index}");
-    Zeroizing::new(hkdf_derive_32(
-        persona_drawer_secret,
-        b"subverse-persona-root-ed25519-v2",
-        info.as_bytes(),
-    ))
-}
-
-/// Derives per-device hot working signing & X25519 encryption seeds for persona `index`
-/// (`index == 0` matches [`derive_device_working_seeds`]).
-pub fn derive_persona_working_seeds_for_index(
-    persona_drawer_secret: &[u8; 32],
-    index: u32,
-    persona_slot_hex: &str,
-) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
-    let info = format!("persona/{index}/device/{persona_slot_hex}");
-    let working_sk_seed = Zeroizing::new(hkdf_derive_32(
-        persona_drawer_secret,
-        b"subverse-working-ed25519-v1",
+    let dh_seed = Zeroizing::new(hkdf_derive_32(
+        master_seed,
+        b"subverse-cold-persona-dh-v2",
         info.as_bytes(),
     ));
-    let working_dh_seed = Zeroizing::new(hkdf_derive_32(
-        persona_drawer_secret,
-        b"subverse-working-x25519-v1",
+    let group_secret = Zeroizing::new(hkdf_derive_32(
+        master_seed,
+        b"subverse-cold-persona-group-v2",
         info.as_bytes(),
     ));
-    (working_sk_seed, working_dh_seed)
-}
-
-/// Derives the shared persona-level X25519 encryption seed for persona `index`
-/// (`index == 0` matches [`derive_persona_dh_seed`]).
-pub fn derive_persona_dh_seed_for_index(
-    persona_drawer_secret: &[u8; 32],
-    index: u32,
-) -> Zeroizing<[u8; 32]> {
-    let info = format!("persona/{index}");
-    Zeroizing::new(hkdf_derive_32(
-        persona_drawer_secret,
-        b"subverse-persona-dh-v1",
+    let slot_key = Zeroizing::new(hkdf_derive_32(
+        master_seed,
+        b"subverse-cold-persona-slot-v2",
         info.as_bytes(),
-    ))
+    ));
+    (dh_seed, group_secret, slot_key)
 }
 
-/// Derives an unlinkable per-persona device slot from `base_device_slot_hex`.
+/// Formats a deterministic BIP-32-style device slot tree path (e.g. `&[0, 1]` -> `"0/1"`).
+pub fn format_slot_path(path: &[u32]) -> String {
+    if path.is_empty() {
+        return "0".to_string();
+    }
+    path.iter()
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Parses a `"0/1"` device slot tree path (non-empty, max depth 8).
+pub fn parse_slot_path(s: &str) -> Option<Vec<u32>> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.is_empty() || parts.len() > 8 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        out.push(part.parse::<u32>().ok()?);
+    }
+    Some(out)
+}
+
+/// Derives a deterministic 16-hex-char device slot ID for a slot-tree path using `slot_token_key`.
+pub fn derive_slot_hex_for_path(slot_token_key: &[u8; 32], path: &[u32]) -> String {
+    let canonical = format_slot_path(if path.is_empty() { &[0] } else { path });
+    let digest = hkdf_derive_32(slot_token_key, b"subverse-base-slot-v2", canonical.as_bytes());
+    hex::encode(&digest[..8])
+}
+
+/// Derives an unlinkable per-persona device slot from `base_device_slot_hex` using a persona-scoped key.
 /// Index `0` keeps `base_device_slot_hex` verbatim for compatibility with `persona/0` recovery.
-pub fn derive_persona_device_slot(
-    persona_drawer_secret: &[u8; 32],
+pub fn derive_persona_device_slot_with_key(
+    persona_slot_key: &[u8; 32],
     base_device_slot_hex: &str,
     index: u32,
 ) -> String {
@@ -464,18 +480,59 @@ pub fn derive_persona_device_slot(
     }
     let info = format!("persona/{index}/slot/{base_device_slot_hex}");
     let digest = hkdf_derive_32(
-        persona_drawer_secret,
-        b"subverse-persona-slot-v1",
+        persona_slot_key,
+        b"subverse-persona-slot-v2",
         info.as_bytes(),
     );
     hex::encode(&digest[..8])
+}
+
+/// Anonymous-sender X25519 ECIES sealed box returning `[ephem_pk (32B) || ciphertext]`.
+pub fn seal_for_x25519_pubkey(
+    recipient_dh_pk: &[u8; 32],
+    context: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, String> {
+    if *recipient_dh_pk == [0u8; 32] {
+        return Err("cannot seal ECIES box to empty X25519 pubkey".to_string());
+    }
+    let ephem_seed = os_csprng_32()?;
+    let (raw_esk, ephem_pk) = dh_keypair_from_seed(&*ephem_seed);
+    let ephem_sk = Zeroizing::new(raw_esk);
+    let shared = Zeroizing::new(dh_shared_secret(&*ephem_sk, recipient_dh_pk));
+    let aead_key = Zeroizing::new(hkdf_derive_32(&*shared, b"subverse-ecies-box-v1", context));
+    let ct = aead_seal(&*aead_key, context, &ephem_pk, plaintext)
+        .map_err(|e| format!("ecies seal failed: {e}"))?;
+    let mut out = Vec::with_capacity(32 + ct.len());
+    out.extend_from_slice(&ephem_pk);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Opens an anonymous-sender X25519 ECIES sealed box produced by [`seal_for_x25519_pubkey`].
+pub fn open_with_x25519_secret(
+    recipient_dh_sk: &[u8; 32],
+    context: &[u8],
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    if sealed.len() < 32 + 16 {
+        return Err("ecies box truncated".to_string());
+    }
+    let (ephem_slice, ct) = sealed.split_at(32);
+    let mut ephem_pk = [0u8; 32];
+    ephem_pk.copy_from_slice(ephem_slice);
+    let shared = Zeroizing::new(dh_shared_secret(recipient_dh_sk, &ephem_pk));
+    let aead_key = Zeroizing::new(hkdf_derive_32(&*shared, b"subverse-ecies-box-v1", context));
+    aead_open(&*aead_key, context, &ephem_pk, ct)
+        .map(Zeroizing::new)
+        .map_err(|e| format!("ecies open failed: {e}"))
 }
 
 fn default_hop_depth() -> u32 {
     1
 }
 
-/// Per-persona persisted keystore record (hot working keys + 1- or 2-hop delegation bundle).
+/// Per-persona persisted keystore record (non-derivable per-device hot working keys + delegation bundle).
 #[derive(Clone, serde::Serialize, serde::Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct PersistedPersonaRecord {
     pub index: u32,
@@ -496,13 +553,20 @@ pub struct PersistedPersonaRecord {
     pub working_dh_pk: [u8; 32],
     pub persona_dh_sk: [u8; 32],
     pub persona_dh_pk: [u8; 32],
+    #[serde(default)]
+    pub persona_group_secret: [u8; 32],
+    #[serde(default)]
+    pub persona_slot_key: [u8; 32],
+    #[serde(default)]
+    pub cold_recovery_box: Vec<u8>,
     #[serde(default = "default_hop_depth")]
     pub hop_depth: u32,
     #[serde(default)]
     pub child_hash: [u8; 32],
 }
 
-/// On-device persisted keystore record after Drawer-Split wipe (`master_seed` and `root_sk` omitted!).
+/// On-device persisted keystore record after Drawer-Split wipe (`master_seed`, `root_sk`,
+/// and any cross-device working-key derivation secret are omitted).
 #[derive(Clone, serde::Serialize, serde::Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct PersistedDrawerStateV1 {
     pub root_address: String,
@@ -514,7 +578,18 @@ pub struct PersistedDrawerStateV1 {
     pub working_dh_sk: [u8; 32],
     pub working_dh_pk: [u8; 32],
     pub vault_master_secret: [u8; 32],
-    pub persona_drawer_secret: [u8; 32],
+    #[serde(default)]
+    pub cold_recovery_dh_pk: [u8; 32],
+    #[serde(default)]
+    pub slot_token_key: [u8; 32],
+    #[serde(default)]
+    pub slot_path: Vec<u32>,
+    #[serde(default)]
+    pub pair_child_counter: u32,
+    #[serde(default)]
+    pub vault_epoch: u32,
+    #[serde(default)]
+    pub historical_vault_secrets: Vec<(u32, [u8; 32])>,
     pub device_slot_hex: String,
     pub profile_completed: bool,
     #[serde(default = "default_hop_depth")]
@@ -539,6 +614,10 @@ impl PersistedDrawerStateV1 {
     /// Returns all persisted personas cleanly, synthesizing index `0` from top-level fields
     /// if `personas` was omitted in a legacy `drawer_bundle_v1` record.
     pub fn normalized_personas(&self) -> Vec<PersistedPersonaRecord> {
+        let fallback_group =
+            hkdf_derive_32(&self.vault_master_secret, b"subverse-legacy-p0-fallback-v1", b"group");
+        let fallback_slot =
+            hkdf_derive_32(&self.vault_master_secret, b"subverse-legacy-p0-fallback-v1", b"slot");
         if !self.personas.is_empty() {
             let mut list = self.personas.clone();
             if !self.deleg_bundle_edn.is_empty() {
@@ -553,6 +632,12 @@ impl PersistedDrawerStateV1 {
                     if self.working_dh_pk != [0u8; 32] {
                         p0.working_dh_sk = self.working_dh_sk;
                         p0.working_dh_pk = self.working_dh_pk;
+                    }
+                    if p0.persona_group_secret == [0u8; 32] {
+                        p0.persona_group_secret = fallback_group;
+                    }
+                    if p0.persona_slot_key == [0u8; 32] {
+                        p0.persona_slot_key = fallback_slot;
                     }
                 }
             }
@@ -575,6 +660,9 @@ impl PersistedDrawerStateV1 {
             working_dh_pk: self.working_dh_pk,
             persona_dh_sk: self.persona_dh_sk,
             persona_dh_pk: self.persona_dh_pk,
+            persona_group_secret: fallback_group,
+            persona_slot_key: fallback_slot,
+            cold_recovery_box: Vec::new(),
             hop_depth: if self.hop_depth > 0 { self.hop_depth } else { 1 },
             child_hash: self.child_hash,
         }]
@@ -711,5 +799,42 @@ mod tests {
         let words = entropy_to_mnemonic_12(&ent1);
         assert_eq!(words.len(), 12);
         validate_and_decode_mnemonic_12(&words.join(" ")).unwrap();
+    }
+
+    #[test]
+    fn ecies_box_and_slot_path_derivation_behave_securely() {
+        let (sk_a, pk_a) = dh_keypair_from_seed(&[0x11u8; 32]);
+        let (sk_b, _pk_b) = dh_keypair_from_seed(&[0x22u8; 32]);
+        let ctx = b"subverse-test-ecies-v1";
+        let pt = b"secret-persona-seed-bytes";
+
+        let sealed = seal_for_x25519_pubkey(&pk_a, ctx, pt).expect("seal");
+        let opened = open_with_x25519_secret(&sk_a, ctx, &sealed).expect("open");
+        assert_eq!(&opened[..], pt);
+
+        assert!(open_with_x25519_secret(&sk_b, ctx, &sealed).is_err());
+        assert!(open_with_x25519_secret(&sk_a, b"wrong-ctx", &sealed).is_err());
+
+        let mut tampered = sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(open_with_x25519_secret(&sk_a, ctx, &tampered).is_err());
+
+        assert!(seal_for_x25519_pubkey(&[0u8; 32], ctx, pt).is_err());
+
+        let token_key = [0x33u8; 32];
+        let s0 = derive_slot_hex_for_path(&token_key, &[0]);
+        let s00 = derive_slot_hex_for_path(&token_key, &[0, 0]);
+        let s1 = derive_slot_hex_for_path(&token_key, &[1]);
+        assert_eq!(s0.len(), 16);
+        assert_eq!(s0, derive_slot_hex_for_path(&token_key, &parse_slot_path("0").unwrap()));
+        assert_eq!(s00, derive_slot_hex_for_path(&token_key, &parse_slot_path("0/0").unwrap()));
+        assert_eq!(s1, derive_slot_hex_for_path(&token_key, &parse_slot_path("1").unwrap()));
+        assert_ne!(s0, s00);
+        assert_ne!(s0, s1);
+        assert_ne!(s00, s1);
+        assert_eq!(format_slot_path(&[0, 1]), "0/1");
+        assert!(parse_slot_path("").is_none());
+        assert!(parse_slot_path("0/a").is_none());
     }
 }

@@ -521,12 +521,48 @@ pub(crate) async fn refresh_backup_manifest_async(
             }
         };
 
-        // Core bootstrap & role streams across all personas
+        // Core bootstrap, historical Vault epochs, role streams, and ProfileSlotBeacons across all personas
         push(ak.root_address.clone(), "core");
         push(ak.vault_cap.stream_id.clone(), "core");
+        for (ep, ep_sec) in ak.all_vault_epoch_secrets() {
+            let vcap = ak.derive_vault_read_cap_for_slot_at_epoch(
+                &ak.base_device_slot_hex,
+                ep,
+                &ep_sec,
+            );
+            push(vcap.stream_id, "core");
+            for role in DEFAULT_ROLES {
+                if role != "backup_manifest" {
+                    let rcap = ak.derive_role_read_cap_for_slot_at_epoch(
+                        role,
+                        &ak.base_device_slot_hex,
+                        ep,
+                        &ep_sec,
+                    );
+                    push(rcap.stream_id, "core");
+                }
+            }
+        }
+        for k in 0..4u32 {
+            push(derive_profile_beacon_stream_id(&ak.root_id_bytes, k), "core");
+        }
         for (p_root, pkeys) in &g.personas_keys {
             if !pkeys.is_anonymous && (pkeys.persona_index == 0 || pkeys.root_published) {
                 push(p_root.clone(), "core");
+                for k in 0..4u32 {
+                    push(derive_profile_beacon_stream_id(&pkeys.root_id_bytes, k), "core");
+                }
+            }
+            for (ep, ep_sec) in pkeys.all_vault_epoch_secrets() {
+                for role in ["contacts", "media"] {
+                    let rcap = pkeys.derive_role_read_cap_for_slot_at_epoch(
+                        role,
+                        &pkeys.device_slot_hex,
+                        ep,
+                        &ep_sec,
+                    );
+                    push(rcap.stream_id, "core");
+                }
             }
             if let Some(rmap) = g.persona_role_caps.get(p_root) {
                 for (role, cap) in rmap {

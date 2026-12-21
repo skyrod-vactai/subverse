@@ -437,6 +437,9 @@ struct VaultDeviceRecord {
     device_name: String,
     hop_depth: u32,
     updated_at_ms: i64,
+    slot_path: Vec<u32>,
+    working_pk: Option<[u8; 32]>,
+    working_dh_pk: Option<[u8; 32]>,
 }
 
 fn slugify_weave_id(title: &str) -> String {
@@ -602,6 +605,8 @@ struct ActivePairSession {
     ephemeral_dh_sk: Option<[u8; 32]>,
     new_working_sk: Option<[u8; 32]>,
     new_working_pk: Option<[u8; 32]>,
+    new_working_dh_sk: Option<[u8; 32]>,
+    new_working_dh_pk: Option<[u8; 32]>,
     new_device_slot: Option<String>,
     peer_ephemeral_dh_pub: Option<[u8; 32]>,
     watcher_abort: Option<AbortHandle>,
@@ -616,6 +621,8 @@ impl Default for ActivePairSession {
             ephemeral_dh_sk: None,
             new_working_sk: None,
             new_working_pk: None,
+            new_working_dh_sk: None,
+            new_working_dh_pk: None,
             new_device_slot: None,
             peer_ephemeral_dh_pub: None,
             watcher_abort: None,
@@ -637,7 +644,11 @@ impl ActivePairSession {
         if let Some(mut s) = self.new_working_sk.take() {
             s.zeroize();
         }
+        if let Some(mut s) = self.new_working_dh_sk.take() {
+            s.zeroize();
+        }
         self.new_working_pk = None;
+        self.new_working_dh_pk = None;
         self.new_device_slot = None;
         self.peer_ephemeral_dh_pub = None;
     }
@@ -660,6 +671,11 @@ struct SessionInner {
     intro_statuses: HashMap<String, String>,
     watched_public_profiles: HashMap<String, AbortHandle>,
     drawer_state: Option<seed::PersistedDrawerStateV1>,
+    /// Transient in-memory X25519 secret derived from `master_seed` during `restore_from_mnemonic`;
+    /// never persisted to disk, dropped on shutdown, used to open `cold_recovery_box` / `VaultEpochRotation.cold_box`.
+    pending_cold_recovery_dh_sk: Option<Zeroizing<[u8; 32]>>,
+    /// Tracks next unseen DM beacon index per `"sender->recipient"` key.
+    dm_beacon_cursors: HashMap<String, u32>,
     personas_order: Vec<String>,
     personas_keys: HashMap<String, NodeKeys>,
     persona_records: HashMap<String, seed::PersistedPersonaRecord>,

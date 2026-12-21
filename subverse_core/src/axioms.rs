@@ -1246,18 +1246,19 @@ pub(crate) async fn follow_target_async(
             grant_stream_to_persona(&node.db_path, &keys.root_address, &target_root);
         }
 
-        let dht_key = profile_slots_dht_key(&target_root_bytes);
         let mut dht_slots: Vec<String> = Vec::new();
-        for attempt in 0..8 {
-            dht_slots = dht_get_bytes_async(&peer_assoc, &dht_key)
-                .await
-                .and_then(|b| serde_json::from_slice::<DhtSlotListV1>(&b).ok())
-                .map(|p| sanitize_slot_list(p.slots))
-                .unwrap_or_default();
+        for attempt in 0..4 {
+            dht_slots = discover_public_profile_slots_async(
+                &peer_assoc,
+                &node.db_path,
+                &target_root_bytes,
+                600,
+            )
+            .await;
             if !dht_slots.is_empty() {
                 break;
             }
-            if attempt < 7 {
+            if attempt < 3 {
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
         }

@@ -4475,18 +4475,17 @@ END:VCARD\r\n";
             phone2.known_devices(),
             laptop2.known_devices()
         );
-        // Minimal public profile slots: only Phone edited its profile, so Laptop's slot is NOT in subverse-profile-slots-v1
-        let pub_prof_slots = block_on_tokio(dht_get_bytes_async(
+        // Minimal public profile slots: only Phone edited its profile, so Laptop's slot is NOT in ProfileSlotBeacon streams
+        let pub_prof_slots = block_on_tokio(discover_public_profile_slots_async(
             &hub_peer,
-            &profile_slots_dht_key(&p_keys.root_id_bytes),
-        ))
-        .and_then(|b| serde_json::from_slice::<DhtSlotListV1>(&b).ok())
-        .map(|v| v.slots)
-        .unwrap_or_default();
+            &hub_db,
+            &p_keys.root_id_bytes,
+            600,
+        ));
         assert!(pub_prof_slots.contains(&p_keys.device_slot_hex));
         assert!(
             !pub_prof_slots.contains(&l_keys.device_slot_hex),
-            "Device that never edited profile must not leak into subverse-profile-slots-v1: {pub_prof_slots:?}"
+            "Device that never edited profile must not leak into ProfileSlotBeacon streams: {pub_prof_slots:?}"
         );
         for w_item in bob2.weave_items(alice_wid) {
             match &w_item.content.nodes[w_item.content.root as usize].kind {
@@ -5426,6 +5425,307 @@ END:VCARD\r\n";
                 .expect("Laptop must complete 2-hop grant");
         assert_eq!(completed_hop, 2);
         assert_eq!(laptop_root_id, legacy_phone.keys_snapshot().root_id_bytes);
+    }
+
+    #[test]
+    fn isolated_device_keys_vault_epoch_rotation_and_zero_dht_kv_seed_recovery() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_iso_hub_{unique_ns}.db"));
+        let db_phone = std::env::temp_dir().join(format!("subverse_iso_phone_{unique_ns}.db"));
+        let db_laptop = std::env::temp_dir().join(format!("subverse_iso_laptop_{unique_ns}.db"));
+        let db_c = std::env::temp_dir().join(format!("subverse_iso_devc_{unique_ns}.db"));
+
+        let ks_phone = Arc::new(Mutex::new(HashMap::new()));
+        let ks_laptop = Arc::new(Mutex::new(HashMap::new()));
+        let ks_c = Arc::new(Mutex::new(HashMap::new()));
+
+        let (phone, phrase) = provision_via_onboarding(
+            &cache_dir,
+            &schemas_dir,
+            &db_phone,
+            Arc::clone(&ks_phone),
+            "Alice Phone",
+            "Alice Isolated",
+            "Bio",
+        );
+        let alice_root = phone.public_identity().address;
+        let phone_primary_keys = phone.keys_snapshot();
+
+        // Create a named hot persona and an anonymous hot persona BEFORE pairing Laptop
+        let work = phone
+            .create_named_persona("Work".to_string(), Some("💼".to_string()))
+            .expect("create Work persona");
+        let anon = phone
+            .create_anonymous_persona(Some("AnonIso".to_string()))
+            .expect("create anon persona");
+        phone
+            .set_active_persona(alice_root.clone())
+            .expect("switch back to anchor");
+
+        // Confirm neither persisted drawer JSON carries shared persona_drawer_secret
+        let phone_json = String::from_utf8(
+            ks_phone
+                .lock()
+                .unwrap()
+                .get(DRAWER_STATE_KEY)
+                .cloned()
+                .expect("phone drawer state"),
+        )
+        .unwrap();
+        assert!(
+            !phone_json.contains("persona_drawer_secret"),
+            "Phone persisted drawer must not contain persona_drawer_secret"
+        );
+
+        let laptop = SubverseNode::new_unprovisioned(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_laptop.to_string_lossy().to_string(),
+            "Alice Laptop".to_string(),
+            Arc::new(SharedKeystoreHost {
+                store: Arc::clone(&ks_laptop),
+            }),
+        );
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+
+        assert!(phone.connect_relay(hub_addr.clone()).ok);
+        assert!(laptop.connect_relay(hub_addr.clone()).ok);
+
+        let PairDeviceStage::WaitingForExistingDevice { qr_payload, .. } =
+            laptop.start_pair_new_device()
+        else {
+            panic!("expected WaitingForExistingDevice");
+        };
+        assert!(phone.submit_scanned_pair_qr(qr_payload).ok);
+        let mut p_sid = None;
+        for _ in 0..100 {
+            if let PairDeviceStage::Confirming {
+                session_id,
+                is_authorizer: true,
+                ..
+            } = phone.device_pair_status()
+            {
+                p_sid = Some(session_id);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(phone.confirm_device_pairing(p_sid.expect("phone Confirming")).ok);
+
+        let mut laptop_paired = false;
+        for _ in 0..120 {
+            if matches!(
+                laptop.device_pair_status(),
+                PairDeviceStage::Completed { .. }
+            ) {
+                laptop_paired = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(laptop_paired, "Laptop pairing must complete");
+
+        let laptop_keys = laptop.keys_snapshot();
+        assert_ne!(laptop_keys.author_sk, phone_primary_keys.author_sk);
+        assert_ne!(laptop_keys.working_dh_sk, phone_primary_keys.working_dh_sk);
+        let laptop_json = String::from_utf8(
+            ks_laptop
+                .lock()
+                .unwrap()
+                .get(DRAWER_STATE_KEY)
+                .cloned()
+                .expect("laptop drawer state"),
+        )
+        .unwrap();
+        assert!(
+            !laptop_json.contains("persona_drawer_secret"),
+            "Laptop persisted drawer must not contain persona_drawer_secret"
+        );
+        let l_personas = laptop.personas();
+        assert!(
+            l_personas.iter().any(|p| p.root_address == work.root_address),
+            "Laptop must hydrate Work hot persona via 2-hop grant: {l_personas:?}"
+        );
+        assert!(
+            l_personas.iter().any(|p| p.root_address == anon.root_address),
+            "Laptop must hydrate anonymous hot persona via 2-hop grant: {l_personas:?}"
+        );
+
+        // Laptop upgrades to 1-hop and revokes Phone -> must rotate Vault epoch to 1!
+        let phone_ch_b64 = encode_b64(&phone_primary_keys.child_hash);
+        let upg = laptop.upgrade_delegation_with_mnemonic(phrase.clone(), String::new());
+        assert!(upg.ok, "upgrade failed: {:?}", upg.error_message);
+        let rev = laptop.revoke_device_with_mnemonic(
+            phrase.clone(),
+            String::new(),
+            phone_ch_b64,
+            Some("stolen".to_string()),
+        );
+        assert!(rev.ok, "revoke failed: {:?}", rev.error_message);
+        assert_eq!(laptop.keys_snapshot().vault_epoch, 1);
+
+        // Post-revocation writes on Laptop MUST NOT leak to revoked Phone (still at epoch 0)!
+        laptop.set_shipping_address("99 Post-Revocation Vault Secret".to_string());
+        let post_revoke = laptop
+            .create_named_persona("PostRevoke".to_string(), Some("🔒".to_string()))
+            .expect("create PostRevoke persona");
+        laptop
+            .set_active_persona(alice_root.clone())
+            .expect("switch back to anchor");
+
+        block_on_tokio(sync_device_manifest_async(&phone));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            phone.keys_snapshot().vault_epoch,
+            0,
+            "Revoked Phone must NOT be able to decrypt epoch 1 rotation"
+        );
+        assert_ne!(
+            phone.shipping_address(),
+            "99 Post-Revocation Vault Secret",
+            "Revoked Phone must NOT learn post-revocation shipping address"
+        );
+        assert!(
+            !phone
+                .personas()
+                .iter()
+                .any(|p| p.root_address == post_revoke.root_address),
+            "Revoked Phone must NOT learn post-revocation hot persona"
+        );
+
+        // Mirror Laptop's streams blindly onto hub_peer (root, vault ep 0 & 1, role streams ep 0 & 1, ProfileSlotBeacons)
+        let l_keys_after = laptop.keys_snapshot();
+        let sync_blind = |sid: String, pk: [u8; 32], sh: Option<[u8; 32]>, encrypted: bool, min_ts: u64| {
+            let mut pairs = vec![
+                (fit!("id"), sid.fit()),
+                (fit!("pubkey"), pk.to_vec().fit()),
+                (fit!("encrypted"), encrypted.fit()),
+                (fit!("share"), true.fit()),
+                (fit!("min-tree-size"), Item::Int(min_ts.max(1) as i64)),
+                (fit!("timeout-ms"), Item::Int(2000)),
+            ];
+            if let Some(s) = sh {
+                pairs.push((fit!("script-hash"), s.to_vec().fit()));
+                pairs.push((fit!("root-id"), s.to_vec().fit()));
+            }
+            let _ = block_on_tokio(
+                kcats_p2p::stream_sync(hub_peer.clone(), assoc::Association::derive_iter(pairs).fit())
+                    .into_future(),
+            );
+        };
+        let root_ts = stream_tree_size_in_store(&db_laptop, &alice_root);
+        let mut r_pairs = vec![
+            (fit!("id"), alice_root.clone().fit()),
+            (fit!("root-id"), l_keys_after.root_id_bytes.to_vec().fit()),
+            (fit!("script-hash"), l_keys_after.root_id_bytes.to_vec().fit()),
+            (fit!("kind"), fit!("root")),
+            (fit!("encrypted"), false.fit()),
+            (fit!("share"), true.fit()),
+            (fit!("min-tree-size"), Item::Int(root_ts.max(1) as i64)),
+            (fit!("timeout-ms"), Item::Int(2000)),
+        ];
+        let _ = block_on_tokio(
+            kcats_p2p::stream_sync(
+                hub_peer.clone(),
+                assoc::Association::derive_iter(r_pairs.drain(..)).fit(),
+            )
+            .into_future(),
+        );
+        for (ep, ep_sec) in l_keys_after.all_vault_epoch_secrets() {
+            for slot in [&phone_primary_keys.base_device_slot_hex, &l_keys_after.base_device_slot_hex] {
+                let vcap = l_keys_after.derive_vault_read_cap_for_slot_at_epoch(slot, ep, &ep_sec);
+                let ts = stream_tree_size_in_store(&db_laptop, &vcap.stream_id);
+                if ts > 0 {
+                    sync_blind(vcap.stream_id, vcap.pubkey, vcap.script_hash, true, ts);
+                }
+                for role in ["settings", "personas", "weaves", "contacts"] {
+                    let rcap = l_keys_after.derive_role_read_cap_for_slot_at_epoch(role, slot, ep, &ep_sec);
+                    let rts = stream_tree_size_in_store(&db_laptop, &rcap.stream_id);
+                    if rts > 0 {
+                        sync_blind(rcap.stream_id, rcap.pubkey, rcap.script_hash, true, rts);
+                    }
+                }
+            }
+        }
+        for k in 0..2u32 {
+            let bsid = derive_profile_beacon_stream_id(&l_keys_after.root_id_bytes, k);
+            let bts = stream_tree_size_in_store(&db_laptop, &bsid);
+            if bts > 0 {
+                sync_blind(
+                    bsid,
+                    l_keys_after.root_id_bytes,
+                    Some(l_keys_after.root_id_bytes),
+                    false,
+                    bts,
+                );
+            }
+        }
+
+        // Destroy BOTH Phone and Laptop completely so only Hub blind chunks + 12-word phrase remain!
+        drop(phone);
+        drop(laptop);
+        std::thread::sleep(Duration::from_millis(200));
+
+        let dev_c = SubverseNode::new_unprovisioned(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_c.to_string_lossy().to_string(),
+            "Fresh Device C".to_string(),
+            Arc::new(SharedKeystoreHost {
+                store: Arc::clone(&ks_c),
+            }),
+        );
+        let rest = dev_c.restore_from_mnemonic(phrase, String::new());
+        assert!(rest.ok, "Device C restore failed: {:?}", rest.error_message);
+        assert!(dev_c.connect_relay(hub_addr).ok);
+
+        let mut recovered_ok = false;
+        for _ in 0..60 {
+            let ep = dev_c.keys_snapshot().vault_epoch;
+            let ship = dev_c.shipping_address();
+            let ps = dev_c.personas();
+            let has_work = ps.iter().any(|p| p.root_address == work.root_address);
+            let has_post = ps.iter().any(|p| p.root_address == post_revoke.root_address);
+            if ep == 1 && ship == "99 Post-Revocation Vault Secret" && has_work && has_post {
+                recovered_ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(140));
+        }
+        assert!(
+            recovered_ok,
+            "Device C seed-only recovery failed: epoch={} ship={:?} personas={:?}",
+            dev_c.keys_snapshot().vault_epoch,
+            dev_c.shipping_address(),
+            dev_c.personas(),
+        );
+
+        let _ = block_on_tokio(kcats_p2p::peer_stop(hub_peer).into_future());
     }
 
     #[test]

@@ -24,12 +24,12 @@
 | `lib.rs` | Crate root, `uniffi::setup_scaffolding!()`, `PlatformHost` trait, `SubverseNode` struct, core session/weave/persona state types (`SessionInner`, `WeaveInstance`, `HeadlessNodeConfig`), `TOKIO_RT` & `block_on_tokio` |
 | `node_api.rs` | **`#[uniffi::export] impl SubverseNode`** — the entire FFI public API surface (keep signatures ABI-stable!) |
 | `node_internal.rs` | Non-UniFFI `impl SubverseNode` methods (`init_internal`, persona/workspace helpers, `Drop`) |
-| `keys.rs` | `StreamReadCap`, `StreamWriteCap`, `NodeKeys`, HKDF/DM-slot derivation, `delegate-chain` bundles, drawer provisioning & root identity hydration |
-| `seed.rs` | BIP-39 mnemonic generation/recovery, `PersistedDrawerStateV1`, deterministic master-seed derivation |
+| `keys.rs` | `StreamReadCap`, `StreamWriteCap`, `NodeKeys`, non-exportable per-device working keys, cold-recovery X25519 sealing, epoch-aware Vault/role caps, `ProfileSlotBeacon`/`DmSlotBeacon` derivations, `delegate-chain` bundles, drawer provisioning & root identity hydration |
+| `seed.rs` | BIP-39 mnemonic generation/recovery, BIP-32-style deterministic slot-tree paths, X25519 ECIES helpers, `PersistedDrawerStateV1` (zero shared `persona_drawer_secret`) |
 | `weaves.rs` | Workspace weave, custom weave spec parsing & launching (`[wrap-input?]`, `[role-output]`, `[publisher-root]`/`[stream-key]`), `apply_persisted_weave_item`, starter batteries, pause/resume/hide/delete, peer/group weave creation |
 | `weave_pumps.rs` | Outbound item append, `[replace ✅]` & `Snippet` display-pump materialization, receiver draining, `branch_on_input?` auto-parenting, per-item `[notify ✅/🔳]` overrides & `BackupStatus` suppression, weave watchers & preview summaries |
-| `vault_sync.rs` | Vault stream/device/persona item builders & parsers, contacts/settings reconciliation, intro & identity-link gating, `hydrate_weave_inputs_sync` |
-| `mesh_watchers.rs` | DHT slot helpers, own/sibling/public profile watchers, `Snippet` → `view:` stream materializer (`materialize_snippet_event_async`), device manifest sync, DM slot announce/poll, system & role stream watchers, universal commit-bus substream/key watcher, relay dialer, background mesh worker |
+| `vault_sync.rs` | Vault stream/device/persona/`VaultEpochRotation` item builders & parsers, per-sibling ECIES persona grants, contacts/settings reconciliation, intro & identity-link gating, `hydrate_weave_inputs_sync` |
+| `mesh_watchers.rs` | Own/sibling/public profile watchers, `Snippet` → `view:` stream materializer (`materialize_snippet_event_async`), deterministic vault-slot probing & epoch rotation handler, authenticated `ProfileSlotBeacon` and `DmSlotBeacon` stream discovery (replacing mutable DHT KV slot lists), system & role stream watchers, universal commit-bus substream/key watcher, relay dialer, background mesh worker |
 | `pairing_qr.rs` | Multi-device pairing offer/grant payloads & watcher, onboarding status snapshot, QR presenter/scanner handshakes, trusted intro commit & auto-intros |
 | `intro.rs` | Introduction / brokered-introduction protocol primitives & payload codecs |
 | `node_actor.rs` | Single `node` (`AXIOM_NODE` / `AXIOM_WEAVE_NODE`) `kcats` axiom & async actor bridging per-action `handoff` pipes (`streams`, `weaves/{scope,focus,wait,items,...}`, `personas`, `follow`, `notify`, `gc`, `backup`, `os`) to `SubverseNode` |

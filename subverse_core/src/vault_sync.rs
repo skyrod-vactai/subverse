@@ -317,22 +317,35 @@ pub(crate) fn apply_vault_followed_stream_item(
     Some(assoc::Association::derive_iter(spec).fit())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_vault_device_item(
     slot: &str,
     child_hash_b64: &str,
     device_name: &str,
     hop_depth: u32,
     updated_at_ms: i64,
+    slot_path: &[u32],
+    working_pk: Option<[u8; 32]>,
+    working_dh_pk: Option<[u8; 32]>,
 ) -> Item {
-    assoc::Association::derive_iter([
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
         (fit!("type"), fit!("VaultDevice")),
         (fit!("device_slot"), slot.to_string().fit()),
         (fit!("child_hash"), child_hash_b64.to_string().fit()),
         (fit!("device_name"), device_name.to_string().fit()),
         (fit!("hop_depth"), Item::Int(hop_depth as i64)),
         (fit!("updated_at_ms"), Item::Int(updated_at_ms)),
-    ])
-    .fit()
+    ];
+    if !slot_path.is_empty() {
+        pairs.push((fit!("slot_path"), seed::format_slot_path(slot_path).fit()));
+    }
+    if let Some(wpk) = working_pk {
+        pairs.push((fit!("working_pk"), wpk.to_vec().fit()));
+    }
+    if let Some(wdh) = working_dh_pk {
+        pairs.push((fit!("working_dh_pk"), wdh.to_vec().fit()));
+    }
+    assoc::Association::derive_iter(pairs).fit()
 }
 
 pub(crate) fn parse_vault_device_entry(e: &BTreeMap<String, Item>) -> Option<VaultDeviceRecord> {
@@ -359,22 +372,43 @@ pub(crate) fn parse_vault_device_entry(e: &BTreeMap<String, Item>) -> Option<Vau
         .get("updated_at_ms")
         .and_then(mapper::item_as_i64)
         .unwrap_or(0);
+    let slot_path = e
+        .get("slot_path")
+        .and_then(item_as_str)
+        .and_then(|s| seed::parse_slot_path(&s))
+        .unwrap_or_default();
+    let working_pk = e.get("working_pk").and_then(extract_bytes_32);
+    let working_dh_pk = e.get("working_dh_pk").and_then(extract_bytes_32);
     Some(VaultDeviceRecord {
         device_slot_hex: slot,
         child_hash_b64: ch,
         device_name,
         hop_depth,
         updated_at_ms,
+        slot_path,
+        working_pk,
+        working_dh_pk,
     })
 }
 
 pub(crate) fn upsert_vault_device_record(
     map: &mut HashMap<String, VaultDeviceRecord>,
-    rec: VaultDeviceRecord,
+    mut rec: VaultDeviceRecord,
 ) {
     let replace = match map.get(&rec.device_slot_hex) {
         None => true,
-        Some(prev) => rec.updated_at_ms >= prev.updated_at_ms,
+        Some(prev) => {
+            if rec.slot_path.is_empty() {
+                rec.slot_path = prev.slot_path.clone();
+            }
+            if rec.working_pk.is_none() {
+                rec.working_pk = prev.working_pk;
+            }
+            if rec.working_dh_pk.is_none() {
+                rec.working_dh_pk = prev.working_dh_pk;
+            }
+            rec.updated_at_ms >= prev.updated_at_ms
+        }
     };
     if replace {
         map.insert(rec.device_slot_hex.clone(), rec);
@@ -401,8 +435,17 @@ pub(crate) fn maybe_queue_own_vault_device_write(
     let ch_b64 = encode_b64(&anchor_keys.child_hash);
     let hop = anchor_keys.hop_depth.max(1);
     let dev_name = guard.device_name.clone();
+    let slot_path = anchor_keys.slot_path.clone();
+    let working_pk = (anchor_keys.author_pk != [0u8; 32]).then_some(anchor_keys.author_pk);
+    let working_dh_pk =
+        (anchor_keys.working_dh_pk != [0u8; 32]).then_some(anchor_keys.working_dh_pk);
     let unchanged = guard.vault_devices.get(&slot).is_some_and(|r| {
-        r.child_hash_b64 == ch_b64 && r.hop_depth == hop && r.device_name == dev_name
+        r.child_hash_b64 == ch_b64
+            && r.hop_depth == hop
+            && r.device_name == dev_name
+            && r.working_pk == working_pk
+            && r.working_dh_pk == working_dh_pk
+            && (slot_path.is_empty() || r.slot_path == slot_path)
     });
     if unchanged {
         return;
@@ -414,14 +457,38 @@ pub(crate) fn maybe_queue_own_vault_device_write(
         device_name: dev_name.clone(),
         hop_depth: hop,
         updated_at_ms: ts,
+        slot_path: slot_path.clone(),
+        working_pk,
+        working_dh_pk,
     };
     upsert_vault_device_record(&mut guard.vault_devices, rec);
     writes.push((
         anchor_keys.vault_cap.clone(),
-        vec![build_vault_device_item(&slot, &ch_b64, &dev_name, hop, ts)],
+        vec![build_vault_device_item(
+            &slot,
+            &ch_b64,
+            &dev_name,
+            hop,
+            ts,
+            &slot_path,
+            working_pk,
+            working_dh_pk,
+        )],
     ));
 }
 
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub(crate) struct PersonaDeviceGrantBox {
+    pub(crate) grant_edn: String,
+    pub(crate) root_pk: [u8; 32],
+    pub(crate) persona_dh_sk: [u8; 32],
+    pub(crate) persona_dh_pk: [u8; 32],
+    pub(crate) persona_group_secret: [u8; 32],
+    pub(crate) persona_slot_key: [u8; 32],
+    pub(crate) cold_recovery_box: Vec<u8>,
+}
+
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedVaultPersona {
     pub(crate) index: u32,
@@ -432,10 +499,52 @@ pub(crate) struct ParsedVaultPersona {
     pub(crate) root_address: String,
     pub(crate) root_published: bool,
     pub(crate) updated_at_ms: i64,
+    pub(crate) cold_recovery_box: Vec<u8>,
+    pub(crate) device_grants: BTreeMap<String, Vec<u8>>,
 }
 
-pub(crate) fn build_vault_persona_item(rec: &seed::PersistedPersonaRecord, updated_at_ms: i64) -> Item {
-    assoc::Association::derive_iter([
+pub(crate) fn encode_slot_bytes_map(map: &BTreeMap<String, Vec<u8>>) -> Item {
+    let items: List = map
+        .iter()
+        .map(|(slot, bytes)| {
+            [slot.clone().fit(), bytes.clone().fit()]
+                .into_iter()
+                .collect::<List>()
+                .fit()
+        })
+        .collect();
+    items.fit()
+}
+
+pub(crate) fn parse_slot_bytes_map(item: &Item) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let Item::List(entries) = item else {
+        return out;
+    };
+    for entry in entries.iter() {
+        if let Item::List(pair) = entry {
+            if pair.len() >= 2 {
+                if let (Some(slot), Some(bytes)) = (
+                    item_as_str(&pair[0]),
+                    mapper::resolve_bytes_field(&pair[1]),
+                ) {
+                    let clean = slot.trim().to_ascii_lowercase();
+                    if !clean.is_empty() && !bytes.is_empty() {
+                        out.insert(clean, bytes);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn build_vault_persona_item_with_grants(
+    rec: &seed::PersistedPersonaRecord,
+    device_grants: &BTreeMap<String, Vec<u8>>,
+    updated_at_ms: i64,
+) -> Item {
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
         (fit!("type"), fit!("VaultPersona")),
         (fit!("index"), Item::Int(rec.index as i64)),
         (fit!("anonymous?"), rec.is_anonymous.fit()),
@@ -445,8 +554,74 @@ pub(crate) fn build_vault_persona_item(rec: &seed::PersistedPersonaRecord, updat
         (fit!("root_address"), rec.root_address.clone().fit()),
         (fit!("root_published?"), rec.root_published.fit()),
         (fit!("updated_at_ms"), Item::Int(updated_at_ms)),
-    ])
-    .fit()
+    ];
+    if !rec.cold_recovery_box.is_empty() {
+        pairs.push((
+            fit!("cold_recovery_box"),
+            rec.cold_recovery_box.clone().fit(),
+        ));
+    }
+    if !device_grants.is_empty() {
+        pairs.push((fit!("device_grants"), encode_slot_bytes_map(device_grants)));
+    }
+    assoc::Association::derive_iter(pairs).fit()
+}
+
+pub(crate) fn build_vault_persona_item(rec: &seed::PersistedPersonaRecord, updated_at_ms: i64) -> Item {
+    build_vault_persona_item_with_grants(rec, &BTreeMap::new(), updated_at_ms)
+}
+
+pub(crate) fn build_vault_persona_item_for_siblings(
+    rec: &seed::PersistedPersonaRecord,
+    vault_devices: &HashMap<String, VaultDeviceRecord>,
+    self_slot: &str,
+    store_opt: Option<&graph_store::store::GraphStore>,
+    anchor_root_bytes: &[u8; 32],
+    updated_at_ms: i64,
+) -> Item {
+    let mut grants: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    if rec.index > 0 && !rec.cold_derived && !rec.deleg_bundle_edn.is_empty() {
+        for (slot, dev) in vault_devices {
+            if slot == self_slot {
+                continue;
+            }
+            let (Some(wpk), Some(wdh_pk)) = (dev.working_pk, dev.working_dh_pk) else {
+                continue;
+            };
+            let is_revoked = store_opt
+                .and_then(|st| {
+                    decode_digest_32(&dev.child_hash_b64)
+                        .ok()
+                        .and_then(|ch| st.is_key_revoked(anchor_root_bytes, &ch).ok())
+                })
+                .unwrap_or(false);
+            if is_revoked {
+                continue;
+            }
+            if let Ok((grant_edn, _, _)) = build_kcats_chain_grant(&rec.deleg_bundle_edn, &wpk) {
+                let gbox = PersonaDeviceGrantBox {
+                    grant_edn,
+                    root_pk: rec.root_pk,
+                    persona_dh_sk: rec.persona_dh_sk,
+                    persona_dh_pk: rec.persona_dh_pk,
+                    persona_group_secret: rec.persona_group_secret,
+                    persona_slot_key: rec.persona_slot_key,
+                    cold_recovery_box: rec.cold_recovery_box.clone(),
+                };
+                if let Ok(raw_json) = serde_json::to_vec(&gbox) {
+                    let raw_z = Zeroizing::new(raw_json);
+                    if let Ok(sealed) = seed::seal_for_x25519_pubkey(
+                        &wdh_pk,
+                        format!("subverse-persona-grant-v1:{}:{slot}", rec.index).as_bytes(),
+                        &raw_z,
+                    ) {
+                        grants.insert(slot.clone(), sealed);
+                    }
+                }
+            }
+        }
+    }
+    build_vault_persona_item_with_grants(rec, &grants, updated_at_ms)
 }
 
 pub(crate) fn parse_vault_persona_entry(e: &BTreeMap<String, Item>) -> Option<ParsedVaultPersona> {
@@ -486,6 +661,14 @@ pub(crate) fn parse_vault_persona_entry(e: &BTreeMap<String, Item>) -> Option<Pa
         .get("updated_at_ms")
         .and_then(mapper::item_as_i64)
         .unwrap_or(0);
+    let cold_recovery_box = e
+        .get("cold_recovery_box")
+        .and_then(mapper::resolve_bytes_field)
+        .unwrap_or_default();
+    let device_grants = e
+        .get("device_grants")
+        .map(parse_slot_bytes_map)
+        .unwrap_or_default();
     Some(ParsedVaultPersona {
         index,
         is_anonymous,
@@ -495,7 +678,147 @@ pub(crate) fn parse_vault_persona_entry(e: &BTreeMap<String, Item>) -> Option<Pa
         root_address,
         root_published,
         updated_at_ms,
+        cold_recovery_box,
+        device_grants,
     })
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedVaultEpochRotation {
+    pub(crate) epoch: u32,
+    pub(crate) revoked_child_hash: String,
+    pub(crate) cold_box: Vec<u8>,
+    pub(crate) device_boxes: BTreeMap<String, Vec<u8>>,
+    pub(crate) updated_at_ms: i64,
+}
+
+pub(crate) fn build_vault_epoch_rotation_item(
+    epoch: u32,
+    revoked_child_hash: &str,
+    new_vault_secret: &[u8; 32],
+    cold_recovery_dh_pk: &[u8; 32],
+    vault_devices: &HashMap<String, VaultDeviceRecord>,
+    store_opt: Option<&graph_store::store::GraphStore>,
+    anchor_root_bytes: &[u8; 32],
+    updated_at_ms: i64,
+) -> Result<Item, String> {
+    let cold_box = if *cold_recovery_dh_pk != [0u8; 32] {
+        seed::seal_for_x25519_pubkey(
+            cold_recovery_dh_pk,
+            format!("subverse-vault-epoch-cold-v1:{epoch}").as_bytes(),
+            new_vault_secret,
+        )?
+    } else {
+        Vec::new()
+    };
+    let mut device_boxes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for (slot, dev) in vault_devices {
+        if dev.child_hash_b64 == revoked_child_hash {
+            continue;
+        }
+        let Some(wdh_pk) = dev.working_dh_pk else {
+            continue;
+        };
+        let is_revoked = store_opt
+            .and_then(|st| {
+                decode_digest_32(&dev.child_hash_b64)
+                    .ok()
+                    .and_then(|ch| st.is_key_revoked(anchor_root_bytes, &ch).ok())
+            })
+            .unwrap_or(false);
+        if is_revoked {
+            continue;
+        }
+        if let Ok(sealed) = seed::seal_for_x25519_pubkey(
+            &wdh_pk,
+            format!("subverse-vault-epoch-dev-v1:{epoch}:{slot}").as_bytes(),
+            new_vault_secret,
+        ) {
+            device_boxes.insert(slot.clone(), sealed);
+        }
+    }
+    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("type"), fit!("VaultEpochRotation")),
+        (fit!("epoch"), Item::Int(epoch as i64)),
+        (fit!("revoked_child_hash"), revoked_child_hash.to_string().fit()),
+        (fit!("updated_at_ms"), Item::Int(updated_at_ms)),
+    ];
+    if !cold_box.is_empty() {
+        pairs.push((fit!("cold_box"), cold_box.fit()));
+    }
+    if !device_boxes.is_empty() {
+        pairs.push((fit!("device_boxes"), encode_slot_bytes_map(&device_boxes)));
+    }
+    Ok(assoc::Association::derive_iter(pairs).fit())
+}
+
+pub(crate) fn parse_vault_epoch_rotation_entry(
+    e: &BTreeMap<String, Item>,
+) -> Option<ParsedVaultEpochRotation> {
+    if e.get("type").and_then(item_as_str).as_deref() != Some("VaultEpochRotation") {
+        return None;
+    }
+    let epoch = e
+        .get("epoch")
+        .and_then(mapper::item_as_i64)
+        .filter(|i| *i > 0)? as u32;
+    let revoked_child_hash = e
+        .get("revoked_child_hash")
+        .and_then(item_as_str)
+        .unwrap_or_default();
+    let cold_box = e
+        .get("cold_box")
+        .and_then(mapper::resolve_bytes_field)
+        .unwrap_or_default();
+    let device_boxes = e
+        .get("device_boxes")
+        .map(parse_slot_bytes_map)
+        .unwrap_or_default();
+    let updated_at_ms = e
+        .get("updated_at_ms")
+        .and_then(mapper::item_as_i64)
+        .unwrap_or(0);
+    Some(ParsedVaultEpochRotation {
+        epoch,
+        revoked_child_hash,
+        cold_box,
+        device_boxes,
+        updated_at_ms,
+    })
+}
+
+pub(crate) fn try_open_vault_epoch_rotation(
+    rot: &ParsedVaultEpochRotation,
+    my_base_slot: &str,
+    my_working_dh_sk: &[u8; 32],
+    cold_recovery_dh_sk: Option<&[u8; 32]>,
+) -> Option<[u8; 32]> {
+    if let Some(sealed) = rot.device_boxes.get(my_base_slot) {
+        if let Ok(pt) = seed::open_with_x25519_secret(
+            my_working_dh_sk,
+            format!("subverse-vault-epoch-dev-v1:{}:{my_base_slot}", rot.epoch).as_bytes(),
+            sealed,
+        ) {
+            if let Ok(arr) = pt.as_slice().try_into() {
+                return Some(arr);
+            }
+        }
+    }
+    if let Some(cold_sk) = cold_recovery_dh_sk {
+        if !rot.cold_box.is_empty() {
+            if let Ok(pt) = seed::open_with_x25519_secret(
+                cold_sk,
+                format!("subverse-vault-epoch-cold-v1:{}", rot.epoch).as_bytes(),
+                &rot.cold_box,
+            ) {
+                if let Ok(arr) = pt.as_slice().try_into() {
+                    return Some(arr);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn grant_persona_own_system_streams(
@@ -605,7 +928,16 @@ pub(crate) fn register_persona_role_caps_for_record(
             let _ = register_write_cap_in_store(db_path, &cap);
             role_caps.insert(role.to_string(), cap);
         }
-        let (vault_items, _) = read_stream_with_frontier(db_path, &pkeys.vault_cap.stream_id);
+        let mut vault_items = Vec::new();
+        for (ep, ep_sec) in pkeys.all_vault_epoch_secrets() {
+            let v_rcap = pkeys.derive_vault_read_cap_for_slot_at_epoch(
+                &pkeys.base_device_slot_hex,
+                ep,
+                &ep_sec,
+            );
+            let _ = register_read_cap_in_store(db_path, &v_rcap);
+            vault_items.extend(read_stream_with_frontier(db_path, &v_rcap.stream_id).0);
+        }
         for item in &vault_items {
             if let Some(entries) = extract_assoc_entries(item) {
                 match entries.get("type").and_then(item_as_str).as_deref() {
@@ -668,7 +1000,16 @@ pub(crate) fn register_persona_role_caps_for_record(
         }
         // Re-attach this secondary persona's fresh delegated script keyring to any
         // `VaultCustomStream`s it owns (in case `vault` replayed before `personas` hydrated).
-        let (vault_items, _) = read_stream_with_frontier(db_path, &pkeys.vault_cap.stream_id);
+        let mut vault_items = Vec::new();
+        for (ep, ep_sec) in pkeys.all_vault_epoch_secrets() {
+            let v_rcap = pkeys.derive_vault_read_cap_for_slot_at_epoch(
+                &pkeys.base_device_slot_hex,
+                ep,
+                &ep_sec,
+            );
+            let _ = register_read_cap_in_store(db_path, &v_rcap);
+            vault_items.extend(read_stream_with_frontier(db_path, &v_rcap.stream_id).0);
+        }
         for item in &vault_items {
             if let Some(entries) = extract_assoc_entries(item) {
                 if entries.get("type").and_then(item_as_str).as_deref() == Some("VaultCustomStream")
@@ -757,6 +1098,10 @@ pub(crate) fn reconcile_vault_persona_locked(
             }
             grant_stream_to_persona(db_path, &parsed.root_address, &parsed.root_address);
         }
+        if !parsed.cold_recovery_box.is_empty() && existing_rec.cold_recovery_box.is_empty() {
+            existing_rec.cold_recovery_box = parsed.cold_recovery_box.clone();
+            drawer_dirty = true;
+        }
         if drawer_dirty {
             if let Some(dp) = drawer
                 .personas
@@ -766,6 +1111,9 @@ pub(crate) fn reconcile_vault_persona_locked(
                 dp.label = existing_rec.label.clone();
                 dp.avatar_glyph = existing_rec.avatar_glyph.clone();
                 dp.root_published = existing_rec.root_published;
+                if dp.cold_recovery_box.is_empty() && !existing_rec.cold_recovery_box.is_empty() {
+                    dp.cold_recovery_box = existing_rec.cold_recovery_box.clone();
+                }
             }
             guard.drawer_state = Some(drawer);
         }
@@ -782,15 +1130,13 @@ pub(crate) fn reconcile_vault_persona_locked(
     } else {
         format!("Persona #{}", parsed.index)
     };
-    let mut rec = mint_drawer_persona_record(
-        &drawer.persona_drawer_secret,
+    let mut rec = hydrate_isolated_persona_record(
+        parsed,
+        &anchor_rec,
         &drawer.device_slot_hex,
-        parsed.index,
-        parsed.is_anonymous,
+        guard.pending_cold_recovery_dh_sk.as_deref(),
         eff_label,
-        parsed.avatar_glyph.clone(),
-    )
-    .ok()?;
+    )?;
     if rec.root_address != parsed.root_address {
         return None;
     }
@@ -810,15 +1156,22 @@ pub(crate) fn reconcile_vault_persona_locked(
     let pkeys = NodeKeys::from_drawer_and_persona(&drawer, &anchor_rec, &rec, false);
     let (proles, _) = register_persona_role_caps_for_record(db_path, &pkeys, None, None);
     let mut p_contacts = HashMap::new();
-    if let Some(ccap) = proles.get("contacts") {
-        let (c_items, _) = read_stream_with_frontier(db_path, &ccap.stream_id);
+    for (ep, ep_sec) in pkeys.all_vault_epoch_secrets() {
+        let own_ccap = pkeys.derive_role_read_cap_for_slot_at_epoch(
+            "contacts",
+            &pkeys.device_slot_hex,
+            ep,
+            &ep_sec,
+        );
+        let _ = register_read_cap_in_store(db_path, &own_ccap);
+        let (c_items, _) = read_stream_with_frontier(db_path, &own_ccap.stream_id);
         apply_contacts_role_items(&c_items, &mut p_contacts, &mut guard.intro_statuses);
-    }
-    for slot in &pkeys.known_device_slots {
-        let rcap = pkeys.derive_role_read_cap_for_slot("contacts", slot);
-        let _ = register_read_cap_in_store(db_path, &rcap);
-        let (c_items, _) = read_stream_with_frontier(db_path, &rcap.stream_id);
-        apply_contacts_role_items(&c_items, &mut p_contacts, &mut guard.intro_statuses);
+        for slot in &pkeys.known_device_slots {
+            let rcap = pkeys.derive_role_read_cap_for_slot_at_epoch("contacts", slot, ep, &ep_sec);
+            let _ = register_read_cap_in_store(db_path, &rcap);
+            let (c_items, _) = read_stream_with_frontier(db_path, &rcap.stream_id);
+            apply_contacts_role_items(&c_items, &mut p_contacts, &mut guard.intro_statuses);
+        }
     }
     let prof = default_public_identity_for_record(&rec, &guard.device_name);
 
@@ -831,6 +1184,80 @@ pub(crate) fn reconcile_vault_persona_locked(
     guard.persona_contacts.insert(rec.root_address.clone(), p_contacts);
     guard.persona_profiles.insert(rec.root_address.clone(), prof);
     Some((rec, pkeys, proles, true))
+}
+
+pub(crate) fn hydrate_isolated_persona_record(
+    parsed: &ParsedVaultPersona,
+    anchor_rec: &seed::PersistedPersonaRecord,
+    my_base_slot: &str,
+    cold_recovery_dh_sk: Option<&[u8; 32]>,
+    eff_label: String,
+) -> Option<seed::PersistedPersonaRecord> {
+    if let Some(sealed) = parsed.device_grants.get(my_base_slot) {
+        let ctx = format!("subverse-persona-grant-v1:{}:{my_base_slot}", parsed.index);
+        if let Ok(pt) =
+            seed::open_with_x25519_secret(&anchor_rec.working_dh_sk, ctx.as_bytes(), sealed)
+        {
+            if let Ok(gbox) = serde_json::from_slice::<PersonaDeviceGrantBox>(&pt) {
+                if let Ok((bundle_edn, _, _, root_id_bytes, child_hash, hop_depth)) =
+                    complete_kcats_chain_grant(
+                        &gbox.grant_edn,
+                        &anchor_rec.working_pk,
+                        &anchor_rec.working_sk,
+                    )
+                {
+                    let root_address = encode_b64(&root_id_bytes);
+                    if root_address == parsed.root_address {
+                        let cold_box = if !gbox.cold_recovery_box.is_empty() {
+                            gbox.cold_recovery_box.clone()
+                        } else {
+                            parsed.cold_recovery_box.clone()
+                        };
+                        return Some(seed::PersistedPersonaRecord {
+                            index: parsed.index,
+                            is_anonymous: parsed.is_anonymous,
+                            cold_derived: false,
+                            label: eff_label.clone(),
+                            avatar_glyph: parsed.avatar_glyph.clone(),
+                            root_published: parsed.root_published,
+                            root_address,
+                            root_id_bytes,
+                            root_pk: gbox.root_pk,
+                            deleg_bundle_edn: bundle_edn,
+                            working_sk: anchor_rec.working_sk,
+                            working_pk: anchor_rec.working_pk,
+                            working_dh_sk: anchor_rec.working_dh_sk,
+                            working_dh_pk: anchor_rec.working_dh_pk,
+                            persona_dh_sk: gbox.persona_dh_sk,
+                            persona_dh_pk: gbox.persona_dh_pk,
+                            persona_group_secret: gbox.persona_group_secret,
+                            persona_slot_key: gbox.persona_slot_key,
+                            cold_recovery_box: cold_box,
+                            hop_depth,
+                            child_hash,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if let Some(cold_sk) = cold_recovery_dh_sk {
+        if !parsed.cold_recovery_box.is_empty() {
+            if let Ok(rec) = recover_isolated_persona_from_cold_box(
+                cold_sk,
+                parsed.index,
+                parsed.is_anonymous,
+                eff_label,
+                parsed.avatar_glyph.clone(),
+                &parsed.cold_recovery_box,
+            ) {
+                if rec.root_address == parsed.root_address {
+                    return Some(rec);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn build_settings_item(

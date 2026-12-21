@@ -302,33 +302,56 @@ pub(crate) fn derive_device_slot_from_pubkey(pk: &[u8; 32]) -> String {
     hex::encode(&Sha256::digest(pk)[..16])
 }
 
-pub(crate) fn device_manifest_dht_keys(vault_master_secret: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
-    let dht_key = hkdf_derive_32(
-        vault_master_secret,
-        b"subverse-device-manifest-key-v1",
-        b"manifest",
+pub(crate) fn derive_profile_beacon_stream_id(root_id_bytes: &[u8; 32], beacon_idx: u32) -> String {
+    let secret = hkdf_derive_32(
+        root_id_bytes,
+        b"subverse-profile-beacon-v1",
+        &beacon_idx.to_be_bytes(),
     );
-    let aead_key = hkdf_derive_32(
-        vault_master_secret,
-        b"subverse-device-manifest-aead-v1",
-        b"manifest",
-    );
-    (dht_key, aead_key)
+    derive_stream_capability(&secret).0
 }
 
-pub(crate) fn profile_slots_dht_key(root_id_bytes: &[u8; 32]) -> [u8; 32] {
-    hkdf_derive_32(root_id_bytes, b"subverse-profile-slots-v1", b"slots")
-}
-
-pub(crate) fn dm_slots_dht_keys(
+pub(crate) fn derive_dm_beacon_secret(
     shared_dh: &[u8; 32],
     sender_root: &str,
     recipient_root: &str,
-) -> ([u8; 32], [u8; 32]) {
-    let info = format!("{sender_root}->{recipient_root}");
-    let dht_key = hkdf_derive_32(shared_dh, b"subverse-dm-slots-key-v1", info.as_bytes());
-    let aead_key = hkdf_derive_32(shared_dh, b"subverse-dm-slots-aead-v1", info.as_bytes());
-    (dht_key, aead_key)
+    beacon_idx: u32,
+) -> [u8; 32] {
+    let mut info = Vec::with_capacity(sender_root.len() + recipient_root.len() + 28);
+    info.extend_from_slice(b"dm-beacon-v1:");
+    info.extend_from_slice(&(sender_root.len() as u32).to_be_bytes());
+    info.extend_from_slice(sender_root.as_bytes());
+    info.extend_from_slice(&(recipient_root.len() as u32).to_be_bytes());
+    info.extend_from_slice(recipient_root.as_bytes());
+    info.extend_from_slice(&beacon_idx.to_be_bytes());
+    hkdf_derive_32(shared_dh, b"subverse-dm-beacon-v1", &info)
+}
+
+pub(crate) fn vault_info_for_epoch(epoch: u32, slot_hex: &str) -> String {
+    if epoch == 0 {
+        format!("slot/{slot_hex}")
+    } else {
+        format!("epoch/{epoch}/slot/{slot_hex}")
+    }
+}
+
+pub(crate) fn role_info_for_epoch(
+    epoch: u32,
+    persona_index: u32,
+    is_global: bool,
+    role: &str,
+    slot_hex: &str,
+) -> String {
+    let base = if is_global || persona_index == 0 {
+        format!("{role}/slot/{slot_hex}")
+    } else {
+        format!("persona/{persona_index}/{role}/slot/{slot_hex}")
+    };
+    if epoch == 0 {
+        base
+    } else {
+        format!("epoch/{epoch}/{base}")
+    }
 }
 
 /// Builds a 1-hop `delegate-chain` bundle (`root_kp working_kp delegate-chain`) using `kcats` stdlib
@@ -523,34 +546,35 @@ pub(crate) fn build_lock_preimage_map_from_bundle_edn(bundle_edn: &str) -> Vec<(
     out
 }
 
-/// Provisions a fresh `PersistedDrawerStateV1` from `master_seed`, immediately dropping
-/// `root_sk` once the `delegate-chain` bundle is signed!
+/// Provisions a fresh `PersistedDrawerStateV1` from `master_seed`, generating non-derivable
+/// per-device random working keys and immediately dropping `root_sk` and `cold_recovery_dh_sk`
+/// once the `delegate-chain` bundle is signed.
 pub(crate) fn provision_drawer_from_master_seed(
     master_seed: &[u8; 32],
-    device_slot_hex: Option<String>,
+    slot_path_override: Option<Vec<u32>>,
     profile_completed: bool,
 ) -> Result<seed::PersistedDrawerStateV1, String> {
     let hierarchy = seed::derive_master_hierarchy(master_seed);
     let (raw_root_sk, root_pk) = signing_keypair_from_seed(&*hierarchy.root_sk_seed);
     let root_sk = Zeroizing::new(raw_root_sk);
 
-    let slot_hex = match device_slot_hex {
-        Some(s) if !s.is_empty() => s,
-        _ => {
-            let slot_rng = seed::os_csprng_32()?;
-            hex::encode(&slot_rng[..16])
-        }
-    };
+    let (raw_cold_dh_sk, cold_recovery_dh_pk) =
+        dh_keypair_from_seed(&*hierarchy.cold_recovery_dh_seed);
+    drop(Zeroizing::new(raw_cold_dh_sk));
 
-    let (working_sk_seed, working_dh_seed) =
-        seed::derive_device_working_seeds(&*hierarchy.persona_drawer_secret, &slot_hex);
-    let (raw_w_sk, working_pk) = signing_keypair_from_seed(&*working_sk_seed);
+    let slot_path = slot_path_override
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| vec![0]);
+    let slot_hex = seed::derive_slot_hex_for_path(&*hierarchy.slot_token_key, &slot_path);
+
+    let w_sk_rng = seed::os_csprng_32()?;
+    let (raw_w_sk, working_pk) = signing_keypair_from_seed(&*w_sk_rng);
     let working_sk = Zeroizing::new(raw_w_sk);
-    let (raw_dh_sk, working_dh_pk) = dh_keypair_from_seed(&*working_dh_seed);
+    let w_dh_rng = seed::os_csprng_32()?;
+    let (raw_dh_sk, working_dh_pk) = dh_keypair_from_seed(&*w_dh_rng);
     let working_dh_sk = Zeroizing::new(raw_dh_sk);
 
-    let persona_dh_seed = seed::derive_persona_dh_seed(&*hierarchy.persona_drawer_secret);
-    let (raw_pdh_sk, persona_dh_pk) = dh_keypair_from_seed(&*persona_dh_seed);
+    let (raw_pdh_sk, persona_dh_pk) = dh_keypair_from_seed(&*hierarchy.persona0_dh_seed);
     let persona_dh_sk = Zeroizing::new(raw_pdh_sk);
 
     let (deleg_bundle_edn, _lock_edn, _signer_edn, root_id_bytes, child_hash) =
@@ -575,6 +599,9 @@ pub(crate) fn provision_drawer_from_master_seed(
         working_dh_pk,
         persona_dh_sk: *persona_dh_sk,
         persona_dh_pk,
+        persona_group_secret: *hierarchy.persona0_group_secret,
+        persona_slot_key: *hierarchy.persona0_slot_key,
+        cold_recovery_box: Vec::new(),
         hop_depth: 1,
         child_hash,
     };
@@ -589,7 +616,12 @@ pub(crate) fn provision_drawer_from_master_seed(
         working_dh_sk: *working_dh_sk,
         working_dh_pk,
         vault_master_secret: *hierarchy.vault_master_secret,
-        persona_drawer_secret: *hierarchy.persona_drawer_secret,
+        cold_recovery_dh_pk,
+        slot_token_key: *hierarchy.slot_token_key,
+        slot_path,
+        pair_child_counter: 0,
+        vault_epoch: 0,
+        historical_vault_secrets: Vec::new(),
         known_device_slots: vec![slot_hex.clone()],
         device_slot_hex: slot_hex,
         profile_completed,
@@ -603,32 +635,43 @@ pub(crate) fn provision_drawer_from_master_seed(
     })
 }
 
-/// Mints a drawer-derived persona (`cold_derived = false`) at `index >= 1`,
-/// immediately zeroizing `root_sk` once its 1-hop `delegate-chain` is signed.
-pub(crate) fn mint_drawer_persona_record(
-    persona_drawer_secret: &[u8; 32],
-    base_device_slot_hex: &str,
+/// Derives persona identity material from a 32-byte `persona_seed` and mints fresh random
+/// per-device working keys + a 1-hop delegation bundle.
+fn persona_record_from_seed(
+    persona_seed: &[u8; 32],
+    cold_recovery_box: Vec<u8>,
     index: u32,
     is_anonymous: bool,
     label: String,
     avatar_glyph: String,
 ) -> Result<seed::PersistedPersonaRecord, String> {
-    let root_sk_seed = seed::derive_drawer_persona_root_seed(persona_drawer_secret, index);
-    let (raw_root_sk, root_pk) = signing_keypair_from_seed(&*root_sk_seed);
+    let p_root_seed = Zeroizing::new(hkdf_derive_32(
+        persona_seed,
+        b"subverse-hot-persona-root-v2",
+        b"ed25519",
+    ));
+    let (raw_root_sk, root_pk) = signing_keypair_from_seed(&*p_root_seed);
     let root_sk = Zeroizing::new(raw_root_sk);
 
-    let persona_slot =
-        seed::derive_persona_device_slot(persona_drawer_secret, base_device_slot_hex, index);
-    let (working_sk_seed, working_dh_seed) =
-        seed::derive_persona_working_seeds_for_index(persona_drawer_secret, index, &persona_slot);
-    let (raw_w_sk, working_pk) = signing_keypair_from_seed(&*working_sk_seed);
-    let working_sk = Zeroizing::new(raw_w_sk);
-    let (raw_dh_sk, working_dh_pk) = dh_keypair_from_seed(&*working_dh_seed);
-    let working_dh_sk = Zeroizing::new(raw_dh_sk);
-
-    let persona_dh_seed = seed::derive_persona_dh_seed_for_index(persona_drawer_secret, index);
-    let (raw_pdh_sk, persona_dh_pk) = dh_keypair_from_seed(&*persona_dh_seed);
+    let p_dh_seed = Zeroizing::new(hkdf_derive_32(
+        persona_seed,
+        b"subverse-hot-persona-dh-v2",
+        b"x25519",
+    ));
+    let (raw_pdh_sk, persona_dh_pk) = dh_keypair_from_seed(&*p_dh_seed);
     let persona_dh_sk = Zeroizing::new(raw_pdh_sk);
+
+    let persona_group_secret =
+        hkdf_derive_32(persona_seed, b"subverse-hot-persona-group-v2", b"group");
+    let persona_slot_key =
+        hkdf_derive_32(persona_seed, b"subverse-hot-persona-slot-v2", b"slot");
+
+    let w_sk_rng = seed::os_csprng_32()?;
+    let (raw_w_sk, working_pk) = signing_keypair_from_seed(&*w_sk_rng);
+    let working_sk = Zeroizing::new(raw_w_sk);
+    let w_dh_rng = seed::os_csprng_32()?;
+    let (raw_dh_sk, working_dh_pk) = dh_keypair_from_seed(&*w_dh_rng);
+    let working_dh_sk = Zeroizing::new(raw_dh_sk);
 
     let (deleg_bundle_edn, _lock_edn, _signer_edn, root_id_bytes, child_hash) =
         build_kcats_delegated_bundle(&root_pk, &*root_sk, &working_pk, &*working_sk)?;
@@ -651,15 +694,75 @@ pub(crate) fn mint_drawer_persona_record(
         working_dh_pk,
         persona_dh_sk: *persona_dh_sk,
         persona_dh_pk,
+        persona_group_secret,
+        persona_slot_key,
+        cold_recovery_box,
         hop_depth: 1,
         child_hash,
     })
 }
 
+/// Mints a hot isolated persona (`cold_derived = false`) at `index >= 1` using fresh OS entropy
+/// and sealing its seed strictly to `cold_recovery_dh_pk` for mnemonic disaster recovery.
+pub(crate) fn mint_isolated_persona_record(
+    cold_recovery_dh_pk: &[u8; 32],
+    index: u32,
+    is_anonymous: bool,
+    label: String,
+    avatar_glyph: String,
+) -> Result<seed::PersistedPersonaRecord, String> {
+    let persona_seed = seed::os_csprng_32()?;
+    let cold_recovery_box = if *cold_recovery_dh_pk != [0u8; 32] {
+        seed::seal_for_x25519_pubkey(
+            cold_recovery_dh_pk,
+            format!("subverse-cold-persona-v1:{index}").as_bytes(),
+            &*persona_seed,
+        )?
+    } else {
+        Vec::new()
+    };
+    persona_record_from_seed(
+        &*persona_seed,
+        cold_recovery_box,
+        index,
+        is_anonymous,
+        label,
+        avatar_glyph,
+    )
+}
+
+/// Recovers an isolated hot persona from its `cold_recovery_box` using `cold_recovery_dh_sk`,
+/// minting fresh random per-device working keys on the recovering device.
+pub(crate) fn recover_isolated_persona_from_cold_box(
+    cold_recovery_dh_sk: &[u8; 32],
+    index: u32,
+    is_anonymous: bool,
+    label: String,
+    avatar_glyph: String,
+    cold_recovery_box: &[u8],
+) -> Result<seed::PersistedPersonaRecord, String> {
+    let opened = seed::open_with_x25519_secret(
+        cold_recovery_dh_sk,
+        format!("subverse-cold-persona-v1:{index}").as_bytes(),
+        cold_recovery_box,
+    )?;
+    let arr: [u8; 32] = opened
+        .as_slice()
+        .try_into()
+        .map_err(|_| "cold_recovery_box did not contain a 32-byte persona seed".to_string())?;
+    let persona_seed = Zeroizing::new(arr);
+    persona_record_from_seed(
+        &*persona_seed,
+        cold_recovery_box.to_vec(),
+        index,
+        is_anonymous,
+        label,
+        avatar_glyph,
+    )
+}
+
 pub(crate) fn reconstruct_cold_persona_record(
     master_seed: &[u8; 32],
-    persona_drawer_secret: &[u8; 32],
-    base_device_slot_hex: &str,
     index: u32,
     is_anonymous: bool,
     label: String,
@@ -669,18 +772,17 @@ pub(crate) fn reconstruct_cold_persona_record(
     let (raw_root_sk, root_pk) = signing_keypair_from_seed(&*root_sk_seed);
     let root_sk = Zeroizing::new(raw_root_sk);
 
-    let persona_slot =
-        seed::derive_persona_device_slot(persona_drawer_secret, base_device_slot_hex, index);
-    let (working_sk_seed, working_dh_seed) =
-        seed::derive_persona_working_seeds_for_index(persona_drawer_secret, index, &persona_slot);
-    let (raw_w_sk, working_pk) = signing_keypair_from_seed(&*working_sk_seed);
-    let working_sk = Zeroizing::new(raw_w_sk);
-    let (raw_dh_sk, working_dh_pk) = dh_keypair_from_seed(&*working_dh_seed);
-    let working_dh_sk = Zeroizing::new(raw_dh_sk);
-
-    let persona_dh_seed = seed::derive_persona_dh_seed_for_index(persona_drawer_secret, index);
+    let (persona_dh_seed, persona_group_secret, persona_slot_key) =
+        seed::derive_cold_persona_aux_secrets(master_seed, index);
     let (raw_pdh_sk, persona_dh_pk) = dh_keypair_from_seed(&*persona_dh_seed);
     let persona_dh_sk = Zeroizing::new(raw_pdh_sk);
+
+    let w_sk_rng = seed::os_csprng_32()?;
+    let (raw_w_sk, working_pk) = signing_keypair_from_seed(&*w_sk_rng);
+    let working_sk = Zeroizing::new(raw_w_sk);
+    let w_dh_rng = seed::os_csprng_32()?;
+    let (raw_dh_sk, working_dh_pk) = dh_keypair_from_seed(&*w_dh_rng);
+    let working_dh_sk = Zeroizing::new(raw_dh_sk);
 
     let (deleg_bundle_edn, _lock_edn, _signer_edn, root_id_bytes, child_hash) =
         build_kcats_delegated_bundle(&root_pk, &*root_sk, &working_pk, &*working_sk)?;
@@ -703,9 +805,38 @@ pub(crate) fn reconstruct_cold_persona_record(
         working_dh_pk,
         persona_dh_sk: *persona_dh_sk,
         persona_dh_pk,
+        persona_group_secret: *persona_group_secret,
+        persona_slot_key: *persona_slot_key,
+        cold_recovery_box: Vec::new(),
         hop_depth: 1,
         child_hash,
     })
+}
+
+/// Derives the root Ed25519 `(secret, public)` keypair for a hot persona from its `cold_recovery_box`
+/// (used transiently during `revoke_device_with_mnemonic` to propagate revocations).
+pub(crate) fn derive_hot_persona_root_keypair_from_cold_box(
+    cold_recovery_dh_sk: &[u8; 32],
+    index: u32,
+    cold_recovery_box: &[u8],
+) -> Result<(Zeroizing<[u8; 32]>, [u8; 32]), String> {
+    let opened = seed::open_with_x25519_secret(
+        cold_recovery_dh_sk,
+        format!("subverse-cold-persona-v1:{index}").as_bytes(),
+        cold_recovery_box,
+    )?;
+    let arr: [u8; 32] = opened
+        .as_slice()
+        .try_into()
+        .map_err(|_| "cold_recovery_box did not contain a 32-byte persona seed".to_string())?;
+    let persona_seed = Zeroizing::new(arr);
+    let p_root_seed = Zeroizing::new(hkdf_derive_32(
+        &*persona_seed,
+        b"subverse-hot-persona-root-v2",
+        b"ed25519",
+    ));
+    let (raw_sk, pk) = signing_keypair_from_seed(&*p_root_seed);
+    Ok((Zeroizing::new(raw_sk), pk))
 }
 
 #[derive(Clone)]
@@ -729,8 +860,16 @@ pub(crate) struct NodeKeys {
     pub(crate) dh_assoc: Item,
     pub(crate) author_sk: [u8; 32],
     pub(crate) author_pk: [u8; 32],
+    pub(crate) working_dh_sk: [u8; 32],
+    pub(crate) working_dh_pk: [u8; 32],
     pub(crate) vault_master_secret: [u8; 32],
-    pub(crate) persona_drawer_secret: [u8; 32],
+    pub(crate) cold_recovery_dh_pk: [u8; 32],
+    pub(crate) slot_token_key: [u8; 32],
+    pub(crate) slot_path: Vec<u32>,
+    pub(crate) vault_epoch: u32,
+    pub(crate) historical_vault_secrets: Vec<(u32, [u8; 32])>,
+    pub(crate) persona_group_secret: [u8; 32],
+    pub(crate) persona_slot_key: [u8; 32],
     pub(crate) base_device_slot_hex: String,
     pub(crate) base_known_device_slots: Vec<String>,
     pub(crate) vault_root_id_bytes: [u8; 32],
@@ -770,8 +909,16 @@ impl NodeKeys {
             dh_assoc,
             author_sk: [0u8; 32],
             author_pk: [0u8; 32],
+            working_dh_sk: [0u8; 32],
+            working_dh_pk: [0u8; 32],
             vault_master_secret: [0u8; 32],
-            persona_drawer_secret: [0u8; 32],
+            cold_recovery_dh_pk: [0u8; 32],
+            slot_token_key: [0u8; 32],
+            slot_path: Vec::new(),
+            vault_epoch: 0,
+            historical_vault_secrets: Vec::new(),
+            persona_group_secret: [0u8; 32],
+            persona_slot_key: [0u8; 32],
             base_device_slot_hex: String::new(),
             base_known_device_slots: Vec::new(),
             vault_root_id_bytes: [0u8; 32],
@@ -802,17 +949,7 @@ impl NodeKeys {
         persona: &seed::PersistedPersonaRecord,
         was_fresh_seed: bool,
     ) -> Self {
-        let (dh_secret, dh_public) = if persona.persona_dh_sk != [0u8; 32]
-            && persona.persona_dh_pk != [0u8; 32]
-        {
-            (persona.persona_dh_sk, persona.persona_dh_pk)
-        } else {
-            let p_seed = seed::derive_persona_dh_seed_for_index(
-                &drawer.persona_drawer_secret,
-                persona.index,
-            );
-            dh_keypair_from_seed(&*p_seed)
-        };
+        let (dh_secret, dh_public) = (persona.persona_dh_sk, persona.persona_dh_pk);
         let dh_assoc = assoc::Association::derive_iter([
             (fit!("type"), fit!("dh-key")),
             (fit!("secret"), dh_secret.to_vec().fit()),
@@ -854,6 +991,12 @@ impl NodeKeys {
             parse_bundle(&anchor.deleg_bundle_edn);
         let vault_root_id_bytes = anchor.root_id_bytes;
 
+        let slot_token_key = if drawer.slot_token_key != [0u8; 32] {
+            drawer.slot_token_key
+        } else {
+            hkdf_derive_32(&drawer.vault_master_secret, b"subverse-slot-token-v1", b"base")
+        };
+
         let mut base_known_device_slots = drawer.known_device_slots.clone();
         if !drawer.device_slot_hex.is_empty()
             && !base_known_device_slots.contains(&drawer.device_slot_hex)
@@ -861,15 +1004,26 @@ impl NodeKeys {
             base_known_device_slots.push(drawer.device_slot_hex.clone());
         }
 
-        let persona_slot_hex = seed::derive_persona_device_slot(
-            &drawer.persona_drawer_secret,
+        let persona_slot_key = if persona.persona_slot_key != [0u8; 32] {
+            persona.persona_slot_key
+        } else {
+            hkdf_derive_32(&drawer.vault_master_secret, b"subverse-legacy-p0-fallback-v1", b"slot")
+        };
+        let persona_group_secret = if persona.persona_group_secret != [0u8; 32] {
+            persona.persona_group_secret
+        } else {
+            hkdf_derive_32(&drawer.vault_master_secret, b"subverse-legacy-p0-fallback-v1", b"group")
+        };
+
+        let persona_slot_hex = seed::derive_persona_device_slot_with_key(
+            &persona_slot_key,
             &drawer.device_slot_hex,
             persona.index,
         );
         let mut known_device_slots: Vec<String> = Vec::new();
         for base_slot in &base_known_device_slots {
-            let p_slot = seed::derive_persona_device_slot(
-                &drawer.persona_drawer_secret,
+            let p_slot = seed::derive_persona_device_slot_with_key(
+                &persona_slot_key,
                 base_slot,
                 persona.index,
             );
@@ -881,10 +1035,11 @@ impl NodeKeys {
             known_device_slots.push(persona_slot_hex.clone());
         }
 
+        let vault_info = vault_info_for_epoch(drawer.vault_epoch, &drawer.device_slot_hex);
         let vault_secret = hkdf_derive_32(
             &drawer.vault_master_secret,
             b"subverse-vault-v2",
-            format!("slot/{}", drawer.device_slot_hex).as_bytes(),
+            vault_info.as_bytes(),
         );
         let vault_cap = if !vault_deleg_lock_edn.is_empty() && !vault_deleg_signer_edn.is_empty() {
             derive_script_write_cap(
@@ -897,7 +1052,7 @@ impl NodeKeys {
             let vault_sk_seed = hkdf_derive_32(
                 &drawer.vault_master_secret,
                 b"subverse-vault-v2",
-                format!("signing-key/slot/{}", drawer.device_slot_hex).as_bytes(),
+                format!("signing-key/{vault_info}").as_bytes(),
             );
             let (vault_sk, _) = signing_keypair_from_seed(&vault_sk_seed);
             derive_write_cap_from_parts(vault_secret, vault_sk, Some(vault_root_id_bytes))
@@ -923,8 +1078,16 @@ impl NodeKeys {
             dh_assoc,
             author_sk: persona.working_sk,
             author_pk: persona.working_pk,
+            working_dh_sk: persona.working_dh_sk,
+            working_dh_pk: persona.working_dh_pk,
             vault_master_secret: drawer.vault_master_secret,
-            persona_drawer_secret: drawer.persona_drawer_secret,
+            cold_recovery_dh_pk: drawer.cold_recovery_dh_pk,
+            slot_token_key,
+            slot_path: drawer.slot_path.clone(),
+            vault_epoch: drawer.vault_epoch,
+            historical_vault_secrets: drawer.historical_vault_secrets.clone(),
+            persona_group_secret,
+            persona_slot_key,
             base_device_slot_hex: drawer.device_slot_hex.clone(),
             base_known_device_slots,
             vault_root_id_bytes,
@@ -936,12 +1099,25 @@ impl NodeKeys {
         }
     }
 
-    pub(crate) fn derive_vault_read_cap_for_slot(&self, slot_hex: &str) -> StreamReadCap {
-        let secret = hkdf_derive_32(
-            &self.vault_master_secret,
-            b"subverse-vault-v2",
-            format!("slot/{slot_hex}").as_bytes(),
-        );
+    pub(crate) fn all_vault_epoch_secrets(&self) -> Vec<(u32, [u8; 32])> {
+        let mut by_epoch: BTreeMap<u32, [u8; 32]> = BTreeMap::new();
+        for &(ep, sec) in &self.historical_vault_secrets {
+            if ep < self.vault_epoch {
+                by_epoch.insert(ep, sec);
+            }
+        }
+        by_epoch.insert(self.vault_epoch, self.vault_master_secret);
+        by_epoch.into_iter().collect()
+    }
+
+    pub(crate) fn derive_vault_read_cap_for_slot_at_epoch(
+        &self,
+        slot_hex: &str,
+        epoch: u32,
+        vault_secret_key: &[u8; 32],
+    ) -> StreamReadCap {
+        let info = vault_info_for_epoch(epoch, slot_hex);
+        let secret = hkdf_derive_32(vault_secret_key, b"subverse-vault-v2", info.as_bytes());
         let (stream_id, key) = derive_stream_capability(&secret);
         StreamReadCap {
             stream_id,
@@ -953,19 +1129,28 @@ impl NodeKeys {
         }
     }
 
-    pub(crate) fn derive_role_cap(&self, role: &str) -> StreamWriteCap {
+    pub(crate) fn derive_vault_read_cap_for_slot(&self, slot_hex: &str) -> StreamReadCap {
+        self.derive_vault_read_cap_for_slot_at_epoch(
+            slot_hex,
+            self.vault_epoch,
+            &self.vault_master_secret,
+        )
+    }
+
+    pub(crate) fn derive_role_cap_at_epoch(
+        &self,
+        role: &str,
+        epoch: u32,
+        vault_secret_key: &[u8; 32],
+    ) -> StreamWriteCap {
         let is_global = is_global_vault_role(role);
-        let info = if is_global || self.persona_index == 0 {
-            let slot = if is_global {
-                &self.base_device_slot_hex
-            } else {
-                &self.device_slot_hex
-            };
-            format!("{role}/slot/{slot}")
+        let slot = if is_global {
+            &self.base_device_slot_hex
         } else {
-            format!("persona/{}/{role}/slot/{}", self.persona_index, self.device_slot_hex)
+            &self.device_slot_hex
         };
-        let secret = hkdf_derive_32(&self.vault_master_secret, b"subverse-vault-role-v2", info.as_bytes());
+        let info = role_info_for_epoch(epoch, self.persona_index, is_global, role, slot);
+        let secret = hkdf_derive_32(vault_secret_key, b"subverse-vault-role-v2", info.as_bytes());
         let (lock_edn, signer_edn, rid_bytes) = if is_global {
             (
                 &self.vault_deleg_lock_edn,
@@ -983,7 +1168,7 @@ impl NodeKeys {
             derive_script_write_cap(secret, lock_edn.clone(), signer_edn.clone(), rid_bytes)
         } else {
             let sk_seed = hkdf_derive_32(
-                &self.vault_master_secret,
+                vault_secret_key,
                 b"subverse-vault-role-sk-v2",
                 info.as_bytes(),
             );
@@ -997,14 +1182,20 @@ impl NodeKeys {
         }
     }
 
-    pub(crate) fn derive_role_read_cap_for_slot(&self, role: &str, slot_hex: &str) -> StreamReadCap {
+    pub(crate) fn derive_role_cap(&self, role: &str) -> StreamWriteCap {
+        self.derive_role_cap_at_epoch(role, self.vault_epoch, &self.vault_master_secret)
+    }
+
+    pub(crate) fn derive_role_read_cap_for_slot_at_epoch(
+        &self,
+        role: &str,
+        slot_hex: &str,
+        epoch: u32,
+        vault_secret_key: &[u8; 32],
+    ) -> StreamReadCap {
         let is_global = is_global_vault_role(role);
-        let info = if is_global || self.persona_index == 0 {
-            format!("{role}/slot/{slot_hex}")
-        } else {
-            format!("persona/{}/{role}/slot/{slot_hex}", self.persona_index)
-        };
-        let secret = hkdf_derive_32(&self.vault_master_secret, b"subverse-vault-role-v2", info.as_bytes());
+        let info = role_info_for_epoch(epoch, self.persona_index, is_global, role, slot_hex);
+        let secret = hkdf_derive_32(vault_secret_key, b"subverse-vault-role-v2", info.as_bytes());
         let (stream_id, key) = derive_stream_capability(&secret);
         let rid_bytes = if is_global {
             self.vault_root_id_bytes
@@ -1021,10 +1212,19 @@ impl NodeKeys {
         }
     }
 
+    pub(crate) fn derive_role_read_cap_for_slot(&self, role: &str, slot_hex: &str) -> StreamReadCap {
+        self.derive_role_read_cap_for_slot_at_epoch(
+            role,
+            slot_hex,
+            self.vault_epoch,
+            &self.vault_master_secret,
+        )
+    }
+
     pub(crate) fn derive_group_room_cap(&self, weave_id: &str) -> StreamWriteCap {
         let info = format!("{weave_id}/slot/{}", self.device_slot_hex);
         let secret = hkdf_derive_32(
-            &self.persona_drawer_secret,
+            &self.persona_group_secret,
             b"subverse-group-stream-v2",
             info.as_bytes(),
         );
@@ -1044,7 +1244,7 @@ impl NodeKeys {
     pub(crate) fn derive_group_read_cap_for_slot(&self, weave_id: &str, slot_hex: &str) -> StreamReadCap {
         let info = format!("{weave_id}/slot/{slot_hex}");
         let secret = hkdf_derive_32(
-            &self.persona_drawer_secret,
+            &self.persona_group_secret,
             b"subverse-group-stream-v2",
             info.as_bytes(),
         );
@@ -1054,6 +1254,54 @@ impl NodeKeys {
             pubkey: self.root_id_bytes,
             script_hash: Some(self.root_id_bytes),
             root_id: Some(self.root_id_bytes),
+            key: Some(key),
+            secret: Some(secret),
+        }
+    }
+
+    pub(crate) fn derive_dm_beacon_write_cap(
+        &self,
+        peer_root: &str,
+        peer_dh_pub: &[u8; 32],
+        beacon_idx: u32,
+    ) -> StreamWriteCap {
+        let shared = dh_shared_secret(&self.dh_secret, peer_dh_pub);
+        let secret = derive_dm_beacon_secret(&shared, &self.root_address, peer_root, beacon_idx);
+        if !self.deleg_lock_edn.is_empty() && !self.deleg_signer_edn.is_empty() {
+            derive_script_write_cap(
+                secret,
+                self.deleg_lock_edn.clone(),
+                self.deleg_signer_edn.clone(),
+                self.root_id_bytes,
+            )
+        } else {
+            derive_write_cap_from_parts(secret, self.author_sk, Some(self.root_id_bytes))
+        }
+    }
+
+    pub(crate) fn derive_dm_beacon_read_cap_pair(
+        &self,
+        sender_root: &str,
+        recipient_root: &str,
+        peer_dh_pub: &[u8; 32],
+        sender_author_pk: Option<&[u8; 32]>,
+        beacon_idx: u32,
+    ) -> StreamReadCap {
+        let shared = dh_shared_secret(&self.dh_secret, peer_dh_pub);
+        let secret = derive_dm_beacon_secret(&shared, sender_root, recipient_root, beacon_idx);
+        let (sid, key) = derive_stream_capability(&secret);
+        let sender_root_bytes = decode_digest_32(sender_root).ok();
+        let (pubkey, script_hash, root_id) = if let Some(sr) = sender_root_bytes {
+            (sr, Some(sr), Some(sr))
+        } else {
+            let pk = sender_author_pk.copied().unwrap_or([0u8; 32]);
+            (pk, None, None)
+        };
+        StreamReadCap {
+            stream_id: sid,
+            pubkey,
+            script_hash,
+            root_id,
             key: Some(key),
             secret: Some(secret),
         }
@@ -1136,10 +1384,14 @@ impl NodeKeys {
             .map(|c| c.stream_id.clone())
             .unwrap_or_else(|| self.derive_role_cap("contacts").stream_id);
         sids.push(own);
-        for slot in &self.known_device_slots {
-            let sid = self.derive_role_read_cap_for_slot("contacts", slot).stream_id;
-            if !sids.contains(&sid) {
-                sids.push(sid);
+        for (epoch, ep_secret) in self.all_vault_epoch_secrets() {
+            for slot in &self.known_device_slots {
+                let sid = self
+                    .derive_role_read_cap_for_slot_at_epoch("contacts", slot, epoch, &ep_secret)
+                    .stream_id;
+                if !sids.contains(&sid) {
+                    sids.push(sid);
+                }
             }
         }
         sids
@@ -1168,8 +1420,15 @@ pub(crate) fn load_or_migrate_drawer_state(
     host: &Arc<dyn PlatformHost>,
 ) -> Option<(seed::PersistedDrawerStateV1, bool)> {
     if let Some(raw) = host.secure_get(DRAWER_STATE_KEY.to_string()) {
-        if let Ok(drawer) = serde_json::from_slice::<seed::PersistedDrawerStateV1>(&raw) {
+        if let Ok(mut drawer) = serde_json::from_slice::<seed::PersistedDrawerStateV1>(&raw) {
             if !drawer.root_address.is_empty() && !drawer.deleg_bundle_edn.is_empty() {
+                if drawer.slot_token_key == [0u8; 32] {
+                    drawer.slot_token_key = hkdf_derive_32(
+                        &drawer.vault_master_secret,
+                        b"subverse-slot-token-v1",
+                        b"base",
+                    );
+                }
                 return Some((drawer, false));
             }
         }

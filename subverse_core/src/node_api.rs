@@ -4041,10 +4041,142 @@ impl SubverseNode {
         };
         let bip39_seed = seed::mnemonic_to_bip39_seed(&words, &passphrase);
         let master_seed = seed::master_seed_from_bip39(&*bip39_seed);
+        let hierarchy = seed::derive_master_hierarchy(&*master_seed);
+        let (raw_cold_sk, _cold_pk) = dh_keypair_from_seed(&*hierarchy.cold_recovery_dh_seed);
+        let cold_recovery_dh_sk = Zeroizing::new(raw_cold_sk);
+        let peer_assoc = self.inner.lock().unwrap().peer_assoc.clone();
+        let (_tmp_rsk, tmp_root_pk) = signing_keypair_from_seed(&*hierarchy.root_sk_seed);
+        drop(Zeroizing::new(_tmp_rsk));
+        let probe_root_id = {
+            let (tmp_wsk, tmp_wpk) = signing_keypair_from_seed(&[0x01u8; 32]);
+            let tmp_root_sk = Zeroizing::new(
+                signing_keypair_from_seed(&*hierarchy.root_sk_seed).0,
+            );
+            build_kcats_delegated_bundle(&tmp_root_pk, &*tmp_root_sk, &tmp_wpk, &tmp_wsk)
+                .map(|v| v.3)
+                .unwrap_or([0u8; 32])
+        };
+
+        // Deterministically probe root slot indices `0, 1, 2, ...` in batches of 3 (gap limit = 2).
+        let mut discovered_slots: Vec<String> = Vec::new();
+        let mut found_root_indices: Vec<u32> = Vec::new();
+        let mut max_nonempty_root_idx: Option<u32> = None;
+        let mut consecutive_empty = 0u32;
+        let mut r_idx = 0u32;
+        while consecutive_empty < 2 && r_idx < 12 && probe_root_id != [0u8; 32] {
+            let batch: Vec<u32> = (r_idx..r_idx + 3).collect();
+            let db_path = self.db_path.clone();
+            let pa = peer_assoc.clone();
+            let tok_key = *hierarchy.slot_token_key;
+            let ep0_sec = *hierarchy.vault_master_secret;
+            let results = block_on_tokio(join_all_tokio(batch.into_iter().map(|idx| {
+                let pa = pa.clone();
+                let db_path = db_path.clone();
+                async move {
+                    let slot = seed::derive_slot_hex_for_path(&tok_key, &[idx]);
+                    let info = vault_info_for_epoch(0, &slot);
+                    let secret = hkdf_derive_32(&ep0_sec, b"subverse-vault-v2", info.as_bytes());
+                    let (stream_id, key) = derive_stream_capability(&secret);
+                    let cap = StreamReadCap {
+                        stream_id: stream_id.clone(),
+                        pubkey: probe_root_id,
+                        script_hash: Some(probe_root_id),
+                        root_id: Some(probe_root_id),
+                        key: Some(key),
+                        secret: Some(secret),
+                    };
+                    let _ = register_read_cap_in_store(&db_path, &cap);
+                    let spec: Item = assoc::Association::derive_iter([
+                        (fit!("id"), stream_id.clone().fit()),
+                        (fit!("pubkey"), probe_root_id.to_vec().fit()),
+                        (fit!("script-hash"), probe_root_id.to_vec().fit()),
+                        (fit!("root-id"), probe_root_id.to_vec().fit()),
+                        (fit!("key"), key.to_vec().fit()),
+                        (fit!("secret"), secret.to_vec().fit()),
+                        (fit!("encrypted"), true.fit()),
+                        (fit!("share"), true.fit()),
+                        (fit!("timeout-ms"), Item::Int(450)),
+                    ])
+                    .fit();
+                    let _ = kcats_p2p::stream_sync(pa, spec).into_future().await;
+                    let ts = stream_tree_size_in_store(&db_path, &stream_id);
+                    (idx, slot, ts > 0)
+                }
+            })));
+            for (idx, slot, found) in results {
+                if found {
+                    discovered_slots.push(slot);
+                    found_root_indices.push(idx);
+                    max_nonempty_root_idx = Some(max_nonempty_root_idx.map_or(idx, |m| m.max(idx)));
+                    consecutive_empty = 0;
+                } else {
+                    consecutive_empty = consecutive_empty.saturating_add(1);
+                }
+            }
+            r_idx = r_idx.saturating_add(3);
+        }
+        // Also probe immediate child slots ([r, 0], [r, 1]) for discovered roots so paired device
+        // vaults (e.g. holding epoch rotations) are picked up immediately when already connected.
+        if !found_root_indices.is_empty() && probe_root_id != [0u8; 32] {
+            let child_paths: Vec<[u32; 2]> = found_root_indices
+                .iter()
+                .flat_map(|&r| [[r, 0], [r, 1]])
+                .collect();
+            let db_path = self.db_path.clone();
+            let pa = peer_assoc.clone();
+            let tok_key = *hierarchy.slot_token_key;
+            let ep0_sec = *hierarchy.vault_master_secret;
+            let child_results = block_on_tokio(join_all_tokio(child_paths.into_iter().map(|path| {
+                let pa = pa.clone();
+                let db_path = db_path.clone();
+                async move {
+                    let slot = seed::derive_slot_hex_for_path(&tok_key, &path);
+                    let info = vault_info_for_epoch(0, &slot);
+                    let secret = hkdf_derive_32(&ep0_sec, b"subverse-vault-v2", info.as_bytes());
+                    let (stream_id, key) = derive_stream_capability(&secret);
+                    let cap = StreamReadCap {
+                        stream_id: stream_id.clone(),
+                        pubkey: probe_root_id,
+                        script_hash: Some(probe_root_id),
+                        root_id: Some(probe_root_id),
+                        key: Some(key),
+                        secret: Some(secret),
+                    };
+                    let _ = register_read_cap_in_store(&db_path, &cap);
+                    let spec: Item = assoc::Association::derive_iter([
+                        (fit!("id"), stream_id.clone().fit()),
+                        (fit!("pubkey"), probe_root_id.to_vec().fit()),
+                        (fit!("script-hash"), probe_root_id.to_vec().fit()),
+                        (fit!("root-id"), probe_root_id.to_vec().fit()),
+                        (fit!("key"), key.to_vec().fit()),
+                        (fit!("secret"), secret.to_vec().fit()),
+                        (fit!("encrypted"), true.fit()),
+                        (fit!("share"), true.fit()),
+                        (fit!("timeout-ms"), Item::Int(450)),
+                    ])
+                    .fit();
+                    let _ = kcats_p2p::stream_sync(pa, spec).into_future().await;
+                    let ts = stream_tree_size_in_store(&db_path, &stream_id);
+                    (slot, ts > 0)
+                }
+            })));
+            for (slot, found) in child_results {
+                if found && !discovered_slots.contains(&slot) {
+                    discovered_slots.push(slot);
+                }
+            }
+        }
+        // Always assign recovery root slot index >= 1 so offline restore never collides with onboarding slot [0].
+        let next_recovery_root_idx = max_nonempty_root_idx.map(|m| m + 1).unwrap_or(1).max(1);
+
         // Restoring an existing 12-word phrase marks `profile_completed = true` and `publish_default_if_empty = false`
         // so the restored device never writes a competing genesis chunk that could fork an existing `root` stream
         // before connecting to a relay!
-        let mut drawer = match provision_drawer_from_master_seed(&*master_seed, None, true) {
+        let mut drawer = match provision_drawer_from_master_seed(
+            &*master_seed,
+            Some(vec![next_recovery_root_idx]),
+            true,
+        ) {
             Ok(dr) => dr,
             Err(msg) => {
                 return EvalOutcome {
@@ -4054,8 +4186,16 @@ impl SubverseNode {
                 };
             }
         };
+        for slot in &discovered_slots {
+            if !drawer.known_device_slots.contains(slot) {
+                drawer.known_device_slots.push(slot.clone());
+            }
+        }
+        // Retain cold_recovery_dh_sk transiently in RAM (never persisted) so rotations/personas arriving
+        // after connect_relay can still open cold recovery boxes during disaster recovery.
+        self.inner.lock().unwrap().pending_cold_recovery_dh_sk =
+            Some(Zeroizing::new(*cold_recovery_dh_sk));
 
-        let peer_assoc = self.inner.lock().unwrap().peer_assoc.clone();
         let r_spec = assoc::Association::derive_iter([
             (fit!("id"), drawer.root_address.clone().fit()),
             (fit!("root-id"), drawer.root_id_bytes.to_vec().fit()),
@@ -4069,102 +4209,152 @@ impl SubverseNode {
         .fit();
         let _ = block_on_tokio(kcats_p2p::stream_sync(peer_assoc.clone(), r_spec).into_future());
 
-        // Best-effort sync of DHT device manifest + `"personas"` role streams to recover cold & drawer personas.
+        // Best-effort sync of VaultEpochRotation chains + `"personas"` role streams from discovered slots.
         let anchor_rec_init = drawer.normalized_personas()[0].clone();
-        let anchor_keys_init = NodeKeys::from_drawer_and_persona(
+        let mut anchor_keys_init = NodeKeys::from_drawer_and_persona(
             &drawer,
             &anchor_rec_init,
             &anchor_rec_init,
             false,
         );
-        let (dht_key, aead_key) = device_manifest_dht_keys(&anchor_keys_init.vault_master_secret);
-        let remote_slots = block_on_tokio(dht_get_bytes_async(&peer_assoc, &dht_key))
-            .and_then(|ct| {
-                graph_store::aead_open(&aead_key, &[], b"subverse-device-manifest-v1", &ct).ok()
-            })
-            .and_then(|pt| serde_json::from_slice::<DhtSlotListV1>(&pt).ok())
-            .map(|p| sanitize_slot_list(p.slots))
-            .unwrap_or_default();
+        let mut known_epochs: Vec<(u32, [u8; 32])> = anchor_keys_init.all_vault_epoch_secrets();
+        let mut ep_idx = 0usize;
+        while ep_idx < known_epochs.len() {
+            let (ep, ep_sec) = known_epochs[ep_idx];
+            ep_idx += 1;
+            for slot in discovered_slots.clone() {
+                let vcap = anchor_keys_init.derive_vault_read_cap_for_slot_at_epoch(&slot, ep, &ep_sec);
+                let _ = register_read_cap_in_store(&self.db_path, &vcap);
+                let _ = block_on_tokio(
+                    kcats_p2p::stream_sync(peer_assoc.clone(), vcap.to_watch_spec(0, true))
+                        .into_future(),
+                );
+                let (v_items, _) = read_stream_with_frontier(&self.db_path, &vcap.stream_id);
+                for v_item in &v_items {
+                    if let Some(e) = extract_assoc_entries(v_item) {
+                        if let Some(rot) = parse_vault_epoch_rotation_entry(&e) {
+                            if !known_epochs.iter().any(|(x, _)| *x == rot.epoch) {
+                                if let Some(new_sec) = try_open_vault_epoch_rotation(
+                                    &rot,
+                                    &drawer.device_slot_hex,
+                                    &drawer.working_dh_sk,
+                                    Some(&*cold_recovery_dh_sk),
+                                ) {
+                                    known_epochs.push((rot.epoch, new_sec));
+                                    if rot.epoch > drawer.vault_epoch {
+                                        let prev_ep = drawer.vault_epoch;
+                                        let prev_sec = drawer.vault_master_secret;
+                                        if !drawer
+                                            .historical_vault_secrets
+                                            .iter()
+                                            .any(|(h, _)| *h == prev_ep)
+                                        {
+                                            drawer.historical_vault_secrets.push((prev_ep, prev_sec));
+                                        }
+                                        drawer.vault_epoch = rot.epoch;
+                                        drawer.vault_master_secret = new_sec;
+                                        anchor_keys_init = NodeKeys::from_drawer_and_persona(
+                                            &drawer,
+                                            &anchor_rec_init,
+                                            &anchor_rec_init,
+                                            false,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let remote_slots = discovered_slots;
         for slot in &remote_slots {
             if !drawer.known_device_slots.contains(slot) {
                 drawer.known_device_slots.push(slot.clone());
             }
-            let pcap = anchor_keys_init.derive_role_read_cap_for_slot("personas", slot);
-            let _ = register_read_cap_in_store(&self.db_path, &pcap);
-            let _ = block_on_tokio(
-                kcats_p2p::stream_sync(peer_assoc.clone(), pcap.to_watch_spec(0, true)).into_future(),
-            );
-            let (p_items, _) = read_stream_with_frontier(&self.db_path, &pcap.stream_id);
-            for p_item in &p_items {
-                let Some(e) = extract_assoc_entries(p_item) else {
-                    continue;
-                };
-                if e.get("type").and_then(item_as_str).as_deref() != Some("VaultPersona") {
-                    continue;
-                }
-                let Some(parsed) = parse_vault_persona_entry(&e) else {
-                    continue;
-                };
-                if parsed.index == 0
-                    || drawer
-                        .personas
-                        .iter()
-                        .any(|p| p.root_address == parsed.root_address)
-                {
-                    continue;
-                }
-                let eff_label = if !parsed.label.trim().is_empty() {
-                    parsed.label.clone()
-                } else if parsed.is_anonymous {
-                    format!("Anon #{}", parsed.index)
-                } else {
-                    format!("Persona #{}", parsed.index)
-                };
-                let rec_res = if parsed.cold_derived {
-                    reconstruct_cold_persona_record(
-                        &*master_seed,
-                        &drawer.persona_drawer_secret,
-                        &drawer.device_slot_hex,
-                        parsed.index,
-                        parsed.is_anonymous,
-                        eff_label,
-                        parsed.avatar_glyph.clone(),
-                    )
-                } else {
-                    mint_drawer_persona_record(
-                        &drawer.persona_drawer_secret,
-                        &drawer.device_slot_hex,
-                        parsed.index,
-                        parsed.is_anonymous,
-                        eff_label,
-                        parsed.avatar_glyph.clone(),
-                    )
-                };
-                if let Ok(mut nr) = rec_res {
-                    if nr.root_address == parsed.root_address {
-                        nr.root_published = parsed.root_published;
-                        if nr.root_published {
-                            let psync = assoc::Association::derive_iter([
-                                (fit!("id"), nr.root_address.clone().fit()),
-                                (fit!("root-id"), nr.root_id_bytes.to_vec().fit()),
-                                (fit!("script-hash"), nr.root_id_bytes.to_vec().fit()),
-                                (fit!("kind"), fit!("root")),
-                                (fit!("encrypted"), false.fit()),
-                                (fit!("timeout-ms"), Item::Int(800)),
-                                (fit!("min-tree-size"), Item::Int(1)),
-                                (fit!("share"), true.fit()),
-                            ])
-                            .fit();
-                            let _ = block_on_tokio(
-                                kcats_p2p::stream_sync(peer_assoc.clone(), psync).into_future(),
-                            );
+            for (ep, ep_sec) in &known_epochs {
+                let pcap = anchor_keys_init.derive_role_read_cap_for_slot_at_epoch(
+                    "personas",
+                    slot,
+                    *ep,
+                    ep_sec,
+                );
+                let _ = register_read_cap_in_store(&self.db_path, &pcap);
+                let _ = block_on_tokio(
+                    kcats_p2p::stream_sync(peer_assoc.clone(), pcap.to_watch_spec(0, true))
+                        .into_future(),
+                );
+                let (p_items, _) = read_stream_with_frontier(&self.db_path, &pcap.stream_id);
+                for p_item in &p_items {
+                    let Some(e) = extract_assoc_entries(p_item) else {
+                        continue;
+                    };
+                    if e.get("type").and_then(item_as_str).as_deref() != Some("VaultPersona") {
+                        continue;
+                    }
+                    let Some(parsed) = parse_vault_persona_entry(&e) else {
+                        continue;
+                    };
+                    if parsed.index == 0
+                        || drawer
+                            .personas
+                            .iter()
+                            .any(|p| p.root_address == parsed.root_address)
+                    {
+                        continue;
+                    }
+                    let eff_label = if !parsed.label.trim().is_empty() {
+                        parsed.label.clone()
+                    } else if parsed.is_anonymous {
+                        format!("Anon #{}", parsed.index)
+                    } else {
+                        format!("Persona #{}", parsed.index)
+                    };
+                    let rec_opt = if parsed.cold_derived {
+                        reconstruct_cold_persona_record(
+                            &*master_seed,
+                            parsed.index,
+                            parsed.is_anonymous,
+                            eff_label,
+                            parsed.avatar_glyph.clone(),
+                        )
+                        .ok()
+                    } else {
+                        hydrate_isolated_persona_record(
+                            &parsed,
+                            &anchor_rec_init,
+                            &drawer.device_slot_hex,
+                            Some(&*cold_recovery_dh_sk),
+                            eff_label,
+                        )
+                    };
+                    if let Some(mut nr) = rec_opt {
+                        if nr.root_address == parsed.root_address {
+                            nr.root_published = parsed.root_published;
+                            if nr.root_published {
+                                let psync = assoc::Association::derive_iter([
+                                    (fit!("id"), nr.root_address.clone().fit()),
+                                    (fit!("root-id"), nr.root_id_bytes.to_vec().fit()),
+                                    (fit!("script-hash"), nr.root_id_bytes.to_vec().fit()),
+                                    (fit!("kind"), fit!("root")),
+                                    (fit!("encrypted"), false.fit()),
+                                    (fit!("timeout-ms"), Item::Int(800)),
+                                    (fit!("min-tree-size"), Item::Int(1)),
+                                    (fit!("share"), true.fit()),
+                                ])
+                                .fit();
+                                let _ = block_on_tokio(
+                                    kcats_p2p::stream_sync(peer_assoc.clone(), psync).into_future(),
+                                );
+                            }
+                            drawer.personas.push(nr);
                         }
-                        drawer.personas.push(nr);
                     }
                 }
             }
         }
         drawer.sync_legacy_fields_from_active();
+        drop(cold_recovery_dh_sk);
         drop(master_seed);
 
         if let Err(msg) = save_drawer_state(&self.host, &drawer) {
@@ -4921,6 +5111,10 @@ impl SubverseNode {
                         device_name: guard.device_name.clone(),
                         hop_depth: keys.hop_depth.max(1),
                         updated_at_ms: 0,
+                        slot_path: keys.slot_path.clone(),
+                        working_pk: (keys.author_pk != [0u8; 32]).then_some(keys.author_pk),
+                        working_dh_pk: (keys.working_dh_pk != [0u8; 32])
+                            .then_some(keys.working_dh_pk),
                     },
                 );
             }
@@ -4936,6 +5130,9 @@ impl SubverseNode {
                         device_name: format!("Device {}", &slot[..8.min(slot.len())]),
                         hop_depth: 1,
                         updated_at_ms: 0,
+                        slot_path: Vec::new(),
+                        working_pk: None,
+                        working_dh_pk: None,
                     },
                 );
             }
@@ -4992,8 +5189,13 @@ impl SubverseNode {
             Ok(s) => s,
             Err(msg) => return PairDeviceStage::Failed { message: msg },
         };
+        let wdh_seed = match seed::os_csprng_32() {
+            Ok(s) => s,
+            Err(msg) => return PairDeviceStage::Failed { message: msg },
+        };
         let (ephem_dh_sk, ephem_dh_pk) = dh_keypair_from_seed(&*ephem_seed);
         let (new_working_sk, new_working_pk) = signing_keypair_from_seed(&*wk_seed);
+        let (new_working_dh_sk, new_working_dh_pk) = dh_keypair_from_seed(&*wdh_seed);
         let new_device_slot = derive_device_slot_from_pubkey(&new_working_pk);
 
         let session_id = hex::encode(&secret_k[..8]);
@@ -5037,6 +5239,8 @@ impl SubverseNode {
                 ephemeral_dh_sk: Some(ephem_dh_sk),
                 new_working_sk: Some(new_working_sk),
                 new_working_pk: Some(new_working_pk),
+                new_working_dh_sk: Some(new_working_dh_sk),
+                new_working_dh_pk: Some(new_working_dh_pk),
                 new_device_slot: Some(new_device_slot),
                 peer_ephemeral_dh_pub: None,
                 watcher_abort: None,
@@ -5109,6 +5313,8 @@ impl SubverseNode {
                 ephemeral_dh_sk: Some(ephem_dh_sk),
                 new_working_sk: None,
                 new_working_pk: Some(decoded.new_working_pk),
+                new_working_dh_sk: None,
+                new_working_dh_pk: None,
                 new_device_slot: Some(derive_device_slot_from_pubkey(&decoded.new_working_pk)),
                 peer_ephemeral_dh_pub: Some(decoded.new_ephemeral_dh_pub),
                 watcher_abort: None,
@@ -5247,14 +5453,30 @@ impl SubverseNode {
                 .map(|d| {
                     d.normalized_personas()
                         .into_iter()
-                        .map(|p| PairGrantPersonaMeta {
-                            index: p.index,
-                            is_anonymous: p.is_anonymous,
-                            cold_derived: p.cold_derived,
-                            label: p.label.clone(),
-                            avatar_glyph: p.avatar_glyph.clone(),
-                            root_address: p.root_address.clone(),
-                            root_published: p.root_published,
+                        .map(|p| {
+                            let grant_edn = if p.index > 0 && !p.deleg_bundle_edn.is_empty() {
+                                build_kcats_chain_grant(&p.deleg_bundle_edn, &nwpk)
+                                    .map(|v| v.0)
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            PairGrantPersonaMeta {
+                                index: p.index,
+                                is_anonymous: p.is_anonymous,
+                                cold_derived: p.cold_derived,
+                                label: p.label.clone(),
+                                avatar_glyph: p.avatar_glyph.clone(),
+                                root_address: p.root_address.clone(),
+                                root_published: p.root_published,
+                                root_pk: p.root_pk,
+                                grant_edn,
+                                persona_dh_sk: p.persona_dh_sk,
+                                persona_dh_pk: p.persona_dh_pk,
+                                persona_group_secret: p.persona_group_secret,
+                                persona_slot_key: p.persona_slot_key,
+                                cold_recovery_box: p.cold_recovery_box.clone(),
+                            }
                         })
                         .collect()
                 })
@@ -5308,6 +5530,44 @@ impl SubverseNode {
         let _ = block_on_tokio(kcats_p2p::stream_sync(peer_assoc.clone(), r_sync).into_future());
         let root_tree_size = stream_tree_size_in_store(&self.db_path, &keys.root_address).max(1);
 
+        // Allocate deterministic child slot path from authorizer's slot tree.
+        let (assigned_slot_path, assigned_device_slot, updated_drawer_counter) = {
+            let mut guard = self.inner.lock().unwrap();
+            let base_path = guard
+                .drawer_state
+                .as_ref()
+                .map(|d| {
+                    if d.slot_path.is_empty() {
+                        vec![0u32]
+                    } else {
+                        d.slot_path.clone()
+                    }
+                })
+                .unwrap_or_else(|| vec![0u32]);
+            let mut child_idx = guard
+                .drawer_state
+                .as_ref()
+                .map(|d| d.pair_child_counter)
+                .unwrap_or(0);
+            let mut candidate_path = base_path.clone();
+            candidate_path.push(child_idx);
+            let mut candidate_slot =
+                seed::derive_slot_hex_for_path(&keys.slot_token_key, &candidate_path);
+            while keys.base_known_device_slots.contains(&candidate_slot) && child_idx < 1024 {
+                child_idx = child_idx.saturating_add(1);
+                candidate_path = base_path.clone();
+                candidate_path.push(child_idx);
+                candidate_slot =
+                    seed::derive_slot_hex_for_path(&keys.slot_token_key, &candidate_path);
+            }
+            if let Some(ref mut dr) = guard.drawer_state {
+                dr.pair_child_counter = child_idx.saturating_add(1);
+            }
+            (candidate_path, candidate_slot, child_idx.saturating_add(1))
+        };
+        let _ = new_slot;
+        let new_slot = assigned_device_slot.clone();
+
         let mut merged_slots = keys.base_known_device_slots.clone();
         if !merged_slots.contains(&new_slot) {
             merged_slots.push(new_slot.clone());
@@ -5317,7 +5577,14 @@ impl SubverseNode {
             grant_edn,
             root_pk: keys.root_pk,
             vault_master_secret: keys.vault_master_secret,
-            persona_drawer_secret: keys.persona_drawer_secret,
+            cold_recovery_dh_pk: keys.cold_recovery_dh_pk,
+            slot_token_key: keys.slot_token_key,
+            assigned_device_slot,
+            assigned_slot_path,
+            vault_epoch: keys.vault_epoch,
+            historical_vault_secrets: keys.historical_vault_secrets.clone(),
+            persona0_group_secret: keys.persona_group_secret,
+            persona0_slot_key: keys.persona_slot_key,
             persona_dh_sk: keys.dh_secret,
             persona_dh_pk: keys.dh_public,
             known_device_slots: merged_slots.clone(),
@@ -5375,13 +5642,14 @@ impl SubverseNode {
 
         if let Some((mut dr, _)) = load_or_migrate_drawer_state(&self.host) {
             dr.known_device_slots = merged_slots.clone();
+            dr.pair_child_counter = updated_drawer_counter;
             let _ = save_drawer_state(&self.host, &dr);
         }
         {
             let mut kw = self.keys.write().unwrap();
             kw.base_known_device_slots = merged_slots.clone();
-            let p_slot = seed::derive_persona_device_slot(
-                &kw.persona_drawer_secret,
+            let p_slot = seed::derive_persona_device_slot_with_key(
+                &kw.persona_slot_key,
                 &new_slot,
                 kw.persona_index,
             );
@@ -5396,8 +5664,8 @@ impl SubverseNode {
             }
             for pk in guard.personas_keys.values_mut() {
                 pk.base_known_device_slots = merged_slots.clone();
-                let ps = seed::derive_persona_device_slot(
-                    &pk.persona_drawer_secret,
+                let ps = seed::derive_persona_device_slot_with_key(
+                    &pk.persona_slot_key,
                     &new_slot,
                     pk.persona_index,
                 );
@@ -5435,8 +5703,17 @@ impl SubverseNode {
 
     pub fn upgrade_delegation_with_mnemonic(&self, phrase: String, passphrase: String) -> EvalOutcome {
         let keys = self.keys_snapshot();
-        let depth = self.inner.lock().unwrap().env.stack.len() as u32;
-        if !keys.provisioned {
+        let (anchor_keys, depth) = {
+            let g = self.inner.lock().unwrap();
+            let ak = g
+                .personas_order
+                .first()
+                .and_then(|r| g.personas_keys.get(r))
+                .cloned()
+                .unwrap_or_else(|| keys.clone());
+            (ak, g.env.stack.len() as u32)
+        };
+        if !anchor_keys.provisioned {
             return EvalOutcome {
                 ok: false,
                 error_message: Some("Identity is not provisioned.".to_string()),
@@ -5458,10 +5735,16 @@ impl SubverseNode {
         let hierarchy = seed::derive_master_hierarchy(&*master_seed);
         let (raw_root_sk, root_pk) = signing_keypair_from_seed(&*hierarchy.root_sk_seed);
         let root_sk = Zeroizing::new(raw_root_sk);
+        let (raw_cold_sk, _) = dh_keypair_from_seed(&*hierarchy.cold_recovery_dh_seed);
+        let cold_sk = Zeroizing::new(raw_cold_sk);
 
         let (new_bundle_edn, new_lock_edn, new_signer_edn, derived_root_id, derived_child_hash) =
-            match build_kcats_delegated_bundle(&root_pk, &*root_sk, &keys.author_pk, &keys.author_sk)
-            {
+            match build_kcats_delegated_bundle(
+                &root_pk,
+                &*root_sk,
+                &anchor_keys.author_pk,
+                &anchor_keys.author_sk,
+            ) {
                 Ok(v) => v,
                 Err(msg) => {
                     return EvalOutcome {
@@ -5471,7 +5754,7 @@ impl SubverseNode {
                     };
                 }
             };
-        if derived_root_id != keys.root_id_bytes || root_pk != keys.root_pk {
+        if derived_root_id != anchor_keys.root_id_bytes || root_pk != anchor_keys.root_pk {
             return EvalOutcome {
                 ok: false,
                 error_message: Some(
@@ -5480,17 +5763,17 @@ impl SubverseNode {
                 stack_depth: depth,
             };
         }
-        if keys.child_hash != [0u8; 32] {
-            let expected_matches = if keys.supports_chain_delegation {
-                derived_child_hash == keys.child_hash
+        if anchor_keys.child_hash != [0u8; 32] {
+            let expected_matches = if anchor_keys.supports_chain_delegation {
+                derived_child_hash == anchor_keys.child_hash
             } else {
                 let derived_inner_hash = serialize::parse(new_bundle_edn.clone())
                     .ok()
                     .and_then(|mut l| l.pop_front())
                     .and_then(|it| extract_assoc_entries(&it))
                     .and_then(|e| e.get("child-inner-hash").and_then(extract_bytes_32));
-                derived_child_hash == keys.child_hash
-                    || derived_inner_hash == Some(keys.child_hash)
+                derived_child_hash == anchor_keys.child_hash
+                    || derived_inner_hash == Some(anchor_keys.child_hash)
             };
             if !expected_matches {
                 return EvalOutcome {
@@ -5505,11 +5788,11 @@ impl SubverseNode {
 
         let peer_assoc = self.inner.lock().unwrap().peer_assoc.clone();
         // Best-effort sync of latest root head (e.g. to pull prior revocations) before publishing 1-hop delegation
-        let cur_root_ts = stream_tree_size_in_store(&self.db_path, &keys.root_address);
+        let cur_root_ts = stream_tree_size_in_store(&self.db_path, &anchor_keys.root_address);
         let r_sync = assoc::Association::derive_iter([
-            (fit!("id"), keys.root_address.clone().fit()),
-            (fit!("root-id"), keys.root_id_bytes.to_vec().fit()),
-            (fit!("script-hash"), keys.root_id_bytes.to_vec().fit()),
+            (fit!("id"), anchor_keys.root_address.clone().fit()),
+            (fit!("root-id"), anchor_keys.root_id_bytes.to_vec().fit()),
+            (fit!("script-hash"), anchor_keys.root_id_bytes.to_vec().fit()),
             (fit!("kind"), fit!("root")),
             (fit!("encrypted"), false.fit()),
             (fit!("timeout-ms"), Item::Int(600)),
@@ -5518,14 +5801,57 @@ impl SubverseNode {
         ])
         .fit();
         let _ = block_on_tokio(kcats_p2p::stream_sync(peer_assoc.clone(), r_sync).into_future());
-        drop(root_sk);
-        drop(master_seed);
 
-        if let Some((mut dr, _)) = load_or_migrate_drawer_state(&self.host) {
-            dr.deleg_bundle_edn = new_bundle_edn.clone();
-            dr.hop_depth = 1;
-            dr.child_hash = derived_child_hash;
-            dr.personas = dr.normalized_personas();
+        let mut upgraded_personas: HashMap<String, (String, String, String, [u8; 32])> =
+            HashMap::new();
+        upgraded_personas.insert(
+            anchor_keys.root_address.clone(),
+            (
+                new_bundle_edn.clone(),
+                new_lock_edn.clone(),
+                new_signer_edn.clone(),
+                derived_child_hash,
+            ),
+        );
+
+        let updated_drawer_opt = if let Some((mut dr, _)) = load_or_migrate_drawer_state(&self.host)
+        {
+            let mut norm = dr.normalized_personas();
+            for rec in &mut norm {
+                if rec.index == 0 {
+                    rec.deleg_bundle_edn = new_bundle_edn.clone();
+                    rec.hop_depth = 1;
+                    rec.child_hash = derived_child_hash;
+                    upgraded_personas.insert(
+                        rec.root_address.clone(),
+                        (
+                            new_bundle_edn.clone(),
+                            new_lock_edn.clone(),
+                            new_signer_edn.clone(),
+                            derived_child_hash,
+                        ),
+                    );
+                } else if !rec.cold_derived && !rec.cold_recovery_box.is_empty() {
+                    if let Ok((p_rsk, p_rpk)) = derive_hot_persona_root_keypair_from_cold_box(
+                        &*cold_sk,
+                        rec.index,
+                        &rec.cold_recovery_box,
+                    ) {
+                        if let Ok((pb, pl, ps, _psh, pch)) = build_kcats_delegated_bundle(
+                            &p_rpk,
+                            &*p_rsk,
+                            &rec.working_pk,
+                            &rec.working_sk,
+                        ) {
+                            rec.deleg_bundle_edn = pb.clone();
+                            rec.hop_depth = 1;
+                            rec.child_hash = pch;
+                            upgraded_personas.insert(rec.root_address.clone(), (pb, pl, ps, pch));
+                        }
+                    }
+                }
+            }
+            dr.personas = norm;
             dr.sync_legacy_fields_from_active();
             if let Err(msg) = save_drawer_state(&self.host, &dr) {
                 return EvalOutcome {
@@ -5534,73 +5860,117 @@ impl SubverseNode {
                     stack_depth: depth,
                 };
             }
-        }
-
-        // Upgrade in-place keystore & stream_keyring for ALL local writable script-authenticated streams!
-        let mut sids_to_update: Vec<String> = vec![
-            keys.vault_cap.stream_id.clone(),
-            derive_profile_stream_id_for_slot(&keys.root_id_bytes, &keys.device_slot_hex),
-        ];
-        {
-            let mut kw = self.keys.write().unwrap();
-            kw.deleg_bundle_edn = new_bundle_edn;
-            kw.deleg_lock_edn = new_lock_edn.clone();
-            kw.deleg_signer_edn = new_signer_edn.clone();
-            kw.hop_depth = 1;
-            kw.supports_chain_delegation = true;
-            kw.child_hash = derived_child_hash;
-            if let Some((_, _, rid)) = kw.vault_cap.script_auth {
-                kw.vault_cap.script_auth =
-                    Some((new_lock_edn.clone(), new_signer_edn.clone(), rid));
-            }
-        }
-        let mut upgraded_vault_writes = Vec::new();
-        {
-            let keys_after = self.keys_snapshot();
-            let mut guard = self.inner.lock().unwrap();
-            if let Some(ref mut gdr) = guard.drawer_state {
-                gdr.deleg_bundle_edn = keys_after.deleg_bundle_edn.clone();
-                gdr.hop_depth = 1;
-                gdr.child_hash = derived_child_hash;
-                gdr.personas = gdr.normalized_personas();
-            }
-            if let Some(pr) = guard.persona_records.get_mut(&keys_after.root_address) {
-                pr.deleg_bundle_edn = keys_after.deleg_bundle_edn.clone();
-                pr.hop_depth = 1;
-                pr.child_hash = derived_child_hash;
-            }
-            if let Some(pk) = guard.personas_keys.get_mut(&keys_after.root_address) {
-                pk.deleg_bundle_edn = keys_after.deleg_bundle_edn.clone();
-                pk.deleg_lock_edn = new_lock_edn.clone();
-                pk.deleg_signer_edn = new_signer_edn.clone();
-                pk.hop_depth = 1;
-                pk.supports_chain_delegation = true;
-                pk.child_hash = derived_child_hash;
-                if let Some((_, _, rid)) = pk.vault_cap.script_auth {
-                    pk.vault_cap.script_auth =
-                        Some((new_lock_edn.clone(), new_signer_edn.clone(), rid));
-                }
-            }
-            if let Some(rcaps) = guard.persona_role_caps.get_mut(&keys_after.root_address) {
-                for cap in rcaps.values_mut() {
-                    if let Some((_, _, rid)) = cap.script_auth {
-                        cap.script_auth = Some((new_lock_edn.clone(), new_signer_edn.clone(), rid));
+            Some(dr)
+        } else {
+            let mem_recs: Vec<seed::PersistedPersonaRecord> = self
+                .inner
+                .lock()
+                .unwrap()
+                .persona_records
+                .values()
+                .cloned()
+                .collect();
+            for rec in &mem_recs {
+                if rec.index > 0 && !rec.cold_derived && !rec.cold_recovery_box.is_empty() {
+                    if let Ok((p_rsk, p_rpk)) = derive_hot_persona_root_keypair_from_cold_box(
+                        &*cold_sk,
+                        rec.index,
+                        &rec.cold_recovery_box,
+                    ) {
+                        if let Ok((pb, pl, ps, _psh, pch)) = build_kcats_delegated_bundle(
+                            &p_rpk,
+                            &*p_rsk,
+                            &rec.working_pk,
+                            &rec.working_sk,
+                        ) {
+                            upgraded_personas.insert(rec.root_address.clone(), (pb, pl, ps, pch));
+                        }
                     }
                 }
             }
-            for cap in guard.role_caps.values_mut() {
-                sids_to_update.push(cap.stream_id.clone());
-                if let Some((_, _, rid)) = cap.script_auth {
-                    cap.script_auth = Some((new_lock_edn.clone(), new_signer_edn.clone(), rid));
+            None
+        };
+        drop(cold_sk);
+        drop(root_sk);
+        drop(master_seed);
+
+        // Upgrade in-place keystore & stream_keyring for ALL local writable script-authenticated streams!
+        let mut sids_with_auth: Vec<(String, String, String)> = Vec::new();
+        let mut upgraded_vault_writes = Vec::new();
+        let upgraded_bundles: Vec<String> = upgraded_personas
+            .values()
+            .map(|(pb, _, _, _)| pb.clone())
+            .collect();
+        {
+            let mut guard = self.inner.lock().unwrap();
+            if let Some(dr) = updated_drawer_opt {
+                guard.drawer_state = Some(dr);
+            } else if let Some(ref mut gdr) = guard.drawer_state {
+                let mut norm = gdr.normalized_personas();
+                for rec in &mut norm {
+                    if let Some((pb, _, _, pch)) = upgraded_personas.get(&rec.root_address) {
+                        rec.deleg_bundle_edn = pb.clone();
+                        rec.hop_depth = 1;
+                        rec.child_hash = *pch;
+                    }
+                }
+                gdr.personas = norm;
+                gdr.sync_legacy_fields_from_active();
+            }
+            for (proot, (pb, pl, ps, pch)) in &upgraded_personas {
+                if let Some(pr) = guard.persona_records.get_mut(proot) {
+                    pr.deleg_bundle_edn = pb.clone();
+                    pr.hop_depth = 1;
+                    pr.child_hash = *pch;
+                }
+                if let Some(pk) = guard.personas_keys.get_mut(proot) {
+                    pk.deleg_bundle_edn = pb.clone();
+                    pk.deleg_lock_edn = pl.clone();
+                    pk.deleg_signer_edn = ps.clone();
+                    pk.hop_depth = 1;
+                    pk.supports_chain_delegation = true;
+                    pk.child_hash = *pch;
+                    if let Some((_, _, rid)) = pk.vault_cap.script_auth {
+                        pk.vault_cap.script_auth = Some((pl.clone(), ps.clone(), rid));
+                    }
+                    sids_with_auth.push((pk.vault_cap.stream_id.clone(), pl.clone(), ps.clone()));
+                    sids_with_auth.push((
+                        derive_profile_stream_id_for_slot(&pk.root_id_bytes, &pk.device_slot_hex),
+                        pl.clone(),
+                        ps.clone(),
+                    ));
+                }
+                if let Some(rcaps) = guard.persona_role_caps.get_mut(proot) {
+                    for cap in rcaps.values_mut() {
+                        sids_with_auth.push((cap.stream_id.clone(), pl.clone(), ps.clone()));
+                        if let Some((_, _, rid)) = cap.script_auth {
+                            cap.script_auth = Some((pl.clone(), ps.clone(), rid));
+                        }
+                    }
                 }
             }
             for w in guard.weaves.values_mut() {
-                for ocap in &mut w.output_caps {
-                    sids_to_update.push(ocap.stream_id.clone());
-                    if let Some((_, _, rid)) = ocap.script_auth {
-                        ocap.script_auth = Some((new_lock_edn.clone(), new_signer_edn.clone(), rid));
+                let auth_opt = w
+                    .owner_root
+                    .as_deref()
+                    .and_then(|r| upgraded_personas.get(r))
+                    .or_else(|| upgraded_personas.get(&anchor_keys.root_address));
+                if let Some((_, pl, ps, _)) = auth_opt {
+                    for ocap in &mut w.output_caps {
+                        sids_with_auth.push((ocap.stream_id.clone(), pl.clone(), ps.clone()));
+                        if let Some((_, _, rid)) = ocap.script_auth {
+                            ocap.script_auth = Some((pl.clone(), ps.clone(), rid));
+                        }
                     }
                 }
+            }
+            let active_root_now = guard.active_root_address.clone();
+            if let Some(active_pk) = guard.personas_keys.get(&active_root_now).cloned() {
+                let mut kw = self.keys.write().unwrap();
+                *kw = active_pk;
+            }
+            if let Some(active_rcaps) = guard.persona_role_caps.get(&active_root_now).cloned() {
+                guard.role_caps = active_rcaps;
             }
             if let Some(mcap) = guard.role_caps.get("media").cloned() {
                 guard.media_index_pipe = block_on_tokio(
@@ -5608,23 +5978,28 @@ impl SubverseNode {
                 )
                 .ok();
             }
-            maybe_queue_own_vault_device_write(&keys_after, &mut guard, &mut upgraded_vault_writes);
+            let anchor_keys_after = guard
+                .personas_keys
+                .get(&anchor_keys.root_address)
+                .cloned()
+                .unwrap_or_else(|| anchor_keys.clone());
+            maybe_queue_own_vault_device_write(
+                &anchor_keys_after,
+                &mut guard,
+                &mut upgraded_vault_writes,
+            );
         }
         flush_pending_writes_sync(&peer_assoc, upgraded_vault_writes);
         if let Ok(shared) = kcats_db::open_shared_store(&self.db_path) {
             if let Ok(store) = shared.lock() {
-                for (h, l_edn) in build_lock_preimage_map_from_bundle_edn(
-                    &self.keys_snapshot().deleg_bundle_edn,
-                ) {
-                    let _ = store.put_lock_script(&h, &l_edn);
+                for pb in &upgraded_bundles {
+                    for (h, l_edn) in build_lock_preimage_map_from_bundle_edn(pb) {
+                        let _ = store.put_lock_script(&h, &l_edn);
+                    }
                 }
-                for sid in &sids_to_update {
+                for (sid, pl, ps) in &sids_with_auth {
                     if store.stream_info(sid).is_ok() {
-                        let _ = store.put_script_keyring(
-                            sid,
-                            Some(new_lock_edn.as_str()),
-                            Some(new_signer_edn.as_str()),
-                        );
+                        let _ = store.put_script_keyring(sid, Some(pl.as_str()), Some(ps.as_str()));
                     }
                 }
             }
@@ -5646,8 +6021,17 @@ impl SubverseNode {
         reason: Option<String>,
     ) -> EvalOutcome {
         let keys = self.keys_snapshot();
-        let depth = self.inner.lock().unwrap().env.stack.len() as u32;
-        if !keys.provisioned {
+        let (anchor_keys, depth) = {
+            let g = self.inner.lock().unwrap();
+            let ak = g
+                .personas_order
+                .first()
+                .and_then(|r| g.personas_keys.get(r))
+                .cloned()
+                .unwrap_or_else(|| keys.clone());
+            (ak, g.env.stack.len() as u32)
+        };
+        if !anchor_keys.provisioned {
             return EvalOutcome {
                 ok: false,
                 error_message: Some("Identity is not provisioned.".to_string()),
@@ -5676,8 +6060,10 @@ impl SubverseNode {
         let hierarchy = seed::derive_master_hierarchy(&*master_seed);
         let (raw_root_sk, root_pk) = signing_keypair_from_seed(&*hierarchy.root_sk_seed);
         let root_sk = Zeroizing::new(raw_root_sk);
+        let (raw_cold_sk, _) = dh_keypair_from_seed(&*hierarchy.cold_recovery_dh_seed);
+        let cold_sk = Zeroizing::new(raw_cold_sk);
 
-        if root_pk != keys.root_pk {
+        if root_pk != anchor_keys.root_pk {
             return EvalOutcome {
                 ok: false,
                 error_message: Some("Recovery phrase does not match this Subverse root.".to_string()),
@@ -5685,13 +6071,22 @@ impl SubverseNode {
             };
         }
 
-        let peer_assoc = self.inner.lock().unwrap().peer_assoc.clone();
+        let (peer_assoc, published_hot_personas) = {
+            let g = self.inner.lock().unwrap();
+            let hot = g
+                .persona_records
+                .values()
+                .filter(|rec| rec.index > 0 && rec.root_published && !rec.cold_recovery_box.is_empty())
+                .cloned()
+                .collect::<Vec<_>>();
+            (g.peer_assoc.clone(), hot)
+        };
         // Best-effort sync of latest root head before appending a revocation so we never fork root_address.
-        let cur_root_ts = stream_tree_size_in_store(&self.db_path, &keys.root_address);
+        let cur_root_ts = stream_tree_size_in_store(&self.db_path, &anchor_keys.root_address);
         let r_sync = assoc::Association::derive_iter([
-            (fit!("id"), keys.root_address.clone().fit()),
-            (fit!("root-id"), keys.root_id_bytes.to_vec().fit()),
-            (fit!("script-hash"), keys.root_id_bytes.to_vec().fit()),
+            (fit!("id"), anchor_keys.root_address.clone().fit()),
+            (fit!("root-id"), anchor_keys.root_id_bytes.to_vec().fit()),
+            (fit!("script-hash"), anchor_keys.root_id_bytes.to_vec().fit()),
             (fit!("kind"), fit!("root")),
             (fit!("encrypted"), false.fit()),
             (fit!("timeout-ms"), Item::Int(600)),
@@ -5713,7 +6108,10 @@ impl SubverseNode {
         if let Some(r) = reason.filter(|s| !s.trim().is_empty()) {
             target_pairs.push((fit!("reason"), r.fit()));
         }
-        let target_item = assoc::Association::derive_iter(target_pairs).fit();
+        let target_item: Item = assoc::Association::derive_iter(target_pairs).fit();
+        let peer_assoc_for_rot = peer_assoc.clone();
+        let peer_assoc_for_hot = peer_assoc.clone();
+        let target_item_for_hot = target_item.clone();
         let revoke_res = block_on_tokio(async move {
             let rs = kcats_p2p::root_create(peer_assoc, root_kp)
                 .into_future()
@@ -5724,15 +6122,112 @@ impl SubverseNode {
                 .await
                 .map_err(|e| format!("root-revoke failed: {e:?}"))
         });
+        if revoke_res.is_ok() {
+            for rec in &published_hot_personas {
+                if let Ok((p_rsk, p_rpk)) = derive_hot_persona_root_keypair_from_cold_box(
+                    &*cold_sk,
+                    rec.index,
+                    &rec.cold_recovery_box,
+                ) {
+                    let cur_hot_ts = stream_tree_size_in_store(&self.db_path, &rec.root_address);
+                    let hot_sync = assoc::Association::derive_iter([
+                        (fit!("id"), rec.root_address.clone().fit()),
+                        (fit!("root-id"), rec.root_id_bytes.to_vec().fit()),
+                        (fit!("script-hash"), rec.root_id_bytes.to_vec().fit()),
+                        (fit!("kind"), fit!("root")),
+                        (fit!("encrypted"), false.fit()),
+                        (fit!("timeout-ms"), Item::Int(600)),
+                        (fit!("min-tree-size"), Item::Int((cur_hot_ts + 1) as i64)),
+                        (fit!("share"), true.fit()),
+                    ])
+                    .fit();
+                    let _ = block_on_tokio(
+                        kcats_p2p::stream_sync(peer_assoc_for_hot.clone(), hot_sync).into_future(),
+                    );
+                    let hot_kp: Item = assoc::Association::derive_iter([
+                        (fit!("type"), fit!("elliptic-curve-key")),
+                        (fit!("public"), p_rpk.to_vec().fit()),
+                        (fit!("secret"), p_rsk.to_vec().fit()),
+                    ])
+                    .fit();
+                    let pa_h = peer_assoc_for_hot.clone();
+                    let ti_h = target_item_for_hot.clone();
+                    let _ = block_on_tokio(async move {
+                        let rs = kcats_p2p::root_create(pa_h, hot_kp)
+                            .into_future()
+                            .await
+                            .map_err(|e| format!("hot root-create failed: {e:?}"))?;
+                        kcats_p2p::root_revoke(rs, ti_h, Item::Nothing)
+                            .into_future()
+                            .await
+                            .map_err(|e| format!("hot root-revoke failed: {e:?}"))
+                    });
+                    drop(p_rsk);
+                }
+            }
+        }
+        drop(cold_sk);
         drop(root_sk);
         drop(master_seed);
 
         match revoke_res {
-            Ok(_) => EvalOutcome {
-                ok: true,
-                error_message: None,
-                stack_depth: depth,
-            },
+            Ok(_) => {
+                // Rotate the Vault epoch immediately so the revoked device cannot decrypt any future
+                // VaultDevice, VaultPersona, settings, contacts, or weaves updates!
+                if let Ok(new_secret_z) = seed::os_csprng_32() {
+                    let new_vault_secret = *new_secret_z;
+                    let (old_vault_cap, new_epoch, cold_pk, vd_snap, self_weak, anchor_root_bytes) = {
+                        let g = self.inner.lock().unwrap();
+                        let ak = g
+                            .personas_order
+                            .first()
+                            .and_then(|r| g.personas_keys.get(r))
+                            .cloned()
+                            .unwrap_or_else(|| keys.clone());
+                        (
+                            ak.vault_cap.clone(),
+                            ak.vault_epoch.saturating_add(1),
+                            ak.cold_recovery_dh_pk,
+                            g.vault_devices.clone(),
+                            g.self_ref.clone(),
+                            ak.root_id_bytes,
+                        )
+                    };
+                    let rot_item_res = {
+                        let shared_st = kcats_db::open_shared_store(&self.db_path).ok();
+                        let st_guard = shared_st.as_ref().and_then(|s| s.lock().ok());
+                        build_vault_epoch_rotation_item(
+                            new_epoch,
+                            target_child_hash_b64.trim(),
+                            &new_vault_secret,
+                            &cold_pk,
+                            &vd_snap,
+                            st_guard.as_deref(),
+                            &anchor_root_bytes,
+                            now_epoch_ms(),
+                        )
+                    };
+                    if let Ok(rot_item) = rot_item_res {
+                        flush_pending_writes_sync(
+                            &peer_assoc_for_rot,
+                            vec![(old_vault_cap, vec![rot_item])],
+                        );
+                        if let Some(node_arc) = self_weak.and_then(|w| w.upgrade()) {
+                            block_on_tokio(rotate_local_vault_epoch_async(
+                                &node_arc,
+                                new_epoch,
+                                new_vault_secret,
+                                true,
+                            ));
+                        }
+                    }
+                }
+                EvalOutcome {
+                    ok: true,
+                    error_message: None,
+                    stack_depth: depth,
+                }
+            }
             Err(msg) => EvalOutcome {
                 ok: false,
                 error_message: Some(msg),

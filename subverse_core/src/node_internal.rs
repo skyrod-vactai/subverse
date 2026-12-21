@@ -273,17 +273,30 @@ impl SubverseNode {
                 );
                 vault_frontier = vf;
 
-                // Hydrate `"personas"` role stream from own + known sibling slots to discover secondary personas.
+                // Hydrate `"personas"` role stream from own + known sibling slots across all vault epochs.
                 let mut persona_items_all: Vec<Item> = Vec::new();
-                if let Some(pcap) = anchor_roles.get("personas") {
-                    persona_items_all.extend(read_stream_with_frontier(&db_path_buf, &pcap.stream_id).0);
-                }
-                for bslot in &anchor_keys_initial.base_known_device_slots {
-                    if bslot != &anchor_keys_initial.base_device_slot_hex {
-                        let rcap = anchor_keys_initial.derive_role_read_cap_for_slot("personas", bslot);
-                        let _ = register_read_cap_in_store(&db_path_buf, &rcap);
-                        persona_items_all
-                            .extend(read_stream_with_frontier(&db_path_buf, &rcap.stream_id).0);
+                for (ep, ep_sec) in anchor_keys_initial.all_vault_epoch_secrets() {
+                    let own_pcap = anchor_keys_initial.derive_role_read_cap_for_slot_at_epoch(
+                        "personas",
+                        &anchor_keys_initial.base_device_slot_hex,
+                        ep,
+                        &ep_sec,
+                    );
+                    let _ = register_read_cap_in_store(&db_path_buf, &own_pcap);
+                    persona_items_all
+                        .extend(read_stream_with_frontier(&db_path_buf, &own_pcap.stream_id).0);
+                    for bslot in &anchor_keys_initial.base_known_device_slots {
+                        if bslot != &anchor_keys_initial.base_device_slot_hex {
+                            let rcap = anchor_keys_initial.derive_role_read_cap_for_slot_at_epoch(
+                                "personas",
+                                bslot,
+                                ep,
+                                &ep_sec,
+                            );
+                            let _ = register_read_cap_in_store(&db_path_buf, &rcap);
+                            persona_items_all
+                                .extend(read_stream_with_frontier(&db_path_buf, &rcap.stream_id).0);
+                        }
                     }
                 }
                 for p_item in &persona_items_all {
@@ -318,6 +331,12 @@ impl SubverseNode {
                             existing.root_published = true;
                             drawer_dirty = true;
                         }
+                        if existing.cold_recovery_box.is_empty()
+                            && !parsed.cold_recovery_box.is_empty()
+                        {
+                            existing.cold_recovery_box = parsed.cold_recovery_box.clone();
+                            drawer_dirty = true;
+                        }
                     } else if !parsed.cold_derived && parsed.index > 0 {
                         let eff_label = if !parsed.label.trim().is_empty() {
                             parsed.label.clone()
@@ -326,13 +345,12 @@ impl SubverseNode {
                         } else {
                             format!("Persona #{}", parsed.index)
                         };
-                        if let Ok(mut new_rec) = mint_drawer_persona_record(
-                            &drawer.persona_drawer_secret,
+                        if let Some(mut new_rec) = hydrate_isolated_persona_record(
+                            &parsed,
+                            &anchor_rec,
                             &drawer.device_slot_hex,
-                            parsed.index,
-                            parsed.is_anonymous,
+                            None,
                             eff_label,
-                            parsed.avatar_glyph.clone(),
                         ) {
                             if new_rec.root_address == parsed.root_address {
                                 new_rec.root_published = parsed.root_published;
@@ -551,6 +569,8 @@ impl SubverseNode {
             intro_statuses,
             watched_public_profiles: HashMap::new(),
             drawer_state: drawer_opt.map(|(d, _)| d),
+            pending_cold_recovery_dh_sk: None,
+            dm_beacon_cursors: HashMap::new(),
             personas_order,
             personas_keys,
             persona_records,
@@ -788,16 +808,35 @@ impl SubverseNode {
         let mut drawer_dirty = false;
         let mut persona_writes: Vec<Item> = Vec::new();
 
-        // Sync already-synced `"personas"` items before instantiating weaves/contacts.
+        // Sync already-synced `"personas"` items across all vault epochs before instantiating weaves/contacts.
+        let pending_cold_sk: Option<[u8; 32]> = self
+            .inner
+            .lock()
+            .unwrap()
+            .pending_cold_recovery_dh_sk
+            .as_ref()
+            .map(|z| **z);
         let mut p_items = Vec::new();
-        if let Some(pcap) = anchor_roles.get("personas") {
-            p_items.extend(read_stream_with_frontier(&self.db_path, &pcap.stream_id).0);
-        }
-        for bslot in &anchor_keys_initial.base_known_device_slots {
-            if bslot != &anchor_keys_initial.base_device_slot_hex {
-                let rcap = anchor_keys_initial.derive_role_read_cap_for_slot("personas", bslot);
-                let _ = register_read_cap_in_store(&self.db_path, &rcap);
-                p_items.extend(read_stream_with_frontier(&self.db_path, &rcap.stream_id).0);
+        for (ep, ep_sec) in anchor_keys_initial.all_vault_epoch_secrets() {
+            let own_pcap = anchor_keys_initial.derive_role_read_cap_for_slot_at_epoch(
+                "personas",
+                &anchor_keys_initial.base_device_slot_hex,
+                ep,
+                &ep_sec,
+            );
+            let _ = register_read_cap_in_store(&self.db_path, &own_pcap);
+            p_items.extend(read_stream_with_frontier(&self.db_path, &own_pcap.stream_id).0);
+            for bslot in &anchor_keys_initial.base_known_device_slots {
+                if bslot != &anchor_keys_initial.base_device_slot_hex {
+                    let rcap = anchor_keys_initial.derive_role_read_cap_for_slot_at_epoch(
+                        "personas",
+                        bslot,
+                        ep,
+                        &ep_sec,
+                    );
+                    let _ = register_read_cap_in_store(&self.db_path, &rcap);
+                    p_items.extend(read_stream_with_frontier(&self.db_path, &rcap.stream_id).0);
+                }
             }
         }
         for p_item in &p_items {
@@ -826,6 +865,12 @@ impl SubverseNode {
                                 ex.root_published = true;
                                 drawer_dirty = true;
                             }
+                            if ex.cold_recovery_box.is_empty()
+                                && !parsed.cold_recovery_box.is_empty()
+                            {
+                                ex.cold_recovery_box = parsed.cold_recovery_box.clone();
+                                drawer_dirty = true;
+                            }
                         } else if !parsed.cold_derived && parsed.index > 0 {
                             let eff_label = if !parsed.label.trim().is_empty() {
                                 parsed.label.clone()
@@ -834,13 +879,12 @@ impl SubverseNode {
                             } else {
                                 format!("Persona #{}", parsed.index)
                             };
-                            if let Ok(mut nr) = mint_drawer_persona_record(
-                                &drawer.persona_drawer_secret,
+                            if let Some(mut nr) = hydrate_isolated_persona_record(
+                                &parsed,
+                                &anchor_rec,
                                 &drawer.device_slot_hex,
-                                parsed.index,
-                                parsed.is_anonymous,
+                                pending_cold_sk.as_ref(),
                                 eff_label,
-                                parsed.avatar_glyph.clone(),
                             ) {
                                 if nr.root_address == parsed.root_address {
                                     nr.root_published = parsed.root_published;
@@ -1750,9 +1794,8 @@ impl SubverseNode {
                 .next_persona_index
                 .max(drawer.personas.iter().map(|p| p.index.saturating_add(1)).max().unwrap_or(1));
             drawer.next_persona_index = index.saturating_add(1);
-            let rec = mint_drawer_persona_record(
-                &drawer.persona_drawer_secret,
-                &drawer.device_slot_hex,
+            let rec = mint_isolated_persona_record(
+                &drawer.cold_recovery_dh_pk,
                 index,
                 false,
                 clean_label.clone(),
@@ -1775,11 +1818,22 @@ impl SubverseNode {
             guard.persona_profiles.insert(rec.root_address.clone(), prof);
 
             let mut writes = Vec::new();
+            let shared_st = kcats_db::open_shared_store(&self.db_path).ok();
+            let st_guard = shared_st.as_ref().and_then(|s| s.lock().ok());
+            let vp_item = build_vault_persona_item_for_siblings(
+                &rec,
+                &guard.vault_devices,
+                &anchor_keys.base_device_slot_hex,
+                st_guard.as_deref(),
+                &anchor_keys.root_id_bytes,
+                now_epoch_ms(),
+            );
+            drop(st_guard);
             queue_role_write(
                 &anchor_keys,
                 &mut guard,
                 "personas",
-                build_vault_persona_item(&rec, now_epoch_ms()),
+                vp_item,
                 &mut writes,
             );
             (
@@ -1849,9 +1903,8 @@ impl SubverseNode {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("Anon #{index}"));
-            let rec = mint_drawer_persona_record(
-                &drawer.persona_drawer_secret,
-                &drawer.device_slot_hex,
+            let rec = mint_isolated_persona_record(
+                &drawer.cold_recovery_dh_pk,
                 index,
                 true,
                 clean_label,
@@ -1874,11 +1927,22 @@ impl SubverseNode {
             guard.persona_profiles.insert(rec.root_address.clone(), prof);
 
             let mut writes = Vec::new();
+            let shared_st = kcats_db::open_shared_store(&self.db_path).ok();
+            let st_guard = shared_st.as_ref().and_then(|s| s.lock().ok());
+            let vp_item = build_vault_persona_item_for_siblings(
+                &rec,
+                &guard.vault_devices,
+                &anchor_keys.base_device_slot_hex,
+                st_guard.as_deref(),
+                &anchor_keys.root_id_bytes,
+                now_epoch_ms(),
+            );
+            drop(st_guard);
             queue_role_write(
                 &anchor_keys,
                 &mut guard,
                 "personas",
-                build_vault_persona_item(&rec, now_epoch_ms()),
+                vp_item,
                 &mut writes,
             );
             (
