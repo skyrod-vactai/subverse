@@ -137,13 +137,75 @@ impl SubverseNode {
     }
 
     pub fn peer_mesh_status(&self) -> PeerMeshStatus {
-        let (peer_assoc, peer_id) = {
+        let (peer_assoc, peer_id, net_online) = {
             let guard = self.inner.lock().unwrap();
-            (guard.peer_assoc.clone(), guard.peer_id.clone())
+            (
+                guard.peer_assoc.clone(),
+                guard.peer_id.clone(),
+                self.state_hub.latest_network().online,
+            )
         };
         if let Ok(info) =
             block_on_tokio(kcats_p2p::peer_runtime_info(peer_assoc.clone()).into_future())
         {
+            let is_direct_reachable = matches!(info.nat_status.as_str(), "public" | "ipv6");
+            let relay_cnt = info.active_relays_for_us.len();
+            let lan_cnt = info.lan_peer_count as u32;
+            let reachability_label = if !net_online {
+                "Offline".to_string()
+            } else if is_direct_reachable && relay_cnt > 0 {
+                format!(
+                    "Direct + {} Relay{}",
+                    relay_cnt,
+                    if relay_cnt == 1 { "" } else { "s" }
+                )
+            } else if is_direct_reachable {
+                "Direct".to_string()
+            } else if relay_cnt > 0 {
+                format!("{} Relay{}", relay_cnt, if relay_cnt == 1 { "" } else { "s" })
+            } else if lan_cnt > 0 {
+                format!("LAN Only ({lan_cnt})")
+            } else {
+                "Connecting Relay…".to_string()
+            };
+            let active_relays_for_us = info
+                .active_relays_for_us
+                .into_iter()
+                .map(|r| RelayStatusItem {
+                    host_label: r.host_label,
+                    transport: r.transport,
+                    confirmed: r.confirmed,
+                    rtt_ms: r.rtt_ms,
+                })
+                .collect();
+            let recent_syncs = {
+                let guard = self.inner.lock().unwrap();
+                let mut merged: Vec<(String, String, u32, u64, u64)> = Vec::new();
+                for s in info.recent_transfers {
+                    let label = resolve_human_sync_label(&guard, &s.target_id);
+                    if let Some(existing) = merged
+                        .iter_mut()
+                        .find(|(lbl, dir, _, _, _)| lbl == &label && dir == &s.direction)
+                    {
+                        existing.2 = existing.2.saturating_add(s.chunks);
+                        existing.3 = existing.3.saturating_add(s.bytes);
+                        existing.4 = existing.4.min(s.age_ms);
+                    } else {
+                        merged.push((label, s.direction, s.chunks, s.bytes, s.age_ms));
+                    }
+                }
+                merged.sort_by_key(|x| x.4);
+                merged
+                    .into_iter()
+                    .take(8)
+                    .map(|(label, direction, chunks, bytes, age_ms)| RecentSyncItem {
+                        label,
+                        direction,
+                        detail: format_transfer_detail(chunks, bytes),
+                        age_secs: (age_ms / 1000) as u32,
+                    })
+                    .collect()
+            };
             return PeerMeshStatus {
                 peer_id: info.peer_id,
                 listen_addrs: info.listen_addrs,
@@ -151,6 +213,16 @@ impl SubverseNode {
                 nat_status: info.nat_status,
                 relay_role: info.relay_role,
                 known_peer_count: info.known_peer_count as u32,
+                reachability_label,
+                is_direct_reachable,
+                active_relays_for_us,
+                target_relays_for_us: info.target_relays_for_us as u32,
+                relaying_for_others_peers: info.relaying_for_others_peers as u32,
+                relaying_for_others_circuits: info.relaying_for_others_circuits as u32,
+                relay_pause_reason: info.relay_pause_reason,
+                provided_count: info.provided_count as u32,
+                lan_peer_count: lan_cnt,
+                recent_syncs,
             };
         }
         let listen_addrs = extract_assoc_entries(&peer_assoc)
@@ -173,6 +245,66 @@ impl SubverseNode {
             nat_status: "unknown".to_string(),
             relay_role: "client".to_string(),
             known_peer_count: 0,
+            reachability_label: if net_online {
+                "Connecting Relay…".to_string()
+            } else {
+                "Offline".to_string()
+            },
+            is_direct_reachable: false,
+            active_relays_for_us: Vec::new(),
+            target_relays_for_us: 0,
+            relaying_for_others_peers: 0,
+            relaying_for_others_circuits: 0,
+            relay_pause_reason: None,
+            provided_count: 0,
+            lan_peer_count: 0,
+            recent_syncs: Vec::new(),
+        }
+    }
+
+    pub fn saved_relays(&self) -> Vec<String> {
+        self.inner.lock().unwrap().saved_relays.clone()
+    }
+
+    pub fn remove_saved_relay(&self, multiaddr: String) -> EvalOutcome {
+        let clean = multiaddr.trim().to_string();
+        let keys = self.keys_snapshot();
+        let mut writes = Vec::new();
+        let (peer_assoc, depth) = {
+            let mut guard = self.inner.lock().unwrap();
+            let before = guard.saved_relays.len();
+            guard.saved_relays.retain(|r| r.trim() != clean);
+            if guard.saved_relays.len() != before && keys.provisioned {
+                let settings_item = build_settings_item(
+                    &guard.shipping_address,
+                    &guard.saved_relays,
+                    &guard.seeded_batteries,
+                );
+                queue_role_write(
+                    &keys,
+                    &mut guard,
+                    "settings",
+                    settings_item,
+                    &mut writes,
+                );
+            }
+            (guard.peer_assoc.clone(), guard.env.stack.len() as u32)
+        };
+        flush_pending_writes_sync(&peer_assoc, writes);
+        let res = block_on_tokio(
+            kcats_p2p::peer_remove_relay(peer_assoc, clean.fit()).into_future(),
+        );
+        match res {
+            Ok(_) => EvalOutcome {
+                ok: true,
+                error_message: None,
+                stack_depth: depth,
+            },
+            Err(e) => EvalOutcome {
+                ok: false,
+                error_message: Some(format!("{e:?}")),
+                stack_depth: depth,
+            },
         }
     }
 
@@ -6613,4 +6745,138 @@ pub(crate) fn attach_part_of_if_assoc(item: Item, focus_id: Option<&str>) -> Ite
         .collect();
     pairs.push((fit!("part_of"), fid.to_string().fit()));
     assoc::Association::derive_iter(pairs).fit()
+}
+
+fn format_transfer_detail(chunks: u32, bytes: u64) -> String {
+    let size_str = if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{} KB", (bytes + 512) / 1024)
+    } else if bytes > 0 {
+        format!("{bytes} B")
+    } else {
+        String::new()
+    };
+    if chunks > 0 && !size_str.is_empty() {
+        format!(
+            "{chunks} chunk{} · {size_str}",
+            if chunks == 1 { "" } else { "s" }
+        )
+    } else if chunks > 0 {
+        format!("{chunks} chunk{}", if chunks == 1 { "" } else { "s" })
+    } else {
+        "updated".to_string()
+    }
+}
+
+fn resolve_human_sync_label(guard: &SessionInner, target_id: &str) -> String {
+    if target_id.starts_with("blob:") {
+        return "File / Media Attachment".to_string();
+    }
+    for pk in guard.personas_keys.values() {
+        if pk.root_address == target_id {
+            return if pk.persona_index == 0 {
+                "Identity Root".to_string()
+            } else {
+                "Persona Root".to_string()
+            };
+        }
+        for k in 0..4u32 {
+            if derive_profile_beacon_stream_id(&pk.root_id_bytes, k) == target_id {
+                return "Public Profile".to_string();
+            }
+        }
+        let mut all_base_slots = pk.base_known_device_slots.clone();
+        if !pk.base_device_slot_hex.is_empty()
+            && !all_base_slots.contains(&pk.base_device_slot_hex)
+        {
+            all_base_slots.push(pk.base_device_slot_hex.clone());
+        }
+        for (ep, ep_sec) in pk.all_vault_epoch_secrets() {
+            for bslot in &all_base_slots {
+                if pk
+                    .derive_vault_read_cap_for_slot_at_epoch(bslot, ep, &ep_sec)
+                    .stream_id
+                    == target_id
+                {
+                    return "Device Vault".to_string();
+                }
+                for (role, label) in [
+                    ("settings", "Settings"),
+                    ("weaves", "Weave Directory"),
+                    ("personas", "Personas"),
+                    ("tutorial", "Getting Started"),
+                ] {
+                    if pk
+                        .derive_role_read_cap_for_slot_at_epoch(role, bslot, ep, &ep_sec)
+                        .stream_id
+                        == target_id
+                    {
+                        return label.to_string();
+                    }
+                }
+                let pslot = seed::derive_persona_device_slot_with_key(
+                    &pk.persona_slot_key,
+                    bslot,
+                    pk.persona_index,
+                );
+                if !pslot.is_empty() {
+                    if derive_profile_stream_id_for_slot(&pk.root_id_bytes, &pslot) == target_id {
+                        return "Public Profile".to_string();
+                    }
+                    for (role, label) in [("contacts", "Contacts"), ("media", "Media Library")] {
+                        if pk
+                            .derive_role_read_cap_for_slot_at_epoch(role, &pslot, ep, &ep_sec)
+                            .stream_id
+                            == target_id
+                        {
+                            return label.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for w in guard.weaves.values() {
+        if w.input_caps.iter().any(|c| c.stream_id == target_id)
+            || w.output_caps.iter().any(|c| c.stream_id == target_id)
+        {
+            return if !w.summary.title.trim().is_empty() {
+                w.summary.title.clone()
+            } else {
+                w.summary.weave_id.clone()
+            };
+        }
+    }
+    let all_contacts = guard
+        .contacts
+        .values()
+        .chain(guard.persona_contacts.values().flat_map(|m| m.values()));
+    for c in all_contacts {
+        if c.root_address == target_id {
+            let name = if c.device_name.trim().is_empty() {
+                "Contact"
+            } else {
+                c.device_name.as_str()
+            };
+            return format!("{name} (Profile)");
+        }
+        if let Ok(rbytes) = decode_digest_32(&c.root_address) {
+            let beacon_match = (0..4u32)
+                .any(|k| derive_profile_beacon_stream_id(&rbytes, k) == target_id);
+            let slot_match = c
+                .known_device_slots
+                .iter()
+                .any(|s| derive_profile_stream_id_for_slot(&rbytes, s) == target_id);
+            if beacon_match || slot_match {
+                let name = if c.device_name.trim().is_empty() {
+                    "Contact"
+                } else {
+                    c.device_name.as_str()
+                };
+                return format!("{name} (Profile)");
+            }
+        }
+    }
+    "Shared Stream".to_string()
 }

@@ -448,6 +448,12 @@ impl SubverseDesktop {
                     .map(|_| Message::AudioTick),
             );
         }
+        if self.open_drawer == Some(TopDrawer::Mesh) {
+            subs.push(
+                iced::time::every(std::time::Duration::from_secs(2))
+                    .map(|_| Message::PollMeshDrawer),
+            );
+        }
         Subscription::batch(subs)
     }
 
@@ -556,6 +562,7 @@ impl SubverseDesktop {
                 } else {
                     if drawer == TopDrawer::Mesh {
                         self.mesh = self.node.peer_mesh_status();
+                        self.saved_relays = self.node.saved_relays();
                     }
                     self.open_drawer = Some(drawer);
                 }
@@ -1313,37 +1320,41 @@ impl SubverseDesktop {
                 if !addr.is_empty() {
                     let out = self.node.connect_relay(addr.clone());
                     if out.ok {
-                        self.status_note = Some(format!("Connected relay: {addr}"));
+                        self.status_note = Some(format!("Added relay: {addr}"));
                         self.last_error = None;
                     } else {
                         self.last_error = out.error_message;
                     }
+                    self.saved_relays = self.node.saved_relays();
                     self.mesh = self.node.peer_mesh_status();
                     self.history = self.node.command_history();
                 }
             }
 
-            Message::PeerInputChanged(val) => {
-                self.peer_input = val;
+            Message::ToggleBootstrapRelays => {
+                self.show_bootstrap_relays = !self.show_bootstrap_relays;
             }
 
-            Message::ConnectPeer => {
-                let addr = self.peer_input.trim().to_string();
-                if !addr.is_empty() {
-                    let out = self.node.connect_peer(addr.clone());
-                    if out.ok {
-                        self.status_note = Some(format!("Dialed peer: {addr}"));
-                        self.last_error = None;
-                    } else {
-                        self.last_error = out.error_message;
-                    }
-                    self.mesh = self.node.peer_mesh_status();
-                    self.history = self.node.command_history();
+            Message::RemoveSavedRelay(addr) => {
+                let out = self.node.remove_saved_relay(addr.clone());
+                if out.ok {
+                    self.status_note = Some(format!("Removed relay: {addr}"));
+                    self.last_error = None;
+                } else {
+                    self.last_error = out.error_message;
                 }
+                self.saved_relays = self.node.saved_relays();
+                self.mesh = self.node.peer_mesh_status();
+            }
+
+            Message::PollMeshDrawer => {
+                self.mesh = self.node.peer_mesh_status();
+                self.saved_relays = self.node.saved_relays();
             }
 
             Message::RefreshMesh => {
                 self.mesh = self.node.peer_mesh_status();
+                self.saved_relays = self.node.saved_relays();
                 self.refresh_weaves();
             }
 

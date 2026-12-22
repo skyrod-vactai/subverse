@@ -943,3 +943,17 @@ When inside the `Antigravity` DM weave (focused on either a `ws_<slug>` workspac
   - Run `approve-latest` / `deny-latest` followed by `send`, OR push a specific `ToolApprovalRequest` onto the stack (`+`) and run `approve` / `deny` + `send`.
   - Plain-text replies in chat also work directly (`approve`, `yes`, `y`, `ok` or `deny`, `no`, `n`) without branching a new conversation, as do slash shortcuts (`/turbo`, `/confirm`, `/strict`, `/pro`, `/flash`, `/auto`, `/effort low|medium|high`, `/status`, `/send`, `/clear`).
   - With a `Workspace` card pushed onto the stack (`+`): click `focus` to zoom the weave into that workspace, or type a prompt string `"..."` followed by `in-scope` + `send`.
+
+---
+
+## Network Status, Multi-Relay Roaming & Automatic Bandwidth Donation
+
+Subverse keeps persistent connections only to warm circuit relays (`3` targets on AC + unmetered Wi-Fi/wired, `2` on battery or metered links) and clients it actively relays for. All other P2P peers dial on demand over QUIC-first UDP (`25s` idle close), with recent direct and relayed addresses retained across network switches and TTL stream subscribers (`2h`) woken on demand via `PushHead` dials.
+
+### Top-Bar Indicator & Network Status View (Desktop & Android)
+
+- **Reachability pill / signal bars**: Replaces raw connected-peer counts with actual reachability (`Direct + 2 Relays`, `2 Relays`, `LAN Only (N)`, `Connecting Relay…`, or `Offline`), plus a `Relaying (N)` chip on Desktop when actively donating bandwidth.
+- **Relaying for us (`active / target`)**: Lists each connected relay's host label, transport (`QUIC` or `TCP`), and ping RTT.
+- **Relaying for others (read-only)**: Volunteer relaying runs automatically in `Auto` mode only when the node is **publicly reachable** (AutoNAT public or global IPv6), **unmetered**, and on **AC power / charging** (disconnecting relayed circuits immediately if unplugged or moved to cellular). Shows either `Active · N peers (M circuits)` or the pause reason (e.g., `Paused on battery power`, `Paused behind NAT`).
+- **Known DHT nodes & Active syncs (last 10s)**: Displays routing-table peer count (`Providing: N`), and coalesces transfers from the past 10 seconds with human-readable names (e.g., `↓ Bob · 2 chunks · 14 KB (2s ago)` or `Idle`).
+- **Collapsed `Bootstrap Relays`**: Tap/click `▸ Bootstrap Relays` at the bottom of the panel to add or remove custom relay multiaddrs (`saved_relays` / `connect_relay` / `remove_saved_relay`). Raw `PeerId`, listen multiaddrs, and manual direct peer dials remain available via the `kcats` REPL.

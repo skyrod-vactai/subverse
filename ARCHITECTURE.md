@@ -22,7 +22,7 @@
 | File | Responsibility |
 |---|---|
 | `lib.rs` | Crate root, `uniffi::setup_scaffolding!()`, `PlatformHost` trait, `SubverseNode` struct, core session/weave/persona state types (`SessionInner`, `WeaveInstance`, `HeadlessNodeConfig`), `TOKIO_RT` & `block_on_tokio` |
-| `node_api.rs` | **`#[uniffi::export] impl SubverseNode`** — the entire FFI public API surface (keep signatures ABI-stable!) |
+| `node_api.rs` | **`#[uniffi::export] impl SubverseNode`** — the entire FFI public API surface (`peer_mesh_status` with human-readable 10s sync feed, `saved_relays`, `remove_saved_relay`, etc.) |
 | `node_internal.rs` | Non-UniFFI `impl SubverseNode` methods (`init_internal`, persona/workspace helpers, `Drop`) |
 | `keys.rs` | `StreamReadCap`, `StreamWriteCap`, `NodeKeys`, non-exportable per-device working keys, cold-recovery X25519 sealing, epoch-aware Vault/role caps, `ProfileSlotBeacon`/`DmSlotBeacon` derivations, `delegate-chain` bundles, drawer provisioning & root identity hydration |
 | `seed.rs` | BIP-39 mnemonic generation/recovery, BIP-32-style deterministic slot-tree paths, X25519 ECIES helpers, `PersistedDrawerStateV1` (zero shared `persona_drawer_secret`) |
@@ -39,7 +39,7 @@
 | `gc.rs` | Periodic background half-life mark-and-sweep GC worker (`spawn_periodic_gc_worker`), `node [gc now]` promise trigger returning `GcStats`, DB + `statvfs` disk-pressure threshold scaling, & swap-semantic config pipes (`threshold`, `interval`, `space-pct`) |
 | `relations.rs` | Author identity name lookup, relation counts, item refs, `part_of`/reply/citation edge extraction & recursive scope counts |
 | `notifications.rs` | `install_subverse_module`, sandbox revoked-word lists, notify policy prefs & predicate evaluation |
-| `ui_model.rs` | Platform-neutral `UiNode` / `UiAction` (`FocusScope`), `WeaveScopeView`, `ScopeRollup`, `CollectionMode`, and snapshot types exported over UniFFI |
+| `ui_model.rs` | Platform-neutral `UiNode` / `UiAction` (`FocusScope`), `WeaveScopeView`, `ScopeRollup`, `CollectionMode`, `PeerMeshStatus` / `RelayStatusItem` / `RecentSyncItem`, and snapshot types exported over UniFFI |
 | `mapper.rs` | Maps `kcats` `Item`s and weave records into `UiNode` trees (`ui_model.rs`) & computes scoped `part_of` projections/rollups |
 | `markdown_doc.rs` | Markdown document parsing, anchor extraction, and `UiNode` rendering |
 | `schema_modules.rs` | `SchemaModuleRegistry` $O(1)$ `TypeOracle` & compiled module/overlay cache (`compiled_trampolines`/`compiled_overlays`), per-weave `KcatsModule` `confine` overlays (`focus`/`unfocus`/`scope`/`scope-mode`/`send`), pure-`functional` `[suggest]` booster |
@@ -58,7 +58,7 @@
 |---|---|
 | `main.rs` | Entry point (`main()`), `SubverseDesktop` state struct, `Message` enum, `boot()` |
 | `update.rs` | `SubverseDesktop::update` (event-coalesced `NodeEvent` draining & scope-filtered `refresh_for_weave_updates`), `subscription`, event handling, and state mutation helpers |
-| `views_chrome.rs` | Top-level `view()`, top bar, collapsible top drawers (settings/contacts/identities/etc.), left sidebar |
+| `views_chrome.rs` | Top-level `view()`, reachability top-bar pill, minimal Network Status drawer (active relays, read-only bandwidth donation, 10s sync feed, collapsed Bootstrap Relays), collapsible drawers, left sidebar |
 | `views_workspace.rs` | Stack inspector canvas, active weave breadcrumb + `List \| Grid \| Table` view & inspector, kcats workbench/REPL |
 | `views_modals.rs` | Doc composer, doc reader, relations, and response modals + `modal_backdrop` |
 | `ui_tree.rs` | Renders `subverse_core::ui_model::UiNode` trees (`ScopeRollup`, `CollectionMode::Table`, `FocusScope` `⑂ Branch`) into `iced` widgets |
@@ -88,7 +88,7 @@ Root package: `android/app/src/main/java/org/skyrod/subverse/`
 | `SubverseNotifications.kt` | Android notification channels & delivery |
 | `audio/AndroidAudioController.kt` | Android audio record/play |
 | `ui/UiNodeRenderer.kt` | Renders `UiNode` trees (`ScopeRollup` banner, `FocusScope` / `⑂ Branch`, collection modes) in Jetpack Compose |
-| `ui/WorkbenchComponents.kt` | Personal Workspace full-height Object Browser, `?` REPL help dialog, module-filtered word palette, stack pills, and live token/alias completions |
+| `ui/WorkbenchComponents.kt` | Reachability-aware `ReceptionBarsButton`, Personal Workspace full-height Object Browser, `?` REPL help dialog, module-filtered word palette, stack pills, and live token/alias completions |
 | `ui/RichViewerComponents.kt` | Rich media, comparison `Table`, document, and file attachment viewers |
 | `ui/OnboardingAndIntroSheets.kt` | Onboarding, QR pairing, and brokered-intro sheets |
 | `ui/PersonaProfileSheet.kt` | Compose sheet for creating named personas & editing public profiles |

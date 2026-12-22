@@ -17,6 +17,22 @@ pub struct HostPowerState {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct RelayStatusItem {
+    pub host_label: String,
+    pub transport: String,
+    pub confirmed: bool,
+    pub rtt_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct RecentSyncItem {
+    pub label: String,
+    pub direction: String,
+    pub detail: String,
+    pub age_secs: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct PeerMeshStatus {
     pub peer_id: String,
     pub listen_addrs: Vec<String>,
@@ -24,6 +40,16 @@ pub struct PeerMeshStatus {
     pub nat_status: String,
     pub relay_role: String,
     pub known_peer_count: u32,
+    pub reachability_label: String,
+    pub is_direct_reachable: bool,
+    pub active_relays_for_us: Vec<RelayStatusItem>,
+    pub target_relays_for_us: u32,
+    pub relaying_for_others_peers: u32,
+    pub relaying_for_others_circuits: u32,
+    pub relay_pause_reason: Option<String>,
+    pub provided_count: u32,
+    pub lan_peer_count: u32,
+    pub recent_syncs: Vec<RecentSyncItem>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]

@@ -104,6 +104,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.skyrod.subverse.ffi.HostNetworkState
+import org.skyrod.subverse.ffi.PeerMeshStatus
 import org.skyrod.subverse.ffi.PublicIdentity
 import org.skyrod.subverse.ffi.SpecSlotCheck
 import org.skyrod.subverse.ffi.StackBridge
@@ -117,14 +118,16 @@ import org.skyrod.subverse.ffi.WordModuleCount
 @Composable
 fun ReceptionBarsButton(
     netState: HostNetworkState,
-    peerCount: Int = 0,
+    peerMesh: PeerMeshStatus,
     onClick: () -> Unit
 ) {
     val dark = isSystemInDarkTheme()
     val (barColor, activeBars) = when {
         !netState.online -> (if (dark) Color(0xFFF87171) else Color(0xFFDC2626)) to 0
-        peerCount == 0 -> (if (dark) Color(0xFFFBBF24) else Color(0xFFD97706)) to 1
-        netState.metered -> (if (dark) Color(0xFFFBBF24) else Color(0xFFD97706)) to 3
+        !peerMesh.isDirectReachable && peerMesh.activeRelaysForUs.isEmpty() && peerMesh.lanPeerCount == 0u ->
+            (if (dark) Color(0xFFFBBF24) else Color(0xFFD97706)) to 1
+        netState.metered || (!peerMesh.isDirectReachable && peerMesh.activeRelaysForUs.size == 1) ->
+            (if (dark) Color(0xFFFBBF24) else Color(0xFFD97706)) to 3
         else -> (if (dark) Color(0xFF4ADE80) else Color(0xFF16A34A)) to 4
     }
     val inactiveColor = MaterialTheme.colorScheme.outlineVariant
@@ -158,21 +161,6 @@ fun ReceptionBarsButton(
                         topLeft = Offset(x, y),
                         size = Size(barWidth, h),
                         cornerRadius = CornerRadius(2f, 2f)
-                    )
-                }
-            }
-            if (peerCount > 0) {
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.primaryContainer
-                ) {
-                    Text(
-                        text = "$peerCount",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                     )
                 }
             }

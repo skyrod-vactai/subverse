@@ -12331,3 +12331,111 @@ END:VCARD\r\n";
         }
         assert!(swept, "periodic background GC job did not sweep expired node within 3s");
     }
+
+    #[test]
+    fn ephemeral_peering_relay_metrics_and_human_readable_recent_syncs() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_eph_hub_{unique_ns}.db"));
+        let db_a = std::env::temp_dir().join(format!("subverse_eph_a_{unique_ns}.db"));
+        let db_b = std::env::temp_dir().join(format!("subverse_eph_b_{unique_ns}.db"));
+
+        let ks_a = Arc::new(Mutex::new(HashMap::new()));
+        let ks_b = Arc::new(Mutex::new(HashMap::new()));
+
+        let alice = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_a.to_string_lossy().to_string(),
+            "Alice".to_string(),
+            Arc::new(SharedKeystoreHost { store: ks_a }),
+        );
+        let bob = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_b.to_string_lossy().to_string(),
+            "Bob".to_string(),
+            Arc::new(SharedKeystoreHost { store: ks_b }),
+        );
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+
+        assert!(alice.connect_relay(hub_addr.clone()).ok);
+        assert!(bob.connect_relay(hub_addr.clone()).ok);
+        std::thread::sleep(Duration::from_millis(500));
+
+        let alice_status = alice.peer_mesh_status();
+        assert_eq!(alice_status.active_relays_for_us.len(), 1);
+        assert_eq!(alice_status.active_relays_for_us[0].host_label, "127.0.0.1");
+        assert!(alice_status.reachability_label.contains("1 Relay"));
+        assert!(alice.saved_relays().contains(&hub_addr));
+
+        let hub_info = block_on_tokio(kcats_p2p::peer_runtime_info(hub_peer).into_future())
+            .expect("hub_info");
+        assert!(
+            hub_info.relaying_for_others_peers >= 2,
+            "expected hub relaying_for_others_peers >= 2, got {}",
+            hub_info.relaying_for_others_peers
+        );
+
+        introduce_via_qr(&alice, &bob, "Bob", "Alice", true);
+        let b_root = bob.public_identity().address;
+        let peer_wid = format!("peer:{}", &b_root[..16.min(b_root.len())]);
+        alice.send_to_weave(peer_wid, "Hello over ephemeral mesh!".to_string());
+
+        let mut saw_human_label = false;
+        for _ in 0..35 {
+            let st_a = alice.peer_mesh_status();
+            let st_b = bob.peer_mesh_status();
+            let has_label = st_a
+                .recent_syncs
+                .iter()
+                .chain(st_b.recent_syncs.iter())
+                .any(|s| s.label == "Bob" || s.label == "Alice");
+            if has_label {
+                saw_human_label = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(
+            saw_human_label,
+            "expected human-readable DM weave label in recent_syncs: alice={:?} bob={:?}",
+            alice.peer_mesh_status().recent_syncs,
+            bob.peer_mesh_status().recent_syncs
+        );
+
+        assert!(alice.remove_saved_relay(hub_addr.clone()).ok);
+        assert!(!alice.saved_relays().contains(&hub_addr));
+        std::thread::sleep(Duration::from_millis(200));
+        let after_rm = alice.peer_mesh_status();
+        assert!(
+            after_rm.active_relays_for_us.is_empty(),
+            "expected empty active_relays_for_us after remove_saved_relay({hub_addr}), got {:?} saved={:?}",
+            after_rm.active_relays_for_us,
+            alice.saved_relays()
+        );
+    }

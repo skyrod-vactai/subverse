@@ -1008,6 +1008,10 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
 
 
 
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1180,6 +1184,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_record_user_entropy(`ptr`: Pointer,`eventBytes`: RustBuffer.ByValue,`timestampNanos`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_remove_saved_relay(`ptr`: Pointer,`multiaddr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_reorder_stack(`ptr`: Pointer,`fromIdx`: Int,`toIdx`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_response_targets_for_handle(`ptr`: Pointer,`itemHandle`: RustBuffer.ByValue,`activeWeaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1189,6 +1195,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_method_subversenode_resume_weave(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_revoke_device_with_mnemonic(`ptr`: Pointer,`phrase`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,`targetChildHashB64`: RustBuffer.ByValue,`reason`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_saved_relays(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_select_weave_as_owner(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1518,6 +1526,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_record_user_entropy(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_remove_saved_relay(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_reorder_stack(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_response_targets_for_handle(
@@ -1527,6 +1537,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_resume_weave(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_revoke_device_with_mnemonic(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_saved_relays(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_select_weave_as_owner(
     ): Short
@@ -1834,6 +1846,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_record_user_entropy() != 33606.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_remove_saved_relay() != 47736.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_reorder_stack() != 44646.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1847,6 +1862,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_revoke_device_with_mnemonic() != 7770.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_saved_relays() != 2009.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_select_weave_as_owner() != 62296.toShort()) {
@@ -3139,6 +3157,8 @@ public interface SubverseNodeInterface {
     
     fun `recordUserEntropy`(`eventBytes`: kotlin.ByteArray, `timestampNanos`: kotlin.ULong): OnboardingStatus
     
+    fun `removeSavedRelay`(`multiaddr`: kotlin.String): EvalOutcome
+    
     fun `reorderStack`(`fromIdx`: kotlin.UInt, `toIdx`: kotlin.UInt)
     
     /**
@@ -3151,6 +3171,8 @@ public interface SubverseNodeInterface {
     fun `resumeWeave`(`weaveId`: kotlin.String): EvalOutcome
     
     fun `revokeDeviceWithMnemonic`(`phrase`: kotlin.String, `passphrase`: kotlin.String, `targetChildHashB64`: kotlin.String, `reason`: kotlin.String?): EvalOutcome
+    
+    fun `savedRelays`(): List<kotlin.String>
     
     fun `selectWeaveAsOwner`(`weaveId`: kotlin.String): EvalOutcome
     
@@ -4121,6 +4143,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    override fun `removeSavedRelay`(`multiaddr`: kotlin.String): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_remove_saved_relay(
+        it, FfiConverterString.lower(`multiaddr`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `reorderStack`(`fromIdx`: kotlin.UInt, `toIdx`: kotlin.UInt)
         = 
     callWithPointer {
@@ -4177,6 +4211,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_revoke_device_with_mnemonic(
         it, FfiConverterString.lower(`phrase`),FfiConverterString.lower(`passphrase`),FfiConverterString.lower(`targetChildHashB64`),FfiConverterOptionalString.lower(`reason`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `savedRelays`(): List<kotlin.String> {
+            return FfiConverterSequenceString.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_saved_relays(
+        it, _status)
 }
     }
     )
@@ -5442,7 +5488,17 @@ data class PeerMeshStatus (
     var `connectedPeers`: List<kotlin.String>, 
     var `natStatus`: kotlin.String, 
     var `relayRole`: kotlin.String, 
-    var `knownPeerCount`: kotlin.UInt
+    var `knownPeerCount`: kotlin.UInt, 
+    var `reachabilityLabel`: kotlin.String, 
+    var `isDirectReachable`: kotlin.Boolean, 
+    var `activeRelaysForUs`: List<RelayStatusItem>, 
+    var `targetRelaysForUs`: kotlin.UInt, 
+    var `relayingForOthersPeers`: kotlin.UInt, 
+    var `relayingForOthersCircuits`: kotlin.UInt, 
+    var `relayPauseReason`: kotlin.String?, 
+    var `providedCount`: kotlin.UInt, 
+    var `lanPeerCount`: kotlin.UInt, 
+    var `recentSyncs`: List<RecentSyncItem>
 ) {
     
     companion object
@@ -5460,6 +5516,16 @@ public object FfiConverterTypePeerMeshStatus: FfiConverterRustBuffer<PeerMeshSta
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterUInt.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterSequenceTypeRelayStatusItem.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterSequenceTypeRecentSyncItem.read(buf),
         )
     }
 
@@ -5469,7 +5535,17 @@ public object FfiConverterTypePeerMeshStatus: FfiConverterRustBuffer<PeerMeshSta
             FfiConverterSequenceString.allocationSize(value.`connectedPeers`) +
             FfiConverterString.allocationSize(value.`natStatus`) +
             FfiConverterString.allocationSize(value.`relayRole`) +
-            FfiConverterUInt.allocationSize(value.`knownPeerCount`)
+            FfiConverterUInt.allocationSize(value.`knownPeerCount`) +
+            FfiConverterString.allocationSize(value.`reachabilityLabel`) +
+            FfiConverterBoolean.allocationSize(value.`isDirectReachable`) +
+            FfiConverterSequenceTypeRelayStatusItem.allocationSize(value.`activeRelaysForUs`) +
+            FfiConverterUInt.allocationSize(value.`targetRelaysForUs`) +
+            FfiConverterUInt.allocationSize(value.`relayingForOthersPeers`) +
+            FfiConverterUInt.allocationSize(value.`relayingForOthersCircuits`) +
+            FfiConverterOptionalString.allocationSize(value.`relayPauseReason`) +
+            FfiConverterUInt.allocationSize(value.`providedCount`) +
+            FfiConverterUInt.allocationSize(value.`lanPeerCount`) +
+            FfiConverterSequenceTypeRecentSyncItem.allocationSize(value.`recentSyncs`)
     )
 
     override fun write(value: PeerMeshStatus, buf: ByteBuffer) {
@@ -5479,6 +5555,16 @@ public object FfiConverterTypePeerMeshStatus: FfiConverterRustBuffer<PeerMeshSta
             FfiConverterString.write(value.`natStatus`, buf)
             FfiConverterString.write(value.`relayRole`, buf)
             FfiConverterUInt.write(value.`knownPeerCount`, buf)
+            FfiConverterString.write(value.`reachabilityLabel`, buf)
+            FfiConverterBoolean.write(value.`isDirectReachable`, buf)
+            FfiConverterSequenceTypeRelayStatusItem.write(value.`activeRelaysForUs`, buf)
+            FfiConverterUInt.write(value.`targetRelaysForUs`, buf)
+            FfiConverterUInt.write(value.`relayingForOthersPeers`, buf)
+            FfiConverterUInt.write(value.`relayingForOthersCircuits`, buf)
+            FfiConverterOptionalString.write(value.`relayPauseReason`, buf)
+            FfiConverterUInt.write(value.`providedCount`, buf)
+            FfiConverterUInt.write(value.`lanPeerCount`, buf)
+            FfiConverterSequenceTypeRecentSyncItem.write(value.`recentSyncs`, buf)
     }
 }
 
@@ -5811,6 +5897,86 @@ public object FfiConverterTypePublicIdentity: FfiConverterRustBuffer<PublicIdent
             FfiConverterString.write(value.`initials`, buf)
             FfiConverterString.write(value.`bio`, buf)
             FfiConverterOptionalByteArray.write(value.`avatarBytes`, buf)
+    }
+}
+
+
+
+data class RecentSyncItem (
+    var `label`: kotlin.String, 
+    var `direction`: kotlin.String, 
+    var `detail`: kotlin.String, 
+    var `ageSecs`: kotlin.UInt
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeRecentSyncItem: FfiConverterRustBuffer<RecentSyncItem> {
+    override fun read(buf: ByteBuffer): RecentSyncItem {
+        return RecentSyncItem(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: RecentSyncItem) = (
+            FfiConverterString.allocationSize(value.`label`) +
+            FfiConverterString.allocationSize(value.`direction`) +
+            FfiConverterString.allocationSize(value.`detail`) +
+            FfiConverterUInt.allocationSize(value.`ageSecs`)
+    )
+
+    override fun write(value: RecentSyncItem, buf: ByteBuffer) {
+            FfiConverterString.write(value.`label`, buf)
+            FfiConverterString.write(value.`direction`, buf)
+            FfiConverterString.write(value.`detail`, buf)
+            FfiConverterUInt.write(value.`ageSecs`, buf)
+    }
+}
+
+
+
+data class RelayStatusItem (
+    var `hostLabel`: kotlin.String, 
+    var `transport`: kotlin.String, 
+    var `confirmed`: kotlin.Boolean, 
+    var `rttMs`: kotlin.UInt?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeRelayStatusItem: FfiConverterRustBuffer<RelayStatusItem> {
+    override fun read(buf: ByteBuffer): RelayStatusItem {
+        return RelayStatusItem(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: RelayStatusItem) = (
+            FfiConverterString.allocationSize(value.`hostLabel`) +
+            FfiConverterString.allocationSize(value.`transport`) +
+            FfiConverterBoolean.allocationSize(value.`confirmed`) +
+            FfiConverterOptionalUInt.allocationSize(value.`rttMs`)
+    )
+
+    override fun write(value: RelayStatusItem, buf: ByteBuffer) {
+            FfiConverterString.write(value.`hostLabel`, buf)
+            FfiConverterString.write(value.`transport`, buf)
+            FfiConverterBoolean.write(value.`confirmed`, buf)
+            FfiConverterOptionalUInt.write(value.`rttMs`, buf)
     }
 }
 
@@ -9889,6 +10055,62 @@ public object FfiConverterSequenceTypeProfileFieldItem: FfiConverterRustBuffer<L
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeProfileFieldItem.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeRecentSyncItem: FfiConverterRustBuffer<List<RecentSyncItem>> {
+    override fun read(buf: ByteBuffer): List<RecentSyncItem> {
+        val len = buf.getInt()
+        return List<RecentSyncItem>(len) {
+            FfiConverterTypeRecentSyncItem.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<RecentSyncItem>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeRecentSyncItem.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<RecentSyncItem>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeRecentSyncItem.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeRelayStatusItem: FfiConverterRustBuffer<List<RelayStatusItem>> {
+    override fun read(buf: ByteBuffer): List<RelayStatusItem> {
+        val len = buf.getInt()
+        return List<RelayStatusItem>(len) {
+            FfiConverterTypeRelayStatusItem.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<RelayStatusItem>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeRelayStatusItem.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<RelayStatusItem>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeRelayStatusItem.write(it, buf)
         }
     }
 }

@@ -174,8 +174,9 @@ enum Message {
     DismissError,
     RelayInputChanged(String),
     ConnectRelay,
-    PeerInputChanged(String),
-    ConnectPeer,
+    ToggleBootstrapRelays,
+    RemoveSavedRelay(String),
+    PollMeshDrawer,
     RefreshMesh,
     UiTreeAction(UiAction),
     CloseLightbox,
@@ -353,7 +354,8 @@ struct SubverseDesktop {
     editor: text_editor::Content,
     input_draft: String,
     relay_input: String,
-    peer_input: String,
+    saved_relays: Vec<String>,
+    show_bootstrap_relays: bool,
     last_error: Option<String>,
     status_note: Option<String>,
     collection_modes: HashMap<u32, CollectionMode>,
@@ -457,6 +459,7 @@ impl SubverseDesktop {
             }
         }
 
+        let saved_relays = node.saved_relays();
         let app = Self {
             node,
             event_rx,
@@ -507,7 +510,8 @@ impl SubverseDesktop {
             editor: text_editor::Content::new(),
             input_draft: String::new(),
             relay_input: "/dns6/home.jweiss.com/tcp/41017".to_string(),
-            peer_input: String::new(),
+            saved_relays,
+            show_bootstrap_relays: false,
             last_error: None,
             status_note: None,
             collection_modes: HashMap::new(),

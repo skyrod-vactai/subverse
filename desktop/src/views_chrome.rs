@@ -399,30 +399,36 @@ impl SubverseDesktop {
 
         let net_dot_color = if !self.net_state.online {
             p.danger
-        } else if self.net_state.metered {
+        } else if self.net_state.metered
+            || (!self.mesh.is_direct_reachable
+                && self.mesh.active_relays_for_us.is_empty()
+                && self.mesh.lan_peer_count == 0)
+        {
             p.warn
         } else {
             p.ok
         };
-        let net_kind = self.net_state.kind.as_deref().unwrap_or("offline");
-        let peer_count = self.mesh.connected_peers.len();
 
-        let mesh_btn = button(
-            row![
-                text("●").size(12).color(net_dot_color),
-                text(format!("Mesh · {net_kind}")).size(12),
+        let mut mesh_row = row![
+            text("●").size(12).color(net_dot_color),
+            text(self.mesh.reachability_label.as_str()).size(12),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if self.mesh.relaying_for_others_peers > 0 {
+            mesh_row = mesh_row.push(
                 container(
-                    text(format!("{peer_count} peers"))
+                    text(format!("Relaying ({})", self.mesh.relaying_for_others_peers))
                         .size(11)
                         .font(Font::MONOSPACE)
-                        .color(p.accent)
+                        .color(p.accent),
                 )
                 .padding([1, 6])
                 .style(chip_box(dark, 6.0)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
+            );
+        }
+
+        let mesh_btn = button(mesh_row)
         .padding([5, 10])
         .style(subtle_button(
             dark,
@@ -558,20 +564,26 @@ impl SubverseDesktop {
 
         let content: Element<'_, Message> = match drawer {
             TopDrawer::Mesh => {
-                let addrs = if self.mesh.listen_addrs.is_empty() {
-                    "Listening on ephemeral TCP/QUIC…".to_string()
+                let net_kind = self.net_state.kind.as_deref().unwrap_or("offline");
+                let reach_mode = if self.mesh.is_direct_reachable {
+                    "Direct (Public)"
                 } else {
-                    self.mesh.listen_addrs.join("  |  ")
+                    "Relayed (Behind NAT)"
                 };
-                let peers_txt = if self.mesh.connected_peers.is_empty() {
-                    "None connected yet (mDNS active on LAN)".to_string()
+                let lan_suffix = if self.mesh.lan_peer_count > 0 {
+                    format!("  ·  LAN Peers: {}", self.mesh.lan_peer_count)
                 } else {
-                    self.mesh.connected_peers.join(", ")
+                    String::new()
+                };
+                let metered_suffix = if self.net_state.metered {
+                    " (metered)"
+                } else {
+                    ""
                 };
 
                 let mut col = column![
                     row![
-                        selectable_text("P2P Mesh & Relay Hub")
+                        selectable_text("Network Status")
                             .size(14)
                             .color(p.text_primary),
                         horizontal_space(),
@@ -581,69 +593,152 @@ impl SubverseDesktop {
                             .on_press(Message::RefreshMesh),
                     ]
                     .align_y(Alignment::Center),
-                    row![
-                        selectable_text("Local Mesh Peer").size(12).color(p.text_muted),
-                        if self.mesh.peer_id.is_empty() {
-                            selectable_text("initializing…")
-                                .size(11)
-                                .color(p.text_muted)
-                                .into()
-                        } else {
-                            visual_hash::copy_id_chip(
-                                &self.mesh.peer_id,
-                                "Local PeerId",
-                                "📋 Copy PeerId",
-                                dark,
-                                Message::IdBadge,
-                            )
-                        },
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
                     selectable_text(format!(
-                        "Role: {}  ·  NAT: {}  ·  Known Peers: {}",
-                        self.mesh.relay_role, self.mesh.nat_status, self.mesh.known_peer_count
+                        "{reach_mode}  ·  Link: {net_kind}{metered_suffix}{lan_suffix}"
+                    ))
+                    .size(12)
+                    .color(p.text_muted),
+                    selectable_text(format!(
+                        "Relaying for us ({}/{})",
+                        self.mesh.active_relays_for_us.len(),
+                        self.mesh.target_relays_for_us
+                    ))
+                    .size(12)
+                    .color(p.text_primary),
+                ]
+                .spacing(6);
+
+                if self.mesh.active_relays_for_us.is_empty() {
+                    col = col.push(
+                        selectable_text("  Reserving relay slot…")
+                            .size(11)
+                            .color(p.text_muted),
+                    );
+                } else {
+                    for r in &self.mesh.active_relays_for_us {
+                        let rtt = r.rtt_ms.map(|ms| format!(" · {ms} ms")).unwrap_or_default();
+                        col = col.push(
+                            selectable_text(format!(
+                                "  ● {} · {}{}",
+                                r.host_label, r.transport, rtt
+                            ))
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                            .color(if r.confirmed { p.ok } else { p.warn }),
+                        );
+                    }
+                }
+
+                let donation_txt = if self.mesh.relay_pause_reason.is_none() {
+                    let p_cnt = self.mesh.relaying_for_others_peers;
+                    let c_cnt = self.mesh.relaying_for_others_circuits;
+                    format!(
+                        "Relaying for others: Active · {p_cnt} peer{} ({c_cnt} active circuit{})",
+                        if p_cnt == 1 { "" } else { "s" },
+                        if c_cnt == 1 { "" } else { "s" },
+                    )
+                } else {
+                    format!(
+                        "Relaying for others: Auto (AC + Unmetered) · {}",
+                        self.mesh.relay_pause_reason.as_deref().unwrap_or("Paused")
+                    )
+                };
+                col = col.push(selectable_text(donation_txt).size(12).color(p.text_muted));
+
+                col = col.push(
+                    selectable_text(format!(
+                        "Known DHT nodes: {}  ·  Providing: {} streams/files",
+                        self.mesh.known_peer_count, self.mesh.provided_count
                     ))
                     .size(11)
                     .font(Font::MONOSPACE)
                     .color(p.text_muted),
-                    selectable_text(format!("Listen: {addrs}"))
-                        .size(11)
-                        .font(Font::MONOSPACE)
-                        .color(p.text_muted),
-                    selectable_text(format!("Connected Peers: {peers_txt}"))
-                        .size(11)
-                        .font(Font::MONOSPACE)
-                        .color(p.text_muted),
-                    row![
-                        text_input(
-                            "Relay multiaddr (e.g. /dns6/home.jweiss.com/tcp/41017)",
-                            &self.relay_input
-                        )
-                        .size(12)
-                        .font(Font::MONOSPACE)
-                        .on_input(Message::RelayInputChanged)
-                        .on_submit(Message::ConnectRelay)
-                        .width(Length::FillPortion(2)),
-                        button(text("Connect Relay").size(12))
-                            .padding([6, 12])
-                            .style(primary_button(dark, 6.0))
-                            .on_press(Message::ConnectRelay),
-                        text_input("Direct peer multiaddr", &self.peer_input)
+                );
+
+                if self.mesh.recent_syncs.is_empty() {
+                    col = col.push(
+                        selectable_text("Active syncs (last 10s): Idle")
+                            .size(11)
+                            .color(p.text_muted),
+                    );
+                } else {
+                    col = col.push(
+                        selectable_text("Active syncs (last 10s):")
+                            .size(12)
+                            .color(p.text_primary),
+                    );
+                    for s in &self.mesh.recent_syncs {
+                        let arrow = if s.direction == "up" { "↑" } else { "↓" };
+                        col = col.push(
+                            selectable_text(format!(
+                                "  {arrow} {}  ·  {}  ({}s ago)",
+                                s.label, s.detail, s.age_secs
+                            ))
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                            .color(p.text_muted),
+                        );
+                    }
+                }
+
+                let toggle_lbl = if self.show_bootstrap_relays {
+                    "▾ Bootstrap Relays"
+                } else {
+                    "▸ Bootstrap Relays"
+                };
+                col = col.push(
+                    button(text(toggle_lbl).size(12))
+                        .padding([4, 8])
+                        .style(subtle_button(dark, self.show_bootstrap_relays, 6.0))
+                        .on_press(Message::ToggleBootstrapRelays),
+                );
+
+                if self.show_bootstrap_relays {
+                    if self.saved_relays.is_empty() {
+                        col = col.push(
+                            selectable_text("  Using built-in default relay (none customized yet).")
+                                .size(11)
+                                .color(p.text_muted),
+                        );
+                    } else {
+                        for r in &self.saved_relays {
+                            col = col.push(
+                                row![
+                                    selectable_text(r.as_str())
+                                        .size(11)
+                                        .font(Font::MONOSPACE)
+                                        .color(p.text_muted),
+                                    horizontal_space(),
+                                    button(text("Remove").size(11))
+                                        .padding([2, 8])
+                                        .style(subtle_button(dark, false, 6.0))
+                                        .on_press(Message::RemoveSavedRelay(r.clone())),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                            );
+                        }
+                    }
+                    col = col.push(
+                        row![
+                            text_input(
+                                "Relay multiaddr (e.g. /dns6/home.jweiss.com/tcp/41017)",
+                                &self.relay_input
+                            )
                             .size(12)
                             .font(Font::MONOSPACE)
-                            .on_input(Message::PeerInputChanged)
-                            .on_submit(Message::ConnectPeer)
-                            .width(Length::FillPortion(2)),
-                        button(text("Dial Peer").size(12))
-                            .padding([6, 12])
-                            .style(subtle_button(dark, false, 6.0))
-                            .on_press(Message::ConnectPeer),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                ]
-                .spacing(6);
+                            .on_input(Message::RelayInputChanged)
+                            .on_submit(Message::ConnectRelay)
+                            .width(Length::Fill),
+                            button(text("Add Relay").size(12))
+                                .padding([6, 12])
+                                .style(primary_button(dark, 6.0))
+                                .on_press(Message::ConnectRelay),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    );
+                }
 
                 if let Some(ref note) = self.status_note {
                     col = col.push(selectable_text(note.as_str()).size(11).color(p.ok));

@@ -105,6 +105,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.skyrod.subverse.audio.AndroidVoicePlayer
@@ -476,7 +477,17 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 connectedPeers = emptyList(),
                 natStatus = "unknown",
                 relayRole = "client",
-                knownPeerCount = 0u
+                knownPeerCount = 0u,
+                reachabilityLabel = "Connecting Relay…",
+                isDirectReachable = false,
+                activeRelaysForUs = emptyList(),
+                targetRelaysForUs = 0u,
+                relayingForOthersPeers = 0u,
+                relayingForOthersCircuits = 0u,
+                relayPauseReason = null,
+                providedCount = 0u,
+                lanPeerCount = 0u,
+                recentSyncs = emptyList()
             )
         )
     }
@@ -1031,7 +1042,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             personas = personas,
             weavePersonaStatuses = weavePersonaStatuses,
             netState = netState,
-            peerCount = peerMesh.connectedPeers.size,
+            peerMesh = peerMesh,
             onOpenWeave = { id ->
                 showContactInfo = false
                 errorBanner = null
@@ -1311,7 +1322,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
 
                                 ReceptionBarsButton(
                                     netState = netState,
-                                    peerCount = peerMesh.connectedPeers.size,
+                                    peerMesh = peerMesh,
                                     onClick = { showNetDialog = true }
                                 )
 
@@ -2387,27 +2398,40 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     if (showNetDialog) {
         var peerAddrInput by remember { mutableStateOf("/dns6/home.jweiss.com/tcp/41017") }
         var meshFeedback by remember { mutableStateOf<String?>(null) }
+        var savedRelays by remember { mutableStateOf<List<String>>(emptyList()) }
+        var showBootstrapRelays by remember { mutableStateOf(false) }
         var bgMeshEnabled by remember {
             mutableStateOf(SubverseRuntime.isBackgroundMeshEnabled(context))
         }
         LaunchedEffect(Unit) {
-            peerMesh = withContext(Dispatchers.IO) { node.peerMeshStatus() }
+            while (true) {
+                val (updatedMesh, updatedRelays) = withContext(Dispatchers.IO) {
+                    node.peerMeshStatus() to node.savedRelays()
+                }
+                peerMesh = updatedMesh
+                savedRelays = updatedRelays
+                delay(2000)
+            }
         }
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         val ignoringBatteryOpt = runCatching {
             pm.isIgnoringBatteryOptimizations(context.packageName)
         }.getOrDefault(false)
 
+        val netKind = netState.kind ?: if (netState.online) "online" else "offline"
+        val reachMode = if (peerMesh.isDirectReachable) {
+            "Direct (Public)"
+        } else {
+            "Relayed (Behind NAT)"
+        }
+        val meteredSuffix = if (netState.metered) " (metered)" else ""
+        val lanSuffix = if (peerMesh.lanPeerCount > 0u) " · LAN: ${peerMesh.lanPeerCount}" else ""
+
         AlertDialog(
             onDismissRequest = { showNetDialog = false },
             title = {
                 Text(
-                    when {
-                        !netState.online -> "Offline · P2P Mesh"
-                        peerMesh.connectedPeers.isEmpty() -> "No Peers (${netState.kind ?: "online"}) · P2P Mesh"
-                        netState.metered -> "Connected (Metered) · P2P Mesh"
-                        else -> "Connected (${netState.kind ?: "online"}) · P2P Mesh"
-                    }
+                    if (!netState.online) "Offline" else peerMesh.reachabilityLabel
                 )
             },
             text = {
@@ -2416,17 +2440,74 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        if (!netState.online) {
+                        text = if (!netState.online) {
                             "No network connection. Messages and stream seals stay queued locally."
-                        } else if (peerMesh.connectedPeers.isEmpty()) {
-                            "Network is online (${netState.kind ?: "connected"}), but no P2P peers or relay are connected yet."
-                        } else if (netState.metered) {
-                            "Metered connection detected; mDNS + Relay circuit discovery active."
                         } else {
-                            "Unmetered connection active; mDNS + Kademlia DHT + Relay sync active."
+                            "$reachMode · Link: $netKind$meteredSuffix$lanSuffix"
                         },
-                        style = MaterialTheme.typography.bodySmall
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    HorizontalDivider()
+                    Text(
+                        text = "Relaying for us (${peerMesh.activeRelaysForUs.size}/${peerMesh.targetRelaysForUs})",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    if (peerMesh.activeRelaysForUs.isEmpty()) {
+                        Text(
+                            text = if (netState.online) "Reserving relay slot…" else "Offline",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        peerMesh.activeRelaysForUs.forEach { relay ->
+                            val rttText = relay.rttMs?.let { " · ${it} ms" } ?: ""
+                            Text(
+                                text = "• ${relay.hostLabel} · ${relay.transport}$rttText",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                    val donationText = if (peerMesh.relayPauseReason == null) {
+                        val pCnt = peerMesh.relayingForOthersPeers
+                        val cCnt = peerMesh.relayingForOthersCircuits
+                        "Active · $pCnt peer${if (pCnt == 1u) "" else "s"} ($cCnt circuit${if (cCnt == 1u) "" else "s"})"
+                    } else {
+                        "Auto (AC + Unmetered) · ${peerMesh.relayPauseReason}"
+                    }
+                    Text(
+                        text = "Relaying for others: $donationText",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    HorizontalDivider()
+                    Text(
+                        text = "Known DHT nodes: ${peerMesh.knownPeerCount} · Providing: ${peerMesh.providedCount}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "Active syncs (last 10s)",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    if (peerMesh.recentSyncs.isEmpty()) {
+                        Text(
+                            text = "Idle — no transfers in the last 10s",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        peerMesh.recentSyncs.forEach { syncItem ->
+                            val arrow = if (syncItem.direction == "up") "↑" else "↓"
+                            Text(
+                                text = "$arrow ${syncItem.label} · ${syncItem.detail} (${syncItem.ageSecs}s ago)",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
                     HorizontalDivider()
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2439,7 +2520,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                 style = MaterialTheme.typography.labelLarge
                             )
                             Text(
-                                text = "Keep P2P relay & weaves active in background (uses 15m sync when off)",
+                                text = "Keep relay & weaves active in background (15m sync when off)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -2469,79 +2550,80 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         }
                     }
                     HorizontalDivider()
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    TextButton(
+                        onClick = { showBootstrapRelays = !showBootstrapRelays },
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "Local Mesh Peer",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = if (showBootstrapRelays) "▾ Bootstrap Relays" else "▸ Bootstrap Relays",
+                            modifier = Modifier.fillMaxWidth()
                         )
-                        if (peerMesh.peerId.isBlank()) {
-                            Text(
-                                text = "initializing…",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        } else {
-                            CopyIdChip(
-                                rawId = peerMesh.peerId,
-                                label = "Local PeerId",
-                                chipText = "📋 Copy PeerId"
-                            )
-                        }
                     }
-                    SelectionContainer {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (showBootstrapRelays) {
+                        if (savedRelays.isEmpty()) {
                             Text(
-                                text = "Role: ${peerMesh.relayRole} · NAT: ${peerMesh.natStatus} · Known: ${peerMesh.knownPeerCount}",
+                                text = "Using built-in default relay (none customized yet).",
                                 style = MaterialTheme.typography.labelSmall,
-                                fontFamily = FontFamily.Monospace,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Text(
-                                text = "Connected Peers (${peerMesh.connectedPeers.size}): " +
-                                    if (peerMesh.connectedPeers.isEmpty()) {
-                                        "none yet"
-                                    } else {
-                                        peerMesh.connectedPeers.joinToString(", ") { it.take(16) + "…" }
-                                    },
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = FontFamily.Monospace
-                            )
-                            if (peerMesh.listenAddrs.isNotEmpty()) {
-                                Text(
-                                    text = "Listen: ${peerMesh.listenAddrs.take(3).joinToString(", ")}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                        } else {
+                            savedRelays.forEach { relayAddr ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = relayAddr,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier.weight(1f).padding(end = 4.dp)
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            scope.launch(Dispatchers.IO) {
+                                                val res = node.removeSavedRelay(relayAddr)
+                                                val (updatedMesh, updatedRelays) =
+                                                    node.peerMeshStatus() to node.savedRelays()
+                                                withContext(Dispatchers.Main) {
+                                                    peerMesh = updatedMesh
+                                                    savedRelays = updatedRelays
+                                                    meshFeedback = if (res.ok) {
+                                                        "Removed relay ($relayAddr)"
+                                                    } else {
+                                                        res.errorMessage ?: "Failed to remove relay"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ) {
+                                        Text("Remove")
+                                    }
+                                }
                             }
                         }
-                    }
-                    OutlinedTextField(
-                        value = peerAddrInput,
-                        onValueChange = { peerAddrInput = it },
-                        label = { Text("Relay or Peer Multiaddr") },
-                        placeholder = { Text("/dns6/home.jweiss.com/tcp/41017") },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = peerAddrInput,
+                            onValueChange = { peerAddrInput = it },
+                            label = { Text("Relay Multiaddr") },
+                            placeholder = { Text("/dns6/home.jweiss.com/tcp/41017") },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            modifier = Modifier.fillMaxWidth()
+                        )
                         TextButton(
                             enabled = peerAddrInput.isNotBlank(),
                             onClick = {
                                 val target = peerAddrInput.trim()
                                 scope.launch(Dispatchers.IO) {
                                     val res = node.connectRelay(target)
-                                    val updated = node.peerMeshStatus()
+                                    val (updatedMesh, updatedRelays) =
+                                        node.peerMeshStatus() to node.savedRelays()
                                     withContext(Dispatchers.Main) {
-                                        peerMesh = updated
+                                        peerMesh = updatedMesh
+                                        savedRelays = updatedRelays
                                         meshFeedback = if (res.ok) {
-                                            "Relay circuit reserved ($target)"
+                                            "Added relay ($target)"
                                         } else {
                                             res.errorMessage ?: "Relay connection failed"
                                         }
@@ -2550,28 +2632,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                 }
                             }
                         ) {
-                            Text("Connect Relay")
-                        }
-                        TextButton(
-                            enabled = peerAddrInput.isNotBlank(),
-                            onClick = {
-                                val target = peerAddrInput.trim()
-                                scope.launch(Dispatchers.IO) {
-                                    val res = node.connectPeer(target)
-                                    val updated = node.peerMeshStatus()
-                                    withContext(Dispatchers.Main) {
-                                        peerMesh = updated
-                                        meshFeedback = if (res.ok) {
-                                            "Dialed peer ($target)"
-                                        } else {
-                                            res.errorMessage ?: "Peer dial failed"
-                                        }
-                                        refreshTick++
-                                    }
-                                }
-                            }
-                        ) {
-                            Text("Dial Peer")
+                            Text("Add Relay")
                         }
                     }
                     if (!meshFeedback.isNullOrBlank()) {
@@ -3473,7 +3534,7 @@ private fun WeavesScreen(
     personas: List<PersonaInfo>,
     weavePersonaStatuses: Map<String, WeavePersonaStatus>,
     netState: HostNetworkState,
-    peerCount: Int,
+    peerMesh: PeerMeshStatus,
     onOpenWeave: (String) -> Unit,
     onEnableBatteryWeave: (String, String) -> Unit,
     onUnhideWeave: (String) -> Unit,
@@ -3500,7 +3561,7 @@ private fun WeavesScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        ReceptionBarsButton(netState = netState, peerCount = peerCount, onClick = onOpenNetDialog)
+                        ReceptionBarsButton(netState = netState, peerMesh = peerMesh, onClick = onOpenNetDialog)
                         PersonaBadgeButton(
                             isAnonymous = activePersona?.isAnonymous == true,
                             identity = identity,
