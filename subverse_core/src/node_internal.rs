@@ -116,6 +116,46 @@ impl PlatformHost for WeaveSeqPlatformHost {
     }
 }
 
+#[cfg(target_os = "android")]
+fn install_android_panic_hook() {
+    use std::ffi::CString;
+    use std::sync::Once;
+
+    #[link(name = "log")]
+    extern "C" {
+        fn __android_log_write(
+            prio: libc::c_int,
+            tag: *const libc::c_char,
+            text: *const libc::c_char,
+        ) -> libc::c_int;
+    }
+
+    static HOOK_ONCE: Once = Once::new();
+    HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<unknown>".to_string());
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "<non-string panic payload>".to_string()
+            };
+            let msg = format!("Rust panic at {loc}: {payload}");
+            if let (Ok(tag), Ok(c_msg)) = (CString::new("SubverseRust"), CString::new(msg)) {
+                unsafe {
+                    __android_log_write(6, tag.as_ptr(), c_msg.as_ptr());
+                }
+            }
+            prev(info);
+        }));
+    });
+}
+
 impl SubverseNode {
     pub(crate) fn init_internal(
         cache_path: String,
@@ -156,6 +196,9 @@ impl SubverseNode {
         use_default_relay: bool,
         relay_server: bool,
     ) -> Arc<Self> {
+        #[cfg(target_os = "android")]
+        install_android_panic_hook();
+
         let include_workspace_weave = mode == InitMode::InteractiveWithWorkspace;
         let auto_provision = mode == InitMode::HeadlessClean;
         let (weave_seq_tx, _weave_seq_rx) = tokio::sync::watch::channel(1u64);
