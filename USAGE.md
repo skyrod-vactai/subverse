@@ -152,7 +152,7 @@ When you are ready to run a permanent server publisher against real `.bz2` / `.t
 | Component | Local Path | Notes |
 | --- | --- | --- |
 | `kcats` & `cache` crates | `../../kcats` (`/home/v/workspace/kcats`) | `blob-store-and-parse-diffs` branch |
-| `graph_store` crate | `/home/jweiss/workspace/graph_node/graph_store` | On `jweiss@server` (`server` branch), rewritten to `../../kcats/vendor/graph_store` |
+| `graph_store` crate | `../../graph_node/graph_store` (`/home/v/workspace/graph_node` -> `/home/jweiss/workspace/graph_node`) | On `jweiss@server` (`server` branch), rewritten to `../../kcats/vendor/graph_store` |
 | Core JSON schemas | `/home/jweiss/workspace/graph_node/schemas` | Falls back to `android/app/src/main/assets/schemas` or `$SUBVERSE_SCHEMAS_DIR` |
 | Compiled `kcats` stdlib cache | `~/.local/share/kcats/cache` | Built/updated by `kcats`'s `build.rs`; override via `KCATS_CACHE` |
 

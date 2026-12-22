@@ -23,6 +23,6 @@ sha2 = "0.10"
 hex = "0.4"
 
 [dev-dependencies]
-graph_store = { path = "/home/jweiss/workspace/graph_node/graph_store" }
+graph_store = { path = "../../graph_node/graph_store" }
 directories = "5"
 tokio = { version = "=1.38.1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
