@@ -1,0 +1,79 @@
+name: Subverse
+options:
+  bundleIdPrefix: org.skyrod
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "15.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+targets:
+  Subverse:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Subverse
+        excludes:
+          - "FFI/subverse_coreFFI.h"
+          - "FFI/module.modulemap"
+          - "Resources/**"
+      - path: Subverse/Resources/cache
+        type: folder
+        buildPhase: resources
+        optional: true
+      - path: Subverse/Resources/schemas
+        type: folder
+        buildPhase: resources
+        optional: true
+      - path: Subverse/Resources/cache_stamp.txt
+        buildPhase: resources
+        optional: true
+    info:
+      path: Subverse/Info.plist
+    entitlements:
+      path: Subverse/Subverse.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.skyrod.subverse
+        INFOPLIST_FILE: Subverse/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Subverse/Subverse.entitlements
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lc++"
+          - "-lresolv"
+    dependencies:
+      - framework: Frameworks/SubverseCore.xcframework
+        embed: false
+      - target: SubverseShareExtension
+        embed: true
+      - sdk: libc++.tbd
+      - sdk: libresolv.tbd
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: Network.framework
+      - sdk: AVFoundation.framework
+      - sdk: UserNotifications.framework
+      - sdk: BackgroundTasks.framework
+
+  SubverseShareExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: SubverseShareExtension
+    info:
+      path: SubverseShareExtension/Info.plist
+    entitlements:
+      path: SubverseShareExtension/SubverseShareExtension.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.skyrod.subverse.ShareExtension
+        INFOPLIST_FILE: SubverseShareExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: SubverseShareExtension/SubverseShareExtension.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES

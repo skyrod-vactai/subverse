@@ -763,7 +763,9 @@ impl SubverseNode {
             host,
             state_hub,
             keys: std::sync::RwLock::new(keys),
-            app_foreground: std::sync::atomic::AtomicBool::new(!cfg!(target_os = "android")),
+            app_foreground: std::sync::atomic::AtomicBool::new(
+                !cfg!(any(target_os = "android", target_os = "ios")),
+            ),
             last_multicast_lock: std::sync::atomic::AtomicBool::new(false),
             use_default_relay,
             mesh_wake_tx,

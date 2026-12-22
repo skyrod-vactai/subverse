@@ -9,10 +9,11 @@
 | `subverse_core/` | Shared Rust core library (kcats VM, crypto/identities, P2P streams, weaves, UI model, UniFFI boundary) |
 | `desktop/` | Native desktop GUI built with `iced` (links `subverse_core` directly) |
 | `android/` | Android Jetpack Compose app (talks to `subverse_core` via UniFFI Kotlin bindings) |
+| `ios/` | iOS/iPadOS SwiftUI app + Share Extension (XcodeGen `project.yml`, talks to `subverse_core` via UniFFI Swift bindings) |
 | `headless/` | CLI/headless node binary for automation, relays, and scripted peers |
 | `bridges/antigravity/` | Bidirectional Antigravity SDK <-> Subverse headless P2P bridge & counterparty `agy_module.kcats` |
 | `connectors/` | External knowledge connectors (`wikipedia.rs`, `wikidata.rs`, `gutenberg.rs`, `connectors.kcats`) |
-| `scripts/` | Dev/build helpers (`run_desktop.sh` defaulting to `--release`, `run_relay_hub.sh`, `sync_android.sh`, `publish_tutorial.kcats`) |
+| `scripts/` | Dev/build helpers (`run_desktop.sh` defaulting to `--release`, `run_relay_hub.sh`, `sync_android.sh`, `sync_ios.sh`, `publish_tutorial.kcats`) |
 | `.cargo/config.toml` | Shared Rust build config (`sccache` wrapper + bundled `lld` linker) |
 
 ---
@@ -93,6 +94,23 @@ Root package: `android/app/src/main/java/org/skyrod/subverse/`
 | `ui/OnboardingAndIntroSheets.kt` | Onboarding, QR pairing, and brokered-intro sheets |
 | `ui/PersonaProfileSheet.kt` | Compose sheet for creating named personas & editing public profiles |
 | `ui/VisualHashBadge.kt` | Compose visual-hash avatar badge |
+
+---
+
+## `ios/` Key Files (Bootstrap)
+
+| File | Responsibility |
+|---|---|
+| `project.yml` | XcodeGen specification for `Subverse` app (`org.skyrod.subverse`) and `SubverseShareExtension` (`group.org.skyrod.subverse`) |
+| `Subverse/FFI/SubverseCore.swift` | **Generated** UniFFI Swift bindings (regenerate via `scripts/sync_ios.sh`, never hand-edit) |
+| `Subverse/SubverseApp.swift` | SwiftUI `@main` entry point, `BGTaskScheduler` registration, and `scenePhase` lifecycle hooks |
+| `Subverse/SubverseRuntime.swift` | `@MainActor` lifecycle coordinator (`SubverseNode`, background flush, `BGAppRefreshTask`, App Group share inbox drainer) |
+| `Subverse/IosPlatformHost.swift` | iOS `PlatformHost` (`NWPathMonitor`, `UIDevice` power/Low Power Mode, Keychain `AfterFirstUnlockThisDeviceOnly`, `SecRandomCopyBytes`) |
+| `Subverse/Cache.swift` | Content-stamped unpacking of bundled `kcats` stdlib `cache/` and `schemas/` into App Group / Application Support (`isExcludedFromBackup`) |
+| `Subverse/SubverseNotifications.swift` | `UNUserNotificationCenter` delivery, weave thread grouping, and tap-to-open-weave routing |
+| `Subverse/Audio/IosAudioController.swift` | `IosVoiceRecorder` (16 kHz mono `Int16` PCM via `AVAudioEngine`) & `IosVoicePlayer` (in-memory FLAC via `AVAudioPlayer` with `1×/1.5×/2×` rate) |
+| `Subverse/UI/RootWorkbenchView.swift` | Adaptive iPhone/iPad `NavigationSplitView` bootstrap workbench (mesh status, weaves list, stack strip, `kcats` REPL/send bar) |
+| `SubverseShareExtension/ShareViewController.swift` | System Share Sheet extension staging text, URLs, `.vcf` vCards, images, and files into `shared_inbox/` |
 
 ---
 
