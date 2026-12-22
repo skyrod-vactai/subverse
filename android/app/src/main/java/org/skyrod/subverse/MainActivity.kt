@@ -2934,7 +2934,18 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 OutlinedButton(
                     onClick = {
                         showPersonaSheet = false
-                        showLinkDeviceSheet = true
+                        scope.launch(Dispatchers.IO) {
+                            val cur = node.devicePairStatus()
+                            if (cur is PairDeviceStage.Completed || cur is PairDeviceStage.Failed) {
+                                node.cancelDevicePairing()
+                            }
+                            val fresh = node.devicePairStatus()
+                            withContext(Dispatchers.Main) {
+                                pairStage = fresh
+                                showLinkDeviceSheet = true
+                                refreshTick++
+                            }
+                        }
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -3050,10 +3061,14 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             },
             onConfirmedWeave = { targetWid ->
                 showQrIntroSheet = false
+                qrIntroStatus = QrIntroStage.Idle
                 if (!targetWid.isNullOrBlank()) {
                     activeWeaveId = targetWid
                 }
-                refreshTick++
+                scope.launch(Dispatchers.IO) {
+                    node.cancelQrIntroduction()
+                    withContext(Dispatchers.Main) { refreshTick++ }
+                }
             }
         )
     }
@@ -3071,7 +3086,13 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             },
             onPaired = {
                 showLinkDeviceSheet = false
-                refreshTick++
+                pairStage = PairDeviceStage.Idle
+                errorBanner = null
+                statusBanner = "Linked new device"
+                scope.launch(Dispatchers.IO) {
+                    node.cancelDevicePairing()
+                    withContext(Dispatchers.Main) { refreshTick++ }
+                }
             }
         )
     }
@@ -3380,7 +3401,14 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             },
             onOpenQrIntro = {
                 showWorkspaceHelp = false
-                showQrIntroSheet = true
+                scope.launch(Dispatchers.IO) {
+                    val st = node.startQrIntroduction()
+                    withContext(Dispatchers.Main) {
+                        qrIntroStatus = st
+                        showQrIntroSheet = true
+                        refreshTick++
+                    }
+                }
             }
         )
     }
