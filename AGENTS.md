@@ -26,4 +26,4 @@ Maintain clear, practical usage documentation in **`USAGE.md`** at the repositor
 - **Fast edit loop**: Use `cargo check --tests` during iterative edits, and run filtered `cargo test --lib <filter> -- --test-threads=4` once compilation succeeds. `.cargo/config.toml` enables `sccache` so worktrees share compiled dependencies.
 - **Timeouts**: Always wrap `cargo`, `kcats`, and headless `subverse` test/evaluation commands in `timeout` (and run `subverse_core --lib` P2P tests sequentially or with `--test-threads=4` to avoid swarm CPU saturation).
 - **UniFFI ABI**: Never change `#[uniffi::export]`, `#[uniffi::constructor]`, or `#[derive(uniffi::...)]` signatures in `subverse_core` unless explicitly asked.
-- **Git hygiene**: Always check `git status` before modifying/staging, and stage explicit target paths only (never `git add .` or `git add -A`).
+- **Git hygiene & multi-machine sync**: Always check `git status` before modifying/staging, and stage explicit target paths only (never `git add .` or `git add -A`). **Always commit and push verified changes to `origin`** when finishing a task (the user works across two dev machines).

@@ -52,12 +52,18 @@ if [ -d "/home/v/.rustup" ] && [ -x "/home/v/.cargo/bin/cargo" ]; then
   export RUSTUP_HOME="/home/v/.rustup"
   export CARGO_HOME="${CARGO_HOME:-/home/v/.cargo}"
   export PATH="/home/v/.cargo/bin:${PATH}"
+elif [ -d "${HOME}/.cargo/bin" ] && ! command -v cargo >/dev/null 2>&1; then
+  export PATH="${HOME}/.cargo/bin:${PATH}"
+fi
+
+if [ ! -x "/home/v/.cargo/bin/sccache" ] && [ -z "${CARGO_BUILD_RUSTC_WRAPPER+x}" ]; then
+  export CARGO_BUILD_RUSTC_WRAPPER=""
 fi
 
 cd "${DESKTOP_DIR}"
 if [ "${BUILD_ONLY}" -eq 1 ]; then
-  cargo build "${CARGO_ARGS[@]}"
+  cargo build ${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"}
   echo "Built binary: ${DESKTOP_DIR}/target/${PROFILE_DIR}/subverse-desktop"
 else
-  exec cargo run "${CARGO_ARGS[@]}"
+  exec cargo run ${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"}
 fi

@@ -258,6 +258,7 @@ pub fn configure_emoji_fonts() {
 
         if !has_noto_color_emoji(db) {
             let fallback_families = [
+                "Apple Color Emoji",
                 "Noto Emoji",
                 "Twemoji Mozilla",
                 "OpenMoji",
