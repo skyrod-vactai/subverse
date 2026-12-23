@@ -11,3 +11,10 @@
 /android/app/src/main/assets/cache_stamp.txt
 /android/app/src/main/assets/schemas/
 /tools/uniffi_bindgen/target/
+/apple/Frameworks/
+/apple/Resources/cache/
+/apple/Resources/cache_stamp.txt
+/apple/Resources/schemas/
+/apple/Subverse.xcodeproj/
+/apple/SubverseKit/.build/
+/apple/SubverseKit/.swiftpm/

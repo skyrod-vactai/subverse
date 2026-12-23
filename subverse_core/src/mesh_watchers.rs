@@ -3340,7 +3340,7 @@ pub(crate) fn compute_bg_worker_wait(
         }
     } else if cfg!(test) {
         Duration::from_secs(3)
-    } else if cfg!(all(not(target_os = "android"), not(test))) {
+    } else if cfg!(all(not(any(target_os = "android", target_os = "ios")), not(test))) {
         Duration::from_secs(60)
     } else if !ac && !fg {
         Duration::from_secs(1800)
@@ -3378,7 +3378,7 @@ pub(crate) fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
         let mut prev_count = *peer_count_rx.borrow_and_update();
         let mut last_slot_sync: Option<Instant> = None;
         let mut relay_backoff_secs: u64 = 10;
-        #[cfg(all(not(target_os = "android"), not(test)))]
+        #[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
         let mut last_desktop_refresh: Option<Instant> = None;
 
         if prev_count > 0 {
@@ -3454,7 +3454,7 @@ pub(crate) fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                     if count > 0 || dropped_to_zero {
                         relay_backoff_secs = 10;
                     }
-                    #[cfg(all(not(target_os = "android"), not(test)))]
+                    #[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
                     if dropped_to_zero {
                         let prev_net = node.state_hub.latest_network();
                         let new_net_host = node.host.network_state();
@@ -3550,7 +3550,7 @@ pub(crate) fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                     let Some(node) = weak_node.upgrade() else {
                         return;
                     };
-                    #[cfg(all(not(target_os = "android"), not(test)))]
+                    #[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
                     {
                         let prev_net = node.state_hub.latest_network();
                         let new_net_host = node.host.network_state();

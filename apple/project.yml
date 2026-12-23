@@ -1,0 +1,85 @@
+name: Subverse
+options:
+  bundleIdPrefix: org.skyrod
+  deploymentTarget:
+    iOS: "18.0"
+    macOS: "15.0"
+  xcodeVersion: "16.0"
+
+packages:
+  SubverseKit:
+    path: SubverseKit
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ${SUBVERSE_DEVELOPMENT_TEAM}
+
+targets:
+  Subverse:
+    type: application
+    supportedDestinations: [iOS, macOS]
+    sources:
+      - path: App
+    resources:
+      - path: Resources/cache
+        type: folder
+      - path: Resources/cache_stamp.txt
+      - path: Resources/schemas
+        type: folder
+    dependencies:
+      - package: SubverseKit
+        product: SubverseKit
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Subverse
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        LSApplicationQueriesSchemes:
+          - lightning
+        BGTaskSchedulerPermittedIdentifiers:
+          - org.skyrod.subverse.refresh
+        NSCameraUsageDescription: "Scan QR codes for in-person introductions and multi-device pairing."
+        NSMicrophoneUsageDescription: "Record voice notes in Subverse conversations."
+        NSContactsUsageDescription: "Import your contact card during Subverse profile setup."
+        NSLocalNetworkUsageDescription: "Discover nearby Subverse peers on your local Wi-Fi network."
+        NSBonjourServices:
+          - _p2p._udp
+        UIBackgroundModes:
+          - fetch
+        CFBundleURLTypes:
+          - CFBundleURLName: org.skyrod.subverse
+            CFBundleURLSchemes:
+              - subverse
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.skyrod.subverse
+        GENERATE_INFOPLIST_FILE: NO
+
+  ShareExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: ShareExtension
+    info:
+      path: ShareInfo.plist
+      properties:
+        CFBundleDisplayName: Subverse
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsImageWithMaxCount: 10
+              NSExtensionActivationSupportsFileWithMaxCount: 10
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.skyrod.subverse.ShareExtension
+        GENERATE_INFOPLIST_FILE: NO

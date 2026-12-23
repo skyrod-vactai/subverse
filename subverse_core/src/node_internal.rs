@@ -156,6 +156,31 @@ fn install_android_panic_hook() {
     });
 }
 
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+fn install_apple_panic_hook() {
+    use std::sync::Once;
+
+    static HOOK_ONCE: Once = Once::new();
+    HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<unknown>".to_string());
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "<non-string panic payload>".to_string()
+            };
+            eprintln!("[SubverseRust] Rust panic at {loc}: {payload}");
+            prev(info);
+        }));
+    });
+}
+
 impl SubverseNode {
     pub(crate) fn init_internal(
         cache_path: String,
@@ -198,6 +223,8 @@ impl SubverseNode {
     ) -> Arc<Self> {
         #[cfg(target_os = "android")]
         install_android_panic_hook();
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        install_apple_panic_hook();
 
         let include_workspace_weave = mode == InitMode::InteractiveWithWorkspace;
         let auto_provision = mode == InitMode::HeadlessClean;
@@ -763,7 +790,10 @@ impl SubverseNode {
             host,
             state_hub,
             keys: std::sync::RwLock::new(keys),
-            app_foreground: std::sync::atomic::AtomicBool::new(!cfg!(target_os = "android")),
+            app_foreground: std::sync::atomic::AtomicBool::new(!cfg!(any(
+                target_os = "android",
+                target_os = "ios"
+            ))),
             last_multicast_lock: std::sync::atomic::AtomicBool::new(false),
             use_default_relay,
             mesh_wake_tx,

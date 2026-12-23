@@ -501,7 +501,10 @@ pub(crate) fn resolve_blob_ref_item_for_open(db_path: &Path, target: &Item) -> R
 }
 
 pub(crate) fn spawn_os_external_viewer(path: &str) {
-    if cfg!(test) || std::env::var_os("SUBVERSE_NO_SPAWN").is_some() {
+    if cfg!(test)
+        || cfg!(any(target_os = "android", target_os = "ios"))
+        || std::env::var_os("SUBVERSE_NO_SPAWN").is_some()
+    {
         return;
     }
     #[cfg(target_os = "macos")]

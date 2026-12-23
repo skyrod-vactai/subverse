@@ -9,10 +9,11 @@
 | `subverse_core/` | Shared Rust core library (kcats VM, crypto/identities, P2P streams, weaves, UI model, UniFFI boundary) |
 | `desktop/` | Native desktop GUI built with `iced` (links `subverse_core` directly) |
 | `android/` | Android Jetpack Compose app (talks to `subverse_core` via UniFFI Kotlin bindings) |
+| `apple/` | Universal Apple SwiftUI client (iOS 18+ / iPadOS 18+ / macOS 15+, talks to `subverse_core` via UniFFI Swift XCFramework; see `apple.org`) |
 | `headless/` | CLI/headless node binary for automation, relays, and scripted peers |
 | `bridges/antigravity/` | Bidirectional Antigravity SDK <-> Subverse headless P2P bridge & counterparty `agy_module.kcats` |
 | `connectors/` | External knowledge connectors (`wikipedia.rs`, `wikidata.rs`, `gutenberg.rs`, `connectors.kcats`) |
-| `scripts/` | Dev/build helpers (`run_desktop.sh` defaulting to `--release`, `run_relay_hub.sh`, `sync_android.sh`, `publish_tutorial.kcats`) |
+| `scripts/` | Dev/build helpers (`run_desktop.sh` defaulting to `--release`, `run_relay_hub.sh`, `sync_android.sh`, `sync_apple.sh`, `publish_tutorial.kcats`) |
 | `.cargo/config.toml` | Shared Rust build config (`sccache` wrapper + bundled `lld` linker) |
 
 ---
@@ -96,6 +97,22 @@ Root package: `android/app/src/main/java/org/skyrod/subverse/`
 
 ---
 
+## `apple/` Key Files
+
+Parity spec & milestone plan: `apple.org`. Rebuild XCFramework & Swift bindings via `scripts/sync_apple.sh`.
+
+| File | Responsibility |
+|---|---|
+| `project.yml` | XcodeGen manifest for universal `Subverse` app (iOS/iPadOS/macOS) + zero-Rust `ShareExtension` target |
+| `SubverseKit/Package.swift` | Shared Swift Package (`SubverseCoreFFI` binary XCFramework wrapper + `SubverseKit` + `SubverseKitTests`) |
+| `SubverseKit/Sources/SubverseCoreFFI/SubverseCoreFFI.swift` | **Generated** UniFFI Swift bindings (regenerate via `scripts/sync_apple.sh`, never hand-edit) |
+| `SubverseKit/Sources/SubverseKit/Runtime/ApplePlatformHost.swift` | Apple `PlatformHost` (`NWPathMonitor`, battery/IOKit power, device-local Keychain `ThisDeviceOnly`, `lightning:` URI) |
+| `SubverseKit/Sources/SubverseKit/Runtime/SubverseRuntime.swift` | `@MainActor @Observable` lifecycle wrapper around `SubverseNode` + event loop |
+| `SubverseKit/Sources/SubverseKit/Runtime/CacheSync.swift` | Bundle → Application Support sync for `kcats` stdlib cache & `graph_node` JSON schemas |
+| `App/SubverseApp.swift` / `ShareExtension/ShareViewController.swift` | Universal SwiftUI `@main` entry point & zero-Rust iOS Share Extension shell |
+
+---
+
 ## `bridges/antigravity/` Module Map
 
 | File | Responsibility |
@@ -138,4 +155,5 @@ export RUSTUP_HOME="/home/v/.rustup" CARGO_HOME="/home/v/.cargo" PATH="/home/v/.
 - **Tight edit loop** (fast, no linking): `timeout 120s cargo check --tests` inside `subverse_core/` or `desktop/`.
 - **Targeted tests**: `timeout 120s cargo test --lib <filter> -- --test-threads=4` inside `subverse_core/`; `timeout 120s cargo test` inside `desktop/`.
 - **Android unit tests / compile**: `cd android && timeout 180s ./gradlew :app:testDebugUnitTest`.
+- **Apple XCFramework & Swift smoke tests**: `./scripts/sync_apple.sh --debug && cd apple/SubverseKit && SUBVERSE_NO_DEFAULT_RELAY=1 swift test`.
 - **Shared build cache**: `.cargo/config.toml` enables `sccache` (`/home/v/.cargo/bin/sccache`) so new `git worktree`s reuse compiled dependencies automatically.
