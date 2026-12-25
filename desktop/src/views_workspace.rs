@@ -4,6 +4,10 @@ use crate::selectable_text::selectable_text;
 #[allow(unused_imports)]
 use iced::widget::column;
 
+pub(crate) fn should_show_scope_nav_bar(scope: &subverse_core::WeaveScopeView) -> bool {
+    scope.focus_id.is_some() || scope.branch_on_input
+}
+
 impl SubverseDesktop {
     pub(crate) fn view_stack_inspector_canvas(&self) -> Element<'_, Message> {
         let dark = self.dark_mode;
@@ -504,9 +508,7 @@ impl SubverseDesktop {
         let is_zoomed = scope_opt.and_then(|s| s.focus_id.as_ref()).is_some();
 
         let scope_bar: Option<Element<'_, Message>> = scope_opt.and_then(|scope| {
-            let show_bar =
-                scope.focus_id.is_some() || scope.items.len() >= 2 || scope.branch_on_input;
-            if !show_bar {
+            if !should_show_scope_nav_bar(scope) {
                 return None;
             }
             let root_title = summary_opt
@@ -549,44 +551,72 @@ impl SubverseDesktop {
                 );
             }
 
-            let mut mode_bar = row![].spacing(4).align_y(Alignment::Center);
-            if scope.items.len() >= 2 {
-                for (label, mode) in [
-                    ("List", subverse_core::CollectionMode::List),
-                    ("Grid", subverse_core::CollectionMode::Grid),
-                ] {
-                    mode_bar = mode_bar.push(
-                        button(text(label).size(11))
-                            .padding([3, 8])
-                            .style(subtle_button(dark, scope.active_mode == mode, 6.0))
-                            .on_press(Message::SetWeaveScopeMode(wid.to_string(), mode)),
-                    );
-                }
-                if scope.supports_table {
-                    mode_bar = mode_bar.push(
-                        button(text("Table").size(11))
-                            .padding([3, 8])
-                            .style(subtle_button(
-                                dark,
-                                scope.active_mode == subverse_core::CollectionMode::Table,
-                                6.0,
-                            ))
-                            .on_press(Message::SetWeaveScopeMode(
-                                wid.to_string(),
-                                subverse_core::CollectionMode::Table,
-                            )),
-                    );
-                }
+            Some(
+                container(nav.wrap())
+                    .padding([5, 8])
+                    .width(Length::Fill)
+                    .style(chip_box(dark, 7.0))
+                    .into(),
+            )
+        });
+
+        let floating_mode_overlay: Option<Element<'_, Message>> = scope_opt.and_then(|scope| {
+            if scope.items.len() < 2 {
+                return None;
+            }
+            let mut mode_bar = row![].spacing(2).align_y(Alignment::Center);
+            for (tip, mode) in [
+                ("List view", subverse_core::CollectionMode::List),
+                ("Grid view", subverse_core::CollectionMode::Grid),
+            ] {
+                let is_active = scope.active_mode == mode;
+                mode_bar = mode_bar.push(with_tooltip(
+                    button(view_mode_icon(mode, is_active, dark))
+                        .padding([4, 6])
+                        .style(subtle_button(dark, is_active, 6.0))
+                        .on_press(Message::SetWeaveScopeMode(wid.to_string(), mode)),
+                    tip,
+                    dark,
+                ));
+            }
+            if scope.supports_table {
+                let is_active = scope.active_mode == subverse_core::CollectionMode::Table;
+                mode_bar = mode_bar.push(with_tooltip(
+                    button(view_mode_icon(
+                        subverse_core::CollectionMode::Table,
+                        is_active,
+                        dark,
+                    ))
+                    .padding([4, 6])
+                    .style(subtle_button(dark, is_active, 6.0))
+                    .on_press(Message::SetWeaveScopeMode(
+                        wid.to_string(),
+                        subverse_core::CollectionMode::Table,
+                    )),
+                    "Table view",
+                    dark,
+                ));
             }
 
+            let pill = opaque(
+                container(mode_bar)
+                    .padding([3, 4])
+                    .style(floating_pill_box(dark, 8.0)),
+            );
+
             Some(
-                container(
-                    row![nav.wrap(), horizontal_space(), mode_bar].align_y(Alignment::Center),
-                )
-                .padding([5, 8])
-                .width(Length::Fill)
-                .style(chip_box(dark, 7.0))
-                .into(),
+                container(pill)
+                    .padding(Padding {
+                        top: 6.0,
+                        right: 20.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::End)
+                    .align_y(Alignment::Start)
+                    .into(),
             )
         });
 
@@ -798,7 +828,16 @@ impl SubverseDesktop {
             }
         }
 
-        weave_inner = weave_inner.push(items_body);
+        let items_area: Element<'_, Message> = if let Some(overlay) = floating_mode_overlay {
+            stack![items_body, overlay]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            items_body
+        };
+
+        weave_inner = weave_inner.push(items_area);
 
         if allow_local_write {
             let input_placeholder = if scope_opt.is_some_and(|s| s.branch_on_input) {

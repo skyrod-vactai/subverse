@@ -1,3 +1,8 @@
 [bindings.kotlin]
 package_name = "org.skyrod.subverse.ffi"
 cdylib_name = "subverse_core"
+
+[bindings.swift]
+module_name = "SubverseCore"
+ffi_module_name = "subverse_coreFFI"
+ffi_module_filename = "subverse_coreFFI"

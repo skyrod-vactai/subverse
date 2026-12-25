@@ -86,7 +86,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 uniffi::setup_scaffolding!();
 
 static TOKIO_RT: Lazy<Runtime> = Lazy::new(|| {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -94,9 +94,9 @@ static TOKIO_RT: Lazy<Runtime> = Lazy::new(|| {
             .thread_name("subverse-rt")
             .enable_all()
             .build()
-            .expect("Failed to initialize Android Tokio runtime")
+            .expect("Failed to initialize mobile Tokio runtime")
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         Runtime::new().expect("Failed to initialize Tokio runtime")
     }

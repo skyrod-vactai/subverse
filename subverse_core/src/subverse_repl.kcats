@@ -1,6 +1,26 @@
 [[stream [[spec [[[[StreamMeta Stream SubverseStream string association list] spec]] [pipe]]]
           [doc "Creates a new stream (title/metadata), reopens an existing stream (id or StreamMeta), or opens a keyed/public stream via `node [streams open]`."]
           [definition [node [streams open] 🔍 🔀 ask 📤 •🗑️]]]]
+  [parcel [[spec [[[[StreamMeta Stream SubverseStream string association list pipe] spec-or-item]] [pipe]]]
+           [doc "Creates or opens a shared, followed stream (`parcel`) from a title string, stream spec, existing stream pipe, or content object (wrapping content objects in a titled stream and appending them), follows it with `[share ✅]` on `node [peer]`, and leaves the writable stream pipe on the stack ready to drag into a conversation."]
+           [definition [[[[pipe?] [🗑️]]
+                         [[👥 [[type] 🔍] [🗑️ 🔳] 🩹 ▶️
+                           [[StreamMeta "StreamMeta" Stream "Stream"] 🔀 contains? ☯️]
+                           [🔳]
+                           ↔️
+                           [🗑️ [[key role secret] [or or] 🤹 •🗑️] [🗑️ 🔳] 🩹 ▶️ ☯️]
+                           [🔳]
+                           ↔️]
+                          [🗑️
+                           [[[title name caption summary] [or or or] 🤹 •🗑️] [🗑️ 🔳] 🩹 ▶️
+                            [string?] 🛡️ [🗑️ [📏 0 >] 🛡️ [🗑️] [🔳] ⚖️ ▶️] [🔳] ⚖️ ▶️] 🛡️ ▶️
+                           []
+                           [[[[type] 🔍 string] ["Parcel"] 🩹 ▶️] 🛡️ ▶️]
+                           ↔️
+                           stream 🔀 📮]]
+                         [[✅] [🗑️ stream]]]
+                        decide
+                        👥 stream-cap [share] ✅ assign node [peer] 🔍 🔀 stream-follow 🗑️]]]]
   [weave [[spec [[[[Weave pipe association list] spec-or-pipe]] [string]]]
           [doc "Polymorphic weave launcher: accepts either a Weave spec association or a Stream/Pipe (creating a live stream viewer) via `node [weaves new]`."]
           [definition [[pipe?] 🛡️ [🗑️ stream-view-spec] when ▶️

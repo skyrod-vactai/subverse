@@ -51,6 +51,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.TableChart
+import androidx.compose.material.icons.filled.ViewList
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -2045,142 +2048,97 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         } else {
                             emptyList()
                         }
-                        val scopeForBar = activeScope?.takeIf {
-                            it.focusId != null || it.items.size >= 2 || it.branchOnInput
+                        val scopeNavBar = activeScope?.takeIf {
+                            it.focusId != null || it.branchOnInput
                         }
                         Column(modifier = Modifier.fillMaxSize()) {
-                            if (scopeForBar != null) {
+                            if (scopeNavBar != null) {
                                 val rootTitle = currentSummary?.title ?: cidNonNull
-                                Column(
+                                Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
+                                        .horizontalScroll(rememberScrollState())
                                         .padding(horizontal = 10.dp, vertical = 4.dp),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .horizontalScroll(rememberScrollState()),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        if (activeScope.focusId != null) {
-                                            FilterChip(
-                                                selected = false,
-                                                onClick = {
-                                                    scope.launch(Dispatchers.IO) {
-                                                        node.popWeaveFocus(cidNonNull)
-                                                        withContext(Dispatchers.Main) { refreshTick++ }
-                                                    }
-                                                },
-                                                label = { Text("← Up", style = MaterialTheme.typography.labelSmall) }
-                                            )
-                                        }
+                                    if (scopeNavBar.focusId != null) {
                                         FilterChip(
-                                            selected = activeScope.focusId == null,
+                                            selected = false,
                                             onClick = {
                                                 scope.launch(Dispatchers.IO) {
-                                                    node.setWeaveFocus(cidNonNull, null)
+                                                    node.popWeaveFocus(cidNonNull)
+                                                    withContext(Dispatchers.Main) { refreshTick++ }
+                                                }
+                                            },
+                                            label = { Text("← Up", style = MaterialTheme.typography.labelSmall) }
+                                        )
+                                    }
+                                    FilterChip(
+                                        selected = scopeNavBar.focusId == null,
+                                        onClick = {
+                                            scope.launch(Dispatchers.IO) {
+                                                node.setWeaveFocus(cidNonNull, null)
+                                                withContext(Dispatchers.Main) { refreshTick++ }
+                                            }
+                                        },
+                                        label = {
+                                            Text(
+                                                rootTitle,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    )
+                                    scopeNavBar.breadcrumbs.forEachIndexed { idx, crumb ->
+                                        Text(
+                                            text = "›",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        FilterChip(
+                                            selected = idx == scopeNavBar.breadcrumbs.lastIndex,
+                                            onClick = {
+                                                scope.launch(Dispatchers.IO) {
+                                                    node.setWeaveFocus(cidNonNull, crumb.itemId)
                                                     withContext(Dispatchers.Main) { refreshTick++ }
                                                 }
                                             },
                                             label = {
                                                 Text(
-                                                    rootTitle,
+                                                    crumb.title,
                                                     style = MaterialTheme.typography.labelSmall,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                             }
                                         )
-                                        activeScope.breadcrumbs.forEachIndexed { idx, crumb ->
-                                            Text(
-                                                text = "›",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                            FilterChip(
-                                                selected = idx == activeScope.breadcrumbs.lastIndex,
-                                                onClick = {
-                                                    scope.launch(Dispatchers.IO) {
-                                                        node.setWeaveFocus(cidNonNull, crumb.itemId)
-                                                        withContext(Dispatchers.Main) { refreshTick++ }
-                                                    }
-                                                },
-                                                label = {
-                                                    Text(
-                                                        crumb.title,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                }
-                                            )
-                                        }
-                                        if (activeScope.branchOnInput) {
-                                            Surface(
-                                                shape = RoundedCornerShape(8.dp),
-                                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
-                                            ) {
-                                                Text(
-                                                    text = "⑂ Input branches",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                                )
-                                            }
-                                        }
                                     }
-                                    if (activeScope.items.size >= 2) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .horizontalScroll(rememberScrollState()),
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalAlignment = Alignment.CenterVertically
+                                    if (scopeNavBar.branchOnInput) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
                                         ) {
-                                            FilterChip(
-                                                selected = activeScope.activeMode == CollectionMode.LIST,
-                                                onClick = {
-                                                    scope.launch(Dispatchers.IO) {
-                                                        node.setWeaveScopeMode(cidNonNull, CollectionMode.LIST)
-                                                        withContext(Dispatchers.Main) { refreshTick++ }
-                                                    }
-                                                },
-                                                label = { Text("List", style = MaterialTheme.typography.labelSmall) }
+                                            Text(
+                                                text = "⑂ Input branches",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                             )
-                                            FilterChip(
-                                                selected = activeScope.activeMode == CollectionMode.GRID,
-                                                onClick = {
-                                                    scope.launch(Dispatchers.IO) {
-                                                        node.setWeaveScopeMode(cidNonNull, CollectionMode.GRID)
-                                                        withContext(Dispatchers.Main) { refreshTick++ }
-                                                    }
-                                                },
-                                                label = { Text("Grid", style = MaterialTheme.typography.labelSmall) }
-                                            )
-                                            if (activeScope.supportsTable) {
-                                                FilterChip(
-                                                    selected = activeScope.activeMode == CollectionMode.TABLE,
-                                                    onClick = {
-                                                        scope.launch(Dispatchers.IO) {
-                                                            node.setWeaveScopeMode(cidNonNull, CollectionMode.TABLE)
-                                                            withContext(Dispatchers.Main) { refreshTick++ }
-                                                        }
-                                                    },
-                                                    label = { Text("Table", style = MaterialTheme.typography.labelSmall) }
-                                                )
-                                            }
                                         }
                                     }
                                 }
                                 HorizontalDivider()
                             }
-                            LazyColumn(
+                            Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .weight(1f),
+                                    .weight(1f)
+                            ) {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
@@ -2316,6 +2274,66 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         )
                                     }
                                 }
+                            }
+                            if (activeScope != null && activeScope.items.size >= 2) {
+                                Surface(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 8.dp, end = 10.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.90f),
+                                    tonalElevation = 4.dp,
+                                    shadowElevation = 4.dp,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                                    )
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 3.dp, vertical = 2.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        val modes = buildList {
+                                            add(Triple(CollectionMode.LIST, Icons.Filled.ViewList, "List view"))
+                                            add(Triple(CollectionMode.GRID, Icons.Filled.GridView, "Grid view"))
+                                            if (activeScope.supportsTable) {
+                                                add(Triple(CollectionMode.TABLE, Icons.Filled.TableChart, "Table view"))
+                                            }
+                                        }
+                                        modes.forEach { (mode, iconVec, desc) ->
+                                            val selected = activeScope.activeMode == mode
+                                            Surface(
+                                                onClick = {
+                                                    scope.launch(Dispatchers.IO) {
+                                                        node.setWeaveScopeMode(cidNonNull, mode)
+                                                        withContext(Dispatchers.Main) { refreshTick++ }
+                                                    }
+                                                },
+                                                shape = RoundedCornerShape(7.dp),
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.primaryContainer
+                                                } else {
+                                                    Color.Transparent
+                                                }
+                                            ) {
+                                                Icon(
+                                                    imageVector = iconVec,
+                                                    contentDescription = desc,
+                                                    tint = if (selected) {
+                                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                                    },
+                                                    modifier = Modifier
+                                                        .padding(horizontal = 7.dp, vertical = 5.dp)
+                                                        .size(16.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             }
                         }
 

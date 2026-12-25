@@ -31,10 +31,13 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.TableChart
+import androidx.compose.material.icons.filled.ViewList
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -1113,23 +1116,41 @@ fun UiNodeView(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         DisableSelection {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                FilterChip(
-                                    selected = activeMode == CollectionMode.LIST,
-                                    onClick = { mode = CollectionMode.LIST },
-                                    label = { Text("List", style = MaterialTheme.typography.labelSmall) }
-                                )
-                                FilterChip(
-                                    selected = activeMode == CollectionMode.GRID,
-                                    onClick = { mode = CollectionMode.GRID },
-                                    label = { Text("Grid", style = MaterialTheme.typography.labelSmall) }
-                                )
-                                if (k.supportsTable) {
-                                    FilterChip(
-                                        selected = activeMode == CollectionMode.TABLE,
-                                        onClick = { mode = CollectionMode.TABLE },
-                                        label = { Text("Compare", style = MaterialTheme.typography.labelSmall) }
-                                    )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val modes = buildList {
+                                    add(Triple(CollectionMode.LIST, Icons.Filled.ViewList, "List view"))
+                                    add(Triple(CollectionMode.GRID, Icons.Filled.GridView, "Grid view"))
+                                    if (k.supportsTable) {
+                                        add(Triple(CollectionMode.TABLE, Icons.Filled.TableChart, "Table view"))
+                                    }
+                                }
+                                modes.forEach { (m, iconVec, desc) ->
+                                    val selected = activeMode == m
+                                    Surface(
+                                        onClick = { mode = m },
+                                        shape = RoundedCornerShape(7.dp),
+                                        color = if (selected) {
+                                            MaterialTheme.colorScheme.primaryContainer
+                                        } else {
+                                            androidx.compose.ui.graphics.Color.Transparent
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = iconVec,
+                                            contentDescription = desc,
+                                            tint = if (selected) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier
+                                                .padding(horizontal = 7.dp, vertical = 5.dp)
+                                                .size(16.dp)
+                                        )
+                                    }
                                 }
                             }
                         }

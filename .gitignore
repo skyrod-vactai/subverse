@@ -10,4 +10,12 @@
 /android/app/src/main/assets/cache/
 /android/app/src/main/assets/cache_stamp.txt
 /android/app/src/main/assets/schemas/
+/ios/Frameworks/
+/ios/Subverse/FFI/subverse_coreFFI.h
+/ios/Subverse/FFI/module.modulemap
+/ios/Subverse/Resources/cache/
+/ios/Subverse/Resources/cache_stamp.txt
+/ios/Subverse/Resources/schemas/
+/ios/Subverse.xcodeproj/
+/ios/build/
 /tools/uniffi_bindgen/target/
