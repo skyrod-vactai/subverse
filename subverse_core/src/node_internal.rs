@@ -3106,7 +3106,7 @@ pub(crate) fn select_qr_dial_hints(
     // compressed static global IPv6 `::` addresses over temporary 8-hextet SLAAC addresses).
     let all_circuits: Vec<&String> = normalized
         .iter()
-        .filter(|a| a.contains("/p2p-circuit"))
+        .filter(|a| a.matches("/p2p-circuit").count() == 1)
         .collect();
     let circuit_candidates: Vec<&String> = all_circuits
         .iter()
@@ -3204,12 +3204,15 @@ pub(crate) fn select_qr_dial_hints(
         }
     }
 
-    // Fill up to 2 hints if still under 2
+        // Fill up to 2 hints if still under 2 (never emitting invalid multi-hop `/p2p-circuit`)
     for a in &normalized {
         if hints.len() >= 2 {
             break;
         }
-        if !is_unroutable_or_docker_addr(a) && !hints.contains(a) {
+        if !is_unroutable_or_docker_addr(a)
+            && a.matches("/p2p-circuit").count() <= 1
+            && !hints.contains(a)
+        {
             hints.push(a.clone());
         }
     }
@@ -3285,6 +3288,8 @@ mod qr_dial_hint_tests {
             format!("/ip4/172.17.0.1/tcp/41021/p2p/{peer_id}"),
             format!("/ip6/fe80::f066:11ff:fe62:8962/tcp/41021/p2p/{peer_id}"),
             format!("/ip4/192.168.11.22/tcp/41021"),
+            // Invalid 2-hop relay-over-relay address advertised by a relayed volunteer relay must be ignored:
+            format!("/ip6/2804:14c:87d0:51b5::100/tcp/41017/p2p/{relay_id}/p2p-circuit/p2p/12D3KooWAQu1EqU4CCG56XvtsmXj5cQX4A4gCZs2qtHjJKT5hsJT/p2p-circuit/p2p/{peer_id}"),
             format!("/ip6/2804:14c:87d0:51b5:607e:7b31:8e54:2b65/tcp/41017/p2p/{relay_id}/p2p-circuit/p2p/{peer_id}"),
             format!("/ip6/2804:14c:87d0:51b5::100/tcp/41017/p2p/{relay_id}/p2p-circuit/p2p/{peer_id}"),
             format!("/ip4/172.18.0.1/tcp/41017/p2p/{relay_id}/p2p-circuit/p2p/{peer_id}"),

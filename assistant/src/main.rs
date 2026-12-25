@@ -284,7 +284,7 @@ fn print_invite_banner(node: &SubverseNode, data_dir: &Path, wait_for_relay: boo
     let mut mesh = node.peer_mesh_status();
     while start.elapsed() < max_wait {
         let has_routable_circuit = mesh.listen_addrs.iter().any(|a| {
-            a.contains("/p2p-circuit")
+            a.matches("/p2p-circuit").count() == 1
                 && !a.starts_with("/ip4/127.")
                 && !a.starts_with("/ip4/172.1")
                 && !a.starts_with("/ip4/172.2")
