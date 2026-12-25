@@ -10952,6 +10952,195 @@ END:VCARD\r\n";
         let _ = std::fs::remove_file(&hub_db);
     }
 
+    #[test]
+    fn interactive_kcats_tutorial_relay_only_and_sibling_weave_sync() {
+        struct TutorialEnvGuard {
+            prev: Option<String>,
+        }
+        impl Drop for TutorialEnvGuard {
+            fn drop(&mut self) {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var("SUBVERSE_TUTORIAL_PUBLISHER_ROOT", v),
+                    None => std::env::remove_var("SUBVERSE_TUTORIAL_PUBLISHER_ROOT"),
+                }
+            }
+        }
+        let _env_guard = TutorialEnvGuard {
+            prev: std::env::var("SUBVERSE_TUTORIAL_PUBLISHER_ROOT").ok(),
+        };
+
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_tut_rel_hub_{unique_ns}.db"));
+        let db_pub = std::env::temp_dir().join(format!("subverse_tut_rel_pub_{unique_ns}.db"));
+        let db_laptop = std::env::temp_dir().join(format!("subverse_tut_rel_laptop_{unique_ns}.db"));
+        let db_phone = std::env::temp_dir().join(format!("subverse_tut_rel_phone_{unique_ns}.db"));
+
+        let ks_pub = Arc::new(Mutex::new(HashMap::new()));
+        let ks_laptop = Arc::new(Mutex::new(HashMap::new()));
+        let ks_phone = Arc::new(Mutex::new(HashMap::new()));
+
+        let (publisher, _) = provision_via_onboarding(
+            &cache_dir,
+            &schemas_dir,
+            &db_pub,
+            Arc::clone(&ks_pub),
+            "Tutorial Publisher",
+            "Curriculum Author",
+            "Publishes kcats tutorials",
+        );
+        let pub_root = publisher.keys_snapshot().root_address;
+        std::env::set_var("SUBVERSE_TUTORIAL_PUBLISHER_ROOT", &pub_root);
+
+        let (laptop, _) = provision_via_onboarding(
+            &cache_dir,
+            &schemas_dir,
+            &db_laptop,
+            Arc::clone(&ks_laptop),
+            "Alice Laptop",
+            "Alice",
+            "Learning kcats",
+        );
+        let phone = SubverseNode::new_unprovisioned(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_phone.to_string_lossy().to_string(),
+            "Alice Android".to_string(),
+            Arc::new(SharedKeystoreHost {
+                store: Arc::clone(&ks_phone),
+            }),
+        );
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+
+        // Connect ONLY via relay hub — NO direct peer_connect to publisher!
+        assert!(publisher.connect_relay(hub_addr.clone()).ok);
+        assert!(laptop.connect_relay(hub_addr.clone()).ok);
+        assert!(phone.connect_relay(hub_addr.clone()).ok);
+
+        // 1. Publish Chapter 1 curriculum
+        let publish_src = include_str!("../../scripts/publish_tutorial.kcats");
+        let pub_res = publisher.eval_kcats("workspace".to_string(), publish_src.to_string());
+        assert!(pub_res.ok, "publish_tutorial.kcats failed: {:?}", pub_res.error_message);
+        publisher.drop_slot(0);
+
+        let item_texts = |node: &SubverseNode| -> Vec<String> {
+            node.weave_items("weave_kcats_tutorial".to_string())
+                .into_iter()
+                .map(|m| {
+                    m.content
+                        .nodes
+                        .iter()
+                        .map(|n| match &n.kind {
+                            UiKind::Text { value, .. } => value.clone(),
+                            UiKind::ProgressBar { label, detail, .. } => {
+                                format!("{label} | {detail}")
+                            }
+                            other => format!("{other:?}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .collect()
+        };
+
+        // 2. Enable tutorial on Laptop (connected ONLY via relay hub) and verify curriculum syncs
+        let en = laptop.enable_battery_weave("kcats_tutorial".to_string());
+        assert!(en.ok, "enable kcats_tutorial failed: {:?}", en.error_message);
+        let laptop_synced = wait_until(12_000, || {
+            let texts = item_texts(&laptop);
+            texts.iter().any(|t| t.contains("Lesson 1.1:"))
+                && texts.iter().any(|t| t.contains("0/8 topics completed"))
+        });
+        assert!(
+            laptop_synced,
+            "Laptop did not sync tutorial curriculum over relay-only hub; got: {:?}",
+            item_texts(&laptop)
+        );
+
+        // Solve Lesson 1.1 on Laptop (1/8 -> Lesson 1.2)
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "50 check-answer".to_string()).ok);
+        assert!(
+            wait_until(6_000, || {
+                let texts = item_texts(&laptop);
+                texts.iter().any(|t| t.contains("Lesson 1.2:"))
+                    && texts.iter().any(|t| t.contains("1/8 topics completed"))
+            }),
+            "Laptop did not advance to Lesson 1.2; got: {:?}",
+            item_texts(&laptop)
+        );
+
+        // 3. Pair Phone with Laptop; Phone should auto-sync `weave_kcats_tutorial` AND curriculum + 1/8 progress WITHOUT manually calling enable_battery_weave!
+        let PairDeviceStage::WaitingForExistingDevice { qr_payload, .. } =
+            phone.start_pair_new_device()
+        else {
+            panic!("expected phone WaitingForExistingDevice");
+        };
+        assert!(laptop.submit_scanned_pair_qr(qr_payload).ok);
+        let mut sess_id = None;
+        for _ in 0..50 {
+            if let PairDeviceStage::Confirming { session_id, is_authorizer: true, .. } =
+                laptop.device_pair_status()
+            {
+                sess_id = Some(session_id);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(laptop.confirm_device_pairing(sess_id.expect("Laptop Confirming")).ok);
+        assert!(
+            wait_until(12_000, || {
+                matches!(phone.device_pair_status(), PairDeviceStage::Completed { .. })
+                    && phone.onboarding_status().stage == OnboardingStage::Ready
+            }),
+            "Phone failed pairing"
+        );
+
+        let phone_synced = wait_until(12_000, || {
+            let texts = item_texts(&phone);
+            texts.iter().any(|t| t.contains("Lesson 1.2:"))
+                && texts.iter().any(|t| t.contains("1/8 topics completed"))
+        });
+        assert!(
+            phone_synced,
+            "Phone did not auto-sync kcats_tutorial weave + curriculum + 1/8 progress from Laptop over relay; weaves={:?}, items={:?}",
+            phone.weaves().into_iter().map(|w| w.weave_id).collect::<Vec<_>>(),
+            item_texts(&phone)
+        );
+
+        drop(phone);
+        drop(laptop);
+        drop(publisher);
+        let _ = TOKIO_RT.block_on(kcats_p2p::peer_stop(hub_peer).into_future());
+        let _ = std::fs::remove_file(&db_pub);
+        let _ = std::fs::remove_file(&db_laptop);
+        let _ = std::fs::remove_file(&db_phone);
+        let _ = std::fs::remove_file(&hub_db);
+    }
+
     fn wait_until<F>(timeout_ms: u64, mut cond: F) -> bool
     where
         F: FnMut() -> bool,

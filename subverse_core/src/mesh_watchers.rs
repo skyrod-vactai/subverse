@@ -804,13 +804,24 @@ pub(crate) fn attach_sibling_device_slot_for_epoch(
             &mut all_links,
             &mut all_auto_intros,
         );
-        (rcfs, new_watchers)
+        (rcfs, new_watchers, pump_list)
     };
     for (role, rcap, rf, owner_opt) in role_caps_frontiers.0 {
         spawn_role_stream_watcher(node, &role, rcap, rf, true, owner_opt);
     }
+    let mut pump_wids = Vec::new();
+    for (pwid, rx) in role_caps_frontiers.2 {
+        pump_wids.push(pwid.clone());
+        spawn_weave_display_pump(Arc::downgrade(node), pwid, rx);
+    }
     if !role_caps_frontiers.1.is_empty() {
         spawn_weave_input_watchers(node, role_caps_frontiers.1);
+    }
+    if !pump_wids.is_empty() {
+        spawn_weave_local_input_pumps(node);
+        for pwid in pump_wids {
+            node.host.on_event(NodeEvent::WeaveUpdated { weave_id: pwid });
+        }
     }
 }
 
@@ -1081,11 +1092,15 @@ pub(crate) fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot:
     for c_root in contact_roots {
         spawn_public_profile_watcher(node, &c_root);
     }
+    let mut extra_wids = updated_wids;
+    let has_pumps = !pump_list.is_empty();
     for (pwid, rx) in pump_list {
+        if !extra_wids.contains(&pwid) {
+            extra_wids.push(pwid.clone());
+        }
         spawn_weave_display_pump(Arc::downgrade(node), pwid, rx);
     }
     let mut final_watchers = watchers_to_spawn;
-    let mut extra_wids = updated_wids;
     if !pending_links.is_empty() || !pending_autos.is_empty() {
         let mut writes = Vec::new();
         {
@@ -1111,8 +1126,11 @@ pub(crate) fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot:
         flush_pending_writes_sync(&peer_assoc, writes);
         spawn_unwatched_contact_profiles(node);
     }
-    if !final_watchers.is_empty() {
+    let has_watchers = !final_watchers.is_empty();
+    if has_watchers {
         spawn_weave_input_watchers(node, final_watchers);
+    }
+    if has_watchers || has_pumps {
         spawn_weave_local_input_pumps(node);
     }
     for wid in extra_wids {
