@@ -283,8 +283,20 @@ fn print_invite_banner(node: &SubverseNode, data_dir: &Path, wait_for_relay: boo
     };
     let mut mesh = node.peer_mesh_status();
     while start.elapsed() < max_wait {
-        let has_circuit = mesh.listen_addrs.iter().any(|a| a.contains("/p2p-circuit"));
-        if (!wait_for_relay && !mesh.listen_addrs.is_empty()) || (wait_for_relay && has_circuit) {
+        let has_routable_circuit = mesh.listen_addrs.iter().any(|a| {
+            a.contains("/p2p-circuit")
+                && !a.starts_with("/ip4/127.")
+                && !a.starts_with("/ip4/172.1")
+                && !a.starts_with("/ip4/172.2")
+                && !a.starts_with("/ip4/172.30.")
+                && !a.starts_with("/ip4/172.31.")
+                && !a.starts_with("/ip6/fe80:")
+        });
+        if (!wait_for_relay && !mesh.listen_addrs.is_empty())
+            || (wait_for_relay && has_routable_circuit)
+        {
+            std::thread::sleep(Duration::from_millis(75));
+            mesh = node.peer_mesh_status();
             break;
         }
         std::thread::sleep(Duration::from_millis(50));

@@ -2239,8 +2239,16 @@ impl SubverseNode {
         let expires_at_ms = now_epoch_ms() + intro::QR_TTL_MS;
 
         let mesh = self.peer_mesh_status();
-        let saved_relays = self.inner.lock().unwrap().saved_relays.clone();
-        let dial_hints = select_qr_dial_hints(&mesh.listen_addrs, &mesh.peer_id, &saved_relays);
+        let mut effective_relays = self.inner.lock().unwrap().saved_relays.clone();
+        if self.use_default_relay
+            && !effective_relays
+                .iter()
+                .any(|r| r == DEFAULT_RELAY_MULTIADDR)
+        {
+            effective_relays.push(DEFAULT_RELAY_MULTIADDR.to_string());
+        }
+        let dial_hints =
+            select_qr_dial_hints(&mesh.listen_addrs, &mesh.peer_id, &effective_relays);
 
         let qr_payload = intro::encode_qr_payload(
             &keys.root_id_bytes,
@@ -3096,9 +3104,14 @@ pub(crate) fn select_qr_dial_hints(
     // Slot 1: Best circuit relay reservation (upgrading to a configured `/dns*` relay prefix when
     // the port matches so QR codes survive temporary SLAAC IPv6 rotation, otherwise preferring
     // compressed static global IPv6 `::` addresses over temporary 8-hextet SLAAC addresses).
-    let circuit_candidates: Vec<&String> = normalized
+    let all_circuits: Vec<&String> = normalized
         .iter()
-        .filter(|a| a.contains("/p2p-circuit") && !is_unroutable_or_docker_addr(a))
+        .filter(|a| a.contains("/p2p-circuit"))
+        .collect();
+    let circuit_candidates: Vec<&String> = all_circuits
+        .iter()
+        .copied()
+        .filter(|a| !is_unroutable_or_docker_addr(a))
         .collect();
 
     let dns_upgraded_circuit = saved_relays.iter().find_map(|relay| {
@@ -3108,10 +3121,18 @@ pub(crate) fn select_qr_dial_hints(
         let relay_base = relay.split("/p2p/").next().unwrap_or(relay.as_str());
         let tcp_seg_idx = relay_base.find("/tcp/")?;
         let port_tail = &relay_base[tcp_seg_idx..]; // e.g. "/tcp/41017"
-        let matching = circuit_candidates.iter().copied().find(|cand| {
-            cand.contains(&format!("{port_tail}/p2p/"))
-        })?;
-        let p2p_idx = matching.find(&format!("{port_tail}/p2p/"))? + port_tail.len();
+        let needle = format!("{port_tail}/p2p/");
+        let matching = circuit_candidates
+            .iter()
+            .copied()
+            .find(|cand| cand.contains(&needle))
+            .or_else(|| {
+                all_circuits
+                    .iter()
+                    .copied()
+                    .find(|cand| cand.contains(&needle))
+            })?;
+        let p2p_idx = matching.find(&needle)? + port_tail.len();
         Some(format!("{relay_base}{}", &matching[p2p_idx..]))
     });
 
