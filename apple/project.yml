@@ -15,6 +15,8 @@ settings:
     SWIFT_VERSION: "6.0"
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: ${SUBVERSE_DEVELOPMENT_TEAM}
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+    "EXCLUDED_ARCHS[sdk=macosx*]": x86_64
 
 targets:
   Subverse:
@@ -22,12 +24,14 @@ targets:
     supportedDestinations: [iOS, macOS]
     sources:
       - path: App
-    resources:
       - path: Resources/cache
         type: folder
+        buildPhase: resources
       - path: Resources/cache_stamp.txt
+        buildPhase: resources
       - path: Resources/schemas
         type: folder
+        buildPhase: resources
     dependencies:
       - package: SubverseKit
         product: SubverseKit
