@@ -222,6 +222,10 @@ pub enum UiKind {
         value: String,
         monospace: bool,
     },
+    Markdown {
+        blocks: Vec<MdBlock>,
+        raw_markdown: String,
+    },
     Number {
         value: String,
     },
