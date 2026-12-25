@@ -254,15 +254,19 @@
              [emit-all-done
               [👥 [shown_id] lookup-str ["__all_done__" =] 🛡️ ▶️
                [🗑️ 🗑️]
-               [🗑️ "tutorial_active_lesson"
+               [🗑️
                 "🎉 **Chapter 1 Complete!**\n\nAll synced topics are marked completed. Run `topics` to review or `reset-tutorial` to start over."
-                emit-replace-msg [shown_id] "__all_done__" assign]
+                emit-msg [shown_id] "__all_done__" assign]
                ↔️]]
              [emit-active-lesson
               [over [shown_id] lookup-str over [id] lookup-str [=] 🛡️ ▶️
                [🗑️ 🗑️ 🗑️ 🗑️]
-               [•🗑️ 🔀 format-lesson-card •🔀 "tutorial_active_lesson" 🔀 emit-replace-msg
-                🔀 [shown_id] 🔀 assign]
+               [🔀 ["__waiting__" =] 🛡️ ▶️
+                [🗑️ 🗑️ 🔀 format-lesson-card •🔀 "tutorial_active_lesson" 🔀 emit-replace-msg
+                 🔀 [shown_id] 🔀 assign]
+                [🗑️ 🔀 format-lesson-card •🔀 emit-msg
+                 🔀 [shown_id] 🔀 assign]
+                ↔️]
                ↔️]]
              [reconcile
               [load-progress-state

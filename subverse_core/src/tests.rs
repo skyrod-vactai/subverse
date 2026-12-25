@@ -11083,15 +11083,16 @@ END:VCARD\r\n";
             item_texts(&laptop)
         );
 
-        // Solve Lesson 1.1 on Laptop (1/8 -> Lesson 1.2)
+        // Solve Lesson 1.1 on Laptop (1/8 -> Lesson 1.2 must appear AFTER "✅ Correct!" at the bottom)
         assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "50 check-answer".to_string()).ok);
         assert!(
             wait_until(6_000, || {
                 let texts = item_texts(&laptop);
                 texts.iter().any(|t| t.contains("Lesson 1.2:"))
                     && texts.iter().any(|t| t.contains("1/8 topics completed"))
+                    && texts.last().is_some_and(|t| t.contains("Lesson 1.2:"))
             }),
-            "Laptop did not advance to Lesson 1.2; got: {:?}",
+            "Laptop did not append Lesson 1.2 at the bottom after solving 1.1; got: {:?}",
             item_texts(&laptop)
         );
 
