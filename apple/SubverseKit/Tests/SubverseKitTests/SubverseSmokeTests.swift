@@ -135,5 +135,16 @@ final class SubverseSmokeTests: XCTestCase {
         XCTAssertTrue(anon.ok)
         XCTAssertGreaterThanOrEqual(node.personas().count, 2)
         XCTAssertTrue(node.activePersona().isAnonymous)
+
+        // 6. Verify QR introduction & WeaveScopeView FFI flows
+        let qrStage = node.startQrIntroWithChoice(choice: .existing(rootAddress: rootAddr))
+        guard case .waitingForScan(_, let qrPayload, _) = qrStage else {
+            return XCTFail("Expected .waitingForScan, got \(qrStage)")
+        }
+        XCTAssertFalse(qrPayload.isEmpty)
+        node.cancelQrIntroduction()
+
+        let scope = node.weaveScopeView(weaveId: "workspace")
+        XCTAssertEqual(scope.weaveId, "workspace")
     }
 }

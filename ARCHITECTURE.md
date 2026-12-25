@@ -109,9 +109,9 @@ Parity spec & milestone plan: `apple.org`. Rebuild XCFramework & Swift bindings 
 | `SubverseKit/Sources/SubverseKit/Runtime/ApplePlatformHost.swift` | Apple `PlatformHost` (`NWPathMonitor`, battery/IOKit power, device-local Keychain `ThisDeviceOnly`, `lightning:` URI) |
 | `SubverseKit/Sources/SubverseKit/Runtime/SubverseRuntime.swift` | `@MainActor @Observable` lifecycle wrapper around `SubverseNode` + coalesced event loop & async actions |
 | `SubverseKit/Sources/SubverseKit/Runtime/CacheSync.swift` / `FFISendable.swift` | Bundle → Application Support stdlib/schema sync & Swift 6 `Sendable` conformances for UniFFI value types |
-| `SubverseKit/Sources/SubverseKit/App/` | `SubverseAppRoot.swift` (adaptive `NavigationSplitView` / `NavigationStack`), `WeavesSidebarView.swift` (+ Starter Weaves), `NetworkStatusView.swift` (Reception Bars + Mesh sheet) |
-| `SubverseKit/Sources/SubverseKit/Onboarding/` | `OnboardingFlowView.swift` (entropy pad, 12-word backup quiz, restore, profile/vCard setup) & `PersonaSheetView.swift` (multi-persona switcher & profile editor) |
-| `SubverseKit/Sources/SubverseKit/UiTree/VisualHashView.swift` | SwiftUI `Canvas` portrait renderer for `visual_hash_portrait()` + Peek ID sheet & clipboard helper |
+| `SubverseKit/Sources/SubverseKit/App/` | `SubverseAppRoot.swift` (adaptive `NavigationSplitView` / `NavigationStack`), `WeavesSidebarView.swift` (+ Starter Weaves), `WeaveDetailView.swift` (chat timeline, contact provenance header, scope breadcrumbs, composer), `NetworkStatusView.swift` |
+| `SubverseKit/Sources/SubverseKit/Onboarding/` | `OnboardingFlowView.swift`, `PersonaSheetView.swift`, `QrCodeSupport.swift` (`CIQRCodeGenerator` + iOS `AVCaptureSession` QR scanner), `QrAndPairingSheets.swift` (QR Intro, Link New Device, Brokered Intros) |
+| `SubverseKit/Sources/SubverseKit/UiTree/` | `UiNodeView.swift` (all 23 `UiKind` variants + Document Reader + Image Lightbox), `CollectionViews.swift` (`List \| Grid \| Table`), `VisualHashView.swift` (`Canvas` portrait + Peek ID) |
 | `App/SubverseApp.swift` / `ShareExtension/ShareViewController.swift` | Universal SwiftUI `@main` entry point & zero-Rust iOS Share Extension shell |
 
 ---

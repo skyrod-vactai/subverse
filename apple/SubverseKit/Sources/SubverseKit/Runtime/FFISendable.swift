@@ -5,13 +5,20 @@ import Foundation
 // Marking them `@unchecked Sendable` lets strict Swift 6 concurrency pass
 // snapshots safely between background FFI queues and `@MainActor` UI state.
 extension AvatarUpload: @unchecked Sendable {}
+extension CollectionMode: @unchecked Sendable {}
 extension ContactProvenance: @unchecked Sendable {}
 extension DeviceDelegationInfo: @unchecked Sendable {}
 extension EvalOutcome: @unchecked Sendable {}
+extension ExportedFileResult: @unchecked Sendable {}
 extension HistoryEntry: @unchecked Sendable {}
 extension IntroIdentityChoice: @unchecked Sendable {}
 extension IntroPolicy: @unchecked Sendable {}
+extension ItemRelationsView: @unchecked Sendable {}
 extension LinkedIdentityView: @unchecked Sendable {}
+extension MdAnchor: @unchecked Sendable {}
+extension MdBlock: @unchecked Sendable {}
+extension MdLink: @unchecked Sendable {}
+extension MdSpan: @unchecked Sendable {}
 extension OnboardingStage: @unchecked Sendable {}
 extension OnboardingStatus: @unchecked Sendable {}
 extension PairDeviceStage: @unchecked Sendable {}
@@ -28,9 +35,19 @@ extension PublicIdentity: @unchecked Sendable {}
 extension QrIntroStage: @unchecked Sendable {}
 extension RecentSyncItem: @unchecked Sendable {}
 extension RelayStatusItem: @unchecked Sendable {}
+extension ResponseTargetOption: @unchecked Sendable {}
 extension SchemaSummary: @unchecked Sendable {}
+extension ScopeCrumb: @unchecked Sendable {}
+extension ScopeRollup: @unchecked Sendable {}
 extension StackPill: @unchecked Sendable {}
 extension StarterWeaveInfo: @unchecked Sendable {}
+extension SubstreamEntry: @unchecked Sendable {}
+extension UiField: @unchecked Sendable {}
+extension UiItemRef: @unchecked Sendable {}
+extension UiKeyValueRow: @unchecked Sendable {}
+extension UiKind: @unchecked Sendable {}
+extension UiNode: @unchecked Sendable {}
+extension UiTree: @unchecked Sendable {}
 extension VaultDeviceInfo: @unchecked Sendable {}
 extension VisualHashPortrait: @unchecked Sendable {}
 extension WeaveCategory: @unchecked Sendable {}

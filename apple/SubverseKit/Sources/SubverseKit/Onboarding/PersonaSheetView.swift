@@ -63,6 +63,10 @@ public struct PersonaIdentitySheet: View {
 
     @State private var editorMode: ProfileEditorMode?
     @State private var peekTarget: (label: String, id: String)?
+    @State private var showQrIntro = false
+    @State private var showLinkDevice = false
+    @State private var showIntroduceContacts = false
+    @State private var acceptingPendingIntro: PendingIntroView?
 
     public init(runtime: SubverseRuntime) {
         self.runtime = runtime
@@ -72,6 +76,7 @@ public struct PersonaIdentitySheet: View {
         NavigationStack {
             List {
                 activeIdentitySection
+                connectionsSection
                 personasSection
                 devicesSection
                 if !runtime.linkedIdentities.isEmpty {
@@ -94,6 +99,27 @@ public struct PersonaIdentitySheet: View {
             )) {
                 if let target = peekTarget {
                     PeekIdSheet(label: target.label, rawId: target.id)
+                }
+            }
+            .sheet(isPresented: $showQrIntro) {
+                QrIntroSheet(runtime: runtime)
+            }
+            .sheet(isPresented: $showLinkDevice) {
+                LinkNewDeviceSheet(runtime: runtime, startAsNewDevice: false)
+            }
+            .sheet(isPresented: $showIntroduceContacts) {
+                IntroduceContactsSheet(runtime: runtime)
+            }
+            .sheet(isPresented: Binding(
+                get: { acceptingPendingIntro != nil },
+                set: { if !$0 { acceptingPendingIntro = nil } }
+            )) {
+                if let intro = acceptingPendingIntro {
+                    AcceptIntroSheet(
+                        runtime: runtime,
+                        inviteId: intro.inviteId,
+                        suggestedName: intro.subjectDisplayName
+                    )
                 }
             }
         }
@@ -159,6 +185,46 @@ public struct PersonaIdentitySheet: View {
                     editorMode = .editActive
                 } label: {
                     Label("Edit Public Profile", systemImage: "pencil")
+                }
+            }
+        }
+    }
+
+    private var connectionsSection: some View {
+        Section("Connections & Devices") {
+            Button {
+                showQrIntro = true
+            } label: {
+                Label("Introduce In Person (QR)", systemImage: "qrcode")
+            }
+
+            Button {
+                showIntroduceContacts = true
+            } label: {
+                Label("Introduce Two Contacts", systemImage: "person.2.wave.2")
+            }
+
+            Button {
+                showLinkDevice = true
+            } label: {
+                Label("Link New Device", systemImage: "laptopcomputer.and.iphone")
+            }
+
+            ForEach(runtime.pendingIntroductions, id: \.inviteId) { pending in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(pending.introducerName) → \(pending.subjectDisplayName)")
+                            .font(.callout.weight(.medium))
+                        if let note = pending.note, !note.isEmpty {
+                            Text(note).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Button("Accept") {
+                        acceptingPendingIntro = pending
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                 }
             }
         }

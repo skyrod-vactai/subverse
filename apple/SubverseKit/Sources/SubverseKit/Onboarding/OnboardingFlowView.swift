@@ -396,38 +396,103 @@ public struct OnboardingFlowView: View {
 
     private func pairExistingDeviceView() -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            Button("← Back") { choice = .menu }
+            Button("← Back") {
+                runtime.cancelDevicePairing()
+                choice = .menu
+            }
 
             Text("Pair with Existing Device")
                 .font(.title3.bold())
-            Text("On your existing Subverse device, open Identity → Link New Device and paste the pairing payload here (camera QR scanning arrives in Milestone 5).")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
 
-            TextField("Paste subverse-pair:// payload", text: $pairPayloadInput, axis: .vertical)
-                .font(.footnote.monospaced())
-                .textFieldStyle(.roundedBorder)
-                .lineLimit(3...6)
+            switch runtime.devicePairStage {
+            case .idle:
+                Text("Generate a pairing QR code on this new device, then scan or paste it on your existing Subverse device (Identity → Link New Device).")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button {
+                    Task { await runtime.startPairNewDevice() }
+                } label: {
+                    Label("Generate Pairing QR Code", systemImage: "qrcode")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+
+            case .waitingForExistingDevice(_, let qrPayload, _):
+                VStack(spacing: 14) {
+                    QrCodeImageView(payload: qrPayload, size: 220)
+                    Text("Scan this QR on your existing Subverse device—or copy and paste the payload below.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button {
+                        PlatformClipboard.copy(qrPayload)
+                        runtime.showToast("Copied pairing payload")
+                    } label: {
+                        Label("Copy Pairing Payload", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .frame(maxWidth: .infinity)
+
+            case .confirming(let sessionId, let peerDeviceName, let sasEmoji, let sasCode, _):
+                VStack(spacing: 14) {
+                    Text("Confirm Pairing with \"\(peerDeviceName)\"")
+                        .font(.headline)
+                    VStack(spacing: 6) {
+                        Text("Verify Both Devices Match")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(sasEmoji).font(.system(size: 34))
+                        Text(sasCode).font(.title3.monospaced().bold())
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(14)
+                    .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+
+                    Button {
+                        pairStatusMessage = nil
+                        Task {
+                            let out = await runtime.confirmDevicePairing(sessionId: sessionId)
+                            if let out, !out.ok {
+                                pairStatusMessage = out.errorMessage ?? "Pairing failed"
+                            }
+                        }
+                    } label: {
+                        if runtime.isBusy {
+                            ProgressView().frame(maxWidth: .infinity)
+                        } else {
+                            Text("Codes Match — Complete Pairing")
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(runtime.isBusy)
+                }
+
+            case .completed:
+                VStack(spacing: 12) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.largeTitle)
+                        .foregroundStyle(.green)
+                    Text("Paired! Hydrating your vault…")
+                        .font(.headline)
+                }
+                .frame(maxWidth: .infinity)
+
+            case .failed(let message):
+                Text(message).foregroundStyle(.red).font(.footnote)
+                Button("Try Again") {
+                    runtime.cancelDevicePairing()
+                    Task { await runtime.startPairNewDevice() }
+                }
+                .buttonStyle(.bordered)
+            }
 
             if let pairStatusMessage {
                 Text(pairStatusMessage)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.red)
             }
-
-            Button("Submit Pairing Payload") {
-                guard let node = runtime.node else { return }
-                let payload = pairPayloadInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                let outcome = node.submitScannedPairQr(qrPayload: payload)
-                if outcome.ok {
-                    pairStatusMessage = "Pairing started—confirm the SAS emoji code on both devices."
-                    runtime.refreshAll()
-                } else {
-                    pairStatusMessage = outcome.errorMessage ?? "Invalid pairing payload"
-                }
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(pairPayloadInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
 
