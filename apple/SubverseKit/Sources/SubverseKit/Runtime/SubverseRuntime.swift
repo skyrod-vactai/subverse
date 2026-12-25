@@ -176,30 +176,67 @@ public final class SubverseRuntime {
 
     public func refreshAll() {
         guard let node else { return }
+        let selectedId = self.selectedWeaveId
         if let host {
             self.networkState = host.networkState()
         }
-        self.publicIdentity = node.publicIdentity()
-        self.onboardingStatus = node.onboardingStatus()
-        self.meshStatus = node.peerMeshStatus()
-        self.savedRelays = node.savedRelays()
-        self.personas = node.personas()
-        self.activePersona = node.activePersona()
-        self.linkedIdentities = node.linkedIdentities()
-        self.knownDevices = node.knownDevices()
-        self.delegationInfo = node.deviceDelegationInfo()
-        self.qrIntroStage = node.qrIntroStatus()
-        self.devicePairStage = node.devicePairStatus()
-        self.pendingIntroductions = node.pendingIntroductions()
-        self.trustedContacts = node.trustedContacts()
-        self.weaves = node.weaves()
-        self.starterWeaves = node.starterWeaves()
-        self.stackPills = node.stackStrip()
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let publicId = node.publicIdentity()
+            let onboarding = node.onboardingStatus()
+            let mesh = node.peerMeshStatus()
+            let relays = node.savedRelays()
+            let personas = node.personas()
+            let activePersona = node.activePersona()
+            let linked = node.linkedIdentities()
+            let devices = node.knownDevices()
+            let delegation = node.deviceDelegationInfo()
+            let qr = node.qrIntroStatus()
+            let pair = node.devicePairStatus()
+            let pending = node.pendingIntroductions()
+            let contacts = node.trustedContacts()
+            let weaves = node.weaves()
+            let starters = node.starterWeaves()
+            let stack = node.stackStrip()
 
-        if let sel = selectedWeaveId, !weaves.contains(where: { $0.weaveId == sel }) {
-            selectedWeaveId = weaves.first?.weaveId
+            let resolvedSel: String?
+            if let sel = selectedId, weaves.contains(where: { $0.weaveId == sel }) {
+                resolvedSel = sel
+            } else {
+                resolvedSel = weaves.first?.weaveId
+            }
+
+            let scope = resolvedSel.map { node.weaveScopeView(weaveId: $0) }
+            let weavePersona = resolvedSel.flatMap { node.weavePersonaStatus(weaveId: $0) }
+            let peerRoot = resolvedSel.flatMap { wid in
+                weaves.first(where: { $0.weaveId == wid })?.peerRootAddress
+            }
+            let provenance = peerRoot.flatMap { $0.isEmpty ? nil : node.contactProvenance(peerAddress: $0) }
+
+            await MainActor.run {
+                guard let self else { return }
+                self.publicIdentity = publicId
+                self.onboardingStatus = onboarding
+                self.meshStatus = mesh
+                self.savedRelays = relays
+                self.personas = personas
+                self.activePersona = activePersona
+                self.linkedIdentities = linked
+                self.knownDevices = devices
+                self.delegationInfo = delegation
+                self.qrIntroStage = qr
+                self.devicePairStage = pair
+                self.pendingIntroductions = pending
+                self.trustedContacts = contacts
+                self.weaves = weaves
+                self.starterWeaves = starters
+                self.stackPills = stack
+                self.selectedWeaveId = resolvedSel
+                self.activeWeaveScope = scope
+                self.activeWeaveItems = scope?.items ?? []
+                self.activeWeavePersonaStatus = weavePersona
+                self.activeContactProvenance = provenance
+            }
         }
-        refreshActiveWeave()
     }
 
     public func refreshMesh() {
@@ -219,23 +256,57 @@ public final class SubverseRuntime {
 
     public func refreshPersonas() {
         guard let node else { return }
-        self.publicIdentity = node.publicIdentity()
-        self.personas = node.personas()
-        self.activePersona = node.activePersona()
-        self.linkedIdentities = node.linkedIdentities()
-        self.knownDevices = node.knownDevices()
-        self.delegationInfo = node.deviceDelegationInfo()
-        self.pendingIntroductions = node.pendingIntroductions()
-        self.trustedContacts = node.trustedContacts()
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let publicId = node.publicIdentity()
+            let personas = node.personas()
+            let activePersona = node.activePersona()
+            let linked = node.linkedIdentities()
+            let devices = node.knownDevices()
+            let delegation = node.deviceDelegationInfo()
+            let pending = node.pendingIntroductions()
+            let contacts = node.trustedContacts()
+            await MainActor.run {
+                guard let self else { return }
+                self.publicIdentity = publicId
+                self.personas = personas
+                self.activePersona = activePersona
+                self.linkedIdentities = linked
+                self.knownDevices = devices
+                self.delegationInfo = delegation
+                self.pendingIntroductions = pending
+                self.trustedContacts = contacts
+            }
+        }
     }
 
     public func refreshWeaves() {
         guard let node else { return }
-        self.weaves = node.weaves()
-        self.starterWeaves = node.starterWeaves()
-        self.pendingIntroductions = node.pendingIntroductions()
-        self.trustedContacts = node.trustedContacts()
-        refreshActiveWeave()
+        let selectedId = self.selectedWeaveId
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let weaves = node.weaves()
+            let starters = node.starterWeaves()
+            let pending = node.pendingIntroductions()
+            let contacts = node.trustedContacts()
+            let scope = selectedId.map { node.weaveScopeView(weaveId: $0) }
+            let weavePersona = selectedId.flatMap { node.weavePersonaStatus(weaveId: $0) }
+            let peerRoot = selectedId.flatMap { wid in
+                weaves.first(where: { $0.weaveId == wid })?.peerRootAddress
+            }
+            let provenance = peerRoot.flatMap { $0.isEmpty ? nil : node.contactProvenance(peerAddress: $0) }
+            await MainActor.run {
+                guard let self else { return }
+                self.weaves = weaves
+                self.starterWeaves = starters
+                self.pendingIntroductions = pending
+                self.trustedContacts = contacts
+                if self.selectedWeaveId == selectedId {
+                    self.activeWeaveScope = scope
+                    self.activeWeaveItems = scope?.items ?? []
+                    self.activeWeavePersonaStatus = weavePersona
+                    self.activeContactProvenance = provenance
+                }
+            }
+        }
     }
 
     public func refreshActiveWeave() {
@@ -246,14 +317,18 @@ public final class SubverseRuntime {
             self.activeContactProvenance = nil
             return
         }
-        let scope = node.weaveScopeView(weaveId: wid)
-        self.activeWeaveScope = scope
-        self.activeWeaveItems = scope.items
-        self.activeWeavePersonaStatus = node.weavePersonaStatus(weaveId: wid)
-        if let peerRoot = weaves.first(where: { $0.weaveId == wid })?.peerRootAddress, !peerRoot.isEmpty {
-            self.activeContactProvenance = node.contactProvenance(peerAddress: peerRoot)
-        } else {
-            self.activeContactProvenance = nil
+        let peerRoot = weaves.first(where: { $0.weaveId == wid })?.peerRootAddress
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let scope = node.weaveScopeView(weaveId: wid)
+            let weavePersona = node.weavePersonaStatus(weaveId: wid)
+            let provenance = peerRoot.flatMap { $0.isEmpty ? nil : node.contactProvenance(peerAddress: $0) }
+            await MainActor.run {
+                guard let self, self.selectedWeaveId == wid else { return }
+                self.activeWeaveScope = scope
+                self.activeWeaveItems = scope.items
+                self.activeWeavePersonaStatus = weavePersona
+                self.activeContactProvenance = provenance
+            }
         }
     }
 
@@ -282,10 +357,16 @@ public final class SubverseRuntime {
 
     public func tapItemHandle(_ handle: String) {
         guard let node else { return }
-        node.tapItemHandle(handle: handle)
-        self.stackPills = node.stackStrip()
-        refreshActiveWeave()
-        showToast("Pushed item to Stack")
+        Task.detached(priority: .userInitiated) { [weak self] in
+            node.tapItemHandle(handle: handle)
+            let pills = node.stackStrip()
+            await MainActor.run {
+                guard let self else { return }
+                self.stackPills = pills
+                self.refreshActiveWeave()
+                self.showToast("Pushed item to Stack")
+            }
+        }
     }
 
     public func payInvoice(weaveId: String, invoiceId: String) {
@@ -760,16 +841,21 @@ public final class SubverseRuntime {
     public func evalSmokeKcats(_ code: String, weaveId: String? = nil) {
         guard let node else { return }
         let wid = weaveId ?? selectedWeaveId ?? "workspace"
-        let outcome = node.evalKcats(weaveId: wid, code: code)
-        self.stackPills = node.stackStrip()
-        self.refreshActiveWeave()
-        self.refreshWeaves()
-        if outcome.ok {
-            let top = stackPills.first?.summary ?? "(empty stack)"
-            self.lastEvalOutput = "OK (depth \(outcome.stackDepth)) · ToS: \(top)"
-        } else {
-            self.lastEvalOutput = "Error: \(outcome.errorMessage ?? "unknown")"
-            self.bannerError = outcome.errorMessage
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let outcome = node.evalKcats(weaveId: wid, code: code)
+            let pills = node.stackStrip()
+            await MainActor.run {
+                guard let self else { return }
+                self.stackPills = pills
+                self.refreshWeaves()
+                if outcome.ok {
+                    let top = pills.first?.summary ?? "(empty stack)"
+                    self.lastEvalOutput = "OK (depth \(outcome.stackDepth)) · ToS: \(top)"
+                } else {
+                    self.lastEvalOutput = "Error: \(outcome.errorMessage ?? "unknown")"
+                    self.bannerError = outcome.errorMessage
+                }
+            }
         }
     }
 
@@ -792,7 +878,12 @@ public final class SubverseRuntime {
                 guard !Task.isCancelled, let self else { break }
                 switch event {
                 case .stackChanged:
-                    self.stackPills = self.node?.stackStrip() ?? []
+                    if let node = self.node {
+                        Task.detached(priority: .userInitiated) { [weak self] in
+                            let pills = node.stackStrip()
+                            await MainActor.run { self?.stackPills = pills }
+                        }
+                    }
                 case .weaveUpdated(let weaveId):
                     self.scheduleCoalescedWeaveRefresh(changedWeaveId: weaveId)
                 case .networkChanged(let state):
@@ -816,12 +907,22 @@ public final class SubverseRuntime {
     private func scheduleCoalescedWeaveRefresh(changedWeaveId: String) {
         pendingRefreshTask?.cancel()
         pendingRefreshTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(60))
-            guard !Task.isCancelled, let self else { return }
-            self.weaves = self.node?.weaves() ?? []
-            self.pendingIntroductions = self.node?.pendingIntroductions() ?? []
-            if self.selectedWeaveId == changedWeaveId {
-                self.refreshActiveWeave()
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled, let self, let node = self.node else { return }
+            let selectedId = self.selectedWeaveId
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let weaves = node.weaves()
+                let pending = node.pendingIntroductions()
+                let scope = (selectedId == changedWeaveId) ? selectedId.map { node.weaveScopeView(weaveId: $0) } : nil
+                await MainActor.run {
+                    guard let self else { return }
+                    self.weaves = weaves
+                    self.pendingIntroductions = pending
+                    if let scope, self.selectedWeaveId == changedWeaveId {
+                        self.activeWeaveScope = scope
+                        self.activeWeaveItems = scope.items
+                    }
+                }
             }
         }
     }
