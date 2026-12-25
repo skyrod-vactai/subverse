@@ -964,3 +964,67 @@ Subverse keeps persistent connections only to warm circuit relays (`3` targets o
 - **Relaying for others (read-only)**: Volunteer relaying runs automatically in `Auto` mode only when the node is **publicly reachable** (AutoNAT public or global IPv6), **unmetered**, and on **AC power / charging** (disconnecting relayed circuits immediately if unplugged or moved to cellular). Shows either `Active · N peers (M circuits)` or the pause reason (e.g., `Paused on battery power`, `Paused behind NAT`).
 - **Known DHT nodes & Active syncs (last 10s)**: Displays routing-table peer count (`Providing: N`), and coalesces transfers from the past 10 seconds with human-readable names (e.g., `↓ Bob · 2 chunks · 14 KB (2s ago)` or `Idle`).
 - **Collapsed `Bootstrap Relays`**: Tap/click `▸ Bootstrap Relays` at the bottom of the panel to add or remove custom relay multiaddrs (`saved_relays` / `connect_relay` / `remove_saved_relay`). Raw `PeerId`, listen multiaddrs, and manual direct peer dials remain available via the `kcats` REPL.
+
+---
+
+## Native LocalAI Research & Graph Assistant (`assistant/`)
+
+`assistant/` compiles to `subverse-assistant`, a pure-Rust, first-class Subverse peer that connects directly to an OpenAI-compatible LocalAI server, executes a crash-resumable `StateGraph` persisted inside `subverse.db` (`agents_and_workflows.json`), researches the web (`Tavily` / `SearXNG` / keyless `DuckDuckGo` + SSRF-guarded HTML-to-CommonMark extraction), and queries streams shared with it in Subverse using per-weave isolated Spreading Activation + validated openCypher.
+
+### 1. Building & Running `subverse-assistant`
+
+```bash
+export RUSTUP_HOME="/home/v/.rustup" CARGO_HOME="/home/v/.cargo" PATH="/home/v/.cargo/bin:${PATH}"
+cargo build --release --manifest-path assistant/Cargo.toml
+
+./assistant/target/release/subverse-assistant \
+  --data-dir ~/.local/share/subverse_assistant \
+  --name "Emitt" \
+  --localai-url "http://192.168.11.22:8080/v1" \
+  --model "qwen3.8-27b" \
+  --listen /ip4/0.0.0.0/tcp/0 \
+  --listen /ip6/::/tcp/0
+```
+
+#### CLI Flags & Environment Variables
+
+| Flag | Env Var | Default / Description |
+| --- | --- | --- |
+| `--data-dir <PATH>` | `SUBVERSE_ASSISTANT_DATA_DIR` | Node state directory (`~/.local/share/org.skyrod.subverse_assistant`) |
+| `--schemas-dir <PATH>` | `SUBVERSE_SCHEMAS_DIR` | Directory containing `graph_node` JSON schemas (`agents_and_workflows.json`, etc.) |
+| `--cache-dir <PATH>` | `KCATS_CACHE` | Compiled `kcats` stdlib cache directory (`~/.local/share/kcats/cache`) |
+| `--name <NAME>` | `SUBVERSE_ASSISTANT_NAME` | Published Subverse display name (default `"Emitt"`) |
+| `--localai-url <URL>` | `LOCALAI_URL` | OpenAI-compatible API endpoint (`http://192.168.11.22:8080/v1`; also accepts `/v1/chat/completions`) |
+| `--localai-api-key <KEY>` | `LOCALAI_API_KEY` | Bearer token if required (default `"not-needed"`) |
+| `--model <ID>` | `LOCALAI_MODEL` | Primary LocalAI model for `large` reasoning/synthesis states (default `"qwen3.8-27b"`) |
+| `--small-model <ID>` | `LOCALAI_SMALL_MODEL` | Optional fast model for `small` classification/schema-discovery/folding states (defaults to `--model` with `reasoning_effort="none"`) |
+| `--effort <LEVEL>` | `LOCALAI_EFFORT` | Default `reasoning_effort` (`none`, `low`, `medium`, `high`; default `low`) |
+| `--tavily-api-key <KEY>` | `TAVILY_API_KEY` | Optional Tavily `/search` + `/extract` API key (falls back to `--searxng-url` and keyless DuckDuckGo + local Rust HTML-to-Markdown scraper) |
+| `--searxng-url <URL>` | `SEARXNG_URL` | Optional self-hosted SearXNG base URL |
+| `--follow-publisher <ROOT>` | — | Public dataset publisher Root Address to follow globally across weave scopes (repeatable, e.g. English Wikipedia `moZZPse466PNNvWj8QJ65VZZj9kKcNCMH3otS-09zgs`) |
+| `--listen <MULTIADDR>` / `--relay <MULTIADDR>` | — | Repeatable `libp2p` listen / circuit relay multiaddrs (`--no-default-relay`, `--no-mdns` also supported) |
+| `--step-half-life <SECS>` | `SUBVERSE_ASSISTANT_STEP_HALF_LIFE` | Half-life for ephemeral `💭` thinking and `▶`/`✓`/`✗` tool cards (default `3600` = 1h) |
+
+### 2. Pairing, Sharing Streams & Group Weaves
+
+1. **Pair**: Scan the printed **QR Invite** in Desktop or Android, or follow the printed **Root Address** (`"<ASSISTANT_ROOT>" follow`).
+2. **Share Any Stream With the Assistant (Just Like a Human)**:
+   - Create or push any stream/parcel onto your Stack (for example `"Family Contacts" parcel` or `"Notes" stream`), then tap the amber **`share-stream`** chip followed by **`send`** inside the assistant's DM weave.
+   - The assistant unlocks and syncs the stream over P2P, grants it strictly to `scope:<weave_id>` in `persona_streams` (preventing any cross-peer leakage to other users paired with the same assistant), posts `📡 Subscribed to shared stream ...`, and automatically grounds future questions against that stream via `ask_graph`.
+3. **Group Weaves**: In multi-party weaves (`> 2` participants), the assistant stays quiet unless `@mentioned` by name/address or directly replied to via **`↩ Respond`**.
+
+### 3. Counterparty `Assistant` Module Words & Slash Shortcuts
+
+Inside an assistant DM weave, `assistant/src/assistant_module.kcats` provides amber suggestion chips (`[no_branch? ✅]`):
+
+- **Inspection**: `ai-status` (`/status`), `ai-models` (`/models`), `shared-streams` (`/streams`)
+- **Stream sharing**: `share-stream` *(auto-boosted when a `pipe` or `Stream` is on ToS)* + `send`
+- **Thinking effort**: `effort-low`, `effort-medium`, `effort-high` (`/effort none|low|medium|high`)
+- **Web research budget**: `research-standard` (`5` searches / `15` scrapes, `/standard`), `research-deep` (`15` searches / `30` scrapes, `/deep`)
+- **Role / Persona (`agents_and_workflows.json`)**: `persona-assistant` (`/persona assistant`), `persona-researcher` (`/persona researcher`), `persona-writer` (`/persona writer`)
+
+### 4. Crash-Resumable DB `StateGraph` & Bounded Sub-Tasks
+
+- Workflow definitions (`wf_assistant_turn`, `wf_subtask`, `wf_graph_query`) and state transitions (`[:transitions_to {condition, priority}]`) load directly from `subverse.db`.
+- Live execution checkpoints (`WorkflowRun`, `WorkflowStep`, `ToolCall`) write onto a private, non-shared local stream (`[[key "assistant:runs:v1"] [share 🔳] [encrypted ✅]]`) with `owned_by_target` 7-day `half_life` cascade GC.
+- On restart, `subverse-assistant` automatically resumes interrupted `WorkflowRun`s (`depth DESC`), reusing completed `ToolCall` outputs without re-running them and enforcing `depth < max_depth` (`default 2`) on child `spawn_subtask` and `wf_graph_query` runs.

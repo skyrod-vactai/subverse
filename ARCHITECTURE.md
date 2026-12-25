@@ -11,6 +11,7 @@
 | `android/` | Android Jetpack Compose app (talks to `subverse_core` via UniFFI Kotlin bindings) |
 | `ios/` | iOS/iPadOS SwiftUI app + Share Extension (XcodeGen `project.yml`, talks to `subverse_core` via UniFFI Swift bindings) |
 | `headless/` | CLI/headless node binary for automation, relays, and scripted peers |
+| `assistant/` | Native Rust LocalAI research & Graph DB assistant (`subverse-assistant`) with DB-persisted resumable `StateGraph` |
 | `bridges/antigravity/` | Bidirectional Antigravity SDK <-> Subverse headless P2P bridge & counterparty `agy_module.kcats` |
 | `connectors/` | External knowledge connectors (`wikipedia.rs`, `wikidata.rs`, `gutenberg.rs`, `connectors.kcats`) |
 | `scripts/` | Dev/build helpers (`run_desktop.sh` defaulting to `--release`, `run_relay_hub.sh`, `sync_android.sh`, `sync_ios.sh`, `publish_tutorial.kcats`) |
@@ -125,6 +126,21 @@ Root package: `android/app/src/main/java/org/skyrod/subverse/`
 | `antigravity_bridge/backend.py` | `AgentBackend` interface, `LiveAntigravityBackend` (`google-antigravity` SDK with persistent `save_dir` `CREATE_OR_RESUME` sessions, chronological `Thought`/`Tool`/`Document` streaming via `SUBVERSE_AGY_STREAM_INTERVAL`, effort/model/turbo/confirm hooks, `GEMINI_API_KEY`/Vertex), & `MockAntigravityBackend` |
 | `antigravity_bridge/bridge.py` | `AntigravityBridge` daemon & CLI: seeds `Workspace` cards, resolves `part_of`/`responds_to` threads, serializes per-convo turns with history fallback, emits live `ReplyText` thoughts/tools (`--step-half-life` 1h default) & mid-turn/final `Document`s, stages attachments, handles `/turbo` & `approve`/`deny` |
 | `tests/test_bridge_e2e.py` | Two-node real P2P DM + CAS integration test covering workspace seeding, headless scope parity, multi-convo isolation, staging, `agy-send`, `/turbo`, shell approval, & policy inheritance |
+
+---
+
+## `assistant/src/` Module Map
+
+| File | Responsibility |
+|---|---|
+| `main.rs` | `subverse-assistant` daemon CLI (`--localai-url`, `--model`, `--small-model`, `--follow-publisher`, `--tavily-api-key`, `--searxng-url`), `PlatformHost` wiring, boot crash-recovery sweep |
+| `assistant_module.kcats` | Counterparty `KcatsModule` (`Assistant`) published to `[[role "public"]] stream`: `ai-status`, `ai-models`, `shared-streams`, `share-stream`, `effort-*`, `research-*`, `persona-*` |
+| `kcats_driver.rs` | Dedicated non-Tokio worker thread driving `SubverseNode::eval_kcats` (`stream`, `parcel`, `📮`, `stream-cap`, `stream-view-spec`, `follow`, `weaves/input`, `blob-file`) |
+| `localai.rs` | OpenAI-compatible LocalAI client (`tools`, parallel `tool_calls`, `reasoning_effort`, `reasoning`/`<think>` stripping, `<tool_call>` XML & `Action:` fallback parsers) |
+| `scope_isolation.rs` | Enforces per-weave `persona_streams` (`scope:<weave_id>`) isolation across shared `[type Stream]` capabilities, child substreams, and global public publishers; hides internal `"assistant:runs:v1"` |
+| `state_graph.rs` | DB-backed resumable `StateGraphEngine` executing `Workflow`/`State`/`[:transitions_to]` from `agents_and_workflows.json`, checkpointing `WorkflowRun`/`WorkflowStep`/`ToolCall` + depth-bounded sub-tasks |
+| `weave_router.rs` | Event-driven `NodeEvent::WeaveUpdated` router, 1:1 vs group `@mention`/`responds_to` gatekeeper, `Image`/`File`/`Document` staging, replaceable `💭`/`▶`/`✓` cards, and final `Document` replies |
+| `tools/{mod,web,graph_rag}.rs` | `schemars`-typed `AgentTool` registry, shared turn `ResearchBudget`, `Tavily`/`SearXNG`/keyless `DuckDuckGo` + SSRF-safe HTML-to-CommonMark scraper, scoped Text2Cypher + Spreading Activation, `spawn_subtask`, `signal_topic_change` |
 
 ---
 

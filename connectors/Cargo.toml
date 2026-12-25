@@ -10,7 +10,7 @@ path = "src/lib.rs"
 [dependencies]
 subverse_core = { path = "../subverse_core" }
 kcats = { path = "../../kcats" }
-flume = "=0.11.0"
+flume = "0.11"
 rusqlite = { version = "0.31", features = ["bundled"] }
 bzip2 = { version = "0.4", features = ["static"] }
 flate2 = "1.1"
@@ -25,4 +25,4 @@ hex = "0.4"
 [dev-dependencies]
 graph_store = { path = "../../graph_node/graph_store" }
 directories = "5"
-tokio = { version = "=1.38.1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
