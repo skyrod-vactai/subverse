@@ -930,19 +930,6 @@ impl NodeKeys {
         }
     }
 
-    pub(crate) fn from_drawer(drawer: &seed::PersistedDrawerStateV1, was_fresh_seed: bool) -> Self {
-        let list = drawer.normalized_personas();
-        let anchor = list.first().expect("normalized_personas is non-empty");
-        let target = if !drawer.active_root_address.is_empty() {
-            list.iter()
-                .find(|p| p.root_address == drawer.active_root_address)
-                .unwrap_or(anchor)
-        } else {
-            anchor
-        };
-        Self::from_drawer_and_persona(drawer, anchor, target, was_fresh_seed)
-    }
-
     pub(crate) fn from_drawer_and_persona(
         drawer: &seed::PersistedDrawerStateV1,
         anchor: &seed::PersistedPersonaRecord,

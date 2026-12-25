@@ -706,7 +706,6 @@ struct SessionInner {
     persona_role_caps: HashMap<String, HashMap<String, StreamWriteCap>>,
     persona_contacts: HashMap<String, HashMap<String, PeerContactInfo>>,
     active_root_address: String,
-    outbound_identity_links: HashMap<String, Vec<String>>,
     public_identity: PublicIdentity,
     role_caps: HashMap<String, StreamWriteCap>,
     recorded_vault_roles: HashSet<String>,

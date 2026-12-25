@@ -253,6 +253,7 @@ fn e2e_wikipedia_p2p_selective_sync_redirects_citations_and_redlinks() {
             relays: Vec::new(),
             mdns: false,
             use_default_relay: false,
+            relay_server: false,
         },
         Arc::new(TestHost::new()),
     );
@@ -268,6 +269,7 @@ fn e2e_wikipedia_p2p_selective_sync_redirects_citations_and_redlinks() {
             relays: Vec::new(),
             mdns: false,
             use_default_relay: false,
+            relay_server: false,
         },
         Arc::new(TestHost::new()),
     );

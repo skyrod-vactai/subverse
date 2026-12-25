@@ -396,6 +396,7 @@ fn e2e_wikidata_and_gutenberg_pure_kcats_p2p_selective_sync_slice_and_sandbox() 
             relays: Vec::new(),
             mdns: false,
             use_default_relay: false,
+            relay_server: false,
         },
         Arc::new(TestHost::new()),
     );
@@ -411,6 +412,7 @@ fn e2e_wikidata_and_gutenberg_pure_kcats_p2p_selective_sync_slice_and_sandbox() 
             relays: Vec::new(),
             mdns: false,
             use_default_relay: false,
+            relay_server: false,
         },
         Arc::new(TestHost::new()),
     );

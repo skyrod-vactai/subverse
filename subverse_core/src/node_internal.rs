@@ -633,7 +633,6 @@ impl SubverseNode {
             persona_role_caps,
             persona_contacts,
             active_root_address: active_root_init,
-            outbound_identity_links: HashMap::new(),
             public_identity,
             role_caps,
             recorded_vault_roles,
