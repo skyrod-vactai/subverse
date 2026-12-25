@@ -1,0 +1,319 @@
+#+TITLE: Subverse Apple Client (iOS, iPadOS & macOS) — Parity Spec & Architecture Blueprint
+#+PROPERTY: header-args:kcats :results code :exports both
+
+* Overview & Locked Design Decisions
+
+This document defines the feature parity contract, essential vs. incidental boundaries, =subverse_core= readiness checklist, and native architecture for the universal Apple SwiftUI client (=apple/=), built against the existing UniFFI surface of =subverse_core= (=SubverseNode= + =PlatformHost=).
+
+| Dimension | Locked Decision | Rationale |
+|---+---+---|
+| *Target Platforms* | Universal SwiftUI (*iOS + iPadOS + macOS*) | Single native SwiftUI codebase; mobile-first parity with Android plus full desktop ergonomics on iPad/macOS; UIKit/AppKit shims cleanly isolated via =#if os(iOS)= / =#if os(macOS)=. |
+| *Minimum OS Floor* | *iOS 18.0 / iPadOS 18.0 / macOS 15.0* | Covers all phones up to 3+ years old (including power users on iOS 18/Sequoia) while automatically picking up Liquid Glass when compiled with Xcode 26 SDK. |
+| *Navigation Shell* | *Adaptive 2-pane split* on iPad/macOS (=NavigationSplitView=); *1-column stack* (=NavigationStack=) on iPhone | Mirrors Android's mobile shell on iPhone and scales cleanly on wide screens without Desktop's 3-pane resizable IDE complexity. History lives in a sheet/inspector; Schemas are accessed via REPL (no dedicated Schemas sidebar tab). |
+| *Stack & REPL Ergonomics* | *Tactile Edit Mode + =?= Help* everywhere + *Full Desktop IDE parity* on iPad/macOS | v1 includes SwiftUI drag-and-drop (stack pills → weaves & container slots), hover word tooltips, bracket auto-pairing, =Tab=/=↑↓= completion & history navigation, and multi-select stack gestures on iPad/macOS. |
+| *Visual Design* | *Native Apple HIG* (SwiftUI system colors/materials, SF Symbols, system Light/Dark + optional manual override, native sheets/context menus/swipe actions) | Preserve Subverse's semantic UX invariants (Silent Security, quiet reception bars, instant-read persona badge, deterministic =VisualHash= portraits, =hash(type)= ToS-left stack pills, selectable text) while letting the app feel genuinely Apple. |
+| *Background Mesh & Alerts* | *iOS*: Foreground-live + =beginBackgroundTask= grace + =BGAppRefreshTask= (=sync_once_for_background=) + local =UNUserNotificationCenter=. *macOS*: continuously live. | Honors iOS background socket restrictions with zero extra push infrastructure; APNs silent-push wakeups via relay server are explicitly deferred to a later phase. |
+| *System Share Ingestion* | *Lightweight App Group Share Extension in v1* (iOS/iPadOS) | Essential parity with Android's =ACTION_SEND= flow for photos, contacts (vCard), links/text, and arbitrary files. Extension runs *zero Rust / zero SQLite* and stages items into an App Group inbox drained by the main app. |
+| *Signing & Entitlements* | *Paid Apple Developer Program* | Enables App Groups (Share Extension), TestFlight/device installs, and Apple's =com.apple.developer.networking.multicast= entitlement for iOS LAN mDNS (with graceful relay fallback until approved). Secrets stay device-local in Keychain (=ThisDeviceOnly=, never iCloud Keychain). |
+
+---
+
+* Feature Parity Matrix: Essential vs. Incidental
+
+Legend:
+- *=MUST MATCH=* — Semantic contract shared with =subverse_core=, Desktop, and Android; must behave identically.
+- *=ADAPT TO APPLE=* — Same capability as Desktop/Android, expressed with native Apple frameworks and HIG conventions.
+- *=IOS-CONSTRAINED=* — Bounded by iOS OS policy; macOS keeps full desktop behavior.
+- *=INCIDENTAL / EXCLUDE=* — Desktop- or Android-specific artifact intentionally omitted from the Apple client.
+
+** 1. Navigation Shell, Chrome & System Status
+
+| Feature | Desktop (=desktop/=) | Android (=android/=) | Apple (=apple/=) | Classification |
+|---|---|---|---|---|
+| Weaves list (Personal Workspace, DMs, Groups, Merchants, Agents, Custom) | Left sidebar tab | Full-screen =WeavesScreen= | =NavigationSplitView= sidebar (iPad/macOS) / root =NavigationStack= list (iPhone) | =ADAPT TO APPLE= |
+| 3-pane resizable IDE (=pane_grid=) & dedicated *Schemas* sidebar tab | Yes | No (schemas via REPL) | No — 2-pane split max; schemas via REPL (=schemas graph-query=) | =INCIDENTAL / EXCLUDE= |
+| Command History browser | Sidebar tab | Modal bottom sheet | Sheet on iPhone / inspector or popover on iPad/macOS (click/tap to load into editor) | =ADAPT TO APPLE= |
+| Quiet Reception Bars & Network Status | Top-bar pill + collapsible drawer (reachability label, active relays, bandwidth donation readout, 10s human-readable sync feed, collapsed Bootstrap Relays add/remove) | =ReceptionBarsButton= + =AlertDialog= | Toolbar reception indicator + popover (iPad/macOS) or sheet (iPhone) showing full =PeerMeshStatus= + =saved_relays= / =connect_relay= / =remove_saved_relay= | =MUST MATCH= |
+| Instant-Read Persona Badge | Top-bar button (cloaked silhouette vs avatar/initials) + Identity drawer | Top-bar =PersonaBadgeButton= + =ModalBottomSheet= | Toolbar persona badge (cloaked =anon= vs avatar/initials) opening Persona & Identity sheet/popover | =MUST MATCH= |
+| Light / Dark Theme | Custom =iced= =Palette= + manual toggle | Material 3 Dynamic Color (OS only) | System Light/Dark + native SwiftUI materials + optional Appearance override (System / Light / Dark) | =ADAPT TO APPLE= |
+| Silent Security invariant | No "Merkle verified" / green trust badges; warnings only on failure/offline | Same | Same | =MUST MATCH= |
+| Deterministic =VisualHash= portrait + long-press Peek ID & Copy ID | =iced= canvas + long-press =PeekId= modal + copy toast | Compose =Canvas= + =PeekIdDialog= + =CopyIdChip= | SwiftUI =Canvas= driven directly by UniFFI =visual_hash_portrait()= + long-press/context-menu Peek ID sheet + copy feedback | =MUST MATCH= |
+| Selectable text everywhere | Custom =SelectableText= / =SelectableRich= + right-click menu | Compose =SelectionContainer= | SwiftUI =.textSelection(.enabled)= on prose/messages/cards/code (disabled on interactive chips/buttons) | =MUST MATCH= |
+
+** 2. Onboarding, Entropy, Seed Backup & Recovery
+
+| Feature | Desktop | Android | Apple | Classification |
+|---|---|---|---|---|
+| Fresh setup vs. Restore vs. Pair Existing Device welcome flow | =view_onboarding_overlay= | =GettingStartedScreen= | Full-screen SwiftUI onboarding wizard driven by =onboarding_status()= (=OnboardingStage=) | =MUST MATCH= |
+| User entropy collection (=record_user_entropy=) | Mouse movement + keyboard presses | Touch drag pad | Touch drag gesture pad (iOS/iPadOS) + pointer motion & keypresses (macOS) | =ADAPT TO APPLE= |
+| 12-word paper backup + 2-word verification quiz + risk-acknowledging skip escape | =generate_onboarding_seed=, =confirm_seed_backup=, =skip_seed_backup_accepting_risk= | Same | Same (plus =UIScreen.isCaptured= / screenshot caution banner on iOS) | =MUST MATCH= |
+| Restore from BIP-39 mnemonic + optional passphrase with live word suggestions | =suggest_mnemonic_words=, =restore_from_mnemonic= | Same | Same | =MUST MATCH= |
+| Profile setup (display name, bio, avatar, vCard import, public fields + private encrypted shipping address) | File picker for =.vcf= & avatar | =READ_CONTACTS= / vCard picker & photo picker | =CNContactPickerViewController= (iOS) / =.vcf= =fileImporter= (all) + =PhotosPicker= for avatar → =parse_vcard_for_profile= & =complete_profile_setup= | =ADAPT TO APPLE= |
+
+** 3. Identity, Multi-Persona, Introductions & Multi-Device Pairing
+
+| Feature | Desktop | Android | Apple | Classification |
+|---|---|---|---|---|
+| Persona switcher, create named persona, edit active profile (=apply_profile_patch=), create lazy anonymous persona | Identity drawer + =view_persona_profile_modal= | Persona sheet + =PersonaProfileSheet= | Native sheet/popover with persona list, named/anon creation, and profile editor (rejecting profile edit on anonymous persona) | =MUST MATCH= |
+| =🕶️ Fresh Anon Chat= & per-weave unmasking (=link_persona_in_weave=) | Contact/weave header controls | Same | Same | =MUST MATCH= |
+| Expandable Contact Header (=contact_provenance=, intro policy =Off/Ask/Auto=, local rename, unmask/fresh anon) | Expandable header in weave view | Same | Native disclosure/sheet header in peer weave | =MUST MATCH= |
+| In-person QR Introduction (=start_qr_intro_with_choice=, =submit_scanned_qr=, =confirm_qr_introduction=, =cancel_qr_introduction=) | Display QR + paste/load QR payload + SAS emoji/code confirm | Display QR + CameraX scanner + SAS confirm | CoreImage =CIQRCodeGenerator= display + =AVCaptureSession= / =DataScannerViewController= camera scanner (iOS/iPadOS) + paste/image fallback (macOS) + SAS emoji/code confirmation | =ADAPT TO APPLE= |
+| Brokered Online Introductions (=introduce_contacts=, =pending_introductions=, =accept_introduction=, =ignore_introduction=) | =view_broker_intro_modal= + =view_online_accept_modal= | =IntroduceContactsSheet= + =OnlineIntroConfirmDialog= | Native sheets for brokering introductions & accepting/ignoring pending invites | =MUST MATCH= |
+| Multi-Device QR Pairing, Device Delegation Upgrade & Revocation | =view_link_device_modal=, =view_upgrade_delegation_modal=, =known_devices=, =revoke_device_with_mnemonic= | =LinkNewDeviceSheet=, =UpgradeDelegationDialog=, known devices list | Full parity: QR show/scan + SAS confirm, device list with revocation via mnemonic, delegation hop upgrade | =MUST MATCH= |
+| Linked identities readout (=linked_identities=, =send_identity_link=) | Identity drawer | Persona sheet | Persona & Identity sheet | =MUST MATCH= |
+
+** 4. Weaves, Scopes, Starter Batteries & Notifications
+
+| Feature | Desktop | Android | Apple | Classification |
+|---|---|---|---|---|
+| Weave lifecycle: Starter Weaves (=starter_weaves=, =enable_battery_weave=), hidden weaves toggle (=set_weave_hidden=), pause/resume (=pause_weave=, =resume_weave=), delete with confirmation (=delete_weave=) | Sidebar controls + confirm modal | =WeavesScreen= menu/sheets | Sidebar/list swipe actions & context menus + Starter Weaves sheet + delete confirmation alert | =ADAPT TO APPLE= |
+| Weave program inspector (=inspect_weave_program=) & push weave pipe (=push_weave_pipe=) | Weave header buttons | Weave overflow menu | Toolbar menu items ("Inspect Weave Code", "Push Pipe to Stack") | =MUST MATCH= |
+| Per-weave =notify.kcats= policy editor (=set_weave_notify_policy=, =test_weave_notify_policy=) | Inline/modal predicate editor + preset chips | Preset chips + inline predicate editor + live test preview | Native sheet with preset chips (=all=, =mentions=, =silent=, etc.), inline =kcats= predicate field, and live =NotifyTestReport= match preview | =MUST MATCH= |
+| Scoped =part_of= drill-down (=WeaveScopeView=, breadcrumbs, =ScopeRollup= banner, =⑂ Branch=, =set_weave_focus=, =pop_weave_focus=, =set_weave_scope_mode=) | Breadcrumb bar + =List \| Grid \| Table= picker | Breadcrumb bar + =BackHandler= pop + mode picker | Breadcrumb bar + swipe-back/Esc to pop scope + segmented =List \| Grid \| Table= control | =MUST MATCH= |
+| Personal Workspace full-height Object Browser (REPL-only) | Main pane when workspace selected | =PersonalWorkspaceBody= | Dedicated full-height Object Browser + REPL when Personal Workspace is selected (never shows Chat toggle) | =MUST MATCH= |
+
+** 5. Stack Workbench & =kcats= REPL Ergonomics
+
+| Feature | Desktop | Android | Apple | Classification |
+|---|---|---|---|---|
+| Horizontally scrollable ToS-left Stack Strip with deterministic =hash(type)= badges & summaries | Yes (auto-hides in Chat mode when empty) | Yes (auto-hides in Chat mode when empty) | Yes — identical ToS-left order, type-hue icons, container/append-only visual distinction | =MUST MATCH= |
+| Expandable Object Detail Canvas (inspect selected stack slot =inspect_slot=) | Expandable inspector panel | 2/3-viewport expandable =StackWorkbenchDock= | Expandable bottom/side sheet (2/3 viewport on iPhone; resizable/toggleable inspector on iPad/macOS) | =ADAPT TO APPLE= |
+| Tactile =✎ Edit= mode (widened inter-pill reorder gaps → =reorder_stack=, container =📮= drop → =put_into=, =↑ Send= → =send_stack_slot_to_weave=, =🗑️= → =drop_slot=) | Yes | Yes | Yes across all Apple devices (universal baseline) | =MUST MATCH= |
+| Pointer drag-and-drop of stack pills onto sidebar weaves & container pills | Yes (custom mouse drag state) | No (Edit Mode tap flow) | *v1 on iPad/macOS* via SwiftUI =.draggable= / =.dropDestination= (also works on touch long-press drag) | =ADAPT TO APPLE= |
+| Multi-select stack gestures (batch drop / send / put) | Single-slot + swap top two | Single-slot | Multi-select toggle / Shift-click or Cmd-click on iPad/macOS + swap-top-two shortcut | =ADAPT TO APPLE= |
+| =[spec]=-driven Suggested Word bar + module filter chips + peer-word (=is_peer_word=) highlight | Yes (=suggest_words_for_draft=) | Yes (=KcatsWordPalette=) | Yes — horizontal chip strip + expandable module-filtered word palette + distinct counterparty-word styling | =MUST MATCH= |
+| Live token/alias completions (=complete_kcats_token=) & Word Inspector (=doc=, =slot_checks=, =examples=, =bridges=) | Popup completion list + hover tooltips + inspector card | =KcatsCompletionsStrip= + =KcatsWordInspectorCard= | Completion strip/popover + Word Inspector card; *v1 on iPad/macOS*: hover word tooltips (=.onHover= / popover) | =MUST MATCH= |
+| Keyboard REPL ergonomics: =Enter= send / =Shift+Enter= newline, =Tab=/=Shift+Tab= completion cycle, =↑↓= history, bracket auto-pairing (=[ ]=, =" "=) | Yes | =Enter= / =Shift+Enter= | *v1 on iPad/macOS* (and hardware keyboards on iPhone): full =Enter=/=Shift+Enter=, =Tab=/=Shift+Tab=, =↑↓= history, and auto-closing brackets/quotes | =MUST MATCH= |
+| =?= REPL Help dialog | No (hover tooltips + sidebar) | =WorkspaceHelpDialog= | Include =?= Help sheet across all Apple devices (valuable for onboarding & iPhone) | =MUST MATCH= |
+| =💬 Chat= vs. =>_ kcats= composer mode toggle | Yes | Yes | Segmented / icon toggle in weave composer (hidden/locked to REPL in Personal Workspace) | =MUST MATCH= |
+
+** 6. =UiTree= / =UiKind= Renderer (All 23 Variants)
+
+Every variant in =subverse_core/src/ui_model.rs= is *=MUST MATCH=* via a recursive =UiTreeView= / =UiNodeView= backed by the =UiTree.nodes= arena:
+
+1. =Text= (plain or monospace, selectable)
+2. =Number=
+3. =Bool=
+4. =Money= (formatted amount, currency, optional sats)
+5. =Timestamp=
+6. =Image= (inline decoded thumbnail/hero + tap → interactive pinch/pan/double-tap Lightbox)
+7. =Audio= (48-bar scrubbable waveform, play/pause, single-player lockout, sticky =1× / 1.5× / 2×= pitch-preserving speed, zero auto-advance)
+8. =Video= (compact metadata card with duration + =+= push — matches Desktop & Android)
+9. =FileAttachment= (feed view hides Open/Save and shows "Push to Stack (+) to open or save"; stack view shows =📂 Open= or =⚠ Save only= when =open_blocked= + =💾 Save Copy=)
+10. =Location= (compact address card with pin icon + =+= push — matches Desktop & Android)
+11. =Document= (inline card with title/summary/author/reading time + tap → full =DocumentReader= with all 8 =MdBlock= kinds, =MdSpan= styling, clickable =MdLink::SubverseCitation= on-demand weave lookup, =MdLink::InternalAnchor= heading scroll, =MdLink::ExternalCopyOnly= copy-only link, and =← Back= history stack)
+12. =Invoice= (Lightning invoice card with amount/sats/memo/shipping/paid badge; =SlideToPayTrack= on touch + button/slider on macOS → =pay_invoice= + =launch_payment_uri=)
+13. =IntroInvite= (inline card with Accept / Ignore / Open Weave actions)
+14. =StreamView= (stream header, total size, =SubstreamEntry= list with reshare/key badges, truncation notice)
+15. =PipeView= (label, direction, hint)
+16. =Program= (monospace =kcats= code block with =+= push and =▶️= run actions)
+17. =Message= (author header, timestamp, own/peer alignment, =responds_to= chip, nested =content_node=, =RelationsFooterRow= with =💬 N= / =🔗 N= / =↩ Respond=)
+18. =AssociationCard= (smart layout: media hero, title + =metric_node=, description, metadata fields, =ScopeRollup= banner + =⑂ Branch=, contextual =[▶ Run Weave]= / =[Open Weave]= / =[📖 Open]= actions)
+19. =CollectionView= (=List | Grid | Table= switcher; =Grid= media gallery; =Table= horizontal-scroll comparison matrix across =table_columns=; set badge & truncation notice)
+20. =DrilldownRef= (compact type-hue reference pill with optional =drill_kcats= action)
+21. =KeyValueCard= (structured rows with optional error tone styling & truncation count)
+22. =BytesView= (byte count + preview)
+23. =ProgressBar= (label, progress fraction, detail, semantic tone)
+
+** 7. Rich Media Creation, Threading & Arbitrary File Attachments
+
+| Feature | Desktop | Android | Apple | Classification |
+|---|---|---|---|---|
+| Voice Note Recording (16 kHz mono =Int16= PCM → =ingest_voice_note_pcm= → FLAC in =subverse_core=) | =cpal= / =rodio= + live banner | =AudioRecord= + 24-bar live banner | =AVAudioEngine= input tap + =AVAudioConverter= to 16 kHz mono =Int16= + 24-bar live recording banner; playback via =AVAudioPlayer(data:)= (native FLAC + =enableRate= pitch-preserving =1×/1.5×/2×=) | =ADAPT TO APPLE= |
+| Markdown Document Composer (=create_document_to_stack=, =preview_markdown_draft=, =stack_slot_markdown_snippet=) | Modal with formatting buttons, stack snippet insertion, split live preview | Full-screen dialog with toolbar, snippet picker, toggle preview | Full-screen sheet (iPhone) / split preview sheet (iPad/macOS) with formatting bar & Stack snippet insertion | =MUST MATCH= |
+| Image Ingest & Cross-Platform Compatibility | File picker / drag-drop → =ingest_shared_image= | =ACTION_GET_CONTENT= / Share → downscale >1280px or >512KB to JPEG q85 | =PhotosPicker= / drag-drop / Share Extension → downscale >1280px or >512KB to JPEG q85; *always transcode HEIC/HEIF/RAW → JPEG* so Linux Desktop & Android peers can decode iPhone photos | =ADAPT TO APPLE= |
+| Arbitrary File Ingest (=ingest_file_attachment=) | =zenity= / drag-drop | =ACTION_OPEN_DOCUMENT= / Share | =fileImporter= (=*/*=) / drag-drop / Share Extension; preserves exact smart routing (raster image → =Image=, valid UTF-8 =.md= without NUL → =Document=, vCard → =ingest_shared_vcard=, all else → =FileAttachment=) | =MUST MATCH= |
+| Stack-only File Open & Save Copy (=export_file_attachment=) | Read-only =0444= + =xdg-open=/=open=; writable save via =zenity= | =FileProvider= + =ACTION_VIEW=; writable save via =ACTION_CREATE_DOCUMENT= | *Open* (=for_open: true=): =QLPreviewController= / =UIActivityViewController= (iOS) or =NSWorkspace.shared.open= (macOS); strictly blocked when =open_blocked == true=. *Save Copy* (=for_open: false=): SwiftUI =.fileExporter= (iOS/macOS) | =ADAPT TO APPLE= |
+| Cross-stream Threading (=response_targets_for_handle=, =send_response=, =inspect_item_relations=) | =view_response_modal= + =view_relations_modal= | =RespondDialog= + =ItemRelationsDialog= | Native Respond sheet (text or Stack ToS into weave or Stack =StreamIn= pipe) + Relations sheet (responses & cited-by) | =MUST MATCH= |
+
+** 8. Background Mesh, Share Extension & Platform Services
+
+| Feature | Desktop | Android | Apple | Classification |
+|---|---|---|---|---|
+| Continuous background P2P mesh | Runs while process is open | Persistent =SubverseMeshService= (=specialUse= FGS) + 15m =JobScheduler= fallback + =BootReceiver= | *macOS*: runs continuously while app is open. *iOS*: live in foreground + ~30s =beginBackgroundTask= grace on suspend + =BGAppRefreshTask= calling =sync_once_for_background(wait_ms)= | =IOS-CONSTRAINED= |
+| Local notifications from =NodeEvent::Notify= | In-app banner / desktop toast | =SubverseNotifications= (=MessagingStyle= / =BigTextStyle=, deep-link tap, foreground weave suppression via =set_active_foreground_weave=) | =UNUserNotificationCenter= grouped by =threadIdentifier = weave_id=, deep-link tap to weave, automatic foreground weave suppression via =set_active_foreground_weave= | =ADAPT TO APPLE= |
+| Receive shares from other apps | Window drag-and-drop | =ACTION_SEND= / =ACTION_SEND_MULTIPLE= directly in =MainActivity= | *v1*: Lightweight iOS Share Extension (zero Rust) staging items into App Group inbox + draining in main app; macOS drag-and-drop + Services/Share | =ADAPT TO APPLE= |
+| Android =adb reverse= / emulator =10.0.2.2= relay hooks | No | Yes (=mesh_watchers.rs=) | Not needed (iOS Simulator shares host =127.0.0.1= directly) | =INCIDENTAL / EXCLUDE= |
+
+---
+
+* =subverse_core= Apple Readiness Audit
+
+Good news: *zero UniFFI method or struct signature changes are needed.* Every feature in Desktop and Android is already exposed on =SubverseNode= (=subverse_core/src/node_api.rs=), =PlatformHost= (=subverse_core/src/lib.rs=), =ui_model.rs=, and =visual_hash.rs=.
+
+Before compiling the first XCFramework, only *6 small, non-ABI Rust/config updates* are needed in =subverse_core/=:
+
+1. *=subverse_core/Cargo.toml= (line 9)* — Add ="staticlib"= to =crate-type=:
+   #+begin_src toml
+   crate-type = ["cdylib", "staticlib", "rlib"]
+   #+end_src
+   iOS XCFrameworks require static archives (=libsubverse_core.a=) for =aarch64-apple-ios= and =aarch64-apple-ios-sim= (macOS can also link statically inside the same XCFramework).
+2. *=subverse_core/uniffi.toml=* — Add Swift binding config alongside =[bindings.kotlin]=:
+   #+begin_src toml
+   [bindings.swift]
+   module_name = "SubverseCoreFFI"
+   ffi_module_name = "SubverseCoreFFIInternal"
+   cdylib_name = "subverse_core"
+   #+end_src
+3. *=subverse_core/src/lib.rs= (line 89)* — Extend the compact mobile Tokio runtime to iOS:
+   Change =#[cfg(target_os = "android")]= → =#[cfg(any(target_os = "android", target_os = "ios"))]= so iOS uses =worker_threads(2)= / =max_blocking_threads(4)= instead of spawning a full desktop thread pool under iOS memory limits.
+4. *=subverse_core/src/node_internal.rs= (line 766)* — Default =app_foreground= to =false= on iOS too:
+   Change =!cfg!(target_os = "android")= → =!cfg!(any(target_os = "android", target_os = "ios"))= because iOS may launch the app in the background for a =BGAppRefreshTask= before any foreground scene activates.
+5. *=subverse_core/src/mesh_watchers.rs= (lines 3343, 3381, 3457, 3553)* — Treat =target_os = "ios"= as push-notified mobile (like Android) rather than desktop-polled:
+   - Use battery-aware slot-sync intervals (=300s= fg/AC, =1800s= bg/battery) on =any(target_os = "android", target_os = "ios")=.
+   - Skip the 60s desktop network-polling fallback on iOS since =NWPathMonitor= pushes live =notify_network_changed= events.
+6. *=subverse_core/src/axioms.rs= (line 503, =spawn_os_external_viewer=)* — Guard =#[cfg(any(target_os = "android", target_os = "ios"))]= to return early instead of attempting =Command::new("xdg-open")=. On macOS, =Command::new("open")= already works (unless sandboxed, where SwiftUI opens exported files via =NSWorkspace.shared.open=).
+7. *Optional diagnostic polish (=subverse_core/src/node_internal.rs=)* — Add an Apple panic hook (=#[cfg(any(target_os = "ios", target_os = "macos"))]=) mirroring =install_android_panic_hook= so Rust panics log =file:line:col= clearly to Apple unified logging / Console.app.
+
+---
+
+* Swift =PlatformHost=, Runtime & Share Extension Architecture
+
+** =ApplePlatformHost= (=PlatformHost= Conformance)
+
+| Trait Method | iOS / iPadOS Implementation | macOS Implementation | Notes |
+|---|---|---|---|
+| =network_state()= | =NWPathMonitor= snapshot: =online = (status == .satisfied)=, =metered = path.isExpensive=, =saver = path.isConstrained=, =kind= mapped from =usesInterfaceType= (=wifi=, =cellular=, =wiredEthernet= → ="wired"=, else ="other"=) | Same =NWPathMonitor= | Debounce updates (~500 ms) and push via =node.notifyNetworkChanged(_:)= only when signature/interface IPs change (mirrors =AndroidPlatformHost=). |
+| =power_state()= | =UIDevice.current.isBatteryMonitoringEnabled = true=; map =batteryLevel= (0–100), =batteryState= (.charging/.full → ="ac"=, .unplugged → ="battery"=), =ProcessInfo.processInfo.isLowPowerModeEnabled= | =IOPSCopyPowerSourcesInfo()= (AC vs battery, capacity, charging) + =ProcessInfo.processInfo.isLowPowerModeEnabled= | Subscribe to =UIDevice.batteryStateDidChangeNotification= / =NSProcessInfoPowerStateDidChange= and call =node.notifyPowerChanged(_:)=. |
+| =os_entropy(num_bytes)= | =SecRandomCopyBytes(kSecRandomDefault, ...)= | Same | Cryptographically secure OS CSPRNG. |
+| =secure_get(key)= / =secure_set(key, value)= | Security framework Keychain (=kSecClassGenericPassword=, service ="org.skyrod.subverse.secrets"=, account =key=, =kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly=, =kSecAttrSynchronizable = false=) | Same (data protection Keychain) | *Strictly device-local* (=ThisDeviceOnly=, never iCloud Keychain) to preserve Subverse's non-exportable per-device working keys and explicit QR pairing/revocation model. |
+| =set_multicast_lock(enabled)= | No-op (or optional =NWMulticastGroup= probe once multicast entitlement is active) | No-op | Physical iOS LAN mDNS requires =NSLocalNetworkUsageDescription=, =NSBonjourServices=, and =com.apple.developer.networking.multicast=; if absent, libp2p falls back cleanly to relays/direct connections. |
+| =launch_payment_uri(uri)= | =UIApplication.shared.open(url)= (e.g. =lightning:=) | =NSWorkspace.shared.open(url)= | Declare =lightning= under =LSApplicationQueriesSchemes= in =Info.plist=. |
+| =on_event(event)= | Forward into an =AsyncStream<NodeEvent>= / =@MainActor= coalesced event loop | Same | Coalesce rapid =WeaveUpdated= / =StackChanged= bursts before refreshing SwiftUI state (mirroring Desktop's event coalescing). Handle =NodeEvent.notify= by posting a =UNUserNotificationCenter= request immediately. |
+
+** Storage Paths & Coexistence with Rust =desktop/=
+
+- *App Group ID*: =group.org.skyrod.subverse= (shared between the main app and the iOS Share Extension).
+- *Main Database & Blobs*: Store =subverse.db= in the main app's *Application Support* directory (=.../Application Support/Subverse/subverse.db=, marked =isExcludedFromBackup = true= for blobs/cache or selectively excluded so unencrypted/local DB isn't blindly uploaded to iCloud Backup—the 12-word recovery phrase + encrypted Vault streams are the canonical backup).
+- *Bundled =kcats= stdlib cache & JSON schemas*: Ship inside app bundle resources (=Resources/cache/= + =cache_stamp.txt= and =Resources/schemas/=), synced lazily into Application Support when =cache_stamp.txt= changes (mirroring Android's =Cache.kt=).
+- *macOS isolation from =desktop/=*: Because the SwiftUI macOS app lives in its own App Sandbox / Application Support container (separate from =desktop/='s =org.skyrod.subverse_desktop= data dir), both can coexist on the same Mac as distinct paired devices without SQLite lock contention.
+
+** Lightweight App Group Share Extension Protocol (v1)
+
+The Share Extension runs in a ~120 MB memory-capped iOS extension process and *must never link or boot =SubverseNode=*:
+
+1. *Staging (inside Share Extension)*:
+   - Reads =NSExtensionItem= attachments (photos, files, vCards, URLs, plain text).
+   - Creates a UUID directory under =<AppGroupContainer>/ShareInbox/<uuid>/=, copies binary payloads (transcoding HEIC/HEIF images to JPEG if convenient, or leaving transcode to main app), and atomically writes =manifest.json= (kind, original filename, MIME/UTType, optional text/URL, timestamp).
+   - Optionally opens the main app via =subverse://ingest-inbox= (or completes immediately so the user stays in Safari/Photos and items appear on Stack next launch/foreground).
+2. *Draining (inside Main App =SubverseRuntime=)*:
+   - On launch, foreground transition (=scenePhase == .active=), and =subverse://ingest-inbox= URL open, scans =<AppGroupContainer>/ShareInbox/= in chronological order.
+   - Routes each staged entry through the exact smart ingest rules (=ingest_shared_vcard=, raster image resize/HEIC→JPEG → =ingest_shared_image=, =ingest_file_attachment=, =ingest_shared_text=).
+   - Deletes each staged directory only after =EvalOutcome.ok == true= (or surfaces an error toast and quarantines/cleans corrupt entries).
+
+** iOS Background Lifecycle (=BGAppRefreshTask=)
+
+- Register =BGTaskScheduler= identifier =org.skyrod.subverse.refresh= in =Info.plist= (=BGTaskSchedulerPermittedIdentifiers=).
+- On =scenePhase == .background=:
+  - Call =node.setAppForeground(false)=.
+  - Begin a brief =UIApplication.shared.beginBackgroundTask= (~20–25s grace) to flush any in-flight outbound writes / relay handshakes, then end the task cleanly before expiration.
+  - Schedule the next =BGAppRefreshTaskRequest= (earliest begin ~15 min).
+- Inside the =BGAppRefreshTask= handler:
+  - Ensure =SubverseRuntime= is booted, run =node.syncOnceForBackground(waitMs: 12_000)= on a background task, reschedule the next refresh, and call =task.setTaskCompleted(success:)= (canceling cleanly in =task.expirationHandler=).
+  - Any =NodeEvent.notify= emitted during sync triggers a local =UNUserNotificationCenter= alert grouped by =weave_id=.
+
+---
+
+* Repository Layout & Build Pipeline
+
+** Proposed Directory Structure (=apple/=)
+
+Use *XcodeGen* (=apple/project.yml=) + a local Swift Package (=apple/SubverseKit=) so the entire project definition is human-readable, diff-friendly, and free of merge-conflicting =.xcodeproj= blobs:
+
+#+begin_example
+apple/
+├── project.yml                         # XcodeGen spec (Subverse universal app + ShareExtension target)
+├── Subverse.entitlements               # App Groups, Multicast (iOS), App Sandbox (macOS)
+├── ShareExtension.entitlements         # App Groups only
+├── Info.plist / ShareInfo.plist        # Camera, Mic, Contacts, LocalNetwork, BGTask, lightning://
+├── Frameworks/
+│   └── SubverseCoreFFI.xcframework/    # Generated by scripts/sync_apple.sh (gitignored)
+├── Resources/
+│   ├── cache/                          # Synced kcats stdlib blob cache + cache_stamp.txt
+│   └── schemas/                        # Synced graph_node JSON schemas
+├── SubverseKit/                        # Shared Swift Package (pure SwiftUI + testable logic)
+│   ├── Package.swift
+│   └── Sources/SubverseKit/
+│       ├── Runtime/
+│       │   ├── SubverseRuntime.swift   # Singleton node lifecycle, event coalescing, share inbox drainer
+│       │   ├── ApplePlatformHost.swift # NWPathMonitor, battery, Keychain ThisDeviceOnly, payment URI
+│       │   ├── CacheSync.swift         # Bundle → AppSupport stdlib cache & schema sync
+│       │   ├── ShareInbox.swift        # Shared App Group manifest codec (also linked by ShareExtension)
+│       │   ├── BackgroundSync.swift    # #if os(iOS) BGAppRefreshTask + beginBackgroundTask
+│       │   └── Notifications.swift     # UNUserNotificationCenter + deep-link weave routing
+│       ├── Media/
+│       │   ├── VoiceRecorder.swift     # AVAudioEngine 16 kHz mono Int16 PCM + 24-bar live levels
+│       │   ├── VoicePlayer.swift       # AVAudioPlayer in-memory FLAC + 1×/1.5×/2× pitch-preserving
+│       │   ├── MediaIngest.swift       # Smart routing + HEIC→JPEG transcode + 1280px/512KB resize
+│       │   └── FileBridge.swift        # QuickLook / fileImporter / fileExporter / open_blocked guard
+│       ├── App/
+│       │   ├── SubverseAppRoot.swift   # Adaptive NavigationSplitView (iPad/macOS) + NavigationStack (iPhone)
+│       │   ├── WeavesSidebarView.swift # Weave list, Starter Weaves, hidden toggle, swipe/context menus
+│       │   ├── WeaveDetailView.swift   # Timeline, Contact provenance header, Scope breadcrumbs, List|Grid|Table
+│       │   └── NetworkStatusView.swift # Reception bars + PeerMeshStatus + Bootstrap Relays manager
+│       ├── Workbench/
+│       │   ├── StackWorkbenchDock.swift# ToS-left strip, expandable 2/3 inspector, Edit Mode, drag/drop
+│       │   ├── KcatsComposerBar.swift  # Chat/REPL toggle, completions, Tab/↑↓/brackets, hover tooltips
+│       │   ├── WordPaletteView.swift   # [spec] chips, module filters, peer-word badge, Word Inspector, ? Help
+│       │   └── HistorySheetView.swift  # Command history browser
+│       ├── UiTree/
+│       │   ├── UiNodeView.swift        # Recursive renderer for all 23 UiKind variants
+│       │   ├── CollectionViews.swift   # List / Grid / Comparison Table views
+│       │   ├── DocumentViews.swift     # Markdown reader (citations, #anchors, Back stack) & composer
+│       │   ├── RichMediaViews.swift    # Scrubbable waveform VoiceNote, Image Lightbox, FileAttachment, SlideToPay
+│       │   ├── ThreadingViews.swift    # RespondsTo chip, RelationsFooter, RespondSheet, RelationsSheet
+│       │   └── VisualHashView.swift    # SwiftUI Canvas for visual_hash_portrait() + Peek ID sheet
+│       └── Onboarding/
+│           ├── OnboardingFlowView.swift# Welcome, entropy pad, 12-word backup quiz, restore, profile setup
+│           ├── PersonaSheetView.swift  # Multi-persona switcher, named/anon creator, profile editor
+│           ├── QrIntroSheetView.swift  # QR display + AVFoundation/DataScanner camera + SAS confirm
+│           ├── BrokerIntroViews.swift  # IntroduceContacts, IntroPolicy picker, OnlineIntroConfirm
+│           └── DevicePairingViews.swift# LinkNewDevice QR/SAS, KnownDevices/revocation, UpgradeDelegation
+├── App/
+│   └── SubverseApp.swift               # @main entry point, URL deep links, macOS menu commands
+└── ShareExtension/
+    └── ShareViewController.swift       # Zero-Rust App Group Share Extension staging UI
+#+end_example
+
+** Build & Sync Script (=scripts/sync_apple.sh=)
+
+Mirror =scripts/sync_android.sh= with a single one-command sync script once Xcode & Rust are installed:
+
+1. Ensure Rust Apple targets are installed:
+   - =aarch64-apple-ios= (physical iPhone & iPad)
+   - =aarch64-apple-ios-sim= (Apple Silicon iOS Simulator)
+   - =aarch64-apple-darwin= (Apple Silicon macOS; optionally =x86_64-apple-darwin= via =lipo= if Intel Mac needed)
+2. Cross-compile =libsubverse_core.a= for the requested slices (default: host macOS + iOS Simulator for fast iteration; =--device= / =--all= for physical iOS).
+3. Run =tools/uniffi_bindgen generate --library ... --language swift --config subverse_core/uniffi.toml= to emit =SubverseCoreFFI.swift=, =SubverseCoreFFIInternal.h=, and =module.modulemap=.
+4. Package slices + headers into =apple/Frameworks/SubverseCoreFFI.xcframework= via =xcodebuild -create-xcframework=.
+5. Sync =kcats= stdlib blob cache (=~/.local/share/kcats/cache/*=) + =cache_stamp.txt= into =apple/Resources/cache/=, and core =graph_node= JSON schemas into =apple/Resources/schemas/=.
+6. Run =xcodegen generate --spec apple/project.yml= (if =xcodegen= is installed) to refresh =apple/Subverse.xcodeproj=.
+
+---
+
+* Phased Implementation & Verification Plan
+
+Once macOS is updated and Xcode + Rust are installed, execute in this dependency order:
+
+1. *Milestone 0 — Rust/UniFFI Toolchain & Smoke Build*
+   - Apply the 6 non-ABI Apple readiness updates in =subverse_core/= and =uniffi.toml=.
+   - Implement =scripts/sync_apple.sh= and generate =SubverseCoreFFI.xcframework=.
+   - Boot =SubverseNode= inside a minimal SwiftUI shell on macOS + iOS Simulator using =ApplePlatformHost= and verify =public_identity()= + =peer_mesh_status()= + Keychain =ThisDeviceOnly= round-trip.
+2. *Milestone 1 — Onboarding, Identity & Adaptive Navigation Shell*
+   - Build =OnboardingFlowView= (entropy pad, 12-word backup quiz, mnemonic restore, profile/vCard setup).
+   - Build =SubverseAppRoot= (=NavigationSplitView= on iPad/macOS, =NavigationStack= on iPhone), =WeavesSidebarView=, Reception Bars + Network Status sheet, and Persona/Identity sheet (multi-persona, profile editing, Starter Weaves, hidden/pause/delete weaves).
+3. *Milestone 2 — Complete =UiTree= Renderer & Scoped Weaves*
+   - Implement all 23 =UiKind= variants in =UiNodeView=, =VisualHashView= (+ Peek ID), =WeaveScopeView= breadcrumbs + =⑂ Branch= + =List | Grid | Table= comparison view, and selectable text everywhere.
+4. *Milestone 3 — Stack Workbench & =kcats= IDE Ergonomics*
+   - Implement ToS-left Stack Strip, expandable Object Inspector, tactile =✎ Edit= mode, =?= Help sheet, =[spec]= Suggested Words + module filters + peer-word highlights + Word Inspector, live completions, and Command History.
+   - Add iPad/macOS IDE parity: SwiftUI drag-and-drop (stack pills → weaves & containers), hover word tooltips, bracket auto-pairing, =Tab=/=↑↓= keyboard navigation, and multi-select stack gestures.
+5. *Milestone 4 — Rich Media, Documents, Threading & Attachments*
+   - Implement =VoiceRecorder= (16 kHz mono PCM) & =VoicePlayer= (FLAC, 48-bar scrubbable waveform, sticky =1×/1.5×/2×=).
+   - Implement =DocumentReader= (citations, =#anchor= scrolling, =← Back= history) & =MarkdownDocComposer= (formatting bar, Stack snippet insertion, live preview).
+   - Implement =Image= picker (with HEIC→JPEG transcode & downscale) + pinch/pan Lightbox, =FileAttachment= (=fileImporter=, stack-only =QuickLook= Open with =open_blocked= guard, =fileExporter= Save Copy), and cross-stream =Respond= / =ItemRelations= sheets.
+6. *Milestone 5 — QR Intros, Brokered Intros & Multi-Device Pairing*
+   - Implement camera QR scanning (=AVCaptureSession=/=DataScannerViewController=) + =CIQRCodeGenerator= display + SAS verification for both in-person QR Intros and Multi-Device Pairing (plus revocation & delegation upgrade), and Brokered Online Intros + =IntroPolicy= selector.
+7. *Milestone 6 — Share Extension, iOS Background Sync, Notifications & Cross-Client Testing*
+   - Build the zero-Rust App Group Share Extension + main-app inbox drainer.
+   - Wire =BGAppRefreshTask= (=sync_once_for_background=), =UNUserNotificationCenter= (=NodeEvent.notify= + per-weave =notify.kcats= policy editor + deep-link open), and multicast entitlement.
+   - Run cross-device P2P verification against Desktop and Android (QR intro, multi-device pairing, voice notes, HEIC photos, Markdown citations, arbitrary file round-trip, Share Extension handoff, and background sync notifications).

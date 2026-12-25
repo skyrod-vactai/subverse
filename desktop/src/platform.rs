@@ -312,6 +312,7 @@ pub fn resolve_schemas_dir() -> PathBuf {
         }
     }
     let candidates = [
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../graph_node/schemas"),
         PathBuf::from("/home/jweiss/workspace/graph_node/schemas"),
         PathBuf::from("/home/v/workspace/graph_node/schemas"),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../android/app/src/main/assets/schemas"),
@@ -333,6 +334,14 @@ pub fn default_device_name() -> String {
     let host = fs::read_to_string("/etc/hostname")
         .ok()
         .or_else(|| std::env::var("HOSTNAME").ok())
+        .or_else(|| {
+            Command::new("hostname")
+                .arg("-s")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+        })
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Desktop".to_string());

@@ -1,0 +1,939 @@
+import Foundation
+import Observation
+import SwiftUI
+@preconcurrency import SubverseCoreFFI
+
+#if os(iOS)
+import UIKit
+#endif
+
+// Rust `Arc<SubverseNode>` is `Send + Sync` with internal locking.
+extension SubverseNode: @unchecked Sendable {}
+
+public enum AppearanceMode: String, CaseIterable, Identifiable, Sendable {
+    case system
+    case light
+    case dark
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .system: "System"
+        case .light: "Light"
+        case .dark: "Dark"
+        }
+    }
+
+    public var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
+@MainActor
+@Observable
+public final class SubverseRuntime {
+    private static let appearanceDefaultsKey = "org.skyrod.subverse.appearance_mode"
+
+    public private(set) var isReady: Bool = false
+    public private(set) var bootError: String?
+    public private(set) var isBusy: Bool = false
+
+    public private(set) var publicIdentity: PublicIdentity?
+    public private(set) var onboardingStatus: OnboardingStatus?
+    public private(set) var networkState: HostNetworkState = HostNetworkState(
+        online: true,
+        metered: false,
+        saver: false,
+        kind: "wifi"
+    )
+    public private(set) var meshStatus: PeerMeshStatus?
+    public private(set) var savedRelays: [String] = []
+
+    public private(set) var personas: [PersonaInfo] = []
+    public private(set) var activePersona: PersonaInfo?
+    public private(set) var linkedIdentities: [LinkedIdentityView] = []
+    public private(set) var knownDevices: [VaultDeviceInfo] = []
+    public private(set) var delegationInfo: DeviceDelegationInfo?
+
+    public private(set) var qrIntroStage: QrIntroStage = .idle
+    public private(set) var devicePairStage: PairDeviceStage = .idle
+    public private(set) var pendingIntroductions: [PendingIntroView] = []
+    public private(set) var trustedContacts: [ContactProvenance] = []
+
+    public private(set) var weaves: [WeaveSummary] = []
+    public private(set) var starterWeaves: [StarterWeaveInfo] = []
+    public private(set) var stackPills: [StackPill] = []
+    public private(set) var activeWeaveItems: [WeaveItem] = []
+    public private(set) var activeWeaveScope: WeaveScopeView?
+    public private(set) var activeWeavePersonaStatus: WeavePersonaStatus?
+    public private(set) var activeContactProvenance: ContactProvenance?
+    public private(set) var lastEvalOutput: String?
+
+    public var selectedWeaveId: String? = "workspace"
+    public var showHiddenWeaves: Bool = false
+    public var appearanceMode: AppearanceMode {
+        didSet {
+            UserDefaults.standard.set(appearanceMode.rawValue, forKey: Self.appearanceDefaultsKey)
+        }
+    }
+
+    public var bannerError: String?
+    public var bannerToast: String?
+
+    public private(set) var node: SubverseNode?
+    public private(set) var host: ApplePlatformHost?
+
+    private var isBooting: Bool = false
+    private var eventLoopTask: Task<Void, Never>?
+    private var pendingRefreshTask: Task<Void, Never>?
+
+    public init() {
+        let saved = UserDefaults.standard.string(forKey: Self.appearanceDefaultsKey)
+        self.appearanceMode = saved.flatMap(AppearanceMode.init(rawValue:)) ?? .system
+    }
+
+    public func bootIfNeeded(
+        paths: SubversePaths? = nil,
+        deviceName: String? = nil,
+        secretStore: any SecretStore = DeviceLocalKeychainStore()
+    ) {
+        guard node == nil, !isBooting else { return }
+        isBooting = true
+        let resolvedName = deviceName ?? Self.defaultDeviceName()
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let resolvedPaths = try paths ?? CacheSync.prepareDefaultPaths()
+                let platformHost = ApplePlatformHost(secretStore: secretStore)
+                let createdNode = SubverseNode(
+                    cachePath: resolvedPaths.cacheDir.path,
+                    schemasPath: resolvedPaths.schemasDir.path,
+                    dbPath: resolvedPaths.dbPath.path,
+                    deviceName: resolvedName,
+                    host: platformHost
+                )
+                platformHost.attach(node: createdNode)
+                platformHost.startMonitoring()
+                let initialNet = platformHost.networkState()
+
+                await MainActor.run {
+                    guard let self else { return }
+                    self.host = platformHost
+                    self.node = createdNode
+                    self.networkState = initialNet
+                    self.isReady = true
+                    self.isBooting = false
+                    self.bootError = nil
+
+                    self.refreshAll()
+                    self.startEventLoop(host: platformHost)
+                }
+            } catch {
+                let msg = error.localizedDescription
+                await MainActor.run {
+                    guard let self else { return }
+                    self.bootError = msg
+                    self.isReady = false
+                    self.isBooting = false
+                }
+            }
+        }
+    }
+
+    public func setAppForeground(_ foreground: Bool) {
+        guard let node else { return }
+        Task.detached(priority: .utility) {
+            node.setAppForeground(foreground: foreground)
+        }
+    }
+
+    public var visibleWeaves: [WeaveSummary] {
+        weaves.filter { showHiddenWeaves || !$0.isHidden }
+    }
+
+    public var selectedWeave: WeaveSummary? {
+        guard let id = selectedWeaveId else { return nil }
+        return weaves.first { $0.weaveId == id }
+    }
+
+    public func selectWeave(_ weaveId: String?) {
+        selectedWeaveId = weaveId
+        guard let node else { return }
+        Task.detached(priority: .userInitiated) {
+            node.setActiveForegroundWeave(weaveId: weaveId)
+            if let weaveId {
+                _ = node.selectWeaveAsOwner(weaveId: weaveId)
+            }
+        }
+        refreshActiveWeave()
+        refreshPersonas()
+    }
+
+    public func refreshAll() {
+        guard let node else { return }
+        let selectedId = self.selectedWeaveId
+        if let host {
+            self.networkState = host.networkState()
+        }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let publicId = node.publicIdentity()
+            let onboarding = node.onboardingStatus()
+            let mesh = node.peerMeshStatus()
+            let relays = node.savedRelays()
+            let personas = node.personas()
+            let activePersona = node.activePersona()
+            let linked = node.linkedIdentities()
+            let devices = node.knownDevices()
+            let delegation = node.deviceDelegationInfo()
+            let qr = node.qrIntroStatus()
+            let pair = node.devicePairStatus()
+            let pending = node.pendingIntroductions()
+            let contacts = node.trustedContacts()
+            let weaves = node.weaves()
+            let starters = node.starterWeaves()
+            let stack = node.stackStrip()
+
+            let resolvedSel: String?
+            if let sel = selectedId, weaves.contains(where: { $0.weaveId == sel }) {
+                resolvedSel = sel
+            } else {
+                resolvedSel = weaves.first?.weaveId
+            }
+
+            let scope = resolvedSel.map { node.weaveScopeView(weaveId: $0) }
+            let weavePersona = resolvedSel.flatMap { node.weavePersonaStatus(weaveId: $0) }
+            let peerRoot = resolvedSel.flatMap { wid in
+                weaves.first(where: { $0.weaveId == wid })?.peerRootAddress
+            }
+            let provenance = peerRoot.flatMap { $0.isEmpty ? nil : node.contactProvenance(peerAddress: $0) }
+
+            await MainActor.run {
+                guard let self else { return }
+                self.publicIdentity = publicId
+                self.onboardingStatus = onboarding
+                self.meshStatus = mesh
+                self.savedRelays = relays
+                self.personas = personas
+                self.activePersona = activePersona
+                self.linkedIdentities = linked
+                self.knownDevices = devices
+                self.delegationInfo = delegation
+                self.qrIntroStage = qr
+                self.devicePairStage = pair
+                self.pendingIntroductions = pending
+                self.trustedContacts = contacts
+                self.weaves = weaves
+                self.starterWeaves = starters
+                self.stackPills = stack
+                self.selectedWeaveId = resolvedSel
+                self.activeWeaveScope = scope
+                self.activeWeaveItems = scope?.items ?? []
+                self.activeWeavePersonaStatus = weavePersona
+                self.activeContactProvenance = provenance
+            }
+        }
+    }
+
+    public func refreshMesh() {
+        guard let node else { return }
+        if let host {
+            self.networkState = host.networkState()
+        }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let status = node.peerMeshStatus()
+            let relays = node.savedRelays()
+            await MainActor.run {
+                self?.meshStatus = status
+                self?.savedRelays = relays
+            }
+        }
+    }
+
+    public func refreshPersonas() {
+        guard let node else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let publicId = node.publicIdentity()
+            let personas = node.personas()
+            let activePersona = node.activePersona()
+            let linked = node.linkedIdentities()
+            let devices = node.knownDevices()
+            let delegation = node.deviceDelegationInfo()
+            let pending = node.pendingIntroductions()
+            let contacts = node.trustedContacts()
+            await MainActor.run {
+                guard let self else { return }
+                self.publicIdentity = publicId
+                self.personas = personas
+                self.activePersona = activePersona
+                self.linkedIdentities = linked
+                self.knownDevices = devices
+                self.delegationInfo = delegation
+                self.pendingIntroductions = pending
+                self.trustedContacts = contacts
+            }
+        }
+    }
+
+    public func refreshWeaves() {
+        guard let node else { return }
+        let selectedId = self.selectedWeaveId
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let weaves = node.weaves()
+            let starters = node.starterWeaves()
+            let pending = node.pendingIntroductions()
+            let contacts = node.trustedContacts()
+            let scope = selectedId.map { node.weaveScopeView(weaveId: $0) }
+            let weavePersona = selectedId.flatMap { node.weavePersonaStatus(weaveId: $0) }
+            let peerRoot = selectedId.flatMap { wid in
+                weaves.first(where: { $0.weaveId == wid })?.peerRootAddress
+            }
+            let provenance = peerRoot.flatMap { $0.isEmpty ? nil : node.contactProvenance(peerAddress: $0) }
+            await MainActor.run {
+                guard let self else { return }
+                self.weaves = weaves
+                self.starterWeaves = starters
+                self.pendingIntroductions = pending
+                self.trustedContacts = contacts
+                if self.selectedWeaveId == selectedId {
+                    self.activeWeaveScope = scope
+                    self.activeWeaveItems = scope?.items ?? []
+                    self.activeWeavePersonaStatus = weavePersona
+                    self.activeContactProvenance = provenance
+                }
+            }
+        }
+    }
+
+    public func refreshActiveWeave() {
+        guard let node, let wid = selectedWeaveId else {
+            self.activeWeaveItems = []
+            self.activeWeaveScope = nil
+            self.activeWeavePersonaStatus = nil
+            self.activeContactProvenance = nil
+            return
+        }
+        let peerRoot = weaves.first(where: { $0.weaveId == wid })?.peerRootAddress
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let scope = node.weaveScopeView(weaveId: wid)
+            let weavePersona = node.weavePersonaStatus(weaveId: wid)
+            let provenance = peerRoot.flatMap { $0.isEmpty ? nil : node.contactProvenance(peerAddress: $0) }
+            await MainActor.run {
+                guard let self, self.selectedWeaveId == wid else { return }
+                self.activeWeaveScope = scope
+                self.activeWeaveItems = scope.items
+                self.activeWeavePersonaStatus = weavePersona
+                self.activeContactProvenance = provenance
+            }
+        }
+    }
+
+    // MARK: - Weave Scope & Item Actions
+
+    public func setWeaveFocus(weaveId: String, focusId: String?) {
+        guard let node else { return }
+        node.setWeaveFocus(weaveId: weaveId, focusId: focusId)
+        refreshActiveWeave()
+    }
+
+    public func popWeaveFocus(weaveId: String) -> Bool {
+        guard let node else { return false }
+        let changed = node.popWeaveFocus(weaveId: weaveId)
+        if changed {
+            refreshActiveWeave()
+        }
+        return changed
+    }
+
+    public func setWeaveScopeMode(weaveId: String, mode: CollectionMode) {
+        guard let node else { return }
+        node.setWeaveScopeMode(weaveId: weaveId, mode: mode)
+        refreshActiveWeave()
+    }
+
+    public func tapItemHandle(_ handle: String) {
+        guard let node else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            node.tapItemHandle(handle: handle)
+            let pills = node.stackStrip()
+            await MainActor.run {
+                guard let self else { return }
+                self.stackPills = pills
+                self.refreshActiveWeave()
+                self.showToast("Pushed item to Stack")
+            }
+        }
+    }
+
+    public func payInvoice(weaveId: String, invoiceId: String) {
+        guard let node else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let ok = node.payInvoice(weaveId: weaveId, invoiceId: invoiceId)
+            await MainActor.run {
+                self?.refreshActiveWeave()
+                if ok {
+                    self?.showToast("Opened Lightning wallet")
+                } else {
+                    self?.bannerError = "Unable to launch Lightning payment URI"
+                }
+            }
+        }
+    }
+
+    public func ensureDocumentSynced(_ handleOrStreamId: String) async -> UiTree? {
+        guard let node else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            _ = node.ensureDocumentSynced(docHandleOrStreamId: handleOrStreamId)
+            return node.inspectItemByHandleOrId(handleOrId: handleOrStreamId)
+        }.value
+    }
+
+    // MARK: - QR Introductions & Multi-Device Pairing
+
+    public func refreshQrIntroStage() {
+        guard let node else { return }
+        self.qrIntroStage = node.qrIntroStatus()
+        if case .completed(_, let weaveId) = self.qrIntroStage {
+            refreshWeaves()
+            if !weaveId.isEmpty {
+                selectWeave(weaveId)
+            }
+        }
+    }
+
+    public func startQrIntro(choice: IntroIdentityChoice) async {
+        guard let node else { return }
+        let stage = await Task.detached(priority: .userInitiated) {
+            node.startQrIntroWithChoice(choice: choice)
+        }.value
+        self.qrIntroStage = stage
+    }
+
+    public func submitScannedQr(_ payload: String) async -> EvalOutcome? {
+        guard let node else { return nil }
+        let clean = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.submitScannedQr(qrPayload: clean)
+        }.value
+        self.qrIntroStage = node.qrIntroStatus()
+        if !outcome.ok {
+            bannerError = outcome.errorMessage ?? "Invalid QR payload"
+        }
+        return outcome
+    }
+
+    public func confirmQrIntro(sessionId: String, localName: String, introPolicy: IntroPolicy) async -> EvalOutcome? {
+        guard let node else { return nil }
+        isBusy = true
+        defer { isBusy = false }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.confirmQrIntroduction(sessionId: sessionId, localName: localName, introPolicy: introPolicy)
+        }.value
+        refreshAll()
+        if outcome.ok, case .completed(_, let weaveId) = self.qrIntroStage, !weaveId.isEmpty {
+            selectWeave(weaveId)
+            showToast("Connected with \(localName)")
+        }
+        return outcome
+    }
+
+    public func cancelQrIntro() {
+        guard let node else { return }
+        node.cancelQrIntroduction()
+        self.qrIntroStage = node.qrIntroStatus()
+    }
+
+    public func refreshDevicePairStage() {
+        guard let node else { return }
+        self.devicePairStage = node.devicePairStatus()
+        if case .completed = self.devicePairStage {
+            refreshAll()
+        }
+    }
+
+    public func startPairNewDevice() async {
+        guard let node else { return }
+        let stage = await Task.detached(priority: .userInitiated) {
+            node.startPairNewDevice()
+        }.value
+        self.devicePairStage = stage
+    }
+
+    public func submitScannedPairQr(_ payload: String) async -> EvalOutcome? {
+        guard let node else { return nil }
+        let clean = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.submitScannedPairQr(qrPayload: clean)
+        }.value
+        self.devicePairStage = node.devicePairStatus()
+        return outcome
+    }
+
+    public func confirmDevicePairing(sessionId: String) async -> EvalOutcome? {
+        guard let node else { return nil }
+        isBusy = true
+        defer { isBusy = false }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.confirmDevicePairing(sessionId: sessionId)
+        }.value
+        refreshAll()
+        if outcome.ok {
+            showToast("Device paired!")
+        }
+        return outcome
+    }
+
+    public func cancelDevicePairing() {
+        guard let node else { return }
+        node.cancelDevicePairing()
+        self.devicePairStage = node.devicePairStatus()
+    }
+
+    // MARK: - Brokered Introductions & Contact Trust
+
+    public func introduceContacts(partyAAddress: String, partyBAddress: String, note: String?) async -> EvalOutcome? {
+        guard let node else { return nil }
+        isBusy = true
+        defer { isBusy = false }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.introduceContacts(partyAAddress: partyAAddress, partyBAddress: partyBAddress, note: note)
+        }.value
+        refreshWeaves()
+        if outcome.ok {
+            showToast("Sent introduction")
+        }
+        return outcome
+    }
+
+    public func acceptIntroduction(inviteId: String, localName: String, introPolicy: IntroPolicy) async -> EvalOutcome? {
+        guard let node else { return nil }
+        isBusy = true
+        defer { isBusy = false }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.acceptIntroduction(inviteId: inviteId, localName: localName, introPolicy: introPolicy)
+        }.value
+        refreshAll()
+        if outcome.ok {
+            showToast("Accepted introduction")
+        }
+        return outcome
+    }
+
+    public func ignoreIntroduction(inviteId: String) async -> EvalOutcome? {
+        guard let node else { return nil }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.ignoreIntroduction(inviteId: inviteId)
+        }.value
+        refreshAll()
+        return outcome
+    }
+
+    public func updateContactTrust(peerAddress: String, localName: String, introPolicy: IntroPolicy) async {
+        guard let node else { return }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.updateContactTrust(peerAddress: peerAddress, localName: localName, introPolicy: introPolicy)
+        }.value
+        refreshWeaves()
+        if outcome.ok {
+            showToast("Updated contact")
+        } else {
+            bannerError = outcome.errorMessage ?? "Could not update contact"
+        }
+    }
+
+    public func startFreshAnonChat(existingPeerWeaveId: String) async {
+        guard let node else { return }
+        let res = await Task.detached(priority: .userInitiated) {
+            node.startFreshAnonChatWeave(existingPeerWeaveId: existingPeerWeaveId)
+        }.value
+        refreshAll()
+        if res.ok, let wid = res.weaveId {
+            selectWeave(wid)
+            showToast("Started fresh anonymous chat")
+        } else {
+            bannerError = res.errorMessage ?? "Could not start anonymous chat"
+        }
+    }
+
+    public func linkPersonaInWeave(weaveId: String, targetRootAddress: String) async {
+        guard let node else { return }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.linkPersonaInWeave(weaveId: weaveId, targetRootAddress: targetRootAddress)
+        }.value
+        refreshAll()
+        if outcome.ok {
+            showToast("Linked persona in conversation")
+        } else {
+            bannerError = outcome.errorMessage ?? "Could not link persona"
+        }
+    }
+
+    // MARK: - Onboarding Actions
+
+    public func recordEntropy(bytes: Data) {
+        guard let node else { return }
+        let nanos = UInt64(DispatchTime.now().uptimeNanoseconds)
+        let status = node.recordUserEntropy(eventBytes: bytes, timestampNanos: nanos)
+        self.onboardingStatus = status
+    }
+
+    public func generateOnboardingSeed() async -> EvalOutcome? {
+        guard let node else { return nil }
+        isBusy = true
+        defer { isBusy = false }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.generateOnboardingSeed()
+        }.value
+        refreshAll()
+        if !outcome.ok {
+            bannerError = outcome.errorMessage ?? "Failed to generate recovery seed"
+        }
+        return outcome
+    }
+
+    public func confirmSeedBackup(wordA: String, wordB: String) async -> EvalOutcome? {
+        guard let node else { return nil }
+        isBusy = true
+        defer { isBusy = false }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.confirmSeedBackup(wordA: wordA, wordB: wordB)
+        }.value
+        refreshAll()
+        return outcome
+    }
+
+    public func skipSeedBackupAcceptingRisk() async -> EvalOutcome? {
+        guard let node else { return nil }
+        isBusy = true
+        defer { isBusy = false }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.skipSeedBackupAcceptingRisk()
+        }.value
+        refreshAll()
+        return outcome
+    }
+
+    public func restoreFromMnemonic(phrase: String, passphrase: String) async -> EvalOutcome? {
+        guard let node else { return nil }
+        isBusy = true
+        defer { isBusy = false }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.restoreFromMnemonic(phrase: phrase, passphrase: passphrase)
+        }.value
+        refreshAll()
+        return outcome
+    }
+
+    public func suggestMnemonicWords(prefix: String, limit: UInt32 = 6) -> [String] {
+        guard let node else { return [] }
+        return node.suggestMnemonicWords(prefix: prefix, limit: limit)
+    }
+
+    public func parseVcardForProfile(_ vcfText: String) -> ParsedProfileDraft? {
+        node?.parseVcardForProfile(vcfText: vcfText)
+    }
+
+    public func completeProfileSetup(
+        displayName: String,
+        bio: String,
+        checkedFields: [ProfileFieldItem],
+        avatar: AvatarUpload?,
+        privateShippingAddress: String?
+    ) async -> EvalOutcome? {
+        guard let node else { return nil }
+        isBusy = true
+        defer { isBusy = false }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.completeProfileSetup(
+                displayName: displayName,
+                bio: bio,
+                checkedFields: checkedFields,
+                avatar: avatar,
+                privateShippingAddress: privateShippingAddress
+            )
+        }.value
+        refreshAll()
+        return outcome
+    }
+
+    // MARK: - Persona & Profile Actions
+
+    public func activePersonaProfileDraft() -> ParsedProfileDraft? {
+        node?.activePersonaProfileDraft()
+    }
+
+    public func switchActivePersona(rootOrLabel: String) async {
+        guard let node else { return }
+        let res = await Task.detached(priority: .userInitiated) {
+            node.switchActivePersona(rootOrLabel: rootOrLabel)
+        }.value
+        refreshAll()
+        if res.ok {
+            showToast("Switched persona to \(res.persona?.displayName ?? rootOrLabel)")
+        } else {
+            bannerError = res.errorMessage ?? "Could not switch persona"
+        }
+    }
+
+    public func createNamedPersona(
+        displayName: String,
+        avatarGlyph: String?,
+        patch: PersonaProfilePatch?
+    ) async -> EvalOutcome? {
+        guard let node else { return nil }
+        isBusy = true
+        defer { isBusy = false }
+        let res = await Task.detached(priority: .userInitiated) { () -> EvalOutcome in
+            let created = node.createNamedPersonaAction(displayName: displayName, avatarGlyph: avatarGlyph)
+            guard created.ok else {
+                return EvalOutcome(
+                    ok: false,
+                    errorMessage: created.errorMessage ?? "Failed creating persona",
+                    stackDepth: 0
+                )
+            }
+            if let patch {
+                return node.applyProfilePatch(patch: patch)
+            }
+            return EvalOutcome(ok: true, errorMessage: nil, stackDepth: 0)
+        }.value
+        refreshAll()
+        if res.ok {
+            showToast("Created persona \(displayName)")
+        }
+        return res
+    }
+
+    public func createAnonymousPersona(labelHint: String? = nil) async {
+        guard let node else { return }
+        let res = await Task.detached(priority: .userInitiated) {
+            node.createAnonymousPersonaAction(labelHint: labelHint)
+        }.value
+        refreshAll()
+        if res.ok {
+            showToast("Created anonymous persona")
+        } else {
+            bannerError = res.errorMessage ?? "Failed creating anonymous persona"
+        }
+    }
+
+    public func applyProfilePatch(_ patch: PersonaProfilePatch) async -> EvalOutcome? {
+        guard let node else { return nil }
+        isBusy = true
+        defer { isBusy = false }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.applyProfilePatch(patch: patch)
+        }.value
+        refreshAll()
+        if outcome.ok {
+            showToast("Profile updated")
+        }
+        return outcome
+    }
+
+    // MARK: - Weave Lifecycle Actions
+
+    public func enableBatteryWeave(_ batteryId: String) async {
+        guard let node else { return }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.enableBatteryWeave(batteryId: batteryId)
+        }.value
+        refreshWeaves()
+        if outcome.ok {
+            showToast("Enabled starter weave")
+        } else {
+            bannerError = outcome.errorMessage ?? "Could not enable starter weave"
+        }
+    }
+
+    public func setWeavePaused(_ weaveId: String, paused: Bool) async {
+        guard let node else { return }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            paused ? node.pauseWeave(weaveId: weaveId) : node.resumeWeave(weaveId: weaveId)
+        }.value
+        refreshWeaves()
+        if !outcome.ok {
+            bannerError = outcome.errorMessage ?? "Failed updating weave state"
+        }
+    }
+
+    public func setWeaveHidden(_ weaveId: String, hidden: Bool) async {
+        guard let node else { return }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.setWeaveHidden(weaveId: weaveId, hidden: hidden)
+        }.value
+        refreshWeaves()
+        if !outcome.ok {
+            bannerError = outcome.errorMessage ?? "Failed updating weave visibility"
+        }
+    }
+
+    public func deleteWeave(_ weaveId: String) async {
+        guard let node else { return }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.deleteWeave(weaveId: weaveId)
+        }.value
+        if selectedWeaveId == weaveId {
+            selectedWeaveId = "workspace"
+        }
+        refreshWeaves()
+        if outcome.ok {
+            showToast("Deleted weave")
+        } else {
+            bannerError = outcome.errorMessage ?? "Failed deleting weave"
+        }
+    }
+
+    public func inspectWeaveProgram(_ weaveId: String) -> String? {
+        node?.inspectWeaveProgram(weaveId: weaveId)
+    }
+
+    // MARK: - Network Relay Actions
+
+    public func connectRelay(_ multiaddr: String) async -> EvalOutcome? {
+        guard let node else { return nil }
+        let trimmed = multiaddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.connectRelay(multiaddr: trimmed)
+        }.value
+        refreshMesh()
+        if outcome.ok {
+            showToast("Connected relay")
+        } else {
+            bannerError = outcome.errorMessage ?? "Failed connecting relay"
+        }
+        return outcome
+    }
+
+    public func removeSavedRelay(_ multiaddr: String) async {
+        guard let node else { return }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.removeSavedRelay(multiaddr: multiaddr)
+        }.value
+        refreshMesh()
+        if !outcome.ok {
+            bannerError = outcome.errorMessage ?? "Failed removing relay"
+        }
+    }
+
+    // MARK: - Weave Messaging & REPL Actions
+
+    public func sendTextToSelectedWeave(_ text: String) {
+        guard let node, let wid = selectedWeaveId else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            node.sendToWeave(weaveId: wid, text: trimmed)
+            await MainActor.run {
+                self?.refreshActiveWeave()
+                self?.refreshWeaves()
+            }
+        }
+    }
+
+    public func evalSmokeKcats(_ code: String, weaveId: String? = nil) {
+        guard let node else { return }
+        let wid = weaveId ?? selectedWeaveId ?? "workspace"
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let outcome = node.evalKcats(weaveId: wid, code: code)
+            let pills = node.stackStrip()
+            await MainActor.run {
+                guard let self else { return }
+                self.stackPills = pills
+                self.refreshWeaves()
+                if outcome.ok {
+                    let top = pills.first?.summary ?? "(empty stack)"
+                    self.lastEvalOutput = "OK (depth \(outcome.stackDepth)) · ToS: \(top)"
+                } else {
+                    self.lastEvalOutput = "Error: \(outcome.errorMessage ?? "unknown")"
+                    self.bannerError = outcome.errorMessage
+                }
+            }
+        }
+    }
+
+    public func showToast(_ message: String) {
+        bannerToast = message
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            if self?.bannerToast == message {
+                self?.bannerToast = nil
+            }
+        }
+    }
+
+    // MARK: - Event Loop (Coalesced)
+
+    private func startEventLoop(host: ApplePlatformHost) {
+        eventLoopTask?.cancel()
+        eventLoopTask = Task { [weak self] in
+            for await event in host.events {
+                guard !Task.isCancelled, let self else { break }
+                switch event {
+                case .stackChanged:
+                    if let node = self.node {
+                        Task.detached(priority: .userInitiated) { [weak self] in
+                            let pills = node.stackStrip()
+                            await MainActor.run { self?.stackPills = pills }
+                        }
+                    }
+                case .weaveUpdated(let weaveId):
+                    self.scheduleCoalescedWeaveRefresh(changedWeaveId: weaveId)
+                case .networkChanged(let state):
+                    self.networkState = state
+                    self.refreshMesh()
+                case .peersChanged:
+                    self.refreshMesh()
+                case .onboardingChanged:
+                    self.refreshAll()
+                case .qrIntroChanged:
+                    self.refreshQrIntroStage()
+                case .devicePairChanged:
+                    self.refreshDevicePairStage()
+                case .notify:
+                    break
+                }
+            }
+        }
+    }
+
+    private func scheduleCoalescedWeaveRefresh(changedWeaveId: String) {
+        pendingRefreshTask?.cancel()
+        pendingRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled, let self, let node = self.node else { return }
+            let selectedId = self.selectedWeaveId
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let weaves = node.weaves()
+                let pending = node.pendingIntroductions()
+                let scope = (selectedId == changedWeaveId) ? selectedId.map { node.weaveScopeView(weaveId: $0) } : nil
+                await MainActor.run {
+                    guard let self else { return }
+                    self.weaves = weaves
+                    self.pendingIntroductions = pending
+                    if let scope, self.selectedWeaveId == changedWeaveId {
+                        self.activeWeaveScope = scope
+                        self.activeWeaveItems = scope.items
+                    }
+                }
+            }
+        }
+    }
+
+    private static func defaultDeviceName() -> String {
+        #if os(iOS)
+        return UIDevice.current.name
+        #elseif os(macOS)
+        return Host.current().localizedName ?? "Mac"
+        #else
+        return "Apple Device"
+        #endif
+    }
+}

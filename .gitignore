@@ -20,3 +20,12 @@
 /ios/Subverse.xcodeproj/
 /ios/build/
 /tools/uniffi_bindgen/target/
+/apple/Frameworks/
+/apple/Resources/cache/
+/apple/Resources/cache_stamp.txt
+/apple/Resources/schemas/
+/apple/Subverse.xcodeproj/
+/apple/Info.plist
+/apple/ShareInfo.plist
+/apple/SubverseKit/.build/
+/apple/SubverseKit/.swiftpm/

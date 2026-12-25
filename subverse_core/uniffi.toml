@@ -3,6 +3,6 @@ package_name = "org.skyrod.subverse.ffi"
 cdylib_name = "subverse_core"
 
 [bindings.swift]
-module_name = "SubverseCore"
-ffi_module_name = "subverse_coreFFI"
-ffi_module_filename = "subverse_coreFFI"
+module_name = "SubverseCoreFFI"
+ffi_module_name = "SubverseCoreFFIInternal"
+cdylib_name = "subverse_core"

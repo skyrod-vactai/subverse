@@ -9,12 +9,13 @@
 | `subverse_core/` | Shared Rust core library (kcats VM, crypto/identities, P2P streams, weaves, UI model, UniFFI boundary) |
 | `desktop/` | Native desktop GUI built with `iced` (links `subverse_core` directly) |
 | `android/` | Android Jetpack Compose app (talks to `subverse_core` via UniFFI Kotlin bindings) |
-| `ios/` | iOS/iPadOS SwiftUI app + Share Extension (XcodeGen `project.yml`, talks to `subverse_core` via UniFFI Swift bindings) |
+| `apple/` | Universal Apple SwiftUI client (iOS 18+ / iPadOS 18+ / macOS 15+, talks to `subverse_core` via UniFFI Swift XCFramework; see `apple.org`) |
+| `ios/` | Earlier iOS-only SwiftUI bootstrap + `IosPimBridge.swift` reference (superseded by universal `apple/`) |
 | `headless/` | CLI/headless node binary for automation, relays, and scripted peers |
 | `assistant/` | Native Rust LocalAI research & Graph DB assistant (`subverse-assistant`) with DB-persisted resumable `StateGraph` |
 | `bridges/antigravity/` | Bidirectional Antigravity SDK <-> Subverse headless P2P bridge & counterparty `agy_module.kcats` |
 | `connectors/` | External knowledge connectors (`wikipedia.rs`, `wikidata.rs`, `gutenberg.rs`, `connectors.kcats`) |
-| `scripts/` | Dev/build helpers (`run_desktop.sh` defaulting to `--release`, `run_relay_hub.sh`, `sync_android.sh`, `sync_ios.sh`, `publish_tutorial.kcats`) |
+| `scripts/` | Dev/build helpers (`run_desktop.sh` defaulting to `--release`, `run_relay_hub.sh`, `sync_android.sh`, `sync_apple.sh`, `publish_tutorial.kcats`) |
 | `.cargo/config.toml` | Shared Rust build config (`sccache` wrapper + bundled `lld` linker) |
 
 ---
@@ -101,24 +102,24 @@ Root package: `android/app/src/main/java/org/skyrod/subverse/`
 
 ---
 
-## `ios/` Key Files (Bootstrap)
+## `apple/` Key Files
+
+Parity spec & milestone plan: `apple.org`. Rebuild XCFramework & Swift bindings via `scripts/sync_apple.sh`.
 
 | File | Responsibility |
 |---|---|
-| `project.yml` | XcodeGen specification for `Subverse` app (`org.skyrod.subverse`) and `SubverseShareExtension` (`group.org.skyrod.subverse`) |
-| `Subverse/FFI/SubverseCore.swift` | **Generated** UniFFI Swift bindings (regenerate via `scripts/sync_ios.sh`, never hand-edit) |
-| `Subverse/SubverseApp.swift` | SwiftUI `@main` entry point, `BGTaskScheduler` registration, and `scenePhase` lifecycle hooks |
-| `Subverse/SubverseRuntime.swift` | `@MainActor` lifecycle coordinator (`SubverseNode`, background flush, `BGAppRefreshTask`, App Group share inbox drainer) |
-| `Subverse/IosPlatformHost.swift` | iOS `PlatformHost` (`NWPathMonitor`, `UIDevice` power/Low Power Mode, Keychain `AfterFirstUnlockThisDeviceOnly`, `SecRandomCopyBytes`, PIM bridge) |
-| `Subverse/Pim/IosPimBridge.swift` | Lazy `CNContactStore` / `EKEventStore` permission bridge, change observers, & modal `CNContactViewController` / `EKEventEditViewController` sheets |
-| `Subverse/Cache.swift` | Content-stamped unpacking of bundled `kcats` stdlib `cache/` and `schemas/` into App Group / Application Support (`isExcludedFromBackup`) |
-| `Subverse/SubverseNotifications.swift` | `UNUserNotificationCenter` delivery, weave thread grouping, and tap-to-open-weave routing |
-| `Subverse/Audio/IosAudioController.swift` | `IosVoiceRecorder` (16 kHz mono `Int16` PCM via `AVAudioEngine`) & `IosVoicePlayer` (in-memory FLAC via `AVAudioPlayer` with `1×/1.5×/2×` rate) |
-| `Subverse/UI/RootWorkbenchView.swift` | Adaptive iPhone/iPad `NavigationSplitView` bootstrap workbench (mesh status, weaves list, stack strip, `kcats` REPL/send bar) |
-| `SubverseShareExtension/ShareViewController.swift` | System Share Sheet extension staging text, URLs, `.vcf` vCards, images, and files into `shared_inbox/` |
+| `project.yml` | XcodeGen manifest for universal `Subverse` app (iOS/iPadOS/macOS) + zero-Rust `ShareExtension` target |
+| `SubverseKit/Package.swift` | Shared Swift Package (`SubverseCoreFFI` binary XCFramework wrapper + `SubverseKit` + `SubverseKitTests`) |
+| `SubverseKit/Sources/SubverseCoreFFI/SubverseCoreFFI.swift` | **Generated** UniFFI Swift bindings (regenerate via `scripts/sync_apple.sh`, never hand-edit) |
+| `SubverseKit/Sources/SubverseKit/Runtime/ApplePlatformHost.swift` | Apple `PlatformHost` (`NWPathMonitor`, battery/IOKit power, device-local Keychain `ThisDeviceOnly`, `lightning:` URI, PIM stubs) |
+| `SubverseKit/Sources/SubverseKit/Runtime/SubverseRuntime.swift` | `@MainActor @Observable` lifecycle wrapper around `SubverseNode` + coalesced event loop & async actions |
+| `SubverseKit/Sources/SubverseKit/Runtime/CacheSync.swift` / `FFISendable.swift` | Bundle → Application Support stdlib/schema sync & Swift 6 `Sendable` conformances for UniFFI value types |
+| `SubverseKit/Sources/SubverseKit/App/` | `SubverseAppRoot.swift` (adaptive `NavigationSplitView` / `NavigationStack`), `WeavesSidebarView.swift` (+ Starter Weaves), `WeaveDetailView.swift` (chat timeline, contact provenance header, scope breadcrumbs, composer), `NetworkStatusView.swift` |
+| `SubverseKit/Sources/SubverseKit/Onboarding/` | `OnboardingFlowView.swift`, `PersonaSheetView.swift`, `QrCodeSupport.swift` (`CIQRCodeGenerator` + iOS `AVCaptureSession` QR scanner), `QrAndPairingSheets.swift` (QR Intro, Link New Device, Brokered Intros) |
+| `SubverseKit/Sources/SubverseKit/UiTree/` | `UiNodeView.swift` (all 24 `UiKind` variants incl. `Markdown` + Document Reader + Image Lightbox), `CollectionViews.swift` (`List \| Grid \| Table`), `VisualHashView.swift` (`Canvas` portrait + Peek ID) |
+| `App/SubverseApp.swift` / `ShareExtension/ShareViewController.swift` | Universal SwiftUI `@main` entry point & zero-Rust iOS Share Extension shell |
 
 ---
-
 ## `bridges/antigravity/` Module Map
 
 | File | Responsibility |
@@ -176,4 +177,5 @@ export RUSTUP_HOME="/home/v/.rustup" CARGO_HOME="/home/v/.cargo" PATH="/home/v/.
 - **Tight edit loop** (fast, no linking): `timeout 120s cargo check --tests` inside `subverse_core/` or `desktop/`.
 - **Targeted tests**: `timeout 120s cargo test --lib <filter> -- --test-threads=4` inside `subverse_core/`; `timeout 120s cargo test` inside `desktop/`.
 - **Android unit tests / compile**: `cd android && timeout 180s ./gradlew :app:testDebugUnitTest`.
+- **Apple XCFramework & Swift smoke tests**: `./scripts/sync_apple.sh --debug && cd apple/SubverseKit && SUBVERSE_NO_DEFAULT_RELAY=1 swift test`.
 - **Shared build cache**: `.cargo/config.toml` enables `sccache` (`/home/v/.cargo/bin/sccache`) so new `git worktree`s reuse compiled dependencies automatically.

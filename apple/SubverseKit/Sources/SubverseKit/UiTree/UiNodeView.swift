@@ -1,0 +1,1252 @@
+import SwiftUI
+@preconcurrency import SubverseCoreFFI
+
+/// Callbacks passed down a `UiTree` so any leaf or card can interact with `SubverseRuntime`.
+public struct UiRenderCallbacks: Sendable {
+    public var onPushHandle: @MainActor @Sendable (String) -> Void
+    public var onFocusScope: @MainActor @Sendable (String) -> Void
+    public var onRunProgram: @MainActor @Sendable (String) -> Void
+    public var onDrillKcats: @MainActor @Sendable (String) -> Void
+    public var onPayInvoice: @MainActor @Sendable (String) -> Void
+    public var onAcceptIntro: @MainActor @Sendable (String, String) -> Void
+    public var onIgnoreIntro: @MainActor @Sendable (String) -> Void
+    public var onOpenWeave: @MainActor @Sendable (String) -> Void
+    public var onOpenDocument: @MainActor @Sendable (String, String?) -> Void
+    public var onOpenImageLightbox: @MainActor @Sendable (String, Data) -> Void
+    public var onCopyText: @MainActor @Sendable (String, String) -> Void
+
+    public init(
+        onPushHandle: @escaping @MainActor @Sendable (String) -> Void = { _ in },
+        onFocusScope: @escaping @MainActor @Sendable (String) -> Void = { _ in },
+        onRunProgram: @escaping @MainActor @Sendable (String) -> Void = { _ in },
+        onDrillKcats: @escaping @MainActor @Sendable (String) -> Void = { _ in },
+        onPayInvoice: @escaping @MainActor @Sendable (String) -> Void = { _ in },
+        onAcceptIntro: @escaping @MainActor @Sendable (String, String) -> Void = { _, _ in },
+        onIgnoreIntro: @escaping @MainActor @Sendable (String) -> Void = { _ in },
+        onOpenWeave: @escaping @MainActor @Sendable (String) -> Void = { _ in },
+        onOpenDocument: @escaping @MainActor @Sendable (String, String?) -> Void = { _, _ in },
+        onOpenImageLightbox: @escaping @MainActor @Sendable (String, Data) -> Void = { _, _ in },
+        onCopyText: @escaping @MainActor @Sendable (String, String) -> Void = { _, _ in }
+    ) {
+        self.onPushHandle = onPushHandle
+        self.onFocusScope = onFocusScope
+        self.onRunProgram = onRunProgram
+        self.onDrillKcats = onDrillKcats
+        self.onPayInvoice = onPayInvoice
+        self.onAcceptIntro = onAcceptIntro
+        self.onIgnoreIntro = onIgnoreIntro
+        self.onOpenWeave = onOpenWeave
+        self.onOpenDocument = onOpenDocument
+        self.onOpenImageLightbox = onOpenImageLightbox
+        self.onCopyText = onCopyText
+    }
+}
+
+/// Entry point for rendering an arena-backed `subverse_core::UiTree`.
+public struct UiTreeView: View {
+    public let tree: UiTree
+    public let inStackContext: Bool
+    public let callbacks: UiRenderCallbacks
+
+    public init(tree: UiTree, inStackContext: Bool = false, callbacks: UiRenderCallbacks = .init()) {
+        self.tree = tree
+        self.inStackContext = inStackContext
+        self.callbacks = callbacks
+    }
+
+    public var body: some View {
+        let map = Dictionary(uniqueKeysWithValues: tree.nodes.map { ($0.id, $0) })
+        if let rootNode = map[tree.root] ?? tree.nodes.first {
+            UiNodeView(
+                node: rootNode,
+                nodeMap: map,
+                inStackContext: inStackContext,
+                callbacks: callbacks,
+                depth: 0
+            )
+        }
+    }
+}
+
+/// Recursive SwiftUI renderer covering all 24 `UiKind` variants from `subverse_core/src/ui_model.rs`.
+public struct UiNodeView: View {
+    public let node: UiNode
+    public let nodeMap: [UInt32: UiNode]
+    public let inStackContext: Bool
+    public let callbacks: UiRenderCallbacks
+    public let depth: Int
+
+    public init(
+        node: UiNode,
+        nodeMap: [UInt32: UiNode],
+        inStackContext: Bool = false,
+        callbacks: UiRenderCallbacks = .init(),
+        depth: Int = 0
+    ) {
+        self.node = node
+        self.nodeMap = nodeMap
+        self.inStackContext = inStackContext
+        self.callbacks = callbacks
+        self.depth = depth
+    }
+
+    public var body: some View {
+        if depth > 14 {
+            Text("…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                if let ref = node.respondsTo {
+                    respondsToChip(ref)
+                }
+
+                kindBody
+
+                if let rollup = node.scopeRollup {
+                    scopeRollupBanner(rollup)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var kindBody: some View {
+        switch node.kind {
+        case .text(let value, let monospace):
+            HStack(alignment: .top, spacing: 6) {
+                Text(value)
+                    .font(monospace ? .callout.monospaced() : .body)
+                    .textSelection(.enabled)
+                if depth == 0, let handle = node.itemHandle {
+                    Spacer(minLength: 4)
+                    plusStackButton(handle: handle)
+                }
+            }
+
+        case .markdown(let blocks, let rawMarkdown):
+            HStack(alignment: .top, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
+                    if blocks.isEmpty && !rawMarkdown.isEmpty {
+                        Text(rawMarkdown)
+                            .font(.body)
+                            .textSelection(.enabled)
+                    } else {
+                        ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                            MarkdownBlockView(
+                                block: block,
+                                nodeMap: nodeMap,
+                                depth: depth,
+                                callbacks: callbacks,
+                                onCopyUrl: { callbacks.onCopyText("URL", $0) }
+                            )
+                        }
+                    }
+                }
+                if depth == 0, let handle = node.itemHandle {
+                    Spacer(minLength: 4)
+                    plusStackButton(handle: handle)
+                }
+            }
+
+        case .number(let value):
+            HStack(spacing: 6) {
+                Text(value)
+                    .font(.body.monospacedDigit().weight(.medium))
+                    .textSelection(.enabled)
+                if depth == 0, let handle = node.itemHandle {
+                    Spacer(minLength: 4)
+                    plusStackButton(handle: handle)
+                }
+            }
+
+        case .bool(let value):
+            HStack(spacing: 6) {
+                Label(value ? "true" : "false", systemImage: value ? "checkmark.circle.fill" : "circle")
+                    .font(.callout.monospaced())
+                    .foregroundStyle(value ? .green : .secondary)
+                if depth == 0, let handle = node.itemHandle {
+                    Spacer(minLength: 4)
+                    plusStackButton(handle: handle)
+                }
+            }
+
+        case .money(let amountDisplay, let currency, let sats):
+            HStack(spacing: 6) {
+                Text(amountDisplay)
+                    .font(.headline.monospacedDigit())
+                if !currency.isEmpty && !amountDisplay.contains(currency) {
+                    Text(currency)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                if let sats {
+                    Text("(\(sats) sats)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .textSelection(.enabled)
+
+        case .timestamp(_, let display):
+            Text(display)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+
+        case .image(_, let alt, let sizeBytes, let author, let reshareAllowed, let previewBytes):
+            imageCard(alt: alt, sizeBytes: sizeBytes, author: author, reshareAllowed: reshareAllowed, previewBytes: previewBytes)
+
+        case .audio(_, _, let title, let durationMs, let waveform, _, let author, _, let blobReady):
+            audioPreviewCard(title: title, durationMs: durationMs, waveform: waveform, author: author, blobReady: blobReady)
+
+        case .video(_, let title, let durationSecs):
+            HStack(spacing: 8) {
+                Image(systemName: "film")
+                    .foregroundStyle(.tint)
+                let dur = durationSecs.map { String(format: " · %02d:%02d", $0 / 60, $0 % 60) } ?? ""
+                Text("\(title.isEmpty ? "Video" : title)\(dur)")
+                    .font(.callout)
+                    .textSelection(.enabled)
+                Spacer(minLength: 4)
+                if let handle = node.itemHandle {
+                    plusStackButton(handle: handle)
+                }
+            }
+            .padding(10)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+
+        case .fileAttachment(_, let filename, let mimeType, _, let byteSize, _, _, _, let blobReady, _, let openBlocked):
+            fileAttachmentCard(filename: filename, mimeType: mimeType, byteSize: byteSize, blobReady: blobReady, openBlocked: openBlocked)
+
+        case .location(_, _, let address):
+            HStack(spacing: 8) {
+                Image(systemName: "mappin.and.ellipse")
+                    .foregroundStyle(.tint)
+                Text(address)
+                    .font(.callout)
+                    .textSelection(.enabled)
+                Spacer(minLength: 4)
+                if let handle = node.itemHandle {
+                    plusStackButton(handle: handle)
+                }
+            }
+            .padding(10)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+
+        case .document(let docId, _, let title, let summary, _, let authorName, _, let publishedAtDisplay, let readingTimeMins, let heroMediaNode, _, _, _, _):
+            documentCard(
+                docId: docId,
+                title: title,
+                summary: summary,
+                authorName: authorName,
+                publishedAtDisplay: publishedAtDisplay,
+                readingTimeMins: readingTimeMins,
+                heroMediaNode: heroMediaNode
+            )
+
+        case .invoice(let invoiceId, _, let fiatDisplay, let sats, let memo, let shippingAddress, let paid):
+            invoiceCard(invoiceId: invoiceId, fiatDisplay: fiatDisplay, sats: sats, memo: memo, shippingAddress: shippingAddress, paid: paid)
+
+        case .introInvite(let inviteId, _, let introducerName, let subjectAddress, let subjectDisplayName, let note, let isOwn, let subjectWeaveId, let status):
+            introInviteCard(
+                inviteId: inviteId,
+                introducerName: introducerName,
+                subjectAddress: subjectAddress,
+                subjectDisplayName: subjectDisplayName,
+                note: note,
+                isOwn: isOwn,
+                subjectWeaveId: subjectWeaveId,
+                status: status
+            )
+
+        case .streamView(_, let title, let totalBytes, let substreams, let truncatedCount):
+            streamCard(title: title, totalBytes: totalBytes, substreams: substreams, truncatedCount: truncatedCount)
+
+        case .pipeView(let label, let direction, let hint):
+            HStack(spacing: 8) {
+                Image(systemName: direction.lowercased().contains("in") ? "tray.and.arrow.down" : "tray.and.arrow.up")
+                    .foregroundStyle(.tint)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(label)
+                        .font(.callout.weight(.medium))
+                    if !hint.isEmpty {
+                        Text(hint)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 4)
+                if let handle = node.itemHandle {
+                    plusStackButton(handle: handle)
+                }
+            }
+            .padding(10)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+
+        case .program(let code):
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label("kcats Program", systemImage: "terminal")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        callbacks.onRunProgram(code)
+                    } label: {
+                        Label("Run", systemImage: "play.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    if let handle = node.itemHandle {
+                        plusStackButton(handle: handle)
+                    }
+                }
+                Text(code)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(.background.opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
+            }
+            .padding(10)
+            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+
+        case .message(let authorId, let authorName, let isOwn, _, let sentAtDisplay, let contentNode):
+            messageBubble(
+                authorId: authorId,
+                authorName: authorName,
+                isOwn: isOwn,
+                sentAtDisplay: sentAtDisplay,
+                contentNode: contentNode
+            )
+
+        case .associationCard(let typeLabel, let title, let metricNode, let mediaNode, let description, let fields):
+            associationCard(
+                typeLabel: typeLabel,
+                title: title,
+                metricNode: metricNode,
+                mediaNode: mediaNode,
+                description: description,
+                fields: fields
+            )
+
+        case .collectionView(let defaultMode, let supportsTable, let tableColumns, let items, let isSet, let truncatedCount):
+            CollectionUiView(
+                defaultMode: defaultMode,
+                supportsTable: supportsTable,
+                tableColumns: tableColumns,
+                itemIds: items,
+                isSet: isSet,
+                truncatedCount: truncatedCount,
+                nodeMap: nodeMap,
+                inStackContext: inStackContext,
+                callbacks: callbacks,
+                depth: depth + 1
+            )
+
+        case .drilldownRef(let typeName, let typeHue, let summary, let drillKcats):
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(Color(hue: Double(typeHue) / 360.0, saturation: 0.65, brightness: 0.72))
+                    .frame(width: 9, height: 9)
+                Text("\(typeName): \(summary)")
+                    .font(.caption.monospaced())
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+                Spacer(minLength: 4)
+                if let drill = drillKcats, !drill.isEmpty {
+                    Button {
+                        callbacks.onDrillKcats(drill)
+                    } label: {
+                        Image(systemName: "arrow.up.right.square")
+                    }
+                    .buttonStyle(.borderless)
+                }
+                if let handle = node.itemHandle {
+                    plusStackButton(handle: handle)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+
+        case .keyValueCard(let typeLabel, let typeHue, let subtitle, let isError, let rows, let truncatedCount):
+            keyValueCard(
+                typeLabel: typeLabel,
+                typeHue: typeHue,
+                subtitle: subtitle,
+                isError: isError,
+                rows: rows,
+                truncatedCount: truncatedCount
+            )
+
+        case .bytesView(let byteLen, let preview):
+            HStack(spacing: 8) {
+                Image(systemName: "shippingbox")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ByteCountFormatter.string(fromByteCount: Int64(byteLen), countStyle: .file))
+                        .font(.caption.weight(.semibold))
+                    if !preview.isEmpty {
+                        Text(preview)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .textSelection(.enabled)
+                    }
+                }
+                Spacer(minLength: 4)
+                if let handle = node.itemHandle {
+                    plusStackButton(handle: handle)
+                }
+            }
+            .padding(10)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+
+        case .progressBar(let label, let value, let detail, let tone):
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(label)
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    if !detail.isEmpty {
+                        Text(detail)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                ProgressView(value: min(max(value, 0.0), 1.0))
+                    .tint(toneColor(tone))
+            }
+            .padding(10)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    // MARK: - Message Bubble
+
+    private func messageBubble(
+        authorId: String,
+        authorName: String,
+        isOwn: Bool,
+        sentAtDisplay: String,
+        contentNode: UInt32
+    ) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            if isOwn {
+                Spacer(minLength: 36)
+            } else if !authorId.isEmpty {
+                VisualHashAvatar(rootId: authorId, size: 30)
+                    .padding(.top, 2)
+            }
+
+            VStack(alignment: isOwn ? .trailing : .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    if !isOwn && !authorName.isEmpty {
+                        Text(authorName)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    if !sentAtDisplay.isEmpty {
+                        Text(sentAtDisplay)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    if let handle = node.itemHandle {
+                        plusStackButton(handle: handle)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    if let child = nodeMap[contentNode] {
+                        UiNodeView(
+                            node: child,
+                            nodeMap: nodeMap,
+                            inStackContext: inStackContext,
+                            callbacks: callbacks,
+                            depth: depth + 1
+                        )
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(
+                    isOwn ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+
+                if node.responseCount > 0 || node.citedByCount > 0 {
+                    HStack(spacing: 10) {
+                        if node.responseCount > 0 {
+                            Label("\(node.responseCount)", systemImage: "bubble.right")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        if node.citedByCount > 0 {
+                            Label("\(node.citedByCount)", systemImage: "link")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
+            if !isOwn {
+                Spacer(minLength: 36)
+            }
+        }
+    }
+
+    // MARK: - Cards
+
+    private func imageCard(
+        alt: String,
+        sizeBytes: UInt64?,
+        author: String?,
+        reshareAllowed: Bool,
+        previewBytes: Data?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let bytes = previewBytes, let img = AvatarImageHelper.swiftUIImage(from: bytes) {
+                Button {
+                    callbacks.onOpenImageLightbox(alt.isEmpty ? "Image" : alt, bytes)
+                } label: {
+                    img
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: 360, maxHeight: 280)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+                .buttonStyle(.plain)
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: "photo")
+                        .foregroundStyle(.secondary)
+                    Text(alt.isEmpty ? "Image (syncing…)" : alt)
+                        .font(.callout)
+                }
+                .padding(10)
+                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+            }
+            HStack(spacing: 8) {
+                if !alt.isEmpty {
+                    Text(alt)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                if let sizeBytes {
+                    Text(ByteCountFormatter.string(fromByteCount: Int64(sizeBytes), countStyle: .file))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                if let author, !author.isEmpty {
+                    Text("by \(author)")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                if !reshareAllowed {
+                    Image(systemName: "lock.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                if let handle = node.itemHandle {
+                    plusStackButton(handle: handle)
+                }
+            }
+        }
+    }
+
+    private func audioPreviewCard(
+        title: String,
+        durationMs: UInt64,
+        waveform: Data,
+        author: String?,
+        blobReady: Bool
+    ) -> some View {
+        let secs = Int(durationMs / 1000)
+        let durText = String(format: "%d:%02d", secs / 60, secs % 60)
+        let bars = Array(waveform.prefix(36))
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "waveform")
+                    .foregroundStyle(.tint)
+                Text(title.isEmpty ? "Voice Note" : title)
+                    .font(.callout.weight(.medium))
+                Spacer()
+                Text(durText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                if let handle = node.itemHandle {
+                    plusStackButton(handle: handle)
+                }
+            }
+            if !bars.isEmpty {
+                HStack(alignment: .center, spacing: 2) {
+                    ForEach(Array(bars.enumerated()), id: \.offset) { _, level in
+                        Capsule()
+                            .fill(Color.accentColor.opacity(0.75))
+                            .frame(width: 3, height: max(4, CGFloat(level) / 255.0 * 24))
+                    }
+                }
+                .frame(height: 26)
+            }
+            if let author, !author.isEmpty {
+                Text(blobReady ? "by \(author)" : "by \(author) · syncing audio…")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func fileAttachmentCard(
+        filename: String,
+        mimeType: String,
+        byteSize: UInt64,
+        blobReady: Bool,
+        openBlocked: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "doc.fill")
+                    .foregroundStyle(.tint)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(filename)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                        .textSelection(.enabled)
+                    Text("\(mimeType) · \(ByteCountFormatter.string(fromByteCount: Int64(byteSize), countStyle: .file))\(blobReady ? "" : " · remote")")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                if let handle = node.itemHandle {
+                    plusStackButton(handle: handle)
+                }
+            }
+            if !inStackContext {
+                Text("Push to Stack (+) to open or save")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if openBlocked {
+                Label("Save only (executable file blocked from direct open)", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func documentCard(
+        docId: String,
+        title: String,
+        summary: String,
+        authorName: String,
+        publishedAtDisplay: String,
+        readingTimeMins: UInt32,
+        heroMediaNode: UInt32?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let heroId = heroMediaNode, let hero = nodeMap[heroId] {
+                UiNodeView(node: hero, nodeMap: nodeMap, inStackContext: inStackContext, callbacks: callbacks, depth: depth + 1)
+            }
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title.isEmpty ? "Untitled Document" : title)
+                        .font(.headline)
+                        .textSelection(.enabled)
+                    if !summary.isEmpty {
+                        Text(summary)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(3)
+                            .textSelection(.enabled)
+                    }
+                    HStack(spacing: 8) {
+                        if !authorName.isEmpty { Text(authorName) }
+                        if !publishedAtDisplay.isEmpty { Text("· \(publishedAtDisplay)") }
+                        if readingTimeMins > 0 { Text("· \(readingTimeMins) min read") }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                }
+                Spacer(minLength: 4)
+                if let handle = node.itemHandle {
+                    plusStackButton(handle: handle)
+                }
+            }
+            Button {
+                callbacks.onOpenDocument(docId, node.itemHandle)
+            } label: {
+                Label("Read Document", systemImage: "book.pages")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func invoiceCard(
+        invoiceId: String,
+        fiatDisplay: String,
+        sats: UInt64,
+        memo: String,
+        shippingAddress: String?,
+        paid: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Lightning Invoice", systemImage: "bolt.fill")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(paid ? "Paid" : "Unpaid")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(paid ? .green : .orange)
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(fiatDisplay)
+                    .font(.title3.bold().monospacedDigit())
+                Text("\(sats) sats")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            if !memo.isEmpty {
+                Text(memo)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            if let ship = shippingAddress, !ship.isEmpty {
+                Text("Ship to: \(ship)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if !paid {
+                Button {
+                    callbacks.onPayInvoice(invoiceId)
+                } label: {
+                    Label("Pay with Lightning Wallet", systemImage: "bolt.circle.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(paid ? Color.secondary.opacity(0.25) : Color.accentColor.opacity(0.6), lineWidth: 1)
+        )
+    }
+
+    private func introInviteCard(
+        inviteId: String,
+        introducerName: String,
+        subjectAddress: String,
+        subjectDisplayName: String,
+        note: String?,
+        isOwn: Bool,
+        subjectWeaveId: String?,
+        status: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                if !subjectAddress.isEmpty {
+                    VisualHashAvatar(rootId: subjectAddress, size: 36)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isOwn ? "Introduction Sent" : "\(introducerName) introduced \(subjectDisplayName)")
+                        .font(.subheadline.weight(.semibold))
+                    Text(subjectDisplayName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(status.capitalized)
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(.quaternary, in: Capsule())
+            }
+            if let note, !note.isEmpty {
+                Text("“\(note)”")
+                    .font(.footnote)
+                    .italic()
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            if let wid = subjectWeaveId, !wid.isEmpty {
+                Button {
+                    callbacks.onOpenWeave(wid)
+                } label: {
+                    Label("Open Chat with \(subjectDisplayName)", systemImage: "bubble.left.and.bubble.right")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            } else if !isOwn && status.lowercased() == "pending" {
+                HStack(spacing: 8) {
+                    Button("Accept") {
+                        callbacks.onAcceptIntro(inviteId, subjectDisplayName)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    Button("Ignore", role: .destructive) {
+                        callbacks.onIgnoreIntro(inviteId)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func streamCard(
+        title: String,
+        totalBytes: UInt64,
+        substreams: [SubstreamEntry],
+        truncatedCount: UInt32
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label(title.isEmpty ? "Stream" : title, systemImage: "tray.full")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(ByteCountFormatter.string(fromByteCount: Int64(totalBytes), countStyle: .file))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                if let handle = node.itemHandle {
+                    plusStackButton(handle: handle)
+                }
+            }
+            ForEach(substreams.prefix(6), id: \.streamId) { sub in
+                HStack(spacing: 6) {
+                    Image(systemName: sub.includeKey ? "key.fill" : "lock.fill")
+                        .font(.caption2)
+                        .foregroundStyle(sub.includeKey ? .green : .secondary)
+                    Text(sub.title.isEmpty ? sub.streamId : sub.title)
+                        .font(.caption)
+                        .lineLimit(1)
+                    Spacer()
+                    Text(ByteCountFormatter.string(fromByteCount: Int64(sub.sizeBytes), countStyle: .file))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if truncatedCount > 0 {
+                Text("+ \(truncatedCount) more substreams")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func associationCard(
+        typeLabel: String?,
+        title: String?,
+        metricNode: UInt32?,
+        mediaNode: UInt32?,
+        description: String?,
+        fields: [UiField]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let mediaId = mediaNode, let media = nodeMap[mediaId] {
+                UiNodeView(node: media, nodeMap: nodeMap, inStackContext: inStackContext, callbacks: callbacks, depth: depth + 1)
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    if let typeLabel, !typeLabel.isEmpty {
+                        Text(typeLabel)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .textCase(.uppercase)
+                    }
+                    if let title, !title.isEmpty {
+                        Text(title)
+                            .font(.headline)
+                            .textSelection(.enabled)
+                    }
+                }
+                Spacer(minLength: 4)
+                if let metricId = metricNode, let metric = nodeMap[metricId] {
+                    UiNodeView(node: metric, nodeMap: nodeMap, inStackContext: inStackContext, callbacks: callbacks, depth: depth + 1)
+                }
+                if let handle = node.itemHandle {
+                    plusStackButton(handle: handle)
+                }
+            }
+            if let description, !description.isEmpty {
+                Text(description)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            if !fields.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(fields, id: \.key) { field in
+                        if let val = nodeMap[field.valueNode] {
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(field.key)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .frame(minWidth: 70, alignment: .leading)
+                                UiNodeView(node: val, nodeMap: nodeMap, inStackContext: inStackContext, callbacks: callbacks, depth: depth + 1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.32), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func keyValueCard(
+        typeLabel: String,
+        typeHue: UInt16,
+        subtitle: String?,
+        isError: Bool,
+        rows: [UiKeyValueRow],
+        truncatedCount: UInt32
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(isError ? Color.red : Color(hue: Double(typeHue) / 360.0, saturation: 0.65, brightness: 0.72))
+                    .frame(width: 8, height: 8)
+                Text(typeLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isError ? .red : .primary)
+                if let subtitle, !subtitle.isEmpty {
+                    Text("· \(subtitle)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                if let handle = node.itemHandle {
+                    plusStackButton(handle: handle)
+                }
+            }
+            ForEach(rows, id: \.key) { row in
+                HStack(alignment: .top, spacing: 8) {
+                    Text(row.key)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 72, alignment: .leading)
+                    if let hint = row.previewHint, !hint.isEmpty {
+                        Text(hint)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                    } else if let val = nodeMap[row.valueNode] {
+                        UiNodeView(node: val, nodeMap: nodeMap, inStackContext: inStackContext, callbacks: callbacks, depth: depth + 1)
+                    }
+                }
+            }
+            if truncatedCount > 0 {
+                Text("+ \(truncatedCount) more fields")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(10)
+        .background(isError ? Color.red.opacity(0.1) : Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    // MARK: - Helpers
+
+    private func plusStackButton(handle: String) -> some View {
+        Button {
+            callbacks.onPushHandle(handle)
+        } label: {
+            Image(systemName: node.onStack ? "checkmark.circle.fill" : "plus.circle")
+                .font(.callout)
+                .foregroundStyle(node.onStack ? .green : .secondary)
+        }
+        .buttonStyle(.plain)
+        .help(node.onStack ? "Already on Stack (tap to push again)" : "Push item onto Stack")
+    }
+
+    private func respondsToChip(_ ref: UiItemRef) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "arrowshape.turn.up.left.fill")
+                .font(.caption2)
+            Text("Re: \(ref.authorName)\(ref.title.isEmpty ? "" : " · \(ref.title)")")
+                .font(.caption2)
+                .lineLimit(1)
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(.quaternary.opacity(0.4), in: Capsule())
+    }
+
+    private func scopeRollupBanner(_ rollup: ScopeRollup) -> some View {
+        Button {
+            callbacks.onFocusScope(rollup.targetId)
+        } label: {
+            HStack(spacing: 8) {
+                Label(
+                    rollup.descendantCount > 0
+                        ? "\(rollup.descendantCount) items"
+                        : "Open Scope",
+                    systemImage: "arrow.triangle.branch"
+                )
+                .font(.caption.weight(.semibold))
+                if !rollup.latestPreview.isEmpty {
+                    Text(rollup.latestPreview)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                if let status = rollup.activeStatus, !status.isEmpty {
+                    Text(status)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tint)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func toneColor(_ tone: String) -> Color {
+        switch tone.lowercased() {
+        case "ok", "success", "green": return .green
+        case "warn", "warning", "orange": return .orange
+        case "err", "error", "red", "danger": return .red
+        default: return .accentColor
+        }
+    }
+}
+
+/// Basic Markdown Document Reader sheet rendering all 8 `MdBlock` kinds + `MdSpan` styling
+/// (Milestone 4 adds full citation navigation history & `#anchor` jumping).
+public struct BasicDocumentReaderSheet: View {
+    public let tree: UiTree
+    public let onCopyUrl: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    public init(tree: UiTree, onCopyUrl: @escaping (String) -> Void = { _ in }) {
+        self.tree = tree
+        self.onCopyUrl = onCopyUrl
+    }
+
+    public var body: some View {
+        let map = Dictionary(uniqueKeysWithValues: tree.nodes.map { ($0.id, $0) })
+        let docNode = map[tree.root] ?? tree.nodes.first
+
+        NavigationStack {
+            ScrollView {
+                if let docNode,
+                   case .document(_, _, let title, let summary, _, let authorName, _, let publishedDisplay, let readingMins, _, let blocks, _, let rawMarkdown, _) = docNode.kind {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(title.isEmpty ? "Document" : title)
+                            .font(.title.bold())
+                            .textSelection(.enabled)
+                        if !summary.isEmpty {
+                            Text(summary)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                        HStack(spacing: 8) {
+                            if !authorName.isEmpty { Text(authorName) }
+                            if !publishedDisplay.isEmpty { Text("· \(publishedDisplay)") }
+                            if readingMins > 0 { Text("· \(readingMins) min read") }
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                        Divider()
+
+                        if blocks.isEmpty && !rawMarkdown.isEmpty {
+                            Text(rawMarkdown)
+                                .font(.body)
+                                .textSelection(.enabled)
+                        } else {
+                            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                                MarkdownBlockView(block: block, nodeMap: map, onCopyUrl: onCopyUrl)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: 720, alignment: .leading)
+                    .padding(20)
+                    .frame(maxWidth: .infinity)
+                } else {
+                    Text("Unable to load document.")
+                        .foregroundStyle(.secondary)
+                        .padding()
+                }
+            }
+            .navigationTitle("Document")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .frame(minWidth: 420, minHeight: 480)
+    }
+}
+
+struct MarkdownBlockView: View {
+    let block: MdBlock
+    let nodeMap: [UInt32: UiNode]
+    var depth: Int = 0
+    var callbacks: UiRenderCallbacks = .init()
+    var onCopyUrl: (String) -> Void = { _ in }
+
+    var body: some View {
+        switch block {
+        case .heading(let level, let spans):
+            spansText(spans)
+                .font(level <= 1 ? .title2.bold() : level == 2 ? .title3.bold() : .headline)
+                .padding(.top, 6)
+                .textSelection(.enabled)
+        case .paragraph(let spans):
+            spansText(spans)
+                .font(.body)
+                .textSelection(.enabled)
+        case .codeBlock(let lang, let code):
+            VStack(alignment: .leading, spacing: 4) {
+                if let lang, !lang.isEmpty {
+                    Text(lang)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                ScrollView(.horizontal, showsIndicators: true) {
+                    Text(code)
+                        .font(.footnote.monospaced())
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+        case .quote(let lines):
+            HStack(spacing: 10) {
+                Rectangle()
+                    .fill(Color.accentColor.opacity(0.6))
+                    .frame(width: 3)
+                spansText(lines)
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            .padding(.vertical, 2)
+        case .listItem(let bullet, let spans):
+            HStack(alignment: .top, spacing: 8) {
+                Text(bullet.isEmpty ? "•" : bullet)
+                    .font(.body.monospaced())
+                    .foregroundStyle(.secondary)
+                spansText(spans)
+                    .font(.body)
+                    .textSelection(.enabled)
+            }
+        case .embeddedMedia(_, let caption, let mediaNode):
+            if let mid = mediaNode, let node = nodeMap[mid] {
+                VStack(alignment: .leading, spacing: 4) {
+                    UiNodeView(
+                        node: node,
+                        nodeMap: nodeMap,
+                        callbacks: callbacks,
+                        depth: depth + 1
+                    )
+                    if !caption.isEmpty {
+                        Text(caption).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        case .externalImageBlocked(let alt, let url):
+            HStack {
+                Image(systemName: "shield.lefthalf.filled")
+                    .foregroundStyle(.secondary)
+                Text("External image blocked: \(alt.isEmpty ? url : alt)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Copy URL") { onCopyUrl(url) }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+            }
+            .padding(8)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+        case .rule:
+            Divider()
+        }
+    }
+
+    private func spansText(_ spans: [MdSpan]) -> Text {
+        spans.reduce(Text("")) { acc, span in
+            var piece = Text(span.text)
+            if span.bold { piece = piece.bold() }
+            if span.italic { piece = piece.italic() }
+            if span.monospace { piece = piece.fontDesign(.monospaced) }
+            if span.strikethrough { piece = piece.strikethrough() }
+            if span.link != nil { piece = piece.foregroundStyle(Color.accentColor).underline() }
+            return acc + piece
+        }
+    }
+}
+
+/// Interactive pinch-to-zoom Image Lightbox sheet.
+public struct ImageLightboxSheet: View {
+    public let title: String
+    public let imageBytes: Data
+    @Environment(\.dismiss) private var dismiss
+    @State private var scale: CGFloat = 1.0
+
+    public init(title: String, imageBytes: Data) {
+        self.title = title
+        self.imageBytes = imageBytes
+    }
+
+    public var body: some View {
+        NavigationStack {
+            GeometryReader { _ in
+                ScrollView([.horizontal, .vertical]) {
+                    if let img = AvatarImageHelper.swiftUIImage(from: imageBytes) {
+                        img
+                            .resizable()
+                            .scaledToFit()
+                            .scaleEffect(scale)
+                            .gesture(
+                                MagnifyGesture()
+                                    .onChanged { value in
+                                        scale = max(1.0, min(value.magnification, 5.0))
+                                    }
+                            )
+                            .onTapGesture(count: 2) {
+                                withAnimation { scale = scale > 1.2 ? 1.0 : 2.5 }
+                            }
+                    }
+                }
+            }
+            .navigationTitle(title)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .frame(minWidth: 420, minHeight: 420)
+    }
+}
