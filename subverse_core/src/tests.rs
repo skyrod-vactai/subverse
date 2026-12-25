@@ -12439,3 +12439,167 @@ END:VCARD\r\n";
             alice.saved_relays()
         );
     }
+
+    #[test]
+    fn parcel_creates_shared_followed_stream_from_name_or_object_and_sends_to_convo() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_a = std::env::temp_dir().join(format!("subverse_parcel_a_{unique_ns}.db"));
+        let db_b = std::env::temp_dir().join(format!("subverse_parcel_b_{unique_ns}.db"));
+        let ks_a = Arc::new(Mutex::new(HashMap::new()));
+        let ks_b = Arc::new(Mutex::new(HashMap::new()));
+
+        let alice = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_a.to_string_lossy().to_string(),
+            "Alice".to_string(),
+            Arc::new(SharedKeystoreHost { store: ks_a }),
+        );
+        let bob = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_b.to_string_lossy().to_string(),
+            "Bob".to_string(),
+            Arc::new(SharedKeystoreHost { store: ks_b }),
+        );
+        introduce_via_qr(&alice, &bob, "Bob", "Alice", true);
+        let b_root = bob.public_identity().address;
+        let dm_b_on_a = format!("peer:{}", &b_root[..16.min(b_root.len())]);
+
+        // 1. String name -> shared, followed StreamIn pipe with StreamMeta title, draggable to Convo.
+        let r1 = alice.eval_kcats("workspace".to_string(), r#""Trip Photos" parcel"#.to_string());
+        assert!(r1.ok, "string parcel failed: {:?}", r1.error_message);
+        let sid1 = {
+            let guard = alice.inner.lock().unwrap();
+            let top = guard.env.stack.front().expect("StreamIn on ToS");
+            match top {
+                Item::StreamIn(s) => s.stream_id.clone(),
+                other => panic!("expected StreamIn pipe from string parcel, got {other:?}"),
+            }
+        };
+        {
+            let shared = kcats_db::open_shared_store(&alice.db_path).unwrap();
+            let store = shared.lock().unwrap();
+            let followed = store.list_followed_streams().unwrap();
+            let entry = followed.iter().find(|(s, _)| s == &sid1);
+            assert_eq!(entry, Some(&(sid1.clone(), true)), "parcel stream must be followed with share=true");
+        }
+        // Drag directly to Convo (slot 0 -> DM with Bob).
+        let send1 = alice.send_stack_slot_to_weave(0, dm_b_on_a.clone());
+        assert!(send1.ok, "sending string parcel to convo failed: {:?}", send1.error_message);
+
+        // 2. Content object with title -> StreamMeta titled "Field Note" + Note appended, followed & shared.
+        let r2 = alice.eval_kcats(
+            "workspace".to_string(),
+            r#"[[type Note] [id "n_parcel_1"] [title "Field Note"] [text "Packaged!"]] association parcel"#.to_string(),
+        );
+        assert!(r2.ok, "object parcel failed: {:?}", r2.error_message);
+        let sid2 = {
+            let guard = alice.inner.lock().unwrap();
+            let top = guard.env.stack.front().expect("StreamIn on ToS");
+            match top {
+                Item::StreamIn(s) => s.stream_id.clone(),
+                other => panic!("expected StreamIn pipe from object parcel, got {other:?}"),
+            }
+        };
+        assert_ne!(sid1, sid2);
+        {
+            let shared = kcats_db::open_shared_store(&alice.db_path).unwrap();
+            let store = shared.lock().unwrap();
+            let followed = store.list_followed_streams().unwrap();
+            assert_eq!(
+                followed.iter().find(|(s, _)| s == &sid2),
+                Some(&(sid2.clone(), true)),
+                "object parcel stream must be followed with share=true"
+            );
+        }
+        let q_meta = alice.eval_kcats(
+            "workspace".to_string(),
+            format!(r#"[[s? StreamMeta [[_stream_id "{sid2}"]]]] [s?.title] graph-query encodejson"#),
+        );
+        assert!(q_meta.ok, "query StreamMeta failed: {:?}", q_meta.error_message);
+        let meta_json = {
+            let guard = alice.inner.lock().unwrap();
+            guard.env.stack.front().and_then(item_as_str).unwrap_or_default()
+        };
+        assert!(
+            meta_json.contains("Field Note"),
+            "expected StreamMeta title 'Field Note', got {meta_json:?}"
+        );
+        alice.drop_slot(0);
+        let q_note = alice.eval_kcats(
+            "workspace".to_string(),
+            format!(r#"[[n? Note [[_stream_id "{sid2}"]]]] [n?.text] graph-query encodejson"#),
+        );
+        assert!(q_note.ok, "query Note failed: {:?}", q_note.error_message);
+        let note_json = {
+            let guard = alice.inner.lock().unwrap();
+            guard.env.stack.front().and_then(item_as_str).unwrap_or_default()
+        };
+        assert!(
+            note_json.contains("Packaged!"),
+            "expected appended Note 'Packaged!' in parcel stream, got {note_json:?}"
+        );
+        alice.drop_slot(0);
+
+        // 3. Existing StreamIn pipe -> idempotent follow+share, returns same stream.
+        let r3 = alice.eval_kcats("workspace".to_string(), "parcel".to_string());
+        assert!(r3.ok, "pipe parcel failed: {:?}", r3.error_message);
+        let sid3 = {
+            let guard = alice.inner.lock().unwrap();
+            match guard.env.stack.front() {
+                Some(Item::StreamIn(s)) => s.stream_id.clone(),
+                other => panic!("expected StreamIn pipe from pipe parcel, got {other:?}"),
+            }
+        };
+        assert_eq!(sid3, sid2, "calling parcel on an existing StreamIn should keep the same stream");
+
+        // 4. Content object without title -> falls back to type name ("Note") and appends it.
+        let r4 = alice.eval_kcats(
+            "workspace".to_string(),
+            r#"[[type Note] [id "n_parcel_2"] [text "Untitled"]] association parcel"#.to_string(),
+        );
+        assert!(r4.ok, "untitled object parcel failed: {:?}", r4.error_message);
+        let sid4 = {
+            let guard = alice.inner.lock().unwrap();
+            match guard.env.stack.front() {
+                Some(Item::StreamIn(s)) => s.stream_id.clone(),
+                other => panic!("expected StreamIn pipe from untitled object parcel, got {other:?}"),
+            }
+        };
+        let q_meta4 = alice.eval_kcats(
+            "workspace".to_string(),
+            format!(r#"[[s? StreamMeta [[_stream_id "{sid4}"]]]] [s?.title] graph-query encodejson"#),
+        );
+        assert!(q_meta4.ok, "query untitled StreamMeta failed: {:?}", q_meta4.error_message);
+        let meta4_json = {
+            let guard = alice.inner.lock().unwrap();
+            guard.env.stack.front().and_then(item_as_str).unwrap_or_default()
+        };
+        assert!(
+            meta4_json.contains("Note"),
+            "expected fallback StreamMeta title 'Note', got {meta4_json:?}"
+        );
+
+        // 5. Sandboxed weave dictionary revokes `parcel`.
+        let parcel_word = match parse_kcats_literal("[parcel]") {
+            Item::List(l) => match l.front() {
+                Some(Item::Word(w)) => w.clone(),
+                other => panic!("expected Word inside [parcel], got {other:?}"),
+            },
+            other => panic!("expected List for [parcel], got {other:?}"),
+        };
+        let guard = alice.inner.lock().unwrap();
+        assert!(
+            guard.weave_dict.get_entry(&parcel_word).is_none(),
+            "parcel must be revoked in sandboxed weave dictionary"
+        );
+    }

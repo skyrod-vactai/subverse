@@ -80,6 +80,7 @@ pub(crate) const NOTIFY_REVOKED_WORDS: &[&str] = &[
     "graph-watch",
     "halt",
     "node",
+    "parcel",
     "peer-connect",
     "peer-peers",
     "peer-relay",
@@ -165,6 +166,7 @@ pub(crate) const WEAVE_REVOKED_WORDS: &[&str] = &[
     // Full `node` handle & REPL convenience mutators (read-only `node` is re-bound below)
     "node",
     "stream",
+    "parcel",
     "weave",
     "persona",
     "act-as",

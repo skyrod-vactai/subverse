@@ -695,12 +695,19 @@ All external Subverse runtime state (streams, weaves, personas, contacts/follow,
 
 Pure `kcats` shortcuts built strictly on `node` + `ask`:
 - `stream` — create, reopen, or open keyed/public stream (`"Notes" stream`)
+- `parcel` — create or open a shared, followed stream (`stream` + `stream-follow` with `[share ✅]` on `node [peer]`) from a title string, stream spec, existing stream pipe, or content object (wrapping content objects in a titled stream and appending them), leaving the writable stream pipe on the stack ready to append more items or drag directly into a conversation (`"Trip Photos" parcel`, or `<doc-or-note> parcel`)
 - `weave` — polymorphic launcher accepting either a Weave spec assoc or a `Stream`/`Pipe` (`"Notes" stream 👥 weave`)
 - `persona`, `act-as`, `set-profile`, `follow`, `peers`
 
 ### Examples
 
 ```kcats
+;; Create a shared, followed stream ready to drag directly into a conversation:
+"Trip Photos" parcel
+
+;; Or wrap an existing object (Note, Document, Image, etc.) into a titled shared stream:
+[[type Note] [title "Field Note"] [text "Packaged!"]] association parcel
+
 ;; Create a stream, drop the handle, later discover & reopen it to append:
 "Field Notes" stream [[type Note] [id "n1"] [text "First"]] association 📮 🗑️
 streams graph-query [[s title] 🔍 "Field Notes" =] 🧲 ▶️ first [s] 🔍 stream
