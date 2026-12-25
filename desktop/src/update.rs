@@ -1390,6 +1390,14 @@ impl SubverseDesktop {
                         }
                     }
                 }
+                UiAction::PresentNativePimHandle(handle) => {
+                    let out = self.node.present_handle_in_native_app(handle);
+                    if out.ok {
+                        self.last_error = None;
+                    } else {
+                        self.last_error = out.error_message;
+                    }
+                }
                 UiAction::OpenFileFromStack(handle) => {
                     let node = self.node.clone();
                     self.status_note = Some("Preparing file to open…".to_string());

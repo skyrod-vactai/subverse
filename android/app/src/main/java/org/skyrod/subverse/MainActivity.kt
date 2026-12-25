@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -342,6 +343,21 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 errorBanner = err.message ?: "Could not start voice recording"
             }
         )
+    }
+
+    val pimPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        host.pimBridge.onPermissionsResult(results)
+    }
+
+    DisposableEffect(host, pimPermissionLauncher) {
+        host.pimBridge.attachPermissionRequester { perms ->
+            pimPermissionLauncher.launch(perms)
+        }
+        onDispose {
+            host.pimBridge.detachPermissionRequester()
+        }
     }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
@@ -904,6 +920,18 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             scope.launch(Dispatchers.IO) {
                 node.ignoreIntroduction(invId)
                 withContext(Dispatchers.Main) { refreshTick++ }
+            }
+        },
+        onPresentNativePim = { handle ->
+            scope.launch(Dispatchers.IO) {
+                val outcome = node.presentHandleInNativeApp(handle)
+                if (!outcome.ok) {
+                    withContext(Dispatchers.Main) {
+                        val msg = outcome.errorMessage ?: "Could not open native app."
+                        errorBanner = msg
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
         },
         activeAudio = activeAudio,

@@ -49,6 +49,14 @@
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Subverse uses the camera to scan QR codes for device pairing and trusted peer introductions.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Subverse reads your contacts only when you enable the Contacts weave or query your device contacts.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Subverse reads your calendars only when you enable the Calendar weave or query your device calendar events.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>Subverse reads your calendars only when you enable the Calendar weave or query your device calendar events.</string>
+	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+	<string>Subverse lets you add shared calendar events to your Calendar when you tap Add to Calendar.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Subverse uses the microphone when you record voice notes.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

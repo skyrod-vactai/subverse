@@ -8,6 +8,7 @@ struct StagedShareEnvelope: Codable {
     enum PayloadKind: String, Codable {
         case text
         case vcard
+        case ical
         case image
         case file
     }
@@ -34,6 +35,8 @@ final class SubverseRuntime: ObservableObject {
     @Published private(set) var isReady = false
     @Published private(set) var bootError: String?
     @Published private(set) var weaves: [WeaveSummary] = []
+    @Published private(set) var starterWeaves: [StarterWeaveInfo] = []
+    @Published private(set) var activeWeaveScope: WeaveScopeView?
     @Published private(set) var stackPills: [StackPill] = []
     @Published private(set) var peerCount: UInt32 = 0
     @Published private(set) var meshStatus: PeerMeshStatus?
@@ -143,6 +146,7 @@ final class SubverseRuntime: ObservableObject {
             Task.detached(priority: .userInitiated) { [host] in
                 node.setAppForeground(foreground: true)
                 node.notifyNetworkChanged(state: host.networkState())
+                IosPimBridge.shared.refreshActiveDomains(node: node)
             }
             Task {
                 await ingestPendingSharedItems()
@@ -169,6 +173,27 @@ final class SubverseRuntime: ObservableObject {
         Task.detached(priority: .userInitiated) {
             node.setActiveForegroundWeave(weaveId: weaveId)
         }
+        Task { await refreshStackAndWeaves() }
+    }
+
+    func enableStarterBattery(_ batteryId: String) async -> EvalOutcome? {
+        guard let node else { return nil }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.enableBatteryWeave(batteryId: batteryId)
+        }.value
+        await refreshAllSnapshots()
+        return outcome
+    }
+
+    func presentHandleInNativeApp(_ handle: String) async -> EvalOutcome? {
+        guard let node else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            node.presentHandleInNativeApp(itemHandle: handle)
+        }.value
+    }
+
+    func handlePimKind(_ handle: String) -> String? {
+        node?.handlePimKind(handleId: handle)
     }
 
     func evaluateKcats(code: String) async -> EvalOutcome? {
@@ -191,28 +216,41 @@ final class SubverseRuntime: ObservableObject {
 
     func refreshAllSnapshots() async {
         guard let node else { return }
+        let activeId = selectedWeaveId
         let snap = await Task.detached(priority: .userInitiated) {
             (
                 node.weaves(),
+                node.starterWeaves(),
+                activeId.map { node.weaveScopeView(weaveId: $0) },
                 node.stackStrip(),
                 node.peerMeshStatus(),
                 node.onboardingStatus()
             )
         }.value
         self.weaves = snap.0
-        self.stackPills = snap.1
-        self.meshStatus = snap.2
-        self.peerCount = UInt32(snap.2.connectedPeers.count)
-        self.onboardingStatus = snap.3
+        self.starterWeaves = snap.1
+        self.activeWeaveScope = snap.2
+        self.stackPills = snap.3
+        self.meshStatus = snap.4
+        self.peerCount = UInt32(snap.4.connectedPeers.count)
+        self.onboardingStatus = snap.5
     }
 
     func refreshStackAndWeaves() async {
         guard let node else { return }
+        let activeId = selectedWeaveId
         let snap = await Task.detached(priority: .userInitiated) {
-            (node.weaves(), node.stackStrip())
+            (
+                node.weaves(),
+                node.starterWeaves(),
+                activeId.map { node.weaveScopeView(weaveId: $0) },
+                node.stackStrip()
+            )
         }.value
         self.weaves = snap.0
-        self.stackPills = snap.1
+        self.starterWeaves = snap.1
+        self.activeWeaveScope = snap.2
+        self.stackPills = snap.3
     }
 
     func ingestPendingSharedItems() async {
@@ -248,6 +286,14 @@ final class SubverseRuntime: ObservableObject {
                         }
                         if let url = payloadURL, let vcf = try? String(contentsOf: url, encoding: .utf8) {
                             return node.ingestSharedVcard(vcfText: vcf)
+                        }
+                        return nil
+                    case .ical:
+                        if let text = env.text, !text.isEmpty {
+                            return node.ingestSharedIcal(icsText: text)
+                        }
+                        if let url = payloadURL, let ics = try? String(contentsOf: url, encoding: .utf8) {
+                            return node.ingestSharedIcal(icsText: ics)
                         }
                         return nil
                     case .image:

@@ -128,6 +128,7 @@ pub enum UiAction {
     RunWeaveHandle(String),
     OpenRunningWeave(String),
     OpenExternalHandle(String),
+    PresentNativePimHandle(String),
     OpenFileFromStack(String),
     SaveFileFromStack(String),
     DrillDown {
@@ -2899,6 +2900,39 @@ fn push_card_capability_buttons<'a>(
             .style(primary_button(dark, 6.0))
             .on_press(UiAction::OpenExternalHandle(h.clone())),
         );
+    }
+    match ctx.node.handle_pim_kind(h.clone()).as_deref() {
+        Some("contact") => {
+            row_el = row_el.push(
+                button(
+                    row![
+                        text("📇").size(11).font(EMOJI_FONT),
+                        text("Add to Contacts").size(11),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([3, 9])
+                .style(subtle_button(dark, false, 6.0))
+                .on_press(UiAction::PresentNativePimHandle(h.clone())),
+            );
+        }
+        Some("calendar_event") => {
+            row_el = row_el.push(
+                button(
+                    row![
+                        text("📅").size(11).font(EMOJI_FONT),
+                        text("Add to Calendar").size(11),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([3, 9])
+                .style(subtle_button(dark, false, 6.0))
+                .on_press(UiAction::PresentNativePimHandle(h.clone())),
+            );
+        }
+        _ => {}
     }
     row_el
 }

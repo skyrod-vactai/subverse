@@ -676,9 +676,21 @@ internal interface UniffiCallbackInterfacePlatformHostMethod6 : com.sun.jna.Call
     fun callback(`uniffiHandle`: Long,`uri`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfacePlatformHostMethod7 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`domain`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfacePlatformHostMethod8 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`domain`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfacePlatformHostMethod9 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`contact`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfacePlatformHostMethod10 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`event`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfacePlatformHostMethod11 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`event`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
-@Structure.FieldOrder("networkState", "powerState", "osEntropy", "secureGet", "secureSet", "setMulticastLock", "launchPaymentUri", "onEvent", "uniffiFree")
+@Structure.FieldOrder("networkState", "powerState", "osEntropy", "secureGet", "secureSet", "setMulticastLock", "launchPaymentUri", "osPermissionStatus", "ensureOsDomainStarted", "presentNativeAddContact", "presentNativeAddCalendarEvent", "onEvent", "uniffiFree")
 internal open class UniffiVTableCallbackInterfacePlatformHost(
     @JvmField internal var `networkState`: UniffiCallbackInterfacePlatformHostMethod0? = null,
     @JvmField internal var `powerState`: UniffiCallbackInterfacePlatformHostMethod1? = null,
@@ -687,7 +699,11 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
     @JvmField internal var `secureSet`: UniffiCallbackInterfacePlatformHostMethod4? = null,
     @JvmField internal var `setMulticastLock`: UniffiCallbackInterfacePlatformHostMethod5? = null,
     @JvmField internal var `launchPaymentUri`: UniffiCallbackInterfacePlatformHostMethod6? = null,
-    @JvmField internal var `onEvent`: UniffiCallbackInterfacePlatformHostMethod7? = null,
+    @JvmField internal var `osPermissionStatus`: UniffiCallbackInterfacePlatformHostMethod7? = null,
+    @JvmField internal var `ensureOsDomainStarted`: UniffiCallbackInterfacePlatformHostMethod8? = null,
+    @JvmField internal var `presentNativeAddContact`: UniffiCallbackInterfacePlatformHostMethod9? = null,
+    @JvmField internal var `presentNativeAddCalendarEvent`: UniffiCallbackInterfacePlatformHostMethod10? = null,
+    @JvmField internal var `onEvent`: UniffiCallbackInterfacePlatformHostMethod11? = null,
     @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
 ) : Structure() {
     class UniffiByValue(
@@ -698,9 +714,13 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
         `secureSet`: UniffiCallbackInterfacePlatformHostMethod4? = null,
         `setMulticastLock`: UniffiCallbackInterfacePlatformHostMethod5? = null,
         `launchPaymentUri`: UniffiCallbackInterfacePlatformHostMethod6? = null,
-        `onEvent`: UniffiCallbackInterfacePlatformHostMethod7? = null,
+        `osPermissionStatus`: UniffiCallbackInterfacePlatformHostMethod7? = null,
+        `ensureOsDomainStarted`: UniffiCallbackInterfacePlatformHostMethod8? = null,
+        `presentNativeAddContact`: UniffiCallbackInterfacePlatformHostMethod9? = null,
+        `presentNativeAddCalendarEvent`: UniffiCallbackInterfacePlatformHostMethod10? = null,
+        `onEvent`: UniffiCallbackInterfacePlatformHostMethod11? = null,
         `uniffiFree`: UniffiCallbackInterfaceFree? = null,
-    ): UniffiVTableCallbackInterfacePlatformHost(`networkState`,`powerState`,`osEntropy`,`secureGet`,`secureSet`,`setMulticastLock`,`launchPaymentUri`,`onEvent`,`uniffiFree`,), Structure.ByValue
+    ): UniffiVTableCallbackInterfacePlatformHost(`networkState`,`powerState`,`osEntropy`,`secureGet`,`secureSet`,`setMulticastLock`,`launchPaymentUri`,`osPermissionStatus`,`ensureOsDomainStarted`,`presentNativeAddContact`,`presentNativeAddCalendarEvent`,`onEvent`,`uniffiFree`,), Structure.ByValue
 
    internal fun uniffiSetValue(other: UniffiVTableCallbackInterfacePlatformHost) {
         `networkState` = other.`networkState`
@@ -710,11 +730,35 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
         `secureSet` = other.`secureSet`
         `setMulticastLock` = other.`setMulticastLock`
         `launchPaymentUri` = other.`launchPaymentUri`
+        `osPermissionStatus` = other.`osPermissionStatus`
+        `ensureOsDomainStarted` = other.`ensureOsDomainStarted`
+        `presentNativeAddContact` = other.`presentNativeAddContact`
+        `presentNativeAddCalendarEvent` = other.`presentNativeAddCalendarEvent`
         `onEvent` = other.`onEvent`
         `uniffiFree` = other.`uniffiFree`
     }
 
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -1052,6 +1096,14 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_subverse_core_fn_method_platformhost_launch_payment_uri(`ptr`: Pointer,`uri`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
+    fun uniffi_subverse_core_fn_method_platformhost_os_permission_status(`ptr`: Pointer,`domain`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_platformhost_ensure_os_domain_started(`ptr`: Pointer,`domain`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
+    fun uniffi_subverse_core_fn_method_platformhost_present_native_add_contact(`ptr`: Pointer,`contact`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
+    fun uniffi_subverse_core_fn_method_platformhost_present_native_add_calendar_event(`ptr`: Pointer,`event`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     fun uniffi_subverse_core_fn_method_platformhost_on_event(`ptr`: Pointer,`event`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_subverse_core_fn_clone_subversenode(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1118,11 +1170,15 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_generate_onboarding_seed(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_handle_pim_kind(`ptr`: Pointer,`handleId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_ignore_introduction(`ptr`: Pointer,`inviteId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_ingest_audio_blob(`ptr`: Pointer,`title`: RustBuffer.ByValue,`mimeType`: RustBuffer.ByValue,`durationMs`: Long,`waveform`: RustBuffer.ByValue,`audioBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_ingest_file_attachment(`ptr`: Pointer,`filename`: RustBuffer.ByValue,`mimeType`: RustBuffer.ByValue,`fileBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_ingest_shared_ical(`ptr`: Pointer,`icsText`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_ingest_shared_image(`ptr`: Pointer,`filename`: RustBuffer.ByValue,`mimeType`: RustBuffer.ByValue,`width`: Int,`height`: Int,`imageBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1156,6 +1212,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_onboarding_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_os_data_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_parse_vcard_for_profile(`ptr`: Pointer,`vcfText`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_pause_weave(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1170,6 +1228,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_pop_weave_focus(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
+    fun uniffi_subverse_core_fn_method_subversenode_present_handle_in_native_app(`ptr`: Pointer,`itemHandle`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_preview_markdown_draft(`ptr`: Pointer,`title`: RustBuffer.ByValue,`summary`: RustBuffer.ByValue,`markdownBody`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_public_identity(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1253,6 +1313,10 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_method_subversenode_suggested_words(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_switch_active_persona(`ptr`: Pointer,`rootOrLabel`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_sync_native_calendar(`ptr`: Pointer,`calendars`: RustBuffer.ByValue,`events`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_sync_native_contacts(`ptr`: Pointer,`contacts`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_sync_once_for_background(`ptr`: Pointer,`waitMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
@@ -1404,6 +1468,14 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_platformhost_launch_payment_uri(
     ): Short
+    fun uniffi_subverse_core_checksum_method_platformhost_os_permission_status(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_platformhost_ensure_os_domain_started(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_platformhost_present_native_add_contact(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_platformhost_present_native_add_calendar_event(
+    ): Short
     fun uniffi_subverse_core_checksum_method_platformhost_on_event(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_accept_introduction(
@@ -1460,11 +1532,15 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_generate_onboarding_seed(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_handle_pim_kind(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_ignore_introduction(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_ingest_audio_blob(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_ingest_file_attachment(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_ingest_shared_ical(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_ingest_shared_image(
     ): Short
@@ -1498,6 +1574,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_onboarding_status(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_os_data_status(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_parse_vcard_for_profile(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_pause_weave(
@@ -1511,6 +1589,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_personas(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_pop_weave_focus(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_present_handle_in_native_app(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_preview_markdown_draft(
     ): Short
@@ -1596,6 +1676,10 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_switch_active_persona(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_sync_native_calendar(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_sync_native_contacts(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_sync_once_for_background(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_tap_item_handle(
@@ -1663,7 +1747,19 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_platformhost_launch_payment_uri() != 17215.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_subverse_core_checksum_method_platformhost_on_event() != 17768.toShort()) {
+    if (lib.uniffi_subverse_core_checksum_method_platformhost_os_permission_status() != 14434.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_platformhost_ensure_os_domain_started() != 29951.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_platformhost_present_native_add_contact() != 31462.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_platformhost_present_native_add_calendar_event() != 39146.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_platformhost_on_event() != 36839.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_accept_introduction() != 22008.toShort()) {
@@ -1747,6 +1843,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_generate_onboarding_seed() != 28567.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_handle_pim_kind() != 60727.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_ignore_introduction() != 42870.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1754,6 +1853,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_ingest_file_attachment() != 34117.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_ingest_shared_ical() != 15592.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_ingest_shared_image() != 27072.toShort()) {
@@ -1804,6 +1906,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_onboarding_status() != 60029.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_os_data_status() != 17203.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_parse_vcard_for_profile() != 19082.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1823,6 +1928,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_pop_weave_focus() != 37801.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_present_handle_in_native_app() != 20607.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_preview_markdown_draft() != 39961.toShort()) {
@@ -1949,6 +2057,12 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_switch_active_persona() != 39130.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_sync_native_calendar() != 59014.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_sync_native_contacts() != 44607.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_sync_once_for_background() != 23898.toShort()) {
@@ -2501,6 +2615,14 @@ public interface PlatformHost {
     
     fun `launchPaymentUri`(`uri`: kotlin.String): kotlin.Boolean
     
+    fun `osPermissionStatus`(`domain`: OsDataDomain): OsPermissionStatus
+    
+    fun `ensureOsDomainStarted`(`domain`: OsDataDomain): kotlin.Boolean
+    
+    fun `presentNativeAddContact`(`contact`: NativeContactRecord): kotlin.Boolean
+    
+    fun `presentNativeAddCalendarEvent`(`event`: NativeCalendarEventRecord): kotlin.Boolean
+    
     fun `onEvent`(`event`: NodeEvent)
     
     companion object
@@ -2673,6 +2795,54 @@ open class PlatformHostImpl: Disposable, AutoCloseable, PlatformHost {
     }
     
 
+    override fun `osPermissionStatus`(`domain`: OsDataDomain): OsPermissionStatus {
+            return FfiConverterTypeOsPermissionStatus.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_platformhost_os_permission_status(
+        it, FfiConverterTypeOsDataDomain.lower(`domain`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `ensureOsDomainStarted`(`domain`: OsDataDomain): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_platformhost_ensure_os_domain_started(
+        it, FfiConverterTypeOsDataDomain.lower(`domain`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `presentNativeAddContact`(`contact`: NativeContactRecord): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_platformhost_present_native_add_contact(
+        it, FfiConverterTypeNativeContactRecord.lower(`contact`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `presentNativeAddCalendarEvent`(`event`: NativeCalendarEventRecord): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_platformhost_present_native_add_calendar_event(
+        it, FfiConverterTypeNativeCalendarEventRecord.lower(`event`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `onEvent`(`event`: NodeEvent)
         = 
     callWithPointer {
@@ -2809,7 +2979,55 @@ internal object uniffiCallbackInterfacePlatformHost {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onEvent`: UniffiCallbackInterfacePlatformHostMethod7 {
+    internal object `osPermissionStatus`: UniffiCallbackInterfacePlatformHostMethod7 {
+        override fun callback(`uniffiHandle`: Long,`domain`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypePlatformHost.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`osPermissionStatus`(
+                    FfiConverterTypeOsDataDomain.lift(`domain`),
+                )
+            }
+            val writeReturn = { value: OsPermissionStatus -> uniffiOutReturn.setValue(FfiConverterTypeOsPermissionStatus.lower(value)) }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `ensureOsDomainStarted`: UniffiCallbackInterfacePlatformHostMethod8 {
+        override fun callback(`uniffiHandle`: Long,`domain`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypePlatformHost.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`ensureOsDomainStarted`(
+                    FfiConverterTypeOsDataDomain.lift(`domain`),
+                )
+            }
+            val writeReturn = { value: kotlin.Boolean -> uniffiOutReturn.setValue(FfiConverterBoolean.lower(value)) }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `presentNativeAddContact`: UniffiCallbackInterfacePlatformHostMethod9 {
+        override fun callback(`uniffiHandle`: Long,`contact`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypePlatformHost.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`presentNativeAddContact`(
+                    FfiConverterTypeNativeContactRecord.lift(`contact`),
+                )
+            }
+            val writeReturn = { value: kotlin.Boolean -> uniffiOutReturn.setValue(FfiConverterBoolean.lower(value)) }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `presentNativeAddCalendarEvent`: UniffiCallbackInterfacePlatformHostMethod10 {
+        override fun callback(`uniffiHandle`: Long,`event`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypePlatformHost.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`presentNativeAddCalendarEvent`(
+                    FfiConverterTypeNativeCalendarEventRecord.lift(`event`),
+                )
+            }
+            val writeReturn = { value: kotlin.Boolean -> uniffiOutReturn.setValue(FfiConverterBoolean.lower(value)) }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onEvent`: UniffiCallbackInterfacePlatformHostMethod11 {
         override fun callback(`uniffiHandle`: Long,`event`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypePlatformHost.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -2836,6 +3054,10 @@ internal object uniffiCallbackInterfacePlatformHost {
         `secureSet`,
         `setMulticastLock`,
         `launchPaymentUri`,
+        `osPermissionStatus`,
+        `ensureOsDomainStarted`,
+        `presentNativeAddContact`,
+        `presentNativeAddCalendarEvent`,
         `onEvent`,
         uniffiFree,
     )
@@ -3045,6 +3267,12 @@ public interface SubverseNodeInterface {
     
     fun `generateOnboardingSeed`(): EvalOutcome
     
+    /**
+     * Returns `"contact"` for `Person` handles, `"calendar_event"` for `CalendarEvent` handles,
+     * or `None` otherwise (unwrapping `[type Message] -> [content]` when present).
+     */
+    fun `handlePimKind`(`handleId`: kotlin.String): kotlin.String?
+    
     fun `ignoreIntroduction`(`inviteId`: kotlin.String): EvalOutcome
     
     /**
@@ -3059,6 +3287,14 @@ public interface SubverseNodeInterface {
      * - Everything else is stored as an encrypted CAS `Blob` + `File` association pushed onto `ToS`.
      */
     fun `ingestFileAttachment`(`filename`: kotlin.String, `mimeType`: kotlin.String, `fileBytes`: kotlin.ByteArray): EvalOutcome
+    
+    /**
+     * Share Target (`text/calendar` / `.ics`): converts RFC 5545 iCalendar events into native
+     * `graph_node` `Calendar`, `CalendarEvent`, `RecurrenceRule`, `EventReminder`, `Place`,
+     * `Person`, and `EmailAddress` nodes & edges sealed in a shareable `calendar_stream_id`,
+     * and pushes the `CalendarEvent`(s) onto `ToS`.
+     */
+    fun `ingestSharedIcal`(`icsText`: kotlin.String): EvalOutcome
     
     /**
      * Android Share Target (image MIME types): writes binary bytes into an encrypted `Blob` stream,
@@ -3117,6 +3353,11 @@ public interface SubverseNodeInterface {
     
     fun `onboardingStatus`(): OnboardingStatus
     
+    /**
+     * Returns current permission and sync status summaries for Contacts and Calendar.
+     */
+    fun `osDataStatus`(): List<OsDomainSyncSummary>
+    
     fun `parseVcardForProfile`(`vcfText`: kotlin.String): ParsedProfileDraft
     
     fun `pauseWeave`(`weaveId`: kotlin.String): EvalOutcome
@@ -3134,6 +3375,11 @@ public interface SubverseNodeInterface {
      * Returns `true` if `focus_id` changed.
      */
     fun `popWeaveFocus`(`weaveId`: kotlin.String): kotlin.Boolean
+    
+    /**
+     * Opens the platform's native Add Contact or Add Calendar Event sheet for `item_handle`.
+     */
+    fun `presentHandleInNativeApp`(`itemHandle`: kotlin.String): EvalOutcome
     
     /**
      * Renders a transient Markdown document draft (`UiTree`) for the composer's live split preview,
@@ -3250,6 +3496,18 @@ public interface SubverseNodeInterface {
     fun `suggestedWords`(`weaveId`: kotlin.String): List<SuggestedWord>
     
     fun `switchActivePersona`(`rootOrLabel`: kotlin.String): PersonaActionResult
+    
+    /**
+     * Publishes a fresh native OS calendars + events snapshot into `OsPimHub`, waking subscribed
+     * `node [os calendar]` pipes and `battery_calendar` weaves for incremental `diff-assoc` sync.
+     */
+    fun `syncNativeCalendar`(`calendars`: List<NativeCalendarRecord>, `events`: List<NativeCalendarEventRecord>): OsDomainSyncSummary
+    
+    /**
+     * Publishes a fresh native OS contacts snapshot into `OsPimHub`, waking subscribed
+     * `node [os contacts]` pipes and `battery_contacts` weaves for incremental `diff-assoc` sync.
+     */
+    fun `syncNativeContacts`(`contacts`: List<NativeContactRecord>): OsDomainSyncSummary
     
     fun `syncOnceForBackground`(`waitMs`: kotlin.ULong): kotlin.UInt
     
@@ -3704,6 +3962,22 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    
+    /**
+     * Returns `"contact"` for `Person` handles, `"calendar_event"` for `CalendarEvent` handles,
+     * or `None` otherwise (unwrapping `[type Message] -> [content]` when present).
+     */override fun `handlePimKind`(`handleId`: kotlin.String): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_handle_pim_kind(
+        it, FfiConverterString.lower(`handleId`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `ignoreIntroduction`(`inviteId`: kotlin.String): EvalOutcome {
             return FfiConverterTypeEvalOutcome.lift(
     callWithPointer {
@@ -3743,6 +4017,24 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_ingest_file_attachment(
         it, FfiConverterString.lower(`filename`),FfiConverterString.lower(`mimeType`),FfiConverterByteArray.lower(`fileBytes`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Share Target (`text/calendar` / `.ics`): converts RFC 5545 iCalendar events into native
+     * `graph_node` `Calendar`, `CalendarEvent`, `RecurrenceRule`, `EventReminder`, `Place`,
+     * `Person`, and `EmailAddress` nodes & edges sealed in a shareable `calendar_stream_id`,
+     * and pushes the `CalendarEvent`(s) onto `ToS`.
+     */override fun `ingestSharedIcal`(`icsText`: kotlin.String): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_ingest_shared_ical(
+        it, FfiConverterString.lower(`icsText`),_status)
 }
     }
     )
@@ -3964,6 +4256,21 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    
+    /**
+     * Returns current permission and sync status summaries for Contacts and Calendar.
+     */override fun `osDataStatus`(): List<OsDomainSyncSummary> {
+            return FfiConverterSequenceTypeOsDomainSyncSummary.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_os_data_status(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
     override fun `parseVcardForProfile`(`vcfText`: kotlin.String): ParsedProfileDraft {
             return FfiConverterTypeParsedProfileDraft.lift(
     callWithPointer {
@@ -4046,6 +4353,21 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_pop_weave_focus(
         it, FfiConverterString.lower(`weaveId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Opens the platform's native Add Contact or Add Calendar Event sheet for `item_handle`.
+     */override fun `presentHandleInNativeApp`(`itemHandle`: kotlin.String): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_present_handle_in_native_app(
+        it, FfiConverterString.lower(`itemHandle`),_status)
 }
     }
     )
@@ -4573,6 +4895,38 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_switch_active_persona(
         it, FfiConverterString.lower(`rootOrLabel`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Publishes a fresh native OS calendars + events snapshot into `OsPimHub`, waking subscribed
+     * `node [os calendar]` pipes and `battery_calendar` weaves for incremental `diff-assoc` sync.
+     */override fun `syncNativeCalendar`(`calendars`: List<NativeCalendarRecord>, `events`: List<NativeCalendarEventRecord>): OsDomainSyncSummary {
+            return FfiConverterTypeOsDomainSyncSummary.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_sync_native_calendar(
+        it, FfiConverterSequenceTypeNativeCalendarRecord.lower(`calendars`),FfiConverterSequenceTypeNativeCalendarEventRecord.lower(`events`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Publishes a fresh native OS contacts snapshot into `OsPimHub`, waking subscribed
+     * `node [os contacts]` pipes and `battery_contacts` weaves for incremental `diff-assoc` sync.
+     */override fun `syncNativeContacts`(`contacts`: List<NativeContactRecord>): OsDomainSyncSummary {
+            return FfiConverterTypeOsDomainSyncSummary.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_sync_native_contacts(
+        it, FfiConverterSequenceTypeNativeContactRecord.lower(`contacts`),_status)
 }
     }
     )
@@ -5294,6 +5648,350 @@ public object FfiConverterTypeMdSpan: FfiConverterRustBuffer<MdSpan> {
 
 
 
+data class NativeAttendeeField (
+    var `name`: kotlin.String, 
+    var `email`: kotlin.String, 
+    var `status`: kotlin.String, 
+    var `isOrganizer`: kotlin.Boolean
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeAttendeeField: FfiConverterRustBuffer<NativeAttendeeField> {
+    override fun read(buf: ByteBuffer): NativeAttendeeField {
+        return NativeAttendeeField(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeAttendeeField) = (
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`email`) +
+            FfiConverterString.allocationSize(value.`status`) +
+            FfiConverterBoolean.allocationSize(value.`isOrganizer`)
+    )
+
+    override fun write(value: NativeAttendeeField, buf: ByteBuffer) {
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`email`, buf)
+            FfiConverterString.write(value.`status`, buf)
+            FfiConverterBoolean.write(value.`isOrganizer`, buf)
+    }
+}
+
+
+
+data class NativeCalendarEventRecord (
+    var `sourceId`: kotlin.String, 
+    var `calendarSourceId`: kotlin.String, 
+    var `calendarName`: kotlin.String, 
+    var `title`: kotlin.String, 
+    var `description`: kotlin.String, 
+    var `location`: kotlin.String, 
+    var `url`: kotlin.String, 
+    var `status`: kotlin.String, 
+    var `isAllDay`: kotlin.Boolean, 
+    var `startEpochMs`: kotlin.Long, 
+    var `endEpochMs`: kotlin.Long?, 
+    var `rrule`: kotlin.String?, 
+    var `reminderMinutes`: List<kotlin.UInt>, 
+    var `organizer`: NativeAttendeeField?, 
+    var `attendees`: List<NativeAttendeeField>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeCalendarEventRecord: FfiConverterRustBuffer<NativeCalendarEventRecord> {
+    override fun read(buf: ByteBuffer): NativeCalendarEventRecord {
+        return NativeCalendarEventRecord(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterOptionalLong.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceUInt.read(buf),
+            FfiConverterOptionalTypeNativeAttendeeField.read(buf),
+            FfiConverterSequenceTypeNativeAttendeeField.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeCalendarEventRecord) = (
+            FfiConverterString.allocationSize(value.`sourceId`) +
+            FfiConverterString.allocationSize(value.`calendarSourceId`) +
+            FfiConverterString.allocationSize(value.`calendarName`) +
+            FfiConverterString.allocationSize(value.`title`) +
+            FfiConverterString.allocationSize(value.`description`) +
+            FfiConverterString.allocationSize(value.`location`) +
+            FfiConverterString.allocationSize(value.`url`) +
+            FfiConverterString.allocationSize(value.`status`) +
+            FfiConverterBoolean.allocationSize(value.`isAllDay`) +
+            FfiConverterLong.allocationSize(value.`startEpochMs`) +
+            FfiConverterOptionalLong.allocationSize(value.`endEpochMs`) +
+            FfiConverterOptionalString.allocationSize(value.`rrule`) +
+            FfiConverterSequenceUInt.allocationSize(value.`reminderMinutes`) +
+            FfiConverterOptionalTypeNativeAttendeeField.allocationSize(value.`organizer`) +
+            FfiConverterSequenceTypeNativeAttendeeField.allocationSize(value.`attendees`)
+    )
+
+    override fun write(value: NativeCalendarEventRecord, buf: ByteBuffer) {
+            FfiConverterString.write(value.`sourceId`, buf)
+            FfiConverterString.write(value.`calendarSourceId`, buf)
+            FfiConverterString.write(value.`calendarName`, buf)
+            FfiConverterString.write(value.`title`, buf)
+            FfiConverterString.write(value.`description`, buf)
+            FfiConverterString.write(value.`location`, buf)
+            FfiConverterString.write(value.`url`, buf)
+            FfiConverterString.write(value.`status`, buf)
+            FfiConverterBoolean.write(value.`isAllDay`, buf)
+            FfiConverterLong.write(value.`startEpochMs`, buf)
+            FfiConverterOptionalLong.write(value.`endEpochMs`, buf)
+            FfiConverterOptionalString.write(value.`rrule`, buf)
+            FfiConverterSequenceUInt.write(value.`reminderMinutes`, buf)
+            FfiConverterOptionalTypeNativeAttendeeField.write(value.`organizer`, buf)
+            FfiConverterSequenceTypeNativeAttendeeField.write(value.`attendees`, buf)
+    }
+}
+
+
+
+data class NativeCalendarRecord (
+    var `sourceId`: kotlin.String, 
+    var `name`: kotlin.String, 
+    var `color`: kotlin.String?, 
+    var `isPrimary`: kotlin.Boolean, 
+    var `description`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeCalendarRecord: FfiConverterRustBuffer<NativeCalendarRecord> {
+    override fun read(buf: ByteBuffer): NativeCalendarRecord {
+        return NativeCalendarRecord(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeCalendarRecord) = (
+            FfiConverterString.allocationSize(value.`sourceId`) +
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterOptionalString.allocationSize(value.`color`) +
+            FfiConverterBoolean.allocationSize(value.`isPrimary`) +
+            FfiConverterString.allocationSize(value.`description`)
+    )
+
+    override fun write(value: NativeCalendarRecord, buf: ByteBuffer) {
+            FfiConverterString.write(value.`sourceId`, buf)
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterOptionalString.write(value.`color`, buf)
+            FfiConverterBoolean.write(value.`isPrimary`, buf)
+            FfiConverterString.write(value.`description`, buf)
+    }
+}
+
+
+
+data class NativeContactRecord (
+    var `sourceId`: kotlin.String, 
+    var `fullName`: kotlin.String, 
+    var `firstName`: kotlin.String, 
+    var `lastName`: kotlin.String, 
+    var `organization`: kotlin.String, 
+    var `notes`: kotlin.String, 
+    var `groups`: List<kotlin.String>, 
+    var `phones`: List<NativePhoneField>, 
+    var `emails`: List<NativeEmailField>, 
+    var `addresses`: List<NativePostalAddress>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeContactRecord: FfiConverterRustBuffer<NativeContactRecord> {
+    override fun read(buf: ByteBuffer): NativeContactRecord {
+        return NativeContactRecord(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceTypeNativePhoneField.read(buf),
+            FfiConverterSequenceTypeNativeEmailField.read(buf),
+            FfiConverterSequenceTypeNativePostalAddress.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeContactRecord) = (
+            FfiConverterString.allocationSize(value.`sourceId`) +
+            FfiConverterString.allocationSize(value.`fullName`) +
+            FfiConverterString.allocationSize(value.`firstName`) +
+            FfiConverterString.allocationSize(value.`lastName`) +
+            FfiConverterString.allocationSize(value.`organization`) +
+            FfiConverterString.allocationSize(value.`notes`) +
+            FfiConverterSequenceString.allocationSize(value.`groups`) +
+            FfiConverterSequenceTypeNativePhoneField.allocationSize(value.`phones`) +
+            FfiConverterSequenceTypeNativeEmailField.allocationSize(value.`emails`) +
+            FfiConverterSequenceTypeNativePostalAddress.allocationSize(value.`addresses`)
+    )
+
+    override fun write(value: NativeContactRecord, buf: ByteBuffer) {
+            FfiConverterString.write(value.`sourceId`, buf)
+            FfiConverterString.write(value.`fullName`, buf)
+            FfiConverterString.write(value.`firstName`, buf)
+            FfiConverterString.write(value.`lastName`, buf)
+            FfiConverterString.write(value.`organization`, buf)
+            FfiConverterString.write(value.`notes`, buf)
+            FfiConverterSequenceString.write(value.`groups`, buf)
+            FfiConverterSequenceTypeNativePhoneField.write(value.`phones`, buf)
+            FfiConverterSequenceTypeNativeEmailField.write(value.`emails`, buf)
+            FfiConverterSequenceTypeNativePostalAddress.write(value.`addresses`, buf)
+    }
+}
+
+
+
+data class NativeEmailField (
+    var `label`: kotlin.String, 
+    var `address`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeEmailField: FfiConverterRustBuffer<NativeEmailField> {
+    override fun read(buf: ByteBuffer): NativeEmailField {
+        return NativeEmailField(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeEmailField) = (
+            FfiConverterString.allocationSize(value.`label`) +
+            FfiConverterString.allocationSize(value.`address`)
+    )
+
+    override fun write(value: NativeEmailField, buf: ByteBuffer) {
+            FfiConverterString.write(value.`label`, buf)
+            FfiConverterString.write(value.`address`, buf)
+    }
+}
+
+
+
+data class NativePhoneField (
+    var `label`: kotlin.String, 
+    var `number`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativePhoneField: FfiConverterRustBuffer<NativePhoneField> {
+    override fun read(buf: ByteBuffer): NativePhoneField {
+        return NativePhoneField(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativePhoneField) = (
+            FfiConverterString.allocationSize(value.`label`) +
+            FfiConverterString.allocationSize(value.`number`)
+    )
+
+    override fun write(value: NativePhoneField, buf: ByteBuffer) {
+            FfiConverterString.write(value.`label`, buf)
+            FfiConverterString.write(value.`number`, buf)
+    }
+}
+
+
+
+data class NativePostalAddress (
+    var `label`: kotlin.String, 
+    var `street`: kotlin.String, 
+    var `city`: kotlin.String, 
+    var `region`: kotlin.String, 
+    var `postalCode`: kotlin.String, 
+    var `country`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativePostalAddress: FfiConverterRustBuffer<NativePostalAddress> {
+    override fun read(buf: ByteBuffer): NativePostalAddress {
+        return NativePostalAddress(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativePostalAddress) = (
+            FfiConverterString.allocationSize(value.`label`) +
+            FfiConverterString.allocationSize(value.`street`) +
+            FfiConverterString.allocationSize(value.`city`) +
+            FfiConverterString.allocationSize(value.`region`) +
+            FfiConverterString.allocationSize(value.`postalCode`) +
+            FfiConverterString.allocationSize(value.`country`)
+    )
+
+    override fun write(value: NativePostalAddress, buf: ByteBuffer) {
+            FfiConverterString.write(value.`label`, buf)
+            FfiConverterString.write(value.`street`, buf)
+            FfiConverterString.write(value.`city`, buf)
+            FfiConverterString.write(value.`region`, buf)
+            FfiConverterString.write(value.`postalCode`, buf)
+            FfiConverterString.write(value.`country`, buf)
+    }
+}
+
+
+
 data class NotificationPayload (
     var `weaveId`: kotlin.String, 
     var `weaveTitle`: kotlin.String, 
@@ -5433,6 +6131,46 @@ public object FfiConverterTypeOnboardingStatus: FfiConverterRustBuffer<Onboardin
             FfiConverterUInt.write(value.`entropyEvents`, buf)
             FfiConverterUInt.write(value.`entropyTarget`, buf)
             FfiConverterBoolean.write(value.`entropyReady`, buf)
+    }
+}
+
+
+
+data class OsDomainSyncSummary (
+    var `domain`: OsDataDomain, 
+    var `permission`: OsPermissionStatus, 
+    var `entityCount`: kotlin.UInt, 
+    var `lastSyncedMs`: kotlin.Long?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeOsDomainSyncSummary: FfiConverterRustBuffer<OsDomainSyncSummary> {
+    override fun read(buf: ByteBuffer): OsDomainSyncSummary {
+        return OsDomainSyncSummary(
+            FfiConverterTypeOsDataDomain.read(buf),
+            FfiConverterTypeOsPermissionStatus.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterOptionalLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: OsDomainSyncSummary) = (
+            FfiConverterTypeOsDataDomain.allocationSize(value.`domain`) +
+            FfiConverterTypeOsPermissionStatus.allocationSize(value.`permission`) +
+            FfiConverterUInt.allocationSize(value.`entityCount`) +
+            FfiConverterOptionalLong.allocationSize(value.`lastSyncedMs`)
+    )
+
+    override fun write(value: OsDomainSyncSummary, buf: ByteBuffer) {
+            FfiConverterTypeOsDataDomain.write(value.`domain`, buf)
+            FfiConverterTypeOsPermissionStatus.write(value.`permission`, buf)
+            FfiConverterUInt.write(value.`entityCount`, buf)
+            FfiConverterOptionalLong.write(value.`lastSyncedMs`, buf)
     }
 }
 
@@ -7929,6 +8667,68 @@ public object FfiConverterTypeOnboardingStage : FfiConverterRustBuffer<Onboardin
 
 
 
+
+enum class OsDataDomain {
+    
+    CONTACTS,
+    CALENDAR;
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeOsDataDomain: FfiConverterRustBuffer<OsDataDomain> {
+    override fun read(buf: ByteBuffer) = try {
+        OsDataDomain.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: OsDataDomain) = 4UL
+
+    override fun write(value: OsDataDomain, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class OsPermissionStatus {
+    
+    NOT_DETERMINED,
+    GRANTED,
+    DENIED,
+    UNSUPPORTED;
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeOsPermissionStatus: FfiConverterRustBuffer<OsPermissionStatus> {
+    override fun read(buf: ByteBuffer) = try {
+        OsPermissionStatus.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: OsPermissionStatus) = 4UL
+
+    override fun write(value: OsPermissionStatus, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
 sealed class PairDeviceStage {
     
     object Idle : PairDeviceStage()
@@ -9441,6 +10241,38 @@ public object FfiConverterOptionalTypeContactProvenance: FfiConverterRustBuffer<
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeNativeAttendeeField: FfiConverterRustBuffer<NativeAttendeeField?> {
+    override fun read(buf: ByteBuffer): NativeAttendeeField? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeNativeAttendeeField.read(buf)
+    }
+
+    override fun allocationSize(value: NativeAttendeeField?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeNativeAttendeeField.allocationSize(value)
+        }
+    }
+
+    override fun write(value: NativeAttendeeField?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeNativeAttendeeField.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypePersonaBadgeInfo: FfiConverterRustBuffer<PersonaBadgeInfo?> {
     override fun read(buf: ByteBuffer): PersonaBadgeInfo? {
         if (buf.get().toInt() == 0) {
@@ -9943,6 +10775,230 @@ public object FfiConverterSequenceTypeMdSpan: FfiConverterRustBuffer<List<MdSpan
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeMdSpan.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeNativeAttendeeField: FfiConverterRustBuffer<List<NativeAttendeeField>> {
+    override fun read(buf: ByteBuffer): List<NativeAttendeeField> {
+        val len = buf.getInt()
+        return List<NativeAttendeeField>(len) {
+            FfiConverterTypeNativeAttendeeField.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativeAttendeeField>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativeAttendeeField.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativeAttendeeField>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativeAttendeeField.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeNativeCalendarEventRecord: FfiConverterRustBuffer<List<NativeCalendarEventRecord>> {
+    override fun read(buf: ByteBuffer): List<NativeCalendarEventRecord> {
+        val len = buf.getInt()
+        return List<NativeCalendarEventRecord>(len) {
+            FfiConverterTypeNativeCalendarEventRecord.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativeCalendarEventRecord>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativeCalendarEventRecord.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativeCalendarEventRecord>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativeCalendarEventRecord.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeNativeCalendarRecord: FfiConverterRustBuffer<List<NativeCalendarRecord>> {
+    override fun read(buf: ByteBuffer): List<NativeCalendarRecord> {
+        val len = buf.getInt()
+        return List<NativeCalendarRecord>(len) {
+            FfiConverterTypeNativeCalendarRecord.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativeCalendarRecord>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativeCalendarRecord.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativeCalendarRecord>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativeCalendarRecord.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeNativeContactRecord: FfiConverterRustBuffer<List<NativeContactRecord>> {
+    override fun read(buf: ByteBuffer): List<NativeContactRecord> {
+        val len = buf.getInt()
+        return List<NativeContactRecord>(len) {
+            FfiConverterTypeNativeContactRecord.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativeContactRecord>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativeContactRecord.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativeContactRecord>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativeContactRecord.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeNativeEmailField: FfiConverterRustBuffer<List<NativeEmailField>> {
+    override fun read(buf: ByteBuffer): List<NativeEmailField> {
+        val len = buf.getInt()
+        return List<NativeEmailField>(len) {
+            FfiConverterTypeNativeEmailField.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativeEmailField>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativeEmailField.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativeEmailField>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativeEmailField.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeNativePhoneField: FfiConverterRustBuffer<List<NativePhoneField>> {
+    override fun read(buf: ByteBuffer): List<NativePhoneField> {
+        val len = buf.getInt()
+        return List<NativePhoneField>(len) {
+            FfiConverterTypeNativePhoneField.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativePhoneField>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativePhoneField.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativePhoneField>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativePhoneField.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeNativePostalAddress: FfiConverterRustBuffer<List<NativePostalAddress>> {
+    override fun read(buf: ByteBuffer): List<NativePostalAddress> {
+        val len = buf.getInt()
+        return List<NativePostalAddress>(len) {
+            FfiConverterTypeNativePostalAddress.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativePostalAddress>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativePostalAddress.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativePostalAddress>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativePostalAddress.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeOsDomainSyncSummary: FfiConverterRustBuffer<List<OsDomainSyncSummary>> {
+    override fun read(buf: ByteBuffer): List<OsDomainSyncSummary> {
+        val len = buf.getInt()
+        return List<OsDomainSyncSummary>(len) {
+            FfiConverterTypeOsDomainSyncSummary.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<OsDomainSyncSummary>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeOsDomainSyncSummary.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<OsDomainSyncSummary>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeOsDomainSyncSummary.write(it, buf)
         }
     }
 }

@@ -263,6 +263,22 @@ final class IosPlatformHost: PlatformHost {
         return true
     }
 
+    func osPermissionStatus(domain: OsDataDomain) -> OsPermissionStatus {
+        IosPimBridge.shared.osPermissionStatus(domain: domain)
+    }
+
+    func ensureOsDomainStarted(domain: OsDataDomain) -> Bool {
+        IosPimBridge.shared.ensureOsDomainStarted(domain: domain, node: attachedNode)
+    }
+
+    func presentNativeAddContact(contact: NativeContactRecord) -> Bool {
+        IosPimBridge.shared.presentNativeAddContact(contact)
+    }
+
+    func presentNativeAddCalendarEvent(event: NativeCalendarEventRecord) -> Bool {
+        IosPimBridge.shared.presentNativeAddCalendarEvent(event)
+    }
+
     func onEvent(event: NodeEvent) {
         if case let .notify(notification) = event {
             SubverseNotifications.shared.postWeaveNotification(notification)
