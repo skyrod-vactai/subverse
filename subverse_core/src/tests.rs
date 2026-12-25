@@ -10952,6 +10952,195 @@ END:VCARD\r\n";
         let _ = std::fs::remove_file(&hub_db);
     }
 
+    #[test]
+    fn interactive_kcats_tutorial_relay_only_and_sibling_weave_sync() {
+        struct TutorialEnvGuard {
+            prev: Option<String>,
+        }
+        impl Drop for TutorialEnvGuard {
+            fn drop(&mut self) {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var("SUBVERSE_TUTORIAL_PUBLISHER_ROOT", v),
+                    None => std::env::remove_var("SUBVERSE_TUTORIAL_PUBLISHER_ROOT"),
+                }
+            }
+        }
+        let _env_guard = TutorialEnvGuard {
+            prev: std::env::var("SUBVERSE_TUTORIAL_PUBLISHER_ROOT").ok(),
+        };
+
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_tut_rel_hub_{unique_ns}.db"));
+        let db_pub = std::env::temp_dir().join(format!("subverse_tut_rel_pub_{unique_ns}.db"));
+        let db_laptop = std::env::temp_dir().join(format!("subverse_tut_rel_laptop_{unique_ns}.db"));
+        let db_phone = std::env::temp_dir().join(format!("subverse_tut_rel_phone_{unique_ns}.db"));
+
+        let ks_pub = Arc::new(Mutex::new(HashMap::new()));
+        let ks_laptop = Arc::new(Mutex::new(HashMap::new()));
+        let ks_phone = Arc::new(Mutex::new(HashMap::new()));
+
+        let (publisher, _) = provision_via_onboarding(
+            &cache_dir,
+            &schemas_dir,
+            &db_pub,
+            Arc::clone(&ks_pub),
+            "Tutorial Publisher",
+            "Curriculum Author",
+            "Publishes kcats tutorials",
+        );
+        let pub_root = publisher.keys_snapshot().root_address;
+        std::env::set_var("SUBVERSE_TUTORIAL_PUBLISHER_ROOT", &pub_root);
+
+        let (laptop, _) = provision_via_onboarding(
+            &cache_dir,
+            &schemas_dir,
+            &db_laptop,
+            Arc::clone(&ks_laptop),
+            "Alice Laptop",
+            "Alice",
+            "Learning kcats",
+        );
+        let phone = SubverseNode::new_unprovisioned(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_phone.to_string_lossy().to_string(),
+            "Alice Android".to_string(),
+            Arc::new(SharedKeystoreHost {
+                store: Arc::clone(&ks_phone),
+            }),
+        );
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+
+        // Connect ONLY via relay hub — NO direct peer_connect to publisher!
+        assert!(publisher.connect_relay(hub_addr.clone()).ok);
+        assert!(laptop.connect_relay(hub_addr.clone()).ok);
+        assert!(phone.connect_relay(hub_addr.clone()).ok);
+
+        // 1. Publish Chapter 1 curriculum
+        let publish_src = include_str!("../../scripts/publish_tutorial.kcats");
+        let pub_res = publisher.eval_kcats("workspace".to_string(), publish_src.to_string());
+        assert!(pub_res.ok, "publish_tutorial.kcats failed: {:?}", pub_res.error_message);
+        publisher.drop_slot(0);
+
+        let item_texts = |node: &SubverseNode| -> Vec<String> {
+            node.weave_items("weave_kcats_tutorial".to_string())
+                .into_iter()
+                .map(|m| {
+                    m.content
+                        .nodes
+                        .iter()
+                        .map(|n| match &n.kind {
+                            UiKind::Text { value, .. } => value.clone(),
+                            UiKind::ProgressBar { label, detail, .. } => {
+                                format!("{label} | {detail}")
+                            }
+                            other => format!("{other:?}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .collect()
+        };
+
+        // 2. Enable tutorial on Laptop (connected ONLY via relay hub) and verify curriculum syncs
+        let en = laptop.enable_battery_weave("kcats_tutorial".to_string());
+        assert!(en.ok, "enable kcats_tutorial failed: {:?}", en.error_message);
+        let laptop_synced = wait_until(12_000, || {
+            let texts = item_texts(&laptop);
+            texts.iter().any(|t| t.contains("Lesson 1.1:"))
+                && texts.iter().any(|t| t.contains("0/8 topics completed"))
+        });
+        assert!(
+            laptop_synced,
+            "Laptop did not sync tutorial curriculum over relay-only hub; got: {:?}",
+            item_texts(&laptop)
+        );
+
+        // Solve Lesson 1.1 on Laptop (1/8 -> Lesson 1.2)
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "50 check-answer".to_string()).ok);
+        assert!(
+            wait_until(6_000, || {
+                let texts = item_texts(&laptop);
+                texts.iter().any(|t| t.contains("Lesson 1.2:"))
+                    && texts.iter().any(|t| t.contains("1/8 topics completed"))
+            }),
+            "Laptop did not advance to Lesson 1.2; got: {:?}",
+            item_texts(&laptop)
+        );
+
+        // 3. Pair Phone with Laptop; Phone should auto-sync `weave_kcats_tutorial` AND curriculum + 1/8 progress WITHOUT manually calling enable_battery_weave!
+        let PairDeviceStage::WaitingForExistingDevice { qr_payload, .. } =
+            phone.start_pair_new_device()
+        else {
+            panic!("expected phone WaitingForExistingDevice");
+        };
+        assert!(laptop.submit_scanned_pair_qr(qr_payload).ok);
+        let mut sess_id = None;
+        for _ in 0..50 {
+            if let PairDeviceStage::Confirming { session_id, is_authorizer: true, .. } =
+                laptop.device_pair_status()
+            {
+                sess_id = Some(session_id);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(laptop.confirm_device_pairing(sess_id.expect("Laptop Confirming")).ok);
+        assert!(
+            wait_until(12_000, || {
+                matches!(phone.device_pair_status(), PairDeviceStage::Completed { .. })
+                    && phone.onboarding_status().stage == OnboardingStage::Ready
+            }),
+            "Phone failed pairing"
+        );
+
+        let phone_synced = wait_until(12_000, || {
+            let texts = item_texts(&phone);
+            texts.iter().any(|t| t.contains("Lesson 1.2:"))
+                && texts.iter().any(|t| t.contains("1/8 topics completed"))
+        });
+        assert!(
+            phone_synced,
+            "Phone did not auto-sync kcats_tutorial weave + curriculum + 1/8 progress from Laptop over relay; weaves={:?}, items={:?}",
+            phone.weaves().into_iter().map(|w| w.weave_id).collect::<Vec<_>>(),
+            item_texts(&phone)
+        );
+
+        drop(phone);
+        drop(laptop);
+        drop(publisher);
+        let _ = TOKIO_RT.block_on(kcats_p2p::peer_stop(hub_peer).into_future());
+        let _ = std::fs::remove_file(&db_pub);
+        let _ = std::fs::remove_file(&db_laptop);
+        let _ = std::fs::remove_file(&db_phone);
+        let _ = std::fs::remove_file(&hub_db);
+    }
+
     fn wait_until<F>(timeout_ms: u64, mut cond: F) -> bool
     where
         F: FnMut() -> bool,
@@ -12437,5 +12626,169 @@ END:VCARD\r\n";
             "expected empty active_relays_for_us after remove_saved_relay({hub_addr}), got {:?} saved={:?}",
             after_rm.active_relays_for_us,
             alice.saved_relays()
+        );
+    }
+
+    #[test]
+    fn parcel_creates_shared_followed_stream_from_name_or_object_and_sends_to_convo() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_a = std::env::temp_dir().join(format!("subverse_parcel_a_{unique_ns}.db"));
+        let db_b = std::env::temp_dir().join(format!("subverse_parcel_b_{unique_ns}.db"));
+        let ks_a = Arc::new(Mutex::new(HashMap::new()));
+        let ks_b = Arc::new(Mutex::new(HashMap::new()));
+
+        let alice = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_a.to_string_lossy().to_string(),
+            "Alice".to_string(),
+            Arc::new(SharedKeystoreHost { store: ks_a }),
+        );
+        let bob = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_b.to_string_lossy().to_string(),
+            "Bob".to_string(),
+            Arc::new(SharedKeystoreHost { store: ks_b }),
+        );
+        introduce_via_qr(&alice, &bob, "Bob", "Alice", true);
+        let b_root = bob.public_identity().address;
+        let dm_b_on_a = format!("peer:{}", &b_root[..16.min(b_root.len())]);
+
+        // 1. String name -> shared, followed StreamIn pipe with StreamMeta title, draggable to Convo.
+        let r1 = alice.eval_kcats("workspace".to_string(), r#""Trip Photos" parcel"#.to_string());
+        assert!(r1.ok, "string parcel failed: {:?}", r1.error_message);
+        let sid1 = {
+            let guard = alice.inner.lock().unwrap();
+            let top = guard.env.stack.front().expect("StreamIn on ToS");
+            match top {
+                Item::StreamIn(s) => s.stream_id.clone(),
+                other => panic!("expected StreamIn pipe from string parcel, got {other:?}"),
+            }
+        };
+        {
+            let shared = kcats_db::open_shared_store(&alice.db_path).unwrap();
+            let store = shared.lock().unwrap();
+            let followed = store.list_followed_streams().unwrap();
+            let entry = followed.iter().find(|(s, _)| s == &sid1);
+            assert_eq!(entry, Some(&(sid1.clone(), true)), "parcel stream must be followed with share=true");
+        }
+        // Drag directly to Convo (slot 0 -> DM with Bob).
+        let send1 = alice.send_stack_slot_to_weave(0, dm_b_on_a.clone());
+        assert!(send1.ok, "sending string parcel to convo failed: {:?}", send1.error_message);
+
+        // 2. Content object with title -> StreamMeta titled "Field Note" + Note appended, followed & shared.
+        let r2 = alice.eval_kcats(
+            "workspace".to_string(),
+            r#"[[type Note] [id "n_parcel_1"] [title "Field Note"] [text "Packaged!"]] association parcel"#.to_string(),
+        );
+        assert!(r2.ok, "object parcel failed: {:?}", r2.error_message);
+        let sid2 = {
+            let guard = alice.inner.lock().unwrap();
+            let top = guard.env.stack.front().expect("StreamIn on ToS");
+            match top {
+                Item::StreamIn(s) => s.stream_id.clone(),
+                other => panic!("expected StreamIn pipe from object parcel, got {other:?}"),
+            }
+        };
+        assert_ne!(sid1, sid2);
+        {
+            let shared = kcats_db::open_shared_store(&alice.db_path).unwrap();
+            let store = shared.lock().unwrap();
+            let followed = store.list_followed_streams().unwrap();
+            assert_eq!(
+                followed.iter().find(|(s, _)| s == &sid2),
+                Some(&(sid2.clone(), true)),
+                "object parcel stream must be followed with share=true"
+            );
+        }
+        let q_meta = alice.eval_kcats(
+            "workspace".to_string(),
+            format!(r#"[[s? StreamMeta [[_stream_id "{sid2}"]]]] [s?.title] graph-query encodejson"#),
+        );
+        assert!(q_meta.ok, "query StreamMeta failed: {:?}", q_meta.error_message);
+        let meta_json = {
+            let guard = alice.inner.lock().unwrap();
+            guard.env.stack.front().and_then(item_as_str).unwrap_or_default()
+        };
+        assert!(
+            meta_json.contains("Field Note"),
+            "expected StreamMeta title 'Field Note', got {meta_json:?}"
+        );
+        alice.drop_slot(0);
+        let q_note = alice.eval_kcats(
+            "workspace".to_string(),
+            format!(r#"[[n? Note [[_stream_id "{sid2}"]]]] [n?.text] graph-query encodejson"#),
+        );
+        assert!(q_note.ok, "query Note failed: {:?}", q_note.error_message);
+        let note_json = {
+            let guard = alice.inner.lock().unwrap();
+            guard.env.stack.front().and_then(item_as_str).unwrap_or_default()
+        };
+        assert!(
+            note_json.contains("Packaged!"),
+            "expected appended Note 'Packaged!' in parcel stream, got {note_json:?}"
+        );
+        alice.drop_slot(0);
+
+        // 3. Existing StreamIn pipe -> idempotent follow+share, returns same stream.
+        let r3 = alice.eval_kcats("workspace".to_string(), "parcel".to_string());
+        assert!(r3.ok, "pipe parcel failed: {:?}", r3.error_message);
+        let sid3 = {
+            let guard = alice.inner.lock().unwrap();
+            match guard.env.stack.front() {
+                Some(Item::StreamIn(s)) => s.stream_id.clone(),
+                other => panic!("expected StreamIn pipe from pipe parcel, got {other:?}"),
+            }
+        };
+        assert_eq!(sid3, sid2, "calling parcel on an existing StreamIn should keep the same stream");
+
+        // 4. Content object without title -> falls back to type name ("Note") and appends it.
+        let r4 = alice.eval_kcats(
+            "workspace".to_string(),
+            r#"[[type Note] [id "n_parcel_2"] [text "Untitled"]] association parcel"#.to_string(),
+        );
+        assert!(r4.ok, "untitled object parcel failed: {:?}", r4.error_message);
+        let sid4 = {
+            let guard = alice.inner.lock().unwrap();
+            match guard.env.stack.front() {
+                Some(Item::StreamIn(s)) => s.stream_id.clone(),
+                other => panic!("expected StreamIn pipe from untitled object parcel, got {other:?}"),
+            }
+        };
+        let q_meta4 = alice.eval_kcats(
+            "workspace".to_string(),
+            format!(r#"[[s? StreamMeta [[_stream_id "{sid4}"]]]] [s?.title] graph-query encodejson"#),
+        );
+        assert!(q_meta4.ok, "query untitled StreamMeta failed: {:?}", q_meta4.error_message);
+        let meta4_json = {
+            let guard = alice.inner.lock().unwrap();
+            guard.env.stack.front().and_then(item_as_str).unwrap_or_default()
+        };
+        assert!(
+            meta4_json.contains("Note"),
+            "expected fallback StreamMeta title 'Note', got {meta4_json:?}"
+        );
+
+        // 5. Sandboxed weave dictionary revokes `parcel`.
+        let parcel_word = match parse_kcats_literal("[parcel]") {
+            Item::List(l) => match l.front() {
+                Some(Item::Word(w)) => w.clone(),
+                other => panic!("expected Word inside [parcel], got {other:?}"),
+            },
+            other => panic!("expected List for [parcel], got {other:?}"),
+        };
+        let guard = alice.inner.lock().unwrap();
+        assert!(
+            guard.weave_dict.get_entry(&parcel_word).is_none(),
+            "parcel must be revoked in sandboxed weave dictionary"
         );
     }

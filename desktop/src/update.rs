@@ -2761,9 +2761,17 @@ impl SubverseDesktop {
                     return iced::clipboard::write(payload);
                 }
                 OnboardingAction::OpenLinkDeviceModal => {
+                    let mut st = self.node.device_pair_status();
+                    if matches!(
+                        st,
+                        PairDeviceStage::Completed { .. } | PairDeviceStage::Failed { .. }
+                    ) {
+                        self.node.cancel_device_pairing();
+                        st = PairDeviceStage::Idle;
+                    }
                     self.onboarding.pair_modal_open = true;
                     self.onboarding.pair_error = None;
-                    self.onboarding.sync_pair_stage(self.node.device_pair_status());
+                    self.onboarding.sync_pair_stage(st);
                 }
                 OnboardingAction::CloseLinkDeviceModal => {
                     self.node.cancel_device_pairing();
@@ -2789,9 +2797,11 @@ impl SubverseDesktop {
                 OnboardingAction::ConfirmDevicePair(session_id) => {
                     let out = self.node.confirm_device_pairing(session_id);
                     if out.ok {
+                        self.node.cancel_device_pairing();
                         self.onboarding.pair_modal_open = false;
                         self.onboarding.pair_uri_input.clear();
                         self.onboarding.pair_error = None;
+                        self.onboarding.sync_pair_stage(PairDeviceStage::Idle);
                         self.delegation_info = self.node.device_delegation_info();
                         self.status_note = Some("Paired new device cleanly".to_string());
                         self.refresh_weaves();

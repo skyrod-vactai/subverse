@@ -764,9 +764,23 @@ pub(crate) async fn launch_custom_weave_instance_async(
                         format!("new-weave role-output '{role}' stream-open failed: {e:?}")
                     })?;
                 grant_stream_to_persona(db_path, &ak.root_address, &role_cap.stream_id);
-                for slot_hex in &ak.base_known_device_slots {
-                    let sib_cap = ak.derive_role_read_cap_for_slot(role, slot_hex);
-                    grant_stream_to_persona(db_path, &ak.root_address, &sib_cap.stream_id);
+                for (epoch, ep_sec) in ak.all_vault_epoch_secrets() {
+                    let own_ep_cap = ak.derive_role_read_cap_for_slot_at_epoch(
+                        role,
+                        &ak.base_device_slot_hex,
+                        epoch,
+                        &ep_sec,
+                    );
+                    grant_stream_to_persona(db_path, &ak.root_address, &own_ep_cap.stream_id);
+                    for slot_hex in &ak.base_known_device_slots {
+                        let sib_cap = ak.derive_role_read_cap_for_slot_at_epoch(
+                            role,
+                            slot_hex,
+                            epoch,
+                            &ep_sec,
+                        );
+                        grant_stream_to_persona(db_path, &ak.root_address, &sib_cap.stream_id);
+                    }
                 }
                 resolved_outputs.push(opened);
             }
@@ -1143,9 +1157,19 @@ pub(crate) fn apply_persisted_weave_item(
     let peer_author_pk = entries.get("peer_author_pk").and_then(extract_bytes_32);
 
     if kind == WeaveKind::Custom {
-        if from_sibling {
+        let is_safe_sibling_battery = battery_id
+            .as_deref()
+            .and_then(find_battery_template)
+            .is_some()
+            && extract_spec_list(entries.get("outputs")).is_empty();
+        if from_sibling && !is_safe_sibling_battery {
             // Never launch or take over writing to a sibling's custom weave outputs.
             return None;
+        }
+        if let Some(ref bid) = battery_id {
+            if !guard.seeded_batteries.contains(bid) {
+                guard.seeded_batteries.push(bid.clone());
+            }
         }
         let incoming_meta_opt = parse_custom_weave_spec_meta(spec_item).ok();
         let incoming_prog_src = incoming_meta_opt

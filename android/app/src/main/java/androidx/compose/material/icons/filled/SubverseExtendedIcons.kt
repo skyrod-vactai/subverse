@@ -387,3 +387,119 @@ val Icons.Filled.Waves: ImageVector
         return _waves!!
     }
 private var _waves: ImageVector? = null
+
+val Icons.Filled.ViewList: ImageVector
+    get() {
+        if (_viewList != null) return _viewList!!
+        _viewList = materialIcon(name = "Filled.ViewList") {
+            materialPath {
+                moveTo(3.0f, 14.0f)
+                horizontalLineToRelative(4.0f)
+                verticalLineToRelative(-4.0f)
+                horizontalLineTo(3.0f)
+                verticalLineToRelative(4.0f)
+                close()
+                moveTo(3.0f, 19.0f)
+                horizontalLineToRelative(4.0f)
+                verticalLineToRelative(-4.0f)
+                horizontalLineTo(3.0f)
+                verticalLineToRelative(4.0f)
+                close()
+                moveTo(3.0f, 9.0f)
+                horizontalLineToRelative(4.0f)
+                verticalLineTo(5.0f)
+                horizontalLineTo(3.0f)
+                verticalLineToRelative(4.0f)
+                close()
+                moveTo(8.0f, 14.0f)
+                horizontalLineToRelative(13.0f)
+                verticalLineToRelative(-4.0f)
+                horizontalLineTo(8.0f)
+                verticalLineToRelative(4.0f)
+                close()
+                moveTo(8.0f, 19.0f)
+                horizontalLineToRelative(13.0f)
+                verticalLineToRelative(-4.0f)
+                horizontalLineTo(8.0f)
+                verticalLineToRelative(4.0f)
+                close()
+                moveTo(8.0f, 5.0f)
+                verticalLineToRelative(4.0f)
+                horizontalLineToRelative(13.0f)
+                verticalLineTo(5.0f)
+                horizontalLineTo(8.0f)
+                close()
+            }
+        }
+        return _viewList!!
+    }
+private var _viewList: ImageVector? = null
+
+val Icons.Filled.GridView: ImageVector
+    get() {
+        if (_gridView != null) return _gridView!!
+        _gridView = materialIcon(name = "Filled.GridView") {
+            materialPath {
+                moveTo(3.0f, 3.0f)
+                horizontalLineToRelative(8.0f)
+                verticalLineToRelative(8.0f)
+                horizontalLineTo(3.0f)
+                close()
+                moveTo(13.0f, 3.0f)
+                horizontalLineToRelative(8.0f)
+                verticalLineToRelative(8.0f)
+                horizontalLineToRelative(-8.0f)
+                close()
+                moveTo(3.0f, 13.0f)
+                horizontalLineToRelative(8.0f)
+                verticalLineToRelative(8.0f)
+                horizontalLineTo(3.0f)
+                close()
+                moveTo(13.0f, 13.0f)
+                horizontalLineToRelative(8.0f)
+                verticalLineToRelative(8.0f)
+                horizontalLineToRelative(-8.0f)
+                close()
+            }
+        }
+        return _gridView!!
+    }
+private var _gridView: ImageVector? = null
+
+val Icons.Filled.TableChart: ImageVector
+    get() {
+        if (_tableChart != null) return _tableChart!!
+        _tableChart = materialIcon(name = "Filled.TableChart") {
+            materialPath {
+                moveTo(10.0f, 10.02f)
+                horizontalLineToRelative(5.0f)
+                verticalLineTo(21.0f)
+                horizontalLineToRelative(-5.0f)
+                close()
+                moveTo(17.0f, 21.0f)
+                horizontalLineToRelative(3.0f)
+                curveToRelative(1.1f, 0.0f, 2.0f, -0.9f, 2.0f, -2.0f)
+                verticalLineToRelative(-9.0f)
+                horizontalLineToRelative(-5.0f)
+                verticalLineToRelative(11.0f)
+                close()
+                moveTo(20.0f, 3.0f)
+                horizontalLineTo(5.0f)
+                curveToRelative(-1.1f, 0.0f, -2.0f, 0.9f, -2.0f, 2.0f)
+                verticalLineToRelative(3.0f)
+                horizontalLineToRelative(19.0f)
+                verticalLineTo(5.0f)
+                curveToRelative(0.0f, -1.1f, -0.9f, -2.0f, -2.0f, -2.0f)
+                close()
+                moveTo(3.0f, 19.0f)
+                curveToRelative(0.0f, 1.1f, 0.9f, 2.0f, 2.0f, 2.0f)
+                horizontalLineToRelative(3.0f)
+                verticalLineTo(10.0f)
+                horizontalLineTo(3.0f)
+                verticalLineToRelative(9.0f)
+                close()
+            }
+        }
+        return _tableChart!!
+    }
+private var _tableChart: ImageVector? = null

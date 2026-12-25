@@ -1,7 +1,7 @@
 use crate::selectable_text::{selectable_rich_text, selectable_text};
 use crate::theme::{
     card_box, chip_box, hue_to_color, message_bubble_box, primary_button, subtle_button,
-    txt as text, with_tooltip, Palette, EMOJI_FONT,
+    txt as text, view_mode_icon, with_tooltip, Palette, EMOJI_FONT,
 };
 use crate::visual_hash::{copy_id_chip, visual_hash_badge, IdBadgeAction};
 use iced::font::{Style as FontStyle, Weight as FontWeight};
@@ -1897,46 +1897,43 @@ fn render_ui_node<'a>(
             if !ignore_overrides && (items.len() >= 2 || *is_set || *truncated_count > 0) {
                 let mut mode_bar = row![].spacing(6).align_y(Alignment::Center);
                 if items.len() >= 2 {
-                    mode_bar = mode_bar.push(
-                        button(text("List").size(11))
-                            .padding([3, 9])
-                            .style(subtle_button(
-                                dark,
-                                active_mode == CollectionMode::List,
-                                6.0,
-                            ))
+                    let list_active = active_mode == CollectionMode::List;
+                    mode_bar = mode_bar.push(with_tooltip(
+                        button(view_mode_icon(CollectionMode::List, list_active, dark))
+                            .padding([4, 6])
+                            .style(subtle_button(dark, list_active, 6.0))
                             .on_press(UiAction::SetCollectionMode {
                                 node_id: node.id,
                                 mode: CollectionMode::List,
                             }),
-                    );
-                    mode_bar = mode_bar.push(
-                        button(text("Grid").size(11))
-                            .padding([3, 9])
-                            .style(subtle_button(
-                                dark,
-                                active_mode == CollectionMode::Grid,
-                                6.0,
-                            ))
+                        "List view",
+                        dark,
+                    ));
+                    let grid_active = active_mode == CollectionMode::Grid;
+                    mode_bar = mode_bar.push(with_tooltip(
+                        button(view_mode_icon(CollectionMode::Grid, grid_active, dark))
+                            .padding([4, 6])
+                            .style(subtle_button(dark, grid_active, 6.0))
                             .on_press(UiAction::SetCollectionMode {
                                 node_id: node.id,
                                 mode: CollectionMode::Grid,
                             }),
-                    );
+                        "Grid view",
+                        dark,
+                    ));
                     if *supports_table {
-                        mode_bar = mode_bar.push(
-                            button(text("Table").size(11))
-                                .padding([3, 9])
-                                .style(subtle_button(
-                                    dark,
-                                    active_mode == CollectionMode::Table,
-                                    6.0,
-                                ))
+                        let table_active = active_mode == CollectionMode::Table;
+                        mode_bar = mode_bar.push(with_tooltip(
+                            button(view_mode_icon(CollectionMode::Table, table_active, dark))
+                                .padding([4, 6])
+                                .style(subtle_button(dark, table_active, 6.0))
                                 .on_press(UiAction::SetCollectionMode {
                                     node_id: node.id,
                                     mode: CollectionMode::Table,
                                 }),
-                        );
+                            "Table view",
+                            dark,
+                        ));
                     }
                 }
 

@@ -1,8 +1,12 @@
 use iced::advanced::graphics::text::{cosmic_text, font_system};
 use iced::advanced::text::Highlighter;
 use iced::border;
-use iced::widget::{button, container, text, tooltip};
-use iced::{Background, Border, Color, Element, Font, Theme};
+use iced::widget::{button, canvas, container, text, tooltip, Canvas};
+use iced::{
+    mouse, Background, Border, Color, Element, Font, Length, Point, Rectangle, Renderer, Shadow,
+    Size, Theme, Vector,
+};
+use subverse_core::CollectionMode;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -823,6 +827,121 @@ pub fn tooltip_box(dark: bool) -> impl Fn(&Theme) -> container::Style {
             ..Default::default()
         }
     }
+}
+
+pub fn floating_pill_box(dark: bool, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| {
+        let p = Palette::for_theme(dark);
+        let bg = if dark {
+            Color::from_rgba(0.106, 0.133, 0.180, 0.88)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.90)
+        };
+        container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: p.border_subtle,
+                width: 1.0,
+                radius: radius.into(),
+            },
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.38 } else { 0.14 }),
+                offset: Vector::new(0.0, 2.0),
+                blur_radius: 8.0,
+            },
+            text_color: Some(p.text_primary),
+        }
+    }
+}
+
+struct ViewModeIconCanvas {
+    mode: CollectionMode,
+    color: Color,
+}
+
+impl<M> canvas::Program<M> for ViewModeIconCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        let c = self.color;
+
+        match self.mode {
+            CollectionMode::List => {
+                let row_h = (h * 0.15).max(1.8);
+                let dot_w = row_h;
+                let gap = (w * 0.14).max(1.8);
+                let bar_x = dot_w + gap;
+                let bar_w = (w - bar_x).max(2.0);
+                for frac in [0.14, 0.43, 0.72] {
+                    let y = h * frac;
+                    frame.fill_rectangle(Point::new(0.0, y), Size::new(dot_w, row_h), c);
+                    frame.fill_rectangle(Point::new(bar_x, y), Size::new(bar_w, row_h), c);
+                }
+            }
+            CollectionMode::Grid => {
+                let gap = (w * 0.16).max(2.0);
+                let cell_w = ((w - gap) * 0.5).max(2.0);
+                let cell_h = ((h - gap) * 0.5).max(2.0);
+                for (col, row) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                    frame.fill_rectangle(
+                        Point::new(col * (cell_w + gap), row * (cell_h + gap)),
+                        Size::new(cell_w, cell_h),
+                        c,
+                    );
+                }
+            }
+            CollectionMode::Table => {
+                let stroke_w = 1.4;
+                let header_h = (h * 0.28).max(3.0);
+                // Header bar
+                frame.fill_rectangle(Point::new(0.0, 0.5), Size::new(w, header_h), c);
+                // Outer frame
+                frame.stroke_rectangle(
+                    Point::new(0.5, 0.5),
+                    Size::new((w - 1.0).max(1.0), (h - 1.0).max(1.0)),
+                    canvas::Stroke::default()
+                        .with_color(c)
+                        .with_width(stroke_w),
+                );
+                // Middle horizontal divider
+                let mid_y = header_h + (h - header_h) * 0.5;
+                frame.fill_rectangle(Point::new(0.5, mid_y), Size::new(w - 1.0, 1.1), c);
+                // Vertical column divider below header
+                let mid_x = w * 0.5;
+                frame.fill_rectangle(
+                    Point::new(mid_x - 0.55, header_h),
+                    Size::new(1.1, (h - header_h - 0.5).max(1.0)),
+                    c,
+                );
+            }
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Crisp 14×14 vector icon for `CollectionMode::{List, Grid, Table}`.
+pub fn view_mode_icon<'a, M: 'a>(
+    mode: CollectionMode,
+    active: bool,
+    dark: bool,
+) -> Element<'a, M> {
+    let p = Palette::for_theme(dark);
+    let color = if active { p.accent } else { p.text_muted };
+    Canvas::new(ViewModeIconCanvas { mode, color })
+        .width(Length::Fixed(14.0))
+        .height(Length::Fixed(14.0))
+        .into()
 }
 
 pub fn with_tooltip<'a, Message: 'a>(
