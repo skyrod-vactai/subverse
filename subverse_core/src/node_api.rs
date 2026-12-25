@@ -3332,6 +3332,9 @@ impl SubverseNode {
         };
         let mut env_val = overlay.env;
         let overlay_namespaces = overlay.overlay_namespaces;
+        let pre_overlay_dict = overlay.pre_overlay_dict;
+        let overlay_words_ptr = overlay.overlay_words_ptr;
+        let overlay_modules_len = overlay.overlay_modules_len;
         let program_with_handler = format!("{trimmed} handle");
         let parse_res = serialize::parse_input(&mut env_val, program_with_handler);
 
@@ -3372,7 +3375,13 @@ impl SubverseNode {
                 } else {
                     Vec::new()
                 };
-                strip_weave_overlay(&mut env_val, &overlay_namespaces);
+                strip_weave_overlay(
+                    &mut env_val,
+                    &overlay_namespaces,
+                    pre_overlay_dict,
+                    overlay_words_ptr,
+                    overlay_modules_len,
+                );
 
                 let mut guard = self.inner.lock().unwrap();
                 guard.env = env_val;
@@ -3446,7 +3455,13 @@ impl SubverseNode {
                 }
             }
             Err(e) => {
-                strip_weave_overlay(&mut env_val, &overlay_namespaces);
+                strip_weave_overlay(
+                    &mut env_val,
+                    &overlay_namespaces,
+                    pre_overlay_dict,
+                    overlay_words_ptr,
+                    overlay_modules_len,
+                );
                 let depth = env_val.stack.len() as u32;
                 let mut guard = self.inner.lock().unwrap();
                 guard.env = env_val;

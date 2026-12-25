@@ -29,6 +29,18 @@ pub(crate) struct KcatsModuleRecord {
     pub(crate) declared_schemas: Vec<String>,
 }
 
+#[derive(Clone)]
+struct CachedWorkspaceOverlay {
+    base_words_ptr: usize,
+    base_modules: Vec<Namespace>,
+    module_sig: Vec<(String, String)>,
+    dict: Dictionary,
+    overlay_namespaces: Vec<Namespace>,
+    peer_modules: HashMap<Namespace, String>,
+    local_modules: HashMap<Namespace, String>,
+    active_suggest_quotations: Vec<Item>,
+}
+
 #[derive(Default)]
 struct CachedSchemaGraph {
     commit_seq: i64,
@@ -43,6 +55,7 @@ struct CachedSchemaGraph {
     compiled_trampolines:
         HashMap<(String, bool), (Namespace, Vec<(kcats::types::Word, DictEntry)>)>,
     compiled_overlays: HashMap<String, (Namespace, Vec<(kcats::types::Word, DictEntry)>)>,
+    workspace_overlay: Option<CachedWorkspaceOverlay>,
 }
 
 pub(crate) struct SchemaModuleRegistry {
@@ -86,11 +99,13 @@ impl SchemaModuleRegistry {
         let scopes = std::mem::take(&mut guard.module_scopes);
         let trampolines = std::mem::take(&mut guard.compiled_trampolines);
         let overlays = std::mem::take(&mut guard.compiled_overlays);
+        let ws_overlay = guard.workspace_overlay.take();
         *guard = loaded;
         guard.functional_dict = func_dict;
         guard.module_scopes = scopes;
         guard.compiled_trampolines = trampolines;
         guard.compiled_overlays = overlays;
+        guard.workspace_overlay = ws_overlay;
         true
     }
 
@@ -393,6 +408,7 @@ fn load_schema_graph_from_store(
         functional_dict: None,
         compiled_trampolines: HashMap::new(),
         compiled_overlays: HashMap::new(),
+        workspace_overlay: None,
     }
 }
 
@@ -801,6 +817,9 @@ pub(crate) struct WeaveOverlayEnv {
     pub(crate) peer_modules: HashMap<Namespace, String>,
     pub(crate) local_modules: HashMap<Namespace, String>,
     pub(crate) active_suggest_quotations: Vec<Item>,
+    pub(crate) pre_overlay_dict: Dictionary,
+    pub(crate) overlay_words_ptr: usize,
+    pub(crate) overlay_modules_len: usize,
 }
 
 fn compile_trampolined_module(
@@ -950,6 +969,53 @@ pub(crate) fn build_weave_overlay_env(
 ) -> WeaveOverlayEnv {
     let mut env = guard.env.clone();
     env.dictionary.type_oracle = Some(guard.schema_registry.clone());
+    let pre_overlay_dict = env.dictionary.clone();
+    let base_words_ptr = &*pre_overlay_dict.words as *const _ as usize;
+
+    let local_roots: HashSet<String> = guard.personas_keys.keys().cloned().collect();
+    let weave_opt = guard.weaves.get(weave_id);
+    let is_workspace = weave_opt.is_none_or(|w| w.kind == WeaveKind::Workspace);
+
+    let db_modules = guard
+        .schema_registry
+        .modules_for_weave(weave_opt, &local_roots);
+
+    let ws_mod_sig: Vec<(String, String)> = if is_workspace {
+        let sig: Vec<(String, String)> = db_modules
+            .iter()
+            .map(|(m, _, _)| (m.id.clone(), m.code_src.clone()))
+            .collect();
+        let cached_ws = guard
+            .schema_registry
+            .cache
+            .lock()
+            .unwrap()
+            .workspace_overlay
+            .clone();
+        if let Some(hit) = cached_ws {
+            if hit.base_words_ptr == base_words_ptr
+                && hit.base_modules == pre_overlay_dict.modules
+                && hit.module_sig == sig
+            {
+                env.dictionary = hit.dict;
+                let overlay_words_ptr = &*env.dictionary.words as *const _ as usize;
+                let overlay_modules_len = env.dictionary.modules.len();
+                return WeaveOverlayEnv {
+                    env,
+                    overlay_namespaces: hit.overlay_namespaces,
+                    peer_modules: hit.peer_modules,
+                    local_modules: hit.local_modules,
+                    active_suggest_quotations: hit.active_suggest_quotations,
+                    pre_overlay_dict,
+                    overlay_words_ptr,
+                    overlay_modules_len,
+                };
+            }
+        }
+        sig
+    } else {
+        Vec::new()
+    };
 
     let mut overlay_namespaces: Vec<Namespace> = Vec::new();
     let mut peer_modules: HashMap<Namespace, String> = HashMap::new();
@@ -977,13 +1043,6 @@ pub(crate) fn build_weave_overlay_env(
     protected_words.insert("unfocus".to_string());
     protected_words.insert("scope".to_string());
     protected_words.insert("scope-mode".to_string());
-
-    let local_roots: HashSet<String> = guard.personas_keys.keys().cloned().collect();
-    let weave_opt = guard.weaves.get(weave_id);
-
-    let db_modules = guard
-        .schema_registry
-        .modules_for_weave(weave_opt, &local_roots);
 
     for (mod_rec, is_peer, scope_seeds) in db_modules {
         if let Ok(mod_ns) = compile_trampolined_module(
@@ -1128,17 +1187,52 @@ pub(crate) fn build_weave_overlay_env(
         env.dictionary.rebuild_lingo();
     }
 
+    if is_workspace {
+        guard
+            .schema_registry
+            .cache
+            .lock()
+            .unwrap()
+            .workspace_overlay = Some(CachedWorkspaceOverlay {
+            base_words_ptr,
+            base_modules: pre_overlay_dict.modules.clone(),
+            module_sig: ws_mod_sig,
+            dict: env.dictionary.clone(),
+            overlay_namespaces: overlay_namespaces.clone(),
+            peer_modules: peer_modules.clone(),
+            local_modules: local_modules.clone(),
+            active_suggest_quotations: active_suggest_quotations.clone(),
+        });
+    }
+
+    let overlay_words_ptr = &*env.dictionary.words as *const _ as usize;
+    let overlay_modules_len = env.dictionary.modules.len();
+
     WeaveOverlayEnv {
         env,
         overlay_namespaces,
         peer_modules,
         local_modules,
         active_suggest_quotations,
+        pre_overlay_dict,
+        overlay_words_ptr,
+        overlay_modules_len,
     }
 }
 
-pub(crate) fn strip_weave_overlay(env: &mut Environment, overlay_namespaces: &[Namespace]) {
+pub(crate) fn strip_weave_overlay(
+    env: &mut Environment,
+    overlay_namespaces: &[Namespace],
+    pre_overlay_dict: Dictionary,
+    overlay_words_ptr: usize,
+    overlay_modules_len: usize,
+) {
     if overlay_namespaces.is_empty() {
+        return;
+    }
+    let cur_words_ptr = &*env.dictionary.words as *const _ as usize;
+    if cur_words_ptr == overlay_words_ptr && env.dictionary.modules.len() == overlay_modules_len {
+        env.dictionary = pre_overlay_dict;
         return;
     }
     env.dictionary

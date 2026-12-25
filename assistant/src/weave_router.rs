@@ -360,7 +360,7 @@ impl WeaveRouter {
         // Initial sweep on startup
         self.reconcile_all_weaves(true).await;
 
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(20));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
