@@ -88,6 +88,7 @@ public final class SubverseRuntime {
     public private(set) var node: SubverseNode?
     public private(set) var host: ApplePlatformHost?
 
+    private var isBooting: Bool = false
     private var eventLoopTask: Task<Void, Never>?
     private var pendingRefreshTask: Task<Void, Never>?
 
@@ -101,33 +102,46 @@ public final class SubverseRuntime {
         deviceName: String? = nil,
         secretStore: any SecretStore = DeviceLocalKeychainStore()
     ) {
-        guard node == nil else { return }
+        guard node == nil, !isBooting else { return }
+        isBooting = true
+        let resolvedName = deviceName ?? Self.defaultDeviceName()
 
-        do {
-            let resolvedPaths = try paths ?? CacheSync.prepareDefaultPaths()
-            let resolvedName = deviceName ?? Self.defaultDeviceName()
-            let platformHost = ApplePlatformHost(secretStore: secretStore)
-            let createdNode = SubverseNode(
-                cachePath: resolvedPaths.cacheDir.path,
-                schemasPath: resolvedPaths.schemasDir.path,
-                dbPath: resolvedPaths.dbPath.path,
-                deviceName: resolvedName,
-                host: platformHost
-            )
-            platformHost.attach(node: createdNode)
-            platformHost.startMonitoring()
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let resolvedPaths = try paths ?? CacheSync.prepareDefaultPaths()
+                let platformHost = ApplePlatformHost(secretStore: secretStore)
+                let createdNode = SubverseNode(
+                    cachePath: resolvedPaths.cacheDir.path,
+                    schemasPath: resolvedPaths.schemasDir.path,
+                    dbPath: resolvedPaths.dbPath.path,
+                    deviceName: resolvedName,
+                    host: platformHost
+                )
+                platformHost.attach(node: createdNode)
+                platformHost.startMonitoring()
+                let initialNet = platformHost.networkState()
 
-            self.host = platformHost
-            self.node = createdNode
-            self.networkState = platformHost.networkState()
-            self.isReady = true
-            self.bootError = nil
+                await MainActor.run {
+                    guard let self else { return }
+                    self.host = platformHost
+                    self.node = createdNode
+                    self.networkState = initialNet
+                    self.isReady = true
+                    self.isBooting = false
+                    self.bootError = nil
 
-            refreshAll()
-            startEventLoop(host: platformHost)
-        } catch {
-            self.bootError = error.localizedDescription
-            self.isReady = false
+                    self.refreshAll()
+                    self.startEventLoop(host: platformHost)
+                }
+            } catch {
+                let msg = error.localizedDescription
+                await MainActor.run {
+                    guard let self else { return }
+                    self.bootError = msg
+                    self.isReady = false
+                    self.isBooting = false
+                }
+            }
         }
     }
 

@@ -32,27 +32,34 @@ public enum CacheSync {
         let schemasDir = dataDir.appendingPathComponent("schemas", isDirectory: true)
         let dbPath = dataDir.appendingPathComponent("subverse.db", isDirectory: false)
 
-        if let bundledCache = bundle.url(forResource: "cache", withExtension: nil) {
-            let stampFile = dataDir.appendingPathComponent("cache_stamp.txt")
-            let bundledStamp = bundle.url(forResource: "cache_stamp", withExtension: "txt")
-                .flatMap { try? String(contentsOf: $0, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) }
-            let installedStamp = try? String(contentsOf: stampFile, encoding: .utf8)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+        let stampFile = dataDir.appendingPathComponent("cache_stamp.txt")
+        let bundledStamp = bundle.url(forResource: "cache_stamp", withExtension: "txt")
+            .flatMap { try? String(contentsOf: $0, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) }
+        let installedStamp = try? String(contentsOf: stampFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let needsAssetSync = bundledStamp == nil
+            || bundledStamp != installedStamp
+            || !fm.fileExists(atPath: cacheDir.path)
+            || !fm.fileExists(atPath: schemasDir.path)
 
-            if bundledStamp == nil || bundledStamp != installedStamp || !fm.fileExists(atPath: cacheDir.path) {
+        if let bundledCache = bundle.url(forResource: "cache", withExtension: nil) {
+            if needsAssetSync {
                 try replaceDirectory(at: cacheDir, copyingFrom: bundledCache)
-                if let bundledStamp {
-                    try bundledStamp.write(to: stampFile, atomically: true, encoding: .utf8)
-                }
             }
-        } else {
+        } else if !fm.fileExists(atPath: cacheDir.path) {
             try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         }
 
         if let bundledSchemas = bundle.url(forResource: "schemas", withExtension: nil) {
-            try replaceDirectory(at: schemasDir, copyingFrom: bundledSchemas)
-        } else {
+            if needsAssetSync {
+                try replaceDirectory(at: schemasDir, copyingFrom: bundledSchemas)
+            }
+        } else if !fm.fileExists(atPath: schemasDir.path) {
             try fm.createDirectory(at: schemasDir, withIntermediateDirectories: true)
+        }
+
+        if needsAssetSync, let bundledStamp {
+            try bundledStamp.write(to: stampFile, atomically: true, encoding: .utf8)
         }
 
         // Exclude local cache/DB blobs from iCloud device backups; the 12-word recovery phrase + encrypted Vault streams are canonical.
