@@ -2322,8 +2322,50 @@ impl SubverseNode {
     }
 
     pub fn set_active_foreground_weave(&self, weave_id: Option<String>) {
-        let mut guard = self.inner.lock().unwrap();
-        guard.active_foreground_weave = weave_id.filter(|s| !s.trim().is_empty());
+        let next_wid = weave_id.filter(|s| !s.trim().is_empty());
+        let nudge_opt = {
+            let mut guard = self.inner.lock().unwrap();
+            let changed = guard.active_foreground_weave != next_wid;
+            guard.active_foreground_weave = next_wid.clone();
+            if changed {
+                next_wid.as_deref().and_then(|wid| {
+                    let w = guard.weaves.get(wid)?;
+                    if w.is_paused || w.input_caps.is_empty() {
+                        return None;
+                    }
+                    Some((guard.peer_assoc.clone(), w.input_caps.clone()))
+                })
+            } else {
+                None
+            }
+        };
+        if let Some((peer_assoc, input_caps)) = nudge_opt {
+            let db_path = self.db_path.clone();
+            TOKIO_RT.spawn(async move {
+                let empty_caps: Vec<StreamReadCap> = {
+                    let Ok(store) = kcats_db::open_shared_store(&db_path) else {
+                        return;
+                    };
+                    let Ok(g) = store.lock() else {
+                        return;
+                    };
+                    input_caps
+                        .into_iter()
+                        .filter(|cap| {
+                            g.stream_info(&cap.stream_id)
+                                .map(|info| info.tree_size == 0)
+                                .unwrap_or(true)
+                        })
+                        .collect()
+                };
+                for cap in empty_caps {
+                    let spec = cap.to_watch_spec(0, true);
+                    let _ = kcats_p2p::stream_follow(peer_assoc.clone(), spec)
+                        .into_future()
+                        .await;
+                }
+            });
+        }
     }
 
     pub fn set_weave_notify_policy(

@@ -10556,6 +10556,7 @@ END:VCARD\r\n";
                         .iter()
                         .map(|n| match &n.kind {
                             UiKind::Text { value, .. } => value.clone(),
+                            UiKind::Markdown { raw_markdown, .. } => raw_markdown.clone(),
                             UiKind::ProgressBar { label, detail, .. } => {
                                 format!("{label} | {detail}")
                             }
@@ -11056,6 +11057,7 @@ END:VCARD\r\n";
                         .iter()
                         .map(|n| match &n.kind {
                             UiKind::Text { value, .. } => value.clone(),
+                            UiKind::Markdown { raw_markdown, .. } => raw_markdown.clone(),
                             UiKind::ProgressBar { label, detail, .. } => {
                                 format!("{label} | {detail}")
                             }
@@ -11081,15 +11083,16 @@ END:VCARD\r\n";
             item_texts(&laptop)
         );
 
-        // Solve Lesson 1.1 on Laptop (1/8 -> Lesson 1.2)
+        // Solve Lesson 1.1 on Laptop (1/8 -> Lesson 1.2 must appear AFTER "✅ Correct!" at the bottom)
         assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "50 check-answer".to_string()).ok);
         assert!(
             wait_until(6_000, || {
                 let texts = item_texts(&laptop);
                 texts.iter().any(|t| t.contains("Lesson 1.2:"))
                     && texts.iter().any(|t| t.contains("1/8 topics completed"))
+                    && texts.last().is_some_and(|t| t.contains("Lesson 1.2:"))
             }),
-            "Laptop did not advance to Lesson 1.2; got: {:?}",
+            "Laptop did not append Lesson 1.2 at the bottom after solving 1.1; got: {:?}",
             item_texts(&laptop)
         );
 
@@ -11139,6 +11142,120 @@ END:VCARD\r\n";
         let _ = std::fs::remove_file(&db_laptop);
         let _ = std::fs::remove_file(&db_phone);
         let _ = std::fs::remove_file(&hub_db);
+    }
+
+    #[test]
+    fn message_markdown_is_opt_in_and_defaults_to_plain_text() {
+        let tmp_db = std::env::temp_dir().join("subverse_md_optin_test.db");
+        let build_ui = |item: &Item| -> UiTree {
+            let mut handles = HashMap::new();
+            let mut next_seq = 1u64;
+            let labels = HashMap::new();
+            let local_ids = Vec::new();
+            let author_names = HashMap::new();
+            let contacts = HashSet::new();
+            let intros = HashMap::new();
+            let rels = HashMap::new();
+            let mut builder = ArenaBuilder {
+                db_path: &tmp_db,
+                nodes: Vec::new(),
+                handle_registry: &mut handles,
+                slot_drills: None,
+                next_handle_seq: &mut next_seq,
+                stack_items: &[],
+                handoff_labels: &labels,
+                local_identities: &local_ids,
+                author_names: &author_names,
+                known_contact_addrs: &contacts,
+                intro_statuses: &intros,
+                relation_counts: &rels,
+                scope_rollups: None,
+                shallow_drilldown: false,
+                is_tos_slot: false,
+                inspected_slot_index: None,
+                subverse_ns: None,
+            };
+            builder.build_tree(item, false)
+        };
+
+        let plain_msg = assoc::Association::derive_iter([
+            (fit!("type"), fit!("Message")),
+            (fit!("content"), "**not bold** `code`".to_string().fit()),
+        ])
+        .fit();
+        let plain_tree = build_ui(&plain_msg);
+        let plain_root = &plain_tree.nodes[plain_tree.root as usize];
+        let UiKind::Message { content_node, .. } = plain_root.kind else {
+            panic!("expected UiKind::Message, got {:?}", plain_root.kind);
+        };
+        assert!(
+            matches!(
+                &plain_tree.nodes[content_node as usize].kind,
+                UiKind::Text { value, monospace: false } if value == "**not bold** `code`"
+            ),
+            "default Message without format/markdown? must stay plain UiKind::Text, got {:?}",
+            plain_tree.nodes[content_node as usize].kind
+        );
+
+        let md_msg = assoc::Association::derive_iter([
+            (fit!("type"), fit!("Message")),
+            (fit!("format"), "markdown".to_string().fit()),
+            (
+                fit!("content"),
+                "### Lesson 1.1\n\n**bold** `code`".to_string().fit(),
+            ),
+        ])
+        .fit();
+        let md_tree = build_ui(&md_msg);
+        let md_root = &md_tree.nodes[md_tree.root as usize];
+        let UiKind::Message {
+            content_node: md_cnode,
+            ..
+        } = md_root.kind
+        else {
+            panic!("expected UiKind::Message, got {:?}", md_root.kind);
+        };
+        match &md_tree.nodes[md_cnode as usize].kind {
+            UiKind::Markdown {
+                blocks,
+                raw_markdown,
+            } => {
+                assert!(raw_markdown.contains("Lesson 1.1"));
+                assert!(
+                    blocks.iter().any(|b| matches!(b, MdBlock::Heading { level: 3, .. })),
+                    "expected Heading block, got {blocks:?}"
+                );
+                assert!(
+                    blocks.iter().any(|b| matches!(b, MdBlock::Paragraph { .. })),
+                    "expected Paragraph block, got {blocks:?}"
+                );
+            }
+            other => panic!("expected UiKind::Markdown for [format \"markdown\"], got {other:?}"),
+        }
+
+        let flag_msg = assoc::Association::derive_iter([
+            (fit!("type"), fit!("Message")),
+            (fit!("markdown?"), true.fit()),
+            (fit!("content"), "*italic*".to_string().fit()),
+        ])
+        .fit();
+        let flag_tree = build_ui(&flag_msg);
+        let flag_root = &flag_tree.nodes[flag_tree.root as usize];
+        let UiKind::Message {
+            content_node: flag_cnode,
+            ..
+        } = flag_root.kind
+        else {
+            panic!("expected UiKind::Message, got {:?}", flag_root.kind);
+        };
+        assert!(
+            matches!(
+                &flag_tree.nodes[flag_cnode as usize].kind,
+                UiKind::Markdown { blocks, .. } if !blocks.is_empty()
+            ),
+            "expected UiKind::Markdown for [markdown? ✅], got {:?}",
+            flag_tree.nodes[flag_cnode as usize].kind
+        );
     }
 
     fn wait_until<F>(timeout_ms: u64, mut cond: F) -> bool

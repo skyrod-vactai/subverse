@@ -224,6 +224,20 @@ fn render_ui_node<'a>(
             t.into()
         }
 
+        UiKind::Markdown {
+            blocks,
+            raw_markdown,
+        } => {
+            if blocks.is_empty() {
+                selectable_text(raw_markdown.as_str())
+                    .size(14)
+                    .color(p.text_primary)
+                    .into()
+            } else {
+                render_md_blocks(tree, "", blocks, &[], ctx)
+            }
+        }
+
         UiKind::Number { value } => selectable_text(value.as_str())
             .size(14)
             .font(Font::MONOSPACE)
@@ -2628,6 +2642,7 @@ fn node_summary_hint(tree: &UiTree, node: &UiNode) -> String {
         UiKind::Image { alt, .. } => alt.clone(),
         UiKind::FileAttachment { filename, .. } => filename.clone(),
         UiKind::Text { value, .. } => value.clone(),
+        UiKind::Markdown { raw_markdown, .. } => raw_markdown.clone(),
         UiKind::AssociationCard {
             title,
             description,

@@ -2933,11 +2933,33 @@ impl<'a> ArenaBuilder<'a> {
                         })
                     });
                 let sent_at_display = sent_at_ms.map(format_epoch_ms).unwrap_or_default();
+                let is_markdown = entries
+                    .get("format")
+                    .and_then(item_as_str)
+                    .is_some_and(|f| {
+                        f.eq_ignore_ascii_case("markdown") || f.eq_ignore_ascii_case("md")
+                    })
+                    || entries.get("markdown?").is_some_and(item_as_bool);
                 let content_node = match entries
                     .get("content")
                     .or_else(|| entries.get("payload"))
                     .or_else(|| entries.get("text"))
                 {
+                    Some(c_item) if is_markdown => {
+                        if let Some(raw_markdown) = item_as_str(c_item) {
+                            let parsed = markdown_doc::parse_markdown_raw(&raw_markdown);
+                            self.alloc_at_depth(
+                                UiKind::Markdown {
+                                    blocks: parsed.blocks,
+                                    raw_markdown,
+                                },
+                                None,
+                                depth + 1,
+                            )
+                        } else {
+                            self.build_node_at_depth(c_item, true, depth + 1, None)
+                        }
+                    }
                     Some(c_item) => self.build_node_at_depth(c_item, true, depth + 1, None),
                     None => self.alloc_at_depth(
                         UiKind::Text {

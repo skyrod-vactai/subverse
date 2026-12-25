@@ -8301,6 +8301,12 @@ sealed class UiKind {
         companion object
     }
     
+    data class Markdown(
+        val `blocks`: List<MdBlock>, 
+        val `rawMarkdown`: kotlin.String) : UiKind() {
+        companion object
+    }
+    
     data class Number(
         val `value`: kotlin.String) : UiKind() {
         companion object
@@ -8516,22 +8522,26 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterString.read(buf),
                 FfiConverterBoolean.read(buf),
                 )
-            2 -> UiKind.Number(
+            2 -> UiKind.Markdown(
+                FfiConverterSequenceTypeMdBlock.read(buf),
                 FfiConverterString.read(buf),
                 )
-            3 -> UiKind.Bool(
+            3 -> UiKind.Number(
+                FfiConverterString.read(buf),
+                )
+            4 -> UiKind.Bool(
                 FfiConverterBoolean.read(buf),
                 )
-            4 -> UiKind.Money(
+            5 -> UiKind.Money(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterOptionalULong.read(buf),
                 )
-            5 -> UiKind.Timestamp(
+            6 -> UiKind.Timestamp(
                 FfiConverterLong.read(buf),
                 FfiConverterString.read(buf),
                 )
-            6 -> UiKind.Image(
+            7 -> UiKind.Image(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterOptionalULong.read(buf),
@@ -8539,7 +8549,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterBoolean.read(buf),
                 FfiConverterOptionalByteArray.read(buf),
                 )
-            7 -> UiKind.Audio(
+            8 -> UiKind.Audio(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
@@ -8550,12 +8560,12 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterBoolean.read(buf),
                 FfiConverterBoolean.read(buf),
                 )
-            8 -> UiKind.Video(
+            9 -> UiKind.Video(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterOptionalUInt.read(buf),
                 )
-            9 -> UiKind.FileAttachment(
+            10 -> UiKind.FileAttachment(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
@@ -8568,12 +8578,12 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterBoolean.read(buf),
                 FfiConverterBoolean.read(buf),
                 )
-            10 -> UiKind.Location(
+            11 -> UiKind.Location(
                 FfiConverterOptionalDouble.read(buf),
                 FfiConverterOptionalDouble.read(buf),
                 FfiConverterString.read(buf),
                 )
-            11 -> UiKind.Document(
+            12 -> UiKind.Document(
                 FfiConverterString.read(buf),
                 FfiConverterOptionalString.read(buf),
                 FfiConverterString.read(buf),
@@ -8589,7 +8599,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterString.read(buf),
                 FfiConverterBoolean.read(buf),
                 )
-            12 -> UiKind.Invoice(
+            13 -> UiKind.Invoice(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
@@ -8598,7 +8608,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterOptionalString.read(buf),
                 FfiConverterBoolean.read(buf),
                 )
-            13 -> UiKind.IntroInvite(
+            14 -> UiKind.IntroInvite(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
@@ -8609,22 +8619,22 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterOptionalString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            14 -> UiKind.StreamView(
+            15 -> UiKind.StreamView(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterULong.read(buf),
                 FfiConverterSequenceTypeSubstreamEntry.read(buf),
                 FfiConverterUInt.read(buf),
                 )
-            15 -> UiKind.PipeView(
+            16 -> UiKind.PipeView(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            16 -> UiKind.Program(
+            17 -> UiKind.Program(
                 FfiConverterString.read(buf),
                 )
-            17 -> UiKind.Message(
+            18 -> UiKind.Message(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterBoolean.read(buf),
@@ -8632,7 +8642,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterString.read(buf),
                 FfiConverterUInt.read(buf),
                 )
-            18 -> UiKind.AssociationCard(
+            19 -> UiKind.AssociationCard(
                 FfiConverterOptionalString.read(buf),
                 FfiConverterOptionalString.read(buf),
                 FfiConverterOptionalUInt.read(buf),
@@ -8640,7 +8650,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterOptionalString.read(buf),
                 FfiConverterSequenceTypeUiField.read(buf),
                 )
-            19 -> UiKind.CollectionView(
+            20 -> UiKind.CollectionView(
                 FfiConverterTypeCollectionMode.read(buf),
                 FfiConverterBoolean.read(buf),
                 FfiConverterSequenceString.read(buf),
@@ -8648,13 +8658,13 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterBoolean.read(buf),
                 FfiConverterUInt.read(buf),
                 )
-            20 -> UiKind.DrilldownRef(
+            21 -> UiKind.DrilldownRef(
                 FfiConverterString.read(buf),
                 FfiConverterUShort.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterOptionalString.read(buf),
                 )
-            21 -> UiKind.KeyValueCard(
+            22 -> UiKind.KeyValueCard(
                 FfiConverterString.read(buf),
                 FfiConverterUShort.read(buf),
                 FfiConverterOptionalString.read(buf),
@@ -8662,11 +8672,11 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterSequenceTypeUiKeyValueRow.read(buf),
                 FfiConverterUInt.read(buf),
                 )
-            22 -> UiKind.BytesView(
+            23 -> UiKind.BytesView(
                 FfiConverterULong.read(buf),
                 FfiConverterString.read(buf),
                 )
-            23 -> UiKind.ProgressBar(
+            24 -> UiKind.ProgressBar(
                 FfiConverterString.read(buf),
                 FfiConverterDouble.read(buf),
                 FfiConverterString.read(buf),
@@ -8683,6 +8693,14 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 4UL
                 + FfiConverterString.allocationSize(value.`value`)
                 + FfiConverterBoolean.allocationSize(value.`monospace`)
+            )
+        }
+        is UiKind.Markdown -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterSequenceTypeMdBlock.allocationSize(value.`blocks`)
+                + FfiConverterString.allocationSize(value.`rawMarkdown`)
             )
         }
         is UiKind.Number -> {
@@ -8939,31 +8957,37 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterBoolean.write(value.`monospace`, buf)
                 Unit
             }
-            is UiKind.Number -> {
+            is UiKind.Markdown -> {
                 buf.putInt(2)
+                FfiConverterSequenceTypeMdBlock.write(value.`blocks`, buf)
+                FfiConverterString.write(value.`rawMarkdown`, buf)
+                Unit
+            }
+            is UiKind.Number -> {
+                buf.putInt(3)
                 FfiConverterString.write(value.`value`, buf)
                 Unit
             }
             is UiKind.Bool -> {
-                buf.putInt(3)
+                buf.putInt(4)
                 FfiConverterBoolean.write(value.`value`, buf)
                 Unit
             }
             is UiKind.Money -> {
-                buf.putInt(4)
+                buf.putInt(5)
                 FfiConverterString.write(value.`amountDisplay`, buf)
                 FfiConverterString.write(value.`currency`, buf)
                 FfiConverterOptionalULong.write(value.`sats`, buf)
                 Unit
             }
             is UiKind.Timestamp -> {
-                buf.putInt(5)
+                buf.putInt(6)
                 FfiConverterLong.write(value.`epochMs`, buf)
                 FfiConverterString.write(value.`display`, buf)
                 Unit
             }
             is UiKind.Image -> {
-                buf.putInt(6)
+                buf.putInt(7)
                 FfiConverterString.write(value.`streamId`, buf)
                 FfiConverterString.write(value.`alt`, buf)
                 FfiConverterOptionalULong.write(value.`sizeBytes`, buf)
@@ -8973,7 +8997,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.Audio -> {
-                buf.putInt(7)
+                buf.putInt(8)
                 FfiConverterString.write(value.`audioId`, buf)
                 FfiConverterString.write(value.`streamId`, buf)
                 FfiConverterString.write(value.`title`, buf)
@@ -8986,14 +9010,14 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.Video -> {
-                buf.putInt(8)
+                buf.putInt(9)
                 FfiConverterString.write(value.`streamId`, buf)
                 FfiConverterString.write(value.`title`, buf)
                 FfiConverterOptionalUInt.write(value.`durationSecs`, buf)
                 Unit
             }
             is UiKind.FileAttachment -> {
-                buf.putInt(9)
+                buf.putInt(10)
                 FfiConverterString.write(value.`fileId`, buf)
                 FfiConverterString.write(value.`filename`, buf)
                 FfiConverterString.write(value.`mimeType`, buf)
@@ -9008,14 +9032,14 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.Location -> {
-                buf.putInt(10)
+                buf.putInt(11)
                 FfiConverterOptionalDouble.write(value.`lat`, buf)
                 FfiConverterOptionalDouble.write(value.`lon`, buf)
                 FfiConverterString.write(value.`address`, buf)
                 Unit
             }
             is UiKind.Document -> {
-                buf.putInt(11)
+                buf.putInt(12)
                 FfiConverterString.write(value.`docId`, buf)
                 FfiConverterOptionalString.write(value.`streamId`, buf)
                 FfiConverterString.write(value.`title`, buf)
@@ -9033,7 +9057,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.Invoice -> {
-                buf.putInt(12)
+                buf.putInt(13)
                 FfiConverterString.write(value.`invoiceId`, buf)
                 FfiConverterString.write(value.`bolt11`, buf)
                 FfiConverterString.write(value.`fiatDisplay`, buf)
@@ -9044,7 +9068,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.IntroInvite -> {
-                buf.putInt(13)
+                buf.putInt(14)
                 FfiConverterString.write(value.`inviteId`, buf)
                 FfiConverterString.write(value.`introducerAddress`, buf)
                 FfiConverterString.write(value.`introducerName`, buf)
@@ -9057,7 +9081,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.StreamView -> {
-                buf.putInt(14)
+                buf.putInt(15)
                 FfiConverterString.write(value.`streamId`, buf)
                 FfiConverterString.write(value.`title`, buf)
                 FfiConverterULong.write(value.`totalBytes`, buf)
@@ -9066,19 +9090,19 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.PipeView -> {
-                buf.putInt(15)
+                buf.putInt(16)
                 FfiConverterString.write(value.`label`, buf)
                 FfiConverterString.write(value.`direction`, buf)
                 FfiConverterString.write(value.`hint`, buf)
                 Unit
             }
             is UiKind.Program -> {
-                buf.putInt(16)
+                buf.putInt(17)
                 FfiConverterString.write(value.`code`, buf)
                 Unit
             }
             is UiKind.Message -> {
-                buf.putInt(17)
+                buf.putInt(18)
                 FfiConverterString.write(value.`authorId`, buf)
                 FfiConverterString.write(value.`authorName`, buf)
                 FfiConverterBoolean.write(value.`isOwn`, buf)
@@ -9088,7 +9112,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.AssociationCard -> {
-                buf.putInt(18)
+                buf.putInt(19)
                 FfiConverterOptionalString.write(value.`typeLabel`, buf)
                 FfiConverterOptionalString.write(value.`title`, buf)
                 FfiConverterOptionalUInt.write(value.`metricNode`, buf)
@@ -9098,7 +9122,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.CollectionView -> {
-                buf.putInt(19)
+                buf.putInt(20)
                 FfiConverterTypeCollectionMode.write(value.`defaultMode`, buf)
                 FfiConverterBoolean.write(value.`supportsTable`, buf)
                 FfiConverterSequenceString.write(value.`tableColumns`, buf)
@@ -9108,7 +9132,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.DrilldownRef -> {
-                buf.putInt(20)
+                buf.putInt(21)
                 FfiConverterString.write(value.`typeName`, buf)
                 FfiConverterUShort.write(value.`typeHue`, buf)
                 FfiConverterString.write(value.`summary`, buf)
@@ -9116,7 +9140,7 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.KeyValueCard -> {
-                buf.putInt(21)
+                buf.putInt(22)
                 FfiConverterString.write(value.`typeLabel`, buf)
                 FfiConverterUShort.write(value.`typeHue`, buf)
                 FfiConverterOptionalString.write(value.`subtitle`, buf)
@@ -9126,13 +9150,13 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 Unit
             }
             is UiKind.BytesView -> {
-                buf.putInt(22)
+                buf.putInt(23)
                 FfiConverterULong.write(value.`byteLen`, buf)
                 FfiConverterString.write(value.`preview`, buf)
                 Unit
             }
             is UiKind.ProgressBar -> {
-                buf.putInt(23)
+                buf.putInt(24)
                 FfiConverterString.write(value.`label`, buf)
                 FfiConverterDouble.write(value.`value`, buf)
                 FfiConverterString.write(value.`detail`, buf)

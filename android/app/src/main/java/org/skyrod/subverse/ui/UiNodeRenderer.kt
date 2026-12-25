@@ -142,6 +142,33 @@ fun UiNodeView(
             )
         }
 
+        is UiKind.Markdown -> {
+            if (k.blocks.isEmpty()) {
+                Text(
+                    text = k.rawMarkdown,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = modifier
+                )
+            } else {
+                Column(
+                    modifier = modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    k.blocks.forEach { block ->
+                        MarkdownBlockView(
+                            tree = tree,
+                            block = block,
+                            anchors = emptyList(),
+                            callbacks = callbacks,
+                            onScrollToBlock = {},
+                            onAnchorNotFound = {},
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+        }
+
         is UiKind.Number -> {
             Text(
                 text = k.value,
@@ -1591,6 +1618,7 @@ private fun nodeSummaryHint(tree: UiTree, node: UiNode): String {
         is UiKind.Image -> k.alt.ifBlank { "Image" }
         is UiKind.FileAttachment -> k.filename.ifBlank { "File" }
         is UiKind.Text -> k.value
+        is UiKind.Markdown -> k.rawMarkdown
         is UiKind.AssociationCard -> k.title ?: k.description ?: k.typeLabel ?: "Item"
         is UiKind.Message -> tree.nodes.getOrNull(k.contentNode.toInt())
             ?.let { nodeSummaryHint(tree, it) }
@@ -1616,6 +1644,7 @@ internal fun stackPillDisplayLabel(pill: StackPill): String =
 internal fun scalarTextPreview(node: UiNode): String? {
     return when (val k = node.kind) {
         is UiKind.Text -> k.value
+        is UiKind.Markdown -> k.rawMarkdown
         is UiKind.Number -> k.value
         is UiKind.Bool -> if (k.value) "yes" else "no"
         is UiKind.Money -> k.amountDisplay
