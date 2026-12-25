@@ -3109,4 +3109,49 @@
             )
             .is_none());
         }
+
+        #[test]
+        fn scope_nav_bar_hidden_for_flat_weave_and_shown_when_zoomed() {
+            let empty_tree = subverse_core::UiTree {
+                root: 0,
+                nodes: vec![],
+            };
+            let mk_item = |id: &str| subverse_core::WeaveItem {
+                id: id.to_string(),
+                content: empty_tree.clone(),
+            };
+
+            // Flat weave with multiple items (e.g. kcats tutorial): no other level -> hidden
+            let flat_multi = subverse_core::WeaveScopeView {
+                weave_id: "weave_kcats_tutorial".to_string(),
+                focus_id: None,
+                breadcrumbs: vec![],
+                focused_header: None,
+                branch_on_input: false,
+                active_mode: subverse_core::CollectionMode::List,
+                supports_table: false,
+                table_columns: vec![],
+                items: vec![mk_item("a"), mk_item("b"), mk_item("c")],
+                collection_tree: None,
+            };
+            assert!(!crate::views_workspace::should_show_scope_nav_bar(&flat_multi));
+
+            // Zoomed into a sub-level -> shown
+            let zoomed = subverse_core::WeaveScopeView {
+                focus_id: Some("thread-1".to_string()),
+                breadcrumbs: vec![subverse_core::ScopeCrumb {
+                    item_id: "thread-1".to_string(),
+                    title: "Thread 1".to_string(),
+                }],
+                ..flat_multi.clone()
+            };
+            assert!(crate::views_workspace::should_show_scope_nav_bar(&zoomed));
+
+            // Branching scope -> shown
+            let branching = subverse_core::WeaveScopeView {
+                branch_on_input: true,
+                ..flat_multi
+            };
+            assert!(crate::views_workspace::should_show_scope_nav_bar(&branching));
+        }
     }

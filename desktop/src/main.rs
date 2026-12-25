@@ -52,9 +52,9 @@ use subverse_core::{
     WordModuleCount,
 };
 use theme::{
-    card_box, chip_box, configure_emoji_fonts, drop_target_box, hue_to_color, panel_box,
-    peer_word_button, primary_button, subtle_button, txt as text, with_rich_tooltip, with_tooltip,
-    KcatsEmojiHighlighter, Palette, EMOJI_FONT,
+    card_box, chip_box, configure_emoji_fonts, drop_target_box, floating_pill_box, hue_to_color,
+    panel_box, peer_word_button, primary_button, subtle_button, txt as text, view_mode_icon,
+    with_rich_tooltip, with_tooltip, KcatsEmojiHighlighter, Palette, EMOJI_FONT,
 };
 use ui_tree::{
     format_pill_colon_label, format_pill_paren_label, is_empty_list_pill, is_empty_list_summary,
