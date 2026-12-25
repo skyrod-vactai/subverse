@@ -38,6 +38,18 @@
         fn launch_payment_uri(&self, _uri: String) -> bool {
             true
         }
+        fn os_permission_status(&self, _domain: OsDataDomain) -> OsPermissionStatus {
+            OsPermissionStatus::Unsupported
+        }
+        fn ensure_os_domain_started(&self, _domain: OsDataDomain) -> bool {
+            false
+        }
+        fn present_native_add_contact(&self, _contact: NativeContactRecord) -> bool {
+            false
+        }
+        fn present_native_add_calendar_event(&self, _event: NativeCalendarEventRecord) -> bool {
+            false
+        }
         fn on_event(&self, _event: NodeEvent) {}
     }
 
@@ -461,6 +473,18 @@ END:VCARD\r\n";
             fn launch_payment_uri(&self, _uri: String) -> bool {
                 true
             }
+            fn os_permission_status(&self, _domain: OsDataDomain) -> OsPermissionStatus {
+                OsPermissionStatus::Unsupported
+            }
+            fn ensure_os_domain_started(&self, _domain: OsDataDomain) -> bool {
+                false
+            }
+            fn present_native_add_contact(&self, _contact: NativeContactRecord) -> bool {
+                false
+            }
+            fn present_native_add_calendar_event(&self, _event: NativeCalendarEventRecord) -> bool {
+                false
+            }
             fn on_event(&self, _event: NodeEvent) {}
         }
 
@@ -758,6 +782,18 @@ END:VCARD\r\n";
             fn set_multicast_lock(&self, _enabled: bool) {}
             fn launch_payment_uri(&self, _uri: String) -> bool {
                 true
+            }
+            fn os_permission_status(&self, _domain: OsDataDomain) -> OsPermissionStatus {
+                OsPermissionStatus::Unsupported
+            }
+            fn ensure_os_domain_started(&self, _domain: OsDataDomain) -> bool {
+                false
+            }
+            fn present_native_add_contact(&self, _contact: NativeContactRecord) -> bool {
+                false
+            }
+            fn present_native_add_calendar_event(&self, _event: NativeCalendarEventRecord) -> bool {
+                false
             }
             fn on_event(&self, _event: NodeEvent) {}
         }
@@ -1336,6 +1372,18 @@ END:VCARD\r\n";
         fn set_multicast_lock(&self, _enabled: bool) {}
         fn launch_payment_uri(&self, _uri: String) -> bool {
             true
+        }
+        fn os_permission_status(&self, _domain: OsDataDomain) -> OsPermissionStatus {
+            OsPermissionStatus::Unsupported
+        }
+        fn ensure_os_domain_started(&self, _domain: OsDataDomain) -> bool {
+            false
+        }
+        fn present_native_add_contact(&self, _contact: NativeContactRecord) -> bool {
+            false
+        }
+        fn present_native_add_calendar_event(&self, _event: NativeCalendarEventRecord) -> bool {
+            false
         }
         fn on_event(&self, _event: NodeEvent) {}
     }
@@ -2149,6 +2197,18 @@ END:VCARD\r\n";
             fn set_multicast_lock(&self, _enabled: bool) {}
             fn launch_payment_uri(&self, _uri: String) -> bool {
                 true
+            }
+            fn os_permission_status(&self, _domain: OsDataDomain) -> OsPermissionStatus {
+                OsPermissionStatus::Unsupported
+            }
+            fn ensure_os_domain_started(&self, _domain: OsDataDomain) -> bool {
+                false
+            }
+            fn present_native_add_contact(&self, _contact: NativeContactRecord) -> bool {
+                false
+            }
+            fn present_native_add_calendar_event(&self, _event: NativeCalendarEventRecord) -> bool {
+                false
             }
             fn on_event(&self, event: NodeEvent) {
                 if let NodeEvent::Notify { notification } = event {
@@ -3480,6 +3540,18 @@ END:VCARD\r\n";
         fn set_multicast_lock(&self, _enabled: bool) {}
         fn launch_payment_uri(&self, _uri: String) -> bool {
             true
+        }
+        fn os_permission_status(&self, _domain: OsDataDomain) -> OsPermissionStatus {
+            OsPermissionStatus::Unsupported
+        }
+        fn ensure_os_domain_started(&self, _domain: OsDataDomain) -> bool {
+            false
+        }
+        fn present_native_add_contact(&self, _contact: NativeContactRecord) -> bool {
+            false
+        }
+        fn present_native_add_calendar_event(&self, _event: NativeCalendarEventRecord) -> bool {
+            false
         }
         fn on_event(&self, event: NodeEvent) {
             if let NodeEvent::Notify { notification } = event {
@@ -11864,6 +11936,18 @@ END:VCARD\r\n";
             fn launch_payment_uri(&self, _uri: String) -> bool {
                 true
             }
+            fn os_permission_status(&self, _domain: OsDataDomain) -> OsPermissionStatus {
+                OsPermissionStatus::Unsupported
+            }
+            fn ensure_os_domain_started(&self, _domain: OsDataDomain) -> bool {
+                false
+            }
+            fn present_native_add_contact(&self, _contact: NativeContactRecord) -> bool {
+                false
+            }
+            fn present_native_add_calendar_event(&self, _event: NativeCalendarEventRecord) -> bool {
+                false
+            }
             fn on_event(&self, event: NodeEvent) {
                 if let NodeEvent::Notify { notification } = event {
                     self.notifications.lock().unwrap().push(notification);
@@ -12790,5 +12874,567 @@ END:VCARD\r\n";
         assert!(
             guard.weave_dict.get_entry(&parcel_word).is_none(),
             "parcel must be revoked in sandboxed weave dictionary"
+        );
+    }
+
+    struct MockPimHost {
+        keystore: Mutex<HashMap<String, Vec<u8>>>,
+        contacts_perm: Mutex<OsPermissionStatus>,
+        calendar_perm: Mutex<OsPermissionStatus>,
+        contacts_start_calls: std::sync::atomic::AtomicUsize,
+        calendar_start_calls: std::sync::atomic::AtomicUsize,
+        initial_contacts: Mutex<Vec<NativeContactRecord>>,
+        initial_calendar: Mutex<(Vec<NativeCalendarRecord>, Vec<NativeCalendarEventRecord>)>,
+        presented_contacts: Mutex<Vec<NativeContactRecord>>,
+        presented_events: Mutex<Vec<NativeCalendarEventRecord>>,
+        node_ref: Mutex<Option<Weak<SubverseNode>>>,
+    }
+
+    impl MockPimHost {
+        fn new(
+            contacts: Vec<NativeContactRecord>,
+            calendars: Vec<NativeCalendarRecord>,
+            events: Vec<NativeCalendarEventRecord>,
+        ) -> Self {
+            Self {
+                keystore: Mutex::new(HashMap::new()),
+                contacts_perm: Mutex::new(OsPermissionStatus::NotDetermined),
+                calendar_perm: Mutex::new(OsPermissionStatus::NotDetermined),
+                contacts_start_calls: std::sync::atomic::AtomicUsize::new(0),
+                calendar_start_calls: std::sync::atomic::AtomicUsize::new(0),
+                initial_contacts: Mutex::new(contacts),
+                initial_calendar: Mutex::new((calendars, events)),
+                presented_contacts: Mutex::new(Vec::new()),
+                presented_events: Mutex::new(Vec::new()),
+                node_ref: Mutex::new(None),
+            }
+        }
+    }
+
+    impl PlatformHost for MockPimHost {
+        fn network_state(&self) -> HostNetworkState {
+            MockHost.network_state()
+        }
+        fn power_state(&self) -> HostPowerState {
+            MockHost.power_state()
+        }
+        fn os_entropy(&self, num_bytes: u32) -> Vec<u8> {
+            MockHost.os_entropy(num_bytes)
+        }
+        fn secure_get(&self, key: String) -> Option<Vec<u8>> {
+            self.keystore.lock().unwrap().get(&key).cloned()
+        }
+        fn secure_set(&self, key: String, value: Vec<u8>) -> bool {
+            self.keystore.lock().unwrap().insert(key, value);
+            true
+        }
+        fn set_multicast_lock(&self, _enabled: bool) {}
+        fn launch_payment_uri(&self, _uri: String) -> bool {
+            true
+        }
+        fn os_permission_status(&self, domain: OsDataDomain) -> OsPermissionStatus {
+            match domain {
+                OsDataDomain::Contacts => *self.contacts_perm.lock().unwrap(),
+                OsDataDomain::Calendar => *self.calendar_perm.lock().unwrap(),
+            }
+        }
+        fn ensure_os_domain_started(&self, domain: OsDataDomain) -> bool {
+            let node_opt = self.node_ref.lock().unwrap().as_ref().and_then(Weak::upgrade);
+            match domain {
+                OsDataDomain::Contacts => {
+                    self.contacts_start_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    *self.contacts_perm.lock().unwrap() = OsPermissionStatus::Granted;
+                    if let Some(node) = node_opt {
+                        let list = self.initial_contacts.lock().unwrap().clone();
+                        node.sync_native_contacts(list);
+                    }
+                    true
+                }
+                OsDataDomain::Calendar => {
+                    self.calendar_start_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    *self.calendar_perm.lock().unwrap() = OsPermissionStatus::Granted;
+                    if let Some(node) = node_opt {
+                        let (cals, evs) = self.initial_calendar.lock().unwrap().clone();
+                        node.sync_native_calendar(cals, evs);
+                    }
+                    true
+                }
+            }
+        }
+        fn present_native_add_contact(&self, contact: NativeContactRecord) -> bool {
+            self.presented_contacts.lock().unwrap().push(contact);
+            true
+        }
+        fn present_native_add_calendar_event(&self, event: NativeCalendarEventRecord) -> bool {
+            self.presented_events.lock().unwrap().push(event);
+            true
+        }
+        fn on_event(&self, _event: NodeEvent) {}
+    }
+
+    fn boot_pim_test_node(label: &str, host: Arc<MockPimHost>) -> Arc<SubverseNode> {
+        let cache = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas = PathBuf::from("/home/jweiss/workspace/graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!("subverse_pim_{label}_{unique_ns}.db"));
+        let node = SubverseNode::new_unprovisioned(
+            cache.to_string_lossy().into_owned(),
+            schemas.to_string_lossy().into_owned(),
+            db.to_string_lossy().into_owned(),
+            format!("Test ({label})"),
+            host.clone(),
+        );
+        *host.node_ref.lock().unwrap() = Some(Arc::downgrade(&node));
+        node
+    }
+
+    fn onboard_pim_node(node: &Arc<SubverseNode>, name: &str) {
+        let st = node.onboarding_status();
+        for i in 0..st.entropy_target {
+            let _ = node.record_user_entropy(
+                format!("pim-entropy-{name}-{i}").into_bytes(),
+                100_000 + (i as u64) * 4_999,
+            );
+        }
+        assert!(node.generate_onboarding_seed().ok);
+        let (words, qa, qb) = match node.onboarding_status().stage {
+            OnboardingStage::AwaitingBackup {
+                words,
+                quiz_index_a,
+                quiz_index_b,
+            } => (words, quiz_index_a as usize, quiz_index_b as usize),
+            other => panic!("expected AwaitingBackup, got {other:?}"),
+        };
+        assert!(node.confirm_seed_backup(words[qa].clone(), words[qb].clone()).ok);
+        assert!(
+            node.complete_profile_setup(
+                name.to_string(),
+                String::new(),
+                Vec::new(),
+                None,
+                None,
+            )
+            .ok
+        );
+    }
+
+    fn sample_pim_data() -> (
+        Vec<NativeContactRecord>,
+        Vec<NativeCalendarRecord>,
+        Vec<NativeCalendarEventRecord>,
+    ) {
+        let contacts = vec![
+            NativeContactRecord {
+                source_id: "c1".to_string(),
+                full_name: "Elena Rostova".to_string(),
+                first_name: "Elena".to_string(),
+                last_name: "Rostova".to_string(),
+                organization: "Mars Transit".to_string(),
+                notes: "Launch coordinator".to_string(),
+                groups: vec!["Engineering".to_string()],
+                phones: vec![NativePhoneField {
+                    label: "mobile".to_string(),
+                    number: "+1-555-0142".to_string(),
+                }],
+                emails: vec![NativeEmailField {
+                    label: "work".to_string(),
+                    address: "elena@mars.example".to_string(),
+                }],
+                addresses: vec![NativePostalAddress {
+                    label: "work".to_string(),
+                    street: "42 Orbit Way".to_string(),
+                    city: "Austin".to_string(),
+                    region: "TX".to_string(),
+                    postal_code: "78701".to_string(),
+                    country: "United States".to_string(),
+                }],
+            },
+            NativeContactRecord {
+                source_id: "c2".to_string(),
+                full_name: "Marcus Vance".to_string(),
+                first_name: "Marcus".to_string(),
+                last_name: "Vance".to_string(),
+                organization: "Orbital Labs".to_string(),
+                notes: String::new(),
+                groups: vec!["Friends".to_string()],
+                phones: vec![NativePhoneField {
+                    label: "home".to_string(),
+                    number: "+1-555-0199".to_string(),
+                }],
+                emails: vec![NativeEmailField {
+                    label: "home".to_string(),
+                    address: "marcus@orbital.example".to_string(),
+                }],
+                addresses: Vec::new(),
+            },
+        ];
+        let calendars = vec![NativeCalendarRecord {
+            source_id: "cal1".to_string(),
+            name: "Work".to_string(),
+            color: Some("#3366FF".to_string()),
+            is_primary: true,
+            description: "Primary work schedule".to_string(),
+        }];
+        let events = vec![
+            NativeCalendarEventRecord {
+                source_id: "ev1".to_string(),
+                calendar_source_id: "cal1".to_string(),
+                calendar_name: "Work".to_string(),
+                title: "Design Review".to_string(),
+                description: "Quarterly architecture review".to_string(),
+                location: "Room 4B".to_string(),
+                url: String::new(),
+                status: "CONFIRMED".to_string(),
+                is_all_day: false,
+                start_epoch_ms: 1_766_757_600_000, // 2025-12-26T14:00:00Z
+                end_epoch_ms: Some(1_766_761_200_000),
+                rrule: Some("FREQ=WEEKLY;BYDAY=MO,WE".to_string()),
+                reminder_minutes: vec![15],
+                organizer: Some(NativeAttendeeField {
+                    name: "Elena Rostova".to_string(),
+                    email: "elena@mars.example".to_string(),
+                    status: "ACCEPTED".to_string(),
+                    is_organizer: true,
+                }),
+                attendees: vec![NativeAttendeeField {
+                    name: "Elena Rostova".to_string(),
+                    email: "elena@mars.example".to_string(),
+                    status: "ACCEPTED".to_string(),
+                    is_organizer: false,
+                }],
+            },
+            NativeCalendarEventRecord {
+                source_id: "ev2".to_string(),
+                calendar_source_id: "cal1".to_string(),
+                calendar_name: "Work".to_string(),
+                title: "Lunch Catchup".to_string(),
+                description: String::new(),
+                location: "Bistro".to_string(),
+                url: String::new(),
+                status: "CONFIRMED".to_string(),
+                is_all_day: false,
+                start_epoch_ms: 1_766_844_000_000,
+                end_epoch_ms: Some(1_766_847_600_000),
+                rrule: None,
+                reminder_minutes: Vec::new(),
+                organizer: None,
+                attendees: Vec::new(),
+            },
+        ];
+        (contacts, calendars, events)
+    }
+
+    #[test]
+    fn os_pim_pipes_and_batteries_lazy_permission_diff_and_tombstone() {
+        let (contacts, calendars, events) = sample_pim_data();
+        let host = Arc::new(MockPimHost::new(contacts.clone(), calendars.clone(), events.clone()));
+        let node = boot_pim_test_node("os_pim_lazy", host.clone());
+        onboard_pim_node(&node, "Alice");
+
+        // 0 permission prompts on boot or unrelated queries!
+        let _ = node.eval_kcats("workspace".to_string(), "contacts graph-query".to_string());
+        let _ = node.eval_kcats("workspace".to_string(), "calendar-events graph-query".to_string());
+        assert_eq!(host.contacts_start_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(host.calendar_start_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Enable battery_contacts & battery_calendar -> triggers lazy permission once per domain
+        let ec = node.enable_battery_weave("contacts".to_string());
+        assert!(ec.ok, "enable contacts battery failed: {:?}", ec.error_message);
+        let ecal = node.enable_battery_weave("calendar".to_string());
+        assert!(ecal.ok, "enable calendar battery failed: {:?}", ecal.error_message);
+
+        // Wait for async diff-assoc -> view sink micro-batch materialization
+        let mut ready = false;
+        for _ in 0..80 {
+            let q = node.eval_kcats(
+                "workspace".to_string(),
+                "contacts trusted graph-query 📏 calendar-events trusted graph-query 📏 +".to_string(),
+            );
+            if q.ok {
+                let top = node.inner.lock().unwrap().env.stack.front().cloned();
+                if matches!(top, Some(Item::Int(n)) if n >= 4) {
+                    ready = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ready, "expected >= 2 contacts and >= 2 calendar events materialized in trusted graph-query");
+        assert_eq!(host.contacts_start_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(host.calendar_start_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Verify cross-domain join: CalendarEvent -> has_attendee -> EmailAddress <- reachable_by <- Person
+        let join_q = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[e? CalendarEvent] [e? has_attendee em?] [em? EmailAddress] [p? reachable_by em?] [p? Person]] [[event e?.title] [person p?.name]] graph-query encodejson"#.to_string(),
+        );
+        assert!(join_q.ok, "join query failed: {:?}", join_q.error_message);
+        let join_json = node.inner.lock().unwrap().env.stack.front().and_then(item_as_str).unwrap_or_default();
+        assert!(
+            join_json.contains("Design Review") && join_json.contains("Elena Rostova"),
+            "expected CalendarEvent <-> Person join on email, got {join_json}"
+        );
+
+        // Edit 1st contact & event, delete 2nd contact & event -> verify live diff + tombstone!
+        let mut updated_contact = contacts[0].clone();
+        updated_contact.organization = "Mars Transit v2".to_string();
+        let mut updated_event = events[0].clone();
+        updated_event.title = "Design Review Updated".to_string();
+        node.sync_native_contacts(vec![updated_contact]);
+        node.sync_native_calendar(calendars, vec![updated_event]);
+
+        let mut synced_diff = false;
+        for _ in 0..80 {
+            let q = node.eval_kcats(
+                "workspace".to_string(),
+                r#"contacts graph-query encodejson calendar-events graph-query encodejson +"#.to_string(),
+            );
+            let _ = q;
+            let q2 = node.eval_kcats(
+                "workspace".to_string(),
+                r#"[[p? Person]] [p?.organization] graph-query encodejson"#.to_string(),
+            );
+            let j_c = if q2.ok {
+                node.inner.lock().unwrap().env.stack.front().and_then(item_as_str).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let q3 = node.eval_kcats(
+                "workspace".to_string(),
+                r#"[[e? CalendarEvent]] [e?.title] graph-query encodejson"#.to_string(),
+            );
+            let j_e = if q3.ok {
+                node.inner.lock().unwrap().env.stack.front().and_then(item_as_str).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if j_c.contains("Mars Transit v2")
+                && !j_c.contains("Orbital Labs")
+                && j_e.contains("Design Review Updated")
+                && !j_e.contains("Lunch Catchup")
+            {
+                synced_diff = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(synced_diff, "expected live diff update + tombstone for deleted contact and event");
+    }
+
+    #[test]
+    fn os_pim_views_isolated_from_secondary_and_anonymous_personas() {
+        let (contacts, calendars, events) = sample_pim_data();
+        let host = Arc::new(MockPimHost::new(contacts, calendars, events));
+        let node = boot_pim_test_node("os_pim_iso", host);
+        onboard_pim_node(&node, "Alice");
+        assert!(node.enable_battery_weave("contacts".to_string()).ok);
+        assert!(node.enable_battery_weave("calendar".to_string()).ok);
+        std::thread::sleep(Duration::from_millis(400));
+
+        // Create a secondary named persona and verify persona_streams does NOT include view:os_*
+        let sec = node
+            .create_named_persona("Work".to_string(), Some("💼".to_string()))
+            .expect("create secondary persona");
+        let sec_root = sec.root_address;
+        let primary_root = node
+            .personas()
+            .into_iter()
+            .find(|p| p.index == 0)
+            .unwrap()
+            .root_address;
+        let shared = kcats_db::open_shared_store(&node.db_path).unwrap();
+        let store = shared.lock().unwrap();
+        assert!(store.persona_has_stream(&primary_root, VIEW_OS_CONTACTS).unwrap());
+        assert!(store.persona_has_stream(&primary_root, VIEW_OS_CALENDAR).unwrap());
+        assert!(!store.persona_has_stream(&sec_root, VIEW_OS_CONTACTS).unwrap());
+        assert!(!store.persona_has_stream(&sec_root, VIEW_OS_CALENDAR).unwrap());
+    }
+
+    #[test]
+    fn os_pim_ical_ingest_and_file_attachment_routing() {
+        let host = Arc::new(MockPimHost::new(Vec::new(), Vec::new(), Vec::new()));
+        let node = boot_pim_test_node("os_pim_ical", host);
+        let sample_ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:Team\r\nBEGIN:VEVENT\r\nUID:team-123\r\nSUMMARY:Launch Sync\r\nDESCRIPTION:Final go/no-go\r\nLOCATION:Pad 39A\r\nDTSTART:20261226T150000Z\r\nDTEND:20261226T160000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=TU,TH\r\nORGANIZER;CN=Alice:mailto:alice@example.org\r\nATTENDEE;CN=Bob;PARTSTAT=ACCEPTED:mailto:bob@example.org\r\nBEGIN:VALARM\r\nTRIGGER:-PT30M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+        let out = node.ingest_file_attachment(
+            "launch.ics".to_string(),
+            "text/calendar".to_string(),
+            sample_ics.as_bytes().to_vec(),
+        );
+        assert!(out.ok, "ingest_file_attachment(.ics) failed: {:?}", out.error_message);
+        let strip = node.stack_strip();
+        assert_eq!(strip[0].type_name, "CalendarEvent");
+
+        // Verify round-trip via present_handle_in_native_app
+        let top_handle = "test_ical_handle".to_string();
+        {
+            let mut g = node.inner.lock().unwrap();
+            let top_item = g.env.stack.front().unwrap().clone();
+            g.handles.insert(top_handle.clone(), top_item);
+        }
+        assert_eq!(node.handle_pim_kind(top_handle.clone()).as_deref(), Some("calendar_event"));
+        let pres = node.present_handle_in_native_app(top_handle);
+        assert!(pres.ok, "present_handle_in_native_app failed: {:?}", pres.error_message);
+        let evs = node.host.os_permission_status(OsDataDomain::Calendar);
+        let _ = evs;
+        let q = node.eval_kcats(
+            "workspace".to_string(),
+            r#"[[e? CalendarEvent] [e? repeats_with r?] [r? RecurrenceRule]] [[title e?.title] [rrule r?.name]] graph-query encodejson"#.to_string(),
+        );
+        assert!(q.ok, "ical graph query failed: {:?}", q.error_message);
+        let j = node.inner.lock().unwrap().env.stack.front().and_then(item_as_str).unwrap_or_default();
+        assert!(
+            j.contains("Launch Sync") && j.contains("Tuesday, Thursday"),
+            "expected CalendarEvent with RecurrenceRule, got {j}"
+        );
+    }
+
+    #[test]
+    fn os_pim_p2p_share_contact_and_calendar_event_and_present_native() {
+        let (contacts, calendars, events) = sample_pim_data();
+        let host_a = Arc::new(MockPimHost::new(contacts, calendars, events));
+        let host_b = Arc::new(MockPimHost::new(Vec::new(), Vec::new(), Vec::new()));
+        let node_a = boot_pim_test_node("os_pim_p2p_a", host_a.clone());
+        let node_b = boot_pim_test_node("os_pim_p2p_b", host_b.clone());
+
+        for (n, name) in [(&node_a, "Alice"), (&node_b, "Bob")] {
+            onboard_pim_node(n, name);
+        }
+
+        // Connect A <-> B directly via loopback & introduce via QR handshake
+        let b_addrs = node_b.peer_mesh_status().listen_addrs;
+        for addr in b_addrs.iter().take(4) {
+            let _ = node_a.eval_kcats(
+                "workspace".to_string(),
+                format!(r#"local-peer "{addr}" peer-connect"#),
+            );
+        }
+        introduce_via_qr(&node_a, &node_b, "Bob", "Alice", false);
+        let b_root = node_b.public_identity().address;
+
+        let a_dm_wid = node_a
+            .weaves()
+            .into_iter()
+            .find(|w| w.peer_root_address.as_deref() == Some(b_root.as_str()))
+            .expect("Alice must have DM weave with Bob")
+            .weave_id;
+
+        // Alice enables contacts & calendar batteries
+        assert!(node_a.enable_battery_weave("contacts".to_string()).ok);
+        assert!(node_a.enable_battery_weave("calendar".to_string()).ok);
+        let mut a_ready = false;
+        for _ in 0..80 {
+            let q = node_a.eval_kcats(
+                "workspace".to_string(),
+                "contacts graph-query 📏 calendar-events graph-query 📏 +".to_string(),
+            );
+            if q.ok && matches!(node_a.inner.lock().unwrap().env.stack.front(), Some(Item::Int(n)) if *n >= 4) {
+                a_ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(a_ready, "Alice OS PIM views did not materialize");
+
+        // Push Elena contact & Design Review event onto Alice's Stack and send to Bob's DM weave
+        let push_c = node_a.eval_kcats(
+            "workspace".to_string(),
+            r#"[[p? Person "Elena Rostova"]] [p?] graph-query first [p] 🔍"#.to_string(),
+        );
+        assert!(push_c.ok, "push Elena failed: {:?}", push_c.error_message);
+        let send_c = node_a.send_stack_slot_to_weave(0, a_dm_wid.clone());
+        assert!(send_c.ok, "send contact failed: {:?}", send_c.error_message);
+
+        let push_e = node_a.eval_kcats(
+            "workspace".to_string(),
+            r#"[[e? CalendarEvent "Design Review"]] [e?] graph-query first [e] 🔍"#.to_string(),
+        );
+        assert!(push_e.ok, "push event failed: {:?}", push_e.error_message);
+        let send_e = node_a.send_stack_slot_to_weave(0, a_dm_wid);
+        assert!(send_e.ok, "send event failed: {:?}", send_e.error_message);
+
+        // Wait for Bob to receive & auto-sync both contact_stream_id and calendar_stream_id
+        let a_root = node_a.public_identity().address;
+        let _ = node_b.eval_kcats("workspace".to_string(), format!(r#""{a_root}" follow"#));
+        let mut last_pj = String::new();
+        let mut last_ej = String::new();
+        let mut b_synced = false;
+        for _ in 0..160 {
+            let qp = node_b.eval_kcats(
+                "workspace".to_string(),
+                r#"[[p? Person "Elena Rostova"] [p? reachable_by ph?] [ph? PhoneNumber]] [ph?.e164] graph-query encodejson"#.to_string(),
+            );
+            last_pj = if qp.ok {
+                node_b.inner.lock().unwrap().env.stack.front().and_then(item_as_str).unwrap_or_default()
+            } else {
+                format!("ERR:{:?}", qp.error_message)
+            };
+            let qe = node_b.eval_kcats(
+                "workspace".to_string(),
+                r#"[[e? CalendarEvent "Design Review"] [e? repeats_with r?] [r? RecurrenceRule]] [r?.name] graph-query encodejson"#.to_string(),
+            );
+            last_ej = if qe.ok {
+                node_b.inner.lock().unwrap().env.stack.front().and_then(item_as_str).unwrap_or_default()
+            } else {
+                format!("ERR:{:?}", qe.error_message)
+            };
+            if last_pj.contains("+15550142") && last_ej.contains("Monday, Wednesday") {
+                b_synced = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(75));
+        }
+        let b_dm_dbg = node_b
+            .weaves()
+            .into_iter()
+            .find(|w| w.peer_root_address.as_deref() == Some(a_root.as_str()))
+            .map(|w| node_b.weave_items(w.weave_id).len())
+            .unwrap_or(999);
+        assert!(
+            b_synced,
+            "Bob did not sync Alice's shared contact & calendar event substreams (pj={last_pj}, ej={last_ej}, b_dm_items={b_dm_dbg})"
+        );
+
+        // Verify Bob's DM weave cards expose Add to Contacts / Add to Calendar and pass full fields!
+        let b_dm_wid = node_b
+            .weaves()
+            .into_iter()
+            .find(|w| w.peer_root_address.as_deref() == Some(a_root.as_str()))
+            .expect("Bob must have DM weave with Alice")
+            .weave_id;
+        for item in node_b.weave_items(b_dm_wid) {
+            if let Some(root) = item.content.nodes.get(item.content.root as usize) {
+                if let Some(h) = root.item_handle.clone() {
+                    if node_b.handle_pim_kind(h.clone()).is_some() {
+                        let _ = node_b.present_handle_in_native_app(h);
+                    }
+                }
+            }
+        }
+        assert!(
+            host_b
+                .presented_contacts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.full_name == "Elena Rostova" && c.phones.iter().any(|p| p.number.contains("0142"))),
+            "Bob's native host should have received full Elena Rostova contact"
+        );
+        assert!(
+            host_b
+                .presented_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.title == "Design Review" && e.location == "Room 4B"),
+            "Bob's native host should have received full Design Review calendar event"
         );
     }

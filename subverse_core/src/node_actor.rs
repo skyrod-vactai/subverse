@@ -390,7 +390,18 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
 
     // --- os ---
     let os_open = spawn_single_pipe(&weak, &mut aborts, "os/open", handle_os_open);
-    let os_assoc = assoc_from_pairs(vec![("open", os_open)]);
+    let os_contacts = spawn_os_watch_pipe(&weak, &mut aborts, OsDataDomain::Contacts);
+    let os_calendar = spawn_os_watch_pipe(&weak, &mut aborts, OsDataDomain::Calendar);
+    let os_status = spawn_single_pipe(&weak, &mut aborts, "os/status", handle_os_status);
+    let os_add_native =
+        spawn_single_pipe(&weak, &mut aborts, "os/add-native", handle_os_add_native);
+    let os_assoc = assoc_from_pairs(vec![
+        ("open", os_open),
+        ("contacts", os_contacts),
+        ("calendar", os_calendar),
+        ("status", os_status),
+        ("add-native", os_add_native),
+    ]);
 
     // --- backup ---
     let backup_offer = spawn_single_pipe(&weak, &mut aborts, "backup/offer", handle_backup_offer);
@@ -887,7 +898,7 @@ async fn handle_weaves_send(node: Arc<SubverseNode>, arg: Item) -> Result<Item, 
 
     enum Delivery {
         DirectToCustom(flume::Sender<Item>, Item),
-        StreamPublish(String, Item, StreamWriteCap, Item),
+        StreamPublish(String, Item, StreamWriteCap, Item, String),
         LocalOnly(String),
     }
 
@@ -935,7 +946,7 @@ async fn handle_weaves_send(node: Arc<SubverseNode>, arg: Item) -> Result<Item, 
         } else if let Some((out_cap, msg_item)) =
             append_outbound_item_to_weave(&node.db_path, &mut guard, &wid, wire_item)
         {
-            Delivery::StreamPublish(wid, peer_assoc, out_cap, msg_item)
+            Delivery::StreamPublish(wid, peer_assoc, out_cap, msg_item, active_root)
         } else {
             Delivery::LocalOnly(wid)
         }
@@ -946,8 +957,15 @@ async fn handle_weaves_send(node: Arc<SubverseNode>, arg: Item) -> Result<Item, 
             tx.send(item)
                 .map_err(|_| "Weave local-input pipe is closed.".to_string())?;
         }
-        Delivery::StreamPublish(wid, peer_assoc, out_cap, msg_item) => {
-            flush_pending_writes_async(&peer_assoc, vec![(out_cap, with_relation_edges(msg_item))])
+        Delivery::StreamPublish(wid, peer_assoc, out_cap, msg_item, active_root) => {
+            let bundled = bundle_pim_substream_if_needed_async(
+                &peer_assoc,
+                &node.db_path,
+                Some(&active_root),
+                msg_item,
+            )
+            .await;
+            flush_pending_writes_async(&peer_assoc, vec![(out_cap, with_relation_edges(bundled))])
                 .await;
             node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
         }
@@ -1826,6 +1844,10 @@ async fn handle_personas_trust_scope(node: Arc<SubverseNode>, _arg: Item) -> Res
             .unwrap_or_else(|| keys.derive_role_cap(r).stream_id);
         push_own(sid);
     }
+    if keys.persona_index == 0 {
+        push_own(VIEW_OS_CONTACTS.to_string());
+        push_own(VIEW_OS_CALENDAR.to_string());
+    }
     let ts_word = serialize::parse("trusted-scope".to_string())
         .ok()
         .and_then(|mut l| l.pop_front())
@@ -1994,8 +2016,55 @@ async fn handle_notify_default_swap(node: Arc<SubverseNode>, arg: Item) -> Resul
 // OS handlers (TODO: migrate OS/platform pipes to base kcats)
 // ---------------------------------------------------------------------------
 
+fn spawn_os_watch_pipe(
+    node_weak: &Weak<SubverseNode>,
+    aborts: &mut Vec<AbortHandle>,
+    domain: OsDataDomain,
+) -> Item {
+    let (handoff, rx) = Handoff::unbounded_sink();
+    let weak = node_weak.clone();
+    let handle = TOKIO_RT.spawn(async move {
+        while let Ok(raw) = rx.recv_async().await {
+            let Some(node) = weak.upgrade() else {
+                break;
+            };
+            let (_arg, reply_tx) = extract_pipe_request(raw);
+            if let Some(tx) = reply_tx {
+                OsPimHub::subscribe_into_sender(node, domain, tx);
+            }
+        }
+    });
+    aborts.push(handle.abort_handle());
+    Item::Handoff(Box::new(handoff))
+}
+
 async fn handle_os_open(node: Arc<SubverseNode>, target: Item) -> Result<Item, String> {
     open_external_target_async(node, target).await
+}
+
+async fn handle_os_status(node: Arc<SubverseNode>, _arg: Item) -> Result<Item, String> {
+    let contacts_perm = node.host.os_permission_status(OsDataDomain::Contacts);
+    let calendar_perm = node.host.os_permission_status(OsDataDomain::Calendar);
+    let cs = node
+        .os_pim_hub
+        .status_summary(OsDataDomain::Contacts, contacts_perm);
+    let cal = node
+        .os_pim_hub
+        .status_summary(OsDataDomain::Calendar, calendar_perm);
+    Ok(assoc_from_pairs(vec![
+        ("contacts", os_summary_to_item(&cs)),
+        ("calendar", os_summary_to_item(&cal)),
+    ]))
+}
+
+async fn handle_os_add_native(node: Arc<SubverseNode>, target: Item) -> Result<Item, String> {
+    let domain = tokio::task::spawn_blocking(move || node.present_item_in_native_app(&target))
+        .await
+        .map_err(|e| format!("task join error: {e}"))??;
+    Ok(assoc_from_pairs(vec![
+        ("ok", true.fit()),
+        ("domain", domain.fit()),
+    ]))
 }
 
 // ---------------------------------------------------------------------------

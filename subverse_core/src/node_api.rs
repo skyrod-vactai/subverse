@@ -741,6 +741,148 @@ impl SubverseNode {
         }
     }
 
+    /// Publishes a fresh native OS contacts snapshot into `OsPimHub`, waking subscribed
+    /// `node [os contacts]` pipes and `battery_contacts` weaves for incremental `diff-assoc` sync.
+    pub fn sync_native_contacts(
+        &self,
+        contacts: Vec<NativeContactRecord>,
+    ) -> OsDomainSyncSummary {
+        let perm = self.host.os_permission_status(OsDataDomain::Contacts);
+        self.os_pim_hub.publish_contacts(perm, contacts)
+    }
+
+    /// Publishes a fresh native OS calendars + events snapshot into `OsPimHub`, waking subscribed
+    /// `node [os calendar]` pipes and `battery_calendar` weaves for incremental `diff-assoc` sync.
+    pub fn sync_native_calendar(
+        &self,
+        calendars: Vec<NativeCalendarRecord>,
+        events: Vec<NativeCalendarEventRecord>,
+    ) -> OsDomainSyncSummary {
+        let perm = self.host.os_permission_status(OsDataDomain::Calendar);
+        self.os_pim_hub.publish_calendar(perm, calendars, events)
+    }
+
+    /// Returns current permission and sync status summaries for Contacts and Calendar.
+    pub fn os_data_status(&self) -> Vec<OsDomainSyncSummary> {
+        let c_perm = self.host.os_permission_status(OsDataDomain::Contacts);
+        let cal_perm = self.host.os_permission_status(OsDataDomain::Calendar);
+        vec![
+            self.os_pim_hub.status_summary(OsDataDomain::Contacts, c_perm),
+            self.os_pim_hub
+                .status_summary(OsDataDomain::Calendar, cal_perm),
+        ]
+    }
+
+    /// Share Target (`text/calendar` / `.ics`): converts RFC 5545 iCalendar events into native
+    /// `graph_node` `Calendar`, `CalendarEvent`, `RecurrenceRule`, `EventReminder`, `Place`,
+    /// `Person`, and `EmailAddress` nodes & edges sealed in a shareable `calendar_stream_id`,
+    /// and pushes the `CalendarEvent`(s) onto `ToS`.
+    pub fn ingest_shared_ical(&self, ics_text: String) -> EvalOutcome {
+        let parsed = ical::parse_ical_to_graph(&ics_text);
+        if parsed.primary_events.is_empty() {
+            let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("No valid iCalendar events found.".to_string()),
+                stack_depth: depth,
+            };
+        }
+
+        let peer_assoc = self.inner.lock().unwrap().peer_assoc.clone();
+        let (cal_sid, cal_pk, cal_key_opt) =
+            match create_populated_stream(&peer_assoc, true, &parsed.all_graph_events) {
+                Ok((_, sid, pk, k)) => (sid, pk, k),
+                Err(msg) => {
+                    let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                    return EvalOutcome {
+                        ok: false,
+                        error_message: Some(msg),
+                        stack_depth: depth,
+                    };
+                }
+            };
+
+        let mut enriched_events = Vec::new();
+        for ev in parsed.primary_events {
+            if let Some(entries) = extract_assoc_entries(&ev) {
+                let mut pairs: Vec<(assoc::KeyItem, Item)> = entries
+                    .into_iter()
+                    .filter_map(|(k, v)| assoc::KeyItem::try_derive(k.as_str()).ok().map(|ki| (ki, v)))
+                    .collect();
+                pairs.push((fit!("calendar_stream_id"), cal_sid.clone().fit()));
+                pairs.push((fit!("calendar_pubkey"), cal_pk.clone().fit()));
+                if let Some(ref k) = cal_key_opt {
+                    pairs.push((fit!("calendar_key"), k.clone().fit()));
+                }
+                enriched_events.push(assoc::Association::derive_iter(pairs).fit());
+            } else {
+                enriched_events.push(ev);
+            }
+        }
+
+        let depth = {
+            let mut guard = self.inner.lock().unwrap();
+            let count = enriched_events.len();
+            if count == 1 {
+                guard.env.stack.push_front(enriched_events.remove(0));
+            } else {
+                guard
+                    .env
+                    .stack
+                    .push_front(List::derive_iter(enriched_events).fit());
+            }
+            guard.history.push(HistoryEntry {
+                action_label: format!("Imported {count} calendar event(s) -> GraphStore & Stack"),
+                kcats_source: "calendar-events".to_string(),
+            });
+            guard.env.stack.len() as u32
+        };
+        self.host.on_event(NodeEvent::StackChanged { depth });
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    /// Returns `"contact"` for `Person` handles, `"calendar_event"` for `CalendarEvent` handles,
+    /// or `None` otherwise (unwrapping `[type Message] -> [content]` when present).
+    pub fn handle_pim_kind(&self, handle_id: String) -> Option<String> {
+        let item = self.inner.lock().unwrap().handles.get(&handle_id)?.clone();
+        item_pim_kind(&item).map(str::to_string)
+    }
+
+    /// Opens the platform's native Add Contact or Add Calendar Event sheet for `item_handle`.
+    pub fn present_handle_in_native_app(&self, item_handle: String) -> EvalOutcome {
+        let item_opt = self
+            .inner
+            .lock()
+            .unwrap()
+            .handles
+            .get(&item_handle)
+            .cloned();
+        let Some(item) = item_opt else {
+            let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("Unknown item handle.".to_string()),
+                stack_depth: depth,
+            };
+        };
+        match self.present_item_in_native_app(&item) {
+            Ok(_) => EvalOutcome {
+                ok: true,
+                error_message: None,
+                stack_depth: self.inner.lock().unwrap().env.stack.len() as u32,
+            },
+            Err(msg) => EvalOutcome {
+                ok: false,
+                error_message: Some(msg),
+                stack_depth: self.inner.lock().unwrap().env.stack.len() as u32,
+            },
+        }
+    }
+
     /// Ingests an arbitrary MIME attachment onto `ToS` (`Stack`):
     /// - Strictly UTF-8 `.md` (without NUL bytes) is imported as a Subverse `Document`.
     /// - Everything else is stored as an encrypted CAS `Blob` + `File` association pushed onto `ToS`.
@@ -751,6 +893,22 @@ impl SubverseNode {
         file_bytes: Vec<u8>,
     ) -> EvalOutcome {
         let safe_name = sanitize_attachment_filename(&filename);
+        let lower_name = safe_name.to_ascii_lowercase();
+        let lower_mime = mime_type.to_ascii_lowercase();
+        if (lower_name.ends_with(".vcf") || lower_mime.contains("vcard"))
+            && !file_bytes.contains(&0)
+        {
+            if let Ok(vcf_text) = std::str::from_utf8(&file_bytes) {
+                return self.ingest_shared_vcard(vcf_text.to_string());
+            }
+        }
+        if (lower_name.ends_with(".ics") || lower_mime.contains("text/calendar"))
+            && !file_bytes.contains(&0)
+        {
+            if let Ok(ics_text) = std::str::from_utf8(&file_bytes) {
+                return self.ingest_shared_ical(ics_text.to_string());
+            }
+        }
         if let Some(md_text) = is_markdown_file_candidate(&safe_name, &file_bytes) {
             let title = derive_markdown_title(&safe_name, &md_text);
             return self.create_document_to_stack(title, String::new(), md_text);
@@ -2165,7 +2323,15 @@ impl SubverseNode {
                 let _ = tx.send(item);
             }
             RespDelivery::StreamWrite(peer_assoc, out_cap, items) => {
-                flush_pending_writes_sync(&peer_assoc, vec![(out_cap, items)]);
+                let active_r = self.keys_snapshot().root_address;
+                let root_opt = (!active_r.is_empty()).then_some(active_r.as_str());
+                let bundled_items: Vec<Item> = items
+                    .into_iter()
+                    .map(|it| {
+                        bundle_pim_substream_if_needed(&peer_assoc, &self.db_path, root_opt, it)
+                    })
+                    .collect();
+                flush_pending_writes_sync(&peer_assoc, vec![(out_cap, bundled_items)]);
             }
             RespDelivery::PutToStreamPipe(Item::StreamIn(pipe), items) => {
                 block_on_tokio(async move {
@@ -3544,7 +3710,14 @@ impl SubverseNode {
                 let _ = tx.send(item);
             }
             Delivery::StreamPublish(peer_assoc, out_cap, msg_item) => {
-                flush_pending_writes_sync(&peer_assoc, vec![(out_cap, with_relation_edges(msg_item))]);
+                let active_r = self.keys_snapshot().root_address;
+                let bundled = bundle_pim_substream_if_needed(
+                    &peer_assoc,
+                    &self.db_path,
+                    (!active_r.is_empty()).then_some(active_r.as_str()),
+                    msg_item,
+                );
+                flush_pending_writes_sync(&peer_assoc, vec![(out_cap, with_relation_edges(bundled))]);
                 self.host
                     .on_event(NodeEvent::WeaveUpdated { weave_id });
             }
@@ -3689,7 +3862,14 @@ impl SubverseNode {
                 let _ = tx.send(item);
             }
             SlotDelivery::StreamPublish(peer_assoc, out_cap, msg_item) => {
-                flush_pending_writes_sync(&peer_assoc, vec![(out_cap, with_relation_edges(msg_item))]);
+                let active_r = self.keys_snapshot().root_address;
+                let bundled = bundle_pim_substream_if_needed(
+                    &peer_assoc,
+                    &self.db_path,
+                    (!active_r.is_empty()).then_some(active_r.as_str()),
+                    msg_item,
+                );
+                flush_pending_writes_sync(&peer_assoc, vec![(out_cap, with_relation_edges(bundled))]);
                 self.host.on_event(NodeEvent::WeaveUpdated { weave_id });
             }
             SlotDelivery::LocalOnly => {
@@ -3871,7 +4051,9 @@ impl SubverseNode {
                         .and_then(|e| e.get("type").and_then(item_as_str))
                         .is_some_and(|t| t == "StreamMeta");
                     let val_res = if matches!(container, Item::StreamIn(_))
-                        && (matches!(val, Item::StreamIn(_)) || is_stream_meta)
+                        && (matches!(val, Item::StreamIn(_))
+                            || is_stream_meta
+                            || item_pim_kind(&val).is_some())
                     {
                         let active_root = guard.active_root_address.clone();
                         serialize_for_conversation(&self.db_path, Some(&active_root), val)
@@ -3909,6 +4091,34 @@ impl SubverseNode {
                 }
             }
             Ok(_) => {
+                let pim_bundle_req = {
+                    let guard = self.inner.lock().unwrap();
+                    let stack_vec = stack_to_vec(&guard.env);
+                    match (stack_vec.first(), stack_vec.get(1)) {
+                        (Some(v), Some(Item::StreamIn(_))) if item_pim_kind(v).is_some() => {
+                            Some((
+                                guard.peer_assoc.clone(),
+                                guard.active_root_address.clone(),
+                                v.clone(),
+                            ))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some((peer_assoc, active_r, raw_v)) = pim_bundle_req {
+                    let bundled = bundle_pim_substream_if_needed(
+                        &peer_assoc,
+                        &self.db_path,
+                        (!active_r.is_empty()).then_some(active_r.as_str()),
+                        raw_v,
+                    );
+                    let mut guard = self.inner.lock().unwrap();
+                    let mut vec = stack_to_vec(&guard.env);
+                    if !vec.is_empty() {
+                        vec[0] = bundled;
+                        set_stack_from_vec(&mut guard.env, vec);
+                    }
+                }
                 let pending_edges = {
                     let guard = self.inner.lock().unwrap();
                     let stack_vec = stack_to_vec(&guard.env);

@@ -1244,7 +1244,14 @@ pub(crate) fn spawn_weave_local_input_pumps(node: &Arc<SubverseNode>) {
                     if !active_r.is_empty() {
                         let _ = node_live.ensure_persona_root_published(&active_r);
                     }
-                    flush_pending_writes_async(&peer_assoc, vec![(out_cap, with_relation_edges(msg_item))]).await;
+                    let bundled = bundle_pim_substream_if_needed_async(
+                        &peer_assoc,
+                        &node_live.db_path,
+                        (!active_r.is_empty()).then_some(active_r.as_str()),
+                        msg_item,
+                    )
+                    .await;
+                    flush_pending_writes_async(&peer_assoc, vec![(out_cap, with_relation_edges(bundled))]).await;
                 }
                 node_live.host.on_event(NodeEvent::WeaveUpdated {
                     weave_id: wid_task.clone(),

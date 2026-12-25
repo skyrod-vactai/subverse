@@ -787,3 +787,97 @@ pub struct PersonaActionResult {
     pub persona: Option<crate::PersonaInfo>,
     pub weave_id: Option<String>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum OsDataDomain {
+    Contacts,
+    Calendar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum OsPermissionStatus {
+    NotDetermined,
+    Granted,
+    Denied,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OsDomainSyncSummary {
+    pub domain: OsDataDomain,
+    pub permission: OsPermissionStatus,
+    pub entity_count: u32,
+    pub last_synced_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NativePhoneField {
+    pub label: String,
+    pub number: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NativeEmailField {
+    pub label: String,
+    pub address: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NativePostalAddress {
+    pub label: String,
+    pub street: String,
+    pub city: String,
+    pub region: String,
+    pub postal_code: String,
+    pub country: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NativeContactRecord {
+    pub source_id: String,
+    pub full_name: String,
+    pub first_name: String,
+    pub last_name: String,
+    pub organization: String,
+    pub notes: String,
+    pub groups: Vec<String>,
+    pub phones: Vec<NativePhoneField>,
+    pub emails: Vec<NativeEmailField>,
+    pub addresses: Vec<NativePostalAddress>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NativeAttendeeField {
+    pub name: String,
+    pub email: String,
+    pub status: String,
+    pub is_organizer: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NativeCalendarRecord {
+    pub source_id: String,
+    pub name: String,
+    pub color: Option<String>,
+    pub is_primary: bool,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NativeCalendarEventRecord {
+    pub source_id: String,
+    pub calendar_source_id: String,
+    pub calendar_name: String,
+    pub title: String,
+    pub description: String,
+    pub location: String,
+    pub url: String,
+    pub status: String,
+    pub is_all_day: bool,
+    pub start_epoch_ms: i64,
+    pub end_epoch_ms: Option<i64>,
+    pub rrule: Option<String>,
+    pub reminder_minutes: Vec<u32>,
+    pub organizer: Option<NativeAttendeeField>,
+    pub attendees: Vec<NativeAttendeeField>,
+}

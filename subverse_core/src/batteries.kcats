@@ -54,6 +54,78 @@
   [default? 🔳]
   [description "Live directory of trusted Subverse identities discovered in your trust graph."]
   [program [[display] 🔍 [identities trusted graph-watch liberator [[i] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
+ [[id "contacts"]
+  [weave_id "battery_contacts"]
+  [title "Contacts"]
+  [icon "📇"]
+  [default? 🔳]
+  [os-input "contacts"]
+  [view-output "view:os_contacts"]
+  [description "Live contacts synced from your device address book into your local graph (prompting OS permission on first run)."]
+  [program [[[send-diffs
+              [over [view_out] 🔍 🔀 [📮] 🪜 ▶️ 🗑️]]
+             [on-os
+              [over [prev] 🔍 🔀 diff-assoc
+               ⚓ [prev] 🔀 assign
+               🔀 send-diffs]]
+             [on-db
+              [[p] 🔍 [association?] 🛡️ ▶️
+               [🗑️ 👥 [id] 🔍 [string?] 🛡️ ▶️
+                [🗑️ [replace_key] 🔀 assign [replace] ✅ assign]
+                [🗑️]
+                ↔️
+                over [display] 🔍 🔀 📮 🗑️]
+               [🗑️]
+               ↔️]]
+             [step-once
+              [👥 [os_in db_watch] [[1️⃣ 2️⃣] 🎒] 🤹 •🗑️ attend
+               [first pipe-info [endpoint handoff] 🔍 integer?] 🛡️ ▶️
+               [🗑️ second [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [on-os] ↔️]
+               [second [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [on-db] ↔️]
+               ↔️]]]
+            [👥 [display] 🔍 🔀
+             👥 [inputs] 🔍 first 🔀
+             👥 [outputs] 🔍 first 🔀
+             contacts graph-watch •🗑️ 🔳 association
+             [[display 5️⃣] [os_in 4️⃣] [view_out 3️⃣] [db_watch 2️⃣] [prev 1️⃣] [running ✅]] 🎒 association
+             [[[running] 🔍] 🛡️] [🗑️ step-once] ⏳ ▶️ 🗑️]
+            let ▶️]]]
+ [[id "calendar"]
+  [weave_id "battery_calendar"]
+  [title "Calendar"]
+  [icon "📅"]
+  [default? 🔳]
+  [os-input "calendar"]
+  [view-output "view:os_calendar"]
+  [description "Live calendar events synced from your device calendars into your local graph (prompting OS permission on first run)."]
+  [program [[[send-diffs
+              [over [view_out] 🔍 🔀 [📮] 🪜 ▶️ 🗑️]]
+             [on-os
+              [over [prev] 🔍 🔀 diff-assoc
+               ⚓ [prev] 🔀 assign
+               🔀 send-diffs]]
+             [on-db
+              [[e] 🔍 [association?] 🛡️ ▶️
+               [🗑️ 👥 [id] 🔍 [string?] 🛡️ ▶️
+                [🗑️ [replace_key] 🔀 assign [replace] ✅ assign]
+                [🗑️]
+                ↔️
+                over [display] 🔍 🔀 📮 🗑️]
+               [🗑️]
+               ↔️]]
+             [step-once
+              [👥 [os_in db_watch] [[1️⃣ 2️⃣] 🎒] 🤹 •🗑️ attend
+               [first pipe-info [endpoint handoff] 🔍 integer?] 🛡️ ▶️
+               [🗑️ second [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [on-os] ↔️]
+               [second [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [on-db] ↔️]
+               ↔️]]]
+            [👥 [display] 🔍 🔀
+             👥 [inputs] 🔍 first 🔀
+             👥 [outputs] 🔍 first 🔀
+             calendar-events graph-watch •🗑️ 🔳 association
+             [[display 5️⃣] [os_in 4️⃣] [view_out 3️⃣] [db_watch 2️⃣] [prev 1️⃣] [running ✅]] 🎒 association
+             [[[running] 🔍] 🛡️] [🗑️ step-once] ⏳ ▶️ 🗑️]
+            let ▶️]]]
  [[id "backup_health"]
   [weave_id "battery_backup_health"]
   [title "Backup Health"]

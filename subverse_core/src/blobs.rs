@@ -683,9 +683,268 @@ pub(crate) fn serialize_for_conversation(
                     }
                 }
             }
-            Ok(normalize_wire_item(other))
+            Ok(normalize_wire_item(enrich_pim_item_summary_sync(
+                db_path,
+                persona_root,
+                other,
+            )))
         }
     }
+}
+
+/// Synchronously enriches an outbound `Person` or `CalendarEvent` item (or `[type Message]`
+/// wrapping one) with summary fields and `.vcf` / `.ics` payload from SQLite (never locks
+/// `SessionInner` and never calls `block_on_tokio`).
+fn enrich_pim_item_summary_sync(db_path: &Path, persona_root: Option<&str>, item: Item) -> Item {
+    let Some(entries) = extract_assoc_entries(&item) else {
+        return item;
+    };
+    let ty = entries
+        .get("type")
+        .and_then(item_as_str)
+        .unwrap_or_default();
+    if ty.eq_ignore_ascii_case("message") {
+        if let Some(inner) = entries.get("content").cloned() {
+            let enriched = enrich_pim_item_summary_sync(db_path, persona_root, inner);
+            let pairs: Vec<(assoc::KeyItem, Item)> = entries
+                .into_iter()
+                .map(|(k, v)| {
+                    if k == "content" {
+                        (key_item_from_str(&k), enriched.clone())
+                    } else {
+                        (key_item_from_str(&k), v)
+                    }
+                })
+                .collect();
+            return assoc::Association::derive_iter(pairs).fit();
+        }
+        return item;
+    }
+    if ty.eq_ignore_ascii_case("Person") {
+        if let Some((contact, _)) =
+            vcard::resolve_native_contact_from_item_and_db(db_path, persona_root, &item)
+        {
+            let mut map = entries;
+            map.entry("name".to_string())
+                .or_insert_with(|| contact.full_name.clone().fit());
+            if let Some(p) = contact.phones.first() {
+                map.entry("phone".to_string())
+                    .or_insert_with(|| p.number.clone().fit());
+            }
+            if let Some(e) = contact.emails.first() {
+                map.entry("email".to_string())
+                    .or_insert_with(|| e.address.clone().fit());
+            }
+            if !contact.organization.is_empty() {
+                map.entry("organization".to_string())
+                    .or_insert_with(|| contact.organization.clone().fit());
+            }
+            map.entry("vcard".to_string())
+                .or_insert_with(|| vcard::native_contact_to_vcard(&contact).fit());
+            return assoc::Association::derive_iter(
+                map.into_iter().map(|(k, v)| (key_item_from_str(&k), v)),
+            )
+            .fit();
+        }
+    } else if ty.eq_ignore_ascii_case("CalendarEvent") {
+        if let Some((ev, _)) =
+            ical::resolve_native_calendar_event_from_item_and_db(db_path, persona_root, &item)
+        {
+            let mut map = entries;
+            map.entry("title".to_string())
+                .or_insert_with(|| ev.title.clone().fit());
+            map.entry("name".to_string())
+                .or_insert_with(|| ev.title.clone().fit());
+            if ev.start_epoch_ms != 0 {
+                map.entry("start_epoch_ms".to_string())
+                    .or_insert(Item::Int(ev.start_epoch_ms));
+                map.entry("start_time".to_string())
+                    .or_insert_with(|| ical::epoch_ms_to_iso_utc(ev.start_epoch_ms, ev.is_all_day).fit());
+            }
+            if let Some(end_ms) = ev.end_epoch_ms {
+                map.entry("end_epoch_ms".to_string())
+                    .or_insert(Item::Int(end_ms));
+                map.entry("end_time".to_string())
+                    .or_insert_with(|| ical::epoch_ms_to_iso_utc(end_ms, ev.is_all_day).fit());
+            }
+            if !ev.location.is_empty() {
+                map.entry("location".to_string())
+                    .or_insert_with(|| ev.location.clone().fit());
+            }
+            map.entry("is_all_day".to_string())
+                .or_insert_with(|| ev.is_all_day.fit());
+            map.entry("ics".to_string())
+                .or_insert_with(|| ical::native_event_to_ics(&ev).fit());
+            return assoc::Association::derive_iter(
+                map.into_iter().map(|(k, v)| (key_item_from_str(&k), v)),
+            )
+            .fit();
+        }
+    }
+    item
+}
+
+async fn create_populated_stream_async(
+    peer_assoc: &Item,
+    share_dht: bool,
+    items: &[Item],
+) -> Result<(Item, String, Vec<u8>, Option<Vec<u8>>), String> {
+    let opts = assoc::Association::derive_iter([
+        (fit!("share"), share_dht.fit()),
+        (fit!("provide"), share_dht.fit()),
+    ])
+    .fit();
+    let pipe_item = kcats_p2p::stream_open(peer_assoc.clone(), opts)
+        .into_future()
+        .await
+        .map_err(|e| format!("stream_open failed: {e:?}"))?;
+    let Item::StreamIn(ref stream_in) = pipe_item else {
+        return Err("expected StreamIn pipe".to_string());
+    };
+    for it in items {
+        stream_in
+            .put(it.clone())
+            .into_future()
+            .await
+            .map_err(|e| format!("stream put failed: {e:?}"))?;
+    }
+    let info = kcats_p2p::stream_info(pipe_item.clone())
+        .map_err(|e| format!("stream_info failed: {e:?}"))?;
+    let info_entries = extract_assoc_entries(&info).ok_or("invalid stream_info")?;
+    let sid = info_entries
+        .get("id")
+        .and_then(item_as_str)
+        .ok_or("missing stream id")?;
+    let pubkey = match info_entries.get("pubkey") {
+        Some(Item::Bytes(b)) => b.to_vec(),
+        _ => Vec::new(),
+    };
+    let key = match info_entries.get("key") {
+        Some(Item::Bytes(b)) => Some(b.to_vec()),
+        _ => None,
+    };
+    Ok((pipe_item, sid, pubkey, key))
+}
+
+fn prepare_pim_bundle_graph(
+    db_path: &Path,
+    persona_root: Option<&str>,
+    item: &Item,
+) -> Option<(&'static str, Vec<Item>, BTreeMap<String, Item>)> {
+    let entries = extract_assoc_entries(item)?;
+    let ty = entries.get("type").and_then(item_as_str)?;
+    if ty.eq_ignore_ascii_case("Person") && !entries.contains_key("contact_stream_id") {
+        let (_, graph_events) =
+            vcard::resolve_native_contact_from_item_and_db(db_path, persona_root, item)?;
+        if !graph_events.is_empty() {
+            return Some(("contact", graph_events, entries));
+        }
+    } else if ty.eq_ignore_ascii_case("CalendarEvent")
+        && !entries.contains_key("calendar_stream_id")
+    {
+        let (_, graph_events) =
+            ical::resolve_native_calendar_event_from_item_and_db(db_path, persona_root, item)?;
+        if !graph_events.is_empty() {
+            return Some(("calendar", graph_events, entries));
+        }
+    }
+    None
+}
+
+fn attach_pim_substream_fields(
+    prefix: &str,
+    mut map: BTreeMap<String, Item>,
+    sid: String,
+    pk: Vec<u8>,
+    key_opt: Option<Vec<u8>>,
+) -> Item {
+    map.insert(format!("{prefix}_stream_id"), sid.fit());
+    map.insert(format!("{prefix}_pubkey"), pk.fit());
+    if let Some(k) = key_opt {
+        map.insert(format!("{prefix}_key"), k.fit());
+    }
+    assoc::Association::derive_iter(
+        map.into_iter().map(|(k, v)| (key_item_from_str(&k), v)),
+    )
+    .fit()
+}
+
+/// Seals a 1-hop `Person` or `CalendarEvent` subgraph into an encrypted shareable substream when
+/// sending outside `self.inner.lock()` (synchronous wrapper).
+pub(crate) fn bundle_pim_substream_if_needed(
+    peer_assoc: &Item,
+    db_path: &Path,
+    persona_root: Option<&str>,
+    item: Item,
+) -> Item {
+    if let Some(entries) = extract_assoc_entries(&item) {
+        if entries
+            .get("type")
+            .and_then(item_as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("message"))
+        {
+            if let Some(inner) = entries.get("content").cloned() {
+                let bundled =
+                    bundle_pim_substream_if_needed(peer_assoc, db_path, persona_root, inner);
+                let mut map = entries;
+                map.insert("content".to_string(), bundled);
+                return assoc::Association::derive_iter(
+                    map.into_iter().map(|(k, v)| (key_item_from_str(&k), v)),
+                )
+                .fit();
+            }
+        }
+    }
+    let Some((prefix, graph_events, map)) = prepare_pim_bundle_graph(db_path, persona_root, &item)
+    else {
+        return item;
+    };
+    let Ok((_, sid, pk, key_opt)) = create_populated_stream(peer_assoc, true, &graph_events) else {
+        return item;
+    };
+    attach_pim_substream_fields(prefix, map, sid, pk, key_opt)
+}
+
+/// Async variant of `bundle_pim_substream_if_needed` (call outside `self.inner.lock()`).
+pub(crate) async fn bundle_pim_substream_if_needed_async(
+    peer_assoc: &Item,
+    db_path: &Path,
+    persona_root: Option<&str>,
+    item: Item,
+) -> Item {
+    if let Some(entries) = extract_assoc_entries(&item) {
+        if entries
+            .get("type")
+            .and_then(item_as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("message"))
+        {
+            if let Some(inner) = entries.get("content").cloned() {
+                let bundled = Box::pin(bundle_pim_substream_if_needed_async(
+                    peer_assoc,
+                    db_path,
+                    persona_root,
+                    inner,
+                ))
+                .await;
+                let mut map = entries;
+                map.insert("content".to_string(), bundled);
+                return assoc::Association::derive_iter(
+                    map.into_iter().map(|(k, v)| (key_item_from_str(&k), v)),
+                )
+                .fit();
+            }
+        }
+    }
+    let Some((prefix, graph_events, map)) = prepare_pim_bundle_graph(db_path, persona_root, &item)
+    else {
+        return item;
+    };
+    let Ok((_, sid, pk, key_opt)) =
+        create_populated_stream_async(peer_assoc, true, &graph_events).await
+    else {
+        return item;
+    };
+    attach_pim_substream_fields(prefix, map, sid, pk, key_opt)
 }
 
 pub(crate) fn serialize_stream_capability_from_store(
@@ -1293,6 +1552,39 @@ fn extract_embedded_substreams_rec(item: &Item, depth: u8, out: &mut Vec<Embedde
                     .and_then(mapper::resolve_bytes_32_field),
                 key: entries
                     .get("contact_key")
+                    .or_else(|| entries.get("key"))
+                    .and_then(mapper::resolve_bytes_32_field),
+                encrypted: entries
+                    .get("encrypted")
+                    .map(mapper::item_as_bool)
+                    .unwrap_or(true),
+            },
+        );
+    }
+
+    // 3b. Calendar sub-stream (`calendar_stream_id`)
+    if let Some(sid) = entries
+        .get("calendar_stream_id")
+        .and_then(crate::mapper::resolve_stream_id_field)
+    {
+        push_or_merge_substream(
+            out,
+            EmbeddedSubstreamRef {
+                stream_id: sid,
+                pubkey: entries
+                    .get("calendar_pubkey")
+                    .or_else(|| entries.get("pubkey"))
+                    .and_then(mapper::resolve_bytes_32_field),
+                root_id: entries
+                    .get("root-id")
+                    .or_else(|| entries.get("root_id"))
+                    .and_then(mapper::resolve_bytes_32_field),
+                script_hash: entries
+                    .get("script-hash")
+                    .or_else(|| entries.get("script_hash"))
+                    .and_then(mapper::resolve_bytes_32_field),
+                key: entries
+                    .get("calendar_key")
                     .or_else(|| entries.get("key"))
                     .and_then(mapper::resolve_bytes_32_field),
                 encrypted: entries

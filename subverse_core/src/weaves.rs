@@ -220,6 +220,8 @@ pub(crate) struct ParsedCustomWeaveMeta {
     pub(crate) has_local_input: bool,
     pub(crate) wrap_local_input: bool,
     pub(crate) role_output: Option<String>,
+    pub(crate) os_input: Option<String>,
+    pub(crate) view_output: Option<String>,
     pub(crate) derived_input_caps: Vec<StreamReadCap>,
     pub(crate) is_curriculum_battery: bool,
     pub(crate) is_anonymous: bool,
@@ -290,6 +292,10 @@ pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCus
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| tpl_opt.and_then(|tpl| tpl.role_output.clone()));
+    // Device-local OS input & view output capabilities are ONLY honored from built-in battery
+    // templates, never from untrusted remote `[type Weave]` specs.
+    let os_input = tpl_opt.and_then(|tpl| tpl.os_input.clone());
+    let view_output = tpl_opt.and_then(|tpl| tpl.view_output.clone());
     let publisher_root = if let Some(tpl) = tpl_opt {
         effective_battery_publisher_root(tpl).or_else(|| {
             spec.get("publisher-root")
@@ -362,6 +368,8 @@ pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCus
         has_local_input,
         wrap_local_input,
         role_output,
+        os_input,
+        view_output,
         derived_input_caps,
         is_curriculum_battery,
         is_anonymous,
@@ -535,6 +543,8 @@ pub(crate) async fn launch_custom_weave_instance_async(
     let has_local_input = meta.has_local_input;
     let wrap_local_input = meta.wrap_local_input;
     let role_output = meta.role_output;
+    let os_input = meta.os_input;
+    let view_output = meta.view_output;
     let derived_input_caps = meta.derived_input_caps;
     let is_curriculum_battery = meta.is_curriculum_battery;
     let is_anonymous = meta.is_anonymous;
@@ -709,6 +719,36 @@ pub(crate) async fn launch_custom_weave_instance_async(
                 resolved_inputs.push(Item::GraphWatch(watched));
             }
 
+            if let Some(ref domain_str) = os_input {
+                let domain = parse_os_data_domain(domain_str).ok_or_else(|| {
+                    format!("Unknown battery os-input domain: \"{domain_str}\"")
+                })?;
+                let node_arc = {
+                    let key = canonical_db_key(db_path);
+                    NODE_REGISTRY
+                        .read()
+                        .unwrap()
+                        .get(&key)
+                        .and_then(Weak::upgrade)
+                        .ok_or_else(|| {
+                            format!(
+                                "No active SubverseNode registered for os-input '{domain_str}'"
+                            )
+                        })?
+                };
+                let (os_tx, os_rx) = flume::unbounded::<Item>();
+                let (id_alloc, _) = Handoff::unbounded_sink();
+                let os_pipe = Handoff {
+                    receiver: Some(os_rx),
+                    sender: None,
+                    bidirectional: false,
+                    id: id_alloc.id,
+                };
+                handoff_labels.insert(os_pipe.id, format!("os:{domain_str}"));
+                OsPimHub::subscribe_into_sender(node_arc, domain, os_tx);
+                resolved_inputs.push(Item::Handoff(Box::new(os_pipe)));
+            }
+
             let mut resolved_outputs: Vec<Item> = Vec::new();
             let mut output_caps: Vec<StreamWriteCap> = Vec::new();
             for outp in raw_outputs {
@@ -783,6 +823,18 @@ pub(crate) async fn launch_custom_weave_instance_async(
                     }
                 }
                 resolved_outputs.push(opened);
+            }
+            if let Some(ref view_id) = view_output {
+                let primary_root = anchor_keys_opt
+                    .filter(|ak| ak.persona_index == 0)
+                    .map(|ak| ak.root_address.clone());
+                let view_sink = spawn_view_sink_pipe(
+                    db_path.to_path_buf(),
+                    primary_root,
+                    view_id.clone(),
+                    handoff_labels,
+                )?;
+                resolved_outputs.push(view_sink);
             }
 
             let (display_sink, display_rx) = Handoff::unbounded_sink();
@@ -1160,7 +1212,7 @@ pub(crate) fn apply_persisted_weave_item(
         let is_safe_sibling_battery = battery_id
             .as_deref()
             .and_then(find_battery_template)
-            .is_some()
+            .is_some_and(|tpl| tpl.os_input.is_none())
             && extract_spec_list(entries.get("outputs")).is_empty();
         if from_sibling && !is_safe_sibling_battery {
             // Never launch or take over writing to a sibling's custom weave outputs.
