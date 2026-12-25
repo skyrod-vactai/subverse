@@ -60,6 +60,10 @@ targets:
       - sdk: AVFoundation.framework
       - sdk: UserNotifications.framework
       - sdk: BackgroundTasks.framework
+      - sdk: Contacts.framework
+      - sdk: ContactsUI.framework
+      - sdk: EventKit.framework
+      - sdk: EventKitUI.framework
 
   SubverseShareExtension:
     type: app-extension

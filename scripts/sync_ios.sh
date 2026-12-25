@@ -130,14 +130,14 @@ fi
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
 
-"${BINDGEN_BIN}" generate \
+(cd "${CORE_DIR}" && "${BINDGEN_BIN}" generate \
   --library "${BINDGEN_LIB}" \
   --crate subverse_core \
   --metadata-no-deps \
   --language swift \
   --config "${CORE_DIR}/uniffi.toml" \
   --out-dir "${STAGE_DIR}" \
-  --no-format
+  --no-format)
 
 cp -f "${STAGE_DIR}/SubverseCore.swift" "${IOS_FFI_DIR}/SubverseCore.swift"
 

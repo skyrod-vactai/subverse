@@ -64,6 +64,33 @@ struct RootWorkbenchView: View {
                     }
                 }
             }
+
+            let availableStarters = runtime.starterWeaves.filter { !$0.installed }
+            if !availableStarters.isEmpty {
+                Section("Starter Weaves") {
+                    ForEach(availableStarters, id: \.batteryId) { starter in
+                        Button {
+                            Task {
+                                _ = await runtime.enableStarterBattery(starter.batteryId)
+                                runtime.selectWeave(starter.weaveId)
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(starter.icon)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(starter.title)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    Text(starter.description)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         .navigationTitle("Subverse")
     }
@@ -112,22 +139,33 @@ struct RootWorkbenchView: View {
                 Divider()
             }
 
-            Spacer()
-            VStack(spacing: 8) {
-                Text(activeWeave.map { "\($0.avatarGlyph) \($0.title)" } ?? "Workspace")
-                    .font(.title3.bold())
-                Text("Core node online · Stack depth \(runtime.stackPills.count)")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                if let err = lastEvalError {
-                    Text(err)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.red)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal)
+            if let items = runtime.activeWeaveScope?.items, !items.isEmpty {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(items, id: \.id) { item in
+                            weaveItemCard(item)
+                        }
+                    }
+                    .padding(12)
                 }
+            } else {
+                Spacer()
+                VStack(spacing: 8) {
+                    Text(activeWeave.map { "\($0.avatarGlyph) \($0.title)" } ?? "Workspace")
+                        .font(.title3.bold())
+                    Text("Core node online · Stack depth \(runtime.stackPills.count)")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    if let err = lastEvalError {
+                        Text(err)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.red)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal)
+                    }
+                }
+                Spacer()
             }
-            Spacer()
 
             Divider()
             HStack(spacing: 8) {
@@ -158,6 +196,50 @@ struct RootWorkbenchView: View {
         }
         .navigationTitle(activeWeave?.title ?? "Workspace")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    @ViewBuilder
+    private func weaveItemCard(_ item: WeaveItem) -> some View {
+        let rootIdx = Int(item.content.root)
+        let rootNode = item.content.nodes.indices.contains(rootIdx) ? item.content.nodes[rootIdx] : nil
+        let pimKind = rootNode?.itemHandle.flatMap { runtime.handlePimKind($0) }
+        let titleText: String = {
+            guard let kind = rootNode?.kind else { return item.id }
+            switch kind {
+            case let .associationCard(_, title, _, _, desc, _):
+                return title ?? desc ?? item.id
+            case let .text(val, _):
+                return val
+            case let .message(_, author, _, _, _, _):
+                return author
+            default:
+                return item.id
+            }
+        }()
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(titleText)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(2)
+            }
+            Spacer()
+            if let handle = rootNode?.itemHandle, let pimKind {
+                Button(pimKind == "contact" ? "📇 Add" : "📅 Add") {
+                    Task {
+                        if let out = await runtime.presentHandleInNativeApp(handle), !out.ok {
+                            lastEvalError = out.errorMessage ?? "Could not open native sheet"
+                        }
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color(.secondarySystemBackground))
+        )
     }
 
     private func submitDraft(forceKcats: Bool = false) {

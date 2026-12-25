@@ -847,6 +847,18 @@ pub(crate) fn grant_persona_own_system_streams(
             grant_stream_to_persona(db_path, &pkeys.root_address, &rcap.stream_id);
         }
     }
+    // Local OS PIM views are strictly scoped to primary persona 0 only.
+    if pkeys.persona_index == 0 {
+        if let Ok(shared) = kcats_db::open_shared_store(db_path) {
+            if let Ok(store) = shared.lock() {
+                for vid in [VIEW_OS_CONTACTS, VIEW_OS_CALENDAR] {
+                    if store.stream_info(vid).is_ok() {
+                        let _ = store.grant_persona_stream(&pkeys.root_address, vid);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn apply_contacts_role_items(

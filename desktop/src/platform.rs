@@ -4,9 +4,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use subverse_core::{HostNetworkState, HostPowerState, NodeEvent, PlatformHost};
+use subverse_core::{
+    HostNetworkState, HostPowerState, NativeCalendarEventRecord, NativeContactRecord, NodeEvent,
+    OsDataDomain, OsPermissionStatus, PlatformHost,
+};
 
 pub struct DesktopPlatformHost {
+    data_dir: PathBuf,
     keystore_path: PathBuf,
     keystore_lock: Mutex<()>,
     event_tx: flume::Sender<NodeEvent>,
@@ -16,6 +20,7 @@ impl DesktopPlatformHost {
     pub fn new(data_dir: &Path, event_tx: flume::Sender<NodeEvent>) -> Self {
         let _ = fs::create_dir_all(data_dir);
         Self {
+            data_dir: data_dir.to_path_buf(),
             keystore_path: data_dir.join("keystore.json"),
             keystore_lock: Mutex::new(()),
             event_tx,
@@ -104,6 +109,44 @@ impl PlatformHost for DesktopPlatformHost {
             let _ = uri;
             false
         }
+    }
+
+    fn os_permission_status(&self, _domain: OsDataDomain) -> OsPermissionStatus {
+        OsPermissionStatus::Unsupported
+    }
+
+    fn ensure_os_domain_started(&self, _domain: OsDataDomain) -> bool {
+        false
+    }
+
+    fn present_native_add_contact(&self, contact: NativeContactRecord) -> bool {
+        let exports_dir = self.data_dir.join("pim_exports");
+        let _ = fs::create_dir_all(&exports_dir);
+        let slug = subverse_core::vcard::slugify(&contact.full_name);
+        let out_path = exports_dir.join(format!("{slug}.vcf"));
+        let vcf = subverse_core::vcard::native_contact_to_vcard(&contact);
+        if fs::write(&out_path, vcf).is_err() {
+            return false;
+        }
+        if std::env::var_os("SUBVERSE_NO_SPAWN").is_none() {
+            let _ = crate::file_io::spawn_desktop_viewer(&out_path.to_string_lossy());
+        }
+        true
+    }
+
+    fn present_native_add_calendar_event(&self, event: NativeCalendarEventRecord) -> bool {
+        let exports_dir = self.data_dir.join("pim_exports");
+        let _ = fs::create_dir_all(&exports_dir);
+        let slug = subverse_core::vcard::slugify(&event.title);
+        let out_path = exports_dir.join(format!("{slug}.ics"));
+        let ics = subverse_core::ical::native_event_to_ics(&event);
+        if fs::write(&out_path, ics).is_err() {
+            return false;
+        }
+        if std::env::var_os("SUBVERSE_NO_SPAWN").is_none() {
+            let _ = crate::file_io::spawn_desktop_viewer(&out_path.to_string_lossy());
+        }
+        true
     }
 
     fn on_event(&self, event: NodeEvent) {

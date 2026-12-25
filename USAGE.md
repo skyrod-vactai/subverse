@@ -1030,3 +1030,49 @@ Inside an assistant DM weave, `assistant/src/assistant_module.kcats` provides am
 - Workflow definitions (`wf_assistant_turn`, `wf_subtask`, `wf_graph_query`) and state transitions (`[:transitions_to {condition, priority}]`) load directly from `subverse.db`.
 - Live execution checkpoints (`WorkflowRun`, `WorkflowStep`, `ToolCall`) write onto a private, non-shared local stream (`[[key "assistant:runs:v1"] [share 🔳] [encrypted ✅]]`) with `owned_by_target` 7-day `half_life` cascade GC.
 - On restart, `subverse-assistant` automatically resumes interrupted `WorkflowRun`s (`depth DESC`), reusing completed `ToolCall` outputs without re-running them and enforcing `depth < max_depth` (`default 2`) on child `spawn_subtask` and `wf_graph_query` runs.
+
+---
+
+## Native Contacts & Calendar Pipes, Materializer Weaves, and 1-Tap Sharing
+
+Device contacts and calendar events stay completely inert until you opt in by enabling the **📇 Contacts** (`battery_contacts`) or **📅 Calendar** (`battery_calendar`) starter weave — or by reading `node [os contacts]` / `node [os calendar]` directly. Imported native data lives exclusively in local-only `view:os_contacts` and `view:os_calendar` views scoped to your primary persona (`0`) and is never uploaded to peers or the DHT unless you explicitly share an item.
+
+### 1. Enabling Live Native Sync (Android & iOS)
+
+1. Open **Starter Weaves** and enable **📇 Contacts** and/or **📅 Calendar**.
+2. The weave subscribes to the lazy `node [os contacts]` / `node [os calendar]` pipe, which prompts the mobile OS permission dialog on first read (`READ_CONTACTS` / `READ_CALENDAR` on Android; `CNContactStore` / `EKEventStore` full access on iOS — no write permissions required).
+3. Once granted, the pipe delivers typed entity snapshots into `diff-assoc`, which posts minimal `[upsert id tree]` and `[tombstone id]` updates into `view:os_contacts` / `view:os_calendar` and stays live via OS change observers (`ContentObserver` on Android, `CNContactStoreDidChange` / `EKEventStoreChanged` on iOS).
+4. Enabling Contacts or Calendar on one device never auto-launches it on paired sibling devices (`[os-input]` batteries are device-local).
+
+### 2. Querying Contacts & Calendar in `kcats`
+
+```kcats
+contacts trusted graph-query
+calendars trusted graph-query
+calendar-events trusted graph-query
+```
+
+Cross-domain join between calendar attendees and imported contacts (using shared deterministic `email_<slug>` IDs):
+
+```kcats
+[[e? CalendarEvent] [e? has_attendee em?] [em? EmailAddress] [p? reachable_by em?] [p? Person]]
+[[event e?.title] [person p?.name]]
+graph-query
+```
+
+Inspect OS pipe status or open a native Add Contact / Add Event sheet from the REPL:
+
+```kcats
+node [os status] 🔍 🔳 ask 📤 •🗑️
+node [os contacts] 🔍 🔳 ask 📤 •🗑️
+node [os add-native] 🔍 <person-or-event> ask 📤 •🗑️
+```
+
+### 3. Sharing & 1-Tap Native Add
+
+- **Sending to a weave or stream**: Push any `Person` or `CalendarEvent` onto your Stack (`+` or from `graph-query`) and send it to a DM/group weave or drag it onto a `StreamIn` pipe. Outbound publishing automatically bundles the 1-hop subgraph into an encrypted shareable substream (`contact_stream_id` / `calendar_stream_id`) along with `.vcf` / `.ics` metadata.
+- **Receiving `.vcf` / `.ics` files**: Android Share Sheet (`text/x-vcard`, `text/calendar`), iOS Share Extension (`UTType.vCard`, `public.calendar-event`), and Desktop file attach / drag-drop all parse and seal imported contacts and events onto `ToS`.
+- **1-Tap Native Add**: Received and queried `Person` / `CalendarEvent` cards render **`📇 Add to Contacts`** / **`📅 Add to Calendar`** buttons:
+  - **Android**: Opens `Intent.ACTION_INSERT` directly in the native Contacts or Calendar save screen (no `.vcf`/`.ics` file juggling).
+  - **iOS**: Presents `CNContactViewController` or `EKEventEditViewController` modally inside Subverse.
+  - **Desktop**: Writes `<data_dir>/pim_exports/<slug>.vcf` or `.ics` and opens it with the OS default handler (suppressed when `SUBVERSE_NO_SPAWN=1`).

@@ -629,6 +629,14 @@ public protocol PlatformHost : AnyObject {
     
     func launchPaymentUri(uri: String)  -> Bool
     
+    func osPermissionStatus(domain: OsDataDomain)  -> OsPermissionStatus
+    
+    func ensureOsDomainStarted(domain: OsDataDomain)  -> Bool
+    
+    func presentNativeAddContact(contact: NativeContactRecord)  -> Bool
+    
+    func presentNativeAddCalendarEvent(event: NativeCalendarEventRecord)  -> Bool
+    
     func onEvent(event: NodeEvent) 
     
 }
@@ -736,6 +744,38 @@ open func launchPaymentUri(uri: String) -> Bool {
     return try!  FfiConverterBool.lift(try! rustCall() {
     uniffi_subverse_core_fn_method_platformhost_launch_payment_uri(self.uniffiClonePointer(),
         FfiConverterString.lower(uri),$0
+    )
+})
+}
+    
+open func osPermissionStatus(domain: OsDataDomain) -> OsPermissionStatus {
+    return try!  FfiConverterTypeOsPermissionStatus.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_platformhost_os_permission_status(self.uniffiClonePointer(),
+        FfiConverterTypeOsDataDomain.lower(domain),$0
+    )
+})
+}
+    
+open func ensureOsDomainStarted(domain: OsDataDomain) -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_platformhost_ensure_os_domain_started(self.uniffiClonePointer(),
+        FfiConverterTypeOsDataDomain.lower(domain),$0
+    )
+})
+}
+    
+open func presentNativeAddContact(contact: NativeContactRecord) -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_platformhost_present_native_add_contact(self.uniffiClonePointer(),
+        FfiConverterTypeNativeContactRecord.lower(contact),$0
+    )
+})
+}
+    
+open func presentNativeAddCalendarEvent(event: NativeCalendarEventRecord) -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_platformhost_present_native_add_calendar_event(self.uniffiClonePointer(),
+        FfiConverterTypeNativeCalendarEventRecord.lower(event),$0
     )
 })
 }
@@ -929,6 +969,102 @@ fileprivate struct UniffiCallbackInterfacePlatformHost {
                 writeReturn: writeReturn
             )
         },
+        osPermissionStatus: { (
+            uniffiHandle: UInt64,
+            domain: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> OsPermissionStatus in
+                guard let uniffiObj = try? FfiConverterTypePlatformHost.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.osPermissionStatus(
+                     domain: try FfiConverterTypeOsDataDomain.lift(domain)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterTypeOsPermissionStatus.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        ensureOsDomainStarted: { (
+            uniffiHandle: UInt64,
+            domain: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<Int8>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> Bool in
+                guard let uniffiObj = try? FfiConverterTypePlatformHost.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.ensureOsDomainStarted(
+                     domain: try FfiConverterTypeOsDataDomain.lift(domain)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterBool.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        presentNativeAddContact: { (
+            uniffiHandle: UInt64,
+            contact: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<Int8>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> Bool in
+                guard let uniffiObj = try? FfiConverterTypePlatformHost.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.presentNativeAddContact(
+                     contact: try FfiConverterTypeNativeContactRecord.lift(contact)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterBool.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        presentNativeAddCalendarEvent: { (
+            uniffiHandle: UInt64,
+            event: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<Int8>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> Bool in
+                guard let uniffiObj = try? FfiConverterTypePlatformHost.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.presentNativeAddCalendarEvent(
+                     event: try FfiConverterTypeNativeCalendarEventRecord.lift(event)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterBool.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
         onEvent: { (
             uniffiHandle: UInt64,
             event: RustBuffer,
@@ -1094,6 +1230,12 @@ public protocol SubverseNodeProtocol : AnyObject {
     
     func generateOnboardingSeed()  -> EvalOutcome
     
+    /**
+     * Returns `"contact"` for `Person` handles, `"calendar_event"` for `CalendarEvent` handles,
+     * or `None` otherwise (unwrapping `[type Message] -> [content]` when present).
+     */
+    func handlePimKind(handleId: String)  -> String?
+    
     func ignoreIntroduction(inviteId: String)  -> EvalOutcome
     
     /**
@@ -1108,6 +1250,14 @@ public protocol SubverseNodeProtocol : AnyObject {
      * - Everything else is stored as an encrypted CAS `Blob` + `File` association pushed onto `ToS`.
      */
     func ingestFileAttachment(filename: String, mimeType: String, fileBytes: Data)  -> EvalOutcome
+    
+    /**
+     * Share Target (`text/calendar` / `.ics`): converts RFC 5545 iCalendar events into native
+     * `graph_node` `Calendar`, `CalendarEvent`, `RecurrenceRule`, `EventReminder`, `Place`,
+     * `Person`, and `EmailAddress` nodes & edges sealed in a shareable `calendar_stream_id`,
+     * and pushes the `CalendarEvent`(s) onto `ToS`.
+     */
+    func ingestSharedIcal(icsText: String)  -> EvalOutcome
     
     /**
      * Android Share Target (image MIME types): writes binary bytes into an encrypted `Blob` stream,
@@ -1166,6 +1316,11 @@ public protocol SubverseNodeProtocol : AnyObject {
     
     func onboardingStatus()  -> OnboardingStatus
     
+    /**
+     * Returns current permission and sync status summaries for Contacts and Calendar.
+     */
+    func osDataStatus()  -> [OsDomainSyncSummary]
+    
     func parseVcardForProfile(vcfText: String)  -> ParsedProfileDraft
     
     func pauseWeave(weaveId: String)  -> EvalOutcome
@@ -1183,6 +1338,11 @@ public protocol SubverseNodeProtocol : AnyObject {
      * Returns `true` if `focus_id` changed.
      */
     func popWeaveFocus(weaveId: String)  -> Bool
+    
+    /**
+     * Opens the platform's native Add Contact or Add Calendar Event sheet for `item_handle`.
+     */
+    func presentHandleInNativeApp(itemHandle: String)  -> EvalOutcome
     
     /**
      * Renders a transient Markdown document draft (`UiTree`) for the composer's live split preview,
@@ -1206,6 +1366,8 @@ public protocol SubverseNodeProtocol : AnyObject {
     
     func recordUserEntropy(eventBytes: Data, timestampNanos: UInt64)  -> OnboardingStatus
     
+    func removeSavedRelay(multiaddr: String)  -> EvalOutcome
+    
     func reorderStack(fromIdx: UInt32, toIdx: UInt32) 
     
     /**
@@ -1218,6 +1380,8 @@ public protocol SubverseNodeProtocol : AnyObject {
     func resumeWeave(weaveId: String)  -> EvalOutcome
     
     func revokeDeviceWithMnemonic(phrase: String, passphrase: String, targetChildHashB64: String, reason: String?)  -> EvalOutcome
+    
+    func savedRelays()  -> [String]
     
     func selectWeaveAsOwner(weaveId: String)  -> EvalOutcome
     
@@ -1295,6 +1459,18 @@ public protocol SubverseNodeProtocol : AnyObject {
     func suggestedWords(weaveId: String)  -> [SuggestedWord]
     
     func switchActivePersona(rootOrLabel: String)  -> PersonaActionResult
+    
+    /**
+     * Publishes a fresh native OS calendars + events snapshot into `OsPimHub`, waking subscribed
+     * `node [os calendar]` pipes and `battery_calendar` weaves for incremental `diff-assoc` sync.
+     */
+    func syncNativeCalendar(calendars: [NativeCalendarRecord], events: [NativeCalendarEventRecord])  -> OsDomainSyncSummary
+    
+    /**
+     * Publishes a fresh native OS contacts snapshot into `OsPimHub`, waking subscribed
+     * `node [os contacts]` pipes and `battery_contacts` weaves for incremental `diff-assoc` sync.
+     */
+    func syncNativeContacts(contacts: [NativeContactRecord])  -> OsDomainSyncSummary
     
     func syncOnceForBackground(waitMs: UInt64)  -> UInt32
     
@@ -1646,6 +1822,18 @@ open func generateOnboardingSeed() -> EvalOutcome {
 })
 }
     
+    /**
+     * Returns `"contact"` for `Person` handles, `"calendar_event"` for `CalendarEvent` handles,
+     * or `None` otherwise (unwrapping `[type Message] -> [content]` when present).
+     */
+open func handlePimKind(handleId: String) -> String? {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_handle_pim_kind(self.uniffiClonePointer(),
+        FfiConverterString.lower(handleId),$0
+    )
+})
+}
+    
 open func ignoreIntroduction(inviteId: String) -> EvalOutcome {
     return try!  FfiConverterTypeEvalOutcome.lift(try! rustCall() {
     uniffi_subverse_core_fn_method_subversenode_ignore_introduction(self.uniffiClonePointer(),
@@ -1681,6 +1869,20 @@ open func ingestFileAttachment(filename: String, mimeType: String, fileBytes: Da
         FfiConverterString.lower(filename),
         FfiConverterString.lower(mimeType),
         FfiConverterData.lower(fileBytes),$0
+    )
+})
+}
+    
+    /**
+     * Share Target (`text/calendar` / `.ics`): converts RFC 5545 iCalendar events into native
+     * `graph_node` `Calendar`, `CalendarEvent`, `RecurrenceRule`, `EventReminder`, `Place`,
+     * `Person`, and `EmailAddress` nodes & edges sealed in a shareable `calendar_stream_id`,
+     * and pushes the `CalendarEvent`(s) onto `ToS`.
+     */
+open func ingestSharedIcal(icsText: String) -> EvalOutcome {
+    return try!  FfiConverterTypeEvalOutcome.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_ingest_shared_ical(self.uniffiClonePointer(),
+        FfiConverterString.lower(icsText),$0
     )
 })
 }
@@ -1841,6 +2043,16 @@ open func onboardingStatus() -> OnboardingStatus {
 })
 }
     
+    /**
+     * Returns current permission and sync status summaries for Contacts and Calendar.
+     */
+open func osDataStatus() -> [OsDomainSyncSummary] {
+    return try!  FfiConverterSequenceTypeOsDomainSyncSummary.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_os_data_status(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
 open func parseVcardForProfile(vcfText: String) -> ParsedProfileDraft {
     return try!  FfiConverterTypeParsedProfileDraft.lift(try! rustCall() {
     uniffi_subverse_core_fn_method_subversenode_parse_vcard_for_profile(self.uniffiClonePointer(),
@@ -1895,6 +2107,17 @@ open func popWeaveFocus(weaveId: String) -> Bool {
     return try!  FfiConverterBool.lift(try! rustCall() {
     uniffi_subverse_core_fn_method_subversenode_pop_weave_focus(self.uniffiClonePointer(),
         FfiConverterString.lower(weaveId),$0
+    )
+})
+}
+    
+    /**
+     * Opens the platform's native Add Contact or Add Calendar Event sheet for `item_handle`.
+     */
+open func presentHandleInNativeApp(itemHandle: String) -> EvalOutcome {
+    return try!  FfiConverterTypeEvalOutcome.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_present_handle_in_native_app(self.uniffiClonePointer(),
+        FfiConverterString.lower(itemHandle),$0
     )
 })
 }
@@ -1964,6 +2187,14 @@ open func recordUserEntropy(eventBytes: Data, timestampNanos: UInt64) -> Onboard
 })
 }
     
+open func removeSavedRelay(multiaddr: String) -> EvalOutcome {
+    return try!  FfiConverterTypeEvalOutcome.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_remove_saved_relay(self.uniffiClonePointer(),
+        FfiConverterString.lower(multiaddr),$0
+    )
+})
+}
+    
 open func reorderStack(fromIdx: UInt32, toIdx: UInt32) {try! rustCall() {
     uniffi_subverse_core_fn_method_subversenode_reorder_stack(self.uniffiClonePointer(),
         FfiConverterUInt32.lower(fromIdx),
@@ -2008,6 +2239,13 @@ open func revokeDeviceWithMnemonic(phrase: String, passphrase: String, targetChi
         FfiConverterString.lower(passphrase),
         FfiConverterString.lower(targetChildHashB64),
         FfiConverterOptionString.lower(reason),$0
+    )
+})
+}
+    
+open func savedRelays() -> [String] {
+    return try!  FfiConverterSequenceString.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_saved_relays(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -2255,6 +2493,31 @@ open func switchActivePersona(rootOrLabel: String) -> PersonaActionResult {
     return try!  FfiConverterTypePersonaActionResult.lift(try! rustCall() {
     uniffi_subverse_core_fn_method_subversenode_switch_active_persona(self.uniffiClonePointer(),
         FfiConverterString.lower(rootOrLabel),$0
+    )
+})
+}
+    
+    /**
+     * Publishes a fresh native OS calendars + events snapshot into `OsPimHub`, waking subscribed
+     * `node [os calendar]` pipes and `battery_calendar` weaves for incremental `diff-assoc` sync.
+     */
+open func syncNativeCalendar(calendars: [NativeCalendarRecord], events: [NativeCalendarEventRecord]) -> OsDomainSyncSummary {
+    return try!  FfiConverterTypeOsDomainSyncSummary.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_sync_native_calendar(self.uniffiClonePointer(),
+        FfiConverterSequenceTypeNativeCalendarRecord.lower(calendars),
+        FfiConverterSequenceTypeNativeCalendarEventRecord.lower(events),$0
+    )
+})
+}
+    
+    /**
+     * Publishes a fresh native OS contacts snapshot into `OsPimHub`, waking subscribed
+     * `node [os contacts]` pipes and `battery_contacts` weaves for incremental `diff-assoc` sync.
+     */
+open func syncNativeContacts(contacts: [NativeContactRecord]) -> OsDomainSyncSummary {
+    return try!  FfiConverterTypeOsDomainSyncSummary.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_sync_native_contacts(self.uniffiClonePointer(),
+        FfiConverterSequenceTypeNativeContactRecord.lower(contacts),$0
     )
 })
 }
@@ -3486,6 +3749,708 @@ public func FfiConverterTypeMdSpan_lower(_ value: MdSpan) -> RustBuffer {
 }
 
 
+public struct NativeAttendeeField {
+    public var name: String
+    public var email: String
+    public var status: String
+    public var isOrganizer: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(name: String, email: String, status: String, isOrganizer: Bool) {
+        self.name = name
+        self.email = email
+        self.status = status
+        self.isOrganizer = isOrganizer
+    }
+}
+
+
+
+extension NativeAttendeeField: Equatable, Hashable {
+    public static func ==(lhs: NativeAttendeeField, rhs: NativeAttendeeField) -> Bool {
+        if lhs.name != rhs.name {
+            return false
+        }
+        if lhs.email != rhs.email {
+            return false
+        }
+        if lhs.status != rhs.status {
+            return false
+        }
+        if lhs.isOrganizer != rhs.isOrganizer {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(name)
+        hasher.combine(email)
+        hasher.combine(status)
+        hasher.combine(isOrganizer)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeAttendeeField: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeAttendeeField {
+        return
+            try NativeAttendeeField(
+                name: FfiConverterString.read(from: &buf), 
+                email: FfiConverterString.read(from: &buf), 
+                status: FfiConverterString.read(from: &buf), 
+                isOrganizer: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeAttendeeField, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.email, into: &buf)
+        FfiConverterString.write(value.status, into: &buf)
+        FfiConverterBool.write(value.isOrganizer, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeAttendeeField_lift(_ buf: RustBuffer) throws -> NativeAttendeeField {
+    return try FfiConverterTypeNativeAttendeeField.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeAttendeeField_lower(_ value: NativeAttendeeField) -> RustBuffer {
+    return FfiConverterTypeNativeAttendeeField.lower(value)
+}
+
+
+public struct NativeCalendarEventRecord {
+    public var sourceId: String
+    public var calendarSourceId: String
+    public var calendarName: String
+    public var title: String
+    public var description: String
+    public var location: String
+    public var url: String
+    public var status: String
+    public var isAllDay: Bool
+    public var startEpochMs: Int64
+    public var endEpochMs: Int64?
+    public var rrule: String?
+    public var reminderMinutes: [UInt32]
+    public var organizer: NativeAttendeeField?
+    public var attendees: [NativeAttendeeField]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(sourceId: String, calendarSourceId: String, calendarName: String, title: String, description: String, location: String, url: String, status: String, isAllDay: Bool, startEpochMs: Int64, endEpochMs: Int64?, rrule: String?, reminderMinutes: [UInt32], organizer: NativeAttendeeField?, attendees: [NativeAttendeeField]) {
+        self.sourceId = sourceId
+        self.calendarSourceId = calendarSourceId
+        self.calendarName = calendarName
+        self.title = title
+        self.description = description
+        self.location = location
+        self.url = url
+        self.status = status
+        self.isAllDay = isAllDay
+        self.startEpochMs = startEpochMs
+        self.endEpochMs = endEpochMs
+        self.rrule = rrule
+        self.reminderMinutes = reminderMinutes
+        self.organizer = organizer
+        self.attendees = attendees
+    }
+}
+
+
+
+extension NativeCalendarEventRecord: Equatable, Hashable {
+    public static func ==(lhs: NativeCalendarEventRecord, rhs: NativeCalendarEventRecord) -> Bool {
+        if lhs.sourceId != rhs.sourceId {
+            return false
+        }
+        if lhs.calendarSourceId != rhs.calendarSourceId {
+            return false
+        }
+        if lhs.calendarName != rhs.calendarName {
+            return false
+        }
+        if lhs.title != rhs.title {
+            return false
+        }
+        if lhs.description != rhs.description {
+            return false
+        }
+        if lhs.location != rhs.location {
+            return false
+        }
+        if lhs.url != rhs.url {
+            return false
+        }
+        if lhs.status != rhs.status {
+            return false
+        }
+        if lhs.isAllDay != rhs.isAllDay {
+            return false
+        }
+        if lhs.startEpochMs != rhs.startEpochMs {
+            return false
+        }
+        if lhs.endEpochMs != rhs.endEpochMs {
+            return false
+        }
+        if lhs.rrule != rhs.rrule {
+            return false
+        }
+        if lhs.reminderMinutes != rhs.reminderMinutes {
+            return false
+        }
+        if lhs.organizer != rhs.organizer {
+            return false
+        }
+        if lhs.attendees != rhs.attendees {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(sourceId)
+        hasher.combine(calendarSourceId)
+        hasher.combine(calendarName)
+        hasher.combine(title)
+        hasher.combine(description)
+        hasher.combine(location)
+        hasher.combine(url)
+        hasher.combine(status)
+        hasher.combine(isAllDay)
+        hasher.combine(startEpochMs)
+        hasher.combine(endEpochMs)
+        hasher.combine(rrule)
+        hasher.combine(reminderMinutes)
+        hasher.combine(organizer)
+        hasher.combine(attendees)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeCalendarEventRecord: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeCalendarEventRecord {
+        return
+            try NativeCalendarEventRecord(
+                sourceId: FfiConverterString.read(from: &buf), 
+                calendarSourceId: FfiConverterString.read(from: &buf), 
+                calendarName: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                description: FfiConverterString.read(from: &buf), 
+                location: FfiConverterString.read(from: &buf), 
+                url: FfiConverterString.read(from: &buf), 
+                status: FfiConverterString.read(from: &buf), 
+                isAllDay: FfiConverterBool.read(from: &buf), 
+                startEpochMs: FfiConverterInt64.read(from: &buf), 
+                endEpochMs: FfiConverterOptionInt64.read(from: &buf), 
+                rrule: FfiConverterOptionString.read(from: &buf), 
+                reminderMinutes: FfiConverterSequenceUInt32.read(from: &buf), 
+                organizer: FfiConverterOptionTypeNativeAttendeeField.read(from: &buf), 
+                attendees: FfiConverterSequenceTypeNativeAttendeeField.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeCalendarEventRecord, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.sourceId, into: &buf)
+        FfiConverterString.write(value.calendarSourceId, into: &buf)
+        FfiConverterString.write(value.calendarName, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.description, into: &buf)
+        FfiConverterString.write(value.location, into: &buf)
+        FfiConverterString.write(value.url, into: &buf)
+        FfiConverterString.write(value.status, into: &buf)
+        FfiConverterBool.write(value.isAllDay, into: &buf)
+        FfiConverterInt64.write(value.startEpochMs, into: &buf)
+        FfiConverterOptionInt64.write(value.endEpochMs, into: &buf)
+        FfiConverterOptionString.write(value.rrule, into: &buf)
+        FfiConverterSequenceUInt32.write(value.reminderMinutes, into: &buf)
+        FfiConverterOptionTypeNativeAttendeeField.write(value.organizer, into: &buf)
+        FfiConverterSequenceTypeNativeAttendeeField.write(value.attendees, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeCalendarEventRecord_lift(_ buf: RustBuffer) throws -> NativeCalendarEventRecord {
+    return try FfiConverterTypeNativeCalendarEventRecord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeCalendarEventRecord_lower(_ value: NativeCalendarEventRecord) -> RustBuffer {
+    return FfiConverterTypeNativeCalendarEventRecord.lower(value)
+}
+
+
+public struct NativeCalendarRecord {
+    public var sourceId: String
+    public var name: String
+    public var color: String?
+    public var isPrimary: Bool
+    public var description: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(sourceId: String, name: String, color: String?, isPrimary: Bool, description: String) {
+        self.sourceId = sourceId
+        self.name = name
+        self.color = color
+        self.isPrimary = isPrimary
+        self.description = description
+    }
+}
+
+
+
+extension NativeCalendarRecord: Equatable, Hashable {
+    public static func ==(lhs: NativeCalendarRecord, rhs: NativeCalendarRecord) -> Bool {
+        if lhs.sourceId != rhs.sourceId {
+            return false
+        }
+        if lhs.name != rhs.name {
+            return false
+        }
+        if lhs.color != rhs.color {
+            return false
+        }
+        if lhs.isPrimary != rhs.isPrimary {
+            return false
+        }
+        if lhs.description != rhs.description {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(sourceId)
+        hasher.combine(name)
+        hasher.combine(color)
+        hasher.combine(isPrimary)
+        hasher.combine(description)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeCalendarRecord: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeCalendarRecord {
+        return
+            try NativeCalendarRecord(
+                sourceId: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                color: FfiConverterOptionString.read(from: &buf), 
+                isPrimary: FfiConverterBool.read(from: &buf), 
+                description: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeCalendarRecord, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.sourceId, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterOptionString.write(value.color, into: &buf)
+        FfiConverterBool.write(value.isPrimary, into: &buf)
+        FfiConverterString.write(value.description, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeCalendarRecord_lift(_ buf: RustBuffer) throws -> NativeCalendarRecord {
+    return try FfiConverterTypeNativeCalendarRecord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeCalendarRecord_lower(_ value: NativeCalendarRecord) -> RustBuffer {
+    return FfiConverterTypeNativeCalendarRecord.lower(value)
+}
+
+
+public struct NativeContactRecord {
+    public var sourceId: String
+    public var fullName: String
+    public var firstName: String
+    public var lastName: String
+    public var organization: String
+    public var notes: String
+    public var groups: [String]
+    public var phones: [NativePhoneField]
+    public var emails: [NativeEmailField]
+    public var addresses: [NativePostalAddress]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(sourceId: String, fullName: String, firstName: String, lastName: String, organization: String, notes: String, groups: [String], phones: [NativePhoneField], emails: [NativeEmailField], addresses: [NativePostalAddress]) {
+        self.sourceId = sourceId
+        self.fullName = fullName
+        self.firstName = firstName
+        self.lastName = lastName
+        self.organization = organization
+        self.notes = notes
+        self.groups = groups
+        self.phones = phones
+        self.emails = emails
+        self.addresses = addresses
+    }
+}
+
+
+
+extension NativeContactRecord: Equatable, Hashable {
+    public static func ==(lhs: NativeContactRecord, rhs: NativeContactRecord) -> Bool {
+        if lhs.sourceId != rhs.sourceId {
+            return false
+        }
+        if lhs.fullName != rhs.fullName {
+            return false
+        }
+        if lhs.firstName != rhs.firstName {
+            return false
+        }
+        if lhs.lastName != rhs.lastName {
+            return false
+        }
+        if lhs.organization != rhs.organization {
+            return false
+        }
+        if lhs.notes != rhs.notes {
+            return false
+        }
+        if lhs.groups != rhs.groups {
+            return false
+        }
+        if lhs.phones != rhs.phones {
+            return false
+        }
+        if lhs.emails != rhs.emails {
+            return false
+        }
+        if lhs.addresses != rhs.addresses {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(sourceId)
+        hasher.combine(fullName)
+        hasher.combine(firstName)
+        hasher.combine(lastName)
+        hasher.combine(organization)
+        hasher.combine(notes)
+        hasher.combine(groups)
+        hasher.combine(phones)
+        hasher.combine(emails)
+        hasher.combine(addresses)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeContactRecord: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeContactRecord {
+        return
+            try NativeContactRecord(
+                sourceId: FfiConverterString.read(from: &buf), 
+                fullName: FfiConverterString.read(from: &buf), 
+                firstName: FfiConverterString.read(from: &buf), 
+                lastName: FfiConverterString.read(from: &buf), 
+                organization: FfiConverterString.read(from: &buf), 
+                notes: FfiConverterString.read(from: &buf), 
+                groups: FfiConverterSequenceString.read(from: &buf), 
+                phones: FfiConverterSequenceTypeNativePhoneField.read(from: &buf), 
+                emails: FfiConverterSequenceTypeNativeEmailField.read(from: &buf), 
+                addresses: FfiConverterSequenceTypeNativePostalAddress.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeContactRecord, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.sourceId, into: &buf)
+        FfiConverterString.write(value.fullName, into: &buf)
+        FfiConverterString.write(value.firstName, into: &buf)
+        FfiConverterString.write(value.lastName, into: &buf)
+        FfiConverterString.write(value.organization, into: &buf)
+        FfiConverterString.write(value.notes, into: &buf)
+        FfiConverterSequenceString.write(value.groups, into: &buf)
+        FfiConverterSequenceTypeNativePhoneField.write(value.phones, into: &buf)
+        FfiConverterSequenceTypeNativeEmailField.write(value.emails, into: &buf)
+        FfiConverterSequenceTypeNativePostalAddress.write(value.addresses, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeContactRecord_lift(_ buf: RustBuffer) throws -> NativeContactRecord {
+    return try FfiConverterTypeNativeContactRecord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeContactRecord_lower(_ value: NativeContactRecord) -> RustBuffer {
+    return FfiConverterTypeNativeContactRecord.lower(value)
+}
+
+
+public struct NativeEmailField {
+    public var label: String
+    public var address: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(label: String, address: String) {
+        self.label = label
+        self.address = address
+    }
+}
+
+
+
+extension NativeEmailField: Equatable, Hashable {
+    public static func ==(lhs: NativeEmailField, rhs: NativeEmailField) -> Bool {
+        if lhs.label != rhs.label {
+            return false
+        }
+        if lhs.address != rhs.address {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(label)
+        hasher.combine(address)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeEmailField: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeEmailField {
+        return
+            try NativeEmailField(
+                label: FfiConverterString.read(from: &buf), 
+                address: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeEmailField, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterString.write(value.address, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeEmailField_lift(_ buf: RustBuffer) throws -> NativeEmailField {
+    return try FfiConverterTypeNativeEmailField.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeEmailField_lower(_ value: NativeEmailField) -> RustBuffer {
+    return FfiConverterTypeNativeEmailField.lower(value)
+}
+
+
+public struct NativePhoneField {
+    public var label: String
+    public var number: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(label: String, number: String) {
+        self.label = label
+        self.number = number
+    }
+}
+
+
+
+extension NativePhoneField: Equatable, Hashable {
+    public static func ==(lhs: NativePhoneField, rhs: NativePhoneField) -> Bool {
+        if lhs.label != rhs.label {
+            return false
+        }
+        if lhs.number != rhs.number {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(label)
+        hasher.combine(number)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativePhoneField: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativePhoneField {
+        return
+            try NativePhoneField(
+                label: FfiConverterString.read(from: &buf), 
+                number: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativePhoneField, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterString.write(value.number, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneField_lift(_ buf: RustBuffer) throws -> NativePhoneField {
+    return try FfiConverterTypeNativePhoneField.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneField_lower(_ value: NativePhoneField) -> RustBuffer {
+    return FfiConverterTypeNativePhoneField.lower(value)
+}
+
+
+public struct NativePostalAddress {
+    public var label: String
+    public var street: String
+    public var city: String
+    public var region: String
+    public var postalCode: String
+    public var country: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(label: String, street: String, city: String, region: String, postalCode: String, country: String) {
+        self.label = label
+        self.street = street
+        self.city = city
+        self.region = region
+        self.postalCode = postalCode
+        self.country = country
+    }
+}
+
+
+
+extension NativePostalAddress: Equatable, Hashable {
+    public static func ==(lhs: NativePostalAddress, rhs: NativePostalAddress) -> Bool {
+        if lhs.label != rhs.label {
+            return false
+        }
+        if lhs.street != rhs.street {
+            return false
+        }
+        if lhs.city != rhs.city {
+            return false
+        }
+        if lhs.region != rhs.region {
+            return false
+        }
+        if lhs.postalCode != rhs.postalCode {
+            return false
+        }
+        if lhs.country != rhs.country {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(label)
+        hasher.combine(street)
+        hasher.combine(city)
+        hasher.combine(region)
+        hasher.combine(postalCode)
+        hasher.combine(country)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativePostalAddress: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativePostalAddress {
+        return
+            try NativePostalAddress(
+                label: FfiConverterString.read(from: &buf), 
+                street: FfiConverterString.read(from: &buf), 
+                city: FfiConverterString.read(from: &buf), 
+                region: FfiConverterString.read(from: &buf), 
+                postalCode: FfiConverterString.read(from: &buf), 
+                country: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativePostalAddress, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterString.write(value.street, into: &buf)
+        FfiConverterString.write(value.city, into: &buf)
+        FfiConverterString.write(value.region, into: &buf)
+        FfiConverterString.write(value.postalCode, into: &buf)
+        FfiConverterString.write(value.country, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePostalAddress_lift(_ buf: RustBuffer) throws -> NativePostalAddress {
+    return try FfiConverterTypeNativePostalAddress.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePostalAddress_lower(_ value: NativePostalAddress) -> RustBuffer {
+    return FfiConverterTypeNativePostalAddress.lower(value)
+}
+
+
 public struct NotificationPayload {
     public var weaveId: String
     public var weaveTitle: String
@@ -3780,6 +4745,88 @@ public func FfiConverterTypeOnboardingStatus_lower(_ value: OnboardingStatus) ->
 }
 
 
+public struct OsDomainSyncSummary {
+    public var domain: OsDataDomain
+    public var permission: OsPermissionStatus
+    public var entityCount: UInt32
+    public var lastSyncedMs: Int64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(domain: OsDataDomain, permission: OsPermissionStatus, entityCount: UInt32, lastSyncedMs: Int64?) {
+        self.domain = domain
+        self.permission = permission
+        self.entityCount = entityCount
+        self.lastSyncedMs = lastSyncedMs
+    }
+}
+
+
+
+extension OsDomainSyncSummary: Equatable, Hashable {
+    public static func ==(lhs: OsDomainSyncSummary, rhs: OsDomainSyncSummary) -> Bool {
+        if lhs.domain != rhs.domain {
+            return false
+        }
+        if lhs.permission != rhs.permission {
+            return false
+        }
+        if lhs.entityCount != rhs.entityCount {
+            return false
+        }
+        if lhs.lastSyncedMs != rhs.lastSyncedMs {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(domain)
+        hasher.combine(permission)
+        hasher.combine(entityCount)
+        hasher.combine(lastSyncedMs)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOsDomainSyncSummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OsDomainSyncSummary {
+        return
+            try OsDomainSyncSummary(
+                domain: FfiConverterTypeOsDataDomain.read(from: &buf), 
+                permission: FfiConverterTypeOsPermissionStatus.read(from: &buf), 
+                entityCount: FfiConverterUInt32.read(from: &buf), 
+                lastSyncedMs: FfiConverterOptionInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OsDomainSyncSummary, into buf: inout [UInt8]) {
+        FfiConverterTypeOsDataDomain.write(value.domain, into: &buf)
+        FfiConverterTypeOsPermissionStatus.write(value.permission, into: &buf)
+        FfiConverterUInt32.write(value.entityCount, into: &buf)
+        FfiConverterOptionInt64.write(value.lastSyncedMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOsDomainSyncSummary_lift(_ buf: RustBuffer) throws -> OsDomainSyncSummary {
+    return try FfiConverterTypeOsDomainSyncSummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOsDomainSyncSummary_lower(_ value: OsDomainSyncSummary) -> RustBuffer {
+    return FfiConverterTypeOsDomainSyncSummary.lower(value)
+}
+
+
 public struct ParsedProfileDraft {
     public var displayName: String
     public var bio: String
@@ -3877,16 +4924,36 @@ public struct PeerMeshStatus {
     public var natStatus: String
     public var relayRole: String
     public var knownPeerCount: UInt32
+    public var reachabilityLabel: String
+    public var isDirectReachable: Bool
+    public var activeRelaysForUs: [RelayStatusItem]
+    public var targetRelaysForUs: UInt32
+    public var relayingForOthersPeers: UInt32
+    public var relayingForOthersCircuits: UInt32
+    public var relayPauseReason: String?
+    public var providedCount: UInt32
+    public var lanPeerCount: UInt32
+    public var recentSyncs: [RecentSyncItem]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(peerId: String, listenAddrs: [String], connectedPeers: [String], natStatus: String, relayRole: String, knownPeerCount: UInt32) {
+    public init(peerId: String, listenAddrs: [String], connectedPeers: [String], natStatus: String, relayRole: String, knownPeerCount: UInt32, reachabilityLabel: String, isDirectReachable: Bool, activeRelaysForUs: [RelayStatusItem], targetRelaysForUs: UInt32, relayingForOthersPeers: UInt32, relayingForOthersCircuits: UInt32, relayPauseReason: String?, providedCount: UInt32, lanPeerCount: UInt32, recentSyncs: [RecentSyncItem]) {
         self.peerId = peerId
         self.listenAddrs = listenAddrs
         self.connectedPeers = connectedPeers
         self.natStatus = natStatus
         self.relayRole = relayRole
         self.knownPeerCount = knownPeerCount
+        self.reachabilityLabel = reachabilityLabel
+        self.isDirectReachable = isDirectReachable
+        self.activeRelaysForUs = activeRelaysForUs
+        self.targetRelaysForUs = targetRelaysForUs
+        self.relayingForOthersPeers = relayingForOthersPeers
+        self.relayingForOthersCircuits = relayingForOthersCircuits
+        self.relayPauseReason = relayPauseReason
+        self.providedCount = providedCount
+        self.lanPeerCount = lanPeerCount
+        self.recentSyncs = recentSyncs
     }
 }
 
@@ -3912,6 +4979,36 @@ extension PeerMeshStatus: Equatable, Hashable {
         if lhs.knownPeerCount != rhs.knownPeerCount {
             return false
         }
+        if lhs.reachabilityLabel != rhs.reachabilityLabel {
+            return false
+        }
+        if lhs.isDirectReachable != rhs.isDirectReachable {
+            return false
+        }
+        if lhs.activeRelaysForUs != rhs.activeRelaysForUs {
+            return false
+        }
+        if lhs.targetRelaysForUs != rhs.targetRelaysForUs {
+            return false
+        }
+        if lhs.relayingForOthersPeers != rhs.relayingForOthersPeers {
+            return false
+        }
+        if lhs.relayingForOthersCircuits != rhs.relayingForOthersCircuits {
+            return false
+        }
+        if lhs.relayPauseReason != rhs.relayPauseReason {
+            return false
+        }
+        if lhs.providedCount != rhs.providedCount {
+            return false
+        }
+        if lhs.lanPeerCount != rhs.lanPeerCount {
+            return false
+        }
+        if lhs.recentSyncs != rhs.recentSyncs {
+            return false
+        }
         return true
     }
 
@@ -3922,6 +5019,16 @@ extension PeerMeshStatus: Equatable, Hashable {
         hasher.combine(natStatus)
         hasher.combine(relayRole)
         hasher.combine(knownPeerCount)
+        hasher.combine(reachabilityLabel)
+        hasher.combine(isDirectReachable)
+        hasher.combine(activeRelaysForUs)
+        hasher.combine(targetRelaysForUs)
+        hasher.combine(relayingForOthersPeers)
+        hasher.combine(relayingForOthersCircuits)
+        hasher.combine(relayPauseReason)
+        hasher.combine(providedCount)
+        hasher.combine(lanPeerCount)
+        hasher.combine(recentSyncs)
     }
 }
 
@@ -3938,7 +5045,17 @@ public struct FfiConverterTypePeerMeshStatus: FfiConverterRustBuffer {
                 connectedPeers: FfiConverterSequenceString.read(from: &buf), 
                 natStatus: FfiConverterString.read(from: &buf), 
                 relayRole: FfiConverterString.read(from: &buf), 
-                knownPeerCount: FfiConverterUInt32.read(from: &buf)
+                knownPeerCount: FfiConverterUInt32.read(from: &buf), 
+                reachabilityLabel: FfiConverterString.read(from: &buf), 
+                isDirectReachable: FfiConverterBool.read(from: &buf), 
+                activeRelaysForUs: FfiConverterSequenceTypeRelayStatusItem.read(from: &buf), 
+                targetRelaysForUs: FfiConverterUInt32.read(from: &buf), 
+                relayingForOthersPeers: FfiConverterUInt32.read(from: &buf), 
+                relayingForOthersCircuits: FfiConverterUInt32.read(from: &buf), 
+                relayPauseReason: FfiConverterOptionString.read(from: &buf), 
+                providedCount: FfiConverterUInt32.read(from: &buf), 
+                lanPeerCount: FfiConverterUInt32.read(from: &buf), 
+                recentSyncs: FfiConverterSequenceTypeRecentSyncItem.read(from: &buf)
         )
     }
 
@@ -3949,6 +5066,16 @@ public struct FfiConverterTypePeerMeshStatus: FfiConverterRustBuffer {
         FfiConverterString.write(value.natStatus, into: &buf)
         FfiConverterString.write(value.relayRole, into: &buf)
         FfiConverterUInt32.write(value.knownPeerCount, into: &buf)
+        FfiConverterString.write(value.reachabilityLabel, into: &buf)
+        FfiConverterBool.write(value.isDirectReachable, into: &buf)
+        FfiConverterSequenceTypeRelayStatusItem.write(value.activeRelaysForUs, into: &buf)
+        FfiConverterUInt32.write(value.targetRelaysForUs, into: &buf)
+        FfiConverterUInt32.write(value.relayingForOthersPeers, into: &buf)
+        FfiConverterUInt32.write(value.relayingForOthersCircuits, into: &buf)
+        FfiConverterOptionString.write(value.relayPauseReason, into: &buf)
+        FfiConverterUInt32.write(value.providedCount, into: &buf)
+        FfiConverterUInt32.write(value.lanPeerCount, into: &buf)
+        FfiConverterSequenceTypeRecentSyncItem.write(value.recentSyncs, into: &buf)
     }
 }
 
@@ -4643,6 +5770,170 @@ public func FfiConverterTypePublicIdentity_lift(_ buf: RustBuffer) throws -> Pub
 #endif
 public func FfiConverterTypePublicIdentity_lower(_ value: PublicIdentity) -> RustBuffer {
     return FfiConverterTypePublicIdentity.lower(value)
+}
+
+
+public struct RecentSyncItem {
+    public var label: String
+    public var direction: String
+    public var detail: String
+    public var ageSecs: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(label: String, direction: String, detail: String, ageSecs: UInt32) {
+        self.label = label
+        self.direction = direction
+        self.detail = detail
+        self.ageSecs = ageSecs
+    }
+}
+
+
+
+extension RecentSyncItem: Equatable, Hashable {
+    public static func ==(lhs: RecentSyncItem, rhs: RecentSyncItem) -> Bool {
+        if lhs.label != rhs.label {
+            return false
+        }
+        if lhs.direction != rhs.direction {
+            return false
+        }
+        if lhs.detail != rhs.detail {
+            return false
+        }
+        if lhs.ageSecs != rhs.ageSecs {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(label)
+        hasher.combine(direction)
+        hasher.combine(detail)
+        hasher.combine(ageSecs)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRecentSyncItem: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RecentSyncItem {
+        return
+            try RecentSyncItem(
+                label: FfiConverterString.read(from: &buf), 
+                direction: FfiConverterString.read(from: &buf), 
+                detail: FfiConverterString.read(from: &buf), 
+                ageSecs: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RecentSyncItem, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterString.write(value.direction, into: &buf)
+        FfiConverterString.write(value.detail, into: &buf)
+        FfiConverterUInt32.write(value.ageSecs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecentSyncItem_lift(_ buf: RustBuffer) throws -> RecentSyncItem {
+    return try FfiConverterTypeRecentSyncItem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecentSyncItem_lower(_ value: RecentSyncItem) -> RustBuffer {
+    return FfiConverterTypeRecentSyncItem.lower(value)
+}
+
+
+public struct RelayStatusItem {
+    public var hostLabel: String
+    public var transport: String
+    public var confirmed: Bool
+    public var rttMs: UInt32?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(hostLabel: String, transport: String, confirmed: Bool, rttMs: UInt32?) {
+        self.hostLabel = hostLabel
+        self.transport = transport
+        self.confirmed = confirmed
+        self.rttMs = rttMs
+    }
+}
+
+
+
+extension RelayStatusItem: Equatable, Hashable {
+    public static func ==(lhs: RelayStatusItem, rhs: RelayStatusItem) -> Bool {
+        if lhs.hostLabel != rhs.hostLabel {
+            return false
+        }
+        if lhs.transport != rhs.transport {
+            return false
+        }
+        if lhs.confirmed != rhs.confirmed {
+            return false
+        }
+        if lhs.rttMs != rhs.rttMs {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(hostLabel)
+        hasher.combine(transport)
+        hasher.combine(confirmed)
+        hasher.combine(rttMs)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRelayStatusItem: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RelayStatusItem {
+        return
+            try RelayStatusItem(
+                hostLabel: FfiConverterString.read(from: &buf), 
+                transport: FfiConverterString.read(from: &buf), 
+                confirmed: FfiConverterBool.read(from: &buf), 
+                rttMs: FfiConverterOptionUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RelayStatusItem, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.hostLabel, into: &buf)
+        FfiConverterString.write(value.transport, into: &buf)
+        FfiConverterBool.write(value.confirmed, into: &buf)
+        FfiConverterOptionUInt32.write(value.rttMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRelayStatusItem_lift(_ buf: RustBuffer) throws -> RelayStatusItem {
+    return try FfiConverterTypeRelayStatusItem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRelayStatusItem_lower(_ value: RelayStatusItem) -> RustBuffer {
+    return FfiConverterTypeRelayStatusItem.lower(value)
 }
 
 
@@ -7760,6 +9051,148 @@ extension OnboardingStage: Equatable, Hashable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
+public enum OsDataDomain {
+    
+    case contacts
+    case calendar
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOsDataDomain: FfiConverterRustBuffer {
+    typealias SwiftType = OsDataDomain
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OsDataDomain {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .contacts
+        
+        case 2: return .calendar
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OsDataDomain, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .contacts:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .calendar:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOsDataDomain_lift(_ buf: RustBuffer) throws -> OsDataDomain {
+    return try FfiConverterTypeOsDataDomain.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOsDataDomain_lower(_ value: OsDataDomain) -> RustBuffer {
+    return FfiConverterTypeOsDataDomain.lower(value)
+}
+
+
+
+extension OsDataDomain: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum OsPermissionStatus {
+    
+    case notDetermined
+    case granted
+    case denied
+    case unsupported
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOsPermissionStatus: FfiConverterRustBuffer {
+    typealias SwiftType = OsPermissionStatus
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OsPermissionStatus {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .notDetermined
+        
+        case 2: return .granted
+        
+        case 3: return .denied
+        
+        case 4: return .unsupported
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OsPermissionStatus, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .notDetermined:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .granted:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .denied:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .unsupported:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOsPermissionStatus_lift(_ buf: RustBuffer) throws -> OsPermissionStatus {
+    return try FfiConverterTypeOsPermissionStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOsPermissionStatus_lower(_ value: OsPermissionStatus) -> RustBuffer {
+    return FfiConverterTypeOsPermissionStatus.lower(value)
+}
+
+
+
+extension OsPermissionStatus: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 public enum PairDeviceStage {
     
     case idle
@@ -8716,6 +10149,30 @@ fileprivate struct FfiConverterOptionTypeContactProvenance: FfiConverterRustBuff
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeNativeAttendeeField: FfiConverterRustBuffer {
+    typealias SwiftType = NativeAttendeeField?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeNativeAttendeeField.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeNativeAttendeeField.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypePersonaBadgeInfo: FfiConverterRustBuffer {
     typealias SwiftType = PersonaBadgeInfo?
 
@@ -9132,6 +10589,206 @@ fileprivate struct FfiConverterSequenceTypeMdSpan: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeNativeAttendeeField: FfiConverterRustBuffer {
+    typealias SwiftType = [NativeAttendeeField]
+
+    public static func write(_ value: [NativeAttendeeField], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativeAttendeeField.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativeAttendeeField] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativeAttendeeField]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativeAttendeeField.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNativeCalendarEventRecord: FfiConverterRustBuffer {
+    typealias SwiftType = [NativeCalendarEventRecord]
+
+    public static func write(_ value: [NativeCalendarEventRecord], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativeCalendarEventRecord.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativeCalendarEventRecord] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativeCalendarEventRecord]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativeCalendarEventRecord.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNativeCalendarRecord: FfiConverterRustBuffer {
+    typealias SwiftType = [NativeCalendarRecord]
+
+    public static func write(_ value: [NativeCalendarRecord], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativeCalendarRecord.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativeCalendarRecord] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativeCalendarRecord]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativeCalendarRecord.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNativeContactRecord: FfiConverterRustBuffer {
+    typealias SwiftType = [NativeContactRecord]
+
+    public static func write(_ value: [NativeContactRecord], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativeContactRecord.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativeContactRecord] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativeContactRecord]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativeContactRecord.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNativeEmailField: FfiConverterRustBuffer {
+    typealias SwiftType = [NativeEmailField]
+
+    public static func write(_ value: [NativeEmailField], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativeEmailField.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativeEmailField] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativeEmailField]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativeEmailField.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNativePhoneField: FfiConverterRustBuffer {
+    typealias SwiftType = [NativePhoneField]
+
+    public static func write(_ value: [NativePhoneField], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativePhoneField.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativePhoneField] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativePhoneField]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativePhoneField.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNativePostalAddress: FfiConverterRustBuffer {
+    typealias SwiftType = [NativePostalAddress]
+
+    public static func write(_ value: [NativePostalAddress], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativePostalAddress.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativePostalAddress] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativePostalAddress]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativePostalAddress.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeOsDomainSyncSummary: FfiConverterRustBuffer {
+    typealias SwiftType = [OsDomainSyncSummary]
+
+    public static func write(_ value: [OsDomainSyncSummary], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOsDomainSyncSummary.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OsDomainSyncSummary] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OsDomainSyncSummary]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOsDomainSyncSummary.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypePendingIntroView: FfiConverterRustBuffer {
     typealias SwiftType = [PendingIntroView]
 
@@ -9224,6 +10881,56 @@ fileprivate struct FfiConverterSequenceTypeProfileFieldItem: FfiConverterRustBuf
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeProfileFieldItem.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeRecentSyncItem: FfiConverterRustBuffer {
+    typealias SwiftType = [RecentSyncItem]
+
+    public static func write(_ value: [RecentSyncItem], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeRecentSyncItem.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [RecentSyncItem] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [RecentSyncItem]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeRecentSyncItem.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeRelayStatusItem: FfiConverterRustBuffer {
+    typealias SwiftType = [RelayStatusItem]
+
+    public static func write(_ value: [RelayStatusItem], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeRelayStatusItem.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [RelayStatusItem] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [RelayStatusItem]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeRelayStatusItem.read(from: &buf))
         }
         return seq
     }
@@ -9753,7 +11460,19 @@ private var initializationResult: InitializationResult = {
     if (uniffi_subverse_core_checksum_method_platformhost_launch_payment_uri() != 17215) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_subverse_core_checksum_method_platformhost_on_event() != 17768) {
+    if (uniffi_subverse_core_checksum_method_platformhost_os_permission_status() != 14434) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_subverse_core_checksum_method_platformhost_ensure_os_domain_started() != 29951) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_subverse_core_checksum_method_platformhost_present_native_add_contact() != 31462) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_subverse_core_checksum_method_platformhost_present_native_add_calendar_event() != 39146) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_subverse_core_checksum_method_platformhost_on_event() != 36839) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_accept_introduction() != 22008) {
@@ -9837,6 +11556,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_subverse_core_checksum_method_subversenode_generate_onboarding_seed() != 28567) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_subverse_core_checksum_method_subversenode_handle_pim_kind() != 60727) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_subverse_core_checksum_method_subversenode_ignore_introduction() != 42870) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -9844,6 +11566,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_ingest_file_attachment() != 34117) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_subverse_core_checksum_method_subversenode_ingest_shared_ical() != 15592) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_ingest_shared_image() != 27072) {
@@ -9894,6 +11619,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_subverse_core_checksum_method_subversenode_onboarding_status() != 60029) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_subverse_core_checksum_method_subversenode_os_data_status() != 17203) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_subverse_core_checksum_method_subversenode_parse_vcard_for_profile() != 19082) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -9913,6 +11641,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_pop_weave_focus() != 37801) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_subverse_core_checksum_method_subversenode_present_handle_in_native_app() != 20607) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_preview_markdown_draft() != 39961) {
@@ -9936,6 +11667,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_subverse_core_checksum_method_subversenode_record_user_entropy() != 33606) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_subverse_core_checksum_method_subversenode_remove_saved_relay() != 47736) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_subverse_core_checksum_method_subversenode_reorder_stack() != 44646) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -9949,6 +11683,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_revoke_device_with_mnemonic() != 7770) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_subverse_core_checksum_method_subversenode_saved_relays() != 2009) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_select_weave_as_owner() != 62296) {
@@ -10033,6 +11770,12 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_switch_active_persona() != 39130) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_subverse_core_checksum_method_subversenode_sync_native_calendar() != 59014) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_subverse_core_checksum_method_subversenode_sync_native_contacts() != 44607) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_sync_once_for_background() != 23898) {

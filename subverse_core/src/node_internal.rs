@@ -103,6 +103,18 @@ impl PlatformHost for WeaveSeqPlatformHost {
     fn launch_payment_uri(&self, uri: String) -> bool {
         self.inner.launch_payment_uri(uri)
     }
+    fn os_permission_status(&self, domain: OsDataDomain) -> OsPermissionStatus {
+        self.inner.os_permission_status(domain)
+    }
+    fn ensure_os_domain_started(&self, domain: OsDataDomain) -> bool {
+        self.inner.ensure_os_domain_started(domain)
+    }
+    fn present_native_add_contact(&self, contact: NativeContactRecord) -> bool {
+        self.inner.present_native_add_contact(contact)
+    }
+    fn present_native_add_calendar_event(&self, event: NativeCalendarEventRecord) -> bool {
+        self.inner.present_native_add_calendar_event(event)
+    }
     fn on_event(&self, event: NodeEvent) {
         if matches!(
             event,
@@ -762,6 +774,7 @@ impl SubverseNode {
             db_path: db_path_buf,
             host,
             state_hub,
+            os_pim_hub: Arc::new(OsPimHub::new()),
             keys: std::sync::RwLock::new(keys),
             app_foreground: std::sync::atomic::AtomicBool::new(
                 !cfg!(any(target_os = "android", target_os = "ios")),

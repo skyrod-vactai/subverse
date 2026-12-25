@@ -39,6 +39,12 @@
   [contacts [[spec [🔳 [list list]]]
              [doc "Query builder for Person contact records (compose with `trusted`, `graph-query`, or `graph-watch`)."]
              [definition [[[p? Person]] [p?]]]]]
+  [calendars [[spec [🔳 [list list]]]
+              [doc "Query builder for Calendar records (compose with `trusted`, `graph-query`, or `graph-watch`)."]
+              [definition [[[c? Calendar]] [c?]]]]]
+  [calendar-events [[spec [🔳 [list list]]]
+                    [doc "Query builder for CalendarEvent records (compose with `trusted`, `graph-query`, or `graph-watch`)."]
+                    [definition [[[e? CalendarEvent]] [e?]]]]]
   [identity [[spec [🔳 [list list]]]
              [doc "Query builder for this node's own public SubverseIdentity record (compose with `graph-query` or `graph-watch`)."]
              [definition [node [personas trust-scope] 🔍 🔳 ask 📤 •🗑️ second

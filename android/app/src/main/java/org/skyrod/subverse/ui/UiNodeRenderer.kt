@@ -94,7 +94,8 @@ data class UiRenderCallbacks(
     val onSaveFileFromStack: ((itemHandle: String, filename: String, mimeType: String) -> Unit)? = null,
     val inStackInspector: Boolean = false,
     val onFocusScope: ((targetId: String) -> Unit)? = null,
-    val hideRootCollectionBar: Boolean = false
+    val hideRootCollectionBar: Boolean = false,
+    val onPresentNativePim: ((itemHandle: String) -> Unit)? = null
 )
 
 @Composable
@@ -1072,6 +1073,20 @@ fun UiNodeView(
                                 )
                             }
                             node.itemHandle?.let { handle ->
+                                val pimLabel = when {
+                                    k.typeLabel.equals("Person", ignoreCase = true) -> "📇 Add"
+                                    k.typeLabel.equals("CalendarEvent", ignoreCase = true) -> "📅 Add"
+                                    else -> null
+                                }
+                                if (pimLabel != null && callbacks.onPresentNativePim != null) {
+                                    OutlinedButton(
+                                        onClick = { callbacks.onPresentNativePim.invoke(handle) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier.height(30.dp)
+                                    ) {
+                                        Text(pimLabel, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
                                 PlusStackButton(
                                     onStack = node.onStack,
                                     sealedInStream = node.sealedInTosStream,

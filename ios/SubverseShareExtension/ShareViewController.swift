@@ -43,6 +43,10 @@ final class ShareViewController: UIViewController {
         for provider in providers {
             if provider.hasItemConformingToTypeIdentifier(UTType.vCard.identifier) {
                 await stageVCard(provider, inboxDir: inboxDir)
+            } else if provider.hasItemConformingToTypeIdentifier("public.calendar-event")
+                || provider.hasItemConformingToTypeIdentifier("com.apple.ical.ics")
+            {
+                await stageICal(provider, inboxDir: inboxDir)
             } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                 await stageImage(provider, inboxDir: inboxDir)
             } else if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
@@ -129,6 +133,38 @@ final class ShareViewController: UIViewController {
                 filename: "contact.vcf",
                 mimeType: "text/x-vcard",
                 text: vcfText,
+                relativePayloadPath: nil,
+                imageWidth: nil,
+                imageHeight: nil
+            ),
+            inboxDir: inboxDir
+        )
+    }
+
+    private func stageICal(_ provider: NSItemProvider, inboxDir: URL) async {
+        let typeId = provider.hasItemConformingToTypeIdentifier("public.calendar-event")
+            ? "public.calendar-event"
+            : "com.apple.ical.ics"
+        guard let item = try? await provider.loadItem(forTypeIdentifier: typeId) else {
+            return
+        }
+        let icsText: String?
+        if let data = item as? Data {
+            icsText = String(data: data, encoding: .utf8)
+        } else if let url = item as? URL {
+            icsText = try? String(contentsOf: url, encoding: .utf8)
+        } else if let s = item as? String {
+            icsText = s
+        } else {
+            icsText = nil
+        }
+        guard let icsText, !icsText.isEmpty else { return }
+        writeManifest(
+            StagedEnvelope(
+                kind: "ical",
+                filename: "event.ics",
+                mimeType: "text/calendar",
+                text: icsText,
                 relativePayloadPath: nil,
                 imageWidth: nil,
                 imageHeight: nil

@@ -25,7 +25,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import org.skyrod.subverse.ffi.HostNetworkState
 import org.skyrod.subverse.ffi.HostPowerState
+import org.skyrod.subverse.ffi.NativeCalendarEventRecord
+import org.skyrod.subverse.ffi.NativeContactRecord
 import org.skyrod.subverse.ffi.NodeEvent
+import org.skyrod.subverse.ffi.OsDataDomain
+import org.skyrod.subverse.ffi.OsPermissionStatus
 import org.skyrod.subverse.ffi.PlatformHost
 import org.skyrod.subverse.ffi.SubverseNode
 import java.security.KeyStore
@@ -51,6 +55,8 @@ class AndroidPlatformHost(private val appContext: Context) : PlatformHost {
 
     @Volatile
     var attachedNode: SubverseNode? = null
+
+    val pimBridge = AndroidPimBridge(appContext) { attachedNode }
 
     private val _events = MutableSharedFlow<NodeEvent>(extraBufferCapacity = 32)
     val events: SharedFlow<NodeEvent> = _events
@@ -272,6 +278,18 @@ class AndroidPlatformHost(private val appContext: Context) : PlatformHost {
             true
         }.getOrDefault(false)
     }
+
+    override fun osPermissionStatus(domain: OsDataDomain): OsPermissionStatus =
+        pimBridge.osPermissionStatus(domain)
+
+    override fun ensureOsDomainStarted(domain: OsDataDomain): Boolean =
+        pimBridge.ensureOsDomainStarted(domain)
+
+    override fun presentNativeAddContact(contact: NativeContactRecord): Boolean =
+        pimBridge.presentNativeAddContact(contact)
+
+    override fun presentNativeAddCalendarEvent(event: NativeCalendarEventRecord): Boolean =
+        pimBridge.presentNativeAddCalendarEvent(event)
 
     override fun onEvent(event: NodeEvent) {
         _events.tryEmit(event)

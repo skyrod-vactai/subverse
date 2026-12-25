@@ -47,7 +47,9 @@
 | `schema_modules.rs` | `SchemaModuleRegistry` $O(1)$ `TypeOracle` & compiled module/overlay cache (`compiled_trampolines`/`compiled_overlays`), per-weave `KcatsModule` `confine` overlays (`focus`/`unfocus`/`scope`/`scope-mode`/`send`), pure-`functional` `[suggest]` booster |
 | `word_help.rs` | `kcats` word completion, dictionary docs, continuous stack + `[suggest]` scoring, counterparty `is_peer_word` tagging |
 | `audio.rs` | Audio waveform/metadata helpers |
-| `vcard.rs` | vCard import/export helpers |
+| `vcard.rs` | vCard (`.vcf`) parser/exporter, structured `NativeContactRecord` → typed snapshot assoc, & persona-scoped DB resolver |
+| `ical.rs` | RFC 5545 iCalendar (`.ics`) parser/exporter, structured `NativeCalendarEventRecord` → typed snapshot assoc, & persona-scoped DB resolver |
+| `os_pim.rs` | Lazy `OsPimHub` (`node [os contacts/calendar/status/add-native]`), micro-batched `view:os_*` sink pipes, & native app presentation |
 | `visual_hash.rs` | Deterministic visual-hash / avatar generation for IDs and roots |
 | `*.kcats` | Embedded scripts: `subverse.kcats` (pure core: `node`, `ask`, `pump`, `unique-by`, `children`, `in-scope`, query builders, pure transforms), `subverse_repl.kcats` (`weave-scope`, `weave-focus`, default-enabled REPL shortcuts), `batteries.kcats` (starter weaves including `kcats_tutorial`), `chat_weaver.kcats`, `notify.kcats` |
 | `tests.rs` | Unit & P2P integration tests (`#[cfg(test)] mod tests`) |
@@ -85,7 +87,8 @@ Root package: `android/app/src/main/java/org/skyrod/subverse/`
 | `ffi/subverse_core.kt` | **Generated** UniFFI Kotlin bindings (regenerate via `scripts/sync_android.sh`, never hand-edit) |
 | `MainActivity.kt` | Top-level Compose scaffold, `weaveScope` stack & `BackHandler`, navigation, modals, event wiring |
 | `SubverseRuntime.kt` | Singleton lifecycle wrapper around `SubverseNode` |
-| `AndroidPlatformHost.kt` | Android implementation of `PlatformHost` (network/power/multicast/prefs) |
+| `AndroidPlatformHost.kt` | Android implementation of `PlatformHost` (network/power/multicast/prefs/PIM bridge) |
+| `AndroidPimBridge.kt` | Lazy `READ_CONTACTS` / `READ_CALENDAR` permission bridge, `ContactsContract` / `CalendarContract` readers, observers, & `ACTION_INSERT` launchers |
 | `SubverseMeshService.kt` / `SubverseSyncJobService.kt` / `SubverseBootReceiver.kt` | Background mesh foreground service & periodic sync |
 | `SubverseNotifications.kt` | Android notification channels & delivery |
 | `audio/AndroidAudioController.kt` | Android audio record/play |
@@ -106,7 +109,8 @@ Root package: `android/app/src/main/java/org/skyrod/subverse/`
 | `Subverse/FFI/SubverseCore.swift` | **Generated** UniFFI Swift bindings (regenerate via `scripts/sync_ios.sh`, never hand-edit) |
 | `Subverse/SubverseApp.swift` | SwiftUI `@main` entry point, `BGTaskScheduler` registration, and `scenePhase` lifecycle hooks |
 | `Subverse/SubverseRuntime.swift` | `@MainActor` lifecycle coordinator (`SubverseNode`, background flush, `BGAppRefreshTask`, App Group share inbox drainer) |
-| `Subverse/IosPlatformHost.swift` | iOS `PlatformHost` (`NWPathMonitor`, `UIDevice` power/Low Power Mode, Keychain `AfterFirstUnlockThisDeviceOnly`, `SecRandomCopyBytes`) |
+| `Subverse/IosPlatformHost.swift` | iOS `PlatformHost` (`NWPathMonitor`, `UIDevice` power/Low Power Mode, Keychain `AfterFirstUnlockThisDeviceOnly`, `SecRandomCopyBytes`, PIM bridge) |
+| `Subverse/Pim/IosPimBridge.swift` | Lazy `CNContactStore` / `EKEventStore` permission bridge, change observers, & modal `CNContactViewController` / `EKEventEditViewController` sheets |
 | `Subverse/Cache.swift` | Content-stamped unpacking of bundled `kcats` stdlib `cache/` and `schemas/` into App Group / Application Support (`isExcludedFromBackup`) |
 | `Subverse/SubverseNotifications.swift` | `UNUserNotificationCenter` delivery, weave thread grouping, and tap-to-open-weave routing |
 | `Subverse/Audio/IosAudioController.swift` | `IosVoiceRecorder` (16 kHz mono `Int16` PCM via `AVAudioEngine`) & `IosVoicePlayer` (in-memory FLAC via `AVAudioPlayer` with `1×/1.5×/2×` rate) |

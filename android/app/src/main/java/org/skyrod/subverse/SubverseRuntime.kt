@@ -67,6 +67,9 @@ internal object SubverseRuntime {
         foregroundActive = foreground
         ioScope.launch {
             runCatching { node?.setAppForeground(foregroundActive) }
+            if (foregroundActive) {
+                host?.pimBridge?.refreshActiveDomains()
+            }
         }
     }
 
@@ -270,6 +273,8 @@ internal object SubverseRuntime {
                 if (sharedText.isNotEmpty()) {
                     val outcome = if (sharedText.contains("BEGIN:VCARD", ignoreCase = true)) {
                         node.ingestSharedVcard(sharedText)
+                    } else if (sharedText.contains("BEGIN:VCALENDAR", ignoreCase = true)) {
+                        node.ingestSharedIcal(sharedText)
                     } else {
                         node.ingestSharedText(sharedText)
                     }
@@ -312,6 +317,12 @@ internal object SubverseRuntime {
                 it.bufferedReader(Charsets.UTF_8).readText()
             } ?: throw IllegalArgumentException("Unable to open shared vCard URI")
             return node.ingestSharedVcard(vcfText)
+        }
+        if (mime.contains("calendar") || lowerName.endsWith(".ics")) {
+            val icsText = resolver.openInputStream(uri)?.use {
+                it.bufferedReader(Charsets.UTF_8).readText()
+            } ?: throw IllegalArgumentException("Unable to open shared iCalendar URI")
+            return node.ingestSharedIcal(icsText)
         }
 
         val rawBytes = resolver.openInputStream(uri)?.use { it.readBytes() }

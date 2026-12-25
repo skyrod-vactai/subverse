@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod ical;
 pub mod intro;
 pub mod mapper;
 pub mod markdown_doc;
@@ -23,6 +24,7 @@ mod axioms;
 mod node_actor;
 mod backup;
 mod gc;
+mod os_pim;
 mod schema_modules;
 
 #[allow(unused_imports)]
@@ -39,6 +41,7 @@ use axioms::*;
 use node_actor::*;
 use backup::*;
 use gc::*;
+use os_pim::*;
 use schema_modules::*;
 
 #[cfg(test)]
@@ -174,6 +177,8 @@ struct BatteryTemplate {
     has_local_input: bool,
     wrap_local_input: bool,
     role_output: Option<String>,
+    os_input: Option<String>,
+    view_output: Option<String>,
     publisher_root: Option<String>,
     stream_key: Option<String>,
     inline_module: Option<Item>,
@@ -242,6 +247,18 @@ static BATTERY_TEMPLATES: Lazy<Vec<BatteryTemplate>> = Lazy::new(|| {
             .and_then(item_as_str)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let os_input = entries
+            .get("os-input")
+            .or_else(|| entries.get("os_input"))
+            .and_then(item_as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let view_output = entries
+            .get("view-output")
+            .or_else(|| entries.get("view_output"))
+            .and_then(item_as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let publisher_root = entries
             .get("publisher-root")
             .or_else(|| entries.get("publisher_root"))
@@ -279,6 +296,8 @@ static BATTERY_TEMPLATES: Lazy<Vec<BatteryTemplate>> = Lazy::new(|| {
             has_local_input,
             wrap_local_input,
             role_output,
+            os_input,
+            view_output,
             publisher_root,
             stream_key,
             inline_module,
@@ -304,6 +323,10 @@ pub trait PlatformHost: Send + Sync {
     fn secure_set(&self, key: String, value: Vec<u8>) -> bool;
     fn set_multicast_lock(&self, enabled: bool);
     fn launch_payment_uri(&self, uri: String) -> bool;
+    fn os_permission_status(&self, domain: OsDataDomain) -> OsPermissionStatus;
+    fn ensure_os_domain_started(&self, domain: OsDataDomain) -> bool;
+    fn present_native_add_contact(&self, contact: NativeContactRecord) -> bool;
+    fn present_native_add_calendar_event(&self, event: NativeCalendarEventRecord) -> bool;
     fn on_event(&self, event: NodeEvent);
 }
 
@@ -753,6 +776,7 @@ pub struct SubverseNode {
     db_path: PathBuf,
     host: Arc<dyn PlatformHost>,
     state_hub: Arc<PlatformStateHub>,
+    pub(crate) os_pim_hub: Arc<OsPimHub>,
     keys: std::sync::RwLock<NodeKeys>,
     app_foreground: std::sync::atomic::AtomicBool,
     last_multicast_lock: std::sync::atomic::AtomicBool,
