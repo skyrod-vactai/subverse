@@ -8,11 +8,22 @@ struct SubverseApp: App {
 
     var body: some Scene {
         WindowGroup {
-            SubverseSmokeView(runtime: runtime)
+            SubverseAppRoot(runtime: runtime)
                 .task {
                     runtime.bootIfNeeded()
                 }
         }
+        #if os(macOS)
+        .defaultSize(width: 1080, height: 740)
+        .commands {
+            CommandGroup(after: .appSettings) {
+                Button("Refresh Mesh & Weaves") {
+                    runtime.refreshAll()
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+            }
+        }
+        #endif
         .onChange(of: scenePhase) { _, newPhase in
             runtime.setAppForeground(newPhase == .active)
         }

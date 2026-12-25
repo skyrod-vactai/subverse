@@ -107,8 +107,11 @@ Parity spec & milestone plan: `apple.org`. Rebuild XCFramework & Swift bindings 
 | `SubverseKit/Package.swift` | Shared Swift Package (`SubverseCoreFFI` binary XCFramework wrapper + `SubverseKit` + `SubverseKitTests`) |
 | `SubverseKit/Sources/SubverseCoreFFI/SubverseCoreFFI.swift` | **Generated** UniFFI Swift bindings (regenerate via `scripts/sync_apple.sh`, never hand-edit) |
 | `SubverseKit/Sources/SubverseKit/Runtime/ApplePlatformHost.swift` | Apple `PlatformHost` (`NWPathMonitor`, battery/IOKit power, device-local Keychain `ThisDeviceOnly`, `lightning:` URI) |
-| `SubverseKit/Sources/SubverseKit/Runtime/SubverseRuntime.swift` | `@MainActor @Observable` lifecycle wrapper around `SubverseNode` + event loop |
-| `SubverseKit/Sources/SubverseKit/Runtime/CacheSync.swift` | Bundle → Application Support sync for `kcats` stdlib cache & `graph_node` JSON schemas |
+| `SubverseKit/Sources/SubverseKit/Runtime/SubverseRuntime.swift` | `@MainActor @Observable` lifecycle wrapper around `SubverseNode` + coalesced event loop & async actions |
+| `SubverseKit/Sources/SubverseKit/Runtime/CacheSync.swift` / `FFISendable.swift` | Bundle → Application Support stdlib/schema sync & Swift 6 `Sendable` conformances for UniFFI value types |
+| `SubverseKit/Sources/SubverseKit/App/` | `SubverseAppRoot.swift` (adaptive `NavigationSplitView` / `NavigationStack`), `WeavesSidebarView.swift` (+ Starter Weaves), `NetworkStatusView.swift` (Reception Bars + Mesh sheet) |
+| `SubverseKit/Sources/SubverseKit/Onboarding/` | `OnboardingFlowView.swift` (entropy pad, 12-word backup quiz, restore, profile/vCard setup) & `PersonaSheetView.swift` (multi-persona switcher & profile editor) |
+| `SubverseKit/Sources/SubverseKit/UiTree/VisualHashView.swift` | SwiftUI `Canvas` portrait renderer for `visual_hash_portrait()` + Peek ID sheet & clipboard helper |
 | `App/SubverseApp.swift` / `ShareExtension/ShareViewController.swift` | Universal SwiftUI `@main` entry point & zero-Rust iOS Share Extension shell |
 
 ---

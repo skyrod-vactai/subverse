@@ -57,4 +57,83 @@ final class SubverseSmokeTests: XCTestCase {
         XCTAssertEqual(eval.stackDepth, 1)
         XCTAssertEqual(node.stackStrip().first?.summary, "42")
     }
+
+    func testOnboardingLifecycleAndPersonas() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("subverse-m1-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let cacheDir = repoRoot.appendingPathComponent("apple/Resources/cache", isDirectory: true)
+        let schemasDir = repoRoot.appendingPathComponent("apple/Resources/schemas", isDirectory: true)
+
+        let host = ApplePlatformHost(secretStore: InMemorySecretStore())
+        let node = SubverseNode.newUnprovisioned(
+            cachePath: cacheDir.path,
+            schemasPath: schemasDir.path,
+            dbPath: tempDir.appendingPathComponent("subverse.db").path,
+            deviceName: "Apple M1 Test",
+            host: host
+        )
+        host.attach(node: node)
+
+        // 1. Starts unprovisioned; collect entropy until ready
+        var status = node.onboardingStatus()
+        guard case .unprovisioned = status.stage else {
+            return XCTFail("Expected .unprovisioned, got \(status.stage)")
+        }
+        for i in 0..<Int(status.entropyTarget + 8) {
+            var val = UInt64(i * 7919)
+            let bytes = Data(bytes: &val, count: MemoryLayout<UInt64>.size)
+            status = node.recordUserEntropy(eventBytes: bytes, timestampNanos: UInt64(1_000_000 + i * 33_000))
+            if status.entropyReady { break }
+        }
+        XCTAssertTrue(status.entropyReady)
+
+        // 2. Generate 12-word seed -> AwaitingBackup
+        let gen = node.generateOnboardingSeed()
+        XCTAssertTrue(gen.ok, "generateOnboardingSeed failed: \(gen.errorMessage ?? "none")")
+        status = node.onboardingStatus()
+        guard case .awaitingBackup(let words, let idxA, let idxB) = status.stage else {
+            return XCTFail("Expected .awaitingBackup, got \(status.stage)")
+        }
+        XCTAssertEqual(words.count, 12)
+
+        // 3. Pass 2-word backup quiz -> AwaitingProfile
+        let confirm = node.confirmSeedBackup(wordA: words[Int(idxA)], wordB: words[Int(idxB)])
+        XCTAssertTrue(confirm.ok, "confirmSeedBackup failed: \(confirm.errorMessage ?? "none")")
+        status = node.onboardingStatus()
+        guard case .awaitingProfile(let rootAddr) = status.stage else {
+            return XCTFail("Expected .awaitingProfile, got \(status.stage)")
+        }
+        XCTAssertFalse(rootAddr.isEmpty)
+
+        // 4. Complete profile setup -> Ready
+        let profile = node.completeProfileSetup(
+            displayName: "Ada Lovelace",
+            bio: "Analytical Engine Pioneer",
+            checkedFields: [
+                ProfileFieldItem(kind: .email, label: "Email", value: "ada@example.org", publishPublic: true)
+            ],
+            avatar: nil,
+            privateShippingAddress: nil
+        )
+        XCTAssertTrue(profile.ok, "completeProfileSetup failed: \(profile.errorMessage ?? "none")")
+        guard case .ready = node.onboardingStatus().stage else {
+            return XCTFail("Expected .ready after profile setup")
+        }
+        XCTAssertEqual(node.publicIdentity().displayName, "Ada Lovelace")
+
+        // 5. Mint a lazy anonymous persona and verify personas list grows
+        let anon = node.createAnonymousPersonaAction(labelHint: nil)
+        XCTAssertTrue(anon.ok)
+        XCTAssertGreaterThanOrEqual(node.personas().count, 2)
+        XCTAssertTrue(node.activePersona().isAnonymous)
+    }
 }
