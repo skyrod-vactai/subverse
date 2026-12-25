@@ -319,6 +319,7 @@ pub struct WeaveRouter {
     bot_name: String,
     auto_accept_invites: bool,
     step_half_life_secs: i64,
+    qr_invite_file: Option<std::path::PathBuf>,
     seen_control_ids: Mutex<HashSet<String>>,
     staged_attachments: Mutex<HashMap<(String, String), Vec<StagedAttachment>>>,
     scope_locks: Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
@@ -336,6 +337,7 @@ impl WeaveRouter {
         bot_name: String,
         auto_accept_invites: bool,
         step_half_life_secs: i64,
+        qr_invite_file: Option<std::path::PathBuf>,
     ) -> Arc<Self> {
         Arc::new(Self {
             node,
@@ -347,6 +349,7 @@ impl WeaveRouter {
             bot_name,
             auto_accept_invites,
             step_half_life_secs,
+            qr_invite_file,
             seen_control_ids: Mutex::new(HashSet::new()),
             staged_attachments: Mutex::new(HashMap::new()),
             scope_locks: Mutex::new(HashMap::new()),
@@ -406,7 +409,14 @@ impl WeaveRouter {
             let _ = self
                 .node
                 .confirm_qr_introduction(session_id, peer_display_name, IntroPolicy::Off);
-            let _ = self.node.start_qr_introduction();
+            if let QrIntroStage::WaitingForScan { qr_payload, .. } =
+                self.node.start_qr_introduction()
+            {
+                if let Some(ref p) = self.qr_invite_file {
+                    let _ = std::fs::write(p, format!("{qr_payload}\n"));
+                }
+                eprintln!("QR Invite (rotated after pairing): {qr_payload}");
+            }
         }
         for pending in self.node.pending_introductions() {
             let _ = self.node.accept_introduction(

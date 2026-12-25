@@ -2239,25 +2239,8 @@ impl SubverseNode {
         let expires_at_ms = now_epoch_ms() + intro::QR_TTL_MS;
 
         let mesh = self.peer_mesh_status();
-        let mut dial_hints: Vec<String> = Vec::new();
-        {
-            let g = self.inner.lock().unwrap();
-            if let Some(r) = g.saved_relays.first() {
-                dial_hints.push(r.clone());
-            }
-        }
-        for addr in &mesh.listen_addrs {
-            if dial_hints.len() >= 2 {
-                break;
-            }
-            if addr.contains("/p2p-circuit") {
-                dial_hints.push(addr.clone());
-            } else if !mesh.peer_id.is_empty() && !addr.contains("/p2p/") {
-                dial_hints.push(format!("{addr}/p2p/{}", mesh.peer_id));
-            } else {
-                dial_hints.push(addr.clone());
-            }
-        }
+        let saved_relays = self.inner.lock().unwrap().saved_relays.clone();
+        let dial_hints = select_qr_dial_hints(&mesh.listen_addrs, &mesh.peer_id, &saved_relays);
 
         let qr_payload = intro::encode_qr_payload(
             &keys.root_id_bytes,
@@ -3066,6 +3049,158 @@ impl SubverseNode {
 
 /// Computes a compact `kcats` `assign`/`unassign` delta snippet transforming `prev` into `next`.
 /// Unchanged fields are omitted completely so only modified keys/sub-keys are transmitted.
+fn is_unroutable_or_docker_addr(addr: &str) -> bool {
+    if addr.starts_with("/ip4/127.")
+        || addr.starts_with("/ip4/0.")
+        || addr.starts_with("/ip4/169.254.")
+        || addr.starts_with("/ip6/::1/")
+        || addr.starts_with("/ip6/fe80:")
+    {
+        return true;
+    }
+    if let Some(rest) = addr.strip_prefix("/ip4/172.") {
+        if let Some(oct_str) = rest.split('.').next() {
+            if let Ok(second) = oct_str.parse::<u8>() {
+                if (16..=31).contains(&second) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Selects up to 2 high-reachability dial hints for QR introductions:
+/// 1. A `/p2p-circuit` relay address (preferring public DNS / global IPv6 / public or LAN IPv4,
+///    which traverses host firewalls and NAT from both cellular and Wi-Fi) or saved relay.
+/// 2. A direct non-loopback, non-Docker IPv4 listen address for instant LAN dialing
+///    (falling back to a global IPv6 direct address).
+pub(crate) fn select_qr_dial_hints(
+    listen_addrs: &[String],
+    peer_id: &str,
+    saved_relays: &[String],
+) -> Vec<String> {
+    let normalized: Vec<String> = listen_addrs
+        .iter()
+        .map(|a| {
+            if a.contains("/p2p-circuit") || a.contains("/p2p/") || peer_id.is_empty() {
+                a.clone()
+            } else {
+                format!("{a}/p2p/{peer_id}")
+            }
+        })
+        .collect();
+
+    let mut hints: Vec<String> = Vec::new();
+
+    // Slot 1: Best circuit relay reservation (upgrading to a configured `/dns*` relay prefix when
+    // the port matches so QR codes survive temporary SLAAC IPv6 rotation, otherwise preferring
+    // compressed static global IPv6 `::` addresses over temporary 8-hextet SLAAC addresses).
+    let circuit_candidates: Vec<&String> = normalized
+        .iter()
+        .filter(|a| a.contains("/p2p-circuit") && !is_unroutable_or_docker_addr(a))
+        .collect();
+
+    let dns_upgraded_circuit = saved_relays.iter().find_map(|relay| {
+        if !relay.starts_with("/dns") {
+            return None;
+        }
+        let relay_base = relay.split("/p2p/").next().unwrap_or(relay.as_str());
+        let tcp_seg_idx = relay_base.find("/tcp/")?;
+        let port_tail = &relay_base[tcp_seg_idx..]; // e.g. "/tcp/41017"
+        let matching = circuit_candidates.iter().copied().find(|cand| {
+            cand.contains(&format!("{port_tail}/p2p/"))
+        })?;
+        let p2p_idx = matching.find(&format!("{port_tail}/p2p/"))? + port_tail.len();
+        Some(format!("{relay_base}{}", &matching[p2p_idx..]))
+    });
+
+    let best_circuit = dns_upgraded_circuit
+        .or_else(|| {
+            circuit_candidates
+                .iter()
+                .copied()
+                .find(|a| a.starts_with("/dns"))
+                .cloned()
+        })
+        .or_else(|| {
+            circuit_candidates
+                .iter()
+                .copied()
+                .find(|a| (a.starts_with("/ip6/2") || a.starts_with("/ip6/3")) && a.contains("::"))
+                .cloned()
+        })
+        .or_else(|| {
+            circuit_candidates
+                .iter()
+                .copied()
+                .find(|a| a.starts_with("/ip6/2") || a.starts_with("/ip6/3"))
+                .cloned()
+        })
+        .or_else(|| {
+            circuit_candidates
+                .iter()
+                .copied()
+                .find(|a| a.starts_with("/ip4/192.168.") || (!a.starts_with("/ip4/10.") && a.starts_with("/ip4/")))
+                .cloned()
+        })
+        .or_else(|| {
+            circuit_candidates
+                .iter()
+                .copied()
+                .find(|a| a.starts_with("/ip4/"))
+                .cloned()
+        })
+        .or_else(|| circuit_candidates.first().map(|s| (*s).clone()));
+
+    if let Some(c) = best_circuit {
+        hints.push(c);
+    } else if let Some(r) = saved_relays.first() {
+        hints.push(r.clone());
+    }
+
+    // Slot 2: Best direct LAN/public IPv4 listen address (avoiding IPv6-only firewall drops on direct ports)
+    let direct_candidates: Vec<&String> = normalized
+        .iter()
+        .filter(|a| !a.contains("/p2p-circuit") && !is_unroutable_or_docker_addr(a))
+        .collect();
+    let best_direct = direct_candidates
+        .iter()
+        .copied()
+        .find(|a| a.starts_with("/ip4/192.168.") || (!a.starts_with("/ip4/10.") && a.starts_with("/ip4/")))
+        .or_else(|| direct_candidates.iter().copied().find(|a| a.starts_with("/ip4/")))
+        .or_else(|| {
+            direct_candidates
+                .iter()
+                .copied()
+                .find(|a| a.starts_with("/ip6/2") || a.starts_with("/ip6/3"))
+        })
+        .or_else(|| direct_candidates.first().copied());
+
+    if let Some(d) = best_direct {
+        if !hints.contains(d) {
+            hints.push(d.clone());
+        }
+    }
+
+    // Fill up to 2 hints if still under 2
+    for a in &normalized {
+        if hints.len() >= 2 {
+            break;
+        }
+        if !is_unroutable_or_docker_addr(a) && !hints.contains(a) {
+            hints.push(a.clone());
+        }
+    }
+    if hints.is_empty() {
+        for a in normalized.into_iter().take(2) {
+            hints.push(a);
+        }
+    }
+    hints.truncate(2);
+    hints
+}
+
 pub(crate) fn build_assoc_diff_snippet(prev: &Item, next: &Item) -> Option<String> {
     let prev_map = extract_assoc_entries(prev)?;
     let next_map = extract_assoc_entries(next)?;
@@ -3113,5 +3248,59 @@ pub(crate) fn build_assoc_diff_snippet(prev: &Item, next: &Item) -> Option<Strin
         Some(ops.join(" "))
     }
 }
+
+#[cfg(test)]
+mod qr_dial_hint_tests {
+    use super::select_qr_dial_hints;
+
+    #[test]
+    fn prefers_dns_relay_circuit_and_lan_ipv4_over_ipv6_direct_and_docker() {
+        let peer_id = "12D3KooWRGPPyKh51Lkt46wMgTQ6nzZgGbrQ1THKrMBmHDyDUMek";
+        let relay_id = "12D3KooWR1zUBsLkEYtLkeeX7SPcQfZTw9MwrC88Tr3eWgcCGer7";
+        let listen = vec![
+            format!("/ip6/2804:14c:87d0:51b5::100/tcp/41021/p2p/{peer_id}"),
+            format!("/ip6/2804:14c:87d0:51b5:607e:7b31:8e54:2b65/tcp/41021/p2p/{peer_id}"),
+            format!("/ip4/127.0.0.1/tcp/41021/p2p/{peer_id}"),
+            format!("/ip4/172.17.0.1/tcp/41021/p2p/{peer_id}"),
+            format!("/ip6/fe80::f066:11ff:fe62:8962/tcp/41021/p2p/{peer_id}"),
+            format!("/ip4/192.168.11.22/tcp/41021"),
+            format!("/ip6/2804:14c:87d0:51b5:607e:7b31:8e54:2b65/tcp/41017/p2p/{relay_id}/p2p-circuit/p2p/{peer_id}"),
+            format!("/ip6/2804:14c:87d0:51b5::100/tcp/41017/p2p/{relay_id}/p2p-circuit/p2p/{peer_id}"),
+            format!("/ip4/172.18.0.1/tcp/41017/p2p/{relay_id}/p2p-circuit/p2p/{peer_id}"),
+            format!("/ip4/192.168.11.22/tcp/41017/p2p/{relay_id}/p2p-circuit/p2p/{peer_id}"),
+        ];
+        let saved_relays = vec!["/dns6/home.jweiss.com/tcp/41017".to_string()];
+
+        let hints = select_qr_dial_hints(&listen, peer_id, &saved_relays);
+        assert_eq!(
+            hints,
+            vec![
+                format!("/dns6/home.jweiss.com/tcp/41017/p2p/{relay_id}/p2p-circuit/p2p/{peer_id}"),
+                format!("/ip4/192.168.11.22/tcp/41021/p2p/{peer_id}"),
+            ]
+        );
+
+        let hints_no_dns = select_qr_dial_hints(&listen, peer_id, &[]);
+        assert_eq!(
+            hints_no_dns,
+            vec![
+                format!("/ip6/2804:14c:87d0:51b5::100/tcp/41017/p2p/{relay_id}/p2p-circuit/p2p/{peer_id}"),
+                format!("/ip4/192.168.11.22/tcp/41021/p2p/{peer_id}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn falls_back_to_loopback_for_local_ephemeral_tests() {
+        let peer_id = "12D3KooWTestLocalPeer";
+        let listen = vec!["/ip4/127.0.0.1/tcp/45555".to_string()];
+        let hints = select_qr_dial_hints(&listen, peer_id, &[]);
+        assert_eq!(
+            hints,
+            vec![format!("/ip4/127.0.0.1/tcp/45555/p2p/{peer_id}")]
+        );
+    }
+}
+
 
 

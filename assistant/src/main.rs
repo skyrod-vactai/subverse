@@ -274,11 +274,20 @@ fn resolve_cache_dir(cli: Option<PathBuf>) -> PathBuf {
         .unwrap_or_else(|| candidates[0].clone())
 }
 
-fn print_invite_banner(node: &SubverseNode) {
+fn print_invite_banner(node: &SubverseNode, data_dir: &Path, wait_for_relay: bool) {
     let start = Instant::now();
+    let max_wait = if wait_for_relay {
+        Duration::from_millis(3500)
+    } else {
+        Duration::from_millis(500)
+    };
     let mut mesh = node.peer_mesh_status();
-    while mesh.listen_addrs.is_empty() && start.elapsed() < Duration::from_millis(500) {
-        std::thread::sleep(Duration::from_millis(25));
+    while start.elapsed() < max_wait {
+        let has_circuit = mesh.listen_addrs.iter().any(|a| a.contains("/p2p-circuit"));
+        if (!wait_for_relay && !mesh.listen_addrs.is_empty()) || (wait_for_relay && has_circuit) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
         mesh = node.peer_mesh_status();
     }
     let id = node.public_identity();
@@ -292,6 +301,7 @@ fn print_invite_banner(node: &SubverseNode) {
         }
     }
     if let QrIntroStage::WaitingForScan { qr_payload, .. } = node.start_qr_introduction() {
+        let _ = fs::write(data_dir.join("qr_invite.txt"), format!("{qr_payload}\n"));
         eprintln!("QR Invite: {qr_payload}");
     }
 }
@@ -334,7 +344,7 @@ fn main() {
     );
 
     if cli.print_invite {
-        print_invite_banner(&node);
+        print_invite_banner(&node, &data_dir, !cli.no_default_relay);
     }
 
     let driver = KcatsDriver::spawn(node.clone());
@@ -452,6 +462,7 @@ fn main() {
             cli.name,
             cli.auto_accept_invites,
             cli.step_half_life,
+            Some(data_dir.join("qr_invite.txt")),
         );
 
         let router_task = tokio::spawn(router.run_event_loop(event_rx));

@@ -766,9 +766,26 @@ pub(crate) async fn recv_rendezvous_with_resync(
     cap: &StreamReadCap,
     deadline: tokio::time::Instant,
 ) -> Option<Item> {
+    recv_rendezvous_with_resync_slice(
+        rx,
+        peer_assoc,
+        cap,
+        deadline,
+        Duration::from_millis(450),
+    )
+    .await
+}
+
+pub(crate) async fn recv_rendezvous_with_resync_slice(
+    rx: &flume::Receiver<Item>,
+    peer_assoc: &Item,
+    cap: &StreamReadCap,
+    deadline: tokio::time::Instant,
+    poll_interval: Duration,
+) -> Option<Item> {
     while tokio::time::Instant::now() < deadline {
         let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let slice = remain.min(Duration::from_millis(450));
+        let slice = remain.min(poll_interval);
         match tokio::time::timeout(slice, rx.recv_async()).await {
             Ok(Ok(ev_item)) => return Some(ev_item),
             Ok(Err(_)) => return None,
@@ -894,7 +911,7 @@ pub(crate) fn spawn_qr_presenter_watcher(
 ) {
     let weak_node = Arc::downgrade(node);
     let db_path = node.db_path.clone();
-    let (peer_assoc, keys, my_display_name) = {
+    let (peer_assoc, keys, my_display_name, is_headless) = {
         let g = node.inner.lock().unwrap();
         let ak = g
             .qr_session
@@ -911,7 +928,7 @@ pub(crate) fn spawn_qr_presenter_watcher(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| g.public_identity.display_name.clone())
         };
-        (g.peer_assoc.clone(), ak, wire_name)
+        (g.peer_assoc.clone(), ak, wire_name, !g.auto_seed_batteries)
     };
     let session_id_check = session_id.clone();
 
@@ -939,11 +956,22 @@ pub(crate) fn spawn_qr_presenter_watcher(
             return;
         };
 
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(intro::QR_TTL_MS as u64);
-        while let Some(ev_item) =
-            recv_rendezvous_with_resync(&stream_out.receiver, &peer_assoc, &claim_cap, deadline)
-                .await
+        let (ttl_dur, poll_slice) = if is_headless {
+            // Headless daemons print/expose their QR invite asynchronously without a live modal;
+            // keep the presenter watcher active until scanned or explicitly rotated.
+            (Duration::from_secs(365 * 24 * 3600), Duration::from_millis(2500))
+        } else {
+            (Duration::from_millis(intro::QR_TTL_MS as u64), Duration::from_millis(450))
+        };
+        let deadline = tokio::time::Instant::now() + ttl_dur;
+        while let Some(ev_item) = recv_rendezvous_with_resync_slice(
+            &stream_out.receiver,
+            &peer_assoc,
+            &claim_cap,
+            deadline,
+            poll_slice,
+        )
+        .await
         {
             let Some(entries) = extract_assoc_entries(&ev_item) else {
                 continue;
@@ -1096,6 +1124,29 @@ pub(crate) fn spawn_qr_presenter_watcher(
             }
             return;
         }
+        // GUI modal TTL expired before scan: mark expired instead of leaving UI stuck in WaitingForScan
+        if let Some(node_live) = weak_node.upgrade() {
+            let expired = {
+                let mut g = node_live.inner.lock().unwrap();
+                if g.qr_session.session_id == session_id
+                    && matches!(g.qr_session.stage, QrIntroStage::WaitingForScan { .. })
+                {
+                    if let Some(mut sk) = g.qr_session.secret_k.take() {
+                        sk.zeroize();
+                    }
+                    g.qr_session.stage = QrIntroStage::Failed {
+                        message: "QR invitation expired. Tap Retry to generate a fresh QR code."
+                            .to_string(),
+                    };
+                    true
+                } else {
+                    false
+                }
+            };
+            if expired {
+                node_live.host.on_event(NodeEvent::QrIntroChanged);
+            }
+        }
     });
 
     let ah = join.abort_handle();
@@ -1138,13 +1189,17 @@ pub(crate) fn spawn_qr_scanner_handshake(
     let join = TOKIO_RT.spawn(async move {
         for hint in &decoded.dial_hints {
             if hint.contains("/p2p-circuit") || hint.contains("/p2p/") {
-                let _ = kcats_p2p::peer_connect(peer_assoc.clone(), hint.clone().fit())
-                    .into_future()
-                    .await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    kcats_p2p::peer_connect(peer_assoc.clone(), hint.clone().fit()).into_future(),
+                )
+                .await;
             } else {
-                let _ = kcats_p2p::peer_relay(peer_assoc.clone(), hint.clone().fit())
-                    .into_future()
-                    .await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    kcats_p2p::peer_relay(peer_assoc.clone(), hint.clone().fit()).into_future(),
+                )
+                .await;
             }
         }
 

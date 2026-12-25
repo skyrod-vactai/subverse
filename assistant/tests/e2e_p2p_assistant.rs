@@ -408,6 +408,7 @@ async fn p2p_stream_sharing_scoped_graph_rag_isolation_and_bot_streams() {
         "Emitt".to_string(),
         true,
         3600,
+        None,
     );
     let _router_handle = tokio::spawn(router.run_event_loop(event_rx));
 

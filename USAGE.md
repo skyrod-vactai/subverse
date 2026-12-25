@@ -1008,7 +1008,7 @@ cargo build --release --manifest-path assistant/Cargo.toml
 
 ### 2. Pairing, Sharing Streams & Group Weaves
 
-1. **Pair**: Scan the printed **QR Invite** in Desktop or Android, or follow the printed **Root Address** (`"<ASSISTANT_ROOT>" follow`).
+1. **Pair**: Scan the printed **QR Invite** in Desktop or Android (also saved at `<data_dir>/qr_invite.txt`, kept active until scanned, and automatically rotated to a fresh single-use QR URI after each pairing), or follow the printed **Root Address** (`"<ASSISTANT_ROOT>" follow`).
 2. **Share Any Stream With the Assistant (Just Like a Human)**:
    - Create or push any stream/parcel onto your Stack (for example `"Family Contacts" parcel` or `"Notes" stream`), then tap the amber **`share-stream`** chip followed by **`send`** inside the assistant's DM weave.
    - The assistant unlocks and syncs the stream over P2P, grants it strictly to `scope:<weave_id>` in `persona_streams` (preventing any cross-peer leakage to other users paired with the same assistant), posts `📡 Subscribed to shared stream ...`, and automatically grounds future questions against that stream via `ask_graph`.
