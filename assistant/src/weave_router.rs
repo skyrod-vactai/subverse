@@ -360,32 +360,52 @@ impl WeaveRouter {
         // Initial sweep on startup
         self.reconcile_all_weaves(true).await;
 
-        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1500));
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
                 ev_res = event_rx.recv_async() => {
-                    let Ok(ev) = ev_res else {
+                    let Ok(first_ev) = ev_res else {
                         break;
                     };
-                    match ev {
-                        NodeEvent::QrIntroChanged if self.auto_accept_invites => {
-                            self.accept_pending_intros();
-                        }
-                        NodeEvent::WeaveUpdated { weave_id } => {
-                            if !weave_id.is_empty() && weave_id != "workspace" {
-                                let r = self.clone();
-                                tokio::spawn(async move {
-                                    r.process_weave(&weave_id, false).await;
-                                });
+                    // Coalesce any burst of pending events before querying `eval_kcats`
+                    let mut dirty_weaves: HashSet<String> = HashSet::new();
+                    let mut check_intros = false;
+                    let mut reconcile_all = false;
+                    for ev in std::iter::once(first_ev).chain(event_rx.try_iter()) {
+                        match ev {
+                            NodeEvent::QrIntroChanged => {
+                                check_intros = true;
+                                reconcile_all = true;
                             }
-                        }
-                        _ => {
-                            if self.auto_accept_invites {
-                                self.accept_pending_intros();
+                            NodeEvent::WeaveUpdated { weave_id } => {
+                                if !weave_id.is_empty()
+                                    && weave_id != "workspace"
+                                    && !weave_id.starts_with("weave_")
+                                {
+                                    dirty_weaves.insert(weave_id);
+                                }
                             }
-                            self.reconcile_all_weaves(false).await;
+                            NodeEvent::Notify { .. } => {
+                                check_intros = true;
+                            }
+                            // Never react to `StackChanged`, `PeersChanged`, `NetworkChanged`, etc.
+                            _ => {}
+                        }
+                    }
+
+                    if check_intros && self.auto_accept_invites {
+                        self.accept_pending_intros();
+                    }
+                    if reconcile_all {
+                        self.reconcile_all_weaves(false).await;
+                    } else {
+                        for weave_id in dirty_weaves {
+                            let r = self.clone();
+                            tokio::spawn(async move {
+                                r.process_weave(&weave_id, false).await;
+                            });
                         }
                     }
                 }

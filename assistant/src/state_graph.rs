@@ -32,8 +32,37 @@ use tokio::task::JoinSet;
 
 pub const DEFAULT_MAX_DEPTH: u32 = 2;
 pub const DEFAULT_MAX_ITERATIONS: u32 = 12;
-/// Approximate character threshold above which `state_asst_fold` compacts verbose tool scrapes.
-const CONTEXT_FOLD_CHAR_THRESHOLD: usize = 36_000;
+/// Approximate character threshold above which `state_asst_fold` compacts verbose tool scrapes
+/// so multi-page research fits comfortably inside 8,192-token LocalAI slots.
+const CONTEXT_FOLD_CHAR_THRESHOLD: usize = 14_000;
+
+fn is_context_overflow_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("exceeds the available context size")
+        || lower.contains("maximum context length")
+        || lower.contains("context_length_exceeded")
+        || (lower.contains("context") && lower.contains("tokens") && lower.contains("exceed"))
+}
+
+/// Deterministically trims the largest `tool` outputs (and oversized history entries) in place
+/// so an 8k-context LocalAI model can recover from context-window overflow without failing the turn.
+fn compact_messages_for_context_overflow(messages: &mut [ChatMessage], cap_per_tool: usize) -> bool {
+    let mut changed = false;
+    for msg in messages.iter_mut() {
+        if msg.role != "tool" {
+            continue;
+        }
+        let text = msg.text_content();
+        if text.chars().count() > cap_per_tool {
+            let kept: String = text.chars().take(cap_per_tool).collect();
+            msg.content = Some(Value::String(format!(
+                "{kept}\n\n…[truncated to fit LocalAI context window]"
+            )));
+            changed = true;
+        }
+    }
+    changed
+}
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -908,10 +937,6 @@ impl StateGraphEngine {
                     sys_prompt.push_str(g_ctx);
                 }
 
-                let mut req_messages = Vec::with_capacity(run.messages.len() + 1);
-                req_messages.push(ChatMessage::system(sys_prompt));
-                req_messages.extend(run.messages.iter().cloned());
-
                 let (model, effort) = self.localai.resolve_tier(
                     state.model_tier.as_deref(),
                     settings.model.as_deref(),
@@ -919,18 +944,71 @@ impl StateGraphEngine {
                 );
                 let tool_specs = self.tools.specs_for_depth(run.depth, run.max_depth);
 
-                let completion = self
+                let build_req_msgs = |sys: &str, msgs: &[ChatMessage]| {
+                    let mut out = Vec::with_capacity(msgs.len() + 1);
+                    out.push(ChatMessage::system(sys.to_string()));
+                    out.extend(msgs.iter().cloned());
+                    out
+                };
+
+                let first_try = self
                     .localai
                     .complete(CompletionRequest {
-                        model: Some(model),
-                        messages: req_messages,
-                        tools: tool_specs,
+                        model: Some(model.clone()),
+                        messages: build_req_msgs(&sys_prompt, &run.messages),
+                        tools: tool_specs.clone(),
                         temperature: 0.1,
                         max_tokens: None,
-                        reasoning_effort: effort,
+                        reasoning_effort: effort.clone(),
                     })
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    .await;
+
+                let completion = match first_try {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let err_s = e.to_string();
+                        if is_context_overflow_error(&err_s)
+                            && compact_messages_for_context_overflow(&mut run.messages, 1_800)
+                        {
+                            match self
+                                .localai
+                                .complete(CompletionRequest {
+                                    model: Some(model.clone()),
+                                    messages: build_req_msgs(&sys_prompt, &run.messages),
+                                    tools: tool_specs.clone(),
+                                    temperature: 0.1,
+                                    max_tokens: None,
+                                    reasoning_effort: effort.clone(),
+                                })
+                                .await
+                            {
+                                Ok(c) => c,
+                                Err(e2) => {
+                                    let err_s2 = e2.to_string();
+                                    if is_context_overflow_error(&err_s2)
+                                        && compact_messages_for_context_overflow(&mut run.messages, 800)
+                                    {
+                                        self.localai
+                                            .complete(CompletionRequest {
+                                                model: Some(model),
+                                                messages: build_req_msgs(&sys_prompt, &run.messages),
+                                                tools: tool_specs,
+                                                temperature: 0.1,
+                                                max_tokens: None,
+                                                reasoning_effort: effort,
+                                            })
+                                            .await
+                                            .map_err(|e3| e3.to_string())?
+                                    } else {
+                                        return Err(err_s2);
+                                    }
+                                }
+                            }
+                        } else {
+                            return Err(err_s);
+                        }
+                    }
+                };
 
                 run.iteration += 1;
 
@@ -1123,35 +1201,42 @@ impl StateGraphEngine {
             }
 
             "context_fold" => {
-                // Compacts older verbose tool outputs (>3,000 chars) via fast `small` model while keeping citations verbatim
+                // Compacts verbose tool outputs (>2,400 chars) via fast `small` model while keeping citations verbatim
                 let (small_model, _) = self.localai.resolve_tier(
                     Some("small"),
                     settings.model.as_deref(),
                     Some(&settings.effort),
                 );
-                let msg_len = run.messages.len();
-                // Keep latest 4 messages untouched; fold older massive tool outputs
-                for idx in 0..msg_len.saturating_sub(4) {
+                let total_chars: usize = run.messages.iter().map(|m| m.text_content().len()).sum();
+                // If total prompt already exceeds CONTEXT_FOLD_CHAR_THRESHOLD (e.g. 4 parallel scrapes),
+                // fold current-batch large scrapes too so we stay within 8,192-token LocalAI windows.
+                let fold_end = if total_chars > CONTEXT_FOLD_CHAR_THRESHOLD {
+                    run.messages.len()
+                } else {
+                    run.messages.len().saturating_sub(4)
+                };
+                for idx in 0..fold_end {
                     if run.messages[idx].role != "tool" {
                         continue;
                     }
                     let text = run.messages[idx].text_content();
-                    if text.len() <= 3_500 {
+                    if text.len() <= 2_400 {
                         continue;
                     }
+                    let clipped: String = text.chars().take(10_000).collect();
                     if let Ok(folded) = self
                         .localai
                         .complete(CompletionRequest {
                             model: Some(small_model.clone()),
                             messages: vec![
                                 ChatMessage::system(
-                                    "Extract all concrete facts, numbers, entity names, and exact source URLs from this tool output into compact bullet points. Preserve every URL verbatim.",
+                                    "Extract all concrete facts, dates, numbers, entity names, and exact source URLs from this tool output into compact bullet points. Preserve every URL verbatim.",
                                 ),
-                                ChatMessage::user(text),
+                                ChatMessage::user(clipped),
                             ],
                             tools: Vec::new(),
                             temperature: 0.0,
-                            max_tokens: Some(900),
+                            max_tokens: Some(600),
                             reasoning_effort: Some("none".to_string()),
                         })
                         .await
@@ -1159,8 +1244,14 @@ impl StateGraphEngine {
                         if !folded.content.is_empty() {
                             run.messages[idx].content =
                                 Some(Value::String(format!("[Folded Notes]\n{}", folded.content)));
+                            continue;
                         }
                     }
+                    // Fallback deterministic truncation if the folding call itself exceeded context
+                    let kept: String = text.chars().take(2_000).collect();
+                    run.messages[idx].content = Some(Value::String(format!(
+                        "{kept}\n\n…[condensed to fit context window]"
+                    )));
                 }
                 Ok(StepDirective::Transition(
                     "always".to_string(),
@@ -1331,18 +1422,40 @@ impl StateGraphEngine {
             settings.model.as_deref(),
             Some(&settings.effort),
         );
-        let out = self
+        let out = match self
             .localai
             .complete(CompletionRequest {
-                model: Some(model),
-                messages: msgs,
+                model: Some(model.clone()),
+                messages: msgs.clone(),
                 tools: Vec::new(),
                 temperature: 0.1,
                 max_tokens: None,
-                reasoning_effort: effort,
+                reasoning_effort: effort.clone(),
             })
             .await
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let err_s = e.to_string();
+                if is_context_overflow_error(&err_s)
+                    && compact_messages_for_context_overflow(&mut msgs, 1_500)
+                {
+                    self.localai
+                        .complete(CompletionRequest {
+                            model: Some(model),
+                            messages: msgs,
+                            tools: Vec::new(),
+                            temperature: 0.1,
+                            max_tokens: None,
+                            reasoning_effort: effort,
+                        })
+                        .await
+                        .map_err(|e2| e2.to_string())?
+                } else {
+                    return Err(err_s);
+                }
+            }
+        };
         Ok(out.content)
     }
 
@@ -2133,6 +2246,22 @@ mod tests {
                 gc_report.total_nodes_expired
             );
         }
+    }
+
+    #[test]
+    fn detects_and_compacts_localai_8192_context_overflow() {
+        let err = r#"LocalAI returned HTTP 400 from http://192.168.11.22:8080/v1/chat/completions: {"error":{"code":400,"message":"code=400, message=rpc error: code = Internal desc = request (10025 tokens) exceeds the available context size (8192 tokens), try increasing it","type":""}}"#;
+        assert!(super::is_context_overflow_error(err));
+
+        let mut msgs = vec![
+            ChatMessage::user("What is in the news today?"),
+            ChatMessage::tool_result("c1", "scrape_webpage", "A".repeat(6_000)),
+            ChatMessage::tool_result("c2", "scrape_webpage", "B".repeat(6_000)),
+        ];
+        assert!(super::compact_messages_for_context_overflow(&mut msgs, 1_800));
+        assert_eq!(msgs[0].text_content(), "What is in the news today?");
+        assert!(msgs[1].text_content().len() < 1_900);
+        assert!(msgs[2].text_content().len() < 1_900);
     }
 }
 

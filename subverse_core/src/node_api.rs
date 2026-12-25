@@ -3387,6 +3387,10 @@ impl SubverseNode {
                     action_label: "Eval".to_string(),
                     kcats_source: trimmed.to_string(),
                 });
+                if guard.history.len() > 256 {
+                    let excess = guard.history.len() - 256;
+                    guard.history.drain(..excess);
+                }
 
                 let cat_defaults_snap = guard.category_defaults.clone();
                 let mut status_changed_weaves = Vec::new();

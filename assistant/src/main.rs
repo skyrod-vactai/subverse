@@ -204,7 +204,14 @@ impl PlatformHost for AssistantPlatformHost {
     }
 
     fn on_event(&self, event: NodeEvent) {
-        let _ = self.event_tx.send(event);
+        // Ignore `StackChanged` (emitted on every `eval_kcats` call!) and mesh/power telemetry
+        // events so driver evaluations never trigger self-amplifying router wakeups.
+        if matches!(
+            event,
+            NodeEvent::WeaveUpdated { .. } | NodeEvent::QrIntroChanged | NodeEvent::Notify { .. }
+        ) {
+            let _ = self.event_tx.send(event);
+        }
     }
 }
 
