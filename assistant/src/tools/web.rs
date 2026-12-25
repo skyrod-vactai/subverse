@@ -17,6 +17,7 @@ const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KH
 
 #[derive(Debug, Clone)]
 pub struct WebResearchConfig {
+    pub brave_api_key: Option<String>,
     pub tavily_api_key: Option<String>,
     pub searxng_url: Option<String>,
     pub timeout: Duration,
@@ -28,6 +29,10 @@ pub struct WebResearchConfig {
 impl Default for WebResearchConfig {
     fn default() -> Self {
         Self {
+            brave_api_key: std::env::var("BRAVE_API_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             tavily_api_key: std::env::var("TAVILY_API_KEY")
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -78,7 +83,18 @@ impl WebClient {
         }
         let limit = max_results.clamp(1, 12);
 
-        // 1. Tavily Search API if configured
+        // 1. Brave Search API if configured (matches legacy mybot server config)
+        if let Some(ref key) = self.cfg.brave_api_key {
+            match self.search_brave(key, clean_q, limit).await {
+                Ok(hits) if !hits.is_empty() => return Ok(hits),
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("Brave search warning (falling back): {e}");
+                }
+            }
+        }
+
+        // 2. Tavily Search API if configured
         if let Some(ref key) = self.cfg.tavily_api_key {
             match self.search_tavily(key, clean_q, limit).await {
                 Ok(hits) if !hits.is_empty() => return Ok(hits),
@@ -102,6 +118,65 @@ impl WebClient {
 
         // 3. Keyless DuckDuckGo HTML fallback
         self.search_duckduckgo_html(clean_q, limit).await
+    }
+
+    async fn search_brave(
+        &self,
+        api_key: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, String> {
+        let count_s = limit.clamp(1, 20).to_string();
+        let resp = self
+            .http
+            .get("https://api.search.brave.com/res/v1/web/search")
+            .header("Accept", "application/json")
+            .header("X-Subscription-Token", api_key)
+            .query(&[
+                ("q", query),
+                ("count", count_s.as_str()),
+                ("text_decorations", "false"),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("Brave Search HTTP error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Brave Search HTTP {}", resp.status()));
+        }
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Brave Search JSON parse error: {e}"))?;
+        let mut hits = Vec::new();
+        if let Some(arr) = val
+            .get("web")
+            .and_then(|w| w.get("results"))
+            .and_then(Value::as_array)
+        {
+            for r in arr.iter().take(limit) {
+                let Some(url) = r.get("url").and_then(Value::as_str) else {
+                    continue;
+                };
+                let title = r
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or(url)
+                    .trim()
+                    .to_string();
+                let snippet = r
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                hits.push(SearchHit {
+                    title,
+                    url: url.to_string(),
+                    snippet,
+                });
+            }
+        }
+        Ok(hits)
     }
 
     async fn search_tavily(

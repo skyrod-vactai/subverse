@@ -999,6 +999,7 @@ cargo build --release --manifest-path assistant/Cargo.toml
 | `--model <ID>` | `LOCALAI_MODEL` | Primary LocalAI model for `large` reasoning/synthesis states (default `"qwen3.8-27b"`) |
 | `--small-model <ID>` | `LOCALAI_SMALL_MODEL` | Optional fast model for `small` classification/schema-discovery/folding states (defaults to `--model` with `reasoning_effort="none"`) |
 | `--effort <LEVEL>` | `LOCALAI_EFFORT` | Default `reasoning_effort` (`none`, `low`, `medium`, `high`; default `low`) |
+| `--brave-api-key <KEY>` | `BRAVE_API_KEY` | Optional Brave Search API subscription token (preferred when set) |
 | `--tavily-api-key <KEY>` | `TAVILY_API_KEY` | Optional Tavily `/search` + `/extract` API key (falls back to `--searxng-url` and keyless DuckDuckGo + local Rust HTML-to-Markdown scraper) |
 | `--searxng-url <URL>` | `SEARXNG_URL` | Optional self-hosted SearXNG base URL |
 | `--follow-publisher <ROOT>` | — | Public dataset publisher Root Address to follow globally across weave scopes (repeatable, e.g. English Wikipedia `moZZPse466PNNvWj8QJ65VZZj9kKcNCMH3otS-09zgs`) |

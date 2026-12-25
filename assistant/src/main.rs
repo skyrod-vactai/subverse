@@ -70,6 +70,10 @@ struct Cli {
     #[arg(long, env = "LOCALAI_EFFORT", default_value = "low")]
     effort: String,
 
+    /// Optional Brave Search API key (matches mybot's Brave Search subscription)
+    #[arg(long, env = "BRAVE_API_KEY")]
+    brave_api_key: Option<String>,
+
     /// Optional Tavily API key for web search and extraction
     #[arg(long, env = "TAVILY_API_KEY")]
     tavily_api_key: Option<String>,
@@ -395,6 +399,7 @@ fn main() {
         .expect("initialize LocalAiClient");
 
         let web_client = WebClient::new(WebResearchConfig {
+            brave_api_key: cli.brave_api_key.clone(),
             tavily_api_key: cli.tavily_api_key.clone(),
             searxng_url: cli.searxng_url.clone(),
             ..WebResearchConfig::default()
