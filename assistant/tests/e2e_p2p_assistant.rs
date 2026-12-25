@@ -88,6 +88,28 @@ impl PlatformHost for TestNodeHost {
         false
     }
 
+    fn os_permission_status(
+        &self,
+        _domain: subverse_core::OsDataDomain,
+    ) -> subverse_core::OsPermissionStatus {
+        subverse_core::OsPermissionStatus::Unsupported
+    }
+
+    fn ensure_os_domain_started(&self, _domain: subverse_core::OsDataDomain) -> bool {
+        false
+    }
+
+    fn present_native_add_contact(&self, _contact: subverse_core::NativeContactRecord) -> bool {
+        false
+    }
+
+    fn present_native_add_calendar_event(
+        &self,
+        _event: subverse_core::NativeCalendarEventRecord,
+    ) -> bool {
+        false
+    }
+
     fn on_event(&self, event: NodeEvent) {
         if let Some(ref tx) = self.event_tx {
             let _ = tx.send(event);

@@ -9498,6 +9498,8 @@ public enum UiKind {
     
     case text(value: String, monospace: Bool
     )
+    case markdown(blocks: [MdBlock], rawMarkdown: String
+    )
     case number(value: String
     )
     case bool(value: Bool
@@ -9558,70 +9560,73 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
         case 1: return .text(value: try FfiConverterString.read(from: &buf), monospace: try FfiConverterBool.read(from: &buf)
         )
         
-        case 2: return .number(value: try FfiConverterString.read(from: &buf)
+        case 2: return .markdown(blocks: try FfiConverterSequenceTypeMdBlock.read(from: &buf), rawMarkdown: try FfiConverterString.read(from: &buf)
         )
         
-        case 3: return .bool(value: try FfiConverterBool.read(from: &buf)
+        case 3: return .number(value: try FfiConverterString.read(from: &buf)
         )
         
-        case 4: return .money(amountDisplay: try FfiConverterString.read(from: &buf), currency: try FfiConverterString.read(from: &buf), sats: try FfiConverterOptionUInt64.read(from: &buf)
+        case 4: return .bool(value: try FfiConverterBool.read(from: &buf)
         )
         
-        case 5: return .timestamp(epochMs: try FfiConverterInt64.read(from: &buf), display: try FfiConverterString.read(from: &buf)
+        case 5: return .money(amountDisplay: try FfiConverterString.read(from: &buf), currency: try FfiConverterString.read(from: &buf), sats: try FfiConverterOptionUInt64.read(from: &buf)
         )
         
-        case 6: return .image(streamId: try FfiConverterString.read(from: &buf), alt: try FfiConverterString.read(from: &buf), sizeBytes: try FfiConverterOptionUInt64.read(from: &buf), author: try FfiConverterOptionString.read(from: &buf), reshareAllowed: try FfiConverterBool.read(from: &buf), previewBytes: try FfiConverterOptionData.read(from: &buf)
+        case 6: return .timestamp(epochMs: try FfiConverterInt64.read(from: &buf), display: try FfiConverterString.read(from: &buf)
         )
         
-        case 7: return .audio(audioId: try FfiConverterString.read(from: &buf), streamId: try FfiConverterString.read(from: &buf), title: try FfiConverterString.read(from: &buf), durationMs: try FfiConverterUInt64.read(from: &buf), waveform: try FfiConverterData.read(from: &buf), sizeBytes: try FfiConverterOptionUInt64.read(from: &buf), author: try FfiConverterOptionString.read(from: &buf), reshareAllowed: try FfiConverterBool.read(from: &buf), blobReady: try FfiConverterBool.read(from: &buf)
+        case 7: return .image(streamId: try FfiConverterString.read(from: &buf), alt: try FfiConverterString.read(from: &buf), sizeBytes: try FfiConverterOptionUInt64.read(from: &buf), author: try FfiConverterOptionString.read(from: &buf), reshareAllowed: try FfiConverterBool.read(from: &buf), previewBytes: try FfiConverterOptionData.read(from: &buf)
         )
         
-        case 8: return .video(streamId: try FfiConverterString.read(from: &buf), title: try FfiConverterString.read(from: &buf), durationSecs: try FfiConverterOptionUInt32.read(from: &buf)
+        case 8: return .audio(audioId: try FfiConverterString.read(from: &buf), streamId: try FfiConverterString.read(from: &buf), title: try FfiConverterString.read(from: &buf), durationMs: try FfiConverterUInt64.read(from: &buf), waveform: try FfiConverterData.read(from: &buf), sizeBytes: try FfiConverterOptionUInt64.read(from: &buf), author: try FfiConverterOptionString.read(from: &buf), reshareAllowed: try FfiConverterBool.read(from: &buf), blobReady: try FfiConverterBool.read(from: &buf)
         )
         
-        case 9: return .fileAttachment(fileId: try FfiConverterString.read(from: &buf), filename: try FfiConverterString.read(from: &buf), mimeType: try FfiConverterString.read(from: &buf), extension: try FfiConverterString.read(from: &buf), byteSize: try FfiConverterUInt64.read(from: &buf), sha256Short: try FfiConverterString.read(from: &buf), author: try FfiConverterOptionString.read(from: &buf), reshareAllowed: try FfiConverterBool.read(from: &buf), blobReady: try FfiConverterBool.read(from: &buf), hasKey: try FfiConverterBool.read(from: &buf), openBlocked: try FfiConverterBool.read(from: &buf)
+        case 9: return .video(streamId: try FfiConverterString.read(from: &buf), title: try FfiConverterString.read(from: &buf), durationSecs: try FfiConverterOptionUInt32.read(from: &buf)
         )
         
-        case 10: return .location(lat: try FfiConverterOptionDouble.read(from: &buf), lon: try FfiConverterOptionDouble.read(from: &buf), address: try FfiConverterString.read(from: &buf)
+        case 10: return .fileAttachment(fileId: try FfiConverterString.read(from: &buf), filename: try FfiConverterString.read(from: &buf), mimeType: try FfiConverterString.read(from: &buf), extension: try FfiConverterString.read(from: &buf), byteSize: try FfiConverterUInt64.read(from: &buf), sha256Short: try FfiConverterString.read(from: &buf), author: try FfiConverterOptionString.read(from: &buf), reshareAllowed: try FfiConverterBool.read(from: &buf), blobReady: try FfiConverterBool.read(from: &buf), hasKey: try FfiConverterBool.read(from: &buf), openBlocked: try FfiConverterBool.read(from: &buf)
         )
         
-        case 11: return .document(docId: try FfiConverterString.read(from: &buf), streamId: try FfiConverterOptionString.read(from: &buf), title: try FfiConverterString.read(from: &buf), summary: try FfiConverterString.read(from: &buf), authorId: try FfiConverterString.read(from: &buf), authorName: try FfiConverterString.read(from: &buf), publishedAtMs: try FfiConverterOptionInt64.read(from: &buf), publishedAtDisplay: try FfiConverterString.read(from: &buf), readingTimeMins: try FfiConverterUInt32.read(from: &buf), heroMediaNode: try FfiConverterOptionUInt32.read(from: &buf), blocks: try FfiConverterSequenceTypeMdBlock.read(from: &buf), anchors: try FfiConverterSequenceTypeMdAnchor.read(from: &buf), rawMarkdown: try FfiConverterString.read(from: &buf), bodyLoaded: try FfiConverterBool.read(from: &buf)
+        case 11: return .location(lat: try FfiConverterOptionDouble.read(from: &buf), lon: try FfiConverterOptionDouble.read(from: &buf), address: try FfiConverterString.read(from: &buf)
         )
         
-        case 12: return .invoice(invoiceId: try FfiConverterString.read(from: &buf), bolt11: try FfiConverterString.read(from: &buf), fiatDisplay: try FfiConverterString.read(from: &buf), sats: try FfiConverterUInt64.read(from: &buf), memo: try FfiConverterString.read(from: &buf), shippingAddress: try FfiConverterOptionString.read(from: &buf), paid: try FfiConverterBool.read(from: &buf)
+        case 12: return .document(docId: try FfiConverterString.read(from: &buf), streamId: try FfiConverterOptionString.read(from: &buf), title: try FfiConverterString.read(from: &buf), summary: try FfiConverterString.read(from: &buf), authorId: try FfiConverterString.read(from: &buf), authorName: try FfiConverterString.read(from: &buf), publishedAtMs: try FfiConverterOptionInt64.read(from: &buf), publishedAtDisplay: try FfiConverterString.read(from: &buf), readingTimeMins: try FfiConverterUInt32.read(from: &buf), heroMediaNode: try FfiConverterOptionUInt32.read(from: &buf), blocks: try FfiConverterSequenceTypeMdBlock.read(from: &buf), anchors: try FfiConverterSequenceTypeMdAnchor.read(from: &buf), rawMarkdown: try FfiConverterString.read(from: &buf), bodyLoaded: try FfiConverterBool.read(from: &buf)
         )
         
-        case 13: return .introInvite(inviteId: try FfiConverterString.read(from: &buf), introducerAddress: try FfiConverterString.read(from: &buf), introducerName: try FfiConverterString.read(from: &buf), subjectAddress: try FfiConverterString.read(from: &buf), subjectDisplayName: try FfiConverterString.read(from: &buf), note: try FfiConverterOptionString.read(from: &buf), isOwn: try FfiConverterBool.read(from: &buf), subjectWeaveId: try FfiConverterOptionString.read(from: &buf), status: try FfiConverterString.read(from: &buf)
+        case 13: return .invoice(invoiceId: try FfiConverterString.read(from: &buf), bolt11: try FfiConverterString.read(from: &buf), fiatDisplay: try FfiConverterString.read(from: &buf), sats: try FfiConverterUInt64.read(from: &buf), memo: try FfiConverterString.read(from: &buf), shippingAddress: try FfiConverterOptionString.read(from: &buf), paid: try FfiConverterBool.read(from: &buf)
         )
         
-        case 14: return .streamView(streamId: try FfiConverterString.read(from: &buf), title: try FfiConverterString.read(from: &buf), totalBytes: try FfiConverterUInt64.read(from: &buf), substreams: try FfiConverterSequenceTypeSubstreamEntry.read(from: &buf), truncatedCount: try FfiConverterUInt32.read(from: &buf)
+        case 14: return .introInvite(inviteId: try FfiConverterString.read(from: &buf), introducerAddress: try FfiConverterString.read(from: &buf), introducerName: try FfiConverterString.read(from: &buf), subjectAddress: try FfiConverterString.read(from: &buf), subjectDisplayName: try FfiConverterString.read(from: &buf), note: try FfiConverterOptionString.read(from: &buf), isOwn: try FfiConverterBool.read(from: &buf), subjectWeaveId: try FfiConverterOptionString.read(from: &buf), status: try FfiConverterString.read(from: &buf)
         )
         
-        case 15: return .pipeView(label: try FfiConverterString.read(from: &buf), direction: try FfiConverterString.read(from: &buf), hint: try FfiConverterString.read(from: &buf)
+        case 15: return .streamView(streamId: try FfiConverterString.read(from: &buf), title: try FfiConverterString.read(from: &buf), totalBytes: try FfiConverterUInt64.read(from: &buf), substreams: try FfiConverterSequenceTypeSubstreamEntry.read(from: &buf), truncatedCount: try FfiConverterUInt32.read(from: &buf)
         )
         
-        case 16: return .program(code: try FfiConverterString.read(from: &buf)
+        case 16: return .pipeView(label: try FfiConverterString.read(from: &buf), direction: try FfiConverterString.read(from: &buf), hint: try FfiConverterString.read(from: &buf)
         )
         
-        case 17: return .message(authorId: try FfiConverterString.read(from: &buf), authorName: try FfiConverterString.read(from: &buf), isOwn: try FfiConverterBool.read(from: &buf), sentAtMs: try FfiConverterOptionInt64.read(from: &buf), sentAtDisplay: try FfiConverterString.read(from: &buf), contentNode: try FfiConverterUInt32.read(from: &buf)
+        case 17: return .program(code: try FfiConverterString.read(from: &buf)
         )
         
-        case 18: return .associationCard(typeLabel: try FfiConverterOptionString.read(from: &buf), title: try FfiConverterOptionString.read(from: &buf), metricNode: try FfiConverterOptionUInt32.read(from: &buf), mediaNode: try FfiConverterOptionUInt32.read(from: &buf), description: try FfiConverterOptionString.read(from: &buf), fields: try FfiConverterSequenceTypeUiField.read(from: &buf)
+        case 18: return .message(authorId: try FfiConverterString.read(from: &buf), authorName: try FfiConverterString.read(from: &buf), isOwn: try FfiConverterBool.read(from: &buf), sentAtMs: try FfiConverterOptionInt64.read(from: &buf), sentAtDisplay: try FfiConverterString.read(from: &buf), contentNode: try FfiConverterUInt32.read(from: &buf)
         )
         
-        case 19: return .collectionView(defaultMode: try FfiConverterTypeCollectionMode.read(from: &buf), supportsTable: try FfiConverterBool.read(from: &buf), tableColumns: try FfiConverterSequenceString.read(from: &buf), items: try FfiConverterSequenceUInt32.read(from: &buf), isSet: try FfiConverterBool.read(from: &buf), truncatedCount: try FfiConverterUInt32.read(from: &buf)
+        case 19: return .associationCard(typeLabel: try FfiConverterOptionString.read(from: &buf), title: try FfiConverterOptionString.read(from: &buf), metricNode: try FfiConverterOptionUInt32.read(from: &buf), mediaNode: try FfiConverterOptionUInt32.read(from: &buf), description: try FfiConverterOptionString.read(from: &buf), fields: try FfiConverterSequenceTypeUiField.read(from: &buf)
         )
         
-        case 20: return .drilldownRef(typeName: try FfiConverterString.read(from: &buf), typeHue: try FfiConverterUInt16.read(from: &buf), summary: try FfiConverterString.read(from: &buf), drillKcats: try FfiConverterOptionString.read(from: &buf)
+        case 20: return .collectionView(defaultMode: try FfiConverterTypeCollectionMode.read(from: &buf), supportsTable: try FfiConverterBool.read(from: &buf), tableColumns: try FfiConverterSequenceString.read(from: &buf), items: try FfiConverterSequenceUInt32.read(from: &buf), isSet: try FfiConverterBool.read(from: &buf), truncatedCount: try FfiConverterUInt32.read(from: &buf)
         )
         
-        case 21: return .keyValueCard(typeLabel: try FfiConverterString.read(from: &buf), typeHue: try FfiConverterUInt16.read(from: &buf), subtitle: try FfiConverterOptionString.read(from: &buf), isError: try FfiConverterBool.read(from: &buf), rows: try FfiConverterSequenceTypeUiKeyValueRow.read(from: &buf), truncatedCount: try FfiConverterUInt32.read(from: &buf)
+        case 21: return .drilldownRef(typeName: try FfiConverterString.read(from: &buf), typeHue: try FfiConverterUInt16.read(from: &buf), summary: try FfiConverterString.read(from: &buf), drillKcats: try FfiConverterOptionString.read(from: &buf)
         )
         
-        case 22: return .bytesView(byteLen: try FfiConverterUInt64.read(from: &buf), preview: try FfiConverterString.read(from: &buf)
+        case 22: return .keyValueCard(typeLabel: try FfiConverterString.read(from: &buf), typeHue: try FfiConverterUInt16.read(from: &buf), subtitle: try FfiConverterOptionString.read(from: &buf), isError: try FfiConverterBool.read(from: &buf), rows: try FfiConverterSequenceTypeUiKeyValueRow.read(from: &buf), truncatedCount: try FfiConverterUInt32.read(from: &buf)
         )
         
-        case 23: return .progressBar(label: try FfiConverterString.read(from: &buf), value: try FfiConverterDouble.read(from: &buf), detail: try FfiConverterString.read(from: &buf), tone: try FfiConverterString.read(from: &buf)
+        case 23: return .bytesView(byteLen: try FfiConverterUInt64.read(from: &buf), preview: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 24: return .progressBar(label: try FfiConverterString.read(from: &buf), value: try FfiConverterDouble.read(from: &buf), detail: try FfiConverterString.read(from: &buf), tone: try FfiConverterString.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -9638,31 +9643,37 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
             FfiConverterBool.write(monospace, into: &buf)
             
         
-        case let .number(value):
+        case let .markdown(blocks,rawMarkdown):
             writeInt(&buf, Int32(2))
+            FfiConverterSequenceTypeMdBlock.write(blocks, into: &buf)
+            FfiConverterString.write(rawMarkdown, into: &buf)
+            
+        
+        case let .number(value):
+            writeInt(&buf, Int32(3))
             FfiConverterString.write(value, into: &buf)
             
         
         case let .bool(value):
-            writeInt(&buf, Int32(3))
+            writeInt(&buf, Int32(4))
             FfiConverterBool.write(value, into: &buf)
             
         
         case let .money(amountDisplay,currency,sats):
-            writeInt(&buf, Int32(4))
+            writeInt(&buf, Int32(5))
             FfiConverterString.write(amountDisplay, into: &buf)
             FfiConverterString.write(currency, into: &buf)
             FfiConverterOptionUInt64.write(sats, into: &buf)
             
         
         case let .timestamp(epochMs,display):
-            writeInt(&buf, Int32(5))
+            writeInt(&buf, Int32(6))
             FfiConverterInt64.write(epochMs, into: &buf)
             FfiConverterString.write(display, into: &buf)
             
         
         case let .image(streamId,alt,sizeBytes,author,reshareAllowed,previewBytes):
-            writeInt(&buf, Int32(6))
+            writeInt(&buf, Int32(7))
             FfiConverterString.write(streamId, into: &buf)
             FfiConverterString.write(alt, into: &buf)
             FfiConverterOptionUInt64.write(sizeBytes, into: &buf)
@@ -9672,7 +9683,7 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
             
         
         case let .audio(audioId,streamId,title,durationMs,waveform,sizeBytes,author,reshareAllowed,blobReady):
-            writeInt(&buf, Int32(7))
+            writeInt(&buf, Int32(8))
             FfiConverterString.write(audioId, into: &buf)
             FfiConverterString.write(streamId, into: &buf)
             FfiConverterString.write(title, into: &buf)
@@ -9685,14 +9696,14 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
             
         
         case let .video(streamId,title,durationSecs):
-            writeInt(&buf, Int32(8))
+            writeInt(&buf, Int32(9))
             FfiConverterString.write(streamId, into: &buf)
             FfiConverterString.write(title, into: &buf)
             FfiConverterOptionUInt32.write(durationSecs, into: &buf)
             
         
         case let .fileAttachment(fileId,filename,mimeType,`extension`,byteSize,sha256Short,author,reshareAllowed,blobReady,hasKey,openBlocked):
-            writeInt(&buf, Int32(9))
+            writeInt(&buf, Int32(10))
             FfiConverterString.write(fileId, into: &buf)
             FfiConverterString.write(filename, into: &buf)
             FfiConverterString.write(mimeType, into: &buf)
@@ -9707,14 +9718,14 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
             
         
         case let .location(lat,lon,address):
-            writeInt(&buf, Int32(10))
+            writeInt(&buf, Int32(11))
             FfiConverterOptionDouble.write(lat, into: &buf)
             FfiConverterOptionDouble.write(lon, into: &buf)
             FfiConverterString.write(address, into: &buf)
             
         
         case let .document(docId,streamId,title,summary,authorId,authorName,publishedAtMs,publishedAtDisplay,readingTimeMins,heroMediaNode,blocks,anchors,rawMarkdown,bodyLoaded):
-            writeInt(&buf, Int32(11))
+            writeInt(&buf, Int32(12))
             FfiConverterString.write(docId, into: &buf)
             FfiConverterOptionString.write(streamId, into: &buf)
             FfiConverterString.write(title, into: &buf)
@@ -9732,7 +9743,7 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
             
         
         case let .invoice(invoiceId,bolt11,fiatDisplay,sats,memo,shippingAddress,paid):
-            writeInt(&buf, Int32(12))
+            writeInt(&buf, Int32(13))
             FfiConverterString.write(invoiceId, into: &buf)
             FfiConverterString.write(bolt11, into: &buf)
             FfiConverterString.write(fiatDisplay, into: &buf)
@@ -9743,7 +9754,7 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
             
         
         case let .introInvite(inviteId,introducerAddress,introducerName,subjectAddress,subjectDisplayName,note,isOwn,subjectWeaveId,status):
-            writeInt(&buf, Int32(13))
+            writeInt(&buf, Int32(14))
             FfiConverterString.write(inviteId, into: &buf)
             FfiConverterString.write(introducerAddress, into: &buf)
             FfiConverterString.write(introducerName, into: &buf)
@@ -9756,7 +9767,7 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
             
         
         case let .streamView(streamId,title,totalBytes,substreams,truncatedCount):
-            writeInt(&buf, Int32(14))
+            writeInt(&buf, Int32(15))
             FfiConverterString.write(streamId, into: &buf)
             FfiConverterString.write(title, into: &buf)
             FfiConverterUInt64.write(totalBytes, into: &buf)
@@ -9765,19 +9776,19 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
             
         
         case let .pipeView(label,direction,hint):
-            writeInt(&buf, Int32(15))
+            writeInt(&buf, Int32(16))
             FfiConverterString.write(label, into: &buf)
             FfiConverterString.write(direction, into: &buf)
             FfiConverterString.write(hint, into: &buf)
             
         
         case let .program(code):
-            writeInt(&buf, Int32(16))
+            writeInt(&buf, Int32(17))
             FfiConverterString.write(code, into: &buf)
             
         
         case let .message(authorId,authorName,isOwn,sentAtMs,sentAtDisplay,contentNode):
-            writeInt(&buf, Int32(17))
+            writeInt(&buf, Int32(18))
             FfiConverterString.write(authorId, into: &buf)
             FfiConverterString.write(authorName, into: &buf)
             FfiConverterBool.write(isOwn, into: &buf)
@@ -9787,7 +9798,7 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
             
         
         case let .associationCard(typeLabel,title,metricNode,mediaNode,description,fields):
-            writeInt(&buf, Int32(18))
+            writeInt(&buf, Int32(19))
             FfiConverterOptionString.write(typeLabel, into: &buf)
             FfiConverterOptionString.write(title, into: &buf)
             FfiConverterOptionUInt32.write(metricNode, into: &buf)
@@ -9797,7 +9808,7 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
             
         
         case let .collectionView(defaultMode,supportsTable,tableColumns,items,isSet,truncatedCount):
-            writeInt(&buf, Int32(19))
+            writeInt(&buf, Int32(20))
             FfiConverterTypeCollectionMode.write(defaultMode, into: &buf)
             FfiConverterBool.write(supportsTable, into: &buf)
             FfiConverterSequenceString.write(tableColumns, into: &buf)
@@ -9807,7 +9818,7 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
             
         
         case let .drilldownRef(typeName,typeHue,summary,drillKcats):
-            writeInt(&buf, Int32(20))
+            writeInt(&buf, Int32(21))
             FfiConverterString.write(typeName, into: &buf)
             FfiConverterUInt16.write(typeHue, into: &buf)
             FfiConverterString.write(summary, into: &buf)
@@ -9815,7 +9826,7 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
             
         
         case let .keyValueCard(typeLabel,typeHue,subtitle,isError,rows,truncatedCount):
-            writeInt(&buf, Int32(21))
+            writeInt(&buf, Int32(22))
             FfiConverterString.write(typeLabel, into: &buf)
             FfiConverterUInt16.write(typeHue, into: &buf)
             FfiConverterOptionString.write(subtitle, into: &buf)
@@ -9825,13 +9836,13 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
             
         
         case let .bytesView(byteLen,preview):
-            writeInt(&buf, Int32(22))
+            writeInt(&buf, Int32(23))
             FfiConverterUInt64.write(byteLen, into: &buf)
             FfiConverterString.write(preview, into: &buf)
             
         
         case let .progressBar(label,value,detail,tone):
-            writeInt(&buf, Int32(23))
+            writeInt(&buf, Int32(24))
             FfiConverterString.write(label, into: &buf)
             FfiConverterDouble.write(value, into: &buf)
             FfiConverterString.write(detail, into: &buf)
