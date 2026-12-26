@@ -499,6 +499,16 @@ fun insertPairedDelimiter(current: TextFieldValue, open: String, close: String):
 }
 
 /**
+ * Returns whether the composer dock is operating in kcats REPL mode (and should therefore display
+ * kcats word hints and completions) rather than plain message mode.
+ */
+fun shouldShowKcatsWordHints(
+    isWorkspace: Boolean,
+    hasLocalInput: Boolean,
+    isKcatsMode: Boolean
+): Boolean = isWorkspace || !hasLocalInput || isKcatsMode
+
+/**
  * Replaces the trailing partial kcats token before cursor with [replacementWord].
  */
 fun applyTokenCompletion(current: TextFieldValue, replacementWord: String): TextFieldValue {
@@ -2227,7 +2237,11 @@ fun StackWorkbenchDock(
     val peerAccent = if (dark) Color(0xFFF59E0B) else Color(0xFFB45309)
     val onPeerAccent = if (dark) Color(0xFF1C1305) else Color.White
     val canUseInputDock = !isWorkspace && hasLocalInput
-    val effectiveKcats = !canUseInputDock || isKcatsMode
+    val effectiveKcats = shouldShowKcatsWordHints(
+        isWorkspace = isWorkspace,
+        hasLocalInput = hasLocalInput,
+        isKcatsMode = isKcatsMode
+    )
 
     var editMode by remember { mutableStateOf(false) }
     var movingIdx by remember(pills.size, editMode) { mutableStateOf<Int?>(null) }
@@ -2366,7 +2380,7 @@ fun StackWorkbenchDock(
             }
 
             // [spec]-Matched Suggested Words Row
-            if (suggestedWords.isNotEmpty()) {
+            if (effectiveKcats && suggestedWords.isNotEmpty()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

@@ -173,6 +173,7 @@ import org.skyrod.subverse.ui.WorkspaceHelpDialog
 import org.skyrod.subverse.ui.isEmptyListPill
 import org.skyrod.subverse.ui.rememberDecodedBitmap
 import org.skyrod.subverse.ui.scanKcatsDraftPrefix
+import org.skyrod.subverse.ui.shouldShowKcatsWordHints
 import org.skyrod.subverse.ui.stackPillDisplaySummary
 
 class MainActivity : ComponentActivity() {
@@ -589,7 +590,11 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             val wid = activeWeaveId
             val isWs = wid == "workspace"
             val hasLocalIn = weaveList.find { it.weaveId == wid }?.hasLocalInput == true
-            val effectiveKcats = isWs || !hasLocalIn || isKcatsMode
+            val effectiveKcats = shouldShowKcatsWordHints(
+                isWorkspace = isWs,
+                hasLocalInput = hasLocalIn,
+                isKcatsMode = isKcatsMode
+            )
             val items = if (wid != null) node.weaveItems(wid) else emptyList()
             val scopeView = if (wid != null && !isWs) node.weaveScopeView(wid) else null
             val pills = node.stackStrip()
@@ -699,7 +704,11 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         val wid = activeWeaveId
         val isWs = wid == "workspace"
         val hasLocalIn = weaves.find { it.weaveId == wid }?.hasLocalInput == true
-        val effectiveKcats = isWs || !hasLocalIn || isKcatsMode
+        val effectiveKcats = shouldShowKcatsWordHints(
+            isWorkspace = isWs,
+            hasLocalInput = hasLocalIn,
+            isKcatsMode = isKcatsMode
+        )
         if (wid != null && effectiveKcats) {
             val draftBefore = composerText.substring(0, composerCursor.coerceIn(0, composerText.length))
             val (res, comps) = withContext(Dispatchers.IO) {
@@ -1891,13 +1900,18 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 },
                 bottomBar = {
                     if (!isWorkspace) {
+                        val showKcatsHints = shouldShowKcatsWordHints(
+                            isWorkspace = false,
+                            hasLocalInput = hasLocalInput,
+                            isKcatsMode = isKcatsMode
+                        )
                         StackWorkbenchDock(
                             pills = stackPills,
                             selectedSlot = selectedSlot,
                             expanded = stackExpanded,
                             inspectedTree = inspectedTree,
-                            suggestedWords = suggestedWords,
-                            completions = if (!hasLocalInput || isKcatsMode) wordCompletions else emptyList(),
+                            suggestedWords = if (showKcatsHints) suggestedWords else emptyList(),
+                            completions = if (showKcatsHints) wordCompletions else emptyList(),
                             isWorkspace = false,
                             hasLocalInput = hasLocalInput,
                             isKcatsMode = isKcatsMode,

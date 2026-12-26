@@ -10,6 +10,7 @@ import org.skyrod.subverse.ui.applyTokenCompletion
 import org.skyrod.subverse.ui.insertPairedDelimiter
 import org.skyrod.subverse.ui.insertWordAtCursor
 import org.skyrod.subverse.ui.scanKcatsDraftPrefix
+import org.skyrod.subverse.ui.shouldShowKcatsWordHints
 
 class WorkspaceWorkbenchUnitTest {
     @Test
@@ -129,5 +130,51 @@ class WorkspaceWorkbenchUnitTest {
         val withTrailingSpace = applyTokenCompletion(TextFieldValue("[[x] get ]", TextRange(8)), "🔍")
         assertEquals("[[x] 🔍 ]", withTrailingSpace.text)
         assertEquals(TextRange("[[x] 🔍 ".length), withTrailingSpace.selection)
+    }
+
+    @Test
+    fun shouldShowKcatsWordHintsOnlyInKcatsReplMode() {
+        // Message-capable weave in message mode ("💬 Input"): must hide kcats word hints
+        assertFalse(
+            shouldShowKcatsWordHints(
+                isWorkspace = false,
+                hasLocalInput = true,
+                isKcatsMode = false
+            )
+        )
+
+        // Message-capable weave toggled into kcats REPL mode (">_ kcats"): show word hints
+        assertTrue(
+            shouldShowKcatsWordHints(
+                isWorkspace = false,
+                hasLocalInput = true,
+                isKcatsMode = true
+            )
+        )
+
+        // Read-only derived weave (no message mode, dock is kcats-only): show word hints
+        assertTrue(
+            shouldShowKcatsWordHints(
+                isWorkspace = false,
+                hasLocalInput = false,
+                isKcatsMode = false
+            )
+        )
+
+        // Personal Workspace REPL: always show word hints
+        assertTrue(
+            shouldShowKcatsWordHints(
+                isWorkspace = true,
+                hasLocalInput = false,
+                isKcatsMode = false
+            )
+        )
+        assertTrue(
+            shouldShowKcatsWordHints(
+                isWorkspace = true,
+                hasLocalInput = true,
+                isKcatsMode = false
+            )
+        )
     }
 }
