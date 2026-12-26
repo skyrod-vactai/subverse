@@ -1676,6 +1676,14 @@ pub(crate) fn persisted_battery_program_is_stale(spec_item: &Item) -> bool {
         return false;
     };
     if entries
+        .get("title")
+        .and_then(item_as_str)
+        .as_deref()
+        != Some(tpl.title.as_str())
+    {
+        return true;
+    }
+    if entries
         .get("program")
         .map(|p| p.emit() != tpl.program_item.emit())
         .unwrap_or(true)

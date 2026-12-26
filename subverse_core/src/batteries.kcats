@@ -56,12 +56,12 @@
   [program [[display] 🔍 [identities trusted graph-watch liberator [[i] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
  [[id "contacts"]
   [weave_id "battery_contacts"]
-  [title "Contacts"]
+  [title "Contacts Sync"]
   [icon "📇"]
   [default? 🔳]
   [os-input "contacts"]
   [view-output "view:os_contacts"]
-  [description "Live contacts synced from your device address book into your local graph (prompting OS permission on first run)."]
+  [description "Continuously imports your device address book into your local Subverse graph in the background (asks for OS Contacts permission on first run)."]
   [program [[[send-diffs
               [over [view_out] 🔍 🔀 [📮] 🪜 ▶️ 🗑️]]
              [on-os
@@ -88,16 +88,25 @@
              👥 [outputs] 🔍 first 🔀
              contacts graph-watch •🗑️ 🔳 association
              [[display 5️⃣] [os_in 4️⃣] [view_out 3️⃣] [db_watch 2️⃣] [prev 1️⃣] [running ✅]] 🎒 association
+             👥 [display] 🔍
+             [[type Message]
+              [id "os_contacts_info"]
+              [replace_key "os_contacts_info"]
+              [replace ✅]
+              [notify 🔳]
+              [format "markdown"]
+              [content "**Background Contacts Sync**\n\nThis weave continuously imports your device address book into your local Subverse graph (local-only—nothing is shared unless you explicitly share a contact). You don't need to watch this stream; leave it running or hide it so other weaves, queries, and assistants can use your contacts."]]
+             association 📮 🗑️
              [[[running] 🔍] 🛡️] [🗑️ step-once] ⏳ ▶️ 🗑️]
             let ▶️]]]
  [[id "calendar"]
   [weave_id "battery_calendar"]
-  [title "Calendar"]
+  [title "Calendar Sync"]
   [icon "📅"]
   [default? 🔳]
   [os-input "calendar"]
   [view-output "view:os_calendar"]
-  [description "Live calendar events synced from your device calendars into your local graph (prompting OS permission on first run)."]
+  [description "Continuously imports your device calendars and events into your local Subverse graph in the background (asks for OS Calendar permission on first run)."]
   [program [[[send-diffs
               [over [view_out] 🔍 🔀 [📮] 🪜 ▶️ 🗑️]]
              [on-os
@@ -124,6 +133,15 @@
              👥 [outputs] 🔍 first 🔀
              calendar-events graph-watch •🗑️ 🔳 association
              [[display 5️⃣] [os_in 4️⃣] [view_out 3️⃣] [db_watch 2️⃣] [prev 1️⃣] [running ✅]] 🎒 association
+             👥 [display] 🔍
+             [[type Message]
+              [id "os_calendar_info"]
+              [replace_key "os_calendar_info"]
+              [replace ✅]
+              [notify 🔳]
+              [format "markdown"]
+              [content "**Background Calendar Sync**\n\nThis weave continuously imports your device calendars and events into your local Subverse graph (local-only—nothing is shared unless you explicitly share an event). You don't need to watch this stream; leave it running or hide it so other weaves, queries, and assistants can use your schedule."]]
+             association 📮 🗑️
              [[[running] 🔍] 🛡️] [🗑️ step-once] ⏳ ▶️ 🗑️]
             let ▶️]]]
  [[id "backup_health"]

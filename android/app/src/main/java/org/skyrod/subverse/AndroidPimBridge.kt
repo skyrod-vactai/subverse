@@ -138,11 +138,15 @@ class AndroidPimBridge(
         when (domain) {
             OsDataDomain.CONTACTS -> {
                 registerContactsObserverIfNeeded()
-                syncContactsNow()
+                // Dispatch off the JNA-attached Rust callback thread so syncNativeContacts()
+                // does not re-enter PlatformHost callbacks on a native thread JNA will detach.
+                SubverseRuntime.ioScope.launch { syncContactsNow() }
             }
             OsDataDomain.CALENDAR -> {
                 registerCalendarObserverIfNeeded()
-                syncCalendarNow()
+                // Dispatch off the JNA-attached Rust callback thread so syncNativeCalendar()
+                // does not re-enter PlatformHost callbacks on a native thread JNA will detach.
+                SubverseRuntime.ioScope.launch { syncCalendarNow() }
             }
         }
         return true
