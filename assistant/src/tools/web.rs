@@ -42,7 +42,7 @@ impl Default for WebResearchConfig {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
             timeout: Duration::from_secs(15),
-            max_scrape_chars: 6_000,
+            max_scrape_chars: 3_500,
             allow_private_hosts: false,
         }
     }

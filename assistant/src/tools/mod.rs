@@ -32,8 +32,8 @@ impl Default for ResearchMode {
 impl ResearchMode {
     pub fn limits(self) -> (u32, u32) {
         match self {
-            Self::Standard => (5, 15),
-            Self::Deep => (15, 30),
+            Self::Standard => (3, 5),
+            Self::Deep => (8, 14),
         }
     }
 
@@ -349,9 +349,9 @@ You are {bot_name}.\n\
 ## Operational & Cognitive Search Protocol\n\
 1. **Parallelism is mandatory**: When multiple independent lookups are needed (e.g. scraping 3 promising URLs from search results, or querying `ask_graph` alongside `web_search`), invoke those tools together in the SAME turn.\n\
 2. **Never invent URLs**: Only pass URLs to `scrape_webpage` that came verbatim from the user or from `web_search` results.\n\
-3. **Cognitive Search Protocol**:\n\
-   - *Surprise & Pivot*: Identify new facts/subtopics discovered in scraped pages and pivot subsequent searches rather than repeating near-duplicate queries.\n\
-   - *Smart Budgeting*: Research budget for this turn is **{max_searches} web searches** and **{max_scrapes} webpage scrapes** ({mode} mode). If a page lacks relevant facts, omit it; if budget runs out before confirming a detail, state honestly what could not be verified.\n\
+3. **Fast, Decisive Research Protocol**:\n\
+   - *Stop early once you have enough facts*: Aim to finish standard questions in 1–2 parallel tool rounds (2–3 strong sources). Do NOT keep chasing 403/paywalled URLs or running extra searches once you can answer accurately.\n\
+   - *Smart Budgeting*: Research budget for this turn is **{max_searches} web searches** and **{max_scrapes} webpage scrapes** ({mode} mode). If a page lacks relevant facts or returns 403, move on and synthesize from what succeeded; note honestly if anything remained unverified.\n\
 4. **Strict Citations**:\n\
    - Always cite external web facts inline at the end of the relevant paragraph as `[Title](URL)`.\n\
    - When citing entities from `ask_graph`, include their human name (and node/document reference when helpful).\n\

@@ -64,6 +64,37 @@ fn compact_messages_for_context_overflow(messages: &mut [ChatMessage], cap_per_t
     changed
 }
 
+/// Last-resort non-empty answer when the LLM returns empty content even after recovery retries.
+fn fallback_answer_from_context(run: &WorkflowRunRecord, reasoning: &str) -> String {
+    let clean_reasoning = reasoning.trim();
+    if !clean_reasoning.is_empty() {
+        return clean_reasoning.to_string();
+    }
+    let tool_snippets: Vec<String> = run
+        .messages
+        .iter()
+        .filter(|m| m.role == "tool")
+        .filter_map(|m| {
+            let txt = m.text_content();
+            let trimmed = txt.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(format!("- {}", summarize_line(trimmed, 240)))
+            }
+        })
+        .take(5)
+        .collect();
+    if !tool_snippets.is_empty() {
+        format!(
+            "I hit the model's output limit while drafting the final summary. Key findings gathered:\n\n{}",
+            tool_snippets.join("\n")
+        )
+    } else {
+        "I couldn't generate a response for that turn (the model returned an empty completion). Please retry or simplify the request.".to_string()
+    }
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -913,11 +944,21 @@ impl StateGraphEngine {
             }
 
             "llm_reason" => {
-                if run.iteration >= run.max_iterations {
-                    // Iteration cap reached: ask model for final synthesis with tools disabled
+                let mode_round_cap: u32 = match settings.research_mode {
+                    ResearchMode::Standard => 3,
+                    ResearchMode::Deep => 5,
+                };
+                let effective_cap = run.max_iterations.min(mode_round_cap);
+                if run.iteration >= effective_cap {
+                    // Tool-round cap reached: hand off to large model for final synthesis with tools disabled
                     let final_ans = self
-                        .synthesize_when_budget_reached(run, &settings, &scope_key)
+                        .synthesize_final_answer(
+                            run,
+                            &settings,
+                            Some("Research budget reached. Synthesize the best complete, well-cited answer from the findings gathered so far, noting clearly if anything remained unverified."),
+                        )
                         .await?;
+                    run.messages.push(ChatMessage::assistant(final_ans.clone(), &[]));
                     run.result_summary = Some(final_ans);
                     return Ok(StepDirective::Transition(
                         "ready".to_string(),
@@ -948,11 +989,19 @@ impl StateGraphEngine {
                     sys_prompt.push_str(g_ctx);
                 }
 
+                // Use the fast `small` tier (`--small-model` or `--model` with `reasoning_effort: none`)
+                // for tool-calling iterations so multi-step search/scrape loops stay fast and compact.
                 let (model, effort) = self.localai.resolve_tier(
-                    state.model_tier.as_deref(),
+                    Some("small"),
                     settings.model.as_deref(),
                     Some(&settings.effort),
                 );
+                let (large_model, _) = self.localai.resolve_tier(
+                    Some("large"),
+                    settings.model.as_deref(),
+                    Some(&settings.effort),
+                );
+                let has_distinct_small = model != large_model;
                 let tool_specs = self.tools.specs_for_depth(run.depth, run.max_depth);
 
                 let build_req_msgs = |sys: &str, msgs: &[ChatMessage]| {
@@ -979,7 +1028,7 @@ impl StateGraphEngine {
                     Err(e) => {
                         let err_s = e.to_string();
                         if is_context_overflow_error(&err_s)
-                            && compact_messages_for_context_overflow(&mut run.messages, 1_800)
+                            && compact_messages_for_context_overflow(&mut run.messages, 1_400)
                         {
                             match self
                                 .localai
@@ -1042,17 +1091,34 @@ impl StateGraphEngine {
                         Some(format!("{} tool call(s)", completion.tool_calls.len())),
                     ))
                 } else {
+                    let used_tools = run.messages.iter().any(|m| m.role == "tool");
+                    // When a dedicated small model was used for tool gathering (or returned empty),
+                    // hand off the gathered context to the large model for a single clean synthesis pass.
+                    if has_distinct_small && (used_tools || completion.content.trim().is_empty()) {
+                        let final_ans = self
+                            .synthesize_final_answer(run, &settings, None)
+                            .await?;
+                        run.messages.push(ChatMessage::assistant(final_ans.clone(), &[]));
+                        run.result_summary = Some(final_ans.clone());
+                        return Ok(StepDirective::Transition(
+                            "ready".to_string(),
+                            Some(completion.reasoning),
+                            Some(summarize_line(&final_ans, 120)),
+                        ));
+                    }
+
                     let mut answer = completion.content;
                     let mut was_truncated = completion.finish_reason.as_deref() == Some("length");
 
-                    if was_truncated {
-                        // Free prompt headroom on 8k-context LocalAI models before continuing
+                    if was_truncated || answer.trim().is_empty() {
+                        // Free prompt headroom on 8k-context LocalAI models before continuing/recovering
                         compact_messages_for_context_overflow(&mut run.messages, 1_000);
-                        for _ in 0..2 {
+                        let max_attempts = if answer.trim().is_empty() { 1 } else { 2 };
+                        for _ in 0..max_attempts {
                             let mut cont_msgs = build_req_msgs(&sys_prompt, &run.messages);
-                            if answer.is_empty() {
+                            if answer.trim().is_empty() {
                                 cont_msgs.push(ChatMessage::user(
-                                    "Your previous turn ran out of tokens while thinking. Write the complete final answer directly and concisely based on the gathered information.".to_string(),
+                                    "Write the complete, concise final answer directly based on the conversation and gathered tool findings.".to_string(),
                                 ));
                             } else {
                                 cont_msgs.push(ChatMessage::assistant(answer.clone(), &[]));
@@ -1063,7 +1129,7 @@ impl StateGraphEngine {
                             match self
                                 .localai
                                 .complete(CompletionRequest {
-                                    model: Some(model.clone()),
+                                    model: Some(large_model.clone()),
                                     messages: cont_msgs,
                                     tools: Vec::new(),
                                     temperature: 0.1,
@@ -1075,7 +1141,7 @@ impl StateGraphEngine {
                                 Ok(cont) => {
                                     let chunk = cont.content.trim();
                                     if !chunk.is_empty() {
-                                        if answer.is_empty() {
+                                        if answer.trim().is_empty() {
                                             answer = chunk.to_string();
                                         } else {
                                             let needs_space = !answer.ends_with(char::is_whitespace)
@@ -1090,7 +1156,7 @@ impl StateGraphEngine {
                                         }
                                     }
                                     was_truncated = cont.finish_reason.as_deref() == Some("length");
-                                    if !was_truncated {
+                                    if !was_truncated && !answer.trim().is_empty() {
                                         break;
                                     }
                                 }
@@ -1099,12 +1165,8 @@ impl StateGraphEngine {
                         }
                     }
 
-                    if answer.is_empty() {
-                        answer = if !completion.reasoning.is_empty() {
-                            completion.reasoning.clone()
-                        } else {
-                            "No response generated.".to_string()
-                        };
+                    if answer.trim().is_empty() {
+                        answer = fallback_answer_from_context(run, &completion.reasoning);
                     } else if was_truncated {
                         answer.push_str("\n\n*(Note: response reached the model's context/token limit.)*");
                     }
@@ -1272,20 +1334,19 @@ impl StateGraphEngine {
             }
 
             "context_fold" => {
-                // Compacts verbose tool outputs (>2,400 chars) via fast `small` model while keeping citations verbatim
+                // Compacts verbose tool outputs (>1,600 chars) in parallel via fast `small` model while keeping citations verbatim
                 let (small_model, _) = self.localai.resolve_tier(
                     Some("small"),
                     settings.model.as_deref(),
                     Some(&settings.effort),
                 );
                 let total_chars: usize = run.messages.iter().map(|m| m.text_content().len()).sum();
-                // If total prompt already exceeds CONTEXT_FOLD_CHAR_THRESHOLD (e.g. 4 parallel scrapes),
-                // fold current-batch large scrapes too so we stay within 8,192-token LocalAI windows.
                 let fold_end = if total_chars > CONTEXT_FOLD_CHAR_THRESHOLD {
                     run.messages.len()
                 } else {
                     run.messages.len().saturating_sub(4)
                 };
+                let mut join_set = JoinSet::new();
                 for idx in 0..fold_end {
                     if run.messages[idx].role != "tool" {
                         continue;
@@ -1295,34 +1356,43 @@ impl StateGraphEngine {
                         continue;
                     }
                     let clipped: String = text.chars().take(10_000).collect();
-                    if let Ok(folded) = self
-                        .localai
-                        .complete(CompletionRequest {
-                            model: Some(small_model.clone()),
-                            messages: vec![
-                                ChatMessage::system(
-                                    "Extract all concrete facts, dates, numbers, entity names, and exact source URLs from this tool output into compact bullet points. Preserve every URL verbatim.",
-                                ),
-                                ChatMessage::user(clipped),
-                            ],
-                            tools: Vec::new(),
-                            temperature: 0.0,
-                            max_tokens: Some(600),
-                            reasoning_effort: Some("none".to_string()),
-                        })
-                        .await
-                    {
-                        if !folded.content.is_empty() {
-                            run.messages[idx].content =
-                                Some(Value::String(format!("[Folded Notes]\n{}", folded.content)));
-                            continue;
+                    let client = self.localai.clone();
+                    let sm = small_model.clone();
+                    join_set.spawn(async move {
+                        let res = client
+                            .complete(CompletionRequest {
+                                model: Some(sm),
+                                messages: vec![
+                                    ChatMessage::system(
+                                        "Extract all concrete facts, dates, numbers, entity names, and exact source URLs from this tool output into compact bullet points. Preserve every URL verbatim.",
+                                    ),
+                                    ChatMessage::user(clipped),
+                                ],
+                                tools: Vec::new(),
+                                temperature: 0.0,
+                                max_tokens: Some(600),
+                                reasoning_effort: Some("none".to_string()),
+                            })
+                            .await;
+                        (idx, text, res)
+                    });
+                }
+                while let Some(joined) = join_set.join_next().await {
+                    if let Ok((idx, orig_text, res)) = joined {
+                        if let Ok(folded) = res {
+                            if !folded.content.trim().is_empty() {
+                                run.messages[idx].content = Some(Value::String(format!(
+                                    "[Folded Notes]\n{}",
+                                    folded.content.trim()
+                                )));
+                                continue;
+                            }
                         }
+                        let kept: String = orig_text.chars().take(1_400).collect();
+                        run.messages[idx].content = Some(Value::String(format!(
+                            "{kept}\n\n…[condensed to fit context window]"
+                        )));
                     }
-                    // Fallback deterministic truncation if the folding call itself exceeded context
-                    let kept: String = text.chars().take(1_400).collect();
-                    run.messages[idx].content = Some(Value::String(format!(
-                        "{kept}\n\n…[condensed to fit context window]"
-                    )));
                 }
                 Ok(StepDirective::Transition(
                     "always".to_string(),
@@ -1464,11 +1534,11 @@ impl StateGraphEngine {
         }
     }
 
-    async fn synthesize_when_budget_reached(
+    async fn synthesize_final_answer(
         &self,
-        run: &WorkflowRunRecord,
+        run: &mut WorkflowRunRecord,
         settings: &ScopeSettings,
-        scope_key: &str,
+        closing_instruction: Option<&str>,
     ) -> Result<String, String> {
         let visible_streams = self
             .isolation
@@ -1482,17 +1552,29 @@ impl StateGraphEngine {
             &visible_streams,
             run.depth > 0,
         );
-        let _ = scope_key;
-        let mut msgs = vec![ChatMessage::system(sys_prompt)];
-        msgs.extend(run.messages.iter().cloned());
-        msgs.push(ChatMessage::user(
-            "Step budget reached. Synthesize the best complete, well-cited answer from the findings gathered so far, noting clearly if anything remained unverified.",
-        ));
+
+        let total_chars: usize = run.messages.iter().map(|m| m.text_content().len()).sum();
+        if total_chars > CONTEXT_FOLD_CHAR_THRESHOLD {
+            compact_messages_for_context_overflow(&mut run.messages, 1_400);
+        }
+
+        let build_synth_msgs = |sys: &str, history: &[ChatMessage], closing: Option<&str>| {
+            let mut msgs = Vec::with_capacity(history.len() + 2);
+            msgs.push(ChatMessage::system(sys.to_string()));
+            msgs.extend(history.iter().cloned());
+            if let Some(instr) = closing {
+                msgs.push(ChatMessage::user(instr.to_string()));
+            }
+            msgs
+        };
+
         let (model, effort) = self.localai.resolve_tier(
             Some("large"),
             settings.model.as_deref(),
             Some(&settings.effort),
         );
+
+        let mut msgs = build_synth_msgs(&sys_prompt, &run.messages, closing_instruction);
         let out = match self
             .localai
             .complete(CompletionRequest {
@@ -1509,25 +1591,113 @@ impl StateGraphEngine {
             Err(e) => {
                 let err_s = e.to_string();
                 if is_context_overflow_error(&err_s)
-                    && compact_messages_for_context_overflow(&mut msgs, 1_500)
+                    && compact_messages_for_context_overflow(&mut msgs, 1_000)
                 {
-                    self.localai
+                    match self
+                        .localai
                         .complete(CompletionRequest {
-                            model: Some(model),
-                            messages: msgs,
+                            model: Some(model.clone()),
+                            messages: msgs.clone(),
                             tools: Vec::new(),
                             temperature: 0.1,
                             max_tokens: None,
-                            reasoning_effort: effort,
+                            reasoning_effort: effort.clone(),
                         })
                         .await
-                        .map_err(|e2| e2.to_string())?
+                    {
+                        Ok(c) => c,
+                        Err(e2) => {
+                            let err_s2 = e2.to_string();
+                            if is_context_overflow_error(&err_s2)
+                                && compact_messages_for_context_overflow(&mut msgs, 600)
+                            {
+                                self.localai
+                                    .complete(CompletionRequest {
+                                        model: Some(model.clone()),
+                                        messages: msgs.clone(),
+                                        tools: Vec::new(),
+                                        temperature: 0.1,
+                                        max_tokens: None,
+                                        reasoning_effort: Some("none".to_string()),
+                                    })
+                                    .await
+                                    .map_err(|e3| e3.to_string())?
+                            } else {
+                                return Err(err_s2);
+                            }
+                        }
+                    }
                 } else {
                     return Err(err_s);
                 }
             }
         };
-        Ok(out.content)
+
+        let mut answer = out.content;
+        let mut was_truncated = out.finish_reason.as_deref() == Some("length");
+
+        if was_truncated || answer.trim().is_empty() {
+            compact_messages_for_context_overflow(&mut msgs, 800);
+            let max_attempts = if answer.trim().is_empty() { 1 } else { 2 };
+            for _ in 0..max_attempts {
+                let mut cont_msgs = msgs.clone();
+                if answer.trim().is_empty() {
+                    cont_msgs.push(ChatMessage::user(
+                        "Write the complete, concise final answer directly based on the gathered findings.".to_string(),
+                    ));
+                } else {
+                    cont_msgs.push(ChatMessage::assistant(answer.clone(), &[]));
+                    cont_msgs.push(ChatMessage::user(
+                        "Your previous response was cut off at the token limit. Continue seamlessly from the exact point where you stopped without repeating earlier text.".to_string(),
+                    ));
+                }
+                match self
+                    .localai
+                    .complete(CompletionRequest {
+                        model: Some(model.clone()),
+                        messages: cont_msgs,
+                        tools: Vec::new(),
+                        temperature: 0.1,
+                        max_tokens: None,
+                        reasoning_effort: Some("none".to_string()),
+                    })
+                    .await
+                {
+                    Ok(cont) => {
+                        let chunk = cont.content.trim();
+                        if !chunk.is_empty() {
+                            if answer.trim().is_empty() {
+                                answer = chunk.to_string();
+                            } else {
+                                let needs_space = !answer.ends_with(char::is_whitespace)
+                                    && !chunk.starts_with(|c: char| {
+                                        c.is_whitespace()
+                                            || matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']')
+                                    });
+                                if needs_space {
+                                    answer.push(' ');
+                                }
+                                answer.push_str(chunk);
+                            }
+                        }
+                        was_truncated = cont.finish_reason.as_deref() == Some("length");
+                        if !was_truncated && !answer.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        if answer.trim().is_empty() {
+            Ok(fallback_answer_from_context(run, &out.reasoning))
+        } else {
+            if was_truncated {
+                answer.push_str("\n\n*(Note: response reached the model's context/token limit.)*");
+            }
+            Ok(answer)
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2414,6 +2584,130 @@ mod tests {
         assert!(
             summary.contains("On December 22, Jensen Huang appeared on CNBC and clarified"),
             "expected stitched continuation, got: {summary:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn small_model_runs_tools_and_large_model_synthesizes_final_answer() {
+        let store = init_test_store();
+        let isolation = Arc::new(ScopeIsolationManager::new(store.clone()));
+        let checkpoints = Arc::new(DirectStoreCheckpointBackend::new(store.clone(), "runs_test"));
+        let models_seen = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+        let models_c = models_seen.clone();
+        let counter = Arc::new(AtomicUsize::new(0));
+
+        let mock_url = spawn_mock_localai(move |req| {
+            let m = req
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let has_tools = req
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let mut g = models_c.lock().unwrap();
+            let idx = g.len();
+            g.push((m, has_tools));
+            drop(g);
+
+            match idx {
+                0 => json!({
+                    "model": "mock-small",
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call_s1",
+                                "type": "function",
+                                "function": {
+                                    "name": "tool_a",
+                                    "arguments": "{\"label\":\"status\"}"
+                                }
+                            }]
+                        }
+                    }]
+                }),
+                1 => json!({
+                    "model": "mock-small",
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Draft from small model"
+                        }
+                    }]
+                }),
+                _ => json!({
+                    "model": "mock-large",
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Final polished synthesis from large model."
+                        }
+                    }]
+                }),
+            }
+        })
+        .await;
+
+        let localai = LocalAiClient::new(LocalAiConfig {
+            base_url: mock_url,
+            large_model: "mock-large".to_string(),
+            small_model: "mock-small".to_string(),
+            ..LocalAiConfig::default()
+        })
+        .unwrap();
+
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(CountingEchoTool {
+            name: "tool_a",
+            counter: counter.clone(),
+        }));
+
+        let engine = StateGraphEngine::new(
+            "Emitt",
+            store,
+            isolation,
+            checkpoints,
+            localai,
+            tools,
+            None,
+            Arc::new(NoopObserver),
+        );
+
+        let run = engine
+            .start_turn(
+                "dm_alice",
+                None,
+                "msg_tier_1",
+                Some("alice"),
+                vec![ChatMessage::user("Check status")],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(run.status, "completed");
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            run.result_summary.as_deref(),
+            Some("Final polished synthesis from large model.")
+        );
+        let seen = models_seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                ("mock-small".to_string(), true),
+                ("mock-small".to_string(), true),
+                ("mock-large".to_string(), false),
+            ],
+            "expected small model to handle tool loop and large model to synthesize without tools"
         );
     }
 }
