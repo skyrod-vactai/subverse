@@ -4,8 +4,10 @@ import SwiftUI
 /// Active weave view featuring:
 /// - Expandable Contact Provenance header (for peer DMs: provenance, rename, IntroPolicy, Fresh Anon Chat, Unmask)
 /// - `WeaveScopeView` breadcrumb bar & `List | Grid | Table` switcher
-/// - Auto-scrolling Chat Timeline rendering every `WeaveItem` via the 23-variant `UiTreeView`
-/// - Composer bar (`💬 Chat` / `>_ kcats`) + ToS-left Stack Strip
+/// - Personal Workspace full-height Object Browser (`inspectedSlotTree`) OR auto-scrolling Chat Timeline (`UiTreeView`)
+/// - Drag-to-conversation drop target (drop any Stack Pill onto the timeline to send it!)
+/// - Full `StackWorkbenchDock` (ToS-left strip, Tactile `✎ Edit` mode, drag-and-drop, expandable Object Inspector)
+/// - Full `KcatsComposerBar` (`💬 Chat` / `>_ kcats`, `[spec]` Word Palette, live completions, `Tab`/`↑↓`/brackets, History & `?` Help)
 public struct WeaveDetailView: View {
     @Bindable var runtime: SubverseRuntime
     let weave: WeaveSummary
@@ -20,6 +22,10 @@ public struct WeaveDetailView: View {
     @State private var activeDocumentTree: UiTree?
     @State private var lightboxImage: (title: String, bytes: Data)?
     @State private var pendingAcceptIntro: (inviteId: String, name: String)?
+    @State private var showHistorySheet: Bool = false
+    @State private var showHelpSheet: Bool = false
+    @State private var showQrIntroFromHelp: Bool = false
+    @State private var isDropTargetedOnTimeline: Bool = false
 
     public init(runtime: SubverseRuntime, weave: WeaveSummary) {
         self.runtime = runtime
@@ -29,6 +35,9 @@ public struct WeaveDetailView: View {
     private var isWorkspace: Bool { weave.category == .workspace }
     private var scope: WeaveScopeView? { runtime.activeWeaveScope }
     private var items: [WeaveItem] { scope?.items ?? runtime.activeWeaveItems }
+    private var shouldShowStackDock: Bool {
+        isWorkspace || replMode || !runtime.stackPills.isEmpty || runtime.stackEditMode
+    }
 
     public var body: some View {
         VStack(spacing: 0) {
@@ -50,23 +59,85 @@ public struct WeaveDetailView: View {
                 errorBanner(err)
             }
 
-            timelineArea
-
-            if !runtime.stackPills.isEmpty && (isWorkspace || replMode || !weave.hasLocalInput) {
-                Divider()
-                stackStripBar
+            if isWorkspace {
+                personalWorkspaceCanvas
+            } else {
+                timelineArea
+                    .overlay {
+                        if isDropTargetedOnTimeline && weave.hasLocalInput {
+                            RoundedRectangle(cornerRadius: 14)
+                                .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, dash: [8, 5]))
+                                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+                                .overlay {
+                                    Label("Drop Stack Item to Send into \(weave.title)", systemImage: "paperplane.fill")
+                                        .font(.callout.weight(.semibold))
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 8)
+                                        .background(.regularMaterial, in: Capsule())
+                                }
+                                .padding(10)
+                        }
+                    }
+                    .dropDestination(for: String.self) { payloads, _ in
+                        guard weave.hasLocalInput,
+                              let first = payloads.first,
+                              let slotIdx = KcatsDraftScanner.parseDraggedStackSlot(first)
+                        else { return false }
+                        runtime.sendStackSlotToWeave(slotIdx: slotIdx, weaveId: weave.weaveId)
+                        return true
+                    } isTargeted: { targeted in
+                        isDropTargetedOnTimeline = targeted
+                    }
             }
 
-            if isWorkspace || weave.hasLocalInput || replMode {
+            if shouldShowStackDock {
                 Divider()
-                composerBar
+                StackWorkbenchDock(
+                    runtime: runtime,
+                    activeWeave: weave,
+                    renderCallbacks: renderCallbacks
+                )
             }
+
+            Divider()
+            KcatsComposerBar(
+                runtime: runtime,
+                weave: weave,
+                replMode: $replMode,
+                draft: $composerText,
+                onOpenHistory: { showHistorySheet = true },
+                onOpenHelp: { showHelpSheet = true }
+            )
         }
         .navigationTitle(weave.title)
         .toolbar {
-            ToolbarItem(placement: .automatic) {
+            ToolbarItemGroup(placement: .automatic) {
+                if KcatsDraftScanner.shouldShowKcatsWordHints(
+                    isWorkspace: isWorkspace,
+                    hasLocalInput: weave.hasLocalInput,
+                    isReplMode: replMode
+                ) {
+                    Button {
+                        showHelpSheet = true
+                    } label: {
+                        Image(systemName: "questionmark.circle")
+                    }
+                    .help("kcats REPL Help")
+                }
+
                 Menu {
+                    Button {
+                        showHistorySheet = true
+                    } label: {
+                        Label("Command History", systemImage: "clock.arrow.circlepath")
+                    }
+                    Button {
+                        showHelpSheet = true
+                    } label: {
+                        Label("kcats Workbench Help", systemImage: "questionmark.circle")
+                    }
                     if let prog = runtime.inspectWeaveProgram(weave.weaveId), !prog.isEmpty {
+                        Divider()
                         Button {
                             inspectedProgram = prog
                         } label: {
@@ -94,6 +165,36 @@ public struct WeaveDetailView: View {
                     Image(systemName: "ellipsis.circle")
                 }
             }
+        }
+        .sheet(isPresented: $showHistorySheet) {
+            HistorySheetView(
+                runtime: runtime,
+                onLoadSource: { src in
+                    if !isWorkspace { replMode = true }
+                    composerText = src
+                    runtime.updateDraftIntelligence(draft: src, weaveId: weave.weaveId)
+                },
+                onRunSource: { src in
+                    runtime.evalSmokeKcats(src, weaveId: weave.weaveId)
+                }
+            )
+        }
+        .sheet(isPresented: $showHelpSheet) {
+            WorkspaceHelpSheet(
+                runtime: runtime,
+                onRunExpression: { code in
+                    runtime.evalSmokeKcats(code, weaveId: weave.weaveId)
+                },
+                onLoadExpression: { code in
+                    if !isWorkspace { replMode = true }
+                    composerText = code
+                    runtime.updateDraftIntelligence(draft: code, weaveId: weave.weaveId)
+                },
+                onOpenQrIntro: { showQrIntroFromHelp = true }
+            )
+        }
+        .sheet(isPresented: $showQrIntroFromHelp) {
+            QrIntroSheet(runtime: runtime)
         }
         .sheet(isPresented: Binding(
             get: { inspectedProgram != nil },
@@ -146,6 +247,88 @@ public struct WeaveDetailView: View {
         .onChange(of: weave.weaveId) { _, _ in
             showContactDetails = false
             replMode = false
+            runtime.updateDraftIntelligence(draft: composerText, weaveId: weave.weaveId)
+        }
+    }
+
+    // MARK: - Personal Workspace Full-Height Object Browser
+
+    private var personalWorkspaceCanvas: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if let slotIdx = runtime.selectedStackSlot,
+                   let tree = runtime.inspectedSlotTree {
+                    let pill = runtime.stackPills.first(where: { $0.index == slotIdx })
+                    HStack(spacing: 8) {
+                        if let pill {
+                            TypeIconBadge(typeName: pill.typeName, hue: pill.typeHue, size: 22)
+                            Text("Object Browser · Slot #\(slotIdx) (\(pill.typeName))")
+                                .font(.subheadline.weight(.semibold))
+                        } else {
+                            Text("Object Browser · Slot #\(slotIdx)")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        Spacer()
+                        if let pill, pill.isContainer, slotIdx > 0 {
+                            Button {
+                                runtime.putIntoContainer(valueIdx: 0, containerIdx: slotIdx)
+                            } label: {
+                                Label("Put ToS (📮)", systemImage: "tray.and.arrow.down")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        Button(role: .destructive) {
+                            runtime.dropStackSlot(slotIdx)
+                        } label: {
+                            Label("Drop", systemImage: "trash")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    Divider()
+                    UiTreeView(tree: tree, inStackContext: true, callbacks: renderCallbacks)
+                } else if !runtime.stackPills.isEmpty {
+                    ContentUnavailableView(
+                        "Select a Stack Item Below",
+                        systemImage: "square.stack.3d.up",
+                        description: Text("Tap any pill in the Stack Strip to inspect its full object graph.")
+                    )
+                    .padding(.top, 36)
+                } else {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Label("Personal Workspace · kcats Object Browser", systemImage: "terminal")
+                            .font(.headline)
+                        Text("Evaluate any kcats expression or tap a suggested word chip below. Results push onto your Global Stack (ToS = #0 on the left) and render here—carrying across all your conversations.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+
+                        HStack(spacing: 8) {
+                            Button("Schemas") {
+                                runtime.evalSmokeKcats("schemas graph-query", weaveId: "workspace")
+                            }
+                            .buttonStyle(.bordered)
+                            Button("Contacts") {
+                                runtime.evalSmokeKcats("contacts trusted graph-query", weaveId: "workspace")
+                            }
+                            .buttonStyle(.bordered)
+                            Button("Identity") {
+                                runtime.evalSmokeKcats("identity graph-query", weaveId: "workspace")
+                            }
+                            .buttonStyle(.bordered)
+                            Button("? Help") {
+                                showHelpSheet = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .padding(18)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 16))
+                    .padding(.top, 12)
+                }
+            }
+            .padding(16)
         }
     }
 
@@ -388,11 +571,9 @@ public struct WeaveDetailView: View {
                         UiTreeView(tree: colTree, callbacks: renderCallbacks)
                     } else if items.isEmpty {
                         ContentUnavailableView(
-                            isWorkspace ? "Personal Workspace" : "No Messages Yet",
-                            systemImage: isWorkspace ? "terminal" : "bubble.left.and.bubble.right",
-                            description: Text(isWorkspace
-                                ? "Evaluate kcats expressions below to query your local graph and inspect objects."
-                                : "Send a message below to start the conversation.")
+                            "No Messages Yet",
+                            systemImage: "bubble.left.and.bubble.right",
+                            description: Text("Send a message below—or drag any item from your Stack into this conversation.")
                         )
                         .padding(.top, 48)
                     } else {
@@ -406,79 +587,18 @@ public struct WeaveDetailView: View {
                 .padding(.vertical, 12)
             }
             .onChange(of: items.last?.id) { _, lastId in
-                if let lastId, !isWorkspace {
+                if let lastId {
                     withAnimation(.easeOut(duration: 0.2)) {
                         proxy.scrollTo(lastId, anchor: .bottom)
                     }
                 }
             }
             .onAppear {
-                if let lastId = items.last?.id, !isWorkspace {
+                if let lastId = items.last?.id {
                     proxy.scrollTo(lastId, anchor: .bottom)
                 }
             }
         }
-    }
-
-    // MARK: - Stack Strip & Composer
-
-    private var stackStripBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(runtime.stackPills, id: \.index) { pill in
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(Color(hue: Double(pill.typeHue) / 360.0, saturation: 0.65, brightness: 0.72))
-                            .frame(width: 8, height: 8)
-                        Text("\(pill.typeName): \(pill.summary)")
-                            .font(.caption.monospaced())
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(.quaternary.opacity(0.55), in: Capsule())
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-        }
-        .background(.bar)
-    }
-
-    private var composerBar: some View {
-        HStack(spacing: 8) {
-            if !isWorkspace && weave.hasLocalInput {
-                Button {
-                    replMode.toggle()
-                } label: {
-                    Image(systemName: replMode ? "terminal.fill" : "bubble.left.fill")
-                }
-                .buttonStyle(.bordered)
-                .help(replMode ? "Switch to Chat" : "Switch to kcats REPL")
-            }
-
-            TextField(
-                (isWorkspace || replMode) ? "kcats expression…" : "Message \(weave.title)…",
-                text: $composerText,
-                axis: .vertical
-            )
-            .font((isWorkspace || replMode) ? .body.monospaced() : .body)
-            .textFieldStyle(.roundedBorder)
-            .lineLimit(1...5)
-            .onSubmit { submitComposer() }
-
-            Button {
-                submitComposer()
-            } label: {
-                Image(systemName: (isWorkspace || replMode) ? "play.fill" : "arrow.up.circle.fill")
-                    .font(.title3)
-            }
-            .buttonStyle(.borderless)
-            .disabled(composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(.bar)
     }
 
     private var pausedBanner: some View {
@@ -514,16 +634,5 @@ public struct WeaveDetailView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
         .background(Color.red.opacity(0.1))
-    }
-
-    private func submitComposer() {
-        let text = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        composerText = ""
-        if isWorkspace || replMode {
-            runtime.evalSmokeKcats(text, weaveId: weave.weaveId)
-        } else {
-            runtime.sendTextToSelectedWeave(text)
-        }
     }
 }

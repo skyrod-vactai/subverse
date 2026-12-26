@@ -185,6 +185,15 @@ public struct WeavesSidebarView: View {
         }
         .buttonStyle(.plain)
         .tag(weave.weaveId)
+        .dropDestination(for: String.self) { payloads, _ in
+            guard weave.hasLocalInput,
+                  weave.category != .workspace,
+                  let first = payloads.first,
+                  let slotIdx = KcatsDraftScanner.parseDraggedStackSlot(first)
+            else { return false }
+            runtime.sendStackSlotToWeave(slotIdx: slotIdx, weaveId: weave.weaveId)
+            return true
+        }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             if weave.isDeletable {
                 Button(role: .destructive) {

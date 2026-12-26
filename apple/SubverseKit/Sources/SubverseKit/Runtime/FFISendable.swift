@@ -49,9 +49,12 @@ extension ResponseTargetOption: @unchecked Sendable {}
 extension SchemaSummary: @unchecked Sendable {}
 extension ScopeCrumb: @unchecked Sendable {}
 extension ScopeRollup: @unchecked Sendable {}
+extension SpecSlotCheck: @unchecked Sendable {}
+extension StackBridge: @unchecked Sendable {}
 extension StackPill: @unchecked Sendable {}
 extension StarterWeaveInfo: @unchecked Sendable {}
 extension SubstreamEntry: @unchecked Sendable {}
+extension SuggestedWord: @unchecked Sendable {}
 extension UiField: @unchecked Sendable {}
 extension UiItemRef: @unchecked Sendable {}
 extension UiKeyValueRow: @unchecked Sendable {}
@@ -65,3 +68,7 @@ extension WeaveItem: @unchecked Sendable {}
 extension WeavePersonaStatus: @unchecked Sendable {}
 extension WeaveScopeView: @unchecked Sendable {}
 extension WeaveSummary: @unchecked Sendable {}
+extension WordCompletion: @unchecked Sendable {}
+extension WordExample: @unchecked Sendable {}
+extension WordModuleCount: @unchecked Sendable {}
+extension WordSuggestionsResult: @unchecked Sendable {}

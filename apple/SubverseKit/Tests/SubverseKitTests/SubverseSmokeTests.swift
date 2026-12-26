@@ -147,4 +147,85 @@ final class SubverseSmokeTests: XCTestCase {
         let scope = node.weaveScopeView(weaveId: "workspace")
         XCTAssertEqual(scope.weaveId, "workspace")
     }
+
+    func testWorkbenchScannerAndStackOperations() throws {
+        // 1. Verify KcatsDraftScanner prefix extraction across comments, strings, brackets, and #b64
+        XCTAssertEqual(
+            KcatsDraftScanner.scan(draftBeforeCursor: "1 2 ma"),
+            KcatsDraftPrefixScan(inString: false, inComment: false, bracketDepth: 0, trailingPrefix: "ma")
+        )
+        XCTAssertEqual(
+            KcatsDraftScanner.scan(draftBeforeCursor: "\"unclosed str"),
+            KcatsDraftPrefixScan(inString: true, inComment: false, bracketDepth: 0, trailingPrefix: "")
+        )
+        XCTAssertEqual(
+            KcatsDraftScanner.scan(draftBeforeCursor: ";; comment\n[1 2 ge"),
+            KcatsDraftPrefixScan(inString: false, inComment: false, bracketDepth: 1, trailingPrefix: "ge")
+        )
+        XCTAssertEqual(
+            KcatsDraftScanner.applyCompletion(to: "schemas gr", replacementWord: "graph-query"),
+            "schemas graph-query "
+        )
+        XCTAssertEqual(KcatsDraftScanner.parseDraggedStackSlot("subverse-slot:3"), 3)
+        XCTAssertFalse(
+            KcatsDraftScanner.shouldShowKcatsWordHints(isWorkspace: false, hasLocalInput: true, isReplMode: false)
+        )
+        XCTAssertTrue(
+            KcatsDraftScanner.shouldShowKcatsWordHints(isWorkspace: false, hasLocalInput: true, isReplMode: true)
+        )
+        XCTAssertTrue(
+            KcatsDraftScanner.shouldShowKcatsWordHints(isWorkspace: false, hasLocalInput: false, isReplMode: false)
+        )
+        XCTAssertTrue(
+            KcatsDraftScanner.shouldShowKcatsWordHints(isWorkspace: true, hasLocalInput: false, isReplMode: false)
+        )
+
+        // 2. Verify live stack operations, suggestions, completions, and history on SubverseNode
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("subverse-m3-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let cacheDir = repoRoot.appendingPathComponent("apple/Resources/cache", isDirectory: true)
+        let schemasDir = repoRoot.appendingPathComponent("apple/Resources/schemas", isDirectory: true)
+
+        let host = ApplePlatformHost(secretStore: InMemorySecretStore())
+        let node = SubverseNode.newClean(
+            cachePath: cacheDir.path,
+            schemasPath: schemasDir.path,
+            dbPath: tempDir.appendingPathComponent("subverse.db").path,
+            deviceName: "Apple M3 Test",
+            host: host
+        )
+        host.attach(node: node)
+
+        // Push empty list (🔳) and string ("hello"), put ToS ("hello", slot 0) into container (🔳, slot 1)
+        XCTAssertTrue(node.evalKcats(weaveId: "workspace", code: "🔳 \"hello\"").ok)
+        XCTAssertEqual(node.stackStrip().count, 2)
+        let putOut = node.putInto(valueIdx: 0, containerIdx: 1)
+        XCTAssertTrue(putOut.ok, "putInto failed: \(putOut.errorMessage ?? "none")")
+        XCTAssertEqual(node.stackStrip().count, 1)
+        XCTAssertNotNil(node.inspectSlot(index: 0))
+
+        // Push a second item, reorder (#1 -> #0), then drop ToS
+        XCTAssertTrue(node.evalKcats(weaveId: "workspace", code: "99").ok)
+        XCTAssertEqual(node.stackStrip().first?.summary, "99")
+        node.reorderStack(fromIdx: 0, toIdx: 1)
+        XCTAssertEqual(node.stackStrip().last?.summary, "99")
+        node.dropSlot(index: 0)
+        XCTAssertEqual(node.stackStrip().count, 1)
+
+        // Suggestions, token completions, and command history
+        let sugg = node.suggestWordsForDraft(weaveId: "workspace", draftBeforeCursor: "")
+        XCTAssertFalse(sugg.words.isEmpty)
+        let comps = node.completeKcatsToken(weaveId: "workspace", prefix: "map", draftBeforeCursor: "map")
+        XCTAssertFalse(comps.isEmpty)
+        XCTAssertFalse(node.commandHistory().isEmpty)
+    }
 }

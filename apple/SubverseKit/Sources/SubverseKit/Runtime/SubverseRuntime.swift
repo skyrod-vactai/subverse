@@ -68,6 +68,13 @@ public final class SubverseRuntime {
     public private(set) var weaves: [WeaveSummary] = []
     public private(set) var starterWeaves: [StarterWeaveInfo] = []
     public private(set) var stackPills: [StackPill] = []
+    public private(set) var inspectedSlotTree: UiTree?
+    public private(set) var wordSuggestions: [SuggestedWord] = []
+    public private(set) var wordModules: [WordModuleCount] = []
+    public private(set) var draftProjectedTypes: [String] = []
+    public private(set) var wordCompletions: [WordCompletion] = []
+    public private(set) var commandHistory: [HistoryEntry] = []
+    public private(set) var schemaCount: Int = 0
     public private(set) var activeWeaveItems: [WeaveItem] = []
     public private(set) var activeWeaveScope: WeaveScopeView?
     public private(set) var activeWeavePersonaStatus: WeavePersonaStatus?
@@ -75,6 +82,9 @@ public final class SubverseRuntime {
     public private(set) var lastEvalOutput: String?
 
     public var selectedWeaveId: String? = "workspace"
+    public var selectedStackSlot: UInt32?
+    public var selectedStackSlots: Set<UInt32> = []
+    public var stackEditMode: Bool = false
     public var showHiddenWeaves: Bool = false
     public var appearanceMode: AppearanceMode {
         didSet {
@@ -91,6 +101,7 @@ public final class SubverseRuntime {
     private var isBooting: Bool = false
     private var eventLoopTask: Task<Void, Never>?
     private var pendingRefreshTask: Task<Void, Never>?
+    private var draftSuggestTask: Task<Void, Never>?
 
     public init() {
         let saved = UserDefaults.standard.string(forKey: Self.appearanceDefaultsKey)
@@ -172,11 +183,13 @@ public final class SubverseRuntime {
         }
         refreshActiveWeave()
         refreshPersonas()
+        updateDraftIntelligence(draft: "")
     }
 
     public func refreshAll() {
         guard let node else { return }
         let selectedId = self.selectedWeaveId
+        let inspectedIdx = self.selectedStackSlot
         if let host {
             self.networkState = host.networkState()
         }
@@ -197,6 +210,8 @@ public final class SubverseRuntime {
             let weaves = node.weaves()
             let starters = node.starterWeaves()
             let stack = node.stackStrip()
+            let schemasCnt = node.loadedSchemas().count
+            let history = node.commandHistory()
 
             let resolvedSel: String?
             if let sel = selectedId, weaves.contains(where: { $0.weaveId == sel }) {
@@ -204,6 +219,13 @@ public final class SubverseRuntime {
             } else {
                 resolvedSel = weaves.first?.weaveId
             }
+
+            let validInspected: UInt32? = {
+                if let idx = inspectedIdx, Int(idx) < stack.count { return idx }
+                return nil
+            }()
+            let slotTree = validInspected.flatMap { node.inspectSlot(index: $0) }
+            let sugg = node.suggestWordsForDraft(weaveId: resolvedSel ?? "workspace", draftBeforeCursor: "")
 
             let scope = resolvedSel.map { node.weaveScopeView(weaveId: $0) }
             let weavePersona = resolvedSel.flatMap { node.weavePersonaStatus(weaveId: $0) }
@@ -230,6 +252,14 @@ public final class SubverseRuntime {
                 self.weaves = weaves
                 self.starterWeaves = starters
                 self.stackPills = stack
+                self.selectedStackSlot = validInspected
+                self.inspectedSlotTree = slotTree
+                self.selectedStackSlots = self.selectedStackSlots.filter { Int($0) < stack.count }
+                self.wordSuggestions = sugg.words
+                self.wordModules = sugg.modules
+                self.draftProjectedTypes = sugg.draftProjectedTypes
+                self.commandHistory = history
+                self.schemaCount = schemasCnt
                 self.selectedWeaveId = resolvedSel
                 self.activeWeaveScope = scope
                 self.activeWeaveItems = scope?.items ?? []
@@ -841,12 +871,25 @@ public final class SubverseRuntime {
     public func evalSmokeKcats(_ code: String, weaveId: String? = nil) {
         guard let node else { return }
         let wid = weaveId ?? selectedWeaveId ?? "workspace"
+        let inspectedIdx = self.selectedStackSlot
         Task.detached(priority: .userInitiated) { [weak self] in
             let outcome = node.evalKcats(weaveId: wid, code: code)
             let pills = node.stackStrip()
+            let newInspected: UInt32? = pills.isEmpty ? nil : (inspectedIdx.flatMap { Int($0) < pills.count ? $0 : 0 } ?? 0)
+            let slotTree = newInspected.flatMap { node.inspectSlot(index: $0) }
+            let sugg = node.suggestWordsForDraft(weaveId: wid, draftBeforeCursor: "")
+            let history = node.commandHistory()
             await MainActor.run {
                 guard let self else { return }
                 self.stackPills = pills
+                self.selectedStackSlot = newInspected
+                self.inspectedSlotTree = slotTree
+                self.selectedStackSlots = self.selectedStackSlots.filter { Int($0) < pills.count }
+                self.wordSuggestions = sugg.words
+                self.wordModules = sugg.modules
+                self.draftProjectedTypes = sugg.draftProjectedTypes
+                self.wordCompletions = []
+                self.commandHistory = history
                 self.refreshWeaves()
                 if outcome.ok {
                     let top = pills.first?.summary ?? "(empty stack)"
@@ -856,6 +899,182 @@ public final class SubverseRuntime {
                     self.bannerError = outcome.errorMessage
                 }
             }
+        }
+    }
+
+    // MARK: - Stack Workbench & REPL Intelligence
+
+    public func inspectStackSlot(_ index: UInt32?) {
+        selectedStackSlot = index
+        guard let node, let index else {
+            inspectedSlotTree = nil
+            return
+        }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let tree = node.inspectSlot(index: index)
+            await MainActor.run {
+                guard let self, self.selectedStackSlot == index else { return }
+                self.inspectedSlotTree = tree
+            }
+        }
+    }
+
+    public func toggleMultiSelectStackSlot(_ index: UInt32) {
+        if selectedStackSlots.contains(index) {
+            selectedStackSlots.remove(index)
+        } else {
+            selectedStackSlots.insert(index)
+        }
+    }
+
+    public func dropStackSlot(_ index: UInt32) {
+        guard let node else { return }
+        let wid = selectedWeaveId ?? "workspace"
+        Task.detached(priority: .userInitiated) { [weak self] in
+            node.dropSlot(index: index)
+            await self?.syncStackAndSuggestions(node: node, weaveId: wid)
+        }
+    }
+
+    public func dropSelectedStackSlots() {
+        guard let node, !selectedStackSlots.isEmpty else { return }
+        let indicesDesc = selectedStackSlots.sorted(by: >)
+        selectedStackSlots.removeAll()
+        let wid = selectedWeaveId ?? "workspace"
+        Task.detached(priority: .userInitiated) { [weak self] in
+            for idx in indicesDesc {
+                node.dropSlot(index: idx)
+            }
+            await self?.syncStackAndSuggestions(node: node, weaveId: wid)
+        }
+    }
+
+    public func reorderStack(from: UInt32, to: UInt32) {
+        guard let node, from != to else { return }
+        let wid = selectedWeaveId ?? "workspace"
+        Task.detached(priority: .userInitiated) { [weak self] in
+            node.reorderStack(fromIdx: from, toIdx: to)
+            await self?.syncStackAndSuggestions(node: node, weaveId: wid, focusSlot: to)
+        }
+    }
+
+    public func swapTopTwo() {
+        guard stackPills.count >= 2 else { return }
+        reorderStack(from: 0, to: 1)
+    }
+
+    public func putIntoContainer(valueIdx: UInt32, containerIdx: UInt32) {
+        guard let node, valueIdx != containerIdx else { return }
+        let wid = selectedWeaveId ?? "workspace"
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let outcome = node.putInto(valueIdx: valueIdx, containerIdx: containerIdx)
+            await self?.syncStackAndSuggestions(node: node, weaveId: wid)
+            await MainActor.run {
+                if outcome.ok {
+                    self?.showToast("Put item into container (📮)")
+                } else {
+                    self?.bannerError = outcome.errorMessage ?? "Could not put item into container"
+                }
+            }
+        }
+    }
+
+    public func sendStackSlotToWeave(slotIdx: UInt32, weaveId: String) {
+        guard let node else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let outcome = node.sendStackSlotToWeave(slotIdx: slotIdx, weaveId: weaveId)
+            await self?.syncStackAndSuggestions(node: node, weaveId: weaveId)
+            await MainActor.run {
+                guard let self else { return }
+                self.refreshWeaves()
+                if outcome.ok {
+                    self.showToast("Sent Stack item #\(slotIdx)")
+                } else {
+                    self.bannerError = outcome.errorMessage ?? "Cannot send this item to weave"
+                }
+            }
+        }
+    }
+
+    public func sendSelectedStackSlotsToWeave(weaveId: String) {
+        guard let node, !selectedStackSlots.isEmpty else { return }
+        let indicesAsc = selectedStackSlots.sorted()
+        selectedStackSlots.removeAll()
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var firstErr: String?
+            var sent = 0
+            for idx in indicesAsc {
+                let out = node.sendStackSlotToWeave(slotIdx: idx, weaveId: weaveId)
+                if out.ok {
+                    sent += 1
+                } else if firstErr == nil {
+                    firstErr = out.errorMessage
+                }
+            }
+            await self?.syncStackAndSuggestions(node: node, weaveId: weaveId)
+            await MainActor.run {
+                guard let self else { return }
+                self.refreshWeaves()
+                if let firstErr {
+                    self.bannerError = firstErr
+                } else if sent > 0 {
+                    self.showToast("Sent \(sent) Stack item\(sent == 1 ? "" : "s")")
+                }
+            }
+        }
+    }
+
+    public func updateDraftIntelligence(draft: String, weaveId: String? = nil) {
+        guard let node else { return }
+        let wid = weaveId ?? selectedWeaveId ?? "workspace"
+        draftSuggestTask?.cancel()
+        draftSuggestTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(35))
+            guard !Task.isCancelled else { return }
+            let scan = KcatsDraftScanner.scan(draftBeforeCursor: draft)
+            let prefix = (!scan.inString && !scan.inComment) ? scan.trailingPrefix : ""
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let sugg = node.suggestWordsForDraft(weaveId: wid, draftBeforeCursor: draft)
+                let comps: [WordCompletion] = prefix.isEmpty
+                    ? []
+                    : Array(node.completeKcatsToken(weaveId: wid, prefix: prefix, draftBeforeCursor: draft).prefix(10))
+                await MainActor.run {
+                    guard let self else { return }
+                    self.wordSuggestions = sugg.words
+                    self.wordModules = sugg.modules
+                    self.draftProjectedTypes = sugg.draftProjectedTypes
+                    self.wordCompletions = comps
+                }
+            }
+        }
+    }
+
+    public func refreshHistory() {
+        guard let node else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let hist = node.commandHistory()
+            await MainActor.run {
+                self?.commandHistory = hist
+            }
+        }
+    }
+
+    private nonisolated func syncStackAndSuggestions(node: SubverseNode, weaveId: String, focusSlot: UInt32? = nil) async {
+        let pills = node.stackStrip()
+        let sugg = node.suggestWordsForDraft(weaveId: weaveId, draftBeforeCursor: "")
+        let history = node.commandHistory()
+        let currentInspected = await MainActor.run { focusSlot ?? self.selectedStackSlot }
+        let validInspected: UInt32? = currentInspected.flatMap { Int($0) < pills.count ? $0 : (pills.isEmpty ? nil : 0) }
+        let slotTree = validInspected.flatMap { node.inspectSlot(index: $0) }
+        await MainActor.run {
+            self.stackPills = pills
+            self.selectedStackSlot = validInspected
+            self.inspectedSlotTree = slotTree
+            self.selectedStackSlots = self.selectedStackSlots.filter { Int($0) < pills.count }
+            self.wordSuggestions = sugg.words
+            self.wordModules = sugg.modules
+            self.draftProjectedTypes = sugg.draftProjectedTypes
+            self.commandHistory = history
         }
     }
 
@@ -879,9 +1098,9 @@ public final class SubverseRuntime {
                 switch event {
                 case .stackChanged:
                     if let node = self.node {
+                        let wid = self.selectedWeaveId ?? "workspace"
                         Task.detached(priority: .userInitiated) { [weak self] in
-                            let pills = node.stackStrip()
-                            await MainActor.run { self?.stackPills = pills }
+                            await self?.syncStackAndSuggestions(node: node, weaveId: wid)
                         }
                     }
                 case .weaveUpdated(let weaveId):
