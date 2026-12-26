@@ -1512,6 +1512,7 @@ pub(crate) fn build_weave_spec_item(
     declared_schemas: &[String],
     wrap_local_input: bool,
     role_output: Option<&str>,
+    intro_note: Option<&str>,
 ) -> Item {
     let inputs_list: List = input_caps.iter().map(StreamReadCap::to_item).collect();
     let outputs_list: List = output_caps.iter().map(StreamWriteCap::to_write_item).collect();
@@ -1577,6 +1578,9 @@ pub(crate) fn build_weave_spec_item(
     if let Some(ro) = role_output.filter(|s| !s.trim().is_empty()) {
         pairs.push((fit!("role-output"), ro.to_string().fit()));
     }
+    if let Some(n) = intro_note.filter(|s| !s.trim().is_empty()) {
+        pairs.push((fit!("note"), n.to_string().fit()));
+    }
     assoc::Association::derive_iter(pairs).fit()
 }
 
@@ -1602,6 +1606,7 @@ pub(crate) fn build_weave_spec_from_instance(w: &WeaveInstance) -> Item {
         &w.declared_schemas,
         w.wrap_local_input,
         w.role_output.as_deref(),
+        w.intro_note.as_deref(),
     )
 }
 
@@ -2282,6 +2287,7 @@ pub(crate) fn insert_or_replace_weave_record(
         let pos = w.items.partition_point(|existing| existing.sent_at <= sent_at);
         w.items.insert(pos, rec);
     }
+    sync_weave_intro_note(w);
     if let Some(last) = w.items.last() {
         let last_preview = preview_summary_for_weave_record(db_path, w, &last.item);
         w.preview_update(&last_preview);
@@ -2358,6 +2364,7 @@ pub(crate) fn commit_snippet_result_in_weave(
         });
         let removed = w.items.len() != before;
         if removed {
+            sync_weave_intro_note(w);
             update_weave_preview_from_last(db_path, w, None);
         }
         return removed;
@@ -2414,6 +2421,7 @@ pub(crate) fn commit_snippet_result_in_weave(
         let pos = w.items.partition_point(|existing| existing.sent_at <= sent_at);
         w.items.insert(pos, rec);
     }
+    sync_weave_intro_note(w);
     update_weave_preview_from_last(db_path, w, None);
     true
 }

@@ -839,12 +839,15 @@ association 📮 🗑️
 
 ---
 
-## Interactive `kcats` Tutorial (`🎓 Learn kcats`)
+## Interactive `kcats` Tutorial (`🎓 Learn kcats`) & Starter Weaves
 
-Subverse bundles an optional, synced interactive tutorial Starter Weave (`kcats_tutorial` / `weave_kcats_tutorial`) backed by `graph_node/schemas/subverse_tutorial.json` (`TutorialLesson` and `TutorialProgress`). Only curriculum metadata (`publisher-root` and `stream-key` `"kcats:tutorial:v1"`) is bundled in binaries/APKs—lessons sync lazily over P2P via deterministic keyed stream discovery (`derive_public_keyed_stream_cap`), and learner progress is stored in a full-fledged, multi-device-synced, F2F-blind-backed-up role stream (`"tutorial"`).
+Subverse bundles 12 premade Starter Weaves (`batteries.kcats`), grouped in **`+ Starter Weaves`** across Desktop, Android, and Apple by role:
+- **Interactive (`[default? ✅]`)**: **`🎓 Learn kcats`** (`kcats_tutorial` / `weave_kcats_tutorial`) — the synced interactive `kcats` tutorial backed by `graph_node/schemas/subverse_tutorial.json` (`TutorialLesson` and `TutorialProgress`). Only curriculum metadata (`publisher-root` and `stream-key` `"kcats:tutorial:v1"`) is bundled in binaries/APKs—lessons sync lazily over P2P via deterministic keyed stream discovery (`derive_public_keyed_stream_cap`), and learner progress is stored in a multi-device-synced, F2F-blind-backed-up role stream (`"tutorial"`).
+- **Automatic Views**: Read-only live queries over `subverse.db` — **`📰 Blog Posts`**, **`🖼️ Photos`**, and **`💬 Replies & Comments`** (enabled by default; `Replies & Comments` captures all `responds_to` replies across streams, posts, chats, and replies-to-replies), plus optional **`🎙️ Voice Notes`**, **`🤝 Trusted Peers`** (trusted cryptographic `SubverseIdentity` peers excluding self), **`🛡️ Backup Health`**, **`⚡ Invoices`**, **`📍 Places`**, and **`🎬 Videos`**. Every read-only automatic-view weave supports `[note "<markdown>"]` (`WEAVE_INTRO_NOTE_ID`), rendering an explanation card at the top while empty that automatically disappears once the first real item arrives.
+- **Device Sync**: Optional device-local background importers — **`📇 Device Contacts Sync`** (`battery_contacts`) and **`📅 Device Calendar Sync`** (`battery_calendar`).
 
 ### 1. Enabling & Learning
-- **Enable in UI or REPL**: Click **`🎓 Learn kcats`** under **`+ Starter Weaves`**, or run:
+- **Enabled by default on new profiles** (or re-enable anytime under **`+ Starter Weaves`**, or in the REPL):
   ```kcats
   node [weaves enable-battery] 🔍 "kcats_tutorial" ask 📤 •🗑️
   ```
@@ -1063,11 +1066,11 @@ Inside an assistant DM weave, `assistant/src/assistant_module.kcats` provides am
 
 ## Native Contacts & Calendar Pipes, Materializer Weaves, and 1-Tap Sharing
 
-Device contacts and calendar events stay completely inert until you opt in by enabling the **📇 Contacts** (`battery_contacts`) or **📅 Calendar** (`battery_calendar`) starter weave — or by reading `node [os contacts]` / `node [os calendar]` directly. Imported native data lives exclusively in local-only `view:os_contacts` and `view:os_calendar` views scoped to your primary persona (`0`) and is never uploaded to peers or the DHT unless you explicitly share an item.
+Device contacts and calendar events stay completely inert until you opt in by enabling the **📇 Device Contacts Sync** (`battery_contacts`) or **📅 Device Calendar Sync** (`battery_calendar`) starter weave — or by reading `node [os contacts]` / `node [os calendar]` directly. Imported native data lives exclusively in local-only `view:os_contacts` and `view:os_calendar` views scoped to your primary persona (`0`) and is never uploaded to peers or the DHT unless you explicitly share an item (for cryptographic Subverse peers, use **🤝 Trusted Peers** / `identities trusted`).
 
 ### 1. Enabling Live Native Sync (Android & iOS)
 
-1. Open **Starter Weaves** and enable **📇 Contacts** and/or **📅 Calendar**.
+1. Open **Starter Weaves** and enable **📇 Device Contacts Sync** and/or **📅 Device Calendar Sync**.
 2. The weave subscribes to the lazy `node [os contacts]` / `node [os calendar]` pipe, which prompts the mobile OS permission dialog on first read (`READ_CONTACTS` / `READ_CALENDAR` on Android; `CNContactStore` / `EKEventStore` full access on iOS — no write permissions required).
 3. Once granted, the pipe delivers typed entity snapshots into `diff-assoc`, which posts minimal `[upsert id tree]` and `[tombstone id]` updates into `view:os_contacts` / `view:os_calendar` and stays live via OS change observers (`ContentObserver` on Android, `CNContactStoreDidChange` / `EKEventStoreChanged` on iOS).
 4. Enabling Contacts or Calendar on one device never auto-launches it on paired sibling devices (`[os-input]` batteries are device-local).

@@ -174,6 +174,7 @@ struct BatteryTemplate {
     icon: String,
     default_enabled: bool,
     description: String,
+    note: Option<String>,
     has_local_input: bool,
     wrap_local_input: bool,
     role_output: Option<String>,
@@ -231,6 +232,11 @@ static BATTERY_TEMPLATES: Lazy<Vec<BatteryTemplate>> = Lazy::new(|| {
             .get("description")
             .and_then(item_as_str)
             .unwrap_or_default();
+        let note = entries
+            .get("note")
+            .and_then(item_as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let has_local_input = entries
             .get("local-input?")
             .or_else(|| entries.get("local_input?"))
@@ -293,6 +299,7 @@ static BATTERY_TEMPLATES: Lazy<Vec<BatteryTemplate>> = Lazy::new(|| {
             icon,
             default_enabled,
             description,
+            note,
             has_local_input,
             wrap_local_input,
             role_output,
@@ -553,6 +560,7 @@ struct WeaveInstance {
     program_source: Option<String>,
     inline_module: Option<Item>,
     declared_schemas: Vec<String>,
+    intro_note: Option<String>,
     items: Vec<WeaveRecord>,
     local_input_pipe: Option<Handoff<Item>>,
     local_input_rx: Option<flume::Receiver<Item>>,

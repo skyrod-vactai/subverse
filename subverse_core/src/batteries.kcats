@@ -1,190 +1,8 @@
-[[[id "blog_posts"]
-  [weave_id "battery_blog_posts"]
-  [title "Blog Posts"]
-  [icon "📰"]
-  [default? ✅]
-  [description "Live reader for Markdown blog posts and documents across followed streams and your own drafts."]
-  [program [[display] 🔍 [[[d? DocumentSummary]] [[doc d?]] graph-watch liberator [[doc] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
- [[id "photos"]
-  [weave_id "battery_photos"]
-  [title "Photos"]
-  [icon "🖼️"]
-  [default? ✅]
-  [description "Live gallery of images and photos across followed streams and your library."]
-  [program [[display] 🔍 [photos graph-watch liberator [[i] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
- [[id "voice_notes"]
-  [weave_id "battery_voice_notes"]
-  [title "Voice Notes"]
-  [icon "🎙️"]
-  [default? ✅]
-  [description "Live feed of voice notes and audio recordings with inline waveform playback."]
-  [program [[display] 🔍 [[[a? Audio]] [[aud a?]] graph-watch liberator [[aud] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
- [[id "replies"]
-  [weave_id "battery_replies"]
-  [title "Replies & Comments"]
-  [icon "💬"]
-  [default? ✅]
-  [description "Live inbox of comments and replies across followed streams."]
-  [program [[display] 🔍 [[[c? Comment]] [[item c?]] graph-watch liberator [[item] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
- [[id "invoices"]
-  [weave_id "battery_invoices"]
-  [title "Invoices"]
-  [icon "⚡"]
-  [default? 🔳]
-  [description "Live feed of Lightning and payment invoices across your streams."]
-  [program [[display] 🔍 [[[i? Invoice]] [[inv i?]] graph-watch liberator [[inv] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
- [[id "places"]
-  [weave_id "battery_places"]
-  [title "Places"]
-  [icon "📍"]
-  [default? 🔳]
-  [description "Live feed of locations, coordinates, and shared addresses."]
-  [program [[display] 🔍 [[[l? Location]] [[loc l?]] graph-watch liberator [[loc] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
- [[id "videos"]
-  [weave_id "battery_videos"]
-  [title "Videos"]
-  [icon "🎬"]
-  [default? 🔳]
-  [description "Live feed of video items across followed streams."]
-  [program [[display] 🔍 [[[v? Video]] [[vid v?]] graph-watch liberator [[vid] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
- [[id "people"]
-  [weave_id "battery_people"]
-  [title "People & Identities"]
-  [icon "🤝"]
-  [default? 🔳]
-  [description "Live directory of trusted Subverse identities discovered in your trust graph."]
-  [program [[display] 🔍 [identities trusted graph-watch liberator [[i] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
- [[id "contacts"]
-  [weave_id "battery_contacts"]
-  [title "Contacts Sync"]
-  [icon "📇"]
-  [default? 🔳]
-  [os-input "contacts"]
-  [view-output "view:os_contacts"]
-  [description "Continuously imports your device address book into your local Subverse graph in the background (asks for OS Contacts permission on first run)."]
-  [program [[[emit-summary
-              [[[type Message]
-                [id "os_contacts_summary"]
-                [replace_key "os_contacts_summary"]
-                [replace ✅]
-                [notify 🔳]
-                [format "markdown"]
-                [content 1️⃣]] 🎒 association
-               over [display] 🔍 🔀 📮 🗑️]]
-             [format-contacts-summary
-              [[second] 🚜 ▶️
-               [[type] 🔍 [Person "Person"] 🔀 contains?] 🧲 ▶️ 📏
-               [1️⃣] 🎒 "### Imported Contacts\n\n| Source | Contacts |\n| --- | ---: |\n| Device Address Book | {} |" format]]
-             [send-diffs
-              [over [view_out] 🔍 🔀 [📮] 🪜 ▶️ 🗑️]]
-             [on-os
-              [over [prev] 🔍 🔀 diff-assoc
-               ⚓ [prev] 🔀 assign
-               🔀 send-diffs
-               👥 [prev] 🔍 format-contacts-summary emit-summary]]
-             [step-once
-              [👥 [os_in] 🔍 📤 •🗑️
-               [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [on-os] ↔️]]]
-            [👥 [display] 🔍 🔀
-             👥 [inputs] 🔍 first 🔀
-             [outputs] 🔍 first
-             🔳 association
-             [[display 4️⃣] [os_in 3️⃣] [view_out 2️⃣] [prev 1️⃣] [running ✅]] 🎒 association
-             👥 [display] 🔍
-             [[type Message]
-              [id "os_contacts_info"]
-              [replace_key "os_contacts_info"]
-              [replace ✅]
-              [notify 🔳]
-              [format "markdown"]
-              [content "**Background Contacts Sync**\n\nThis weave continuously imports your device address book into your local Subverse graph (local-only—nothing is shared unless you explicitly share a contact). You don't need to watch this stream; leave it running or hide it so other weaves, queries, and assistants can use your contacts."]]
-             association 📮 🗑️
-             "### Imported Contacts\n\nWaiting for device address book sync…" emit-summary
-             [[[running] 🔍] 🛡️] [🗑️ step-once] ⏳ ▶️ 🗑️]
-            let ▶️]]]
- [[id "calendar"]
-  [weave_id "battery_calendar"]
-  [title "Calendar Sync"]
-  [icon "📅"]
-  [default? 🔳]
-  [os-input "calendar"]
-  [view-output "view:os_calendar"]
-  [description "Continuously imports your device calendars and events into your local Subverse graph in the background (asks for OS Calendar permission on first run)."]
-  [program [[[non-empty-str
-              [[string?] 🛡️ ▶️ [🗑️ [📏 0 >] 🛡️ ▶️ [🗑️] [🗑️ ""] ↔️] [🗑️ ""] ↔️]]
-             [cal-label
-              [[name id] [non-empty-str [📏 0 >] 🛡️ ▶️ [🗑️ •🗑️] [🗑️ non-empty-str] ↔️] 🤹 •🗑️]]
-             [event-cal-id
-              [[part_of] 🔍 [list?] 🛡️ ▶️ [🗑️ second] [🗑️ [id] 🔍] ↔️ non-empty-str]]
-             [format-cal-summary
-              [[second] 🚜 ▶️
-               👥 [[type] 🔍 [CalendarEvent "CalendarEvent"] 🔀 contains?] 🧲 ▶️
-               👥 📏 ⚓
-               [event-cal-id] 🚜 ▶️ [frequencies] assemble
-               🔀 [[type] 🔍 [Calendar "Calendar"] 🔀 contains?] 🧲 ▶️
-               [👥 [id] 🔍 non-empty-str 🔀 cal-label pair] 🚜 ▶️ association
-               🔀
-               [•👥 🍫 ⚓ 👥 🎁 •🔀 🔍 non-empty-str
-                [📏 0 >] 🛡️ ▶️ [🗑️ •🗑️] [🗑️] ↔️
-                🔀 [2️⃣ 1️⃣] 🎒 "| {} | {} |" format] 🚜 ▶️ •🗑️
-               [empty?] 🛡️ ▶️
-               [🗑️ 🗑️ 🗑️ "### Imported Calendars\n\nNo calendar events found yet."]
-               ["\n" interpose "" 🔀 [🔗] 🪜 ▶️
-                🔀 [2️⃣ 1️⃣] 🎒 "### Imported Calendars\n\n| Calendar | Events |\n| --- | ---: |\n{}\n| **Total** | **{}** |" format]
-               ↔️]]
-             [emit-summary
-              [[[type Message]
-                [id "os_calendar_summary"]
-                [replace_key "os_calendar_summary"]
-                [replace ✅]
-                [notify 🔳]
-                [format "markdown"]
-                [content 1️⃣]] 🎒 association
-               over [display] 🔍 🔀 📮 🗑️]]
-             [send-diffs
-              [over [view_out] 🔍 🔀 [📮] 🪜 ▶️ 🗑️]]
-             [on-os
-              [over [prev] 🔍 🔀 diff-assoc
-               ⚓ [prev] 🔀 assign
-               🔀 send-diffs
-               👥 [prev] 🔍 format-cal-summary emit-summary]]
-             [step-once
-              [👥 [os_in] 🔍 📤 •🗑️
-               [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [on-os] ↔️]]]
-            [👥 [display] 🔍 🔀
-             👥 [inputs] 🔍 first 🔀
-             [outputs] 🔍 first
-             🔳 association
-             [[display 4️⃣] [os_in 3️⃣] [view_out 2️⃣] [prev 1️⃣] [running ✅]] 🎒 association
-             👥 [display] 🔍
-             [[type Message]
-              [id "os_calendar_info"]
-              [replace_key "os_calendar_info"]
-              [replace ✅]
-              [notify 🔳]
-              [format "markdown"]
-              [content "**Background Calendar Sync**\n\nThis weave continuously imports your device calendars and events into your local Subverse graph (local-only—nothing is shared unless you explicitly share an event). You don't need to watch this stream; leave it running or hide it so other weaves, queries, and assistants can use your schedule."]]
-             association 📮 🗑️
-             "### Imported Calendars\n\nWaiting for device calendar sync…" emit-summary
-             [[[running] 🔍] 🛡️] [🗑️ step-once] ⏳ ▶️ 🗑️]
-            let ▶️]]]
- [[id "backup_health"]
-  [weave_id "battery_backup_health"]
-  [title "Backup Health"]
-  [icon "🛡️"]
-  [default? 🔳]
-  [description "Live materialized backup progress bars per device, updated automatically as backup providers receive new chunks."]
-  [program [[display] 🔍
-            [[[m? Message]] [[msg m?]] graph-watch liberator
-             [[[msg content] 🔍] [🔳] 🩹 ▶️] each
-             [[[type] 🔍] [🔳] 🩹 ▶️ [BackupStatus "BackupStatus"] 🔀 contains?] keep
-             [[[manifest_stream_id] 🔍] [🔳] 🩹 ▶️ [string?] 🛡️ [🗑️ 📏 0 >] [🔳] ⚖️ ▶️] keep
-             [backup-status->health] each] 🪄 pump]]]
- [[id "kcats_tutorial"]
+[[[id "kcats_tutorial"]
   [weave_id "weave_kcats_tutorial"]
   [title "🎓 Learn kcats"]
   [icon "🎓"]
-  [default? 🔳]
+  [default? ✅]
   [local-input? ✅]
   [wrap-input? ✅]
   [role-output "tutorial"]
@@ -469,5 +287,196 @@
              [[display 5️⃣] [curriculum_watch 4️⃣] [progress_out 3️⃣] [local_in 2️⃣] [progress_watch 1️⃣]
               [shown_id ""] [running ✅]] 🎒 association
              reconcile
+             [[[running] 🔍] 🛡️] [🗑️ step-once] ⏳ ▶️ 🗑️]
+            let ▶️]]]
+ [[id "blog_posts"]
+  [weave_id "battery_blog_posts"]
+  [title "Blog Posts"]
+  [icon "📰"]
+  [default? ✅]
+  [description "Automatic reader for Markdown blog posts and documents across your chats, drafts, and followed streams."]
+  [note "**📰 Blog Posts — Automatic View**\n\nMarkdown documents and blog posts from your followed publishers, group rooms, chats, and local drafts appear here automatically.\n\n*You don't need to post directly into this weave — compose a Markdown document (`📝`) anywhere or `follow` a publisher, and this note disappears once your first post arrives. Hiding or deleting this weave never deletes your documents.*"]
+  [program [[display] 🔍 [[[d? DocumentSummary]] [[doc d?]] graph-watch liberator [[doc] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
+ [[id "photos"]
+  [weave_id "battery_photos"]
+  [title "Photos"]
+  [icon "🖼️"]
+  [default? ✅]
+  [description "Automatic gallery of photos and images across your chats, library, and followed streams."]
+  [note "**🖼️ Photos — Automatic View**\n\nImages and photos shared in your chats, group rooms, media library, and followed streams appear here automatically (with `List` and `Grid` views).\n\n*You don't need to post directly into this weave — share or attach an image (`🖼️`) in any conversation and this note disappears once your first photo arrives. Hiding or deleting this weave never deletes your photos.*"]
+  [program [[display] 🔍 [photos graph-watch liberator [[i] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
+ [[id "replies"]
+  [weave_id "battery_replies"]
+  [title "Replies & Comments"]
+  [icon "💬"]
+  [default? ✅]
+  [description "Automatic inbox of replies and comments across your chats, threads, and followed streams."]
+  [note "**💬 Replies & Comments — Automatic View**\n\nReplies (`responds_to`) to blog posts, messages, media, and your own replies across chats, group rooms, and followed streams gather here automatically.\n\n*You don't need to post directly into this weave — use **Respond** on any item in a conversation or stream, and this note disappears once the first reply arrives.*"]
+  [program [[display] 🔍 [[[c? [[responds_to [☯️ ☯️]]]]] [[item c?]] graph-watch liberator [[item] 🔍] each [[no_branch?] 🔍 ☯️] keep [[id] 🔍] unique-by] 🪄 pump]]]
+ [[id "voice_notes"]
+  [weave_id "battery_voice_notes"]
+  [title "Voice Notes"]
+  [icon "🎙️"]
+  [default? 🔳]
+  [description "Automatic feed of voice notes and audio recordings with inline waveform playback."]
+  [note "**🎙️ Voice Notes — Automatic View**\n\nVoice notes and audio recordings from your chats, group rooms, and followed streams appear here automatically with inline waveform playback.\n\n*You don't need to post directly into this weave — record or share a voice note (`🎙️`) in any conversation and this note disappears once your first recording arrives.*"]
+  [program [[display] 🔍 [[[a? Audio]] [[aud a?]] graph-watch liberator [[aud] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
+ [[id "people"]
+  [weave_id "battery_people"]
+  [title "Trusted Peers"]
+  [icon "🤝"]
+  [default? 🔳]
+  [description "Automatic directory of Subverse peers, contacts, and publishers in your trust graph."]
+  [note "**🤝 Trusted Peers — Automatic View**\n\nCryptographic Subverse peers and public publishers in your trust graph — people you paired with via QR, accepted introductions from, or `follow`ed — appear here automatically.\n\n*(Looking for your phone or computer's local address book instead? Enable **📇 Device Contacts Sync** from Starter Weaves.) This note disappears once your first trusted peer appears.*"]
+  [program [[display] 🔍 [node [personas trust-scope] 🔍 🔳 ask 📤 •🗑️ second [[i? SubverseIdentity [[address [1️⃣ = ☯️]]]]] 🎒 [i?] trusted graph-watch liberator [[i] 🔍] each [[address id] [or] 🤹 •🗑️] unique-by] 🪄 pump]]]
+ [[id "backup_health"]
+  [weave_id "battery_backup_health"]
+  [title "Backup Health"]
+  [icon "🛡️"]
+  [default? 🔳]
+  [description "Automatic per-device encrypted backup progress bars as peer backup providers sync chunks."]
+  [note "**🛡️ Backup Health — Automatic View**\n\nShows live encrypted blind-backup progress per device once a trusted peer accepts a backup offer for your streams.\n\n*You don't need to post directly into this weave — configure peer backup with a trusted contact and this note disappears as soon as the first backup status receipt arrives.*"]
+  [program [[display] 🔍
+            [[[m? Message]] [[msg m?]] graph-watch liberator
+             [[[msg content] 🔍] [🔳] 🩹 ▶️] each
+             [[[type] 🔍] [🔳] 🩹 ▶️ [BackupStatus "BackupStatus"] 🔀 contains?] keep
+             [[[manifest_stream_id] 🔍] [🔳] 🩹 ▶️ [string?] 🛡️ [🗑️ 📏 0 >] [🔳] ⚖️ ▶️] keep
+             [backup-status->health] each] 🪄 pump]]]
+ [[id "invoices"]
+  [weave_id "battery_invoices"]
+  [title "Invoices"]
+  [icon "⚡"]
+  [default? 🔳]
+  [description "Automatic feed of Lightning and payment invoices across your chats and followed streams."]
+  [note "**⚡ Invoices — Automatic View**\n\nLightning (`BOLT11`) and payment invoices shared in your chats, workflows, or followed streams appear here automatically.\n\n*You don't need to post directly into this weave — invoices appear automatically when received or published, and this note disappears once the first invoice arrives.*"]
+  [program [[display] 🔍 [[[i? Invoice]] [[inv i?]] graph-watch liberator [[inv] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
+ [[id "places"]
+  [weave_id "battery_places"]
+  [title "Places"]
+  [icon "📍"]
+  [default? 🔳]
+  [description "Automatic feed of shared locations, coordinates, and addresses across your streams."]
+  [note "**📍 Places — Automatic View**\n\nLocations, coordinates, and structured places shared across your chats and followed streams appear here automatically.\n\n*You don't need to post directly into this weave — places appear automatically when shared, and this note disappears once the first location arrives.*"]
+  [program [[display] 🔍 [[[l? Location]] [[loc l?]] graph-watch liberator [[loc] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
+ [[id "videos"]
+  [weave_id "battery_videos"]
+  [title "Videos"]
+  [icon "🎬"]
+  [default? 🔳]
+  [description "Automatic feed of video items across your chats and followed streams."]
+  [note "**🎬 Videos — Automatic View**\n\nVideo items published across your chats and followed streams appear here automatically.\n\n*You don't need to post directly into this weave — videos appear automatically when shared, and this note disappears once the first video arrives.*"]
+  [program [[display] 🔍 [[[v? Video]] [[vid v?]] graph-watch liberator [[vid] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
+ [[id "contacts"]
+  [weave_id "battery_contacts"]
+  [title "Device Contacts Sync"]
+  [icon "📇"]
+  [default? 🔳]
+  [os-input "contacts"]
+  [view-output "view:os_contacts"]
+  [description "Continuously imports your phone or OS address book into your local Subverse graph in the background (asks for Contacts permission on first run)."]
+  [program [[[emit-summary
+              [[[type Message]
+                [id "os_contacts_summary"]
+                [replace_key "os_contacts_summary"]
+                [replace ✅]
+                [notify 🔳]
+                [format "markdown"]
+                [content 1️⃣]] 🎒 association
+               over [display] 🔍 🔀 📮 🗑️]]
+             [format-contacts-summary
+              [[second] 🚜 ▶️
+               [[type] 🔍 [Person "Person"] 🔀 contains?] 🧲 ▶️ 📏
+               [1️⃣] 🎒 "### Imported Contacts\n\n| Source | Contacts |\n| --- | ---: |\n| Device Address Book | {} |" format]]
+             [send-diffs
+              [over [view_out] 🔍 🔀 [📮] 🪜 ▶️ 🗑️]]
+             [on-os
+              [over [prev] 🔍 🔀 diff-assoc
+               ⚓ [prev] 🔀 assign
+               🔀 send-diffs
+               👥 [prev] 🔍 format-contacts-summary emit-summary]]
+             [step-once
+              [👥 [os_in] 🔍 📤 •🗑️
+               [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [on-os] ↔️]]]
+            [👥 [display] 🔍 🔀
+             👥 [inputs] 🔍 first 🔀
+             [outputs] 🔍 first
+             🔳 association
+             [[display 4️⃣] [os_in 3️⃣] [view_out 2️⃣] [prev 1️⃣] [running ✅]] 🎒 association
+             👥 [display] 🔍
+             [[type Message]
+              [id "os_contacts_info"]
+              [replace_key "os_contacts_info"]
+              [replace ✅]
+              [notify 🔳]
+              [format "markdown"]
+              [content "**📇 Device Contacts Sync (Local Address Book)**\n\nContinuously imports your phone or computer's OS address book into your local Subverse graph (**local-only** — nothing leaves your device unless you explicitly share a contact card; for cryptographic Subverse peers, see **🤝 Trusted Peers**).\n\nYou don't need to write to or watch this weave; leave it running or hide it so other weaves, queries, and assistants can use your address book."]]
+             association 📮 🗑️
+             "### Imported Contacts\n\nWaiting for device address book sync…" emit-summary
+             [[[running] 🔍] 🛡️] [🗑️ step-once] ⏳ ▶️ 🗑️]
+            let ▶️]]]
+ [[id "calendar"]
+  [weave_id "battery_calendar"]
+  [title "Device Calendar Sync"]
+  [icon "📅"]
+  [default? 🔳]
+  [os-input "calendar"]
+  [view-output "view:os_calendar"]
+  [description "Continuously imports your phone or OS calendars and events into your local Subverse graph in the background (asks for Calendar permission on first run)."]
+  [program [[[non-empty-str
+              [[string?] 🛡️ ▶️ [🗑️ [📏 0 >] 🛡️ ▶️ [🗑️] [🗑️ ""] ↔️] [🗑️ ""] ↔️]]
+             [cal-label
+              [[name id] [non-empty-str [📏 0 >] 🛡️ ▶️ [🗑️ •🗑️] [🗑️ non-empty-str] ↔️] 🤹 •🗑️]]
+             [event-cal-id
+              [[part_of] 🔍 [list?] 🛡️ ▶️ [🗑️ second] [🗑️ [id] 🔍] ↔️ non-empty-str]]
+             [format-cal-summary
+              [[second] 🚜 ▶️
+               👥 [[type] 🔍 [CalendarEvent "CalendarEvent"] 🔀 contains?] 🧲 ▶️
+               👥 📏 ⚓
+               [event-cal-id] 🚜 ▶️ [frequencies] assemble
+               🔀 [[type] 🔍 [Calendar "Calendar"] 🔀 contains?] 🧲 ▶️
+               [👥 [id] 🔍 non-empty-str 🔀 cal-label pair] 🚜 ▶️ association
+               🔀
+               [•👥 🍫 ⚓ 👥 🎁 •🔀 🔍 non-empty-str
+                [📏 0 >] 🛡️ ▶️ [🗑️ •🗑️] [🗑️] ↔️
+                🔀 [2️⃣ 1️⃣] 🎒 "| {} | {} |" format] 🚜 ▶️ •🗑️
+               [empty?] 🛡️ ▶️
+               [🗑️ 🗑️ 🗑️ "### Imported Calendars\n\nNo calendar events found yet."]
+               ["\n" interpose "" 🔀 [🔗] 🪜 ▶️
+                🔀 [2️⃣ 1️⃣] 🎒 "### Imported Calendars\n\n| Calendar | Events |\n| --- | ---: |\n{}\n| **Total** | **{}** |" format]
+               ↔️]]
+             [emit-summary
+              [[[type Message]
+                [id "os_calendar_summary"]
+                [replace_key "os_calendar_summary"]
+                [replace ✅]
+                [notify 🔳]
+                [format "markdown"]
+                [content 1️⃣]] 🎒 association
+               over [display] 🔍 🔀 📮 🗑️]]
+             [send-diffs
+              [over [view_out] 🔍 🔀 [📮] 🪜 ▶️ 🗑️]]
+             [on-os
+              [over [prev] 🔍 🔀 diff-assoc
+               ⚓ [prev] 🔀 assign
+               🔀 send-diffs
+               👥 [prev] 🔍 format-cal-summary emit-summary]]
+             [step-once
+              [👥 [os_in] 🔍 📤 •🗑️
+               [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [on-os] ↔️]]]
+            [👥 [display] 🔍 🔀
+             👥 [inputs] 🔍 first 🔀
+             [outputs] 🔍 first
+             🔳 association
+             [[display 4️⃣] [os_in 3️⃣] [view_out 2️⃣] [prev 1️⃣] [running ✅]] 🎒 association
+             👥 [display] 🔍
+             [[type Message]
+              [id "os_calendar_info"]
+              [replace_key "os_calendar_info"]
+              [replace ✅]
+              [notify 🔳]
+              [format "markdown"]
+              [content "**📅 Device Calendar Sync (Local Schedule)**\n\nContinuously imports your phone or computer's OS calendars and events into your local Subverse graph (**local-only** — nothing leaves your device unless you explicitly share an event).\n\nYou don't need to write to or watch this weave; leave it running or hide it so other weaves, queries, and assistants can use your schedule."]]
+             association 📮 🗑️
+             "### Imported Calendars\n\nWaiting for device calendar sync…" emit-summary
              [[[running] 🔍] 🛡️] [🗑️ step-once] ⏳ ▶️ 🗑️]
             let ▶️]]]]

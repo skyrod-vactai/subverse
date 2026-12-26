@@ -2,6 +2,43 @@
 use crate::*;
 
 
+pub(crate) const WEAVE_INTRO_NOTE_ID: &str = "__weave_intro_note__";
+
+pub(crate) fn make_weave_intro_note_record(note_markdown: &str) -> WeaveRecord {
+    let item = assoc::Association::derive_iter([
+        (fit!("type"), fit!("Message")),
+        (fit!("id"), WEAVE_INTRO_NOTE_ID.to_string().fit()),
+        (fit!("replace_key"), WEAVE_INTRO_NOTE_ID.to_string().fit()),
+        (fit!("replace"), true.fit()),
+        (fit!("notify"), Item::Nothing),
+        (fit!("format"), fit!("markdown")),
+        (fit!("content"), note_markdown.to_string().fit()),
+    ])
+    .fit();
+    WeaveRecord {
+        id: WEAVE_INTRO_NOTE_ID.to_string(),
+        sent_at: 0,
+        item,
+    }
+}
+
+/// Ensures `WEAVE_INTRO_NOTE_ID` is present iff `w` has an `intro_note` and zero real items,
+/// automatically removing the explanation note once the first real item arrives.
+pub(crate) fn sync_weave_intro_note(w: &mut WeaveInstance) {
+    let has_real_items = w.items.iter().any(|r| r.id != WEAVE_INTRO_NOTE_ID);
+    if has_real_items || w.intro_note.is_none() {
+        w.items.retain(|r| r.id != WEAVE_INTRO_NOTE_ID);
+        return;
+    }
+    if let Some(ref md) = w.intro_note {
+        if let Some(existing) = w.items.iter_mut().find(|r| r.id == WEAVE_INTRO_NOTE_ID) {
+            *existing = make_weave_intro_note_record(md);
+        } else {
+            w.items.push(make_weave_intro_note_record(md));
+        }
+    }
+}
+
 pub(crate) fn ensure_workspace_weave(guard: &mut SessionInner) {
     if guard.weaves.contains_key("workspace") {
         return;
@@ -51,6 +88,7 @@ pub(crate) fn ensure_workspace_weave(guard: &mut SessionInner) {
         program_source: None,
         inline_module: None,
         declared_schemas: Vec::new(),
+        intro_note: None,
         items: vec![WeaveRecord {
             id: "w_0".to_string(),
             sent_at: base_ts - 200_000,
@@ -234,6 +272,7 @@ pub(crate) struct ParsedCustomWeaveMeta {
     pub(crate) provenance_override: Option<String>,
     pub(crate) inline_module: Option<Item>,
     pub(crate) declared_schemas: Vec<String>,
+    pub(crate) intro_note: Option<String>,
 }
 
 pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCustomWeaveMeta, String> {
@@ -360,6 +399,14 @@ pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCus
         .filter_map(|i| item_as_str(&i))
         .filter(|s| !s.trim().is_empty())
         .collect();
+    let intro_note = tpl_opt
+        .and_then(|tpl| tpl.note.clone())
+        .or_else(|| {
+            spec.get("note")
+                .and_then(item_as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
     Ok(ParsedCustomWeaveMeta {
         spec,
         title,
@@ -382,6 +429,7 @@ pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCus
         provenance_override,
         inline_module,
         declared_schemas,
+        intro_note,
     })
 }
 
@@ -446,7 +494,7 @@ pub(crate) fn build_paused_custom_weave_instance(
         Some(Item::List(l)) => l.iter().filter_map(item_as_str).collect(),
         _ => Vec::new(),
     };
-    Ok(WeaveInstance {
+    let mut inst = WeaveInstance {
         summary: WeaveSummary {
             weave_id: meta.weave_id,
             title: meta.title,
@@ -492,6 +540,7 @@ pub(crate) fn build_paused_custom_weave_instance(
         program_source: Some(meta.program_source),
         inline_module: meta.inline_module,
         declared_schemas: meta.declared_schemas,
+        intro_note: meta.intro_note,
         items: Vec::new(),
         local_input_pipe: None,
         local_input_rx: None,
@@ -503,7 +552,9 @@ pub(crate) fn build_paused_custom_weave_instance(
         scope_modes: HashMap::new(),
         snippet_bases: HashMap::new(),
         snippet_logs: HashMap::new(),
-    })
+    };
+    sync_weave_intro_note(&mut inst);
+    Ok(inst)
 }
 
 pub(crate) fn launch_custom_weave_instance(
@@ -556,6 +607,7 @@ pub(crate) async fn launch_custom_weave_instance_async(
     let program_source = meta.program_source;
     let inline_module = meta.inline_module;
     let declared_schemas = meta.declared_schemas;
+    let intro_note = meta.intro_note;
     let resolved_prog = raw_prog.clone();
 
     let raw_outputs = extract_spec_list(spec.get("outputs"));
@@ -896,7 +948,7 @@ pub(crate) async fn launch_custom_weave_instance_async(
         )
     });
 
-    let instance = WeaveInstance {
+    let mut instance = WeaveInstance {
         summary: WeaveSummary {
             weave_id,
             title,
@@ -908,7 +960,7 @@ pub(crate) async fn launch_custom_weave_instance_async(
             preview: if has_local_input {
                 "Interactive weave running".to_string()
             } else {
-                "Live weave running".to_string()
+                "Automatic view running".to_string()
             },
             source_count,
             output_count,
@@ -944,6 +996,7 @@ pub(crate) async fn launch_custom_weave_instance_async(
         program_source: Some(program_source),
         inline_module,
         declared_schemas,
+        intro_note,
         items: Vec::new(),
         local_input_pipe: ui_sink_opt,
         local_input_rx: None,
@@ -956,6 +1009,7 @@ pub(crate) async fn launch_custom_weave_instance_async(
         snippet_bases: HashMap::new(),
         snippet_logs: HashMap::new(),
     };
+    sync_weave_intro_note(&mut instance);
     Ok((instance, display_rx))
 }
 
@@ -1227,6 +1281,7 @@ pub(crate) fn apply_persisted_weave_item(
                 }
                 if let Some(prev) = guard.weaves.get(&wid) {
                     inst.items = prev.items.clone();
+                    sync_weave_intro_note(&mut inst);
                     inst.seen_msg_ids = prev.seen_msg_ids.clone();
                     if inst.explicit_notify_policy.is_none() {
                         inst.explicit_notify_policy = prev.explicit_notify_policy.clone();
@@ -1302,6 +1357,10 @@ pub(crate) fn apply_persisted_weave_item(
                 }
                 if !declared_schemas.is_empty() {
                     ex.declared_schemas = declared_schemas;
+                }
+                if let Some(ref m) = incoming_meta_opt {
+                    ex.intro_note = m.intro_note.clone();
+                    sync_weave_intro_note(ex);
                 }
                 if let Some(np) = entries
                     .get("notify_policy")
@@ -1589,6 +1648,7 @@ pub(crate) fn apply_persisted_weave_item(
         program_item: prog_item,
         inline_module,
         declared_schemas,
+        intro_note: None,
         items: Vec::new(),
         local_input_pipe: Some(pipe),
         local_input_rx: Some(rx),
@@ -1710,6 +1770,14 @@ pub(crate) fn persisted_battery_program_is_stale(spec_item: &Item) -> bool {
             }
         }
     }
+    let persisted_note = entries
+        .get("note")
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if persisted_note != tpl.note {
+        return true;
+    }
     let persisted_citation_prefix = entries
         .get("citation-prefix")
         .or_else(|| entries.get("citation_prefix"))
@@ -1751,6 +1819,9 @@ pub(crate) fn build_battery_spec_item(b: &BatteryTemplate) -> Item {
     }
     if let Some(ref m) = b.inline_module {
         pairs.push((fit!("module"), m.clone()));
+    }
+    if let Some(ref n) = b.note {
+        pairs.push((fit!("note"), n.clone().fit()));
     }
     assoc::Association::derive_iter(pairs).fit()
 }
@@ -1799,7 +1870,8 @@ pub(crate) fn enable_battery_weave_locked(
             || existing
                 .task_handle
                 .as_ref()
-                .is_none_or(|t| !matches!(t, Item::Task(tp) if tp.status_str() == "running"));
+                .is_none_or(|t| !matches!(t, Item::Task(tp) if tp.status_str() == "running"))
+            || persisted_battery_program_is_stale(&build_weave_spec_from_instance(existing));
         let was_hidden = existing.is_hidden;
         if !needs_relaunch {
             if was_hidden {
@@ -2079,6 +2151,7 @@ pub(crate) fn resume_weave_locked(
             guard.handoff_labels.extend(new_labels);
             let (old_items, old_seen, old_explicit, old_hidden, old_battery) = old_state;
             inst.items = old_items;
+            sync_weave_intro_note(&mut inst);
             inst.seen_msg_ids = old_seen;
             if inst.explicit_notify_policy.is_none() {
                 inst.explicit_notify_policy = old_explicit
@@ -2531,6 +2604,7 @@ pub(crate) fn ensure_peer_weave_locked(
         ),
         inline_module: None,
         declared_schemas: Vec::new(),
+        intro_note: None,
         items: Vec::new(),
         local_input_pipe: Some(dm_pipe),
         local_input_rx: Some(dm_rx),
@@ -2755,6 +2829,7 @@ pub(crate) fn ensure_group_weave_locked(
         ),
         inline_module: None,
         declared_schemas: Vec::new(),
+        intro_note: None,
         items: Vec::new(),
         local_input_pipe: Some(pipe.clone()),
         local_input_rx: Some(rx),

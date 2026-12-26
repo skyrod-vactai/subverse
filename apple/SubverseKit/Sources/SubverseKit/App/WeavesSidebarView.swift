@@ -224,7 +224,7 @@ public struct WeavesSidebarView: View {
     }
 }
 
-/// Starter Weaves gallery (`batteries.kcats`) allowing one-tap installation.
+/// Starter Weaves gallery (`batteries.kcats`) grouped by role allowing one-tap installation.
 public struct StarterWeavesSheet: View {
     @Bindable var runtime: SubverseRuntime
     @Environment(\.dismiss) private var dismiss
@@ -233,35 +233,86 @@ public struct StarterWeavesSheet: View {
         self.runtime = runtime
     }
 
+    private struct StarterGroup: Identifiable {
+        let id: String
+        let title: String
+        let subtitle: String
+        let items: [StarterWeaveInfo]
+    }
+
+    private var groupedStarters: [StarterGroup] {
+        let all = runtime.starterWeaves
+        let groups: [StarterGroup] = [
+            StarterGroup(
+                id: "interactive",
+                title: "Interactive",
+                subtitle: "Interactive weaves you send answers or commands to.",
+                items: all.filter { $0.batteryId == "kcats_tutorial" }
+            ),
+            StarterGroup(
+                id: "automatic_views",
+                title: "Automatic Views",
+                subtitle: "Read-only live views — populate automatically from your chats and followed streams.",
+                items: all.filter {
+                    $0.batteryId != "kcats_tutorial"
+                        && $0.batteryId != "contacts"
+                        && $0.batteryId != "calendar"
+                }
+            ),
+            StarterGroup(
+                id: "device_sync",
+                title: "Device Sync",
+                subtitle: "Local-only background importers from this device.",
+                items: all.filter { $0.batteryId == "contacts" || $0.batteryId == "calendar" }
+            ),
+        ]
+        return groups.filter { !$0.items.isEmpty }
+    }
+
+    @ViewBuilder
+    private func starterRow(_ starter: StarterWeaveInfo) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(starter.icon.isEmpty ? "🧶" : starter.icon)
+                .font(.title2)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(starter.title)
+                    .font(.headline)
+                if !starter.description.isEmpty {
+                    Text(starter.description)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if starter.installed {
+                Label("Enabled", systemImage: "checkmark.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.green)
+            } else {
+                Button("Enable") {
+                    Task { await runtime.enableBatteryWeave(starter.batteryId) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
     public var body: some View {
         NavigationStack {
-            List(runtime.starterWeaves, id: \.batteryId) { starter in
-                HStack(alignment: .top, spacing: 12) {
-                    Text(starter.icon.isEmpty ? "🧶" : starter.icon)
-                        .font(.title2)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(starter.title)
-                            .font(.headline)
-                        if !starter.description.isEmpty {
-                            Text(starter.description)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
+            List {
+                ForEach(groupedStarters) { group in
+                    Section {
+                        ForEach(group.items, id: \.batteryId) { starter in
+                            starterRow(starter)
                         }
-                    }
-                    Spacer()
-                    if starter.installed {
-                        Label("Enabled", systemImage: "checkmark.circle.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.green)
-                    } else {
-                        Button("Enable") {
-                            Task { await runtime.enableBatteryWeave(starter.batteryId) }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                    } header: {
+                        Text(group.title)
+                    } footer: {
+                        Text(group.subtitle)
                     }
                 }
-                .padding(.vertical, 4)
             }
             .navigationTitle("Starter Weaves")
             .toolbar {
@@ -270,7 +321,7 @@ public struct StarterWeavesSheet: View {
                 }
             }
         }
-        .frame(minWidth: 380, minHeight: 400)
+        .frame(minWidth: 380, minHeight: 440)
         .onAppear { runtime.refreshWeaves() }
     }
 }

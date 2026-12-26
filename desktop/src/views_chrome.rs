@@ -1085,12 +1085,13 @@ impl SubverseDesktop {
                 } else {
                     "+ Starter Weaves"
                 };
+                let installed_count = self.starter_weaves.iter().filter(|s| s.installed).count();
                 list = list.push(
                     button(
                         row![
                             text(starter_lbl).size(12).color(p.text_primary),
                             horizontal_space(),
-                            text(format!("{}", self.starter_weaves.len()))
+                            text(format!("{installed_count}/{}", self.starter_weaves.len()))
                                 .size(11)
                                 .font(Font::MONOSPACE)
                                 .color(p.text_muted),
@@ -1104,42 +1105,81 @@ impl SubverseDesktop {
                 );
 
                 if self.show_starter_weaves {
-                    let mut catalog_col = column![].spacing(6);
-                    for s in &self.starter_weaves {
-                        let action_btn = if s.installed {
-                            button(text("Open").size(11))
-                                .padding([3, 8])
-                                .style(subtle_button(dark, true, 5.0))
-                                .on_press(Message::SelectWeave(s.weave_id.clone()))
-                        } else {
-                            button(text("+ Add").size(11))
-                                .padding([3, 8])
-                                .style(primary_button(dark, 5.0))
-                                .on_press(Message::EnableBatteryWeave(s.battery_id.clone()))
-                        };
-                        catalog_col = catalog_col.push(
-                            container(
-                                column![
-                                    row![
-                                        text(s.icon.as_str()).size(14).font(EMOJI_FONT),
-                                        selectable_text(s.title.as_str())
-                                            .size(12)
-                                            .color(p.text_primary),
-                                        horizontal_space(),
-                                        action_btn,
+                    let mut catalog_col = column![].spacing(8);
+                    let groups: [(&str, &str, fn(&StarterWeaveInfo) -> bool); 3] = [
+                        (
+                            "INTERACTIVE",
+                            "Interactive weaves you send answers or commands to",
+                            |s| s.battery_id == "kcats_tutorial",
+                        ),
+                        (
+                            "AUTOMATIC VIEWS",
+                            "Read-only live views — populate automatically from chats & followed streams",
+                            |s| !matches!(s.battery_id.as_str(), "kcats_tutorial" | "contacts" | "calendar"),
+                        ),
+                        (
+                            "DEVICE SYNC",
+                            "Local-only background importers from this device",
+                            |s| matches!(s.battery_id.as_str(), "contacts" | "calendar"),
+                        ),
+                    ];
+                    for (group_title, group_sub, pred) in groups {
+                        let members: Vec<&StarterWeaveInfo> = self
+                            .starter_weaves
+                            .iter()
+                            .filter(|s| pred(s))
+                            .collect();
+                        if members.is_empty() {
+                            continue;
+                        }
+                        let mut section_col = column![
+                            column![
+                                text(group_title)
+                                    .size(10)
+                                    .font(Font::MONOSPACE)
+                                    .color(p.accent),
+                                text(group_sub).size(10).color(p.text_muted),
+                            ]
+                            .spacing(1)
+                        ]
+                        .spacing(5);
+                        for s in members {
+                            let action_btn = if s.installed {
+                                button(text("Open").size(11))
+                                    .padding([3, 8])
+                                    .style(subtle_button(dark, true, 5.0))
+                                    .on_press(Message::SelectWeave(s.weave_id.clone()))
+                            } else {
+                                button(text("+ Add").size(11))
+                                    .padding([3, 8])
+                                    .style(primary_button(dark, 5.0))
+                                    .on_press(Message::EnableBatteryWeave(s.battery_id.clone()))
+                            };
+                            section_col = section_col.push(
+                                container(
+                                    column![
+                                        row![
+                                            text(s.icon.as_str()).size(14).font(EMOJI_FONT),
+                                            selectable_text(s.title.as_str())
+                                                .size(12)
+                                                .color(p.text_primary),
+                                            horizontal_space(),
+                                            action_btn,
+                                        ]
+                                        .spacing(6)
+                                        .align_y(Alignment::Center),
+                                        selectable_text(s.description.as_str())
+                                            .size(11)
+                                            .color(p.text_muted),
                                     ]
-                                    .spacing(6)
-                                    .align_y(Alignment::Center),
-                                    selectable_text(s.description.as_str())
-                                        .size(11)
-                                        .color(p.text_muted),
-                                ]
-                                .spacing(4),
-                            )
-                            .padding(8)
-                            .width(Length::Fill)
-                            .style(card_box(dark, s.installed, 8.0)),
-                        );
+                                    .spacing(4),
+                                )
+                                .padding(8)
+                                .width(Length::Fill)
+                                .style(card_box(dark, s.installed, 8.0)),
+                            );
+                        }
+                        catalog_col = catalog_col.push(section_col);
                     }
                     list = list.push(catalog_col);
                 }

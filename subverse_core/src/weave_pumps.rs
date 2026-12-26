@@ -1415,6 +1415,7 @@ pub(crate) fn spawn_weave_display_pump(
                             });
                             false
                         };
+                        sync_weave_intro_note(w);
                         any_updated = true;
                         (track_cursor, replaced)
                     } else {

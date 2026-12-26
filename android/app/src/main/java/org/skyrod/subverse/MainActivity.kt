@@ -3719,60 +3719,114 @@ private fun WeavesScreen(
                     HorizontalDivider()
                 }
                 if (showStarterWeaves) {
-                    items(starterWeaves, key = { "starter_${it.batteryId}" }) { s ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.22f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                    val starterGroups = listOf(
+                        Triple(
+                            "INTERACTIVE",
+                            "Interactive weaves you send answers or commands to",
+                            starterWeaves.filter { it.batteryId == "kcats_tutorial" }
+                        ),
+                        Triple(
+                            "AUTOMATIC VIEWS",
+                            "Read-only live views — populate automatically from chats & followed streams",
+                            starterWeaves.filter {
+                                it.batteryId != "kcats_tutorial" &&
+                                    it.batteryId != "contacts" &&
+                                    it.batteryId != "calendar"
+                            }
+                        ),
+                        Triple(
+                            "DEVICE SYNC",
+                            "Local-only background importers from this device",
+                            starterWeaves.filter {
+                                it.batteryId == "contacts" || it.batteryId == "calendar"
+                            }
+                        )
+                    )
+                    starterGroups.forEach { (groupTitle, groupSubtitle, members) ->
+                        if (members.isNotEmpty()) {
+                            item(key = "starter_group_$groupTitle") {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.36f),
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Row(
-                                        modifier = Modifier.weight(1f),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
-                                        Text(s.icon, style = MaterialTheme.typography.titleMedium)
                                         Text(
-                                            text = s.title,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                            text = groupTitle,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Text(
+                                            text = groupSubtitle,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
-                                    if (s.installed) {
-                                        OutlinedButton(
-                                            onClick = { onOpenWeave(s.weaveId) },
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                }
+                                HorizontalDivider()
+                            }
+                            items(members, key = { "starter_${it.batteryId}" }) { s ->
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.22f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Text("Open", style = MaterialTheme.typography.labelSmall)
+                                            Row(
+                                                modifier = Modifier.weight(1f),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(s.icon, style = MaterialTheme.typography.titleMedium)
+                                                Text(
+                                                    text = s.title,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (s.installed) {
+                                                OutlinedButton(
+                                                    onClick = { onOpenWeave(s.weaveId) },
+                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                                ) {
+                                                    Text("Open", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            } else {
+                                                Button(
+                                                    onClick = { onEnableBatteryWeave(s.batteryId, s.weaveId) },
+                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                                ) {
+                                                    Text("+ Add", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            }
                                         }
-                                    } else {
-                                        Button(
-                                            onClick = { onEnableBatteryWeave(s.batteryId, s.weaveId) },
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                                        ) {
-                                            Text("+ Add", style = MaterialTheme.typography.labelSmall)
-                                        }
+                                        Text(
+                                            text = s.description,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
                                     }
                                 }
-                                Text(
-                                    text = s.description,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                HorizontalDivider()
                             }
                         }
-                        HorizontalDivider()
                     }
                 }
             }

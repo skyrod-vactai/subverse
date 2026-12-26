@@ -322,7 +322,15 @@ impl SubverseDesktop {
             .unwrap_or(true);
         let allow_local_write = has_local_input && writable_by_active;
         let io_badge = summary_opt
-            .map(|w| format!("{} in · {} out", w.source_count, w.output_count))
+            .map(|w| {
+                if matches!(w.battery_id.as_deref(), Some("contacts" | "calendar")) {
+                    "⚙️ Background Sync".to_string()
+                } else if !w.has_local_input && w.source_count == 0 && w.output_count == 0 {
+                    "👁 Automatic View".to_string()
+                } else {
+                    format!("{} in · {} out", w.source_count, w.output_count)
+                }
+            })
             .unwrap_or_default();
         let has_program = self
             .node

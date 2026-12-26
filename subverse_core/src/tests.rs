@@ -7866,9 +7866,9 @@ END:VCARD\r\n";
 
             let ws = node.weaves();
             for expected_id in [
+                "weave_kcats_tutorial",
                 "battery_blog_posts",
                 "battery_photos",
-                "battery_voice_notes",
                 "battery_replies",
             ] {
                 let w = ws
@@ -7880,10 +7880,19 @@ END:VCARD\r\n";
                 assert_eq!(w.notify_predicate, "[silent]");
                 assert!(w.is_muted);
             }
+            assert!(
+                !ws.iter().any(|w| w.weave_id == "battery_voice_notes"),
+                "battery_voice_notes should now be optional"
+            );
 
             let catalog = node.starter_weaves();
             assert_eq!(catalog.iter().filter(|s| s.default_enabled && s.installed).count(), 4);
-            assert_eq!(catalog.iter().filter(|s| !s.default_enabled && !s.installed).count(), 6);
+            assert_eq!(catalog.iter().filter(|s| !s.default_enabled && !s.installed).count(), 8);
+
+            // Empty automatic-view weaves start with an explanatory Markdown note at the top.
+            let initial_blog_items = node.weave_items("battery_blog_posts".to_string());
+            assert_eq!(initial_blog_items.len(), 1);
+            assert_eq!(initial_blog_items[0].id, WEAVE_INTRO_NOTE_ID);
 
             // Publish a Document twice with the same [id] and once with a distinct [id] into a trusted stream.
             let mk_stream = node.eval_kcats(
@@ -7899,20 +7908,53 @@ END:VCARD\r\n";
                 let put = node.eval_kcats("workspace".to_string(), doc_cmd.to_string());
                 assert!(put.ok, "append doc failed: {:?}", put.error_message);
             }
+
+            // Also verify Replies & Comments starts with its intro note, then catches both
+            // comments on posts and replies to replies (and removes the intro note).
+            assert_eq!(
+                node.weave_items("battery_replies".to_string())
+                    .first()
+                    .map(|i| i.id.as_str()),
+                Some(WEAVE_INTRO_NOTE_ID)
+            );
+            for reply_cmd in [
+                r#""doc-dedup-1" "Nice post!" respond-to [id] "rep-1" assign 📮"#,
+                r#""rep-1" "Thanks — replying to your reply!" respond-to [id] "rep-2" assign 📮"#,
+            ] {
+                let put = node.eval_kcats("workspace".to_string(), reply_cmd.to_string());
+                assert!(put.ok, "append reply failed: {:?}", put.error_message);
+            }
             node.drop_slot(0);
 
             for _ in 0..35 {
-                if node.weave_items("battery_blog_posts".to_string()).len() >= 2 {
+                if node
+                    .weave_items("battery_blog_posts".to_string())
+                    .iter()
+                    .filter(|i| i.id != WEAVE_INTRO_NOTE_ID)
+                    .count()
+                    >= 2
+                    && node
+                        .weave_items("battery_replies".to_string())
+                        .iter()
+                        .filter(|i| i.id != WEAVE_INTRO_NOTE_ID)
+                        .count()
+                        >= 2
+                {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(80));
             }
             std::thread::sleep(Duration::from_millis(120));
-            let item_count = node.weave_items("battery_blog_posts".to_string()).len();
+            let blog_items = node.weave_items("battery_blog_posts".to_string());
             assert_eq!(
-                item_count, 2,
-                "pump-unique must deduplicate repeated Document [id] records in battery_blog_posts"
+                blog_items.len(),
+                2,
+                "intro note must disappear and unique-by must deduplicate repeated Document [id] records"
             );
+            assert!(!blog_items.iter().any(|i| i.id == WEAVE_INTRO_NOTE_ID));
+            let reply_items = node.weave_items("battery_replies".to_string());
+            assert_eq!(reply_items.len(), 2);
+            assert!(!reply_items.iter().any(|i| i.id == WEAVE_INTRO_NOTE_ID));
 
             // Deleting a default battery removes it from active weaves.
             let del = node.delete_weave("battery_blog_posts".to_string());
@@ -7949,13 +7991,23 @@ END:VCARD\r\n";
         assert!(re_en.ok, "re-enable battery failed: {:?}", re_en.error_message);
         let mut restored_count = 0usize;
         for _ in 0..35 {
-            restored_count = node2.weave_items("battery_blog_posts".to_string()).len();
+            restored_count = node2
+                .weave_items("battery_blog_posts".to_string())
+                .iter()
+                .filter(|i| i.id != WEAVE_INTRO_NOTE_ID)
+                .count();
             if restored_count >= 2 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(80));
         }
         assert_eq!(restored_count, 2);
+        assert!(
+            !node2
+                .weave_items("battery_blog_posts".to_string())
+                .iter()
+                .any(|i| i.id == WEAVE_INTRO_NOTE_ID)
+        );
 
         let _ = std::fs::remove_file(&db_path);
     }
@@ -8016,9 +8068,9 @@ END:VCARD\r\n";
         std::thread::sleep(Duration::from_millis(250));
 
         for wid in [
+            "weave_kcats_tutorial",
             "battery_blog_posts",
             "battery_photos",
-            "battery_voice_notes",
             "battery_replies",
         ] {
             let w = node2
@@ -8047,12 +8099,13 @@ END:VCARD\r\n";
         }
 
         // Also verify all optional starter batteries launch and stay running, and resume cleanly.
-        for bid in ["invoices", "places", "videos", "people"] {
+        for bid in ["voice_notes", "invoices", "places", "videos", "people"] {
             let res = node2.enable_battery_weave(bid.to_string());
             assert!(res.ok, "enable_battery_weave({bid}) failed: {:?}", res.error_message);
         }
         std::thread::sleep(Duration::from_millis(250));
         for wid in [
+            "battery_voice_notes",
             "battery_invoices",
             "battery_places",
             "battery_videos",
@@ -8065,6 +8118,16 @@ END:VCARD\r\n";
                 .unwrap_or_else(|| panic!("expected {wid}"));
             assert!(w.is_running, "{wid} should stay running after launch");
         }
+        // Trusted Peers excludes self, so with zero peers it displays its intro explanation note.
+        let people_weave = node2
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id == "battery_people")
+            .unwrap();
+        assert_eq!(people_weave.title, "Trusted Peers");
+        let people_items = node2.weave_items("battery_people".to_string());
+        assert_eq!(people_items.len(), 1);
+        assert_eq!(people_items[0].id, WEAVE_INTRO_NOTE_ID);
 
         // Pausing and resuming a battery weave must also keep it running.
         let p = node2.pause_weave("battery_blog_posts".to_string());
@@ -8129,6 +8192,7 @@ END:VCARD\r\n";
             program_source: None,
             inline_module: None,
             declared_schemas: Vec::new(),
+            intro_note: None,
             items: Vec::new(),
             local_input_pipe: None,
             local_input_rx: None,
