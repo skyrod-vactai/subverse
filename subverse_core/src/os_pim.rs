@@ -255,15 +255,15 @@ pub(crate) fn spawn_view_sink_pipe(
             while let Ok(next) = rx.try_recv() {
                 batch.push(next);
             }
-            let total_writes = {
-                let Ok(shared) = kcats_db::open_shared_store(&db_path_bg) else {
-                    continue;
-                };
-                let Ok(mut store) = shared.lock() else {
-                    continue;
-                };
-                let ts = now_unix_secs();
-                let mut writes = 0usize;
+            let db_path_job = db_path_bg.clone();
+            let view_id_job = view_id_bg.clone();
+            let total_writes = tokio::task::spawn_blocking(move || {
+                // Flatten all typed items BEFORE acquiring the SQLite store lock.
+                let mut prepared: Vec<(
+                    String,
+                    Vec<graph_store::DesiredNode>,
+                    Vec<graph_store::DesiredEdge>,
+                )> = Vec::with_capacity(batch.len());
                 for cmd in batch {
                     let Item::List(parts) = cmd else {
                         continue;
@@ -277,34 +277,41 @@ pub(crate) fn spawn_view_sink_pipe(
                     };
                     match op_name.as_str() {
                         "upsert" if parts.len() >= 3 => {
-                            let typed_tree = parts[2].clone();
                             let Ok((nodes, edges)) =
-                                flatten_typed_item(&target_id, &typed_tree, MAX_OS_ENTITY_NODES)
+                                flatten_typed_item(&target_id, &parts[2], MAX_OS_ENTITY_NODES)
                             else {
                                 continue;
                             };
-                            if let Ok(stats) = store.apply_view_entity_diff(
-                                &view_id_bg,
-                                &target_id,
-                                &nodes,
-                                &edges,
-                                ts,
-                            ) {
-                                writes += stats.total_writes();
-                            }
+                            prepared.push((target_id, nodes, edges));
                         }
                         "tombstone" => {
-                            if let Ok(stats) =
-                                store.apply_view_entity_diff(&view_id_bg, &target_id, &[], &[], ts)
-                            {
-                                writes += stats.total_writes();
-                            }
+                            prepared.push((target_id, Vec::new(), Vec::new()));
                         }
                         _ => {}
                     }
                 }
+                if prepared.is_empty() {
+                    return 0usize;
+                }
+                let ts = now_unix_secs();
+                let mut writes = 0usize;
+                for chunk in prepared.chunks(512) {
+                    let Ok(shared) = kcats_db::open_shared_store(&db_path_job) else {
+                        continue;
+                    };
+                    let Ok(mut store) = shared.lock() else {
+                        continue;
+                    };
+                    if let Ok(stats) =
+                        store.apply_view_entity_diffs_batch(&view_id_job, chunk, ts)
+                    {
+                        writes += stats.total_writes();
+                    }
+                }
                 writes
-            };
+            })
+            .await
+            .unwrap_or(0);
             if total_writes > 0 {
                 kcats_db::notify_local_stream(&db_path_bg, &view_id_bg);
             }
