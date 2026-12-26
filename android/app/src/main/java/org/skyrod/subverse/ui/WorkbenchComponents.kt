@@ -39,6 +39,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
@@ -55,6 +56,8 @@ import androidx.compose.material.icons.filled.Waves
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -1391,20 +1394,20 @@ private fun StackStripSection(
     val accent = MaterialTheme.colorScheme.primary
     val onAccent = MaterialTheme.colorScheme.onPrimary
     val isCompactWorkspaceEmpty = isWorkspace && pills.isEmpty()
+    var showAddContentMenu by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         // Stack Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .then(if (isCompactWorkspaceEmpty) Modifier.height(34.dp) else Modifier)
-                .padding(horizontal = 12.dp, vertical = if (isCompactWorkspaceEmpty) 2.dp else 4.dp),
+                .padding(horizontal = 12.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
                 modifier = if (showExpandToggle) {
                     Modifier.clickable { onToggleExpand() }
                 } else {
@@ -1415,12 +1418,12 @@ private fun StackStripSection(
                     Icon(
                         imageVector = if (expanded) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowUp,
                         contentDescription = "Toggle Stack Canvas",
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(15.dp)
                     )
                 }
                 Text(
                     text = "Stack",
-                    style = MaterialTheme.typography.labelLarge,
+                    style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold
                 )
                 Surface(
@@ -1431,7 +1434,7 @@ private fun StackStripSection(
                         text = pills.size.toString(),
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                     )
                 }
                 if (!isWorkspace && canSendToWeave && pills.any { it.canSendToWeave } && !editMode) {
@@ -1445,79 +1448,117 @@ private fun StackStripSection(
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.horizontalScroll(rememberScrollState())
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                DockMiniChip(
-                    label = "📝",
-                    active = false,
-                    onClick = onOpenDocComposer
-                )
-                DockMiniChip(
-                    label = if (isRecording) "⏹" else "🎙️",
-                    active = isRecording,
-                    onClick = if (isRecording) onStopVoiceRecording else onStartVoiceRecording
-                )
-                DockMiniChip(
-                    label = "🖼️",
-                    active = false,
-                    onClick = onPickImage
-                )
-                DockMiniChip(
-                    label = "📎",
-                    active = false,
-                    onClick = onAttachFile
-                )
-
-                if (!isCompactWorkspaceEmpty) {
-                    Surface(
-                        onClick = onToggleEditMode,
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (editMode) accent else MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(
-                            1.dp,
-                            if (editMode) accent else MaterialTheme.colorScheme.outlineVariant
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.Edit,
-                                contentDescription = "Edit Stack",
-                                modifier = Modifier.size(13.dp),
-                                tint = if (editMode) onAccent else MaterialTheme.colorScheme.onSurface
+                Box {
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(
+                                if (isRecording) accent.copy(alpha = 0.16f) else Color.Transparent
                             )
-                            Text(
-                                text = "Edit",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (editMode) onAccent else MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                    }
-
-                    IconButton(
-                        onClick = { if (pills.isNotEmpty()) onDropSlot(0) },
-                        modifier = Modifier.size(28.dp)
+                            .clickable { showAddContentMenu = true },
+                        contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            Icons.Default.DeleteOutline,
-                            contentDescription = "Drop ToS",
-                            modifier = Modifier.size(16.dp)
+                            imageVector = Icons.Default.AttachFile,
+                            contentDescription = "Add content",
+                            modifier = Modifier.size(15.dp),
+                            tint = if (isRecording) accent else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = showAddContentMenu,
+                        onDismissRequest = { showAddContentMenu = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("📝 New Doc") },
+                            onClick = {
+                                showAddContentMenu = false
+                                onOpenDocComposer()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(if (isRecording) "⏹ Stop Voice Note" else "🎙️ Voice Note")
+                            },
+                            onClick = {
+                                showAddContentMenu = false
+                                if (isRecording) onStopVoiceRecording() else onStartVoiceRecording()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("🖼️ Image") },
+                            onClick = {
+                                showAddContentMenu = false
+                                onPickImage()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("📎 File") },
+                            onClick = {
+                                showAddContentMenu = false
+                                onAttachFile()
+                            }
                         )
                     }
                 }
 
-                IconButton(
-                    onClick = onOpenHistory,
-                    modifier = Modifier.size(28.dp)
+                if (!isCompactWorkspaceEmpty) {
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (editMode) accent else Color.Transparent)
+                            .border(
+                                width = 1.dp,
+                                color = if (editMode) accent else MaterialTheme.colorScheme.outlineVariant,
+                                shape = RoundedCornerShape(6.dp)
+                            )
+                            .clickable(onClick = onToggleEditMode),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.Edit,
+                            contentDescription = "Edit Stack",
+                            modifier = Modifier.size(14.dp),
+                            tint = if (editMode) onAccent else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .clickable(enabled = pills.isNotEmpty()) { onDropSlot(0) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.DeleteOutline,
+                            contentDescription = "Drop ToS",
+                            modifier = Modifier.size(15.dp),
+                            tint = if (pills.isNotEmpty()) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                            }
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onOpenHistory),
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         Icons.Default.History,
                         contentDescription = "REPL History",
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(15.dp),
+                        tint = MaterialTheme.colorScheme.onSurface
                     )
                 }
             }
