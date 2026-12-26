@@ -109,6 +109,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -519,8 +520,21 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     LaunchedEffect(lifecycleOwner, host) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             refreshTick++
+            var lastRefreshMs = android.os.SystemClock.uptimeMillis()
+            var pendingRefreshJob: Job? = null
             host.events.collect {
-                refreshTick++
+                val now = android.os.SystemClock.uptimeMillis()
+                val elapsed = now - lastRefreshMs
+                if (elapsed >= 120L && pendingRefreshJob?.isActive != true) {
+                    lastRefreshMs = now
+                    refreshTick++
+                } else if (pendingRefreshJob?.isActive != true) {
+                    pendingRefreshJob = launch {
+                        delay((120L - elapsed).coerceAtLeast(30L))
+                        lastRefreshMs = android.os.SystemClock.uptimeMillis()
+                        refreshTick++
+                    }
+                }
             }
         }
     }
@@ -595,8 +609,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 hasLocalInput = hasLocalIn,
                 isKcatsMode = isKcatsMode
             )
-            val items = if (wid != null) node.weaveItems(wid) else emptyList()
             val scopeView = if (wid != null && !isWs) node.weaveScopeView(wid) else null
+            val items = if (wid != null && scopeView == null) node.weaveItems(wid) else emptyList()
             val pills = node.stackStrip()
             val safeSlot = selectedSlot.coerceIn(0, (pills.size - 1).coerceAtLeast(0))
             val tree = if ((isWs || stackExpanded) && pills.isNotEmpty()) {
@@ -1125,6 +1139,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         val cidNonNull = activeWeaveId!!
         val isWorkspace = cidNonNull == "workspace"
         val currentSummary = weaves.find { it.weaveId == cidNonNull }
+        val starterFallback = starterWeaves.firstOrNull { it.weaveId == cidNonNull }
+        val displayTitle = currentSummary?.title ?: starterFallback?.title ?: cidNonNull
         val hasLocalInput = currentSummary?.hasLocalInput == true
 
         BackHandler {
@@ -1288,15 +1304,15 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                             modifier = Modifier.size(32.dp)
                                         ) {
                                             Box(contentAlignment = Alignment.Center) {
-                                                Text(text = currentSummary?.avatarGlyph ?: "💬")
+                                                Text(text = currentSummary?.avatarGlyph ?: starterFallback?.icon ?: "💬")
                                             }
                                         }
                                     }
                                     Text(
                                         text = if (currentSummary != null && !currentSummary.isRunning) {
-                                            "⏸ ${currentSummary.title}"
+                                            "⏸ $displayTitle"
                                         } else {
-                                            currentSummary?.title ?: cidNonNull
+                                            displayTitle
                                         },
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.SemiBold,
@@ -2095,7 +2111,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         }
                         Column(modifier = Modifier.fillMaxSize()) {
                             if (scopeNavBar != null) {
-                                val rootTitle = currentSummary?.title ?: cidNonNull
+                                val rootTitle = displayTitle
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -2400,7 +2416,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             ) {
                                 Text(
                                     text = if (canSend) {
-                                        "Release to send ${stackPillDisplaySummary(draggingPill!!)} to ${currentSummary?.title ?: cidNonNull}"
+                                        "Release to send ${stackPillDisplaySummary(draggingPill!!)} to $displayTitle"
                                     } else {
                                         "Local pipe (${stackPillDisplaySummary(draggingPill!!)}) cannot be sent to weave"
                                     },

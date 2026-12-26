@@ -1278,164 +1278,200 @@ pub(crate) fn spawn_weave_display_pump(
         let mut notified_display_seq: Option<u64> = None;
         let mut display_seq: u64 = 0;
 
-        while let Ok(item) = display_rx.recv_async().await {
-            if matches!(item, Item::Nothing) {
-                continue;
-            }
+        while let Ok(first_item) = display_rx.recv_async().await {
             let Some(node) = weak_node.upgrade() else {
                 return;
             };
-            if let Some(entries) = extract_assoc_entries(&item) {
-                let type_str = entries.get("type").and_then(item_as_str);
-                if type_str.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("Skip")) {
-                    continue;
-                }
-                if type_str
-                    .as_deref()
-                    .is_some_and(|t| t.eq_ignore_ascii_case("CitationNotFound"))
-                {
-                    let mut g = node.inner.lock().unwrap();
-                    if !g.weaves.contains_key(&weave_id) {
-                        return;
-                    }
-                    if let Some(req_id) = entries
-                        .get("requested_id")
-                        .and_then(item_as_str)
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                    {
-                        g.citation_misses.insert(req_id);
-                    }
-                    continue;
+            let mut batch = Vec::with_capacity(16);
+            batch.push(first_item);
+            while batch.len() < 64 {
+                match display_rx.try_recv() {
+                    Ok(next) => batch.push(next),
+                    Err(_) => break,
                 }
             }
-            let cur_seq = display_seq;
-            display_seq = display_seq.saturating_add(1);
-            let preview_str = preview_summary_for_item(&node.db_path, &item);
-            let notif_body = message_body_for_notification(&node.db_path, &item, None, None);
-            let item_for_notify = item.clone();
-            let sent_at = extract_assoc_entries(&item)
-                .and_then(|e| e.get("sent_at").and_then(mapper::item_as_i64))
-                .unwrap_or_else(now_epoch_ms);
-            let replace_id = extract_assoc_entries(&item).and_then(|e| {
-                if let Some(rk) = e
-                    .get("replace_key")
-                    .and_then(item_as_str)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(rk);
+            let mut any_updated = false;
+            let mut pending_notifs: Vec<(Item, String, i64)> = Vec::new();
+            let mut latest_notify_cursor: Option<u64> = None;
+
+            for item in batch {
+                if matches!(item, Item::Nothing) {
+                    continue;
                 }
-                let wants_replace = e.get("replace").is_some_and(axiom::is_truthy);
-                if wants_replace {
-                    return e
-                        .get("id")
-                        .and_then(item_as_str)
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                }
-                None
-            });
-            let (should_track, was_replacement) = {
-                let mut g = node.inner.lock().unwrap();
                 if let Some(entries) = extract_assoc_entries(&item) {
-                    for key_field in ["id", "requested_id"] {
-                        if let Some(key_val) = entries
-                            .get(key_field)
+                    let type_str = entries.get("type").and_then(item_as_str);
+                    if type_str.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("Skip")) {
+                        continue;
+                    }
+                    if type_str
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("CitationNotFound"))
+                    {
+                        let mut g = node.inner.lock().unwrap();
+                        if !g.weaves.contains_key(&weave_id) {
+                            return;
+                        }
+                        if let Some(req_id) = entries
+                            .get("requested_id")
                             .and_then(item_as_str)
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
                         {
-                            g.handles.insert(key_val, item.clone());
+                            g.citation_misses.insert(req_id);
                         }
+                        continue;
                     }
                 }
-                g.next_msg_seq += 1;
-                let rec_id = replace_id
-                    .clone()
-                    .unwrap_or_else(|| format!("wv_{}", g.next_msg_seq));
-                if let Some(w) = g.weaves.get_mut(&weave_id) {
-                    let track_cursor = !w.input_caps.is_empty()
-                        || (w.kind == WeaveKind::Custom
-                            && !w.summary.has_local_input
-                            && !w.program_item.as_ref().is_some_and(contains_ephemeral_item));
-                    w.preview_update(&preview_str);
-                    let replaced = if let Some((target_id, op_opt, code, snip_sent, _)) =
-                        extract_snippet_from_stream_item(&item)
+                let cur_seq = display_seq;
+                display_seq = display_seq.saturating_add(1);
+                let preview_str = preview_summary_for_item(&node.db_path, &item);
+                let notif_body = message_body_for_notification(&node.db_path, &item, None, None);
+                let item_for_notify = item.clone();
+                let sent_at = extract_assoc_entries(&item)
+                    .and_then(|e| e.get("sent_at").and_then(mapper::item_as_i64))
+                    .unwrap_or_else(now_epoch_ms);
+                let replace_id = extract_assoc_entries(&item).and_then(|e| {
+                    if let Some(rk) = e
+                        .get("replace_key")
+                        .and_then(item_as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
                     {
-                        let _ = apply_snippet_to_weave_items_sync(
-                            &node.db_path,
-                            w,
-                            &target_id,
-                            op_opt.as_deref(),
-                            &code,
-                            snip_sent,
-                        );
-                        true
-                    } else if let Some(existing) = replace_id.as_deref().and_then(|rk| {
-                        w.items.iter_mut().rev().find(|r| {
-                            r.id == rk || extract_weave_item_meta(&r.id, &r.item).matches_id(rk)
-                        })
-                    }) {
-                        existing.sent_at = sent_at;
-                        existing.item = item;
+                        return Some(rk);
+                    }
+                    let wants_replace = e.get("replace").is_some_and(axiom::is_truthy);
+                    if wants_replace {
+                        return e
+                            .get("id")
+                            .and_then(item_as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                    }
+                    None
+                });
+                let (should_track, was_replacement) = {
+                    let mut g = node.inner.lock().unwrap();
+                    if let Some(entries) = extract_assoc_entries(&item) {
+                        for key_field in ["id", "requested_id"] {
+                            if let Some(key_val) = entries
+                                .get(key_field)
+                                .and_then(item_as_str)
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                            {
+                                g.handles.insert(key_val, item.clone());
+                            }
+                        }
+                    }
+                    g.next_msg_seq += 1;
+                    let rec_id = replace_id
+                        .clone()
+                        .unwrap_or_else(|| format!("wv_{}", g.next_msg_seq));
+                    if let Some(w) = g.weaves.get_mut(&weave_id) {
+                        let track_cursor = !w.input_caps.is_empty()
+                            || (w.kind == WeaveKind::Custom
+                                && !w.summary.has_local_input
+                                && !w.program_item.as_ref().is_some_and(contains_ephemeral_item));
+                        w.preview_update(&preview_str);
+                        let replaced = if let Some((target_id, op_opt, code, snip_sent, _)) =
+                            extract_snippet_from_stream_item(&item)
+                        {
+                            let _ = apply_snippet_to_weave_items_sync(
+                                &node.db_path,
+                                w,
+                                &target_id,
+                                op_opt.as_deref(),
+                                &code,
+                                snip_sent,
+                            );
+                            true
+                        } else if let Some(rk) = replace_id.as_deref() {
+                            let existing_idx = w
+                                .items
+                                .iter()
+                                .rposition(|r| r.id == rk)
+                                .or_else(|| {
+                                    w.items.iter().rposition(|r| {
+                                        extract_weave_item_meta(&r.id, &r.item).matches_id(rk)
+                                    })
+                                });
+                            if let Some(idx) = existing_idx {
+                                w.items[idx].sent_at = sent_at;
+                                w.items[idx].item = item;
+                                true
+                            } else {
+                                w.items.push(WeaveRecord {
+                                    id: rec_id,
+                                    sent_at,
+                                    item,
+                                });
+                                false
+                            }
+                        } else {
+                            w.items.push(WeaveRecord {
+                                id: rec_id,
+                                sent_at,
+                                item,
+                            });
+                            false
+                        };
+                        any_updated = true;
+                        (track_cursor, replaced)
+                    } else {
+                        return;
+                    }
+                };
+
+                let allow_for_item = if is_machine_backup_status_item(&item_for_notify) {
+                    false
+                } else {
+                    extract_item_notify_override(&item_for_notify).unwrap_or(!was_replacement)
+                };
+
+                let should_notify = if !allow_for_item {
+                    false
+                } else if should_track {
+                    let prev = *notified_display_seq.get_or_insert_with(|| {
+                        kcats_db::open_shared_store(&node.db_path)
+                            .ok()
+                            .and_then(|s| {
+                                s.lock()
+                                    .ok()
+                                    .and_then(|g| g.get_cursor(NOTIFY_CURSOR_CONSUMER, &display_cursor_key).ok())
+                            })
+                            .unwrap_or(0)
+                    });
+                    if cur_seq >= prev {
+                        notified_display_seq = Some(display_seq);
+                        latest_notify_cursor = Some(display_seq);
                         true
                     } else {
-                        w.items.push(WeaveRecord {
-                            id: rec_id,
-                            sent_at,
-                            item,
-                        });
                         false
-                    };
-                    (track_cursor, replaced)
-                } else {
-                    return;
-                }
-            };
-            node.host.on_event(NodeEvent::WeaveUpdated {
-                weave_id: weave_id.clone(),
-            });
-
-            let allow_for_item = if is_machine_backup_status_item(&item_for_notify) {
-                false
-            } else {
-                extract_item_notify_override(&item_for_notify).unwrap_or(!was_replacement)
-            };
-
-            let should_notify = if !allow_for_item {
-                false
-            } else if should_track {
-                let prev = *notified_display_seq.get_or_insert_with(|| {
-                    kcats_db::open_shared_store(&node.db_path)
-                        .ok()
-                        .and_then(|s| {
-                            s.lock()
-                                .ok()
-                                .and_then(|g| g.get_cursor(NOTIFY_CURSOR_CONSUMER, &display_cursor_key).ok())
-                        })
-                        .unwrap_or(0)
-                });
-                if cur_seq >= prev {
-                    notified_display_seq = Some(display_seq);
-                    if let Ok(shared) = kcats_db::open_shared_store(&node.db_path) {
-                        if let Ok(sg) = shared.lock() {
-                            let _ = sg.set_cursor(
-                                NOTIFY_CURSOR_CONSUMER,
-                                &display_cursor_key,
-                                display_seq,
-                            );
-                        }
                     }
-                    true
                 } else {
-                    false
-                }
-            } else {
-                true
-            };
+                    true
+                };
 
-            if should_notify {
+                if should_notify {
+                    pending_notifs.push((item_for_notify, notif_body, sent_at));
+                }
+            }
+
+            if let Some(seq) = latest_notify_cursor {
+                if let Ok(shared) = kcats_db::open_shared_store(&node.db_path) {
+                    if let Ok(sg) = shared.lock() {
+                        let _ = sg.set_cursor(NOTIFY_CURSOR_CONSUMER, &display_cursor_key, seq);
+                    }
+                }
+            }
+
+            if any_updated {
+                node.host.on_event(NodeEvent::WeaveUpdated {
+                    weave_id: weave_id.clone(),
+                });
+            }
+
+            for (item_for_notify, notif_body, sent_at) in pending_notifs {
                 let node_eval = Arc::clone(&node);
                 let wid_eval = weave_id.clone();
                 let _ = tokio::task::spawn_blocking(move || {

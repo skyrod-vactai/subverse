@@ -74,6 +74,7 @@
                 [🗑️ [replace_key] 🔀 assign [replace] ✅ assign]
                 [🗑️]
                 ↔️
+                [notify] 🔳 assign
                 over [display] 🔍 🔀 📮 🗑️]
                [🗑️]
                ↔️]]
@@ -119,6 +120,7 @@
                 [🗑️ [replace_key] 🔀 assign [replace] ✅ assign]
                 [🗑️]
                 ↔️
+                [notify] 🔳 assign
                 over [display] 🔍 🔀 📮 🗑️]
                [🗑️]
                ↔️]]
