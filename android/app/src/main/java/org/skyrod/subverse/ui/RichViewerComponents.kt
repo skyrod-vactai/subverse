@@ -77,6 +77,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
@@ -97,6 +98,9 @@ import org.skyrod.subverse.ffi.MdAnchor
 import org.skyrod.subverse.ffi.MdBlock
 import org.skyrod.subverse.ffi.MdLink
 import org.skyrod.subverse.ffi.MdSpan
+import org.skyrod.subverse.ffi.MdTableAlign
+import org.skyrod.subverse.ffi.MdTableCell
+import org.skyrod.subverse.ffi.MdTableRow
 import org.skyrod.subverse.ffi.ResponseTargetOption
 import org.skyrod.subverse.ffi.ScopeRollup
 import org.skyrod.subverse.ffi.StackPill
@@ -1142,7 +1146,151 @@ fun MarkdownBlockView(
                 }
             }
 
+            is MdBlock.Table -> {
+                MarkdownTableBlockView(
+                    alignments = block.alignments,
+                    headers = block.headers,
+                    rows = block.rows,
+                    anchors = anchors,
+                    callbacks = callbacks,
+                    onScrollToBlock = onScrollToBlock,
+                    onAnchorNotFound = onAnchorNotFound
+                )
+            }
+
             MdBlock.Rule -> HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+        }
+    }
+}
+
+@Composable
+private fun MarkdownTableBlockView(
+    alignments: List<MdTableAlign>,
+    headers: List<MdTableCell>,
+    rows: List<MdTableRow>,
+    anchors: List<MdAnchor>,
+    callbacks: UiRenderCallbacks,
+    onScrollToBlock: (Int) -> Unit,
+    onAnchorNotFound: (String) -> Unit
+) {
+    val colCount = maxOf(
+        headers.size,
+        alignments.size,
+        rows.maxOfOrNull { it.cells.size } ?: 0
+    )
+    if (colCount == 0) return
+
+    val colWeights = IntArray(colCount) { 6 }
+    headers.forEachIndexed { ci, cell ->
+        val len = cell.spans.sumOf { it.text.length }.coerceIn(6, 36)
+        if (len > colWeights[ci]) colWeights[ci] = len
+    }
+    rows.forEach { row ->
+        row.cells.forEachIndexed { ci, cell ->
+            if (ci < colCount) {
+                val len = cell.spans.sumOf { it.text.length }.coerceIn(6, 36)
+                if (len > colWeights[ci]) colWeights[ci] = len
+            }
+        }
+    }
+
+    val useHorizontalScroll = colCount > 4
+    val headerBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+    val stripeBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f)
+
+    fun alignToTextAlign(align: MdTableAlign): TextAlign = when (align) {
+        MdTableAlign.CENTER -> TextAlign.Center
+        MdTableAlign.RIGHT -> TextAlign.End
+        MdTableAlign.LEFT, MdTableAlign.NONE -> TextAlign.Start
+    }
+
+    fun alignToBoxAlignment(align: MdTableAlign): Alignment = when (align) {
+        MdTableAlign.CENTER -> Alignment.Center
+        MdTableAlign.RIGHT -> Alignment.CenterEnd
+        MdTableAlign.LEFT, MdTableAlign.NONE -> Alignment.CenterStart
+    }
+
+    @Composable
+    fun TableRowCells(
+        cells: List<MdTableCell>,
+        isHeader: Boolean,
+        bgColor: Color
+    ) {
+        Row(
+            modifier = Modifier
+                .then(if (useHorizontalScroll) Modifier else Modifier.fillMaxWidth())
+                .background(bgColor),
+            verticalAlignment = if (isHeader) Alignment.CenterVertically else Alignment.Top
+        ) {
+            for (ci in 0 until colCount) {
+                val align = alignments.getOrElse(ci) { MdTableAlign.NONE }
+                val cellMod = if (useHorizontalScroll) {
+                    Modifier
+                        .width((colWeights[ci] * 7 + 28).coerceIn(88, 220).dp)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                } else {
+                    Modifier
+                        .weight(colWeights[ci].toFloat())
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                }
+                Box(
+                    modifier = cellMod,
+                    contentAlignment = alignToBoxAlignment(align)
+                ) {
+                    val cellSpans = cells.getOrNull(ci)?.spans.orEmpty()
+                    if (cellSpans.isNotEmpty()) {
+                        val baseStyle = if (isHeader) {
+                            MaterialTheme.typography.bodySmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = alignToTextAlign(align),
+                                lineHeight = 18.sp
+                            )
+                        } else {
+                            MaterialTheme.typography.bodySmall.copy(
+                                textAlign = alignToTextAlign(align),
+                                lineHeight = 19.sp
+                            )
+                        }
+                        RichMdSpansText(
+                            spans = cellSpans,
+                            style = baseStyle,
+                            anchors = anchors,
+                            callbacks = callbacks,
+                            onScrollToBlock = onScrollToBlock,
+                            onAnchorNotFound = onAnchorNotFound,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        val innerModifier = if (useHorizontalScroll) {
+            Modifier.horizontalScroll(rememberScrollState())
+        } else {
+            Modifier.fillMaxWidth()
+        }
+        Column(modifier = innerModifier) {
+            if (headers.isNotEmpty()) {
+                TableRowCells(cells = headers, isHeader = true, bgColor = headerBg)
+            }
+            rows.forEachIndexed { ri, row ->
+                if (headers.isNotEmpty() || ri > 0) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+                TableRowCells(
+                    cells = row.cells,
+                    isHeader = false,
+                    bgColor = if (ri % 2 == 1) stripeBg else Color.Transparent
+                )
+            }
         }
     }
 }

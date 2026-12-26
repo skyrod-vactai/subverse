@@ -3465,6 +3465,41 @@ impl<'a> ArenaBuilder<'a> {
                         }
                     }
                 }
+                MdBlock::Table { headers, rows, .. } => {
+                    let all_cells = headers
+                        .iter_mut()
+                        .chain(rows.iter_mut().flat_map(|r| r.cells.iter_mut()));
+                    for cell in all_cells {
+                        for span in &mut cell.spans {
+                            if let Some(MdLink::SubverseCitation {
+                                target_id,
+                                stream_id,
+                                item_handle,
+                            }) = &mut span.link
+                            {
+                                if let Some(c_item) = self.resolve_embedded_or_cited_item(
+                                    target_id,
+                                    &attachments,
+                                    &citations,
+                                    None,
+                                ) {
+                                    if stream_id.is_none() {
+                                        *stream_id = extract_assoc_entries(&c_item).and_then(|ce| {
+                                            ce.get("doc_stream_id")
+                                                .or_else(|| ce.get("stream_id"))
+                                                .or_else(|| ce.get("blob_stream_id"))
+                                                .and_then(resolve_stream_id_field)
+                                        });
+                                    }
+                                    let h = format!("h_{}", *self.next_handle_seq);
+                                    *self.next_handle_seq += 1;
+                                    self.handle_registry.insert(h.clone(), c_item);
+                                    *item_handle = Some(h);
+                                }
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }

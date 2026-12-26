@@ -3749,6 +3749,122 @@ public func FfiConverterTypeMdSpan_lower(_ value: MdSpan) -> RustBuffer {
 }
 
 
+public struct MdTableCell {
+    public var spans: [MdSpan]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(spans: [MdSpan]) {
+        self.spans = spans
+    }
+}
+
+
+
+extension MdTableCell: Equatable, Hashable {
+    public static func ==(lhs: MdTableCell, rhs: MdTableCell) -> Bool {
+        if lhs.spans != rhs.spans {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(spans)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMdTableCell: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MdTableCell {
+        return
+            try MdTableCell(
+                spans: FfiConverterSequenceTypeMdSpan.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MdTableCell, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeMdSpan.write(value.spans, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMdTableCell_lift(_ buf: RustBuffer) throws -> MdTableCell {
+    return try FfiConverterTypeMdTableCell.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMdTableCell_lower(_ value: MdTableCell) -> RustBuffer {
+    return FfiConverterTypeMdTableCell.lower(value)
+}
+
+
+public struct MdTableRow {
+    public var cells: [MdTableCell]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(cells: [MdTableCell]) {
+        self.cells = cells
+    }
+}
+
+
+
+extension MdTableRow: Equatable, Hashable {
+    public static func ==(lhs: MdTableRow, rhs: MdTableRow) -> Bool {
+        if lhs.cells != rhs.cells {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(cells)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMdTableRow: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MdTableRow {
+        return
+            try MdTableRow(
+                cells: FfiConverterSequenceTypeMdTableCell.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MdTableRow, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeMdTableCell.write(value.cells, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMdTableRow_lift(_ buf: RustBuffer) throws -> MdTableRow {
+    return try FfiConverterTypeMdTableRow.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMdTableRow_lower(_ value: MdTableRow) -> RustBuffer {
+    return FfiConverterTypeMdTableRow.lower(value)
+}
+
+
 public struct NativeAttendeeField {
     public var name: String
     public var email: String
@@ -8641,6 +8757,8 @@ public enum MdBlock {
     )
     case listItem(bullet: String, spans: [MdSpan]
     )
+    case table(alignments: [MdTableAlign], headers: [MdTableCell], rows: [MdTableRow]
+    )
     case embeddedMedia(refId: String, caption: String, mediaNode: UInt32?
     )
     case externalImageBlocked(alt: String, url: String
@@ -8674,13 +8792,16 @@ public struct FfiConverterTypeMdBlock: FfiConverterRustBuffer {
         case 5: return .listItem(bullet: try FfiConverterString.read(from: &buf), spans: try FfiConverterSequenceTypeMdSpan.read(from: &buf)
         )
         
-        case 6: return .embeddedMedia(refId: try FfiConverterString.read(from: &buf), caption: try FfiConverterString.read(from: &buf), mediaNode: try FfiConverterOptionUInt32.read(from: &buf)
+        case 6: return .table(alignments: try FfiConverterSequenceTypeMdTableAlign.read(from: &buf), headers: try FfiConverterSequenceTypeMdTableCell.read(from: &buf), rows: try FfiConverterSequenceTypeMdTableRow.read(from: &buf)
         )
         
-        case 7: return .externalImageBlocked(alt: try FfiConverterString.read(from: &buf), url: try FfiConverterString.read(from: &buf)
+        case 7: return .embeddedMedia(refId: try FfiConverterString.read(from: &buf), caption: try FfiConverterString.read(from: &buf), mediaNode: try FfiConverterOptionUInt32.read(from: &buf)
         )
         
-        case 8: return .rule
+        case 8: return .externalImageBlocked(alt: try FfiConverterString.read(from: &buf), url: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 9: return .rule
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -8718,21 +8839,28 @@ public struct FfiConverterTypeMdBlock: FfiConverterRustBuffer {
             FfiConverterSequenceTypeMdSpan.write(spans, into: &buf)
             
         
-        case let .embeddedMedia(refId,caption,mediaNode):
+        case let .table(alignments,headers,rows):
             writeInt(&buf, Int32(6))
+            FfiConverterSequenceTypeMdTableAlign.write(alignments, into: &buf)
+            FfiConverterSequenceTypeMdTableCell.write(headers, into: &buf)
+            FfiConverterSequenceTypeMdTableRow.write(rows, into: &buf)
+            
+        
+        case let .embeddedMedia(refId,caption,mediaNode):
+            writeInt(&buf, Int32(7))
             FfiConverterString.write(refId, into: &buf)
             FfiConverterString.write(caption, into: &buf)
             FfiConverterOptionUInt32.write(mediaNode, into: &buf)
             
         
         case let .externalImageBlocked(alt,url):
-            writeInt(&buf, Int32(7))
+            writeInt(&buf, Int32(8))
             FfiConverterString.write(alt, into: &buf)
             FfiConverterString.write(url, into: &buf)
             
         
         case .rule:
-            writeInt(&buf, Int32(8))
+            writeInt(&buf, Int32(9))
         
         }
     }
@@ -8838,6 +8966,84 @@ public func FfiConverterTypeMdLink_lower(_ value: MdLink) -> RustBuffer {
 
 
 extension MdLink: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum MdTableAlign {
+    
+    case none
+    case left
+    case center
+    case right
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMdTableAlign: FfiConverterRustBuffer {
+    typealias SwiftType = MdTableAlign
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MdTableAlign {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .none
+        
+        case 2: return .left
+        
+        case 3: return .center
+        
+        case 4: return .right
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MdTableAlign, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .none:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .left:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .center:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .right:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMdTableAlign_lift(_ buf: RustBuffer) throws -> MdTableAlign {
+    return try FfiConverterTypeMdTableAlign.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMdTableAlign_lower(_ value: MdTableAlign) -> RustBuffer {
+    return FfiConverterTypeMdTableAlign.lower(value)
+}
+
+
+
+extension MdTableAlign: Equatable, Hashable {}
 
 
 
@@ -10600,6 +10806,56 @@ fileprivate struct FfiConverterSequenceTypeMdSpan: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeMdTableCell: FfiConverterRustBuffer {
+    typealias SwiftType = [MdTableCell]
+
+    public static func write(_ value: [MdTableCell], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMdTableCell.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MdTableCell] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MdTableCell]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMdTableCell.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMdTableRow: FfiConverterRustBuffer {
+    typealias SwiftType = [MdTableRow]
+
+    public static func write(_ value: [MdTableRow], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMdTableRow.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MdTableRow] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MdTableRow]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMdTableRow.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeNativeAttendeeField: FfiConverterRustBuffer {
     typealias SwiftType = [NativeAttendeeField]
 
@@ -11417,6 +11673,31 @@ fileprivate struct FfiConverterSequenceTypeMdBlock: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeMdBlock.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeMdTableAlign: FfiConverterRustBuffer {
+    typealias SwiftType = [MdTableAlign]
+
+    public static func write(_ value: [MdTableAlign], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMdTableAlign.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MdTableAlign] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MdTableAlign]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMdTableAlign.read(from: &buf))
         }
         return seq
     }

@@ -19,6 +19,9 @@ extension MdAnchor: @unchecked Sendable {}
 extension MdBlock: @unchecked Sendable {}
 extension MdLink: @unchecked Sendable {}
 extension MdSpan: @unchecked Sendable {}
+extension MdTableAlign: @unchecked Sendable {}
+extension MdTableCell: @unchecked Sendable {}
+extension MdTableRow: @unchecked Sendable {}
 extension NativeAttendeeField: @unchecked Sendable {}
 extension NativeCalendarEventRecord: @unchecked Sendable {}
 extension NativeCalendarRecord: @unchecked Sendable {}

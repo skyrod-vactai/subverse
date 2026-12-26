@@ -195,6 +195,24 @@ pub struct MdSpan {
     pub link: Option<MdLink>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MdTableAlign {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MdTableCell {
+    pub spans: Vec<MdSpan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MdTableRow {
+    pub cells: Vec<MdTableCell>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum MdBlock {
     Heading { level: u8, spans: Vec<MdSpan> },
@@ -202,6 +220,11 @@ pub enum MdBlock {
     CodeBlock { lang: Option<String>, code: String },
     Quote { lines: Vec<MdSpan> },
     ListItem { bullet: String, spans: Vec<MdSpan> },
+    Table {
+        alignments: Vec<MdTableAlign>,
+        headers: Vec<MdTableCell>,
+        rows: Vec<MdTableRow>,
+    },
     EmbeddedMedia {
         ref_id: String,
         caption: String,

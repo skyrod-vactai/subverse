@@ -74,7 +74,7 @@
              [format-contacts-summary
               [[second] 🚜 ▶️
                [[type] 🔍 [Person "Person"] 🔀 contains?] 🧲 ▶️ 📏
-               [1️⃣] 🎒 "### Imported Contacts\n\n- **Device Address Book:** {} contacts" format]]
+               [1️⃣] 🎒 "### Imported Contacts\n\n| Source | Contacts |\n| --- | ---: |\n| Device Address Book | {} |" format]]
              [send-diffs
               [over [view_out] 🔍 🔀 [📮] 🪜 ▶️ 🗑️]]
              [on-os
@@ -126,11 +126,11 @@
                🔀
                [•👥 🍫 ⚓ 👥 🎁 •🔀 🔍 non-empty-str
                 [📏 0 >] 🛡️ ▶️ [🗑️ •🗑️] [🗑️] ↔️
-                🔀 [2️⃣ 1️⃣] 🎒 "- **{}:** {} events" format] 🚜 ▶️ •🗑️
+                🔀 [2️⃣ 1️⃣] 🎒 "| {} | {} |" format] 🚜 ▶️ •🗑️
                [empty?] 🛡️ ▶️
                [🗑️ 🗑️ 🗑️ "### Imported Calendars\n\nNo calendar events found yet."]
                ["\n" interpose "" 🔀 [🔗] 🪜 ▶️
-                🔀 [2️⃣ 1️⃣] 🎒 "### Imported Calendars\n\n{}\n\n---\n**Total:** {} events" format]
+                🔀 [2️⃣ 1️⃣] 🎒 "### Imported Calendars\n\n| Calendar | Events |\n| --- | ---: |\n{}\n| **Total** | **{}** |" format]
                ↔️]]
              [emit-summary
               [[[type Message]

@@ -11,14 +11,15 @@ use iced::widget::{
     button, canvas, column, container, horizontal_rule, horizontal_space, image, mouse_area, row,
     scrollable, span, Canvas,
 };
-use iced::{Alignment, Color, ContentFit, Element, Font, Length, Padding, Point, Rectangle, Size};
+use iced::alignment::Horizontal;
+use iced::{Alignment, Border, Color, ContentFit, Element, Font, Length, Padding, Point, Rectangle, Size};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock};
 use subverse_core::{
-    CollectionMode, MdAnchor, MdBlock, MdLink, MdSpan, ScopeRollup, StackPill, UiItemRef,
-    UiKind, UiNode, UiTree,
+    CollectionMode, MdAnchor, MdBlock, MdLink, MdSpan, MdTableAlign, MdTableCell, MdTableRow,
+    ScopeRollup, StackPill, UiItemRef, UiKind, UiNode, UiTree,
 };
 
 #[derive(Clone)]
@@ -2246,6 +2247,11 @@ pub fn render_md_blocks<'a>(
                 .style(chip_box(dark, 8.0))
                 .into()
             }
+            MdBlock::Table {
+                alignments,
+                headers,
+                rows,
+            } => render_md_table(alignments, headers, rows, &p, ctx.doc_scope, doc_id, anchors),
             MdBlock::Rule => horizontal_rule(1).into(),
         };
 
@@ -2353,6 +2359,33 @@ fn render_md_spans<'a>(
     doc_id: &'a str,
     anchors: &'a [MdAnchor],
 ) -> Element<'a, UiAction> {
+    render_md_spans_aligned(
+        spans,
+        size_px,
+        line_height,
+        force_bold,
+        force_italic,
+        Horizontal::Left,
+        p,
+        scope,
+        doc_id,
+        anchors,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_md_spans_aligned<'a>(
+    spans: &'a [MdSpan],
+    size_px: f32,
+    line_height: LineHeight,
+    force_bold: bool,
+    force_italic: bool,
+    align_x: Horizontal,
+    p: &Palette,
+    scope: DocScope,
+    doc_id: &'a str,
+    anchors: &'a [MdAnchor],
+) -> Element<'a, UiAction> {
     if spans.is_empty() {
         return text("").size(size_px).into();
     }
@@ -2363,6 +2396,7 @@ fn render_md_spans<'a>(
     let rich_el: Element<'a, MdLink> = selectable_rich_text(iced_spans)
         .size(size_px)
         .line_height(line_height)
+        .align_x(align_x)
         .color(p.text_primary)
         .width(Length::Fill)
         .into();
@@ -2383,6 +2417,159 @@ fn render_md_spans<'a>(
         },
         MdLink::ExternalCopyOnly { url } => UiAction::CopyExternalUrl(url),
     })
+}
+
+fn md_align_to_horizontal(align: MdTableAlign) -> Horizontal {
+    match align {
+        MdTableAlign::None | MdTableAlign::Left => Horizontal::Left,
+        MdTableAlign::Center => Horizontal::Center,
+        MdTableAlign::Right => Horizontal::Right,
+    }
+}
+
+fn md_cell_char_len(cell: &MdTableCell) -> usize {
+    cell.spans.iter().map(|s| s.text.chars().count()).sum()
+}
+
+fn render_md_table<'a>(
+    alignments: &'a [MdTableAlign],
+    headers: &'a [MdTableCell],
+    rows: &'a [MdTableRow],
+    p: &Palette,
+    scope: DocScope,
+    doc_id: &'a str,
+    anchors: &'a [MdAnchor],
+) -> Element<'a, UiAction> {
+    let col_count = headers
+        .len()
+        .max(alignments.len())
+        .max(rows.iter().map(|r| r.cells.len()).max().unwrap_or(0));
+    if col_count == 0 {
+        return text("").size(13).into();
+    }
+
+    let mut col_weights: Vec<u16> = vec![6; col_count];
+    for (ci, cell) in headers.iter().enumerate() {
+        let len = md_cell_char_len(cell).clamp(6, 36) as u16;
+        if len > col_weights[ci] {
+            col_weights[ci] = len;
+        }
+    }
+    for row_data in rows {
+        for (ci, cell) in row_data.cells.iter().enumerate() {
+            if ci < col_count {
+                let len = md_cell_char_len(cell).clamp(6, 36) as u16;
+                if len > col_weights[ci] {
+                    col_weights[ci] = len;
+                }
+            }
+        }
+    }
+
+    let mut table_col = column![].spacing(0).width(Length::Fill);
+
+    if !headers.is_empty() {
+        let mut h_row = row![].spacing(0).align_y(Alignment::Center).width(Length::Fill);
+        for ci in 0..col_count {
+            let align_x = md_align_to_horizontal(
+                alignments.get(ci).copied().unwrap_or(MdTableAlign::None),
+            );
+            let cell_el: Element<'a, UiAction> = if let Some(cell) = headers.get(ci) {
+                render_md_spans_aligned(
+                    &cell.spans,
+                    13.0,
+                    LineHeight::Relative(1.35),
+                    true,
+                    false,
+                    align_x,
+                    p,
+                    scope,
+                    doc_id,
+                    anchors,
+                )
+            } else {
+                text("").size(13).into()
+            };
+            h_row = h_row.push(
+                container(cell_el)
+                    .padding([6, 10])
+                    .width(Length::FillPortion(col_weights[ci])),
+            );
+        }
+        let header_bg = p.bg_chip;
+        table_col = table_col.push(
+            container(h_row)
+                .width(Length::Fill)
+                .style(move |_theme| container::Style {
+                    background: Some(header_bg.into()),
+                    ..Default::default()
+                }),
+        );
+    }
+
+    for (ri, row_data) in rows.iter().enumerate() {
+        if !headers.is_empty() || ri > 0 {
+            table_col = table_col.push(horizontal_rule(1));
+        }
+        let mut b_row = row![].spacing(0).align_y(Alignment::Start).width(Length::Fill);
+        for ci in 0..col_count {
+            let align_x = md_align_to_horizontal(
+                alignments.get(ci).copied().unwrap_or(MdTableAlign::None),
+            );
+            let cell_el: Element<'a, UiAction> = if let Some(cell) = row_data.cells.get(ci) {
+                render_md_spans_aligned(
+                    &cell.spans,
+                    13.0,
+                    LineHeight::Relative(1.4),
+                    false,
+                    false,
+                    align_x,
+                    p,
+                    scope,
+                    doc_id,
+                    anchors,
+                )
+            } else {
+                text("").size(13).into()
+            };
+            b_row = b_row.push(
+                container(cell_el)
+                    .padding([6, 10])
+                    .width(Length::FillPortion(col_weights[ci])),
+            );
+        }
+        let stripe_bg = if ri % 2 == 1 {
+            Some(Color {
+                a: 0.035,
+                ..p.text_primary
+            })
+        } else {
+            None
+        };
+        table_col = table_col.push(
+            container(b_row)
+                .width(Length::Fill)
+                .style(move |_theme| container::Style {
+                    background: stripe_bg.map(Into::into),
+                    ..Default::default()
+                }),
+        );
+    }
+
+    let border_color = p.border_subtle;
+    let card_bg = p.bg_card;
+    container(table_col)
+        .width(Length::Fill)
+        .style(move |_theme| container::Style {
+            background: Some(card_bg.into()),
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
 }
 
 struct WaveformCanvas {

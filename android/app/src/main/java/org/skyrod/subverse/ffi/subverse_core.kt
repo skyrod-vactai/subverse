@@ -5648,6 +5648,62 @@ public object FfiConverterTypeMdSpan: FfiConverterRustBuffer<MdSpan> {
 
 
 
+data class MdTableCell (
+    var `spans`: List<MdSpan>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMdTableCell: FfiConverterRustBuffer<MdTableCell> {
+    override fun read(buf: ByteBuffer): MdTableCell {
+        return MdTableCell(
+            FfiConverterSequenceTypeMdSpan.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MdTableCell) = (
+            FfiConverterSequenceTypeMdSpan.allocationSize(value.`spans`)
+    )
+
+    override fun write(value: MdTableCell, buf: ByteBuffer) {
+            FfiConverterSequenceTypeMdSpan.write(value.`spans`, buf)
+    }
+}
+
+
+
+data class MdTableRow (
+    var `cells`: List<MdTableCell>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMdTableRow: FfiConverterRustBuffer<MdTableRow> {
+    override fun read(buf: ByteBuffer): MdTableRow {
+        return MdTableRow(
+            FfiConverterSequenceTypeMdTableCell.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MdTableRow) = (
+            FfiConverterSequenceTypeMdTableCell.allocationSize(value.`cells`)
+    )
+
+    override fun write(value: MdTableRow, buf: ByteBuffer) {
+            FfiConverterSequenceTypeMdTableCell.write(value.`cells`, buf)
+    }
+}
+
+
+
 data class NativeAttendeeField (
     var `name`: kotlin.String, 
     var `email`: kotlin.String, 
@@ -8113,6 +8169,13 @@ sealed class MdBlock {
         companion object
     }
     
+    data class Table(
+        val `alignments`: List<MdTableAlign>, 
+        val `headers`: List<MdTableCell>, 
+        val `rows`: List<MdTableRow>) : MdBlock() {
+        companion object
+    }
+    
     data class EmbeddedMedia(
         val `refId`: kotlin.String, 
         val `caption`: kotlin.String, 
@@ -8158,16 +8221,21 @@ public object FfiConverterTypeMdBlock : FfiConverterRustBuffer<MdBlock>{
                 FfiConverterString.read(buf),
                 FfiConverterSequenceTypeMdSpan.read(buf),
                 )
-            6 -> MdBlock.EmbeddedMedia(
+            6 -> MdBlock.Table(
+                FfiConverterSequenceTypeMdTableAlign.read(buf),
+                FfiConverterSequenceTypeMdTableCell.read(buf),
+                FfiConverterSequenceTypeMdTableRow.read(buf),
+                )
+            7 -> MdBlock.EmbeddedMedia(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterOptionalUInt.read(buf),
                 )
-            7 -> MdBlock.ExternalImageBlocked(
+            8 -> MdBlock.ExternalImageBlocked(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
-            8 -> MdBlock.Rule
+            9 -> MdBlock.Rule
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
     }
@@ -8209,6 +8277,15 @@ public object FfiConverterTypeMdBlock : FfiConverterRustBuffer<MdBlock>{
                 4UL
                 + FfiConverterString.allocationSize(value.`bullet`)
                 + FfiConverterSequenceTypeMdSpan.allocationSize(value.`spans`)
+            )
+        }
+        is MdBlock.Table -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterSequenceTypeMdTableAlign.allocationSize(value.`alignments`)
+                + FfiConverterSequenceTypeMdTableCell.allocationSize(value.`headers`)
+                + FfiConverterSequenceTypeMdTableRow.allocationSize(value.`rows`)
             )
         }
         is MdBlock.EmbeddedMedia -> {
@@ -8266,21 +8343,28 @@ public object FfiConverterTypeMdBlock : FfiConverterRustBuffer<MdBlock>{
                 FfiConverterSequenceTypeMdSpan.write(value.`spans`, buf)
                 Unit
             }
-            is MdBlock.EmbeddedMedia -> {
+            is MdBlock.Table -> {
                 buf.putInt(6)
+                FfiConverterSequenceTypeMdTableAlign.write(value.`alignments`, buf)
+                FfiConverterSequenceTypeMdTableCell.write(value.`headers`, buf)
+                FfiConverterSequenceTypeMdTableRow.write(value.`rows`, buf)
+                Unit
+            }
+            is MdBlock.EmbeddedMedia -> {
+                buf.putInt(7)
                 FfiConverterString.write(value.`refId`, buf)
                 FfiConverterString.write(value.`caption`, buf)
                 FfiConverterOptionalUInt.write(value.`mediaNode`, buf)
                 Unit
             }
             is MdBlock.ExternalImageBlocked -> {
-                buf.putInt(7)
+                buf.putInt(8)
                 FfiConverterString.write(value.`alt`, buf)
                 FfiConverterString.write(value.`url`, buf)
                 Unit
             }
             is MdBlock.Rule -> {
-                buf.putInt(8)
+                buf.putInt(9)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
@@ -8382,6 +8466,38 @@ public object FfiConverterTypeMdLink : FfiConverterRustBuffer<MdLink>{
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
+
+enum class MdTableAlign {
+    
+    NONE,
+    LEFT,
+    CENTER,
+    RIGHT;
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMdTableAlign: FfiConverterRustBuffer<MdTableAlign> {
+    override fun read(buf: ByteBuffer) = try {
+        MdTableAlign.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: MdTableAlign) = 4UL
+
+    override fun write(value: MdTableAlign, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
     }
 }
 
@@ -10809,6 +10925,62 @@ public object FfiConverterSequenceTypeMdSpan: FfiConverterRustBuffer<List<MdSpan
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeMdTableCell: FfiConverterRustBuffer<List<MdTableCell>> {
+    override fun read(buf: ByteBuffer): List<MdTableCell> {
+        val len = buf.getInt()
+        return List<MdTableCell>(len) {
+            FfiConverterTypeMdTableCell.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<MdTableCell>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeMdTableCell.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<MdTableCell>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeMdTableCell.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeMdTableRow: FfiConverterRustBuffer<List<MdTableRow>> {
+    override fun read(buf: ByteBuffer): List<MdTableRow> {
+        val len = buf.getInt()
+        return List<MdTableRow>(len) {
+            FfiConverterTypeMdTableRow.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<MdTableRow>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeMdTableRow.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<MdTableRow>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeMdTableRow.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeNativeAttendeeField: FfiConverterRustBuffer<List<NativeAttendeeField>> {
     override fun read(buf: ByteBuffer): List<NativeAttendeeField> {
         val len = buf.getInt()
@@ -11723,6 +11895,34 @@ public object FfiConverterSequenceTypeMdBlock: FfiConverterRustBuffer<List<MdBlo
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeMdBlock.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeMdTableAlign: FfiConverterRustBuffer<List<MdTableAlign>> {
+    override fun read(buf: ByteBuffer): List<MdTableAlign> {
+        val len = buf.getInt()
+        return List<MdTableAlign>(len) {
+            FfiConverterTypeMdTableAlign.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<MdTableAlign>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeMdTableAlign.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<MdTableAlign>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeMdTableAlign.write(it, buf)
         }
     }
 }

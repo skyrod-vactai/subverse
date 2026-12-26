@@ -1,5 +1,5 @@
-use crate::ui_model::{MdAnchor, MdBlock, MdLink, MdSpan};
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use crate::ui_model::{MdAnchor, MdBlock, MdLink, MdSpan, MdTableAlign, MdTableCell, MdTableRow};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::collections::HashMap;
 
 /// Parsed Markdown blocks paired with referenced Subverse media, citation target IDs,
@@ -20,7 +20,7 @@ pub fn extract_subverse_refs_from_markdown(md: &str) -> (Vec<String>, Vec<String
 /// Builds a compact plain-text excerpt from Markdown source when no explicit summary is set.
 pub fn summarize_markdown_excerpt(md: &str, max_chars: usize) -> String {
     let mut out = String::new();
-    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
     for ev in Parser::new_ext(md, opts) {
         match ev {
             Event::Text(t) | Event::Code(t) => {
@@ -311,11 +311,21 @@ fn heading_level_u8(level: HeadingLevel) -> u8 {
     }
 }
 
+fn map_table_alignment(a: Alignment) -> MdTableAlign {
+    match a {
+        Alignment::None => MdTableAlign::None,
+        Alignment::Left => MdTableAlign::Left,
+        Alignment::Center => MdTableAlign::Center,
+        Alignment::Right => MdTableAlign::Right,
+    }
+}
+
 /// Parses CommonMark/GFM Markdown into flat `MdBlock` / `MdSpan` nodes with strict
 /// Subverse privacy rules (no remote image fetches; external URLs stay copy-only).
 pub fn parse_markdown_raw(md: &str) -> ParsedMarkdown {
     let opts = Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_TABLES
         | Options::ENABLE_HEADING_ATTRIBUTES;
     let parser = Parser::new_ext(md, opts);
 
@@ -333,6 +343,7 @@ pub fn parse_markdown_raw(md: &str) -> ParsedMarkdown {
         ListItem,
         Quote,
         CodeBlock,
+        TableCell,
     }
 
     let mut bold = false;
@@ -350,6 +361,14 @@ pub fn parse_markdown_raw(md: &str) -> ParsedMarkdown {
     let mut code_buf = String::new();
     let mut span_buf: Vec<MdSpan> = Vec::new();
     let mut quote_spans: Vec<MdSpan> = Vec::new();
+
+    // Active GFM table accumulation state.
+    let mut in_table = false;
+    let mut in_table_head = false;
+    let mut table_alignments: Vec<MdTableAlign> = Vec::new();
+    let mut table_headers: Vec<MdTableCell> = Vec::new();
+    let mut table_rows: Vec<MdTableRow> = Vec::new();
+    let mut current_table_row: Vec<MdTableCell> = Vec::new();
 
     let flush_spans = |blocks: &mut Vec<MdBlock>,
                        kind: Option<ContainerKind>,
@@ -407,7 +426,7 @@ pub fn parse_markdown_raw(md: &str) -> ParsedMarkdown {
                     heading_slug_counts,
                 );
             }
-            Some(ContainerKind::CodeBlock) => {}
+            Some(ContainerKind::CodeBlock) | Some(ContainerKind::TableCell) => {}
         }
     };
 
@@ -421,6 +440,43 @@ pub fn parse_markdown_raw(md: &str) -> ParsedMarkdown {
                 Event::End(TagEnd::Image) => {
                     let alt = std::mem::take(&mut image_alt_buf).trim().to_string();
                     let dest = in_image_dest.take().unwrap_or_default();
+                    if in_table {
+                        if let Some(ref_id) = parse_subverse_target(&dest) {
+                            push_unique(&mut media_refs, &ref_id);
+                            let label = if alt.is_empty() {
+                                format!("[media: {ref_id}]")
+                            } else {
+                                format!("[media: {alt}]")
+                            };
+                            span_buf.push(MdSpan {
+                                text: label,
+                                bold,
+                                italic: true,
+                                monospace: false,
+                                strikethrough: strike,
+                                link: Some(MdLink::SubverseCitation {
+                                    target_id: ref_id,
+                                    stream_id: None,
+                                    item_handle: None,
+                                }),
+                            });
+                        } else {
+                            let label = if alt.is_empty() {
+                                "🛡️ [blocked image]".to_string()
+                            } else {
+                                format!("🛡️ [{alt}]")
+                            };
+                            span_buf.push(MdSpan {
+                                text: label,
+                                bold,
+                                italic: true,
+                                monospace: false,
+                                strikethrough: strike,
+                                link: Some(MdLink::ExternalCopyOnly { url: dest }),
+                            });
+                        }
+                        continue;
+                    }
                     if let Some(ref_id) = parse_subverse_target(&dest) {
                         push_unique(&mut media_refs, &ref_id);
                         flush_spans(
@@ -647,6 +703,81 @@ pub fn parse_markdown_raw(md: &str) -> ParsedMarkdown {
                     &mut pending_anchors,
                     &mut heading_slug_counts,
                 );
+                current_container = None;
+            }
+            Event::Start(Tag::Table(aligns)) => {
+                flush_spans(
+                    &mut blocks,
+                    current_container,
+                    &mut span_buf,
+                    &current_bullet,
+                    &mut quote_spans,
+                    &mut anchors,
+                    &mut pending_anchors,
+                    &mut heading_slug_counts,
+                );
+                in_table = true;
+                in_table_head = false;
+                table_alignments = aligns.into_iter().map(map_table_alignment).collect();
+                table_headers.clear();
+                table_rows.clear();
+                current_table_row.clear();
+                current_container = None;
+            }
+            Event::End(TagEnd::Table) => {
+                if !current_table_row.is_empty() {
+                    table_rows.push(MdTableRow {
+                        cells: std::mem::take(&mut current_table_row),
+                    });
+                }
+                let alignments = std::mem::take(&mut table_alignments);
+                let headers = std::mem::take(&mut table_headers);
+                let rows = std::mem::take(&mut table_rows);
+                if !headers.is_empty() || !rows.is_empty() {
+                    push_block(
+                        &mut blocks,
+                        MdBlock::Table {
+                            alignments,
+                            headers,
+                            rows,
+                        },
+                        &mut anchors,
+                        &mut pending_anchors,
+                        &mut heading_slug_counts,
+                    );
+                }
+                in_table = false;
+                in_table_head = false;
+                current_container = None;
+            }
+            Event::Start(Tag::TableHead) => {
+                in_table_head = true;
+                table_headers.clear();
+            }
+            Event::End(TagEnd::TableHead) => {
+                in_table_head = false;
+            }
+            Event::Start(Tag::TableRow) => {
+                current_table_row.clear();
+            }
+            Event::End(TagEnd::TableRow) => {
+                table_rows.push(MdTableRow {
+                    cells: std::mem::take(&mut current_table_row),
+                });
+            }
+            Event::Start(Tag::TableCell) => {
+                span_buf.clear();
+                current_container = Some(ContainerKind::TableCell);
+            }
+            Event::End(TagEnd::TableCell) => {
+                let cell = MdTableCell {
+                    spans: std::mem::take(&mut span_buf),
+                };
+                if in_table_head {
+                    table_headers.push(cell);
+                } else {
+                    current_table_row.push(cell);
+                }
                 current_container = None;
             }
             Event::Start(Tag::Strong) => bold = true,
@@ -909,5 +1040,72 @@ Second details.
             extract_html_anchor_ids(html),
             vec!["ok_1".to_string(), "ok_2".to_string(), "unquoted_3".to_string()]
         );
+    }
+
+    #[test]
+    fn gfm_tables_parse_alignments_inline_spans_citations_and_anchors() {
+        let md = r#"### Summary
+
+<a id="cal-table"></a>
+
+| Calendar | Events | Link | Notes |
+| :--- | ---: | :---: | --- |
+| **Work** | `12` | [Spec](subverse:doc_42) | *sync* & ~~old~~ |
+| Personal | 3 | [Web](https://example.org) | ![ext](https://evil.example/x.png) |
+"#;
+
+        let parsed = parse_markdown_raw(md);
+        assert_eq!(parsed.citation_refs, vec!["doc_42".to_string()]);
+
+        let table_idx = resolve_md_anchor(&parsed.anchors, "#cal-table").expect("cal-table anchor");
+        match &parsed.blocks[table_idx as usize] {
+            MdBlock::Table {
+                alignments,
+                headers,
+                rows,
+            } => {
+                assert_eq!(
+                    alignments,
+                    &vec![
+                        MdTableAlign::Left,
+                        MdTableAlign::Right,
+                        MdTableAlign::Center,
+                        MdTableAlign::None,
+                    ]
+                );
+                assert_eq!(headers.len(), 4);
+                assert_eq!(headers[0].spans[0].text, "Calendar");
+                assert_eq!(headers[1].spans[0].text, "Events");
+                assert_eq!(rows.len(), 2);
+
+                // Row 0: bold, monospace, subverse citation, italic + strikethrough
+                assert!(rows[0].cells[0].spans[0].bold);
+                assert_eq!(rows[0].cells[0].spans[0].text, "Work");
+                assert!(rows[0].cells[1].spans[0].monospace);
+                assert_eq!(rows[0].cells[1].spans[0].text, "12");
+                assert!(matches!(
+                    &rows[0].cells[2].spans[0].link,
+                    Some(MdLink::SubverseCitation { target_id, .. }) if target_id == "doc_42"
+                ));
+                assert!(rows[0].cells[3].spans.iter().any(|s| s.italic && s.text == "sync"));
+                assert!(rows[0].cells[3].spans.iter().any(|s| s.strikethrough && s.text == "old"));
+
+                // Row 1: external link copy-only + blocked external image stays inline in cell
+                assert!(matches!(
+                    &rows[1].cells[2].spans[0].link,
+                    Some(MdLink::ExternalCopyOnly { url }) if url == "https://example.org"
+                ));
+                assert!(matches!(
+                    &rows[1].cells[3].spans[0].link,
+                    Some(MdLink::ExternalCopyOnly { url }) if url == "https://evil.example/x.png"
+                ));
+            }
+            other => panic!("expected MdBlock::Table at anchor, got {other:?}"),
+        }
+
+        let excerpt = summarize_markdown_excerpt(md, 120);
+        assert!(excerpt.contains("Calendar"));
+        assert!(excerpt.contains("Work"));
+        assert!(!excerpt.contains("| :--- |"), "table separator should not appear in excerpt: {excerpt}");
     }
 }

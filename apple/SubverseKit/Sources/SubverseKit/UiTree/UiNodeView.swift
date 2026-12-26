@@ -1238,7 +1238,7 @@ public struct UiNodeView: View {
     }
 }
 
-/// Basic Markdown Document Reader sheet rendering all 8 `MdBlock` kinds + `MdSpan` styling
+/// Basic Markdown Document Reader sheet rendering all `MdBlock` kinds + `MdSpan` styling
 /// (Milestone 4 adds full citation navigation history & `#anchor` jumping).
 public struct BasicDocumentReaderSheet: View {
     public let tree: UiTree
@@ -1415,6 +1415,12 @@ struct MarkdownBlockView: View {
             }
             .padding(8)
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+        case .table(let alignments, let headers, let rows):
+            MarkdownTableBlockView(
+                alignments: alignments,
+                headers: headers,
+                rows: rows
+            )
         case .rule:
             Divider()
         }
@@ -1425,6 +1431,93 @@ struct MarkdownBlockView: View {
             onCopyUrl(url)
         } else {
             callbacks.onCopyText("URL", url)
+        }
+    }
+}
+
+private struct MarkdownTableBlockView: View {
+    let alignments: [MdTableAlign]
+    let headers: [MdTableCell]
+    let rows: [MdTableRow]
+
+    private var colCount: Int {
+        max(headers.count, max(alignments.count, rows.map(\.cells.count).max() ?? 0))
+    }
+
+    private func horizontalAlignment(for index: Int) -> HorizontalAlignment {
+        guard index < alignments.count else { return .leading }
+        switch alignments[index] {
+        case .center: return .center
+        case .right: return .trailing
+        case .left, .none: return .leading
+        }
+    }
+
+    private func textAlignment(for index: Int) -> TextAlignment {
+        guard index < alignments.count else { return .leading }
+        switch alignments[index] {
+        case .center: return .center
+        case .right: return .trailing
+        case .left, .none: return .leading
+        }
+    }
+
+    private func frameAlignment(for index: Int) -> Alignment {
+        guard index < alignments.count else { return .leading }
+        switch alignments[index] {
+        case .center: return .center
+        case .right: return .trailing
+        case .left, .none: return .leading
+        }
+    }
+
+    var body: some View {
+        if colCount > 0 {
+            ScrollView(.horizontal, showsIndicators: true) {
+                Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                    if !headers.isEmpty {
+                        GridRow {
+                            ForEach(0..<colCount, id: \.self) { ci in
+                                let spans = ci < headers.count ? headers[ci].spans : []
+                                Text(MarkdownInlineLinkCodec.attributedSpans(spans))
+                                    .font(.subheadline.weight(.semibold))
+                                    .multilineTextAlignment(textAlignment(for: ci))
+                                    .frame(maxWidth: .infinity, alignment: frameAlignment(for: ci))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .gridColumnAlignment(horizontalAlignment(for: ci))
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .background(.quaternary.opacity(0.55))
+                    }
+                    ForEach(Array(rows.enumerated()), id: \.offset) { ri, row in
+                        if !headers.isEmpty || ri > 0 {
+                            Divider()
+                        }
+                        GridRow {
+                            ForEach(0..<colCount, id: \.self) { ci in
+                                let spans = ci < row.cells.count ? row.cells[ci].spans : []
+                                Text(MarkdownInlineLinkCodec.attributedSpans(spans))
+                                    .font(.subheadline)
+                                    .multilineTextAlignment(textAlignment(for: ci))
+                                    .frame(maxWidth: .infinity, alignment: frameAlignment(for: ci))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .gridColumnAlignment(horizontalAlignment(for: ci))
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .background(ri % 2 == 1 ? Color.primary.opacity(0.03) : Color.clear)
+                    }
+                }
+                .frame(minWidth: 280)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(.separator, lineWidth: 1)
+            )
         }
     }
 }
