@@ -1,4 +1,5 @@
 import AVFoundation
+import Dispatch
 import Foundation
 import Observation
 import SwiftUI
@@ -16,6 +17,7 @@ private final class SampleCaptureBuffer: @unchecked Sendable {
 
     private var samples: [Int16] = []
     private var bars: [Int] = Array(repeating: 8, count: SampleCaptureBuffer.liveBarCount)
+    private var isClosed: Bool = false
 
     init(inputFormat: AVAudioFormat) throws {
         guard let target = AVAudioFormat(
@@ -43,6 +45,11 @@ private final class SampleCaptureBuffer: @unchecked Sendable {
 
     func append(buffer: AVAudioPCMBuffer) {
         guard buffer.frameLength > 0 else { return }
+
+        lock.lock()
+        let closed = isClosed
+        lock.unlock()
+        if closed { return }
 
         let pcm16Chunk: [Int16]
         if let converter {
@@ -86,11 +93,13 @@ private final class SampleCaptureBuffer: @unchecked Sendable {
         let barLevel = min(max(Int((norm * 100.0).rounded()), 6), 100)
 
         lock.lock()
-        samples.append(contentsOf: pcm16Chunk)
-        if bars.count >= Self.liveBarCount {
-            bars.removeFirst()
+        if !isClosed {
+            samples.append(contentsOf: pcm16Chunk)
+            if bars.count >= Self.liveBarCount {
+                bars.removeFirst()
+            }
+            bars.append(barLevel)
         }
-        bars.append(barLevel)
         lock.unlock()
     }
 
@@ -102,12 +111,103 @@ private final class SampleCaptureBuffer: @unchecked Sendable {
         return (elapsed, copyBars)
     }
 
-    func drainSamples() -> [Int16] {
+    func closeAndDrain() -> [Int16] {
         lock.lock()
+        isClosed = true
         let out = samples
         samples.removeAll(keepingCapacity: false)
         lock.unlock()
         return out
+    }
+}
+
+/// Dedicated background actor owning `AVAudioEngine` setup/teardown and `AudioSessionCoordinator`
+/// recording activation/deactivation so microphone capture never blocks `@MainActor`.
+private actor VoiceRecorderWorker {
+    private let queue = DispatchSerialQueue(
+        label: "org.skyrod.subverse.voice-recorder",
+        qos: .userInitiated
+    )
+
+    nonisolated var unownedExecutor: UnownedSerialExecutor {
+        queue.asUnownedSerialExecutor()
+    }
+
+    private var pendingChain: Task<Void, Never>?
+    private var engine: AVAudioEngine?
+
+    func startCapture() async throws -> SampleCaptureBuffer {
+        let previous = pendingChain
+        let task = Task<SampleCaptureBuffer, any Error> {
+            _ = await previous?.value
+            return try await self.performStartCapture()
+        }
+        pendingChain = Task {
+            _ = try? await task.value
+        }
+        return try await task.value
+    }
+
+    func stopCapture() async {
+        let previous = pendingChain
+        let task = Task {
+            _ = await previous?.value
+            await self.performStopCapture()
+        }
+        pendingChain = task
+        await task.value
+    }
+
+    private func performStartCapture() async throws -> SampleCaptureBuffer {
+        if let existing = engine {
+            existing.inputNode.removeTap(onBus: 0)
+            existing.stop()
+            engine = nil
+        }
+
+        try await AudioSessionCoordinator.shared.activateRecording()
+
+        let audioEngine = AVAudioEngine()
+        let inputNode = audioEngine.inputNode
+        let hwFormat = inputNode.outputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            await AudioSessionCoordinator.shared.deactivate(ifCurrent: .recording)
+            throw VoiceRecorderError.unsupportedAudioFormat
+        }
+
+        let bufferBox: SampleCaptureBuffer
+        do {
+            bufferBox = try SampleCaptureBuffer(inputFormat: hwFormat)
+        } catch {
+            await AudioSessionCoordinator.shared.deactivate(ifCurrent: .recording)
+            throw error
+        }
+
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { pcmBuffer, _ in
+            bufferBox.append(buffer: pcmBuffer)
+        }
+
+        audioEngine.prepare()
+        do {
+            try audioEngine.start()
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            await AudioSessionCoordinator.shared.deactivate(ifCurrent: .recording)
+            throw VoiceRecorderError.engineStartFailed(error.localizedDescription)
+        }
+
+        self.engine = audioEngine
+        return bufferBox
+    }
+
+    private func performStopCapture() async {
+        if let eng = engine {
+            eng.inputNode.removeTap(onBus: 0)
+            eng.stop()
+        }
+        engine = nil
+        await AudioSessionCoordinator.shared.deactivate(ifCurrent: .recording)
     }
 }
 
@@ -143,52 +243,37 @@ public final class VoiceRecorder {
     public private(set) var elapsedMs: UInt64 = 0
     public private(set) var liveBars: [Int] = Array(repeating: 6, count: VoiceRecorder.liveBarCount)
 
-    private var engine: AVAudioEngine?
+    private let worker = VoiceRecorderWorker()
     private var captureBuffer: SampleCaptureBuffer?
     private var meterTask: Task<Void, Never>?
+    private var isStarting: Bool = false
+    private var generation: UInt64 = 0
 
     public init() {}
 
     public func start() async throws {
-        if isRecording { return }
+        if isRecording || isStarting { return }
+        isStarting = true
+        generation &+= 1
+        let gen = generation
+        defer { isStarting = false }
 
         let granted = await AVAudioApplication.requestRecordPermission()
         guard granted else {
             throw VoiceRecorderError.permissionDenied
         }
+        guard generation == gen else { return }
 
-        #if os(iOS)
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(
-            .playAndRecord,
-            mode: .spokenAudio,
-            options: [.defaultToSpeaker, .allowBluetoothHFP]
-        )
-        try session.setActive(true, options: [])
-        #endif
-
-        let audioEngine = AVAudioEngine()
-        let inputNode = audioEngine.inputNode
-        let hwFormat = inputNode.outputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
-            throw VoiceRecorderError.unsupportedAudioFormat
+        let bufferBox = try await worker.startCapture()
+        guard generation == gen else {
+            _ = bufferBox.closeAndDrain()
+            let worker = self.worker
+            Task {
+                await worker.stopCapture()
+            }
+            return
         }
 
-        let bufferBox = try SampleCaptureBuffer(inputFormat: hwFormat)
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { pcmBuffer, _ in
-            bufferBox.append(buffer: pcmBuffer)
-        }
-
-        audioEngine.prepare()
-        do {
-            try audioEngine.start()
-        } catch {
-            inputNode.removeTap(onBus: 0)
-            throw VoiceRecorderError.engineStartFailed(error.localizedDescription)
-        }
-
-        self.engine = audioEngine
         self.captureBuffer = bufferBox
         self.elapsedMs = 0
         self.liveBars = Array(repeating: 6, count: Self.liveBarCount)
@@ -207,33 +292,29 @@ public final class VoiceRecorder {
 
     /// Stops recording and returns `(sampleRate: 16_000, samples: [Int16])`.
     public func stop() -> (sampleRate: UInt32, samples: [Int16]) {
-        let box = captureBuffer
-        teardownEngine()
-        let samples = box?.drainSamples() ?? []
+        let samples = teardownCaptureAndDrain()
         return (Self.sampleRate, samples)
     }
 
     public func cancel() {
-        let box = captureBuffer
-        teardownEngine()
-        _ = box?.drainSamples()
+        _ = teardownCaptureAndDrain()
     }
 
-    private func teardownEngine() {
+    private func teardownCaptureAndDrain() -> [Int16] {
+        generation &+= 1
         meterTask?.cancel()
         meterTask = nil
-        if let eng = engine {
-            eng.inputNode.removeTap(onBus: 0)
-            eng.stop()
-        }
-        engine = nil
+        let samples = captureBuffer?.closeAndDrain() ?? []
         captureBuffer = nil
         isRecording = false
         elapsedMs = 0
         liveBars = Array(repeating: 6, count: Self.liveBarCount)
-        #if os(iOS)
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
-        #endif
+
+        let worker = self.worker
+        Task {
+            await worker.stopCapture()
+        }
+        return samples
     }
 }
 
