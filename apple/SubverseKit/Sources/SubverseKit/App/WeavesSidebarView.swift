@@ -33,16 +33,8 @@ public struct WeavesSidebarView: View {
         filteredWeaves.filter { $0.category == .workspace }
     }
 
-    private var conversationWeaves: [WeaveSummary] {
-        filteredWeaves.filter { $0.category == .dm || $0.category == .group }
-    }
-
-    private var serviceWeaves: [WeaveSummary] {
-        filteredWeaves.filter { $0.category == .agent || $0.category == .merchant }
-    }
-
-    private var customWeaves: [WeaveSummary] {
-        filteredWeaves.filter { $0.category == .custom }
+    private var otherWeaves: [WeaveSummary] {
+        filteredWeaves.filter { $0.category != .workspace }
     }
 
     private var hiddenCount: Int {
@@ -66,25 +58,9 @@ public struct WeavesSidebarView: View {
                 }
             }
 
-            if !conversationWeaves.isEmpty {
-                Section("Conversations") {
-                    ForEach(conversationWeaves, id: \.weaveId) { weave in
-                        weaveRow(weave)
-                    }
-                }
-            }
-
-            if !serviceWeaves.isEmpty {
-                Section("Agents & Services") {
-                    ForEach(serviceWeaves, id: \.weaveId) { weave in
-                        weaveRow(weave)
-                    }
-                }
-            }
-
-            if !customWeaves.isEmpty {
+            if !otherWeaves.isEmpty {
                 Section("Weaves") {
-                    ForEach(customWeaves, id: \.weaveId) { weave in
+                    ForEach(otherWeaves, id: \.weaveId) { weave in
                         weaveRow(weave)
                     }
                 }
@@ -103,7 +79,9 @@ public struct WeavesSidebarView: View {
             }
         }
         .searchable(text: $searchText, prompt: "Filter weaves")
-        .navigationTitle("Subverse")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
         .confirmationDialog(
             "Delete Weave?",
             isPresented: Binding(

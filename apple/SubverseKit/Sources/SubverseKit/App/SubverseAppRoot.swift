@@ -125,7 +125,7 @@ public struct SubverseAppRoot: View {
                 ContentUnavailableView(
                     "Select a Weave",
                     systemImage: "bubble.left.and.bubble.right",
-                    description: Text("Choose your Personal Workspace or a conversation from the sidebar.")
+                    description: Text("Choose your Personal Workspace or a weave from the sidebar.")
                 )
             }
         }
