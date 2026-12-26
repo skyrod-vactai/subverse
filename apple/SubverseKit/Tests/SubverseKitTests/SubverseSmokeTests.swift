@@ -378,4 +378,95 @@ final class SubverseSmokeTests: XCTestCase {
         }
         XCTAssertEqual(rels.responses.count, 1)
     }
+
+    func testMilestone6ShareInboxNotifyPolicyAndBackgroundSync() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("subverse-m6-\(UUID().uuidString)", isDirectory: true)
+        let inboxDir = tempDir.appendingPathComponent("ShareInbox", isDirectory: true)
+        try fm.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let cacheDir = repoRoot.appendingPathComponent("apple/Resources/cache", isDirectory: true)
+        let schemasDir = repoRoot.appendingPathComponent("apple/Resources/schemas", isDirectory: true)
+
+        let host = ApplePlatformHost(secretStore: InMemorySecretStore())
+        let node = SubverseNode.newClean(
+            cachePath: cacheDir.path,
+            schemasPath: schemasDir.path,
+            dbPath: tempDir.appendingPathComponent("subverse.db").path,
+            deviceName: "Apple M6 Test",
+            host: host
+        )
+        host.attach(node: node)
+
+        // 1. Stage text, vCard, iCalendar, and Markdown file envelopes into ShareInbox and drain them in order
+        try ShareInboxDrainer.stage(
+            envelope: ShareInboxEnvelope(kind: "text", mimeType: "text/plain", text: "Hello from iOS Share Sheet", createdAtMs: 1_000),
+            in: inboxDir
+        )
+        let vcf = """
+        BEGIN:VCARD
+        VERSION:3.0
+        FN:Grace Hopper
+        EMAIL:grace@navy.mil
+        END:VCARD
+        """
+        try ShareInboxDrainer.stage(
+            envelope: ShareInboxEnvelope(kind: "vcard", filename: "grace.vcf", mimeType: "text/x-vcard", text: vcf, createdAtMs: 2_000),
+            in: inboxDir
+        )
+        let ics = """
+        BEGIN:VCALENDAR
+        VERSION:2.0
+        BEGIN:VEVENT
+        UID:evt-m6-1
+        DTSTART:20261226T150000Z
+        DTEND:20261226T160000Z
+        SUMMARY:Subverse P2P Sync Review
+        END:VEVENT
+        END:VCALENDAR
+        """
+        try ShareInboxDrainer.stage(
+            envelope: ShareInboxEnvelope(kind: "ical", filename: "review.ics", mimeType: "text/calendar", text: ics, createdAtMs: 3_000),
+            in: inboxDir
+        )
+        try ShareInboxDrainer.stage(
+            envelope: ShareInboxEnvelope(kind: "file", filename: "shared_note.md", mimeType: "text/markdown", createdAtMs: 4_000),
+            payloadData: Data("# Shared Markdown\n\nBody text.".utf8),
+            in: inboxDir
+        )
+
+        let (ingestedCount, firstError) = ShareInboxDrainer.drain(inboxDirectory: inboxDir, node: node)
+        XCTAssertNil(firstError)
+        XCTAssertEqual(ingestedCount, 4)
+        XCTAssertEqual(node.stackStrip().count, 4)
+        XCTAssertEqual(node.stackStrip().first?.typeName, "Document")
+        // Verify ShareInbox directory was completely cleaned up after draining
+        let remaining = try fm.contentsOfDirectory(at: inboxDir, includingPropertiesForKeys: nil)
+        XCTAssertTrue(remaining.isEmpty)
+
+        // 2. Per-weave notify.kcats policy test & override
+        XCTAssertTrue(node.evalKcats(weaveId: "workspace", code: "\"Alerts\" stream 👥 weave").ok)
+        let alertsWeave = try XCTUnwrap(node.weaves().first(where: { $0.title == "Alerts" }))
+        XCTAssertTrue(alertsWeave.notifyInherited)
+
+        let report = node.testWeaveNotifyPolicy(weaveId: alertsWeave.weaveId, predicate: "🔳")
+        XCTAssertTrue(report.valid)
+        let setOut = node.setWeaveNotifyPolicy(weaveId: alertsWeave.weaveId, predicate: "🔳")
+        XCTAssertTrue(setOut.ok)
+        let updatedAlerts = try XCTUnwrap(node.weaves().first(where: { $0.weaveId == alertsWeave.weaveId }))
+        XCTAssertFalse(updatedAlerts.notifyInherited)
+        XCTAssertTrue(node.setWeaveNotifyPolicy(weaveId: alertsWeave.weaveId, predicate: nil).ok)
+
+        // 3. Background sync hook + OS PIM status check
+        _ = node.syncOnceForBackground(waitMs: 50)
+        let pimStatuses = node.osDataStatus()
+        XCTAssertEqual(pimStatuses.count, 2)
+    }
 }

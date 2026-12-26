@@ -67,6 +67,8 @@ public struct PersonaIdentitySheet: View {
     @State private var showLinkDevice = false
     @State private var showIntroduceContacts = false
     @State private var acceptingPendingIntro: PendingIntroView?
+    @State private var revokingDevice: VaultDeviceInfo?
+    @State private var showUpgradeDelegation = false
 
     public init(runtime: SubverseRuntime) {
         self.runtime = runtime
@@ -121,6 +123,17 @@ public struct PersonaIdentitySheet: View {
                         suggestedName: intro.subjectDisplayName
                     )
                 }
+            }
+            .sheet(isPresented: Binding(
+                get: { revokingDevice != nil },
+                set: { if !$0 { revokingDevice = nil } }
+            )) {
+                if let dev = revokingDevice {
+                    DeviceMnemonicAuthSheet(runtime: runtime, mode: .revoke(dev))
+                }
+            }
+            .sheet(isPresented: $showUpgradeDelegation) {
+                DeviceMnemonicAuthSheet(runtime: runtime, mode: .upgradeHop1)
             }
         }
         .frame(minWidth: 380, minHeight: 460)
@@ -303,6 +316,13 @@ public struct PersonaIdentitySheet: View {
             if let info = runtime.delegationInfo {
                 LabeledContent("Delegation Hop Depth", value: "\(info.hopDepth)")
                 LabeledContent("Known Devices", value: "\(info.knownDeviceCount)")
+                if info.canUpgradeToDirect {
+                    Button {
+                        showUpgradeDelegation = true
+                    } label: {
+                        Label("Upgrade This Device to Hop-1 Direct…", systemImage: "arrow.up.shield")
+                    }
+                }
             }
             ForEach(runtime.knownDevices, id: \.childHashB64) { dev in
                 HStack {
@@ -328,6 +348,13 @@ public struct PersonaIdentitySheet: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    if !dev.isCurrentDevice && !dev.isRevoked {
+                        Button("Revoke…", role: .destructive) {
+                            revokingDevice = dev
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
             }
         }
@@ -544,6 +571,140 @@ public struct PersonaProfileEditorSheet: View {
                 dismiss()
             } else {
                 errorMessage = outcome?.errorMessage ?? "Could not save profile"
+            }
+        }
+    }
+}
+
+/// Cold 12-word recovery phrase authorization sheet for revoking a lost/compromised paired device
+/// (rotating Vault epoch keys) or upgrading a multi-hop chained device directly to Hop-1.
+public struct DeviceMnemonicAuthSheet: View {
+    public enum Mode {
+        case revoke(VaultDeviceInfo)
+        case upgradeHop1
+    }
+
+    @Bindable var runtime: SubverseRuntime
+    public let mode: Mode
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var phrase: String = ""
+    @State private var passphrase: String = ""
+    @State private var reason: String = ""
+    @State private var errorMessage: String?
+    @State private var isSubmitting: Bool = false
+
+    public init(runtime: SubverseRuntime, mode: Mode) {
+        self.runtime = runtime
+        self.mode = mode
+    }
+
+    private var titleText: String {
+        switch mode {
+        case .revoke(let dev): return "Revoke \(dev.deviceName)"
+        case .upgradeHop1: return "Upgrade to Hop-1"
+        }
+    }
+
+    public var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    switch mode {
+                    case .revoke(let dev):
+                        Text("Enter your 12-word recovery phrase to cryptographically revoke **\(dev.deviceName)** (`\(dev.deviceSlotHex)`) and rotate your Vault epoch keys. Your phrase is used once in memory and never stored on disk.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    case .upgradeHop1:
+                        Text("Enter your 12-word recovery phrase to upgrade this device's delegation certificate directly to Hop-1 under your root identity. Your phrase is used once in memory and never stored on disk.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("12-Word Recovery Phrase") {
+                    TextField("word1 word2 … word12", text: $phrase, axis: .vertical)
+                        .lineLimit(2...4)
+                        .font(.body.monospaced())
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .autocorrectionDisabled()
+
+                    SecureField("Optional BIP-39 Passphrase", text: $passphrase)
+                }
+
+                if case .revoke = mode {
+                    Section("Optional Revocation Note") {
+                        TextField("Reason (e.g. Lost phone)", text: $reason)
+                    }
+                }
+
+                if let err = errorMessage {
+                    Section {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle(titleText)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(actionButtonLabel) {
+                        submit()
+                    }
+                    .disabled(isSubmitting || phrase.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: \.isWhitespace).count < 12)
+                }
+            }
+        }
+        .frame(minWidth: 420, minHeight: 380)
+    }
+
+    private var actionButtonLabel: String {
+        switch mode {
+        case .revoke: return "Revoke"
+        case .upgradeHop1: return "Upgrade"
+        }
+    }
+
+    private func submit() {
+        isSubmitting = true
+        errorMessage = nil
+        let cleanPhrase = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPass = passphrase
+        let cleanReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        Task {
+            let err: String?
+            switch mode {
+            case .revoke(let dev):
+                err = await runtime.revokeDevice(
+                    phrase: cleanPhrase,
+                    passphrase: cleanPass,
+                    targetChildHashB64: dev.childHashB64,
+                    reason: cleanReason.isEmpty ? nil : cleanReason
+                )
+            case .upgradeHop1:
+                err = await runtime.upgradeDeviceDelegation(
+                    phrase: cleanPhrase,
+                    passphrase: cleanPass
+                )
+            }
+            isSubmitting = false
+            if let err {
+                errorMessage = err
+            } else {
+                phrase = ""
+                passphrase = ""
+                dismiss()
             }
         }
     }

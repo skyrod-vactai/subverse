@@ -2758,7 +2758,9 @@ impl SubverseNode {
         let before = self.inner.lock().unwrap().total_notifications_emitted;
         self.wake_mesh_worker();
         let clamped_ms = wait_ms.clamp(250, 15_000);
-        block_on_tokio(tokio::time::sleep(Duration::from_millis(clamped_ms)));
+        block_on_tokio(async move {
+            tokio::time::sleep(Duration::from_millis(clamped_ms)).await;
+        });
         let after = self.inner.lock().unwrap().total_notifications_emitted;
         after.saturating_sub(before) as u32
     }

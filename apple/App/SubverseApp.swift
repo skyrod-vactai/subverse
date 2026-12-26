@@ -4,7 +4,15 @@ import SubverseKit
 @main
 struct SubverseApp: App {
     @Environment(\.scenePhase) private var scenePhase
-    @State private var runtime = SubverseRuntime()
+    @State private var runtime: SubverseRuntime
+
+    init() {
+        let rt = SubverseRuntime()
+        self._runtime = State(initialValue: rt)
+        SubverseBackgroundSync.shared.registerIfNeeded {
+            await rt.ensureBootedNodeForBackground()
+        }
+    }
 
     var body: some Scene {
         WindowGroup {

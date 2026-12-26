@@ -144,8 +144,15 @@ public final class SubverseRuntime {
                     self.isBooting = false
                     self.bootError = nil
 
+                    SubverseNotifications.shared.configure { [weak self] weaveId in
+                        self?.selectWeave(weaveId)
+                    }
+                    SubverseNotifications.shared.requestPermissionIfNeeded()
+                    SubverseNotifications.shared.setActiveForegroundWeave(self.selectedWeaveId)
+
                     self.refreshAll()
                     self.startEventLoop(host: platformHost)
+                    self.drainShareInbox()
                 }
             } catch {
                 let msg = error.localizedDescription
@@ -160,9 +167,70 @@ public final class SubverseRuntime {
     }
 
     public func setAppForeground(_ foreground: Bool) {
+        SubverseBackgroundSync.shared.handleSceneTransition(foreground: foreground, node: node)
+        SubverseNotifications.shared.setActiveForegroundWeave(foreground ? selectedWeaveId : nil)
         guard let node else { return }
         Task.detached(priority: .utility) {
             node.setAppForeground(foreground: foreground)
+        }
+        if foreground {
+            drainShareInbox()
+        }
+    }
+
+    /// Ensures `SubverseNode` is booted and returns it for `BGAppRefreshTask` execution.
+    nonisolated public func ensureBootedNodeForBackground() async -> SubverseNode? {
+        if let existing = await MainActor.run(body: { self.node }) {
+            return existing
+        }
+        await MainActor.run {
+            self.bootIfNeeded()
+        }
+        for _ in 0..<80 {
+            try? await Task.sleep(for: .milliseconds(100))
+            if let booted = await MainActor.run(body: { self.node }) {
+                return booted
+            }
+            let failed = await MainActor.run(body: { self.bootError != nil })
+            if failed { break }
+        }
+        return await MainActor.run(body: { self.node })
+    }
+
+    public func drainShareInbox(inboxDirectory: URL? = nil) {
+        guard let node else { return }
+        guard let dir = inboxDirectory ?? ShareInboxDrainer.defaultInboxDirectory() else {
+            return
+        }
+        let wid = selectedWeaveId ?? "workspace"
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let (count, firstErr) = ShareInboxDrainer.drain(inboxDirectory: dir, node: node)
+            guard count > 0 || firstErr != nil else { return }
+            await self?.syncStackAndSuggestions(node: node, weaveId: wid, focusSlot: 0)
+            await MainActor.run {
+                guard let self else { return }
+                self.refreshWeaves()
+                if let firstErr {
+                    self.bannerError = firstErr
+                }
+                if count > 0 {
+                    self.showToast("Imported \(count) shared item\(count == 1 ? "" : "s") onto Stack")
+                }
+            }
+        }
+    }
+
+    public func handleIncomingURL(_ url: URL) {
+        guard url.scheme?.lowercased() == ShareInboxDrainer.deepLinkScheme else { return }
+        let host = url.host?.lowercased() ?? ""
+        if host == ShareInboxDrainer.ingestInboxHost {
+            drainShareInbox()
+            selectWeave("workspace")
+        } else if host == "weave" {
+            let wid = url.lastPathComponent.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !wid.isEmpty {
+                selectWeave(wid)
+            }
         }
     }
 
@@ -177,6 +245,7 @@ public final class SubverseRuntime {
 
     public func selectWeave(_ weaveId: String?) {
         selectedWeaveId = weaveId
+        SubverseNotifications.shared.setActiveForegroundWeave(weaveId)
         guard let node else { return }
         Task.detached(priority: .userInitiated) {
             node.setActiveForegroundWeave(weaveId: weaveId)
@@ -824,6 +893,66 @@ public final class SubverseRuntime {
         return outcome
     }
 
+    public func revokeDevice(
+        phrase: String,
+        passphrase: String,
+        targetChildHashB64: String,
+        reason: String?
+    ) async -> String? {
+        guard let node else { return "Subverse node is not ready" }
+        isBusy = true
+        defer { isBusy = false }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.revokeDeviceWithMnemonic(
+                phrase: phrase,
+                passphrase: passphrase,
+                targetChildHashB64: targetChildHashB64,
+                reason: reason
+            )
+        }.value
+        refreshAll()
+        if outcome.ok {
+            showToast("Revoked device & rotated Vault keys")
+            return nil
+        }
+        return outcome.errorMessage ?? "Device revocation failed"
+    }
+
+    public func upgradeDeviceDelegation(phrase: String, passphrase: String) async -> String? {
+        guard let node else { return "Subverse node is not ready" }
+        isBusy = true
+        defer { isBusy = false }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.upgradeDelegationWithMnemonic(phrase: phrase, passphrase: passphrase)
+        }.value
+        refreshAll()
+        if outcome.ok {
+            showToast("Upgraded device delegation to Hop-1")
+            return nil
+        }
+        return outcome.errorMessage ?? "Delegation upgrade failed"
+    }
+
+    public func testWeaveNotifyPolicyAsync(weaveId: String, predicate: String) async -> NotifyTestReport? {
+        guard let node else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            node.testWeaveNotifyPolicy(weaveId: weaveId, predicate: predicate)
+        }.value
+    }
+
+    public func setWeaveNotifyPolicyAsync(weaveId: String, predicate: String?) async -> String? {
+        guard let node else { return "Subverse node is not ready" }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.setWeaveNotifyPolicy(weaveId: weaveId, predicate: predicate)
+        }.value
+        refreshWeaves()
+        if outcome.ok {
+            showToast(predicate == nil ? "Reset notification policy" : "Saved notification policy")
+            return nil
+        }
+        return outcome.errorMessage ?? "Invalid notification predicate"
+    }
+
     public func cancelDevicePairing() {
         guard let node else { return }
         node.cancelDevicePairing()
@@ -1421,8 +1550,8 @@ public final class SubverseRuntime {
                     self.refreshQrIntroStage()
                 case .devicePairChanged:
                     self.refreshDevicePairStage()
-                case .notify:
-                    break
+                case .notify(let notification):
+                    SubverseNotifications.shared.post(notification)
                 }
             }
         }

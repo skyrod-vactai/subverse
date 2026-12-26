@@ -55,6 +55,16 @@ public struct SubverseAppRoot: View {
         .sheet(isPresented: $showQrIntroSheet) {
             QrIntroSheet(runtime: runtime)
         }
+        .onOpenURL { url in
+            runtime.handleIncomingURL(url)
+        }
+        #if os(iOS)
+        .onChange(of: runtime.selectedWeaveId) { _, newId in
+            if horizontalSizeClass == .compact, let newId, compactPath.last != newId {
+                compactPath = [newId]
+            }
+        }
+        #endif
         .overlay(alignment: .bottom) {
             if let toast = runtime.bannerToast {
                 Text(toast)

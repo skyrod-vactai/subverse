@@ -174,6 +174,16 @@ export RUSTUP_HOME="/home/v/.rustup" CARGO_HOME="/home/v/.cargo" PATH="/home/v/.
   ```bash
   ./scripts/run_desktop.sh
   ```
+- **Build Universal Apple Client (`apple/` — iOS 18+, iPadOS 18+, macOS 15+):**
+  ```bash
+  # 1. Build Release Rust XCFramework (macOS + iOS Simulator; pass --all to add physical iOS arm64),
+  #    generate UniFFI Swift bindings, sync stdlib cache/schemas, and generate Subverse.xcodeproj:
+  ./scripts/sync_apple.sh
+  # 2. Run Swift 6 unit & FFI integration tests:
+  cd apple/SubverseKit && SUBVERSE_NO_DEFAULT_RELAY=1 swift test
+  # 3. Open in Xcode and press ⌘R on "My Mac" or any iPhone/iPad Simulator (ad-hoc local signing preconfigured):
+  open apple/Subverse.xcodeproj
+  ```
 - **Run local libp2p Relay v2 + Kademlia Hub (defaults to port `41017`):**
   ```bash
   ./scripts/run_relay_hub.sh

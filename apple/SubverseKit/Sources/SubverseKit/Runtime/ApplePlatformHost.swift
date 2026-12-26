@@ -105,6 +105,7 @@ public final class ApplePlatformHost: PlatformHost, @unchecked Sendable {
     private var pathMonitor: NWPathMonitor?
     private var debounceWorkItem: DispatchWorkItem?
     private var currentNetwork: HostNetworkState
+    private var currentIosBattery: (level: Int64?, source: String, charging: Bool) = (nil, "unknown", false)
     private var lastNetworkSignature: String?
     private var powerObservers: [NSObjectProtocol] = []
 
@@ -137,6 +138,7 @@ public final class ApplePlatformHost: PlatformHost, @unchecked Sendable {
         lock.lock()
         attachedNode = node
         lock.unlock()
+        ApplePimBridge.shared.attach(node: node)
     }
 
     public func startMonitoring() {
@@ -155,8 +157,9 @@ public final class ApplePlatformHost: PlatformHost, @unchecked Sendable {
         monitor.start(queue: monitorQueue)
 
         #if os(iOS)
-        DispatchQueue.main.async {
+        Task { @MainActor [weak self] in
             UIDevice.current.isBatteryMonitoringEnabled = true
+            self?.refreshIosBatterySnapshotOnMain()
         }
         let center = NotificationCenter.default
         let names: [Notification.Name] = [
@@ -165,8 +168,11 @@ public final class ApplePlatformHost: PlatformHost, @unchecked Sendable {
             Notification.Name.NSProcessInfoPowerStateDidChange,
         ]
         let tokens = names.map { name in
-            center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
-                self?.pushPowerUpdate()
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshIosBatterySnapshotOnMain()
+                    self?.pushPowerUpdate()
+                }
             }
         }
         lock.lock()
@@ -266,9 +272,9 @@ public final class ApplePlatformHost: PlatformHost, @unchecked Sendable {
         return currentNetwork
     }
 
-    public func powerState() -> HostPowerState {
-        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-        #if os(iOS)
+    #if os(iOS)
+    @MainActor
+    private func refreshIosBatterySnapshotOnMain() {
         let levelRaw = UIDevice.current.batteryLevel
         let level: Int64? = levelRaw >= 0 ? Int64((levelRaw * 100.0).rounded()) : nil
         let state = UIDevice.current.batteryState
@@ -282,7 +288,19 @@ public final class ApplePlatformHost: PlatformHost, @unchecked Sendable {
         default:
             source = "unknown"
         }
-        return HostPowerState(source: source, level: level, charging: charging, saver: lowPower)
+        lock.lock()
+        currentIosBattery = (level, source, charging)
+        lock.unlock()
+    }
+    #endif
+
+    public func powerState() -> HostPowerState {
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        #if os(iOS)
+        lock.lock()
+        let snap = currentIosBattery
+        lock.unlock()
+        return HostPowerState(source: snap.source, level: snap.level, charging: snap.charging, saver: lowPower)
         #elseif os(macOS)
         if let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
            let list = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef],
@@ -349,23 +367,22 @@ public final class ApplePlatformHost: PlatformHost, @unchecked Sendable {
     }
 
     public func osPermissionStatus(domain: OsDataDomain) -> OsPermissionStatus {
-        _ = domain
-        return .unsupported
+        ApplePimBridge.shared.osPermissionStatus(domain: domain)
     }
 
     public func ensureOsDomainStarted(domain: OsDataDomain) -> Bool {
-        _ = domain
-        return false
+        lock.lock()
+        let node = attachedNode
+        lock.unlock()
+        return ApplePimBridge.shared.ensureOsDomainStarted(domain: domain, node: node)
     }
 
     public func presentNativeAddContact(contact: NativeContactRecord) -> Bool {
-        _ = contact
-        return false
+        ApplePimBridge.shared.presentNativeAddContact(contact)
     }
 
     public func presentNativeAddCalendarEvent(event: NativeCalendarEventRecord) -> Bool {
-        _ = event
-        return false
+        ApplePimBridge.shared.presentNativeAddCalendarEvent(event)
     }
 
     public func onEvent(event: NodeEvent) {

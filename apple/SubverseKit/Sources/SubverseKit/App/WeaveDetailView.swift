@@ -31,6 +31,7 @@ public struct WeaveDetailView: View {
     @State private var pendingAcceptIntro: (inviteId: String, name: String)?
     @State private var showHistorySheet: Bool = false
     @State private var showHelpSheet: Bool = false
+    @State private var showNotifyPolicySheet: Bool = false
     @State private var showQrIntroFromHelp: Bool = false
     @State private var isDropTargetedOnTimeline: Bool = false
 
@@ -176,6 +177,11 @@ public struct WeaveDetailView: View {
                     if !isWorkspace {
                         Divider()
                         Button {
+                            showNotifyPolicySheet = true
+                        } label: {
+                            Label("Notification Policy…", systemImage: "bell.badge")
+                        }
+                        Button {
                             Task { await runtime.setWeavePaused(weave.weaveId, paused: !weave.isPaused) }
                         } label: {
                             Label(weave.isPaused ? "Resume Weave" : "Pause Weave", systemImage: weave.isPaused ? "play" : "pause")
@@ -255,6 +261,9 @@ public struct WeaveDetailView: View {
         }
         .sheet(isPresented: $showDocComposerSheet) {
             MarkdownDocComposerSheet(runtime: runtime, targetWeave: weave)
+        }
+        .sheet(isPresented: $showNotifyPolicySheet) {
+            WeaveNotifyPolicySheet(runtime: runtime, weave: weave)
         }
         .sheet(item: $activeRespondRequest) { req in
             RespondSheetView(runtime: runtime, request: req)

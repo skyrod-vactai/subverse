@@ -13,7 +13,7 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_STYLE: Manual
     CODE_SIGN_IDENTITY: "-"
     DEVELOPMENT_TEAM: ""
     "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
@@ -36,6 +36,9 @@ targets:
     dependencies:
       - package: SubverseKit
         product: SubverseKit
+      - target: ShareExtension
+        embed: true
+        platforms: [iOS]
     info:
       path: Info.plist
       properties:
@@ -48,7 +51,8 @@ targets:
           - org.skyrod.subverse.refresh
         NSCameraUsageDescription: "Scan QR codes for in-person introductions and multi-device pairing."
         NSMicrophoneUsageDescription: "Record voice notes in Subverse conversations."
-        NSContactsUsageDescription: "Import your contact card during Subverse profile setup."
+        NSContactsUsageDescription: "Sync or import contacts when you enable a Subverse Contacts weave."
+        NSCalendarsFullAccessUsageDescription: "Sync or add calendar events when you enable a Subverse Calendar weave."
         NSLocalNetworkUsageDescription: "Discover nearby Subverse peers on your local Wi-Fi network."
         NSBonjourServices:
           - _p2p._udp
@@ -62,8 +66,9 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.skyrod.subverse
         GENERATE_INFOPLIST_FILE: NO
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]": Subverse.entitlements
         CODE_SIGN_IDENTITY: "-"
-        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_STYLE: Manual
         DEVELOPMENT_TEAM: ""
 
   ShareExtension:
@@ -90,4 +95,9 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.skyrod.subverse.ShareExtension
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]": ShareExtension.entitlements
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+        APPLICATION_EXTENSION_API_ONLY: YES
         GENERATE_INFOPLIST_FILE: NO

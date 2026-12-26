@@ -26,6 +26,8 @@ extension NativeContactRecord: @unchecked Sendable {}
 extension NativeEmailField: @unchecked Sendable {}
 extension NativePhoneField: @unchecked Sendable {}
 extension NativePostalAddress: @unchecked Sendable {}
+extension NotificationPayload: @unchecked Sendable {}
+extension NotifyTestReport: @unchecked Sendable {}
 extension OnboardingStage: @unchecked Sendable {}
 extension OnboardingStatus: @unchecked Sendable {}
 extension OsDataDomain: @unchecked Sendable {}
