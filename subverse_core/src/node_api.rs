@@ -5611,6 +5611,10 @@ impl SubverseNode {
             let g = self.inner.lock().unwrap();
             if let Some(r) = g.saved_relays.first() {
                 dial_hints.push(r.clone());
+            } else if self.use_default_relay {
+                if let Some(r) = crate::mesh_watchers::configured_default_relay_multiaddrs().into_iter().next() {
+                    dial_hints.push(r);
+                }
             }
         }
         for addr in &mesh.listen_addrs {

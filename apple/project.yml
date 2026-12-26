@@ -1,10 +1,14 @@
 name: Subverse
 options:
-  bundleIdPrefix: org.skyrod
+  bundleIdPrefix: $(SUBVERSE_BUNDLE_ID_PREFIX)
   deploymentTarget:
     iOS: "18.0"
     macOS: "15.0"
   xcodeVersion: "16.0"
+
+configFiles:
+  Debug: Signing.xcconfig
+  Release: Signing.xcconfig
 
 packages:
   SubverseKit:
@@ -13,9 +17,6 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    CODE_SIGN_STYLE: Manual
-    CODE_SIGN_IDENTITY: "-"
-    DEVELOPMENT_TEAM: ""
     "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
     "EXCLUDED_ARCHS[sdk=macosx*]": x86_64
 
@@ -45,10 +46,22 @@ targets:
         CFBundleDisplayName: Subverse
         CFBundleShortVersionString: "0.1.0"
         CFBundleVersion: "1"
+        ITSAppUsesNonExemptEncryption: true
+        SubverseAppGroupIdentifier: group.$(SUBVERSE_BUNDLE_ID_PREFIX).subverse
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        "UISupportedInterfaceOrientations~ipad":
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         LSApplicationQueriesSchemes:
           - lightning
         BGTaskSchedulerPermittedIdentifiers:
-          - org.skyrod.subverse.refresh
+          - $(PRODUCT_BUNDLE_IDENTIFIER).refresh
         NSCameraUsageDescription: "Scan QR codes for in-person introductions and multi-device pairing."
         NSMicrophoneUsageDescription: "Record voice notes in Subverse conversations."
         NSContactsUsageDescription: "Sync or import contacts when you enable a Subverse Contacts weave."
@@ -59,17 +72,17 @@ targets:
         UIBackgroundModes:
           - fetch
         CFBundleURLTypes:
-          - CFBundleURLName: org.skyrod.subverse
+          - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
             CFBundleURLSchemes:
               - subverse
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.skyrod.subverse
+        PRODUCT_BUNDLE_IDENTIFIER: $(SUBVERSE_BUNDLE_ID_PREFIX).subverse
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: NO
         "CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]": Subverse.entitlements
-        CODE_SIGN_IDENTITY: "-"
-        CODE_SIGN_STYLE: Manual
-        DEVELOPMENT_TEAM: ""
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": $(SUBVERSE_IOS_DEVICE_ENTITLEMENTS)
+        "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": $(SUBVERSE_MACOS_ENTITLEMENTS)
 
   ShareExtension:
     type: app-extension
@@ -83,6 +96,7 @@ targets:
         CFBundleDisplayName: Subverse
         CFBundleShortVersionString: "0.1.0"
         CFBundleVersion: "1"
+        SubverseAppGroupIdentifier: group.$(SUBVERSE_BUNDLE_ID_PREFIX).subverse
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
@@ -94,10 +108,8 @@ targets:
               NSExtensionActivationSupportsWebURLWithMaxCount: 1
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.skyrod.subverse.ShareExtension
+        PRODUCT_BUNDLE_IDENTIFIER: $(SUBVERSE_BUNDLE_ID_PREFIX).subverse.ShareExtension
         "CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]": ShareExtension.entitlements
-        CODE_SIGN_IDENTITY: "-"
-        CODE_SIGN_STYLE: Manual
-        DEVELOPMENT_TEAM: ""
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": $(SUBVERSE_EXT_DEVICE_ENTITLEMENTS)
         APPLICATION_EXTENSION_API_ONLY: YES
         GENERATE_INFOPLIST_FILE: NO

@@ -12,7 +12,15 @@ import UIKit
 /// (On macOS, `SubverseNode` stays continuously live while the app is open.)
 public final class SubverseBackgroundSync: @unchecked Sendable {
     public static let shared = SubverseBackgroundSync()
-    public static let refreshTaskIdentifier = "org.skyrod.subverse.refresh"
+    public static var refreshTaskIdentifier: String {
+        if let permitted = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String],
+           let first = permitted.first,
+           !first.isEmpty
+        {
+            return first
+        }
+        return "org.skyrod.subverse.refresh"
+    }
 
     private let lock = NSLock()
     private var isRegistered = false

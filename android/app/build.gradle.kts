@@ -1,3 +1,6 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -30,12 +33,42 @@ android {
         }
     }
 
+    val keystorePropsFile = rootProject.file("keystore.properties")
+    val keystoreProps = Properties().apply {
+        if (keystorePropsFile.isFile) {
+            FileInputStream(keystorePropsFile).use { load(it) }
+        }
+    }
+    val releaseStorePath = keystoreProps.getProperty("storeFile")
+        ?: System.getenv("SUBVERSE_KEYSTORE_FILE")
+    val hasReleaseKeystore =
+        !releaseStorePath.isNullOrBlank() && rootProject.file(releaseStorePath).isFile
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = rootProject.file(releaseStorePath!!)
+                storePassword = keystoreProps.getProperty("storePassword")
+                    ?: System.getenv("SUBVERSE_KEYSTORE_PASSWORD")
+                keyAlias = keystoreProps.getProperty("keyAlias")
+                    ?: System.getenv("SUBVERSE_KEY_ALIAS")
+                keyPassword = keystoreProps.getProperty("keyPassword")
+                    ?: System.getenv("SUBVERSE_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Sign local release builds with the debug keystore so installRelease upgrades
-            // in place over existing installs without wiping local subverse.db state.
-            signingConfig = signingConfigs.getByName("debug")
+            // Use persistent multi-machine release keystore when android/keystore.properties
+            // (or SUBVERSE_KEYSTORE_FILE) is configured; otherwise fall back to the local debug
+            // keystore so single-machine installRelease upgrades in place without wiping subverse.db.
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

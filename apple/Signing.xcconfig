@@ -1,0 +1,17 @@
+// Tracked default signing config for local Simulator/macOS builds and CI (no paid Team ID required).
+// Once your Apple Developer Program account is active:
+//   cp apple/LocalSigning.xcconfig.example apple/LocalSigning.xcconfig
+// and set DEVELOPMENT_TEAM in LocalSigning.xcconfig (gitignored).
+
+SUBVERSE_BUNDLE_ID_PREFIX = org.skyrod
+DEVELOPMENT_TEAM =
+CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = -
+
+// Without a paid Team ID, App Group entitlements are only accepted on the iOS Simulator.
+// LocalSigning.xcconfig overrides these for physical iOS devices and notarized/signed macOS builds.
+SUBVERSE_IOS_DEVICE_ENTITLEMENTS =
+SUBVERSE_MACOS_ENTITLEMENTS =
+SUBVERSE_EXT_DEVICE_ENTITLEMENTS =
+
+#include? "LocalSigning.xcconfig"

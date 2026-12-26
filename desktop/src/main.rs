@@ -550,7 +550,15 @@ fn main() -> iced::Result {
     )
     .subscription(SubverseDesktop::subscription)
     .theme(SubverseDesktop::theme)
-    .window_size((1320.0, 840.0))
+    .window(iced::window::Settings {
+        size: iced::Size::new(1320.0, 840.0),
+        icon: iced::window::icon::from_file_data(
+            include_bytes!("../../assets/app_icon.png"),
+            None,
+        )
+        .ok(),
+        ..Default::default()
+    })
     .run_with(SubverseDesktop::boot)
 }
 

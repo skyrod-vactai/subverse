@@ -3280,6 +3280,33 @@ pub(crate) fn spawn_unwatched_contact_profiles(node: &Arc<SubverseNode>) {
 }
 
 pub const DEFAULT_RELAY_MULTIADDR: &str = "/dns6/home.jweiss.com/tcp/41017";
+pub const DEFAULT_RELAY_IPV4_MULTIADDR: &str = "/dns4/home.jweiss.com/tcp/41017";
+pub const DEFAULT_RELAY_MULTIADDRS: &[&str] = &[
+    DEFAULT_RELAY_MULTIADDR,
+    DEFAULT_RELAY_IPV4_MULTIADDR,
+];
+
+pub(crate) fn parse_default_relay_override(raw: Option<&str>) -> Vec<String> {
+    if let Some(s) = raw {
+        let parsed: Vec<String> = s
+            .split(',')
+            .map(|part| part.trim().to_string())
+            .filter(|part| !part.is_empty())
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    DEFAULT_RELAY_MULTIADDRS
+        .iter()
+        .map(|addr| (*addr).to_string())
+        .collect()
+}
+
+pub(crate) fn configured_default_relay_multiaddrs() -> Vec<String> {
+    let env_val = std::env::var("SUBVERSE_DEFAULT_RELAYS").ok();
+    parse_default_relay_override(env_val.as_deref())
+}
 
 pub(crate) async fn dial_configured_relays_async(
     peer_assoc: &Item,
@@ -3293,16 +3320,14 @@ pub(crate) async fn dial_configured_relays_async(
                 .into_future()
                 .await;
         }
-        if use_default_relay
-            && !cfg!(test)
-            && !saved_relays.iter().any(|r| r == DEFAULT_RELAY_MULTIADDR)
-        {
-            let _ = kcats_p2p::peer_relay(
-                peer_assoc.clone(),
-                DEFAULT_RELAY_MULTIADDR.to_string().fit(),
-            )
-            .into_future()
-            .await;
+        if use_default_relay && !cfg!(test) {
+            for default_relay in configured_default_relay_multiaddrs() {
+                if !saved_relays.iter().any(|r| r == &default_relay) {
+                    let _ = kcats_p2p::peer_relay(peer_assoc.clone(), default_relay.fit())
+                        .into_future()
+                        .await;
+                }
+            }
         }
         #[cfg(all(target_os = "android", target_arch = "x86_64", not(test)))]
         {

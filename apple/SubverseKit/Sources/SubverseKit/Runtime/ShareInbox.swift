@@ -30,7 +30,14 @@ public struct ShareInboxEnvelope: Codable, Equatable, Sendable {
 }
 
 public enum ShareInboxDrainer {
-    public static let appGroupIdentifier = "group.org.skyrod.subverse"
+    public static var appGroupIdentifier: String {
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "SubverseAppGroupIdentifier") as? String,
+           !configured.isEmpty
+        {
+            return configured
+        }
+        return "group.org.skyrod.subverse"
+    }
     public static let deepLinkScheme = "subverse"
     public static let ingestInboxHost = "ingest-inbox"
 

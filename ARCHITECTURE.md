@@ -15,7 +15,8 @@
 | `assistant/` | Native Rust LocalAI research & Graph DB assistant (`subverse-assistant`) with DB-persisted resumable `StateGraph` |
 | `bridges/antigravity/` | Bidirectional Antigravity SDK <-> Subverse headless P2P bridge & counterparty `agy_module.kcats` |
 | `connectors/` | External knowledge connectors (`wikipedia.rs`, `wikidata.rs`, `gutenberg.rs`, `connectors.kcats`) |
-| `scripts/` | Dev/build helpers (`run_desktop.sh` defaulting to `--release`, `run_relay_hub.sh`, `sync_android.sh`, `sync_apple.sh`, `publish_tutorial.kcats`) |
+| `assets/` | Shared cross-platform app assets (`app_icon.png` single-source 1024×1024 opaque master icon synced across Apple, Android, and Desktop) |
+| `scripts/` | Dev/build helpers (`run_desktop.sh` defaulting to `--release`, `run_relay_hub.sh`, `sync_icons.sh`, `sync_android.sh`, `sync_apple.sh`, `publish_tutorial.kcats`) |
 | `.cargo/config.toml` | Shared Rust build config (`sccache` wrapper + bundled `lld` linker) |
 
 ---
@@ -108,7 +109,7 @@ Parity spec & milestone plan: `apple.org`. Rebuild XCFramework & Swift bindings 
 
 | File | Responsibility |
 |---|---|
-| `project.yml` | XcodeGen manifest for universal `Subverse` app (iOS/iPadOS/macOS) + zero-Rust `ShareExtension` target |
+| `project.yml` / `Signing.xcconfig` | XcodeGen manifest (`UILaunchScreen`, orientations, `AppIcon`, universal `Subverse` + zero-Rust `ShareExtension`) & default signing config (`#include? "LocalSigning.xcconfig"` override via `LocalSigning.xcconfig.example`, plus `SubverseMulticast.entitlements`) |
 | `SubverseKit/Package.swift` | Shared Swift Package (`SubverseCoreFFI` binary XCFramework wrapper + `SubverseKit` + `SubverseKitTests`) |
 | `SubverseKit/Sources/SubverseCoreFFI/SubverseCoreFFI.swift` | **Generated** UniFFI Swift bindings (regenerate via `scripts/sync_apple.sh`, never hand-edit) |
 | `SubverseKit/Sources/SubverseKit/Runtime/` | `ApplePlatformHost.swift` (`NWPathMonitor`, battery/IOKit power, device-local Keychain `ThisDeviceOnly`, `lightning:` URI), `ApplePimBridge.swift` (`CNContactStore` / `EKEventStore` bridge), `SubverseRuntime.swift` (`@MainActor @Observable` lifecycle + coalesced event loop), `ShareInbox.swift` (App Group inbox drainer), `BackgroundSync.swift` (`BGAppRefreshTask` + suspend grace), `Notifications.swift` (`UNUserNotificationCenter`), `CacheSync.swift`, `FFISendable.swift` |

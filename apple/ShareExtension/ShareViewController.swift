@@ -8,7 +8,14 @@ import UniformTypeIdentifiers
 /// into `<AppGroupContainer>/ShareInbox/` using `ShareInboxEnvelope` JSON manifests so
 /// `SubverseRuntime` ingests them onto the Global Stack on next foreground or deep-link open.
 final class ShareViewController: UIViewController {
-    private static let appGroupIdentifier = "group.org.skyrod.subverse"
+    private static var appGroupIdentifier: String {
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "SubverseAppGroupIdentifier") as? String,
+           !configured.isEmpty
+        {
+            return configured
+        }
+        return "group.org.skyrod.subverse"
+    }
 
     private struct ShareInboxEnvelope: Codable {
         var kind: String

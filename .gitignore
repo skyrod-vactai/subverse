@@ -27,5 +27,9 @@
 /apple/Subverse.xcodeproj/
 /apple/Info.plist
 /apple/ShareInfo.plist
+/apple/LocalSigning.xcconfig
 /apple/SubverseKit/.build/
 /apple/SubverseKit/.swiftpm/
+/android/keystore.properties
+*.jks
+*.keystore

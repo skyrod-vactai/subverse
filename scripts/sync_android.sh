@@ -11,7 +11,7 @@ and graph_node JSON schemas into android/app, then assemble app-release.apk.
 Options:
   (default)             Build arm64-v8a only and assemble app-release.apk
   -d, --debug           Build/install debug APK (debuggable=true, allows adb run-as)
-      --release         Build/install release APK (default; faster ART/Compose runtime)
+  -r, --release         Build/install release APK (default; signed via keystore.properties or debug fallback)
   -e, --emulator        Build both arm64-v8a and x86_64 (phone + emulator)
       --all-abis        Alias for --emulator
       --emulator-only   Build x86_64 only (Android emulator)
@@ -34,7 +34,7 @@ while [ "$#" -gt 0 ]; do
     -d|--debug)
       BUILD_TYPE="debug"
       ;;
-    --release)
+    -r|--release)
       BUILD_TYPE="release"
       ;;
     -e|--emulator|--all-abis)
@@ -77,6 +77,8 @@ CORE_DIR="${REPO_ROOT}/subverse_core"
 BINDGEN_DIR="${REPO_ROOT}/tools/uniffi_bindgen"
 BINDGEN_BIN="${BINDGEN_DIR}/target/release/uniffi-bindgen"
 ANDROID_APP_DIR="${REPO_ROOT}/android/app"
+
+"${REPO_ROOT}/scripts/sync_icons.sh"
 
 if [ -d "/home/v/.rustup" ] && [ -x "/home/v/.cargo/bin/cargo" ]; then
   export RUSTUP_HOME="/home/v/.rustup"

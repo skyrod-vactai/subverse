@@ -2280,12 +2280,12 @@ impl SubverseNode {
 
         let mesh = self.peer_mesh_status();
         let mut effective_relays = self.inner.lock().unwrap().saved_relays.clone();
-        if self.use_default_relay
-            && !effective_relays
-                .iter()
-                .any(|r| r == DEFAULT_RELAY_MULTIADDR)
-        {
-            effective_relays.push(DEFAULT_RELAY_MULTIADDR.to_string());
+        if self.use_default_relay {
+            for r in crate::mesh_watchers::configured_default_relay_multiaddrs() {
+                if !effective_relays.iter().any(|existing| existing == &r) {
+                    effective_relays.push(r);
+                }
+            }
         }
         let dial_hints =
             select_qr_dial_hints(&mesh.listen_addrs, &mesh.peer_id, &effective_relays);
@@ -3364,6 +3364,28 @@ mod qr_dial_hint_tests {
         assert_eq!(
             hints,
             vec![format!("/ip4/127.0.0.1/tcp/45555/p2p/{peer_id}")]
+        );
+    }
+
+    #[test]
+    fn default_relay_multiaddrs_include_dual_stack_ipv6_and_ipv4_and_honor_override() {
+        let defaults = crate::mesh_watchers::parse_default_relay_override(None);
+        assert_eq!(
+            defaults,
+            vec![
+                "/dns6/home.jweiss.com/tcp/41017".to_string(),
+                "/dns4/home.jweiss.com/tcp/41017".to_string(),
+            ]
+        );
+        let overridden = crate::mesh_watchers::parse_default_relay_override(Some(
+            " /dns4/relay.example.com/tcp/41017 , /dns6/relay.example.com/tcp/41017 ",
+        ));
+        assert_eq!(
+            overridden,
+            vec![
+                "/dns4/relay.example.com/tcp/41017".to_string(),
+                "/dns6/relay.example.com/tcp/41017".to_string(),
+            ]
         );
     }
 }

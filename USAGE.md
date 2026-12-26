@@ -176,17 +176,35 @@ export RUSTUP_HOME="/home/v/.rustup" CARGO_HOME="/home/v/.cargo" PATH="/home/v/.
   ```
 - **Build Universal Apple Client (`apple/` — iOS 18+, iPadOS 18+, macOS 15+):**
   ```bash
-  # 1. Build Release Rust XCFramework (macOS + iOS Simulator; pass --all to add physical iOS arm64),
-  #    generate UniFFI Swift bindings, sync stdlib cache/schemas, and generate Subverse.xcodeproj:
-  ./scripts/sync_apple.sh
+  # 1. Build Release Rust XCFramework (--all includes macOS + iOS Simulator + physical iOS arm64),
+  #    sync shared app_icon.png, generate UniFFI Swift bindings, sync stdlib cache/schemas, and run xcodegen:
+  ./scripts/sync_apple.sh --all
   # 2. Run Swift 6 unit & FFI integration tests:
   cd apple/SubverseKit && SUBVERSE_NO_DEFAULT_RELAY=1 swift test
-  # 3. Open in Xcode and press ⌘R on "My Mac" or any iPhone/iPad Simulator (ad-hoc local signing preconfigured):
+  # 3. Local Simulator / macOS development works out of the box (unsigned ad-hoc Signing.xcconfig).
+  #    For physical iPhone/iPad & TestFlight once your Apple Developer account is active:
+  cp apple/LocalSigning.xcconfig.example apple/LocalSigning.xcconfig
+  #    Edit apple/LocalSigning.xcconfig (set DEVELOPMENT_TEAM and optional SUBVERSE_BUNDLE_ID_PREFIX), then:
+  (cd apple && xcodegen generate --spec project.yml)
   open apple/Subverse.xcodeproj
   ```
-- **Run local libp2p Relay v2 + Kademlia Hub (defaults to port `41017`):**
+- **Sync Single-Source App Icon (`assets/app_icon.png` → Apple, Android & Desktop):**
+  ```bash
+  # Replace assets/app_icon.png (auto-normalized to 1024x1024 opaque RGB) and run:
+  ./scripts/sync_icons.sh
+  # (Also runs automatically inside sync_apple.sh and sync_android.sh)
+  ```
+- **Build Signed Android Release APK (for family/friends across build machines):**
+  ```bash
+  cp android/keystore.properties.example android/keystore.properties
+  # Point storeFile/passwords in android/keystore.properties to your persistent .jks outside git, then:
+  ./scripts/sync_android.sh --release
+  ```
+- **Run persistent dual-stack libp2p Relay v2 + Kademlia Hub (defaults to port `41017`, DB at `~/.local/share/subverse/relay_hub.db`):**
   ```bash
   ./scripts/run_relay_hub.sh
+  # Print a systemd user service unit for 24/7 operation across reboots:
+  ./scripts/run_relay_hub.sh --print-systemd
   ```
 
 ---
@@ -208,7 +226,7 @@ subverse [OPTIONS] [SCRIPT]
 | `--name` | `<NAME>` | Human-readable device name published in local identity metadata |
 | `--listen` | `<MULTIADDR>` | `libp2p` listen multiaddr (repeatable, e.g. `/ip4/0.0.0.0/tcp/0`) |
 | `--relay` | `<MULTIADDR>` | `libp2p` circuit relay multiaddr (repeatable) |
-| `--no-default-relay` | — | Disable built-in default community relay (`/dns6/home.jweiss.com/tcp/41017`) |
+| `--no-default-relay` | — | Disable built-in dual-stack default community relays (`/dns6/home.jweiss.com/tcp/41017`, `/dns4/home.jweiss.com/tcp/41017`; overrideable via `SUBVERSE_DEFAULT_RELAYS`) |
 | `--no-mdns` | — | Disable local mDNS peer discovery |
 | `--relay-server` | — | Run as a dedicated `libp2p` circuit relay v2 + Kademlia DHT server (lets a single headless node serve as both backup service and relay hub) |
 | `--daemon` | — | Stay alive after startup `-p`/`-f`/invite printing until `SIGINT` or `SIGTERM` |

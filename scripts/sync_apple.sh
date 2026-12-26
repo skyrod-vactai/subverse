@@ -87,6 +87,8 @@ XCFRAMEWORK_OUT="${APPLE_DIR}/Frameworks/SubverseCoreFFI.xcframework"
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/subverse_apple_sync.XXXXXX")"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
 
+"${REPO_ROOT}/scripts/sync_icons.sh"
+
 CARGO_PROFILE_ARG=()
 if [ "${RUST_PROFILE}" = "release" ]; then
   CARGO_PROFILE_ARG=(--release)

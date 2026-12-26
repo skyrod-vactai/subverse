@@ -1,0 +1,27 @@
+// Copy to apple/LocalSigning.xcconfig (gitignored) once your $99 Apple Developer account is active:
+//   cp apple/LocalSigning.xcconfig.example apple/LocalSigning.xcconfig
+// Then regenerate the Xcode project once:
+//   (cd apple && xcodegen generate --spec project.yml)
+
+// 1. Your 10-character Apple Developer Team ID (developer.apple.com -> Account -> Membership Details):
+DEVELOPMENT_TEAM = YOURTEAMID
+
+// 2. Reverse-DNS bundle ID prefix registered under your Apple Developer account.
+//    Keep org.skyrod if available, or change to your own domain (e.g. com.jweiss);
+//    this updates the app bundle ID, ShareExtension ID, App Group ID, and BGTask refresh ID together:
+SUBVERSE_BUNDLE_ID_PREFIX = org.skyrod
+
+// 3. Enable Xcode Automatic Provisioning for physical iPhone/iPad/Mac & TestFlight Archives:
+CODE_SIGN_STYLE = Automatic
+CODE_SIGN_IDENTITY = Apple Development
+CODE_SIGN_IDENTITY[sdk=macosx*] = Apple Development
+
+// 4. Enable App Group entitlements on physical devices:
+SUBVERSE_IOS_DEVICE_ENTITLEMENTS = Subverse.entitlements
+SUBVERSE_MACOS_ENTITLEMENTS = Subverse.entitlements
+SUBVERSE_EXT_DEVICE_ENTITLEMENTS = ShareExtension.entitlements
+
+// 5. Optional: once Apple approves your Local Network Multicast entitlement request
+//    (https://developer.apple.com/contact/request/networking-multicast), uncomment below
+//    to enable zero-relay LAN mDNS (_p2p._udp) between physical iPhones/iPads:
+// SUBVERSE_IOS_DEVICE_ENTITLEMENTS = SubverseMulticast.entitlements
