@@ -201,6 +201,14 @@ pub trait TurnObserver: Send + Sync {
         run: &'a WorkflowRunRecord,
         reply_markdown: &'a str,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+    fn on_turn_error<'a>(
+        &'a self,
+        _run: &'a WorkflowRunRecord,
+        _error: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
 }
 
 pub struct NoopObserver;
@@ -856,6 +864,9 @@ impl StateGraphEngine {
                             )
                             .await;
                         let _ = self.checkpoint_run(run, false).await;
+                        if run.depth == 0 {
+                            self.observer.on_turn_error(run, &err).await;
+                        }
                         return Err(err);
                     }
                 }

@@ -537,18 +537,112 @@ async fn p2p_stream_sharing_scoped_graph_rag_isolation_and_bot_streams() {
         .unwrap();
 
     let reply_deadline = Instant::now() + Duration::from_secs(15);
-    loop {
+    let alice_items = loop {
         let items = alice_driver.weave_items(&alice_dm_on_alice).await.unwrap();
         let dump = serde_json::to_string(&items).unwrap();
         if dump.contains("Final Answer:") && dump.contains("Boulder") {
-            break;
+            break items;
         }
         assert!(
             Instant::now() < reply_deadline,
             "timed out waiting for Emitt's Boulder answer in Alice's DM; items={dump}"
         );
         tokio::time::sleep(Duration::from_millis(150)).await;
+    };
+
+    // Verify thoughts & tool calls are nested inside a single `Thinking` trace scope (`part_of: <trace_id>`)
+    // rather than spamming the top-level DM timeline, while the final reply remains top-level.
+    let mut trace_parent_id: Option<String> = None;
+    let mut nested_steps = 0usize;
+    let mut found_top_level_final = false;
+    for it in &alice_items {
+        let raw_content = it.get("content").unwrap_or(it);
+        let unwrapped_holder = subverse_assistant::scope_isolation::unwrap_assoc_value(raw_content);
+        let content = unwrapped_holder.as_ref().unwrap_or(raw_content);
+        let ctype = content.get("type").and_then(Value::as_str).unwrap_or("");
+        let part_of = it
+            .get("part_of")
+            .or_else(|| content.get("part_of"))
+            .and_then(Value::as_str);
+        if ctype == "Thinking" {
+            let tid = content
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            assert!(
+                tid.starts_with("thought_"),
+                "unexpected Thinking trace parent id: {content}"
+            );
+            assert!(
+                part_of.is_none(),
+                "Thinking trace parent should live at top-level of DM, got part_of={part_of:?}"
+            );
+            assert!(
+                content.get("active_status").is_none(),
+                "Thinking trace parent should clear active_status on completion: {content}"
+            );
+            trace_parent_id = Some(tid);
+        }
     }
+    let trace_id = trace_parent_id.unwrap_or_else(|| {
+        panic!(
+            "expected top-level Thinking trace parent card; items={}",
+            serde_json::to_string(&alice_items).unwrap()
+        )
+    });
+    for it in &alice_items {
+        let raw_content = it.get("content").unwrap_or(it);
+        let unwrapped_holder = subverse_assistant::scope_isolation::unwrap_assoc_value(raw_content);
+        let content = unwrapped_holder.as_ref().unwrap_or(raw_content);
+        let part_of = it
+            .get("part_of")
+            .or_else(|| content.get("part_of"))
+            .and_then(Value::as_str);
+        if let Some(txt) = content.as_str() {
+            if txt.starts_with("💭 ") || txt.starts_with("▶ `") || txt.starts_with("✓ `") || txt.starts_with("✗ `") {
+                assert_eq!(
+                    part_of,
+                    Some(trace_id.as_str()),
+                    "thought/tool card must be nested via part_of into Thinking trace: {it}"
+                );
+                nested_steps += 1;
+            }
+            if txt.contains("Final Answer:") && txt.contains("Boulder") {
+                assert!(
+                    part_of.is_none(),
+                    "final reply must stay at top-level (not nested inside Thinking trace): {it}"
+                );
+                found_top_level_final = true;
+            }
+        }
+    }
+    assert!(
+        nested_steps >= 2,
+        "expected nested thought + tool steps under `{trace_id}`, got {nested_steps}; items={}",
+        serde_json::to_string(&alice_items).unwrap()
+    );
+    assert!(
+        found_top_level_final,
+        "expected top-level final reply outside Thinking trace; items={}",
+        serde_json::to_string(&alice_items).unwrap()
+    );
+
+    // Also verify Subverse's actual UI scope projection (`weave_scope_view`) collapses the nested
+    // thought & tool cards under `trace_id` with a `ScopeRollup` (`child_count >= 2`).
+    let scope_view = alice_node.weave_scope_view(alice_dm_on_alice.clone());
+    let trace_rollup = scope_view.items.iter().find_map(|item| {
+        item.content
+            .nodes
+            .get(item.content.root as usize)
+            .and_then(|n| n.scope_rollup.as_ref())
+            .filter(|r| r.target_id == trace_id)
+    });
+    assert!(
+        trace_rollup.is_some_and(|r| r.child_count >= 2),
+        "expected top-level Thinking trace `{trace_id}` to have ScopeRollup with child_count >= 2; top-level count={}",
+        scope_view.items.len()
+    );
 
     // 3. Bob asks the SAME Emitt instance "Where does Serena live?" in Bob's DM weave
     //    -> MUST NOT leak Alice's shared stream!

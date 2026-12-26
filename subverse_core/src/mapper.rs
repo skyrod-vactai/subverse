@@ -3122,6 +3122,7 @@ impl<'a> ArenaBuilder<'a> {
                     | "half_life_seconds"
                     | "notify"
                     | "notify?"
+                    | "active_status"
                     | "view_mode"
                     | "child_view_mode"
             ) {
@@ -3507,6 +3508,7 @@ impl<'a> ArenaBuilder<'a> {
                 | "no_branch"
                 | "replace"
                 | "replace_key"
+                | "active_status"
                 | "view_mode"
                 | "child_view_mode"
                 | "responds_to"

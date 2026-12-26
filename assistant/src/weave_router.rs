@@ -4,8 +4,9 @@
 //! - Handles `AssistantControl` packets (`assistant_module.kcats`) & `/slash` commands
 //! - Auto-registers shared `[type Stream]` capabilities into `scope:<weave_id>`
 //! - Hydrates `Document`, UTF-8 `File`, and `Image` attachments
-//! - Streams replaceable `💭` thought and `▶`/`✓`/`✗` tool cards (`half_life: 3600`)
-//!   and durable final `[type Document]` / `[type Message]` replies.
+//! - Nests `💭` thought and `▶`/`✓`/`✗` tool cards inside a single collapsible
+//!   `Thinking` trace scope (`part_of`, `half_life: 3600`) and emits durable final
+//!   `[type Document]` / `[type Message]` replies separately in the main timeline.
 
 use crate::kcats_driver::KcatsDriver;
 use crate::localai::{ChatMessage, LocalAiClient};
@@ -22,9 +23,18 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use subverse_core::{IntroPolicy, NodeEvent, QrIntroStage, SubverseNode};
 
+struct TraceProgress {
+    trace_id: String,
+    emitted: bool,
+    thought_count: usize,
+    tool_keys: HashSet<String>,
+    scope_id: Option<String>,
+}
+
 pub struct WeaveTurnObserver {
     driver: KcatsDriver,
     step_half_life_secs: i64,
+    traces: Mutex<HashMap<String, TraceProgress>>,
 }
 
 impl WeaveTurnObserver {
@@ -32,7 +42,134 @@ impl WeaveTurnObserver {
         Self {
             driver,
             step_half_life_secs: step_half_life_secs.max(60),
+            traces: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn trace_id_for(run: &WorkflowRunRecord) -> String {
+        run.thought_replace_key
+            .clone()
+            .unwrap_or_else(|| format!("thought_{}", run.id.replace(':', "_")))
+    }
+
+    fn build_trace_card(
+        &self,
+        run: &WorkflowRunRecord,
+        trace_id: &str,
+        title: String,
+        active_status: Option<&str>,
+    ) -> Value {
+        let mut card = Map::new();
+        card.insert("type".to_string(), Value::String("Thinking".to_string()));
+        card.insert("id".to_string(), Value::String(trace_id.to_string()));
+        card.insert("title".to_string(), Value::String(title));
+        if let Some(status) = active_status {
+            card.insert(
+                "active_status".to_string(),
+                Value::String(status.to_string()),
+            );
+        }
+        card.insert("scope?".to_string(), Value::Bool(true));
+        card.insert("no_branch?".to_string(), Value::Bool(true));
+        card.insert("notify".to_string(), Value::Bool(false));
+        card.insert(
+            "half_life".to_string(),
+            Value::Number(self.step_half_life_secs.into()),
+        );
+        card.insert("replace".to_string(), Value::Bool(true));
+        card.insert(
+            "replace_key".to_string(),
+            Value::String(trace_id.to_string()),
+        );
+        if let Some(ref sid) = run.scope_id {
+            card.insert("part_of".to_string(), Value::String(sid.clone()));
+        } else if let Some(ref trig) = run.trigger_item_id {
+            card.insert(
+                "responds_to".to_string(),
+                json!({
+                    "type": "ItemRef",
+                    "target_id": trig,
+                    "author_id": run.requester_root.as_deref().unwrap_or(""),
+                    "title": "Thinking",
+                    "excerpt": "Thinking",
+                }),
+            );
+        }
+        Value::Object(card)
+    }
+
+    async fn ensure_trace_parent(&self, run: &WorkflowRunRecord) -> String {
+        let (trace_id, should_emit) = {
+            let mut map = self.traces.lock().unwrap();
+            let entry = map.entry(run.id.clone()).or_insert_with(|| TraceProgress {
+                trace_id: Self::trace_id_for(run),
+                emitted: false,
+                thought_count: 0,
+                tool_keys: HashSet::new(),
+                scope_id: run.scope_id.clone(),
+            });
+            let scope_changed = entry.scope_id != run.scope_id;
+            let emit = !entry.emitted || scope_changed;
+            entry.emitted = true;
+            entry.scope_id = run.scope_id.clone();
+            (entry.trace_id.clone(), emit)
+        };
+        if should_emit {
+            let card = self.build_trace_card(
+                run,
+                &trace_id,
+                "💭 Thinking…".to_string(),
+                Some("running"),
+            );
+            if let Err(e) = self.driver.send_weave_assoc(&run.weave_id, &card).await {
+                eprintln!("WeaveTurnObserver::ensure_trace_parent send_weave_assoc error: {e}");
+            }
+        }
+        trace_id
+    }
+
+    async fn finalize_trace_parent(&self, run: &WorkflowRunRecord, failed: bool) {
+        let progress = { self.traces.lock().unwrap().remove(&run.id) };
+        let Some(p) = progress else {
+            return;
+        };
+        if !p.emitted {
+            return;
+        }
+        let title = if failed {
+            format_trace_summary(p.thought_count, p.tool_keys.len(), true)
+        } else {
+            format_trace_summary(p.thought_count, p.tool_keys.len(), false)
+        };
+        let status = if failed { Some("error") } else { None };
+        let card = self.build_trace_card(run, &p.trace_id, title, status);
+        if let Err(e) = self.driver.send_weave_assoc(&run.weave_id, &card).await {
+            eprintln!("WeaveTurnObserver::finalize_trace_parent send_weave_assoc error: {e}");
+        }
+    }
+}
+
+fn format_trace_summary(thoughts: usize, tools: usize, failed: bool) -> String {
+    let mut parts = Vec::new();
+    if thoughts == 1 {
+        parts.push("1 thought".to_string());
+    } else if thoughts > 1 {
+        parts.push(format!("{thoughts} thoughts"));
+    }
+    if tools == 1 {
+        parts.push("1 tool call".to_string());
+    } else if tools > 1 {
+        parts.push(format!("{tools} tool calls"));
+    }
+    let detail = if parts.is_empty() {
+        "Activity".to_string()
+    } else {
+        parts.join(" · ")
+    };
+    if failed {
+        format!("💭 {detail} (stopped on error)")
+    } else {
+        format!("💭 {detail}")
     }
 }
 
@@ -47,29 +184,31 @@ impl TurnObserver for WeaveTurnObserver {
             if clean.is_empty() {
                 return;
             }
-            let Some(ref rep_key) = run.thought_replace_key else {
-                return;
+            let trace_id = self.ensure_trace_parent(run).await;
+            let seq = {
+                let mut map = self.traces.lock().unwrap();
+                let entry = map.entry(run.id.clone()).or_insert_with(|| TraceProgress {
+                    trace_id: trace_id.clone(),
+                    emitted: true,
+                    thought_count: 0,
+                    tool_keys: HashSet::new(),
+                    scope_id: run.scope_id.clone(),
+                });
+                entry.thought_count += 1;
+                entry.thought_count
             };
-            let excerpt = if clean.chars().count() > 600 {
-                let tail: String = clean
-                    .chars()
-                    .rev()
-                    .take(600)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                format!("💭 …{tail}")
+            let step_id = format!("{trace_id}_t{seq}");
+            let excerpt = if clean.chars().count() > 2_000 {
+                let head: String = clean.chars().take(2_000).collect();
+                format!("💭 {head}…")
             } else {
                 format!("💭 {clean}")
             };
             let mut card = Map::new();
             card.insert("type".to_string(), Value::String("ReplyText".to_string()));
-            card.insert("id".to_string(), Value::String(rep_key.clone()));
+            card.insert("id".to_string(), Value::String(step_id.clone()));
             card.insert("text".to_string(), Value::String(excerpt));
-            if let Some(ref sid) = run.scope_id {
-                card.insert("part_of".to_string(), Value::String(sid.clone()));
-            }
+            card.insert("part_of".to_string(), Value::String(trace_id));
             card.insert(
                 "half_life".to_string(),
                 Value::Number(self.step_half_life_secs.into()),
@@ -77,13 +216,13 @@ impl TurnObserver for WeaveTurnObserver {
             card.insert("no_branch?".to_string(), Value::Bool(true));
             card.insert("notify".to_string(), Value::Bool(false));
             card.insert("replace".to_string(), Value::Bool(true));
-            card.insert("replace_key".to_string(), Value::String(rep_key.clone()));
+            card.insert("replace_key".to_string(), Value::String(step_id));
             if let Err(e) = self
                 .driver
                 .send_weave_assoc(&run.weave_id, &Value::Object(card))
                 .await
             {
-                eprintln!("WeaveTurnObserver::on_final_reply send_weave_assoc error: {e}");
+                eprintln!("WeaveTurnObserver::on_thought send_weave_assoc error: {e}");
             }
         })
     }
@@ -94,14 +233,24 @@ impl TurnObserver for WeaveTurnObserver {
         tc: &'a ToolCallRecord,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
+            let trace_id = self.ensure_trace_parent(run).await;
+            {
+                let mut map = self.traces.lock().unwrap();
+                let entry = map.entry(run.id.clone()).or_insert_with(|| TraceProgress {
+                    trace_id: trace_id.clone(),
+                    emitted: true,
+                    thought_count: 0,
+                    tool_keys: HashSet::new(),
+                    scope_id: run.scope_id.clone(),
+                });
+                entry.tool_keys.insert(tc.replace_key.clone());
+            }
             let text = format_tool_status(tc);
             let mut card = Map::new();
             card.insert("type".to_string(), Value::String("ReplyText".to_string()));
             card.insert("id".to_string(), Value::String(tc.replace_key.clone()));
             card.insert("text".to_string(), Value::String(text));
-            if let Some(ref sid) = run.scope_id {
-                card.insert("part_of".to_string(), Value::String(sid.clone()));
-            }
+            card.insert("part_of".to_string(), Value::String(trace_id));
             card.insert(
                 "half_life".to_string(),
                 Value::Number(self.step_half_life_secs.into()),
@@ -118,7 +267,7 @@ impl TurnObserver for WeaveTurnObserver {
                 .send_weave_assoc(&run.weave_id, &Value::Object(card))
                 .await
             {
-                eprintln!("WeaveTurnObserver::on_final_reply send_weave_assoc error: {e}");
+                eprintln!("WeaveTurnObserver::on_tool_start send_weave_assoc error: {e}");
             }
         })
     }
@@ -129,14 +278,24 @@ impl TurnObserver for WeaveTurnObserver {
         tc: &'a ToolCallRecord,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
+            let trace_id = self.ensure_trace_parent(run).await;
+            {
+                let mut map = self.traces.lock().unwrap();
+                let entry = map.entry(run.id.clone()).or_insert_with(|| TraceProgress {
+                    trace_id: trace_id.clone(),
+                    emitted: true,
+                    thought_count: 0,
+                    tool_keys: HashSet::new(),
+                    scope_id: run.scope_id.clone(),
+                });
+                entry.tool_keys.insert(tc.replace_key.clone());
+            }
             let text = format_tool_status(tc);
             let mut card = Map::new();
             card.insert("type".to_string(), Value::String("ReplyText".to_string()));
             card.insert("id".to_string(), Value::String(tc.replace_key.clone()));
             card.insert("text".to_string(), Value::String(text));
-            if let Some(ref sid) = run.scope_id {
-                card.insert("part_of".to_string(), Value::String(sid.clone()));
-            }
+            card.insert("part_of".to_string(), Value::String(trace_id));
             card.insert(
                 "half_life".to_string(),
                 Value::Number(self.step_half_life_secs.into()),
@@ -153,7 +312,7 @@ impl TurnObserver for WeaveTurnObserver {
                 .send_weave_assoc(&run.weave_id, &Value::Object(card))
                 .await
             {
-                eprintln!("WeaveTurnObserver::on_final_reply send_weave_assoc error: {e}");
+                eprintln!("WeaveTurnObserver::on_tool_finish send_weave_assoc error: {e}");
             }
         })
     }
@@ -209,6 +368,7 @@ impl TurnObserver for WeaveTurnObserver {
         reply_markdown: &'a str,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
+            self.finalize_trace_parent(run, false).await;
             let reply_id = run
                 .reply_item_id
                 .clone()
@@ -266,6 +426,16 @@ impl TurnObserver for WeaveTurnObserver {
             {
                 eprintln!("WeaveTurnObserver::on_final_reply send_weave_assoc error: {e}");
             }
+        })
+    }
+
+    fn on_turn_error<'a>(
+        &'a self,
+        run: &'a WorkflowRunRecord,
+        _error: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.finalize_trace_parent(run, true).await;
         })
     }
 }
@@ -769,7 +939,9 @@ impl WeaveRouter {
             if cid == current_id {
                 break;
             }
-            let content = it.get("content").unwrap_or(it);
+            let raw_content = it.get("content").unwrap_or(it);
+            let unwrapped_holder = crate::scope_isolation::unwrap_assoc_value(raw_content);
+            let content = unwrapped_holder.as_ref().unwrap_or(raw_content);
             let it_type = content
                 .get("type")
                 .or_else(|| it.get("type"))
@@ -777,7 +949,7 @@ impl WeaveRouter {
                 .unwrap_or("");
             if matches!(
                 it_type,
-                "AssistantControl" | "StagingNotice" | "AssistantStatus" | "Snippet"
+                "AssistantControl" | "StagingNotice" | "AssistantStatus" | "Snippet" | "Thinking"
             ) {
                 continue;
             }
