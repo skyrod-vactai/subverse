@@ -1,7 +1,9 @@
+import PhotosUI
 import SwiftUI
 @preconcurrency import SubverseCoreFFI
 
 /// Unified Chat / `kcats` REPL Composer Bar with:
+/// - Live `VoiceRecordingBannerView` + `+` Media/Document/File menu & Voice Note mic button
 /// - Live `KcatsCompletionsStrip` + `Tab` / `Shift+Tab` completion cycling
 /// - `[spec]`-driven `WordPaletteView` (when in REPL mode)
 /// - Hardware keyboard IDE shortcuts (`Return` send/eval, `Shift+Return` newline, `↑/↓` history, `[` / `"` auto-pairing, `Esc` dismiss)
@@ -13,12 +15,16 @@ public struct KcatsComposerBar: View {
     @Binding public var draft: String
     public let onOpenHistory: () -> Void
     public let onOpenHelp: () -> Void
+    public let onOpenDocComposer: () -> Void
+    public let onOpenFileImporter: () -> Void
 
     @FocusState private var isFocused: Bool
     @State private var selectedCompletionIndex: Int = 0
     @State private var historyCursor: Int?
     @State private var savedPreHistoryDraft: String = ""
     @State private var inspectedCompletion: InspectedWordInfo?
+    @State private var selectedPhotosItem: PhotosPickerItem?
+    @State private var showPhotosPicker: Bool = false
 
     public init(
         runtime: SubverseRuntime,
@@ -26,7 +32,9 @@ public struct KcatsComposerBar: View {
         replMode: Binding<Bool>,
         draft: Binding<String>,
         onOpenHistory: @escaping () -> Void,
-        onOpenHelp: @escaping () -> Void
+        onOpenHelp: @escaping () -> Void,
+        onOpenDocComposer: @escaping () -> Void = {},
+        onOpenFileImporter: @escaping () -> Void = {}
     ) {
         self.runtime = runtime
         self.weave = weave
@@ -34,6 +42,8 @@ public struct KcatsComposerBar: View {
         self._draft = draft
         self.onOpenHistory = onOpenHistory
         self.onOpenHelp = onOpenHelp
+        self.onOpenDocComposer = onOpenDocComposer
+        self.onOpenFileImporter = onOpenFileImporter
     }
 
     private var isWorkspace: Bool { weave.category == .workspace }
@@ -46,7 +56,21 @@ public struct KcatsComposerBar: View {
     }
 
     public var body: some View {
+        let canDirectSend = !isWorkspace && weave.hasLocalInput && !replMode
+
         VStack(spacing: 0) {
+            if runtime.voiceRecorder.isRecording {
+                VoiceRecordingBannerView(
+                    elapsedMs: runtime.voiceRecorder.elapsedMs,
+                    liveBars: runtime.voiceRecorder.liveBars,
+                    canSendDirectlyToWeave: !isWorkspace && weave.hasLocalInput,
+                    onCancel: { runtime.cancelVoiceRecording() },
+                    onSaveToStack: { runtime.finishVoiceRecording(sendToWeaveId: nil) },
+                    onSendToWeave: { runtime.finishVoiceRecording(sendToWeaveId: weave.weaveId) }
+                )
+                Divider()
+            }
+
             if let inspected = inspectedCompletion {
                 WordInspectorCard(
                     info: inspected,
@@ -88,6 +112,35 @@ public struct KcatsComposerBar: View {
             }
 
             HStack(alignment: .bottom, spacing: 8) {
+                Menu {
+                    Button {
+                        showPhotosPicker = true
+                    } label: {
+                        Label("Photo Library…", systemImage: "photo.on.rectangle")
+                    }
+                    Button {
+                        onOpenFileImporter()
+                    } label: {
+                        Label("Attach File (.md, .vcf, .ics, any)…", systemImage: "paperclip")
+                    }
+                    Button {
+                        onOpenDocComposer()
+                    } label: {
+                        Label("New Markdown Document…", systemImage: "doc.richtext")
+                    }
+                    Divider()
+                    Button {
+                        runtime.startVoiceRecording()
+                    } label: {
+                        Label("Record Voice Note", systemImage: "waveform.and.mic")
+                    }
+                } label: {
+                    Image(systemName: "plus.circle.fill")
+                        .font(.title3)
+                }
+                .buttonStyle(.borderless)
+                .help("Attach Photo, File, Markdown Document, or Voice Note")
+
                 if !isWorkspace && weave.hasLocalInput {
                     Button {
                         replMode.toggle()
@@ -168,17 +221,45 @@ public struct KcatsComposerBar: View {
                     .help("kcats REPL Help")
                 }
 
-                Button(action: submit) {
-                    Image(systemName: inRepl ? "play.circle.fill" : "arrow.up.circle.fill")
-                        .font(.title2)
+                if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !runtime.voiceRecorder.isRecording {
+                    Button {
+                        runtime.startVoiceRecording()
+                    } label: {
+                        Image(systemName: "mic.circle.fill")
+                            .font(.title2)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Record Voice Note (16 kHz mono FLAC)")
+                } else {
+                    Button(action: submit) {
+                        Image(systemName: inRepl ? "play.circle.fill" : "arrow.up.circle.fill")
+                            .font(.title2)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                .buttonStyle(.borderless)
-                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
         }
         .background(.bar)
+        .photosPicker(isPresented: $showPhotosPicker, selection: $selectedPhotosItem, matching: .images)
+        .onChange(of: selectedPhotosItem) { _, item in
+            guard let item else { return }
+            let sendTarget: String? = canDirectSend ? weave.weaveId : nil
+            Task {
+                if let rawData = try? await item.loadTransferable(type: Data.self) {
+                    let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+                    runtime.ingestExternalData(
+                        filename: "photo.\(ext)",
+                        mimeHint: item.supportedContentTypes.first?.preferredMIMEType,
+                        data: rawData,
+                        sendToWeaveId: sendTarget
+                    )
+                }
+                selectedPhotosItem = nil
+            }
+        }
     }
 
     // MARK: - Live Completions Strip

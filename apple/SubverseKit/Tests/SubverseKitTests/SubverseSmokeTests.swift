@@ -228,4 +228,154 @@ final class SubverseSmokeTests: XCTestCase {
         XCTAssertFalse(comps.isEmpty)
         XCTAssertFalse(node.commandHistory().isEmpty)
     }
+
+    func testMilestone4MediaDocumentsAttachmentsAndThreading() throws {
+        // 1. Pure VoicePlayer & MarkdownInlineLinkCodec helpers
+        XCTAssertEqual(VoicePlayer.nextSpeed(1.0), 1.5)
+        XCTAssertEqual(VoicePlayer.nextSpeed(1.5), 2.0)
+        XCTAssertEqual(VoicePlayer.nextSpeed(2.0), 1.0)
+        XCTAssertEqual(VoicePlayer.resampleWaveform(Data([0, 64, 128, 255]), barCount: 48).count, 48)
+
+        let cite = MdLink.subverseCitation(targetId: "doc-123", streamId: "stream-abc", itemHandle: "h-1")
+        let encodedCite = try XCTUnwrap(MarkdownInlineLinkCodec.encode(cite))
+        XCTAssertEqual(MarkdownInlineLinkCodec.decode(encodedCite), cite)
+
+        let anchor = MdLink.internalAnchor(anchor: "overview")
+        let encodedAnchor = try XCTUnwrap(MarkdownInlineLinkCodec.encode(anchor))
+        XCTAssertEqual(MarkdownInlineLinkCodec.decode(encodedAnchor), anchor)
+
+        // 2. Live SubverseNode Milestone 4 round-trips: Voice Note FLAC, Image downscale, FileAttachment openBlocked, Document + Citations, Threading
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("subverse-m4-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let cacheDir = repoRoot.appendingPathComponent("apple/Resources/cache", isDirectory: true)
+        let schemasDir = repoRoot.appendingPathComponent("apple/Resources/schemas", isDirectory: true)
+
+        let host = ApplePlatformHost(secretStore: InMemorySecretStore())
+        let node = SubverseNode.newClean(
+            cachePath: cacheDir.path,
+            schemasPath: schemasDir.path,
+            dbPath: tempDir.appendingPathComponent("subverse.db").path,
+            deviceName: "Apple M4 Test",
+            host: host
+        )
+        host.attach(node: node)
+
+        // 2a. Voice Note 16 kHz mono PCM -> FLAC blob + readAudioBytes
+        let sampleCount = 16_000 // 1.0 second
+        let sineSamples: [Int16] = (0..<sampleCount).map { i in
+            let phase = 2.0 * Double.pi * 440.0 * Double(i) / 16_000.0
+            return Int16((sin(phase) * 12_000.0).rounded())
+        }
+        let voiceOut = node.ingestVoiceNotePcm(title: "Test Voice", sampleRate: 16_000, samplesI16: sineSamples)
+        XCTAssertTrue(voiceOut.ok, "ingestVoiceNotePcm failed: \(voiceOut.errorMessage ?? "none")")
+        let voiceTree = try XCTUnwrap(node.inspectSlot(index: 0))
+        let voiceRoot = try XCTUnwrap(voiceTree.nodes.first(where: { $0.id == voiceTree.root }))
+        let voiceHandle = try XCTUnwrap(voiceRoot.itemHandle)
+        let flacBytes = try XCTUnwrap(node.readAudioBytes(itemHandle: voiceHandle))
+        XCTAssertGreaterThan(flacBytes.count, 4)
+        XCTAssertEqual(String(data: flacBytes.prefix(4), encoding: .ascii), "fLaC")
+
+        // 2b. Oversized raster image (1600x1000) -> downscaled to <=1280px JPEG via MediaIngest
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(
+            CGContext(
+                data: nil,
+                width: 1600,
+                height: 1000,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )
+        )
+        ctx.setFillColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 1600, height: 1000))
+        let cgImg = try XCTUnwrap(ctx.makeImage())
+        let tiffData = NSMutableData()
+        let tiffDest = try XCTUnwrap(CGImageDestinationCreateWithData(tiffData as CFMutableData, "public.tiff" as CFString, 1, nil))
+        CGImageDestinationAddImage(tiffDest, cgImg, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(tiffDest))
+
+        let prepared = try XCTUnwrap(MediaIngest.prepareImageIfRaster(filename: "camera_raw.tiff", data: tiffData as Data))
+        XCTAssertEqual(prepared.mimeType, "image/jpeg")
+        XCTAssertEqual(prepared.filename, "camera_raw.jpg")
+        XCTAssertLessThanOrEqual(max(prepared.width, prepared.height), 1280)
+
+        let (imgOut, imgKind) = MediaIngest.ingestSmart(node: node, filename: "camera_raw.tiff", data: tiffData as Data)
+        XCTAssertTrue(imgOut.ok)
+        XCTAssertEqual(imgKind, "Image")
+
+        // 2c. Markdown Document embedding Stack image snippet + previewMarkdownDraft
+        let imgSnippet = try XCTUnwrap(node.stackSlotMarkdownSnippet(index: 0))
+        XCTAssertTrue(imgSnippet.contains("subverse:"))
+        let docBody = "# Field Report\n\nIntro paragraph.\n\n\(imgSnippet)\n\n## Details\n\nJump to [Field Report](#field-report)."
+        let preview = node.previewMarkdownDraft(title: "Field Report", summary: "Summary", markdownBody: docBody)
+        XCTAssertFalse(preview.nodes.isEmpty)
+
+        let docOut = node.createDocumentToStack(title: "Field Report", summary: "Summary", markdownBody: docBody)
+        XCTAssertTrue(docOut.ok, "createDocumentToStack failed: \(docOut.errorMessage ?? "none")")
+        let docTree = try XCTUnwrap(node.inspectSlot(index: 0))
+        let docRoot = try XCTUnwrap(docTree.nodes.first(where: { $0.id == docTree.root }))
+        let docHandle = try XCTUnwrap(docRoot.itemHandle)
+        let docId = try XCTUnwrap(docRoot.itemId)
+
+        // 2d. Executable script FileAttachment -> openBlocked enforced by FileOpenBridge, while Save Copy succeeds
+        let scriptBytes = Data("#!/bin/sh\necho hi\n".utf8)
+        let (fileOut, _) = MediaIngest.ingestSmart(node: node, filename: "deploy.sh", data: scriptBytes)
+        XCTAssertTrue(fileOut.ok)
+        let fileTree = try XCTUnwrap(node.inspectSlot(index: 0))
+        let fileRoot = try XCTUnwrap(fileTree.nodes.first(where: { $0.id == fileTree.root }))
+        let fileHandle = try XCTUnwrap(fileRoot.itemHandle)
+
+        let openExport = node.exportFileAttachment(itemHandle: fileHandle, forOpen: true)
+        switch FileOpenBridge.validateSafeToOpen(openExport) {
+        case .success:
+            XCTFail("Expected executable .sh file to be blocked from direct open")
+        case .failure(let err):
+            if case .blocked = err {} else {
+                XCTFail("Expected .blocked error, got \(err)")
+            }
+        }
+        let saveExport = node.exportFileAttachment(itemHandle: fileHandle, forOpen: false)
+        XCTAssertTrue(saveExport.ok)
+        let savedPath = try XCTUnwrap(saveExport.path)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: savedPath)), scriptBytes)
+
+        // 2e. Cross-stream Respond into a stream-backed Blog weave + inspectItemRelations
+        let launchWeave = node.evalKcats(
+            weaveId: "workspace",
+            code: "\"Notes Blog\" stream 👥 weave"
+        )
+        XCTAssertTrue(launchWeave.ok, "Launching Notes Blog weave failed: \(launchWeave.errorMessage ?? "none")")
+        // Drop weave handle (#0), leaving Notes Blog StreamIn pipe on ToS (#0)
+        node.dropSlot(index: 0)
+        let targets = node.responseTargetsForHandle(itemHandle: docHandle, activeWeaveId: nil)
+        let streamTarget = try XCTUnwrap(
+            targets.first(where: { $0.kind == "stack_stream" }),
+            "Expected stack_stream response target"
+        )
+        let respOut = node.sendResponse(
+            targetHandle: docHandle,
+            destKind: streamTarget.kind,
+            destId: streamTarget.targetId,
+            text: "Looks great!",
+            stackSlot: nil
+        )
+        XCTAssertTrue(respOut.ok, "sendResponse failed: \(respOut.errorMessage ?? "none")")
+        var rels = node.inspectItemRelations(targetId: docId)
+        for _ in 0..<25 where rels.responses.isEmpty {
+            Thread.sleep(forTimeInterval: 0.02)
+            rels = node.inspectItemRelations(targetId: docId)
+        }
+        XCTAssertEqual(rels.responses.count, 1)
+    }
 }

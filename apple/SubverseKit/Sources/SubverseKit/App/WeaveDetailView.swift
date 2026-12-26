@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 @preconcurrency import SubverseCoreFFI
 
 /// Active weave view featuring:
@@ -19,7 +20,13 @@ public struct WeaveDetailView: View {
     @State private var editedIntroPolicy: IntroPolicy = .ask
 
     @State private var inspectedProgram: String?
-    @State private var activeDocumentTree: UiTree?
+    @State private var activeDocumentEntry: DocumentReaderEntry?
+    @State private var showDocComposerSheet: Bool = false
+    @State private var showFileImporter: Bool = false
+    @State private var pendingFileSave: PendingFileSave?
+    @State private var quickLookItem: QuickLookFileItem?
+    @State private var activeRespondRequest: RespondRequest?
+    @State private var activeRelationsRequest: RelationsRequest?
     @State private var lightboxImage: (title: String, bytes: Data)?
     @State private var pendingAcceptIntro: (inviteId: String, name: String)?
     @State private var showHistorySheet: Bool = false
@@ -106,7 +113,9 @@ public struct WeaveDetailView: View {
                 replMode: $replMode,
                 draft: $composerText,
                 onOpenHistory: { showHistorySheet = true },
-                onOpenHelp: { showHelpSheet = true }
+                onOpenHelp: { showHelpSheet = true },
+                onOpenDocComposer: { showDocComposerSheet = true },
+                onOpenFileImporter: { showFileImporter = true }
             )
         }
         .navigationTitle(weave.title)
@@ -126,6 +135,17 @@ public struct WeaveDetailView: View {
                 }
 
                 Menu {
+                    Button {
+                        showDocComposerSheet = true
+                    } label: {
+                        Label("New Markdown Document…", systemImage: "doc.richtext")
+                    }
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        Label("Attach File…", systemImage: "paperclip")
+                    }
+                    Divider()
                     Button {
                         showHistorySheet = true
                     } label: {
@@ -218,14 +238,64 @@ public struct WeaveDetailView: View {
             .frame(minWidth: 420, minHeight: 340)
         }
         .sheet(isPresented: Binding(
-            get: { activeDocumentTree != nil },
-            set: { if !$0 { activeDocumentTree = nil } }
+            get: { activeDocumentEntry != nil },
+            set: { if !$0 { activeDocumentEntry = nil } }
         )) {
-            if let tree = activeDocumentTree {
-                BasicDocumentReaderSheet(tree: tree) { url in
-                    PlatformClipboard.copy(url)
-                    runtime.showToast("Copied URL")
+            if let entry = activeDocumentEntry {
+                DocumentReaderSheet(
+                    runtime: runtime,
+                    initialEntry: entry,
+                    renderCallbacks: renderCallbacks,
+                    onStartRespond: { handle, summary in
+                        activeDocumentEntry = nil
+                        activeRespondRequest = RespondRequest(itemHandle: handle, targetSummary: summary)
+                    }
+                )
+            }
+        }
+        .sheet(isPresented: $showDocComposerSheet) {
+            MarkdownDocComposerSheet(runtime: runtime, targetWeave: weave)
+        }
+        .sheet(item: $activeRespondRequest) { req in
+            RespondSheetView(runtime: runtime, request: req)
+        }
+        .sheet(item: $activeRelationsRequest) { req in
+            ItemRelationsSheetView(
+                runtime: runtime,
+                request: req,
+                renderCallbacks: renderCallbacks,
+                onStartRespond: { handle, summary in
+                    activeRespondRequest = RespondRequest(itemHandle: handle, targetSummary: summary)
                 }
+            )
+        }
+        #if os(iOS)
+        .sheet(item: $quickLookItem) { item in
+            QuickLookPreviewSheet(item: item)
+        }
+        #endif
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.item, .data],
+            allowsMultipleSelection: true
+        ) { result in
+            handleImportedFileResult(result)
+        }
+        .fileExporter(
+            isPresented: Binding(
+                get: { pendingFileSave != nil },
+                set: { if !$0 { pendingFileSave = nil } }
+            ),
+            document: pendingFileSave?.document,
+            contentType: pendingFileSave?.contentType ?? .data,
+            defaultFilename: pendingFileSave?.filename ?? "attachment.bin"
+        ) { result in
+            pendingFileSave = nil
+            switch result {
+            case .success(let savedUrl):
+                runtime.showToast("Saved '\(savedUrl.lastPathComponent)'")
+            case .failure(let err):
+                runtime.bannerError = "Failed saving file: \(err.localizedDescription)"
             }
         }
         .sheet(isPresented: Binding(
@@ -513,6 +583,8 @@ public struct WeaveDetailView: View {
 
     private var renderCallbacks: UiRenderCallbacks {
         UiRenderCallbacks(
+            activeAudio: runtime.voicePlayer.activePlayback,
+            stickyAudioSpeed: runtime.voicePlayer.stickySpeed,
             onPushHandle: { handle in
                 runtime.tapItemHandle(handle)
             },
@@ -541,20 +613,112 @@ public struct WeaveDetailView: View {
                 let key = handle ?? docId
                 Task {
                     if let tree = await runtime.ensureDocumentSynced(key) {
-                        activeDocumentTree = tree
+                        activeDocumentEntry = DocumentReaderEntry(
+                            targetId: docId.isEmpty ? key : docId,
+                            itemHandle: handle,
+                            tree: tree
+                        )
                     } else {
                         runtime.bannerError = "Could not load document"
+                    }
+                }
+            },
+            onOpenCitation: { targetId, streamId, itemHandle in
+                Task {
+                    if let tree = await runtime.resolveCitationTree(
+                        targetId: targetId,
+                        streamId: streamId,
+                        itemHandle: itemHandle
+                    ) {
+                        activeDocumentEntry = DocumentReaderEntry(
+                            targetId: targetId,
+                            itemHandle: itemHandle,
+                            tree: tree
+                        )
+                    } else {
+                        runtime.bannerError = "Cited item '\(targetId)' is not yet synced locally."
                     }
                 }
             },
             onOpenImageLightbox: { title, bytes in
                 lightboxImage = (title, bytes)
             },
-            onCopyText: { text, label in
+            onCopyText: { label, text in
                 PlatformClipboard.copy(text)
                 runtime.showToast("Copied \(label)")
+            },
+            onToggleAudio: { audioId, handle, durationMs in
+                runtime.toggleAudioPlayback(audioId: audioId, itemHandle: handle, durationMs: durationMs)
+            },
+            onSeekAudio: { audioId, handle, durationMs, fraction in
+                runtime.seekAudioPlayback(audioId: audioId, itemHandle: handle, durationMs: durationMs, fraction: fraction)
+            },
+            onCycleAudioSpeed: {
+                runtime.cycleAudioSpeed()
+            },
+            onOpenFileAttachment: { handle in
+                Task {
+                    switch await runtime.exportFileForOpen(itemHandle: handle) {
+                    case .success(let url):
+                        #if os(macOS)
+                        if !FileOpenBridge.openOnMac(url) {
+                            runtime.bannerError = "Unable to open '\(url.lastPathComponent)'"
+                        }
+                        #else
+                        quickLookItem = QuickLookFileItem(url: url, filename: url.lastPathComponent)
+                        #endif
+                    case .failure(let err):
+                        runtime.bannerError = err.localizedDescription
+                    }
+                }
+            },
+            onSaveFileAttachment: { handle in
+                Task {
+                    switch await runtime.exportFileForSave(itemHandle: handle) {
+                    case .success(let saveReq):
+                        pendingFileSave = saveReq
+                    case .failure(let err):
+                        runtime.bannerError = err.localizedDescription
+                    }
+                }
+            },
+            onStartRespond: { handle, summary in
+                activeRespondRequest = RespondRequest(itemHandle: handle, targetSummary: summary)
+            },
+            onInspectRelations: { targetId, handle, summary in
+                activeRelationsRequest = RelationsRequest(
+                    targetId: targetId,
+                    itemHandle: handle,
+                    summaryHint: summary
+                )
             }
         )
+    }
+
+    private func handleImportedFileResult(_ result: Result<[URL], any Error>) {
+        switch result {
+        case .failure(let err):
+            runtime.bannerError = "File picker failed: \(err.localizedDescription)"
+        case .success(let urls):
+            let sendTarget: String? = (!isWorkspace && weave.hasLocalInput && !replMode) ? weave.weaveId : nil
+            for url in urls {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer {
+                    if accessed { url.stopAccessingSecurityScopedResource() }
+                }
+                do {
+                    let data = try Data(contentsOf: url)
+                    runtime.ingestExternalData(
+                        filename: url.lastPathComponent,
+                        mimeHint: nil,
+                        data: data,
+                        sendToWeaveId: sendTarget
+                    )
+                } catch {
+                    runtime.bannerError = "Could not read '\(url.lastPathComponent)': \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     private var timelineArea: some View {

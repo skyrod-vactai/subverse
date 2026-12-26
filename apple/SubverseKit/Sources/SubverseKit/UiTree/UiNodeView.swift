@@ -3,6 +3,8 @@ import SwiftUI
 
 /// Callbacks passed down a `UiTree` so any leaf or card can interact with `SubverseRuntime`.
 public struct UiRenderCallbacks: Sendable {
+    public var activeAudio: ActiveVoicePlayback?
+    public var stickyAudioSpeed: Float
     public var onPushHandle: @MainActor @Sendable (String) -> Void
     public var onFocusScope: @MainActor @Sendable (String) -> Void
     public var onRunProgram: @MainActor @Sendable (String) -> Void
@@ -12,10 +14,20 @@ public struct UiRenderCallbacks: Sendable {
     public var onIgnoreIntro: @MainActor @Sendable (String) -> Void
     public var onOpenWeave: @MainActor @Sendable (String) -> Void
     public var onOpenDocument: @MainActor @Sendable (String, String?) -> Void
+    public var onOpenCitation: @MainActor @Sendable (String, String?, String?) -> Void
     public var onOpenImageLightbox: @MainActor @Sendable (String, Data) -> Void
     public var onCopyText: @MainActor @Sendable (String, String) -> Void
+    public var onToggleAudio: @MainActor @Sendable (String, String?, UInt64) -> Void
+    public var onSeekAudio: @MainActor @Sendable (String, String?, UInt64, Double) -> Void
+    public var onCycleAudioSpeed: @MainActor @Sendable () -> Void
+    public var onOpenFileAttachment: @MainActor @Sendable (String) -> Void
+    public var onSaveFileAttachment: @MainActor @Sendable (String) -> Void
+    public var onStartRespond: @MainActor @Sendable (String, String) -> Void
+    public var onInspectRelations: @MainActor @Sendable (String, String?, String) -> Void
 
     public init(
+        activeAudio: ActiveVoicePlayback? = nil,
+        stickyAudioSpeed: Float = 1.0,
         onPushHandle: @escaping @MainActor @Sendable (String) -> Void = { _ in },
         onFocusScope: @escaping @MainActor @Sendable (String) -> Void = { _ in },
         onRunProgram: @escaping @MainActor @Sendable (String) -> Void = { _ in },
@@ -25,9 +37,19 @@ public struct UiRenderCallbacks: Sendable {
         onIgnoreIntro: @escaping @MainActor @Sendable (String) -> Void = { _ in },
         onOpenWeave: @escaping @MainActor @Sendable (String) -> Void = { _ in },
         onOpenDocument: @escaping @MainActor @Sendable (String, String?) -> Void = { _, _ in },
+        onOpenCitation: @escaping @MainActor @Sendable (String, String?, String?) -> Void = { _, _, _ in },
         onOpenImageLightbox: @escaping @MainActor @Sendable (String, Data) -> Void = { _, _ in },
-        onCopyText: @escaping @MainActor @Sendable (String, String) -> Void = { _, _ in }
+        onCopyText: @escaping @MainActor @Sendable (String, String) -> Void = { _, _ in },
+        onToggleAudio: @escaping @MainActor @Sendable (String, String?, UInt64) -> Void = { _, _, _ in },
+        onSeekAudio: @escaping @MainActor @Sendable (String, String?, UInt64, Double) -> Void = { _, _, _, _ in },
+        onCycleAudioSpeed: @escaping @MainActor @Sendable () -> Void = {},
+        onOpenFileAttachment: @escaping @MainActor @Sendable (String) -> Void = { _ in },
+        onSaveFileAttachment: @escaping @MainActor @Sendable (String) -> Void = { _ in },
+        onStartRespond: @escaping @MainActor @Sendable (String, String) -> Void = { _, _ in },
+        onInspectRelations: @escaping @MainActor @Sendable (String, String?, String) -> Void = { _, _, _ in }
     ) {
+        self.activeAudio = activeAudio
+        self.stickyAudioSpeed = stickyAudioSpeed
         self.onPushHandle = onPushHandle
         self.onFocusScope = onFocusScope
         self.onRunProgram = onRunProgram
@@ -37,8 +59,16 @@ public struct UiRenderCallbacks: Sendable {
         self.onIgnoreIntro = onIgnoreIntro
         self.onOpenWeave = onOpenWeave
         self.onOpenDocument = onOpenDocument
+        self.onOpenCitation = onOpenCitation
         self.onOpenImageLightbox = onOpenImageLightbox
         self.onCopyText = onCopyText
+        self.onToggleAudio = onToggleAudio
+        self.onSeekAudio = onSeekAudio
+        self.onCycleAudioSpeed = onCycleAudioSpeed
+        self.onOpenFileAttachment = onOpenFileAttachment
+        self.onSaveFileAttachment = onSaveFileAttachment
+        self.onStartRespond = onStartRespond
+        self.onInspectRelations = onInspectRelations
     }
 }
 
@@ -137,8 +167,7 @@ public struct UiNodeView: View {
                                 block: block,
                                 nodeMap: nodeMap,
                                 depth: depth,
-                                callbacks: callbacks,
-                                onCopyUrl: { callbacks.onCopyText("URL", $0) }
+                                callbacks: callbacks
                             )
                         }
                     }
@@ -197,8 +226,15 @@ public struct UiNodeView: View {
         case .image(_, let alt, let sizeBytes, let author, let reshareAllowed, let previewBytes):
             imageCard(alt: alt, sizeBytes: sizeBytes, author: author, reshareAllowed: reshareAllowed, previewBytes: previewBytes)
 
-        case .audio(_, _, let title, let durationMs, let waveform, _, let author, _, let blobReady):
-            audioPreviewCard(title: title, durationMs: durationMs, waveform: waveform, author: author, blobReady: blobReady)
+        case .audio(let audioId, _, let title, let durationMs, let waveform, _, let author, _, let blobReady):
+            audioPreviewCard(
+                audioId: audioId,
+                title: title,
+                durationMs: durationMs,
+                waveform: waveform,
+                author: author,
+                blobReady: blobReady
+            )
 
         case .video(_, let title, let durationSecs):
             HStack(spacing: 8) {
@@ -476,19 +512,8 @@ public struct UiNodeView: View {
                     in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                 )
 
-                if node.responseCount > 0 || node.citedByCount > 0 {
-                    HStack(spacing: 10) {
-                        if node.responseCount > 0 {
-                            Label("\(node.responseCount)", systemImage: "bubble.right")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        if node.citedByCount > 0 {
-                            Label("\(node.citedByCount)", systemImage: "link")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                if let footerSummary = messageSummaryHint(authorName: authorName, contentNode: contentNode) {
+                    relationsFooterRow(summaryHint: footerSummary, allowBranch: !inStackContext && depth == 0)
                 }
             }
 
@@ -556,48 +581,111 @@ public struct UiNodeView: View {
                     plusStackButton(handle: handle)
                 }
             }
+            if depth == 0 {
+                relationsFooterRow(summaryHint: alt.isEmpty ? "Image" : alt, allowBranch: !inStackContext)
+            }
         }
     }
 
     private func audioPreviewCard(
+        audioId: String,
         title: String,
         durationMs: UInt64,
         waveform: Data,
         author: String?,
         blobReady: Bool
     ) -> some View {
-        let secs = Int(durationMs / 1000)
-        let durText = String(format: "%d:%02d", secs / 60, secs % 60)
-        let bars = Array(waveform.prefix(36))
+        let active = (callbacks.activeAudio?.audioId == audioId) ? callbacks.activeAudio : nil
+        let isPlaying = active?.isPlaying == true
+        let progress = active?.progress ?? 0.0
+        let shownDuration = active?.durationMs ?? durationMs
+        let timeLabel: String = {
+            if let active {
+                return "\(VoicePlayer.formatDurationMs(active.positionMs)) / \(VoicePlayer.formatDurationMs(shownDuration))"
+            }
+            return VoicePlayer.formatDurationMs(shownDuration)
+        }()
+        let speedValue = active?.speed ?? callbacks.stickyAudioSpeed
+        let bars = VoicePlayer.resampleWaveform(waveform, barCount: VoicePlayer.waveformBarCount)
 
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: "waveform")
-                    .foregroundStyle(.tint)
-                Text(title.isEmpty ? "Voice Note" : title)
-                    .font(.callout.weight(.medium))
-                Spacer()
-                Text(durText)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Button {
+                    callbacks.onToggleAudio(audioId, node.itemHandle, durationMs)
+                } label: {
+                    Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(blobReady ? Color.accentColor : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .disabled(node.itemHandle == nil)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(title.isEmpty ? "Voice Note" : title)
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(timeLabel)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    // 48-bar drag-to-scrub waveform
+                    GeometryReader { geo in
+                        HStack(alignment: .center, spacing: 2) {
+                            ForEach(Array(bars.enumerated()), id: \.offset) { idx, level in
+                                let barFrac = Double(idx) / Double(max(1, bars.count - 1))
+                                let played = active != nil && barFrac <= progress
+                                Capsule()
+                                    .fill(played ? Color.accentColor : Color.secondary.opacity(0.35))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: max(4, CGFloat(level) * 24.0))
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { drag in
+                                    let width = max(1.0, geo.size.width)
+                                    let frac = min(max(Double(drag.location.x / width), 0.0), 1.0)
+                                    callbacks.onSeekAudio(audioId, node.itemHandle, durationMs, frac)
+                                }
+                        )
+                    }
+                    .frame(height: 26)
+                }
+
+                Button {
+                    callbacks.onCycleAudioSpeed()
+                } label: {
+                    Text(VoicePlayer.speedLabel(speedValue))
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(.quaternary, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Cycle playback speed (1× / 1.5× / 2×)")
+
                 if let handle = node.itemHandle {
                     plusStackButton(handle: handle)
                 }
             }
-            if !bars.isEmpty {
-                HStack(alignment: .center, spacing: 2) {
-                    ForEach(Array(bars.enumerated()), id: \.offset) { _, level in
-                        Capsule()
-                            .fill(Color.accentColor.opacity(0.75))
-                            .frame(width: 3, height: max(4, CGFloat(level) / 255.0 * 24))
-                    }
-                }
-                .frame(height: 26)
-            }
+
             if let author, !author.isEmpty {
                 Text(blobReady ? "by \(author)" : "by \(author) · syncing audio…")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+            } else if !blobReady {
+                Text("Syncing audio…")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            if depth == 0 {
+                relationsFooterRow(summaryHint: title.isEmpty ? "Voice Note" : title, allowBranch: !inStackContext)
             }
         }
         .padding(10)
@@ -611,7 +699,7 @@ public struct UiNodeView: View {
         blobReady: Bool,
         openBlocked: Bool
     ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "doc.fill")
                     .foregroundStyle(.tint)
@@ -620,7 +708,7 @@ public struct UiNodeView: View {
                         .font(.callout.weight(.medium))
                         .lineLimit(1)
                         .textSelection(.enabled)
-                    Text("\(mimeType) · \(ByteCountFormatter.string(fromByteCount: Int64(byteSize), countStyle: .file))\(blobReady ? "" : " · remote")")
+                    Text("\(mimeType.isEmpty ? "application/octet-stream" : mimeType) · \(ByteCountFormatter.string(fromByteCount: Int64(byteSize), countStyle: .file))\(blobReady ? "" : " · syncing…")")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -630,13 +718,36 @@ public struct UiNodeView: View {
                 }
             }
             if !inStackContext {
-                Text("Push to Stack (+) to open or save")
+                Text("Push to Stack (+) to open or save a copy")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-            } else if openBlocked {
-                Label("Save only (executable file blocked from direct open)", systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
+            } else if let handle = node.itemHandle {
+                if openBlocked {
+                    Label("Direct Open blocked (executable/script file) — Save Copy only", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+                HStack(spacing: 8) {
+                    if !openBlocked {
+                        Button {
+                            callbacks.onOpenFileAttachment(handle)
+                        } label: {
+                            Label("Open", systemImage: "eye")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    Button {
+                        callbacks.onSaveFileAttachment(handle)
+                    } label: {
+                        Label("Save Copy…", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            }
+            if depth == 0 {
+                relationsFooterRow(summaryHint: filename, allowBranch: !inStackContext)
             }
         }
         .padding(10)
@@ -681,13 +792,19 @@ public struct UiNodeView: View {
                     plusStackButton(handle: handle)
                 }
             }
-            Button {
-                callbacks.onOpenDocument(docId, node.itemHandle)
-            } label: {
-                Label("Read Document", systemImage: "book.pages")
+            HStack(spacing: 8) {
+                Button {
+                    callbacks.onOpenDocument(docId, node.itemHandle)
+                } label: {
+                    Label("Read Document", systemImage: "book.pages")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Spacer(minLength: 4)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            if depth == 0 {
+                relationsFooterRow(summaryHint: title.isEmpty ? "Document" : title, allowBranch: !inStackContext)
+            }
         }
         .padding(12)
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
@@ -907,6 +1024,12 @@ public struct UiNodeView: View {
                     }
                 }
             }
+            if depth == 0 {
+                relationsFooterRow(
+                    summaryHint: title ?? typeLabel ?? "Card",
+                    allowBranch: !inStackContext
+                )
+            }
         }
         .padding(12)
         .background(.quaternary.opacity(0.32), in: RoundedRectangle(cornerRadius: 14))
@@ -979,17 +1102,95 @@ public struct UiNodeView: View {
     }
 
     private func respondsToChip(_ ref: UiItemRef) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: "arrowshape.turn.up.left.fill")
-                .font(.caption2)
-            Text("Re: \(ref.authorName)\(ref.title.isEmpty ? "" : " · \(ref.title)")")
-                .font(.caption2)
-                .lineLimit(1)
+        Button {
+            callbacks.onInspectRelations(
+                ref.targetId,
+                ref.itemHandle,
+                ref.title.isEmpty ? ref.authorName : ref.title
+            )
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "arrowshape.turn.up.left.fill")
+                    .font(.caption2)
+                Text("Re: \(ref.authorName)\(ref.title.isEmpty ? "" : " · \(ref.title)")")
+                    .font(.caption2)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(.quaternary.opacity(0.4), in: Capsule())
         }
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(.quaternary.opacity(0.4), in: Capsule())
+        .buttonStyle(.plain)
+    }
+
+    private func messageSummaryHint(authorName: String, contentNode: UInt32) -> String? {
+        if let child = nodeMap[contentNode] {
+            switch child.kind {
+            case .text(let v, _): return String(v.prefix(48))
+            case .document(_, _, let t, _, _, _, _, _, _, _, _, _, _, _): return t.isEmpty ? "Document" : t
+            case .audio(_, _, let t, _, _, _, _, _, _): return t.isEmpty ? "Voice Note" : t
+            case .image(_, let alt, _, _, _, _): return alt.isEmpty ? "Image" : alt
+            case .fileAttachment(_, let name, _, _, _, _, _, _, _, _, _): return name
+            default: break
+            }
+        }
+        return authorName.isEmpty ? "Message" : "Message from \(authorName)"
+    }
+
+    @ViewBuilder
+    private func relationsFooterRow(summaryHint: String, allowBranch: Bool) -> some View {
+        let canRespond = !inStackContext && node.itemHandle != nil
+        let canBranch = allowBranch && node.itemId != nil && node.scopeRollup == nil
+        let hasRelations = node.itemId != nil && (node.responseCount > 0 || node.citedByCount > 0)
+
+        if canRespond || canBranch || hasRelations {
+            HStack(spacing: 8) {
+                if canRespond, let handle = node.itemHandle {
+                    Button {
+                        callbacks.onStartRespond(handle, summaryHint)
+                    } label: {
+                        Label("Respond", systemImage: "arrowshape.turn.up.left")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                }
+
+                if canBranch, let tid = node.itemId {
+                    Button {
+                        callbacks.onFocusScope(tid)
+                    } label: {
+                        Label("Branch", systemImage: "arrow.triangle.branch")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                }
+
+                if let tid = node.itemId, node.responseCount > 0 {
+                    Button {
+                        callbacks.onInspectRelations(tid, node.itemHandle, summaryHint)
+                    } label: {
+                        Label("\(node.responseCount)", systemImage: "bubble.right")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
+                if let tid = node.itemId, node.citedByCount > 0 {
+                    Button {
+                        callbacks.onInspectRelations(tid, node.itemHandle, summaryHint)
+                    } label: {
+                        Label("\(node.citedByCount)", systemImage: "link")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+        }
     }
 
     private func scopeRollupBanner(_ rollup: ScopeRollup) -> some View {
@@ -1112,17 +1313,42 @@ struct MarkdownBlockView: View {
     let nodeMap: [UInt32: UiNode]
     var depth: Int = 0
     var callbacks: UiRenderCallbacks = .init()
-    var onCopyUrl: (String) -> Void = { _ in }
+    var onCopyUrl: ((String) -> Void)? = nil
+    var onActivateLink: ((MdLink) -> Void)? = nil
 
     var body: some View {
+        blockContent
+            .environment(\.openURL, OpenURLAction { url in
+                guard let decoded = MarkdownInlineLinkCodec.decode(url) else {
+                    copyUrl(url.absoluteString)
+                    return .handled
+                }
+                if let onActivateLink {
+                    onActivateLink(decoded)
+                } else {
+                    switch decoded {
+                    case .subverseCitation(let targetId, let streamId, let itemHandle):
+                        callbacks.onOpenCitation(targetId, streamId, itemHandle)
+                    case .internalAnchor(let anchor):
+                        callbacks.onCopyText("Anchor", "#\(anchor)")
+                    case .externalCopyOnly(let extUrl):
+                        copyUrl(extUrl)
+                    }
+                }
+                return .handled
+            })
+    }
+
+    @ViewBuilder
+    private var blockContent: some View {
         switch block {
         case .heading(let level, let spans):
-            spansText(spans)
+            Text(MarkdownInlineLinkCodec.attributedSpans(spans))
                 .font(level <= 1 ? .title2.bold() : level == 2 ? .title3.bold() : .headline)
                 .padding(.top, 6)
                 .textSelection(.enabled)
         case .paragraph(let spans):
-            spansText(spans)
+            Text(MarkdownInlineLinkCodec.attributedSpans(spans))
                 .font(.body)
                 .textSelection(.enabled)
         case .codeBlock(let lang, let code):
@@ -1146,7 +1372,7 @@ struct MarkdownBlockView: View {
                 Rectangle()
                     .fill(Color.accentColor.opacity(0.6))
                     .frame(width: 3)
-                spansText(lines)
+                Text(MarkdownInlineLinkCodec.attributedSpans(lines))
                     .font(.body)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
@@ -1157,7 +1383,7 @@ struct MarkdownBlockView: View {
                 Text(bullet.isEmpty ? "•" : bullet)
                     .font(.body.monospaced())
                     .foregroundStyle(.secondary)
-                spansText(spans)
+                Text(MarkdownInlineLinkCodec.attributedSpans(spans))
                     .font(.body)
                     .textSelection(.enabled)
             }
@@ -1183,7 +1409,7 @@ struct MarkdownBlockView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("Copy URL") { onCopyUrl(url) }
+                Button("Copy URL") { copyUrl(url) }
                     .controlSize(.mini)
                     .buttonStyle(.bordered)
             }
@@ -1194,25 +1420,24 @@ struct MarkdownBlockView: View {
         }
     }
 
-    private func spansText(_ spans: [MdSpan]) -> Text {
-        spans.reduce(Text("")) { acc, span in
-            var piece = Text(span.text)
-            if span.bold { piece = piece.bold() }
-            if span.italic { piece = piece.italic() }
-            if span.monospace { piece = piece.fontDesign(.monospaced) }
-            if span.strikethrough { piece = piece.strikethrough() }
-            if span.link != nil { piece = piece.foregroundStyle(Color.accentColor).underline() }
-            return acc + piece
+    private func copyUrl(_ url: String) {
+        if let onCopyUrl {
+            onCopyUrl(url)
+        } else {
+            callbacks.onCopyText("URL", url)
         }
     }
 }
 
-/// Interactive pinch-to-zoom Image Lightbox sheet.
+/// Interactive pinch-to-zoom & pan Image Lightbox sheet.
 public struct ImageLightboxSheet: View {
     public let title: String
     public let imageBytes: Data
     @Environment(\.dismiss) private var dismiss
     @State private var scale: CGFloat = 1.0
+    @State private var lastScale: CGFloat = 1.0
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
 
     public init(title: String, imageBytes: Data) {
         self.title = title
@@ -1221,32 +1446,82 @@ public struct ImageLightboxSheet: View {
 
     public var body: some View {
         NavigationStack {
-            GeometryReader { _ in
-                ScrollView([.horizontal, .vertical]) {
+            GeometryReader { geo in
+                ZStack {
+                    Color.black.opacity(0.92).ignoresSafeArea()
                     if let img = AvatarImageHelper.swiftUIImage(from: imageBytes) {
                         img
                             .resizable()
                             .scaledToFit()
+                            .frame(maxWidth: geo.size.width, maxHeight: geo.size.height)
                             .scaleEffect(scale)
+                            .offset(offset)
                             .gesture(
                                 MagnifyGesture()
                                     .onChanged { value in
-                                        scale = max(1.0, min(value.magnification, 5.0))
+                                        scale = max(1.0, min(lastScale * value.magnification, 6.0))
+                                    }
+                                    .onEnded { _ in
+                                        lastScale = scale
+                                        if scale <= 1.02 {
+                                            withAnimation(.spring(duration: 0.2)) {
+                                                scale = 1.0
+                                                lastScale = 1.0
+                                                offset = .zero
+                                                lastOffset = .zero
+                                            }
+                                        }
+                                    }
+                            )
+                            .simultaneousGesture(
+                                DragGesture()
+                                    .onChanged { drag in
+                                        guard scale > 1.01 else { return }
+                                        offset = CGSize(
+                                            width: lastOffset.width + drag.translation.width,
+                                            height: lastOffset.height + drag.translation.height
+                                        )
+                                    }
+                                    .onEnded { _ in
+                                        lastOffset = offset
                                     }
                             )
                             .onTapGesture(count: 2) {
-                                withAnimation { scale = scale > 1.2 ? 1.0 : 2.5 }
+                                withAnimation(.spring(duration: 0.25)) {
+                                    if scale > 1.2 {
+                                        scale = 1.0
+                                        lastScale = 1.0
+                                        offset = .zero
+                                        lastOffset = .zero
+                                    } else {
+                                        scale = 2.5
+                                        lastScale = 2.5
+                                    }
+                                }
                             }
                     }
                 }
             }
             .navigationTitle(title)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if scale > 1.01 {
+                        Button("1×") {
+                            withAnimation(.spring(duration: 0.2)) {
+                                scale = 1.0
+                                lastScale = 1.0
+                                offset = .zero
+                                lastOffset = .zero
+                            }
+                        }
+                    }
                     Button("Done") { dismiss() }
                 }
             }
         }
-        .frame(minWidth: 420, minHeight: 420)
+        .frame(minWidth: 460, minHeight: 460)
     }
 }

@@ -95,6 +95,9 @@ public final class SubverseRuntime {
     public var bannerError: String?
     public var bannerToast: String?
 
+    public let voiceRecorder = VoiceRecorder()
+    public let voicePlayer = VoicePlayer()
+
     public private(set) var node: SubverseNode?
     public private(set) var host: ApplePlatformHost?
 
@@ -420,6 +423,308 @@ public final class SubverseRuntime {
             _ = node.ensureDocumentSynced(docHandleOrStreamId: handleOrStreamId)
             return node.inspectItemByHandleOrId(handleOrId: handleOrStreamId)
         }.value
+    }
+
+    // MARK: - Voice Notes, Media Ingest, File Export, Documents & Threading
+
+    public func startVoiceRecording() {
+        voicePlayer.stop()
+        Task {
+            do {
+                try await voiceRecorder.start()
+            } catch {
+                bannerError = error.localizedDescription
+            }
+        }
+    }
+
+    public func cancelVoiceRecording() {
+        voiceRecorder.cancel()
+    }
+
+    public func finishVoiceRecording(sendToWeaveId: String?) {
+        guard let node else {
+            voiceRecorder.cancel()
+            return
+        }
+        let captured = voiceRecorder.stop()
+        guard captured.samples.count >= Int(captured.sampleRate / 4) else {
+            showToast("Voice note too short")
+            return
+        }
+        let wid = selectedWeaveId ?? "workspace"
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        let title = "Voice Note \(formatter.string(from: Date()))"
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let outcome = node.ingestVoiceNotePcm(
+                title: title,
+                sampleRate: captured.sampleRate,
+                samplesI16: captured.samples
+            )
+            var sendErr: String?
+            if outcome.ok, let targetWid = sendToWeaveId {
+                let sendOut = node.sendStackSlotToWeave(slotIdx: 0, weaveId: targetWid)
+                if !sendOut.ok {
+                    sendErr = sendOut.errorMessage ?? "Saved voice note to Stack, but failed sending to weave"
+                }
+            }
+            await self?.syncStackAndSuggestions(node: node, weaveId: wid, focusSlot: 0)
+            await MainActor.run {
+                guard let self else { return }
+                self.refreshWeaves()
+                if !outcome.ok {
+                    self.bannerError = outcome.errorMessage ?? "Failed encoding voice note"
+                } else if let sendErr {
+                    self.bannerError = sendErr
+                } else if sendToWeaveId != nil {
+                    self.showToast("Sent Voice Note")
+                } else {
+                    self.showToast("Saved Voice Note onto Stack (#0)")
+                }
+            }
+        }
+    }
+
+    public func toggleAudioPlayback(audioId: String, itemHandle: String?, durationMs: UInt64) {
+        guard let node else { return }
+        if voicePlayer.activePlayback?.audioId == audioId {
+            try? voicePlayer.togglePlay(audioId: audioId, durationMs: durationMs) { nil }
+            return
+        }
+        guard let handle = itemHandle, !handle.isEmpty else {
+            bannerError = "Audio handle unavailable"
+            return
+        }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let bytes = node.readAudioBytes(itemHandle: handle)
+            await MainActor.run {
+                guard let self else { return }
+                do {
+                    try self.voicePlayer.togglePlay(audioId: audioId, durationMs: durationMs) { bytes }
+                } catch {
+                    self.bannerError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func seekAudioPlayback(audioId: String, itemHandle: String?, durationMs: UInt64, fraction: Double) {
+        guard let node else { return }
+        if voicePlayer.activePlayback?.audioId == audioId {
+            voicePlayer.seek(audioId: audioId, durationMs: durationMs, fraction: fraction) { nil }
+            return
+        }
+        guard let handle = itemHandle, !handle.isEmpty else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let bytes = node.readAudioBytes(itemHandle: handle)
+            await MainActor.run {
+                self?.voicePlayer.seek(audioId: audioId, durationMs: durationMs, fraction: fraction) { bytes }
+            }
+        }
+    }
+
+    public func cycleAudioSpeed() {
+        voicePlayer.cycleSpeed()
+    }
+
+    public func ingestExternalData(
+        filename: String,
+        mimeHint: String? = nil,
+        data: Data,
+        sendToWeaveId: String? = nil
+    ) {
+        guard let node else { return }
+        let wid = selectedWeaveId ?? "workspace"
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let (outcome, kindLabel) = MediaIngest.ingestSmart(
+                node: node,
+                filename: filename,
+                mimeHint: mimeHint,
+                data: data
+            )
+            var sendErr: String?
+            if outcome.ok, let targetWid = sendToWeaveId {
+                let sendOut = node.sendStackSlotToWeave(slotIdx: 0, weaveId: targetWid)
+                if !sendOut.ok {
+                    sendErr = sendOut.errorMessage
+                }
+            }
+            await self?.syncStackAndSuggestions(node: node, weaveId: wid, focusSlot: 0)
+            await MainActor.run {
+                guard let self else { return }
+                self.refreshWeaves()
+                if !outcome.ok {
+                    self.bannerError = outcome.errorMessage ?? "Failed importing \(filename)"
+                } else if let sendErr {
+                    self.bannerError = sendErr
+                } else if sendToWeaveId != nil {
+                    self.showToast("Sent \(kindLabel) '\(filename)'")
+                } else {
+                    self.showToast("Added \(kindLabel) '\(filename)' to Stack (#0)")
+                }
+            }
+        }
+    }
+
+    public func exportFileForOpen(itemHandle: String) async -> Result<URL, FileOpenError> {
+        guard let node else {
+            return .failure(.exportFailed("Subverse node is not ready"))
+        }
+        let exported = await Task.detached(priority: .userInitiated) {
+            node.exportFileAttachment(itemHandle: itemHandle, forOpen: true)
+        }.value
+        return FileOpenBridge.validateSafeToOpen(exported)
+    }
+
+    public func exportFileForSave(itemHandle: String) async -> Result<PendingFileSave, FileOpenError> {
+        guard let node else {
+            return .failure(.exportFailed("Subverse node is not ready"))
+        }
+        return await Task.detached(priority: .userInitiated) { () -> Result<PendingFileSave, FileOpenError> in
+            let res = node.exportFileAttachment(itemHandle: itemHandle, forOpen: false)
+            guard res.ok, let path = res.path, !path.isEmpty else {
+                return .failure(.exportFailed(res.errorMessage ?? "Unable to export file copy"))
+            }
+            do {
+                let bytes = try Data(contentsOf: URL(fileURLWithPath: path))
+                return .success(PendingFileSave(data: bytes, filename: res.filename, mimeType: res.mimeType))
+            } catch {
+                return .failure(.exportFailed("Failed reading exported file: \(error.localizedDescription)"))
+            }
+        }.value
+    }
+
+    public func loadStackMarkdownSnippets() async -> [(pill: StackPill, snippet: String)] {
+        guard let node else { return [] }
+        let pills = self.stackPills
+        return await Task.detached(priority: .userInitiated) {
+            pills.compactMap { pill in
+                guard let snip = node.stackSlotMarkdownSnippet(index: pill.index), !snip.isEmpty else {
+                    return nil
+                }
+                return (pill, snip)
+            }
+        }.value
+    }
+
+    public func previewMarkdownDraftAsync(title: String, summary: String, markdownBody: String) async -> UiTree? {
+        guard let node else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            node.previewMarkdownDraft(title: title, summary: summary, markdownBody: markdownBody)
+        }.value
+    }
+
+    public func createDocument(
+        title: String,
+        summary: String,
+        markdownBody: String,
+        sendToWeaveId: String?
+    ) async -> String? {
+        guard let node else { return "Subverse node is not ready" }
+        let wid = selectedWeaveId ?? "workspace"
+        let (outcome, sendErr) = await Task.detached(priority: .userInitiated) { () -> (EvalOutcome, String?) in
+            let out = node.createDocumentToStack(title: title, summary: summary, markdownBody: markdownBody)
+            var sErr: String?
+            if out.ok, let targetWid = sendToWeaveId {
+                let sOut = node.sendStackSlotToWeave(slotIdx: 0, weaveId: targetWid)
+                if !sOut.ok {
+                    sErr = sOut.errorMessage ?? "Created document on Stack, but failed sending to weave"
+                }
+            }
+            return (out, sErr)
+        }.value
+        await syncStackAndSuggestions(node: node, weaveId: wid, focusSlot: 0)
+        refreshWeaves()
+        if !outcome.ok {
+            return outcome.errorMessage ?? "Failed creating document"
+        }
+        if let sendErr {
+            bannerError = sendErr
+            return nil
+        }
+        showToast(sendToWeaveId != nil ? "Published '\(title)'" : "Saved '\(title)' to Stack (#0)")
+        return nil
+    }
+
+    public func resolveCitationTree(targetId: String, streamId: String?, itemHandle: String?) async -> UiTree? {
+        guard let node else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            if let handle = itemHandle, !handle.isEmpty {
+                _ = node.ensureDocumentSynced(docHandleOrStreamId: handle)
+                if let tree = node.inspectItemByHandleOrId(handleOrId: handle) {
+                    return tree
+                }
+            }
+            if let sid = streamId, !sid.isEmpty {
+                _ = node.ensureDocumentSynced(docHandleOrStreamId: sid)
+            }
+            if !targetId.isEmpty {
+                _ = node.ensureDocumentSynced(docHandleOrStreamId: targetId)
+                if let tree = node.inspectItemByHandleOrId(handleOrId: targetId) {
+                    return tree
+                }
+            }
+            if let sid = streamId, !sid.isEmpty {
+                return node.inspectItemByHandleOrId(handleOrId: sid)
+            }
+            return nil
+        }.value
+    }
+
+    public func inspectItemRelationsAsync(targetId: String) async -> ItemRelationsView? {
+        guard let node, !targetId.isEmpty else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            node.inspectItemRelations(targetId: targetId)
+        }.value
+    }
+
+    public func inspectItemRelationsBundle(
+        targetId: String,
+        itemHandle: String?
+    ) async -> (tree: UiTree?, relations: ItemRelationsView?) {
+        guard let node else { return (nil, nil) }
+        return await Task.detached(priority: .userInitiated) {
+            let lookup = (itemHandle?.isEmpty == false) ? itemHandle! : targetId
+            let tree = lookup.isEmpty ? nil : node.inspectItemByHandleOrId(handleOrId: lookup)
+            let rel = targetId.isEmpty ? nil : node.inspectItemRelations(targetId: targetId)
+            return (tree, rel)
+        }.value
+    }
+
+    public func responseTargetsAsync(itemHandle: String, activeWeaveId: String?) async -> [ResponseTargetOption] {
+        guard let node else { return [] }
+        return await Task.detached(priority: .userInitiated) {
+            node.responseTargetsForHandle(itemHandle: itemHandle, activeWeaveId: activeWeaveId)
+        }.value
+    }
+
+    public func sendResponseAsync(
+        targetHandle: String,
+        destKind: String,
+        destId: String,
+        text: String,
+        stackSlot: UInt32?
+    ) async -> String? {
+        guard let node else { return "Subverse node is not ready" }
+        let wid = selectedWeaveId ?? "workspace"
+        let outcome = await Task.detached(priority: .userInitiated) {
+            node.sendResponse(
+                targetHandle: targetHandle,
+                destKind: destKind,
+                destId: destId,
+                text: text,
+                stackSlot: stackSlot
+            )
+        }.value
+        await syncStackAndSuggestions(node: node, weaveId: wid)
+        refreshWeaves()
+        if !outcome.ok {
+            return outcome.errorMessage ?? "Failed sending response"
+        }
+        showToast("Sent response")
+        return nil
     }
 
     // MARK: - QR Introductions & Multi-Device Pairing
