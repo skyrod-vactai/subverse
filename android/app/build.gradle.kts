@@ -33,6 +33,9 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            // Sign local release builds with the debug keystore so installRelease upgrades
+            // in place over existing installs without wiping local subverse.db state.
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

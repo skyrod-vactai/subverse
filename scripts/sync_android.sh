@@ -6,15 +6,17 @@ usage() {
 Usage: sync_android.sh [OPTION...]
 
 Sync Rust core (libsubverse_core.so), Kotlin UniFFI bindings, kcats stdlib cache,
-and graph_node JSON schemas into android/app, then assemble app-debug.apk.
+and graph_node JSON schemas into android/app, then assemble app-release.apk.
 
 Options:
-  (default)             Build arm64-v8a only and assemble app-debug.apk
+  (default)             Build arm64-v8a only and assemble app-release.apk
+  -d, --debug           Build/install debug APK (debuggable=true, allows adb run-as)
+      --release         Build/install release APK (default; faster ART/Compose runtime)
   -e, --emulator        Build both arm64-v8a and x86_64 (phone + emulator)
       --all-abis        Alias for --emulator
       --emulator-only   Build x86_64 only (Android emulator)
       --x86_64-only     Alias for --emulator-only
-  -i, --install         Assemble and install app-debug.apk via './gradlew :app:installDebug'
+  -i, --install         Assemble and install APK via './gradlew :app:installRelease' (or installDebug with --debug)
       --no-apk          Sync jniLibs, bindings, cache, and schemas only (skip Gradle APK build)
       --sync-only       Alias for --no-apk
   -h, --help            Show this help message
@@ -25,9 +27,16 @@ BUILD_ARM64=1
 BUILD_X86_64=0
 BUILD_APK=1
 INSTALL_APK=0
+BUILD_TYPE="release"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    -d|--debug)
+      BUILD_TYPE="debug"
+      ;;
+    --release)
+      BUILD_TYPE="release"
+      ;;
     -e|--emulator|--all-abis)
       BUILD_ARM64=1
       BUILD_X86_64=1
@@ -159,14 +168,21 @@ rm -rf "${ASSETS_SCHEMAS_DIR}"
 mkdir -p "${ASSETS_SCHEMAS_DIR}"
 cp -f "${SCHEMAS_SRC}"/*.json "${ASSETS_SCHEMAS_DIR}/"
 
-APK_PATH="${ANDROID_APP_DIR}/build/outputs/apk/debug/app-debug.apk"
+if [ "${BUILD_TYPE}" = "debug" ]; then
+  GRADLE_VARIANT="Debug"
+  APK_PATH="${ANDROID_APP_DIR}/build/outputs/apk/debug/app-debug.apk"
+else
+  GRADLE_VARIANT="Release"
+  APK_PATH="${ANDROID_APP_DIR}/build/outputs/apk/release/app-release.apk"
+fi
+
 if [ "${INSTALL_APK}" -eq 1 ]; then
-  echo "==> [6/${TOTAL_STEPS}] Assembling and installing Android debug APK (:app:installDebug)..."
-  (cd "${REPO_ROOT}/android" && ./gradlew :app:installDebug </dev/null)
+  echo "==> [6/${TOTAL_STEPS}] Assembling and installing Android ${BUILD_TYPE} APK (:app:install${GRADLE_VARIANT})..."
+  (cd "${REPO_ROOT}/android" && ./gradlew ":app:install${GRADLE_VARIANT}" </dev/null)
   echo "==> Done! Synced ${ANDROID_APP_DIR} (${TARGETS_DESC[*]}) and installed ${APK_PATH}."
 elif [ "${BUILD_APK}" -eq 1 ]; then
-  echo "==> [6/${TOTAL_STEPS}] Assembling Android debug APK (:app:assembleDebug)..."
-  (cd "${REPO_ROOT}/android" && ./gradlew :app:assembleDebug </dev/null)
+  echo "==> [6/${TOTAL_STEPS}] Assembling Android ${BUILD_TYPE} APK (:app:assemble${GRADLE_VARIANT})..."
+  (cd "${REPO_ROOT}/android" && ./gradlew ":app:assemble${GRADLE_VARIANT}" </dev/null)
   echo "==> Done! Synced ${ANDROID_APP_DIR} (${TARGETS_DESC[*]}) and built ${APK_PATH}."
 else
   echo "==> Done! Kotlin bindings, native libs (${TARGETS_DESC[*]}), stdlib cache, and schemas synced to ${ANDROID_APP_DIR} (--no-apk: skipped Gradle APK build)."
