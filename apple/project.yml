@@ -113,3 +113,21 @@ targets:
         "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": $(SUBVERSE_EXT_DEVICE_ENTITLEMENTS)
         APPLICATION_EXTENSION_API_ONLY: YES
         GENERATE_INFOPLIST_FILE: NO
+
+schemes:
+  Subverse:
+    build:
+      targets:
+        Subverse: all
+      preActions:
+        - name: Sync Rust Core (subverse_core)
+          settingsTarget: Subverse
+          script: |
+            if [ "${ENABLE_PREVIEWS:-NO}" = "YES" ] || [ "${SUBVERSE_SKIP_RUST_SYNC:-0}" = "1" ]; then
+              exit 0
+            fi
+            LOG_FILE="${TMPDIR:-/tmp}/subverse_xcode_sync.log"
+            "${SRCROOT}/../scripts/sync_apple.sh" --xcode-prebuild >"${LOG_FILE}" 2>&1 || {
+              cat "${LOG_FILE}" >&2
+              exit 1
+            }
