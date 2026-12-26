@@ -73,7 +73,7 @@
                over [display] 🔍 🔀 📮 🗑️]]
              [format-contacts-summary
               [[second] 🚜 ▶️
-               [[type] 🔍 "Person" =] 🧲 ▶️ 📏
+               [[type] 🔍 [Person "Person"] 🔀 contains?] 🧲 ▶️ 📏
                [1️⃣] 🎒 "### Imported Contacts\n\n| Source | Contacts |\n| --- | ---: |\n| Device Address Book | {} |" format]]
              [send-diffs
               [over [view_out] 🔍 🔀 [📮] 🪜 ▶️ 🗑️]]
@@ -114,12 +114,14 @@
               [[string?] 🛡️ ▶️ [🗑️ [📏 0 >] 🛡️ ▶️ [🗑️] [🗑️ ""] ↔️] [🗑️ ""] ↔️]]
              [cal-label
               [[name id] [non-empty-str [📏 0 >] 🛡️ ▶️ [🗑️ •🗑️] [🗑️ non-empty-str] ↔️] 🤹 •🗑️]]
+             [event-cal-id
+              [[part_of] 🔍 [list?] 🛡️ ▶️ [🗑️ second] [🗑️ [id] 🔍] ↔️ non-empty-str]]
              [format-cal-summary
               [[second] 🚜 ▶️
-               👥 [[type] 🔍 "CalendarEvent" =] 🧲 ▶️
+               👥 [[type] 🔍 [CalendarEvent "CalendarEvent"] 🔀 contains?] 🧲 ▶️
                👥 📏 ⚓
-               [[part_of id] 🔍 non-empty-str] 🚜 ▶️ [frequencies] assemble
-               🔀 [[type] 🔍 "Calendar" =] 🧲 ▶️
+               [event-cal-id] 🚜 ▶️ [frequencies] assemble
+               🔀 [[type] 🔍 [Calendar "Calendar"] 🔀 contains?] 🧲 ▶️
                [👥 [id] 🔍 non-empty-str 🔀 cal-label pair] 🚜 ▶️ association
                🔀
                [•👥 🍫 ⚓ 👥 🎁 •🔀 🔍 non-empty-str

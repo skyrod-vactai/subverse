@@ -204,6 +204,42 @@ impl OsPimHub {
             }
         });
     }
+
+    /// Subscribes `tx` for `db_path`, deferring registration briefly if called during
+    /// `SubverseNode::init_internal` boot hydration before `NODE_REGISTRY` contains the node.
+    pub(crate) fn subscribe_into_sender_by_db_path(
+        db_path: PathBuf,
+        domain: OsDataDomain,
+        tx: flume::Sender<Item>,
+    ) {
+        let key = crate::canonical_db_key(&db_path);
+        if let Some(node_arc) = crate::NODE_REGISTRY
+            .read()
+            .unwrap()
+            .get(&key)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            Self::subscribe_into_sender(node_arc, domain, tx);
+            return;
+        }
+        TOKIO_RT.spawn(async move {
+            for _ in 0..600 {
+                if tx.is_disconnected() {
+                    return;
+                }
+                if let Some(node_arc) = crate::NODE_REGISTRY
+                    .read()
+                    .unwrap()
+                    .get(&key)
+                    .and_then(std::sync::Weak::upgrade)
+                {
+                    Self::subscribe_into_sender(node_arc, domain, tx);
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        });
+    }
 }
 
 pub(crate) fn parse_os_data_domain(raw: &str) -> Option<OsDataDomain> {

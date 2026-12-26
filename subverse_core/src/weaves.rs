@@ -723,19 +723,6 @@ pub(crate) async fn launch_custom_weave_instance_async(
                 let domain = parse_os_data_domain(domain_str).ok_or_else(|| {
                     format!("Unknown battery os-input domain: \"{domain_str}\"")
                 })?;
-                let node_arc = {
-                    let key = canonical_db_key(db_path);
-                    NODE_REGISTRY
-                        .read()
-                        .unwrap()
-                        .get(&key)
-                        .and_then(Weak::upgrade)
-                        .ok_or_else(|| {
-                            format!(
-                                "No active SubverseNode registered for os-input '{domain_str}'"
-                            )
-                        })?
-                };
                 let (os_tx, os_rx) = flume::unbounded::<Item>();
                 let (id_alloc, _) = Handoff::unbounded_sink();
                 let os_pipe = Handoff {
@@ -745,7 +732,7 @@ pub(crate) async fn launch_custom_weave_instance_async(
                     id: id_alloc.id,
                 };
                 handoff_labels.insert(os_pipe.id, format!("os:{domain_str}"));
-                OsPimHub::subscribe_into_sender(node_arc, domain, os_tx);
+                OsPimHub::subscribe_into_sender_by_db_path(db_path.to_path_buf(), domain, os_tx);
                 resolved_inputs.push(Item::Handoff(Box::new(os_pipe)));
             }
 
