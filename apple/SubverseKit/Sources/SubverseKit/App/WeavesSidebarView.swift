@@ -250,7 +250,7 @@ public struct StarterWeavesSheet: View {
                     }
                     Spacer()
                     if starter.installed {
-                        Label("Installed", systemImage: "checkmark.circle.fill")
+                        Label("Enabled", systemImage: "checkmark.circle.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.green)
                     } else {
