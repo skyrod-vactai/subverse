@@ -304,3 +304,14 @@ Takeaways:
 - Store submitted =ReplCommand= code blocks in a separate longer-=half_life= (~180–365d) stream searchable across sibling devices via =nodes_fts= / =graph-query= (for recall/reuse only, never state replay).
 *** TODO [#C] Optional REPL stack / environment persistence and undo-tree (deferred)
 - Low priority; deferred due to non-rebindable runtime handles (=Handoff=, =Task=, sockets) and irreversible side-effect barrier footguns.
+** TODO Subverse-native Agent Workspace ("Antigravity for Subverse")
+- A dedicated agent-operator weave (distinct from a regular DM chat weave) where an assistant such as Emitt can work directly *within* Subverse on the user's behalf—answering questions over the user's private local data, building/editing weaves, and managing trust relationships, contacts, and stream grants—without requiring the user to bulk-share entire private streams up front.
+*** TODO Local tool-execution & approval protocol over weaves
+- Agent emits structured action/query requests (e.g. a specific read-only Cypher / =graph-query= against the user's local DB, a weave creation/update spec, or a trust/introduction mutation) into the operator weave.
+- The user's client (Desktop / Android / Apple) presents an approval popup/card showing the exact query or action; approving executes it locally under attenuated =node= capabilities and returns only the bounded result back into the weave for the agent.
+*** TODO Granular =turbo= auto-approval policies
+- Support per-weave / per-capability =turbo= mode (e.g. auto-approve read-only local DB queries without prompting while keeping writes, weave creation, or trust-relationship changes gated unless explicitly enabled).
+*** TODO Subverse-domain agent tools (data Q&A, weave authoring, trust management)
+- Local scoped =graph-query= / schema inspection over the user's own streams and personal graph.
+- Interactive weave creation, inspection, and =kcats= pipeline authoring/testing.
+- Contact, introduction, stream-share, and trust-relationship management with clear audit trails.
