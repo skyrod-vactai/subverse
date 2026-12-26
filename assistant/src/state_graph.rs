@@ -33,8 +33,8 @@ use tokio::task::JoinSet;
 pub const DEFAULT_MAX_DEPTH: u32 = 2;
 pub const DEFAULT_MAX_ITERATIONS: u32 = 12;
 /// Approximate character threshold above which `state_asst_fold` compacts verbose tool scrapes
-/// so multi-page research fits comfortably inside 8,192-token LocalAI slots.
-const CONTEXT_FOLD_CHAR_THRESHOLD: usize = 14_000;
+/// so multi-page research leaves enough output headroom inside 8,192-token LocalAI slots.
+const CONTEXT_FOLD_CHAR_THRESHOLD: usize = 10_000;
 
 fn is_context_overflow_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
@@ -1001,7 +1001,7 @@ impl StateGraphEngine {
                                     {
                                         self.localai
                                             .complete(CompletionRequest {
-                                                model: Some(model),
+                                                model: Some(model.clone()),
                                                 messages: build_req_msgs(&sys_prompt, &run.messages),
                                                 tools: tool_specs,
                                                 temperature: 0.1,
@@ -1042,13 +1042,73 @@ impl StateGraphEngine {
                         Some(format!("{} tool call(s)", completion.tool_calls.len())),
                     ))
                 } else {
-                    let answer = if !completion.content.is_empty() {
-                        completion.content
-                    } else if !completion.reasoning.is_empty() {
-                        completion.reasoning.clone()
-                    } else {
-                        "No response generated.".to_string()
-                    };
+                    let mut answer = completion.content;
+                    let mut was_truncated = completion.finish_reason.as_deref() == Some("length");
+
+                    if was_truncated {
+                        // Free prompt headroom on 8k-context LocalAI models before continuing
+                        compact_messages_for_context_overflow(&mut run.messages, 1_000);
+                        for _ in 0..2 {
+                            let mut cont_msgs = build_req_msgs(&sys_prompt, &run.messages);
+                            if answer.is_empty() {
+                                cont_msgs.push(ChatMessage::user(
+                                    "Your previous turn ran out of tokens while thinking. Write the complete final answer directly and concisely based on the gathered information.".to_string(),
+                                ));
+                            } else {
+                                cont_msgs.push(ChatMessage::assistant(answer.clone(), &[]));
+                                cont_msgs.push(ChatMessage::user(
+                                    "Your previous response was cut off at the token limit. Continue seamlessly from the exact point where you stopped without repeating earlier text.".to_string(),
+                                ));
+                            }
+                            match self
+                                .localai
+                                .complete(CompletionRequest {
+                                    model: Some(model.clone()),
+                                    messages: cont_msgs,
+                                    tools: Vec::new(),
+                                    temperature: 0.1,
+                                    max_tokens: None,
+                                    reasoning_effort: Some("none".to_string()),
+                                })
+                                .await
+                            {
+                                Ok(cont) => {
+                                    let chunk = cont.content.trim();
+                                    if !chunk.is_empty() {
+                                        if answer.is_empty() {
+                                            answer = chunk.to_string();
+                                        } else {
+                                            let needs_space = !answer.ends_with(char::is_whitespace)
+                                                && !chunk.starts_with(|c: char| {
+                                                    c.is_whitespace()
+                                                        || matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']')
+                                                });
+                                            if needs_space {
+                                                answer.push(' ');
+                                            }
+                                            answer.push_str(chunk);
+                                        }
+                                    }
+                                    was_truncated = cont.finish_reason.as_deref() == Some("length");
+                                    if !was_truncated {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+
+                    if answer.is_empty() {
+                        answer = if !completion.reasoning.is_empty() {
+                            completion.reasoning.clone()
+                        } else {
+                            "No response generated.".to_string()
+                        };
+                    } else if was_truncated {
+                        answer.push_str("\n\n*(Note: response reached the model's context/token limit.)*");
+                    }
+
                     run.messages.push(ChatMessage::assistant(answer.clone(), &[]));
                     run.result_summary = Some(answer.clone());
                     Ok(StepDirective::Transition(
@@ -1231,7 +1291,7 @@ impl StateGraphEngine {
                         continue;
                     }
                     let text = run.messages[idx].text_content();
-                    if text.len() <= 2_400 {
+                    if text.len() <= 1_600 {
                         continue;
                     }
                     let clipped: String = text.chars().take(10_000).collect();
@@ -1259,7 +1319,7 @@ impl StateGraphEngine {
                         }
                     }
                     // Fallback deterministic truncation if the folding call itself exceeded context
-                    let kept: String = text.chars().take(2_000).collect();
+                    let kept: String = text.chars().take(1_400).collect();
                     run.messages[idx].content = Some(Value::String(format!(
                         "{kept}\n\n…[condensed to fit context window]"
                     )));
@@ -2273,6 +2333,88 @@ mod tests {
         assert_eq!(msgs[0].text_content(), "What is in the news today?");
         assert!(msgs[1].text_content().len() < 1_900);
         assert!(msgs[2].text_content().len() < 1_900);
+    }
+
+    #[tokio::test]
+    async fn continues_seamlessly_when_finish_reason_is_length() {
+        let store = init_test_store();
+        let isolation = Arc::new(ScopeIsolationManager::new(store.clone()));
+        let checkpoints = Arc::new(DirectStoreCheckpointBackend::new(store.clone(), "runs_test"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = calls.clone();
+
+        let mock_url = spawn_mock_localai(move |req| {
+            let n = calls_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                json!({
+                    "model": "mock-qwen",
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "length",
+                        "message": {
+                            "role": "assistant",
+                            "reasoning_content": "Long reasoning that consumed most of the 8k window.",
+                            "content": "## Report\n\nOn December 22, Jensen Huang appeared on"
+                        }
+                    }]
+                })
+            } else {
+                // Continuation call must disable reasoning so tokens go to finishing the answer
+                assert_eq!(
+                    req.get("reasoning_effort").and_then(Value::as_str),
+                    Some("none")
+                );
+                json!({
+                    "model": "mock-qwen",
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "CNBC and clarified that Nvidia will continue selling chips outright to trusted partners."
+                        }
+                    }]
+                })
+            }
+        })
+        .await;
+
+        let localai = LocalAiClient::new(LocalAiConfig {
+            base_url: mock_url,
+            large_model: "mock-qwen".to_string(),
+            small_model: "mock-qwen".to_string(),
+            ..LocalAiConfig::default()
+        })
+        .unwrap();
+        let engine = StateGraphEngine::new(
+            "Emitt",
+            store,
+            isolation,
+            checkpoints,
+            localai,
+            ToolRegistry::new(),
+            None,
+            Arc::new(NoopObserver),
+        );
+
+        let run = engine
+            .start_turn(
+                "dm_alice",
+                None,
+                "msg_len_1",
+                Some("alice"),
+                vec![ChatMessage::user("Summarize the Nvidia announcement")],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(run.status, "completed");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let summary = run.result_summary.unwrap_or_default();
+        assert!(
+            summary.contains("On December 22, Jensen Huang appeared on CNBC and clarified"),
+            "expected stitched continuation, got: {summary:?}"
+        );
     }
 }
 
