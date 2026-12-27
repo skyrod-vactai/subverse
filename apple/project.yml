@@ -1,0 +1,133 @@
+name: Subverse
+options:
+  bundleIdPrefix: $(SUBVERSE_BUNDLE_ID_PREFIX)
+  deploymentTarget:
+    iOS: "18.0"
+    macOS: "15.0"
+  xcodeVersion: "16.0"
+
+configFiles:
+  Debug: Signing.xcconfig
+  Release: Signing.xcconfig
+
+packages:
+  SubverseKit:
+    path: SubverseKit
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+    "EXCLUDED_ARCHS[sdk=macosx*]": x86_64
+
+targets:
+  Subverse:
+    type: application
+    supportedDestinations: [iOS, macOS]
+    sources:
+      - path: App
+      - path: Resources/cache
+        type: folder
+        buildPhase: resources
+      - path: Resources/cache_stamp.txt
+        buildPhase: resources
+      - path: Resources/schemas
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - package: SubverseKit
+        product: SubverseKit
+      - target: ShareExtension
+        embed: true
+        platforms: [iOS]
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Subverse
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        ITSAppUsesNonExemptEncryption: true
+        SubverseAppGroupIdentifier: group.$(SUBVERSE_BUNDLE_ID_PREFIX).subverse
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        "UISupportedInterfaceOrientations~ipad":
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        LSApplicationQueriesSchemes:
+          - lightning
+        BGTaskSchedulerPermittedIdentifiers:
+          - $(PRODUCT_BUNDLE_IDENTIFIER).refresh
+        NSCameraUsageDescription: "Scan QR codes for in-person introductions and multi-device pairing."
+        NSMicrophoneUsageDescription: "Record voice notes in Subverse conversations."
+        NSContactsUsageDescription: "Sync or import contacts when you enable a Subverse Contacts weave."
+        NSCalendarsFullAccessUsageDescription: "Sync or add calendar events when you enable a Subverse Calendar weave."
+        NSLocalNetworkUsageDescription: "Discover nearby Subverse peers on your local Wi-Fi network."
+        NSBonjourServices:
+          - _p2p._udp
+        UIBackgroundModes:
+          - fetch
+        CFBundleURLTypes:
+          - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
+            CFBundleURLSchemes:
+              - subverse
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(SUBVERSE_BUNDLE_ID_PREFIX).subverse
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]": Subverse.entitlements
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": $(SUBVERSE_IOS_DEVICE_ENTITLEMENTS)
+        "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": $(SUBVERSE_MACOS_ENTITLEMENTS)
+
+  ShareExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: ShareExtension
+    info:
+      path: ShareInfo.plist
+      properties:
+        CFBundleDisplayName: Subverse
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        SubverseAppGroupIdentifier: group.$(SUBVERSE_BUNDLE_ID_PREFIX).subverse
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsImageWithMaxCount: 10
+              NSExtensionActivationSupportsFileWithMaxCount: 10
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(SUBVERSE_BUNDLE_ID_PREFIX).subverse.ShareExtension
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]": ShareExtension.entitlements
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": $(SUBVERSE_EXT_DEVICE_ENTITLEMENTS)
+        APPLICATION_EXTENSION_API_ONLY: YES
+        GENERATE_INFOPLIST_FILE: NO
+
+schemes:
+  Subverse:
+    build:
+      targets:
+        Subverse: all
+      preActions:
+        - name: Sync Rust Core (subverse_core)
+          settingsTarget: Subverse
+          script: |
+            if [ "${ENABLE_PREVIEWS:-NO}" = "YES" ] || [ "${SUBVERSE_SKIP_RUST_SYNC:-0}" = "1" ]; then
+              exit 0
+            fi
+            LOG_FILE="${TMPDIR:-/tmp}/subverse_xcode_sync.log"
+            "${SRCROOT}/../scripts/sync_apple.sh" --xcode-prebuild >"${LOG_FILE}" 2>&1 || {
+              cat "${LOG_FILE}" >&2
+              exit 1
+            }

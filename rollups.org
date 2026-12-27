@@ -1,0 +1,100 @@
+#+PROPERTY: header-args:kcats :noweb yes :results code :exports both
+* Stream Rollups, Retention Tiers, and Expiration
+:PROPERTIES:
+:CREATED:  [2026-12-15 Tue]
+:END:
+
+** Motivation
+Subverse streams are append-only, Merkle-authenticated logs (=graph_store= + RFC 6962). Append-only durability gives cryptographic attribution, fork detection, and simple swarming, but without compaction, high-churn or ephemeral streams (device UI state, sensor telemetry, draft/undo logs, noisy coordination channels) grow unboundedly across both local storage and friend-to-friend blind backups.
+
+Stream rollups let a producer periodically summarize or compact aging history into fresh stream(s) using a =kcats= transducer while letting superseded data die—without forcing new or returning consumers to download expired history first.
+
+* Two-Layer =half_life= Model (Type vs. Stream)
+Data expiration operates at two complementary layers rather than forcing one mechanism to do both jobs:
+
+| Layer | Role | Consumed By |
+| :--- | :--- | :--- |
+| *Type-level =half_life=* (schema default in =graph_node/schemas/*.json=, optionally overridable per item) | Intrinsic semantic decay rate of a kind of fact (e.g., =UiDraft=: 1–2d, =Message=: 30d, =Contract=: 10y, =Contact=: 25y). | Local rollup transducers (deciding per item whether to promote/archive, carry, summarize, or drop) and deriving a stream's default =half_life=. |
+| *Stream-level =half_life=* (explicit retention policy on stream metadata; defaults to =max= of contained live node types if unset) | Operational retention bucket and *context override* (e.g., =Message= in a family chat = 25y vs. throwaway event chat = 3d; per-device UI epoch stream = 1–2d ceiling). | Blind backup peers (=BackupTarget.half_life= in =subverse_core/src/backup.rs=), rollup triggers (=oldest_unrolled_age > k * half_life=), and safe backward-sync bounds when a ceiling is declared. |
+
++ *Why both are required*:
+  - Type-only =half_life= cannot distinguish context (two streams holding =Message= nodes with radically different sentimental/operational value), nor can blind backup peers read inside encrypted chunks to inspect individual node types.
+  - Stream-only =half_life= cannot sort heterogeneous streams during compaction. Because =compute_stream_half_life= takes the =max= across live node types in a stream, one 10-year =Invoice= or =Contract= inside a noisy stream pins the entire stream's retention unless a rollup separates long-lived facts from short-lived chaff using type-level =half_life=.
++ *Rule of thumb*: Type =half_life= answers /"how valuable is this fact?"/; stream =half_life= answers /"what retention bucket does this log live in?"/; rollups are the garbage collector that periodically sorts aging facts into the right bucket.
+
+* Chunk Boundaries, Out-of-Order Ingestion, and =tail= Sync
+Rollup consumer efficiency relies on three properties already guaranteed by =graph_store=:
+
+1. *Object-aligned chunks*: =seal_chunk_custom= (=graph_store/src/store.rs=) seals an exact integer range of whole events =[seq_start, seq_end)= as canonical NDJSON before encrypting with ChaCha20-Poly1305. A chunk never splits a serialized object across chunk boundaries.
+2. *Independent chunk verification & decryption*: =ingest_verified_chunk= verifies each chunk's RFC 6962 =inclusion_proof= directly against =StreamHead.root_hash= and derives the per-chunk AEAD key/nonce solely from =(stream_key, stream_id, chunk_index, seq_start, seq_end)=—requiring zero prior chunks =0..chunk_index-1=.
+3. *Out-of-order =current_nodes= safety*: =insert_node_event_tx= checks =WHERE identity_id = ?1 AND id = ?2 AND seq > ?3= before setting =is_latest = 1=, so ingesting chunks backwards (=N-1, N-2, ...=) never lets an older upsert clobber a newer one.
+
+** Avoiding Forward Scans and Dead Child Downloads
+A consumer of a rolled-up logical stream must avoid two costs: downloading superseded child streams (=S1..S49=) and scanning old pointer history.
+
++ *=tail= sync mode on pointer streams*:
+  A rollup-managed logical stream is anchored by a dedicated tiny *pointer stream* (long =half_life=, =core= tier) where every appended chunk carries a self-contained snapshot of the current active epoch(s). Using a =tail= sync option (e.g., =stream-follow [sync tail]=):
+  1. Consumer sends =StreamWireRequest::GetHead= and observes =tree_size = N=.
+  2. Consumer requests only =GetChunks([N - 1])=, verifies its =O(log N)= RFC 6962 inclusion proof, decrypts 1 chunk, and learns the current active stream(s) in =O(1)= chunk transfers.
+  3. Subsequent updates (=N -> N+1=) verify normal RFC 6962 =consistency_proof(N, N+1)= fork detection without ever fetching chunks =0..N-2=.
++ *=current_nodes= substream resolution*:
+  When a pointer or manifest lives inside a multi-purpose parent stream (such as =vault=), consumers must wait until the parent stream syncs to =head= and resolve replaceable child refs from =current_nodes= (where stable-ID upserts overwrite superseded epochs) rather than eagerly auto-following every historical =nodes= row mid-sync in =scan_commits_for_keys_and_substreams=.
++ *Backward walking vs. heterogeneous streams*:
+  Walking chunks backwards (=N-1, N-2, ...=) and stopping once chunk age exceeds =k * half_life= is safe *only* on streams declaring an explicit stream-level =half_life= ceiling (monotonic chunk timestamps guarantee nothing older exceeds the ceiling). On heterogeneous streams without a ceiling, backward-fetching still improves progressive UX hydration (rendering newest state from chunk =N-1= immediately), while actual expiration is performed by rollups.
+
+* Pointer Stream & Epoch Rotation Architecture
+** Separating =hot= and =archive= Streams (Avoiding =half_life= Taint and =O(E^2)= Amplification)
+If a rollup wrote both long-=half_life= historical summaries and short-=half_life= ephemeral state into the same new epoch stream =S_new=, two problems would arise:
+1. =S_new= would inherit the long =half_life= (=max= across node types), preventing ephemeral noise from decaying on blind backups.
+2. Every subsequent rotation (=S1 -> S2 -> ... -> SE=) would re-copy all accumulated prior summaries, causing =O(E^2)= write and storage amplification.
+
+Instead, each rollup separates outputs by retention tier:
++ *=hot= epoch stream (=S_new=, short =half_life=)*: Seeded with bounded =O(1)= live state needed to resume seamlessly (=carry= output) plus any still-fresh items (=timestamp >= cutoff=). Subsequent live writes append here.
++ *=archive= / =summary= stream (optional, longer =half_life=)*: Summarized old facts or promoted long-lived objects (=Invoice=, =Contract=, daily digests) are appended *once* (=O(1)=). Archive streams can themselves participate in coarser tiered rollups later (e.g., 2d raw -> 90d daily -> 10y monthly).
++ *=drop=*: Expired ephemeral items (< cutoff, not needed for live state or summary) are omitted and die when =S_old= expires.
+
+** Pointer Record Shape
+Each rotation appends a single self-contained =RollupPointer= upsert (stable =id=) to the dedicated pointer stream:
+
+#+begin_src kcats
+  [[type RollupPointer]
+   [id "active"]
+   [epoch 50]
+   [hot <S_new-stream-read-cap>]
+   [archive <S_archive-stream-read-cap-or-🔳>]
+   [folded [[<S_old-stream-id> <seq_end>]]]
+   [cutoff_ms 1797331200000]
+   [half_life_secs 172800]]
+#+end_src
+
+Recording =folded= =(stream_id, seq_end)= high-water marks allows multi-input or concurrent-writer rollups without dropping items written after =seq_end=.
+
+* =kcats= Rollup Transducer Model
+A rollup job is specified as a pure =kcats= transducer (composing naturally with =parse= / =materialize-step= from [[file:republishing.org][republishing.org]]) configured with:
++ =inputs=: one or more source streams (commonly a single hot epoch stream, or multiple streams for N-to-1 consolidation).
++ =trigger=: configurable age threshold, e.g., =oldest_unrolled_age >= k * stream_half_life= (default =k = 7=, user-configurable) or size/chunk-count cap.
++ =transducer=: pure fold over events older than =cutoff_ms= that emits:
+  - =carry=: bounded live-state snapshot for =S_new= (e.g., active drafts, recent undo-tree branches, current workspace view state).
+  - =archive=: optional summarized/promoted long-=half_life= items to append once to =S_archive=.
+  - *(items not emitted into =carry= or =archive= are dropped)*.
+
+* Cutover, Multi-Writer Safety, and Grace-Period Pruning
+1. *Single-writer cutover* (e.g., per-device UI stream):
+   - Pause/drain local writes to =S_old=.
+   - Run the =kcats= transducer over =S_old= up to =seq_end=.
+   - Create =S_new= (and append to =S_archive= if non-empty), writing =carry= + items with =timestamp >= cutoff_ms=.
+   - Append the new =RollupPointer= (with =folded: [[S_old seq_end]]=) to the pointer stream.
+   - Resume local writes against =S_new=.
+2. *Multi-input / concurrent-writer safety*:
+   - Consumers read =S_archive= + =S_new=, and if any folded input stream has events at =seq > seq_end=, only that unrolled tail needs to be read.
+3. *Safe eviction & grace period*:
+   - Do not hard-delete =S_old= immediately upon rotation. Wait for a configurable grace period (e.g., 1 additional =half_life=) or until =BackupStatus= confirms =S_new= (and =S_archive=) are durably replicated.
+   - Remove =S_old= from =backup_manifest= (=BackupTarget=), unfollow it locally, and prune its local chunks/nodes so disk and blind-backup quota are reclaimed.
+
+* Alternative Considered: In-Stream Checkpoints & Chunk Pruning
+An alternative for 1-to-1 streams is adding a signed cleartext =prune_before_chunk= / =checkpoint_chunk= field to =StreamHead= so consumers jump straight to the latest checkpoint chunk inside a single stream and blind backup peers drop =opaque_chunks= with =chunk_index < prune_before_chunk= (retaining only =O(log N)= Merkle subtree peaks for inclusion/consistency proofs).
+
+Pointer-stream + epoch rotation is chosen as the primary mechanism because it:
++ Handles N-to-1 and N-to-M rollups cleanly.
++ Separates short-=half_life= hot streams from long-=half_life= archive streams for existing blind backups without changing the signed =StreamHead= wire format.
++ Allows superseded streams to decay and evict natively via =backup_manifest= and =BackupTarget.half_life=.

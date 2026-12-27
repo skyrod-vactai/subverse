@@ -1,0 +1,325 @@
+#+TODO: TODO(t) INPROGRESS(i@/!) | DONE(d!) CANCELED(c@)
+* Roadmap
+** DONE Get socially connected
+*** CANCELED Get a bitcoin vps
+- State "CANCELED"   from "INPROGRESS" [2023-04-27 Thu 09:57] \\
+  No longer needed
+- State "INPROGRESS" from "TODO"       [2019-04-18 Thu 08:46]
+*** DONE Register twitter
+- State "DONE"       from              [2022-05-15 Sun 09:04]
+*** CANCELED Buy project domain
+- State "CANCELED"   from "INPROGRESS" [2025-02-24 Mon 21:34]
+- State "INPROGRESS" from "DONE"       [2024-04-02 Tue 09:16] \\
+  changing the project name
+- State "DONE"       from "INPROGRESS" [2019-04-24 Wed 10:50]
+- State "INPROGRESS" from "TODO"       [2019-04-24 Wed 10:49]
+
+Let's see if we can get a domain for "subverse" - obviously
+"subverse.com" is too expensive but some alternate spelling or tld might
+work. 
+** DONE [#A] Scripting language kcats
+*** DONE Core language functionality
+*** DONE Emoji combinators, runtime [spec] enforcement, functional sandbox, and idiom linter
+*** DONE Property graph, openCypher, and verifiable stream axioms
+** DONE Scripting language identity features
+*** DONE Signing and verification
+- State "DONE"       from "INPROGRESS" [2023-04-26 Wed 08:54]
+- State "INPROGRESS" from "TODO"       [2022-05-15 Sun 09:04]
+*** DONE Composable lock scripts and verified example corpus
+- Implemented =authenticate= (evaluated inside the capability-stripped =functional= sandbox), =p2pk=, recursive =delegated= locks, and M-of-N =threshold= multisig locks in =crypto.kcats=, backed by lint-clean golden examples (=029=–=032=).
+** DONE Local graph database and Cypher engine
+*** DONE Append-only SQLite property graph (graph_store)
+- Append-only =identities=, =nodes=, and =edges= tables keyed by =(identity_id, seq)= with =upsert= / =tombstone= ops, =current_nodes= / =current_edges= live views, FTS5 full-text search (=nodes_fts=), and sub-millisecond spreading activation.
+*** DONE Self-grounding SchemaStream metamodel and openCypher compiler
+- =Type=, =NodeType=, =RelationType=, =DerivedRelation= pattern macros, =NamedQuery=, =QueryFunction=, =PathSummary=, openCypher read/write execution (=cypher=, =cypher-write=), and homoiconic =kcats= structural queries (=graph-cypher=, =graph-query=).
+** INPROGRESS Durability
+*** DONE Verifiable append-only stream chunks, Merkle proofs, and AEAD encryption
+Streams transport facts rather than dictating presentation; recipients materialize and organize the facts locally in SQLite.
+
+Implemented in =graph_store= and exposed to =kcats= (=stream-seal=, =stream-chunk=, =stream-ingest=):
++ Stream events (=Node= and =Edge= upserts and tombstones) are stored append-only in SQLite ordered by =(identity_id, seq)= with canonical sorted compact JSON properties.
++ Sealed chunks are reconstructed byte-for-byte on demand directly from SQLite as deterministic NDJSON (=stream_chunks= stores only chunk bounds and leaf hashes, with zero payload duplication).
++ Chunks are deterministically encrypted with ChaCha20-Poly1305 using per-chunk keys and nonces derived via HKDF-SHA256 from the 32-byte =StreamKey=.
++ Wire chunks are committed into an RFC 6962 append-only Merkle tree. Signing a =StreamHead= (=stream_id=, =tree_size=, =seq_end=, =root_hash=, =timestamp=) with Ed25519 authenticates all prior chunks and fixes ordering without per-item signatures; inclusion proofs allow out-of-order chunk swarming and consistency proofs (=stream_heads=) detect forks and equivocation.
++ Untrusted durability/backup peers without the =StreamKey= verify Merkle proofs and store/serve encrypted =opaque_chunks= without reading plaintext.
+*** DONE Binary and large-blob attachment streams
+Implemented content-addressed / chunked transport in =graph_store='s hybrid =BlobStore= (=blob_manifests= + =blob_chunk_proofs= in SQLite outside =nodes_fts=, paired with flat sparse CAS =.blob= / =.encblob= files on disk) and exposed to =kcats= / =subverse_core=:
++ Fixed-size chunking (=65536= for random-access archives, =262144= for streaming assets) with RFC 6962 Merkle inclusion proofs, enabling partial range-verified fetches (=blob-slice=) and full verification (=blob-sync=, =blob-get=, =blob-share=).
++ Supports =encrypted: false= public open datasets (zero-copy read-only hardlink file export via =blob-file= / =book-open=) and =encrypted: true= private ChaCha20-Poly1305 blobs with blind relay syncing (=has_key: 🔳=). See [[file:republishing.org][republishing.org]].
+** TODO p2p protocol (libp2p)
+*** TODO Invitation-driven seed node bootstrapping (no hardcoded central relay)
+Subverse intentionally ships with no hardcoded default community relay. New users receive an invitation from an existing peer, and that inviter (plus any relay/peer addresses advertised in the invitation or inviter's profile/vault) should act as the initial seed node to bootstrap into the Kademlia DHT and volunteer relay mesh. Firm up seed persistence and automatic bootstrap dialing from accepted invitations.
+*** TODO Messages for exchanging identities, signed and encrypted content
+*** TODO Distributed Hash Table for network locations, stream seeding peers etc
+**** Introductions overview
+The DHT will be a peer discovery mechanism for authenticated
+content. The DHT itself will not do any authentication. In order to do
+introductions we have each party create their "public" stream. This
+contains several types of information:
+
+
++ Their diffie-hellman public key
++ Any revocations of keys (either signing or DH)
++ Public content in the form of sub-streams
+  
+ Note what isn't included because it's not needed:
+
++ Their script (they'll send it the first time they need you to
+  authenticate them)
++ Their network address (you don't need to know and don't care)
+
+ When Alice and Bob are introduced (either self-introduced, or by a
+  third party), here's the sequence of events:
+
++ Alice and Bob have each other's IDs, =a= and =b= (the hashes of their
+  scripts)
++ Alice queries the DHT for Bob's ID =b=, which is the same as the ID
+  for his "public" stream. She receives some network addresses of
+  nodes that have Bob's public stream data.
++ She downloads the whole stream from those nodes and finds his
+    latest DH key.
++ She calculates their shared secret =k= from her DH key and Bob's.
++ She calculates the ID of the message stream from Bob to her, =ba= as H(b|a|s)
++ She then queries the DHT for =ba=, and receives the encrypted stream.
++ She then decrypts the stream using key =s=.
++ The stream presumably contains message objects, which then she
+  authenticates and stores in her local db.
+
+ Bob does the same to receive Alice's messages.
+**** Authentication overview
+When we execute a script, we'll need to know whether that script is
+revoked before we can use it to authenticate. The script should have a
+stream associated with it that contains any revocation of it or other
+public info. Note that scripts can call other scripts, so this
+procedure needs to be done for each level of delegation.
+
+We do the following:
+
++ If we don't already have peers with the stream who can update us,
+  search the DHT for h(s) - the hash of the script. That should return
+  peers we can contact to get the stream.
++ If the stream contains a revocation this script is not usable for
+  authentication and whatever message relies on it as part of its
+  proof, is not authentic.
+***** Encryption
+A privacy improvement on this might be that instead of putting h(s) in
+the DHT, we put Enc(h(s)). The password to decrypt is only distributed
+when being introduced to someone who will use s. This prevents the DHT
+node from knowing who you're asking about. The data stream is also
+encrypted with the same key. However routing queries through libp2p
+relay hops will also help even when the node knows the target and has
+the password - they will know someone is asking about their friend,
+but they won't know who is asking.
+
+**** What are destinations?
+Are they pubkeys or IP addresses? They're cryptographic peer identities
+(=libp2p= =PeerId=s / ephemeral transport keys), decoupled from physical
+locations or IP addresses.
+
+Clearly each ID (script hash) may use more than one transport key or
+=PeerId= over time (due to rolling keys or multiple devices), and so we
+need to publish what the 'latest' one is, because there's no other way
+for anyone to know.
+
+** TODO content sharing p2p protocol
+Swarming =StreamHead=s, RFC 6962 consistency/inclusion proofs, and =VerifiedChunk=s / =opaque_chunks= over =libp2p= (similar to BitTorrent).
+** CANCELED i2p(d) integration
+Going with =libp2p= for cross-platform mobile support (Android and iOS) and smooth Wi-Fi/cellular transitions; revisit =i2pd= or custom mixnet routing later only if needed.
+** DONE Bot creation & general-purpose headless CLI runtime (=headless/= → =subverse=)
+- General-purpose =subverse= headless CLI supporting =-p= / =-f= / =-r= REPL / =-i= framed interactive mode / =--daemon= / =--print-invite= / =--auto-accept-invites= with exclusive =subverse.lock= =flock= guard and file-backed =keystore.json=.
+- Feature-gated =connectors= module exposes =wikidata-records=, =gutenberg-records=, and pure-=kcats= publishing words (=publish-wikidata=, =publish-gutenberg=).
+** INPROGRESS mobile UI
+- State "INPROGRESS" from "TODO"       [2025-02-24 Mon 21:35]
+- Android Jetpack Compose + JNI =libkcats.so= + =subverse.db= REPL shell is working; next is wiring conversation and contact views to =graph_store=.
+** TODO Simple authenticated messenger
+Create a kcats api server that accepts nothing but authenticated
+messages, and prints them to the console along with who sent them.
+** TODO Example Apps
+*** Aggregation
+RSS is dead but a similar replacement could be done quite simply in
+subverse. If you want a feed composed of several sources, it's a very
+simple mechanism to combine them and display them in some ordering
+(probably chronological).
+*** Activity-specific apps
+Often these are just glorified messengers with a bit of
+activity-specific logic. For example, sports apps have builtin
+concepts of teams.
+** INPROGRESS External dataset republication ([[file:republishing.org][republishing.org]])
+*** DONE Minimal =Blob= / =has_blob= schema extension in =filesystem_and_media.json=
+*** DONE =kcats= =parse=-based stream diffing and materialization helpers (=diff-assoc=, =diff-step=, =diff-stream=, =materialize-step=)
+*** DONE Starter connectors: Wikidata & Project Gutenberg (=connectors/= crate + pure-=kcats= =Weave=s)
++ =wikidata=: $O(1)$-memory streaming =wikidata-records= reader pipe (=MultiBzDecoder= + =enwiki-abstract.xml.gz=) paired with pure-=kcats= 4-worker parallel shard ingestion (=ingest-dataset-records=, =seal-dataset-catalog=, =publish-wikidata=) producing uniform =DatasetShard= catalogs + 1,024 =Q_num mod 1024= buckets + 256 SHA-256 2-char prefix shards and =P2034= / =P1938= =same_entity_as= Gutenberg joins, exposed via a self-contained sandboxed =[type Weave]= (=wikidata-weave=).
++ =gutenberg=: Streaming =gutenberg-records= =.tar.bz2= RDF pipe (=Book=, =Person=, =Concept=) + 256 KiB EPUB =BlobStore= ingestion (=has_blob=) + self-contained =[type Weave]= (=gutenberg-weave=); =book-open= / Desktop `[📖 Open]` card button handles OS viewer export via zero-copy =blob-file=.
+*** TODO Remaining Wave 1 starter adapters (deferred until viewer UI settles)
++ OpenStreetMap regional =.pmtiles= vector tiles + POI/address graph shards
++ RSS / Podcast / Markdown publisher & MusicBrainz + FLAC/Opus audio catalogs
++ On-demand PeerTube / Creative Commons video pull-through weave with FTS transcripts & Wikipedia =.zim= shards
+** TODO more detailed app design
+We need to solidify exactly how the app design and underlying
+framework will be. Yes, there's immutable authenticated streams, and
+yes there's introductions
+
+#+begin_quote
+I'm designing a new application framework as a replacement for the
+web. I'd like to discuss with you some design ideas. Below are my
+project docs. What I'm not sure of is exactly how the messenger
+interface will interact with typical apps (eg shopping). Which
+interactions will be with a local interpreter or agent vs directly
+with a remote person or agent, which events will trigger a new
+conversation view with a different person or local or remote agent,
+how users can specify automatic behavior for an agent of theirs to
+react to new information (and how they can see what the agent is
+doing) etc. I just know that I have this overall design (streams,
+local db, interpreter, messenger interface, social introductions). So
+be creative and don't just imitate existing frameworks. How would the
+workflow go when a user shops for shoes? How would they set up an
+agent to do some arbitrary task, like warning about unusual incoming
+weather?
+#+end_quote
+
+Takeaways:
+
++ The main interface is an interpreter session (NOT a direct message
+  to the remote end) and you have to explicitly call 'send' words to
+  send messages. Only with direct human chats is the default to send
+  direct messages (can be 2 tabs, with the messenger as the default).
+
++ Remote end can send modules to be included in the current
+  interpreter session AND an API doc that populates a UI menu of
+  action words. Those words' definitions might contain things like
+  stream ids that the user doesn't need to know but the word can help
+  the user trigger  the fetching of those streams.
+
++ Collaborative input building. Action word selector examines the
+  stack to see which words might apply best (context aware).
+
++ Remote end sends a program that takes a stack as input and suggests
+  words (in order). So we're probably doing a nested env here, the
+  inner one is the one displayed to the user.
+
++ The user might click a word that requires input like "order" (what
+  is he ordering, how will he pay)?. That word doesn't require any
+  input, it's optional. If no input, it leaves a requirements list on
+  the stack. If there's already just a requirements list, start
+  prompting for the requirements and place a map of those values on
+  top. If there's both a map and requirements but not all requirements
+  are met, prompt for next requirement. The word to step through might
+  be "continue". Once everything is filled you can either "validate"
+  to make sure the remote end will accept, or "send" to
+  finish. Perhaps the requirements list looks like this:
+  #+begin_src kcats
+    [[type requirements]
+     [subtype order]
+     [requirements [[quantity [[constraint [positive?]]
+                               [doc "How many?"]
+                               [type integer]]]
+                    [item-id [[doc "Which item identifier?"]]]]]]
+
+  #+end_src
+
++ The user can always just provide the data without going through the
+  workflow. he could just write =[[item "widget"] [quantity 2]]
+  checkout=.
+*** Use cases
+**** Commerce & Transactions
++ Order products with customization options and specifications
++ Subscribe to services with variable terms and billing schedules
++ Process returns with reason codes and shipping arrangements
++ Track order status across multiple fulfillment stages
++ Coordinate with customer service for issue resolution
+
+**** Financial Services & Payments
++ Transfer money between accounts with various verification steps
++ Apply for financial services requiring document submission
++ Manage recurring payment authorizations and limits
++ Split expenses among multiple parties with settlement tracking
++ Schedule future payments with notification preferences
+
+**** Scheduling & Coordination
++ Book appointments with service providers based on availability
++ Schedule meetings with multiple participants across time zones
++ Arrange transportation with pickup/dropoff specifications
++ Reserve facilities with resource requirements and constraints
++ Create event invitations with RSVP tracking and updates
+
+**** Information Exchange & Forms
++ Submit applications requiring multi-stage validation
++ Register for services needing identity verification
++ File official documents with appropriate authorities
++ Complete surveys with conditional question paths
++ Exchange documents with specific metadata requirements
+
+**** Service Requests & Ticketing
++ Create support tickets with categorization and priority
++ Request quotes based on detailed specifications
++ Submit claims with supporting documentation
++ Track service status through multiple processing stages
++ Provide feedback with structured evaluation criteria
+
+**** Marketplace & Matching
++ Connect service providers with clients based on requirements
++ Match individuals based on preference compatibility (dating)
++ Coordinate shared resources with availability constraints
++ Find specialized expertise with qualification verification
++ Negotiate terms with counterparties through structured steps
+
+**** Record-Keeping & Compliance
++ Document transactions for regulatory requirements
++ Track professional continuing education credits
++ Maintain compliance certifications with renewal workflows
++ Log interactions for audit purposes
++ Record consent and preferences for future communications
+
+**** Administrative Processes
++ Register vehicles with appropriate documentation
++ Apply for licenses and permits with jurisdiction-specific requirements
++ Submit tax information with supporting calculations
++ Request official records with identity verification
++ Register for benefits with eligibility determination
+** TODO Rich viewers and publishing follow-ups
+*** TODO Swarmed geohash/regional map tiles and live location viewer
+- Ingest OpenStreetMap / regional vector map tiles (e.g. =.pmtiles= or geohash-sharded tile sub-streams) via publisher services so peers swarm map tiles over =libp2p= without leaking viewport queries to external tile servers.
+- Add a pure-Rust map canvas renderer for =Location= / region items and live location-sharing sub-stream updates.
+*** TODO Per-document sub-stream versioning and revision history UX
+- Append revised =Document= snapshots to the document's child sub-stream while preserving stable =doc_stream_id= / =cites= / =responds_to= targets and offering diff/revision inspection in the Reader.
+*** TODO Topic-aligned response routing and multi-stream promotion
+- Support filtering =responds_to= threads across topic weaves and curating or promoting selected responses into public discussion or blog index streams.
+*** TODO Android Jetpack Compose parity for rich viewers and UniFFI regeneration
+- Regenerate UniFFI Kotlin bindings via =scripts/sync_android.sh= and implement Jetpack Compose viewers/composers for Markdown =Document= cards, FLAC voice note recording/waveform playback, and =responds_to= / =cites= threads.
+** TODO Stream rollups & retention tiers ([[file:rollups.org][rollups.org]])
+*** TODO Two-layer =half_life= model (type defaults + explicit stream-level retention ceiling/override)
+*** TODO =tail= / reverse-chunk sync mode and =current_nodes= substream resolution
+*** TODO =kcats= rollup transducer engine, =RollupPointer= epoch rotation, and grace-period pruning
+** TODO Per-device UI stream ("Never Lose a User's Input") ([[file:ui-stream.org][ui-stream.org]])
+- *Depends on*: [[*Stream rollups & retention tiers ([[file:rollups.org][rollups.org]])][Stream rollups & retention tiers]] (pointer-stream indirection from day 1; rollups for bounded expiration/compaction after ~7 half-lives).
+- *Tenet*: Subverse treats the user's time as valuable and never makes them repeat work—if a phone's battery dies or an app restarts, unsent input and active workspace state survive intact.
+- *Irreversibility vs. private scratchpad*: External/committed actions (sending messages, appending to shared streams, payments) are append-only and never silently deleted ("you can't unsay things in real life"). Private local text drafting uses a shared append-only *undo tree* with immutable timestamps.
+*** TODO Universal 1-D text undo-tree engine & two-tier durability (=subverse_core=)
+- Shared 1-D undo-tree backing every text box (chat, REPL, Markdown doc fields, responses) in a per-device encrypted =ui_epoch= stream (=half_life= ~1–2 days, behind =ui_pointer(device_slot)=).
+- Tier 1 local SQLite WAL snapshots every ~32 bytes or ~2–3s plus immediate flush on edit-direction change (inserting -> deleting), paste, bulk clear, send/eval, and =onPause=; Tier 2 batched Merkle chunk sealing & P2P push every ~15s when dirty.
+*** TODO Mobile-first collapsed-tree + slider undo popup (Desktop & Android)
+- Collapse linear runs between root/branch-points/tips; selecting a node binds a linear scrub slider between parent and selected node using color + shape endpoint cues, live preview, and immutable =created_at_ms= on the thumb pill.
+*** TODO Long-lived cross-device REPL command history stream (=repl_history=)
+- Store submitted =ReplCommand= code blocks in a separate longer-=half_life= (~180–365d) stream searchable across sibling devices via =nodes_fts= / =graph-query= (for recall/reuse only, never state replay).
+*** TODO [#C] Optional REPL stack / environment persistence and undo-tree (deferred)
+- Low priority; deferred due to non-rebindable runtime handles (=Handoff=, =Task=, sockets) and irreversible side-effect barrier footguns.
+** TODO Subverse-native Agent Workspace ("Antigravity for Subverse")
+- A dedicated agent-operator weave (distinct from a regular DM chat weave) where an assistant such as Emitt can work directly *within* Subverse on the user's behalf—answering questions over the user's private local data, building/editing weaves, and managing trust relationships, contacts, and stream grants—without requiring the user to bulk-share entire private streams up front.
+*** TODO Local tool-execution & approval protocol over weaves
+- Agent emits structured action/query requests (e.g. a specific read-only Cypher / =graph-query= against the user's local DB, a weave creation/update spec, or a trust/introduction mutation) into the operator weave.
+- The user's client (Desktop / Android / Apple) presents an approval popup/card showing the exact query or action; approving executes it locally under attenuated =node= capabilities and returns only the bounded result back into the weave for the agent.
+*** TODO Granular =turbo= auto-approval policies
+- Support per-weave / per-capability =turbo= mode (e.g. auto-approve read-only local DB queries without prompting while keeping writes, weave creation, or trust-relationship changes gated unless explicitly enabled).
+*** TODO Subverse-domain agent tools (data Q&A, weave authoring, trust management)
+- Local scoped =graph-query= / schema inspection over the user's own streams and personal graph.
+- Interactive weave creation, inspection, and =kcats= pipeline authoring/testing.
+- Contact, introduction, stream-share, and trust-relationship management with clear audit trails.
+** TODO Visual Graph Query & Constraint-List Builder
+- A visual query-builder weave for less-technical users (distinct from raw REPL stack composition) that helps construct structural =graph-query= =(constraints returns)= lists, run and browse results inside the weave (=List | Grid | Table=), pull results onto the Stack, or promote a query into a live =graph-watch= weave.
+*** TODO Guided constraint-list & projection authoring
+- Structured picking and editing of clause slots: variables (=p?=, =e?=), =NodeType= labels, property predicates/expressions, edge arrows/directions (directed =->=, undirected =-=, variable-length =*min..max=), =RelationType= / =DerivedRelation= edges, connected target nodes, =optional= / =where= / =order-by= / =limit= modifiers, =trusted= scoping, and =returns= projections.
+*** TODO Schema-aware edge, target-type, and dot-field suggestions
+- Track variable → =NodeType= bindings (including =composed_of= supertypes) across the query draft to suggest valid connecting =RelationType= and =DerivedRelation= edges and compatible neighbor =NodeType=s from loaded =SchemaStream= templates.
+- Surface schema =fields= when typing a dot on a bound variable (=p?.= → field completions with expected value types to guide matching string/numeric/boolean/date predicate choices).
+*** TODO Evaluate minimal reusable UI / completion primitives vs. pure-=kcats= weave cards
+- Determine whether lightweight general-purpose selector/input primitives in =UiKind= (or shared schema-aware constraint completion in =subverse_core=) keep the builder ergonomic across Desktop, Android, and Apple without fighting pure-=kcats= card limitations.

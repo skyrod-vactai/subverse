@@ -1,0 +1,28 @@
+[package]
+name = "subverse_connectors"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "subverse_connectors"
+path = "src/lib.rs"
+
+[dependencies]
+subverse_core = { path = "../subverse_core" }
+kcats = { path = "../../kcats" }
+flume = "0.11"
+rusqlite = { version = "0.31", features = ["bundled"] }
+bzip2 = { version = "0.4", features = ["static"] }
+flate2 = "1.1"
+tar = "0.4"
+quick-xml = "0.41"
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+
+[dev-dependencies]
+graph_store = { path = "../../graph_node/graph_store" }
+directories = "5"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }

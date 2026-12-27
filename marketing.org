@@ -1,0 +1,244 @@
+* Subverse
+** What is it?
+It's a replacement for the web, with a communication model that
+resembles how we communicate in real life, superior privacy,
+authentication, data durability, programmability, and censorship
+resistance.
+
+Most people don't think much about the web's limitations, even though
+they waste time every day dealing with its design problems. Over the
+years, how many accounts on different websites have you created? How
+many times have you filled in the exact same information into slightly
+different forms? How many different passwords do you manage?  How many
+times have you had to 'verify your email address'? Type in 2-factor
+codes?  'Prove you are human'? Searched through menus and still
+couldn't find what you want? Scrolled through endless garbage content
+and propaganda looking for just one high quality post? Gone back to a
+website only to find that it forgot everything you did before?
+Clicked a dead link (or worse a domain that got bought by a porn
+site)? Got phished? Gotten creepy ads that clearly indicate you're
+being spied on? Lost data moving to a new device?
+
+The list of frustrations goes on and on, yet we assume all this is
+somehow an intrinsic part of modern computing. It's not! All these
+problems have been solved individually, but no one has put all the
+pieces together into one protocol - until now.
+
+The first thing Subverse tackled is the communication model. Linked
+documents are good for some purposes, but it's not a good fit for
+general communication. And now AI and LLMs threaten to make the
+"linked document" model completely obsolete. Conversations are a much
+better way to capture the typical back-and-forth of human
+communication.
+
+The next thing Subverse tackled is passwords. In the Subverse, your
+whole online life is protected by a single secret key that you write
+down and put somewhere safe. That secret key is used to authorize new
+secret keys (which don't have to be so carefully guarded), and those
+live on your mobile device. You never type a password in subverse,
+it's all done automatically. Your mobile device is in charge of making
+sure it's you operating it, and modern smartphones do this quite well.
+
+After that, Subverse tackled authentication. Everything you see in
+Subverse is authentic - you don't see it unless it has cryptographic
+proof of who sent it. You never need to create an account, since
+everyone already knows who sent what. You know content is authentic
+not by who gave it to you, but by the cryptographic proof that comes
+with it. This opens up a whole new world, where it's easy to
+distribute your own content. You don't need an expensive server, or
+cloudflare. You can have a million followers, and still distribute
+content efficiently from your phone, using the same swarm technology
+as bittorrent.
+
+Following that, Subverse adds privacy. It's not just that prying eyes
+can't read your messages. They can't even tell who you're talking to,
+or even if you are talking to anyone at all.
+
+Following that, Subverse locks out spammers and scammers. No one can
+send you anything unless you're first introduced by someone you
+already trust. This enforces one of the main principles, that your
+time and attention are valuable.
+
+After that Subverse saves all your data. It's all encrypted using your
+secret key, and distributed via the swarm. If you get a new phone,
+your secret key is all you need to restore all your data.
+
+Beyond that, Subverse is highly programmable. Instead of making a
+website and having to worry about making pretty documents, you just
+make chatbots. You choose from a library of chat functionality - you
+don't need to reinvent shopping carts or Frequently Asked
+Questions. Subverse is AI ready, if you have an LLM trained on your
+content, you just plug it in. Due to the introduction-based nature of
+Subverse, you may have many chatbots in your organization just to make
+things easier for your users: maybe you have a sales bot who
+introduces you to a payment bot, a shipping bot, and a support bot. If
+your user has trouble with shipping later, he can just return directly
+to his conversation with shipping bot, and it will already have all
+the context it needs to help.
+
+Finally, Subverse is censorship resistant.  You cannot be
+"de-platformed", because there is no platform. 
+** Principles
+*** Time has value
+Your time and attention are valuable. No one should be able to steal
+them, by putting unwanted content in front of you.
+*** Information has value
+The information you create (your content) has value, and prying eyes
+should not be able to steal it from you.
+*** Intellectual property is not a real thing
+Circulating information does not have an owner. Once you tell a secret
+(any content only you know because you created it - music,
+photography, science), you don't own it anymore.
+
+This principle may seem to conflict with "Information has value" but
+they are just two sides of the same coin: rights and
+responsibility. You have the right to your secret information, but you
+also have the responsibility to choose carefully who you reveal it to,
+and under what circumstances, because once you do, they can do
+whatever they want with it.
+** Dangers of inferior communication tools
++ [[https://www.msn.com/en-us/news/crime/facebook-handed-over-a-teen-s-dms-to-police-who-then-arrested-her-for-having-an-abortion/ar-AA10usV9][Facebook handed over a teen’s DMs to police, who then arrested her for having an abortion]]
++ [[https://edition.cnn.com/2021/05/08/media/trump-doj-reporter-washington-post/index.html][Trump’s DOJ secretly obtained phone records of Washington Post reporters]]
++ [[https://www.theguardian.com/technology/2012/sep/11/minnesota-woman-songs-illegally-downloaded][Minnesota woman to pay $220,000 fine for 24 illegally downloaded songs]]
++ [[https://www.latimes.com/california/story/2022-03-16/fresno-swindled-out-of-600000-in-wire-fraud-case][Why the city of Fresno kept silent about losing $600,000 to a phishing scam]]
++ [[https://thenextweb.com/news/mattel-nearly-loses-3m-to-a-classic-phishing-scam][Mattel nearly loses $3M to a classic phishing scam]]
++ [[https://www.cnbc.com/2021/03/23/consumers-lost-56-billion-dollars-to-identity-fraud-last-year.html][Consumers lost $56 billion to identity fraud last year]]
++ [[https://kdvr.com/news/local/woman-loses-18000-in-bank-impersonation-scam/][Woman loses $18,000 in bank impersonation scam]]
++ [[https://www.theguardian.com/us-news/2017/may/18/facebook-comments-arrest-prosecution][Jailed for a Facebook post: how US police target critics with arrest and prosecution]]
++ [[https://privacyinternational.org/explainer/4505/how-police-can-access-your-digital-communications-protest][How the police can access your digital communications at a protest]]
++ [[https://www.cnn.com/2023/07/06/china/hong-kong-arrests-aiding-overseas-activists-intl-hnk/index.html][Hong Kong police arrest 5 for allegedly aiding dissidents abroad]]
++ [[https://www.theguardian.com/world/2023/jul/05/french-government-should-control-social-media-during-unrest-macron-says][Macron accused of authoritarianism after threat to cut off social media]]
++ [[https://www.wired.com/story/cuba-social-media-blackout/][Cuba’s Social Media Blackout Reflects an Alarming New Normal]]
++ [[https://www.businessinsider.com/saudi-woman-gets-30-years-prison-criticizing-neom-megacity-twitter-2023-6?op=1][A Saudi woman was given 30 years in prison for criticizing the Neom megacity project on Twitter]]
++ [[https://www.cnbc.com/2023/10/08/how-one-retired-woman-lost-her-life-savings-in-a-common-elder-fraud-scheme.html][How this 77-year-old widow lost $661,000 in a common tech scam: ‘I realized I had been defrauded of everything’]]
+** More on Features
+*** Data safety
+All your important private data (your contacts, messages, photos, etc)
+is encrypted and backed up automatically. The only data you have to
+protect outside subverse is your master key, a simple code which you
+can write on a piece of paper and put somewhere safe. If you lose your
+phone, all you have to do to recover is type the master key into your
+new phone. Your backup will be automatically restored.
+
+Subverse keeps the data you need it to remember, and disposes of
+toxic waste (your data that is worth much more to your adversaries
+than it is to you).
+*** Infinitely customizable
+You can change anything about how you communicate subverse-ly. Do
+you want to be notified only when messages contain certain words, or
+from certain people, or contain payments? Do you want certain messages
+to trigger automatic reactions, like creating calendar entries or
+sending new messages?
+
+You can do all of that. Subverse is powered by a simple programming
+language that you can use right in the app. Not a programmer? Not a
+problem. You have access to the entire ecosystem of community mods.
+*** First class participation
+You have content you want others to see, and you won't need a
+middleman to deliver it. There will be no Facebook to bury your
+posts. There will be no youtube to censor your videos or force in
+advertisements. No shopify or apple store to take a huge cut of your
+hard-earned sales.  Just you and your audience in direct contact.
+
+Subverse is information, software. Once you have it, you have the
+all the power it confers, and no one can take it from you. Subverse
+has creators, but it is not a company. It can't sell you anything,
+because you already have it.
+** FAQ
+*** Why should I use subverse if none of my friends do?
+All music and movies (and all other content) are free. 
+
+Once you install subverse, your friends have two reasons to
+join. The free content, plus subverse communication with their
+friend (you).
+*** Can I get in trouble for viewing copyrighted content?
+No. At least, the methods authorities use today would be useless
+against you. With subverse they have no way to know what content you
+shared or downloaded, or even if you did anything at all. They don't
+know where any particular subverse users are, so there's no way to
+apply their local laws to anyone. They would have to physically seize
+your phone and get it unlocked, which is not something typically done
+in the name of copyright enforcement.
+*** Why should I care about privacy, when I have nothing to hide?
+What you probably mean is "I have nothing to be ashamed of", which is
+not the same as "I have nothing to hide". You have plenty to hide. To
+demonstrate, just answer these questions:
+
++ Do you want every registered sex offender in your city to be given your
+  child's photo and your address?
+
++ Do you want your co-workers to be given a list of your assets and
+  salary history?
+  
++ Do you want your entire neighborhood to be told where in your house
+  you keep your valuables?
+
++ Do you want your extended family to be shown what you and your partner
+  do in your bedroom?
+
++ On job interview, would you be comfortable turning over your personal
+  web browsing history?
+  
++ Do you want your family members to be told the worst things you've
+  said about them behind their backs?
+
++ Do you want your stalker to be given your location data?
+
++ Do you want the government to be told the most controversial
+  political opinions you've ever held?
+
++ Do you want the local police to be informed of every legal infraction
+  you've ever committed?
+  
+If you answered "no" to any of these questions, you have something to
+hide, and there's nothing wrong with that.
+
+It's not just facts that you need to hide from certain
+people. Revealing your intentions can be dangerous as well. "I have
+nothing to hide" means "I will always comply". What would you do if
+authoritarians came to power, and ordered you to either turn a blind
+eye to horrific crimes, or participate in them?  Would you follow any
+order? If there are some orders you would disobey, if there are some
+crowds you wouldn't follow, if there are some movements you would
+resist, you have something to hide.
+*** Why does subverse sound like a political tool?
+Subverse is designed to shield its users from threats of
+violence. There is nothing unethical, or politically extreme, about
+that goal.
+
+Subverse is for anyone.
+*** Who am I trying to have privacy from?
+There are a lot of adversaries on the internet.
+
+- People who would gather your private information and exploit you
+  with it (facebook, google, your ISP, insurers, advertisers, data
+  brokers, scammers)
+  
+- People who could use violence against you based on any what they
+  discover in your personal data (governments, abusive exes, stalkers,
+  kidnappers)
+*** Can anyone monitoring my communications tell if I'm using subverse?
+Subverse encrypts all peer-to-peer traffic and uses =libp2p= relay
+routing rather than central Subverse servers or DNS lookups, so
+observers cannot read your messages or see a central platform you are
+connecting to. Adding stronger mixnet / cover-traffic transport
+obfuscation so observers cannot distinguish Subverse traffic from
+background noise is a longer-term goal.
+*** Doesn't using a privacy tool flag me as 'hiding something'?
+Potentially it can attract unwanted attention. It really depends on
+how common the tool is, its effectiveness, and the level of
+authorities' paranoia. Nearly every website uses SSL to encrypt
+connections, so it generally doesn't arouse suspicion. But SSL is
+absolutely a privacy tool.
+*** What happens if I lose my master key?
+Your backup data would be permanently inaccessible, and you would have
+to re-establish contact with your friends and colleagues, similar to
+how you would today if you changed phone numbers.
+
+Definitely avoid losing your master key, if possible, but it's not the
+end of the world. You can start over with a new one.
+*** What happens if someone steals or copies my master key?
+They can impersonate you until you discover the breach. At that point
+you can "burn" the key so that no one can ever use it in your name
+again, and then start with a new master key.
+

@@ -1,0 +1,607 @@
+[[[id "kcats_tutorial"]
+  [weave_id "weave_kcats_tutorial"]
+  [title "🎓 Learn kcats"]
+  [icon "🎓"]
+  [default? ✅]
+  [local-input? ✅]
+  [wrap-input? ✅]
+  [role-output "tutorial"]
+  [publisher-root "moZZPse466PNNvWj8QJ65VZZj9kKcNCMH3otS-09zgs"]
+  [stream-key "kcats:tutorial:v1"]
+  [description "Interactive step-by-step kcats tutorial synced from the mesh with live REPL grading and cross-device progress."]
+  [module [[name "Tutorial"]
+           [code [[check-answer [[spec [[[item candidate]] 🔳]]
+                                 [doc "Submits top-of-stack candidate value or [quotation] to fill ___ in the active 🎓 Learn kcats challenge."]
+                                 [definition [[[cmd "check"] [answer 1️⃣]] 🎒 association send]]]]
+                  [starter [[spec [🔳 🔳]]
+                            [doc "Shows a starter code snippet for the current 🎓 Learn kcats challenge."]
+                            [definition [[[cmd "starter"]] association send]]]]
+                  [hint [[spec [🔳 🔳]]
+                         [doc "Shows a hint for the current 🎓 Learn kcats challenge."]
+                         [definition [[[cmd "hint"]] association send]]]]
+                  [skip-topic [[spec [🔳 🔳]]
+                               [doc "Marks the current tutorial topic completed and advances to the next topic."]
+                               [definition [[[cmd "skip"]] association send]]]]
+                  [topics [[spec [🔳 🔳]]
+                           [doc "Lists all synced tutorial topics and your completion status."]
+                           [definition [[[cmd "topics"]] association send]]]]
+                  [reset-tutorial [[spec [🔳 🔳]]
+                                   [doc "Resets your tutorial progress across devices back to Topic 1."]
+                                   [definition [[[cmd "reset"]] association send]]]]]]
+           [suggest [[stack] 🔍
+                     [[[empty?] [🗑️ [[starter 105] [hint 95] [topics 85]]]]
+                      [[✅] [🗑️ [[check-answer 125] [hint 85]]]]]
+                     decide]]]]
+  [program [[[as-str [[string?] 🛡️ ▶️ [🗑️] [🗑️ ""] ↔️]]
+             [lookup-str [[🔍 as-str] [🗑️ 🗑️ 🗑️ ""] 🩹 ▶️]]
+             [extract-cmd [[[cmd] 🔍 as-str] [🗑️ 🗑️ ""] 🩹 ▶️]]
+             [safe-read
+              [[read [📏 1 =] 🛡️ ▶️ [🗑️ first ✅ pair] [🗑️ "Provide a single value or [quotation]" 🔳 pair] ↔️]
+               [🗑️ 🗑️ "Invalid kcats syntax" 🔳 pair]
+               🩹 ▶️]]
+             [parse-text-candidate
+              [[read [empty?] 🛡️ ▶️
+                [🗑️ 🗑️ "Empty input" 🔳 pair]
+                [[📏 1 =] 🛡️ [🗑️ first] when ▶️ ✅ pair]
+                ↔️]
+               [🗑️ 🗑️ "Invalid kcats syntax" 🔳 pair]
+               🩹 ▶️]]
+             [emit-msg
+              [[[type Message] [format "markdown"] [content 1️⃣]] 🎒 association over [display] 🔍 🔀 📮 🗑️]]
+             [emit-snippet
+              [[[type Message] [notify 🔳] [content 1️⃣]] 🎒 association over [display] 🔍 🔀 📮 🗑️]]
+             [emit-replace-msg
+              [[[type Message] [id 2️⃣] [replace_key 2️⃣] [format "markdown"] [content 1️⃣]] 🎒 association over [display] 🔍 🔀 📮 🗑️]]
+             [emit-progress
+              [[[type ProgressBar] [id "tutorial_progress"] [replace_key "tutorial_progress"]
+                [current 4️⃣] [total 3️⃣] [label 2️⃣] [detail 1️⃣]] 🎒 association over [display] 🔍 🔀 📮 🗑️]]
+             [ts-next
+              [[[p? TutorialProgress [[course "kcats_core_v1"]]]] [p?] graph-query [[p] 🔍] 🚜 ▶️
+               [[updated_at_ms] 🔍 0 or] 🚜 ▶️ [0] 🔀 🔗 [max] 🪗 ▶️
+               1 + timestamps 📤 •🗑️ max]]
+             [load-lessons
+              [[[l? TutorialLesson [[course "kcats_core_v1"]]]] [l?] graph-query [[l] 🔍] 🚜 ▶️
+               [👥 [id] lookup-str 🔀 pair] 🚜 ▶️ association [second] 🚜 ▶️
+               [[chapter order] [[1 or] both 1000 * +] 🤹 •🗑️] sort]]
+             [load-completed
+              [[[p? TutorialProgress [[course "kcats_core_v1"]]]] [p?] graph-query [[p] 🔍] 🚜 ▶️
+               👥 [[status] lookup-str "reset" =] 🧲 ▶️ [[updated_at_ms] 🔍 0 or] 🚜 ▶️ [0] 🔀 🔗 [max] 🪗 ▶️
+               🔀 [[status] lookup-str "completed" =] 🧲 ▶️
+               [[updated_at_ms] 🔍 0 or 🔀 >] 🧲 ▶️ •🗑️
+               [[lesson_id] lookup-str] 🚜 ▶️ [📏 0 >] 🧲 ▶️ set]]
+             [find-next-lesson
+              [[[id] lookup-str contains? ☯️] 🧲 ▶️ •🗑️ [empty?] 🛡️ ▶️ [🗑️ 🗑️ 🔳] [first] ↔️]]
+             [count-completed
+              [[[id] lookup-str contains?] 🧲 ▶️ •🗑️ 📏]]
+             [load-progress-state
+              [load-completed load-lessons
+               over over count-completed
+               over 📏
+               pair ⚓
+               find-next-lesson 🔀 🍫
+               [[active 3️⃣] [done 2️⃣] [total 1️⃣]] 🎒 association]]
+             [sandbox-dict
+              [dictionary [words]
+               [[aead-open aead-seal animate attend blob-file blob-get blob-info blob-put
+                 blob-share blob-slice blob-sync cache cursor cypher
+                 cypher-write decache default-peer dht-get dht-put file-in file-out
+                 graph-activate graph-edge graph-frontier graph-fts graph-node
+                 graph-query graph-stream graph-tombstone graph-view-apply
+                 graph-view-ensure graph-view-step graph-watch halt handoff
+                 identity-status node peer-connect peer-peers peer-relay peer-start peer-stop
+                 pipe-info platform random receiver root-assign root-create root-revoke
+                 root-revoke-self sender serversocket socket standard stream-chunk
+                 stream-create stream-follow stream-freeze stream-info stream-ingest
+                 stream-open stream-seal stream-share stream-sync stream-unfollow
+                 stream-unlock timer timestamps]
+                [[resolve 🎁 unassign] [🗑️ 🗑️] 🩹 ▶️] 🪜 ▶️]
+               update]]
+             [eval-quot
+              [[🔀 reverse sandbox-dict [dictionary stack program] label environment 10000 evaluate-bounded [stack] 🔍
+                [empty?] 🛡️ [🔳] [first type [error] first =] ⚖️ 🛡️ ▶️
+                [🗑️ first [reason] 🔍 "Execution failed" or 🔳 pair]
+                [reverse ✅ pair]
+                ↔️]
+               [[reason] 🔍 "Execution failed" or •🗑️ •🗑️ 🔳 pair]
+               🩹 ▶️]]
+             [has-splice?
+              [flatten [✂️1️⃣] first contains?]]
+             [item-has-blank?
+              [🎁 flatten [✂️1️⃣ 1️⃣] intersection empty? ☯️]]
+             [normalize-for-splice
+              [[list?] 🛡️ ▶️ [🗑️ [empty?] 🛡️ ▶️ [🗑️ 🎁] [] ↔️] [🎁] ↔️]]
+             [fill-equation
+              [[has-splice?] 🛡️ ▶️ [🗑️ [normalize-for-splice] 🪄 🎒] [🎒] ↔️]]
+             [fmt-lhs
+              [[has-splice?] 🛡️ ▶️ [🗑️ [___] 🔀 🎒 emit] [[___] first 🔀 🎒 emit] ↔️]]
+             [fmt-stack
+              [[empty?] 🛡️ ▶️ [🗑️ "∅"] [emit] ↔️]]
+             [pad-right
+              [over 📏 - 0 max [" " 🔗] 🔀 times ▶️]]
+             [format-equations
+              [[[lhs out] [[] or fmt-lhs 🔀 [] or fmt-stack pair] 🤹] 🚜 ▶️
+               👥 [first 📏] 🚜 ▶️ [0] 🔀 🔗 [max] 🪗 ▶️
+               🔀 [🍫 [🔀 pad-right] 🪄 [2️⃣ 1️⃣] 🎒 "{}   ──▶   {}" format] 🚜 ▶️ •🗑️
+               "\n" interpose "" 🔀 [🔗] 🪜 ▶️
+               [1️⃣] 🎒 "```kcats\n{}\n```" format]]
+             [parse-lesson-equations
+              [[equations_edn] lookup-str [📏 0 >] 🛡️ ▶️
+               [🗑️ safe-read [second] 🛡️ ▶️ [🗑️ first [association] 🚜 ▶️] [🗑️ 🔳] ↔️]
+               [🗑️ 🔳]
+               ↔️]]
+             [lesson-equations-block
+              [parse-lesson-equations [empty?] 🛡️ ▶️
+               [🗑️ 🗑️ ""]
+               [format-equations "\n\n**Equations:**\n\n" 🔀 🔗]
+               ↔️]]
+             [strip-list-blank
+              [[has-splice?] 🛡️ ▶️ [🗑️ [] 🔀 🎒] [[[1️⃣] first = ☯️] 🧲 ▶️] ↔️]]
+             [flush-run
+              [🍫 [empty?] 🛡️ ▶️ [🗑️ 🗑️] ["auto" pair 📮] ↔️ [] pair]]
+             [step-seg
+              [[item-has-blank?] 🛡️ ▶️
+               [🗑️ [flush-run] 🪄
+                [list?] 🛡️ ▶️
+                [🗑️ strip-list-blank "program" pair [🍫 🗑️] 🪄 📮 [] pair]
+                [🗑️]
+                ↔️]
+               [[🍫] 🪄 📮 pair]
+               ↔️]]
+             [make-program-card
+              [[[type Program] [code 2️⃣] [value 1️⃣]] 🎒 association]]
+             [seg->item
+              [🍫 ["program" =] 🛡️ ▶️
+               [🗑️ 🗑️ 👥 🎁 emit 🔀 make-program-card]
+               [🗑️ [] over eval-quot
+                [second] 🛡️ ▶️
+                [🗑️ first [📏 1 =] 🛡️ ▶️
+                 [🗑️ first [emit] 🪄 make-program-card]
+                 [🗑️ 👥 emit 🔀 make-program-card]
+                 ↔️]
+                [🗑️ 👥 emit 🔀 make-program-card]
+                ↔️]
+               ↔️]]
+             [extract-lhs-snippets
+              [[[] []] 🔀 [step-seg] 🪜 ▶️ flush-run first
+               [first flatten 📏 4 >=] 🧲 ▶️
+               [seg->item] 🚜 ▶️]]
+             [lesson-snippets
+              [parse-lesson-equations [empty?] 🛡️ ▶️
+               [🗑️ 🗑️ 🔳]
+               [first [lhs] 🔍 [] or extract-lhs-snippets]
+               ↔️]]
+             [emit-lesson-snippets
+              [lesson-snippets [emit-snippet] 🪜 ▶️]]
+             [join-comma
+              [[as-str] 🚜 ▶️ [📏 0 >] 🧲 ▶️ [empty?] 🛡️ ▶️ [🗑️ 🗑️ ""] [", " interpose "" 🔀 [🔗] 🪜 ▶️] ↔️]]
+             [lesson-header
+              [[chapter order title] [1 or 🔀 1 or 🛟 as-str ⚓ [2️⃣ 1️⃣ 3️⃣] 🎒 "### Lesson {}.{}: {}\n\n" format] 🤹 •🗑️]]
+             [lesson-words-line
+              [[words_introduced] 🔍 [] or [list?] 🛡️ ▶️ [🗑️ join-comma] [🗑️ ""] ↔️
+               [📏 0 >] 🛡️ ▶️ [🗑️ [1️⃣] 🎒 "**Words:** `{}`\n\n" format] [🗑️ ""] ↔️]]
+             [lesson-starter-line
+              [[starter_edn] lookup-str [📏 0 >] 🛡️ ▶️ [🗑️ [1️⃣] 🎒 "\n\n**Starter:** `{}`" format] [🗑️ ""] ↔️]]
+             [format-lesson-card
+              [[[lesson-header]
+                [lesson-words-line]
+                [[concept_markdown] lookup-str]
+                [lesson-equations-block]
+                [🗑️ "\n\n**Challenge:** "]
+                [[challenge_prompt] lookup-str]
+                [lesson-starter-line]
+                [🗑️ "\n\nUse the REPL as a scratch workspace, then submit what goes in `___` with `[ ... ] check-answer` (or type in the weave bar / run `hint`)."]]
+               [▶️] 🚜 ▶️ •🗑️ "" 🔀 [🔗] 🪜 ▶️]]
+             [format-topics-list
+              [[over over [id] lookup-str contains? [🗑️ "✅"] ["⬜"] ↔️
+                🔀 👥 [chapter] 🔍 1 or
+                🔀 👥 [order] 🔍 1 or
+                🔀 [title] lookup-str
+                [4️⃣ 3️⃣ 2️⃣ 1️⃣] 🎒 "- {} **{}.{}** {}" format]
+               🚜 ▶️ •🗑️
+               [empty?] 🛡️ ▶️ [🗑️ 🗑️ "No tutorial topics synced yet."] ["\n" interpose "" 🔀 [🔗] 🪜 ▶️ "### Topics\n\n" 🔀 🔗] ↔️]]
+             [write-completion
+              [ts-next 👥 [1️⃣] 🎒 "prog_{}" format "completed"
+               [[type TutorialProgress] [id 2️⃣] [course "kcats_core_v1"] [lesson_id 4️⃣] [status 1️⃣] [updated_at_ms 3️⃣]] 🎒 association
+               over [progress_out] 🔍 🔀 📮 🗑️]]
+             [write-reset
+              [ts-next 👥 [1️⃣] 🎒 "reset_{}" format "" "reset"
+               [[type TutorialProgress] [id 3️⃣] [course "kcats_core_v1"] [lesson_id 2️⃣] [status 1️⃣] [updated_at_ms 4️⃣]] 🎒 association
+               over [progress_out] 🔍 🔀 📮 🗑️]]
+             [check-equation
+              [[lhs out] [[] or 🔀 [] or pair] 🤹 •🗑️ 🍫
+               [fill-equation] 🪄
+               over [] 🔀 eval-quot
+               [second] 🛡️ ▶️
+               [🗑️ first
+                [=] 🛡️ ▶️
+                [🗑️ 🗑️ [emit] 🪄 fmt-stack [2️⃣ 1️⃣] 🎒 "✅  {}   ──▶   {}" format ✅ pair]
+                [[fmt-stack] both [emit] •🪄 [3️⃣ 1️⃣ 2️⃣] 🎒 "❌  {}   ──▶   {}   (expected {})" format 🔳 pair]
+                ↔️]
+               [first •🗑️ [emit] 🪄 [2️⃣ 1️⃣] 🎒 "❌  {}   ──▶   error: {}" format 🔳 pair]
+               ↔️]]
+             [grade-equations
+              [🔀 [check-equation] 🚜 ▶️ •🗑️
+               👥 [second] 💯 ▶️
+               [🗑️ 🗑️ "✅ All equations satisfied!" ✅ pair]
+               [[first] 🚜 ▶️ "\n" interpose "" 🔀 [🔗] 🪜 ▶️
+                [1️⃣] 🎒 "❌ Not quite — here is how your answer ran:\n\n```kcats\n{}\n```\n\nRun `hint` if you want a clue." format
+                🔳 pair]
+               ↔️]]
+             [test-case
+              [👥 [in] 🔍 [] or 🛟 eval-quot
+               [second] 🛡️ ▶️
+               [🗑️ first
+                over [out] 🔍 [] or
+                [=] 🛡️ ▶️
+                [🗑️ 🗑️ 🗑️ 🗑️ 🔳]
+                [🎁 emit 🔀 🎁 emit 🛟 [in] 🔍 [] or 🎁 emit [1️⃣ 3️⃣ 2️⃣] 🎒 "On input {}: expected {}, got {}" format]
+                ↔️]
+               [first 🔀 [in] 🔍 [] or 🎁 emit [1️⃣ 2️⃣] 🎒 "On input {}: {}" format]
+               ↔️]]
+             [run-cases
+              [🔀 [test-case] 🚜 ▶️ •🗑️ [] 🧲 ▶️]]
+             [pass-lesson
+              [🔀 [explanation id] [as-str 🔀 as-str 🔀 pair] 🤹 •🗑️ 🍫
+               •🔀
+               [📏 0 >] 🛡️ ▶️ [🗑️ [2️⃣ 1️⃣] 🎒 "{}\n\n{}" format] [🗑️] ↔️
+               🔀 [emit-msg] 🪄 write-completion]]
+             [grade-and-advance
+              [over [mode] lookup-str
+               [[["equation" =]
+                 [🗑️ 🗑️
+                  over [equations_edn] lookup-str safe-read
+                  [second] 🛡️ ▶️
+                  [🗑️ first [association] 🚜 ▶️
+                   over grade-equations
+                   [second] 🛡️ ▶️
+                   [🗑️ first •🗑️ pass-lesson]
+                   [first •🗑️ •🗑️ emit-msg]
+                   ↔️]
+                  [first •🗑️ •🗑️ [1️⃣] 🎒 "Internal lesson error reading equations: {}" format emit-msg]
+                  ↔️]]
+                [["quotation" =]
+                 [🗑️ 🗑️
+                  [list?] 🛡️ ▶️
+                  [🗑️
+                   over [test_cases_edn] lookup-str safe-read
+                   [second] 🛡️ ▶️
+                   [🗑️ first [association] 🚜 ▶️
+                    over run-cases
+                    [empty?] 🛡️ ▶️
+                    [🗑️ 🗑️ 🗑️ "✅ All test cases passed!" pass-lesson]
+                    [first •🗑️ •🗑️ [1️⃣] 🎒 "❌ Test case failed:\n{}" format emit-msg]
+                    ↔️]
+                   [first •🗑️ •🗑️ [1️⃣] 🎒 "Internal lesson error reading test cases: {}" format emit-msg]
+                   ↔️]
+                  [•🗑️ 🗑️ "❌ This challenge expects a quotation in square brackets `[ ... ]` (for example `[•🗑️ 👥 *] check-answer`)." emit-msg]
+                  ↔️]]
+                [[✅]
+                 [🗑️ 🗑️
+                  over [expected_edn] lookup-str safe-read
+                  [second] 🛡️ ▶️
+                  [🗑️ first
+                   [=] 🛡️ ▶️
+                   [🗑️ 🗑️ 🗑️ "✅ Correct!" pass-lesson]
+                   [[🎁 emit] both ••🗑️ [1️⃣ 2️⃣] 🎒 "❌ Not quite. Expected `{}`, got `{}`.\nRun `hint` if you want a clue." format emit-msg]
+                   ↔️]
+                  [first •🗑️ •🗑️ [1️⃣] 🎒 "Internal lesson error reading expected value: {}" format emit-msg]
+                  ↔️]]]
+               decide]]
+             [emit-pstate-bar
+              [[done total]
+               [[0 or] both 🔀 over over [2️⃣ 1️⃣] 🎒 "{}/{} topics completed" format
+                "Chapter 1 · Foundations of kcats" 🔀 [4️⃣ 3️⃣ 2️⃣ 1️⃣] 🎒]
+               🤹 •🗑️ 🍫 emit-progress]]
+             [emit-waiting
+              [👥 [shown_id] lookup-str ["__waiting__" =] 🛡️ ▶️
+               [🗑️ 🗑️]
+               [🗑️ "tutorial_active_lesson"
+                "⏳ Waiting to sync **🎓 Learn kcats** curriculum from mesh peers...\n\nOnce synced, Chapter 1 topics and live REPL challenges will appear here."
+                emit-replace-msg [shown_id] "__waiting__" assign]
+               ↔️]]
+             [emit-all-done
+              [👥 [shown_id] lookup-str ["__all_done__" =] 🛡️ ▶️
+               [🗑️ 🗑️]
+               [🗑️
+                "🎉 **Chapter 1 Complete!**\n\nAll synced topics are marked completed. Run `topics` to review or `reset-tutorial` to start over."
+                emit-msg [shown_id] "__all_done__" assign]
+               ↔️]]
+             [emit-active-lesson
+              [over [shown_id] lookup-str over [id] lookup-str [=] 🛡️ ▶️
+               [🗑️ 🗑️ 🗑️ 🗑️]
+               [🔀 ["__waiting__" =] 🛡️ ▶️
+                [🗑️ 🗑️ •🔀 [shown_id] 🔀 assign over format-lesson-card
+                 "tutorial_active_lesson" 🔀 emit-replace-msg 🔀 emit-lesson-snippets]
+                [🗑️ •🔀 [shown_id] 🔀 assign over format-lesson-card
+                 emit-msg 🔀 emit-lesson-snippets]
+                ↔️]
+               ↔️]]
+             [reconcile
+              [load-progress-state
+               👥 [total] 🔍 0 or [zero?] 🛡️ ▶️
+               [🗑️ 🗑️ 🗑️ emit-waiting]
+               [🗑️ 👥 [active] 🔍 ⚓ emit-pstate-bar 🔀
+                [🔳 =] 🛡️ ▶️
+                [🗑️ 🗑️ emit-all-done]
+                [emit-active-lesson]
+                ↔️]
+               ↔️]]
+             [active-or-none
+              [load-progress-state [active] 🔍]]
+             [do-hint
+              [active-or-none [🔳 =] 🛡️ ▶️
+               [🗑️ 🗑️ "No active topic right now. Run `topics` or wait for curriculum sync." emit-msg]
+               [[hint] lookup-str [📏 0 >] 🛡️ ▶️ [🗑️ [1️⃣] 🎒 "💡 **Hint:** {}" format] [🗑️ "💡 Break the step down into small parts and inspect the stack after each word."] ↔️ emit-msg]
+               ↔️]]
+             [do-starter
+              [active-or-none [🔳 =] 🛡️ ▶️
+               [🗑️ 🗑️ "No active topic right now." emit-msg]
+               [[starter_edn] lookup-str [📏 0 >] 🛡️ ▶️
+                [🗑️ 👥 [1️⃣] 🎒 "✏️ **Starter:** `{}`\n\nExperiment in the scratch REPL, then submit your blank with `check-answer`." format
+                 •🔀 emit-msg 🔀
+                 [👥 read [empty?] 🛡️ ▶️
+                  [🗑️ 🗑️ 🗑️]
+                  [[📏 1 =] 🛡️ [🗑️ first] when ▶️ make-program-card emit-snippet]
+                  ↔️]
+                 [🗑️ 🗑️] 🩹 ▶️]
+                [🗑️ "Experiment directly on the live REPL stack and submit with `check-answer`." emit-msg]
+                ↔️]
+               ↔️]]
+             [do-topics
+              [load-completed load-lessons format-topics-list emit-msg]]
+             [do-skip
+              [active-or-none [🔳 =] 🛡️ ▶️
+               [🗑️ 🗑️ "No active topic right now." emit-msg]
+               [[id] lookup-str write-completion "⏭️ Skipped topic." emit-msg reconcile]
+               ↔️]]
+             [do-reset
+              [write-reset "🔄 Tutorial progress reset. Starting back at Lesson 1.1!" emit-msg
+               [shown_id] "" assign reconcile]]
+             [submit-candidate
+              [active-or-none [🔳 =] 🛡️ ▶️
+               [🗑️ 🗑️ 🗑️ "All synced topics are completed (or curriculum is still syncing). Run `topics` or `reset-tutorial`." emit-msg]
+               [🔀 grade-and-advance reconcile]
+               ↔️]]
+             [resolve-cmd
+              [[📏 0 >] 🛡️ ▶️
+               [🗑️ •🗑️ •🗑️]
+               [🗑️ 🔀 ["text" =] 🛡️ ▶️
+                [🗑️ 🗑️ as-str
+                 [[["hint" =] [🗑️ 🗑️ "hint"]]
+                  [["starter" =] [🗑️ 🗑️ "starter"]]
+                  [["topics" =] [🗑️ 🗑️ "topics"]]
+                  [["skip" =] [🗑️ 🗑️ "skip"]]
+                  [["skip-topic" =] [🗑️ 🗑️ "skip"]]
+                  [["reset" =] [🗑️ 🗑️ "reset"]]
+                  [["reset-tutorial" =] [🗑️ 🗑️ "reset"]]
+                  [[✅] [🗑️ 🗑️ ""]]]
+                 decide]
+                [🗑️ 🗑️ ""]
+                ↔️]
+               ↔️]]
+             [handle-input
+              [👥 [source] lookup-str 🔀 [value] 🔍
+               over over 👥 extract-cmd resolve-cmd
+               [[["hint" =] [🗑️ 🗑️ 🗑️ 🗑️ do-hint]]
+                [["starter" =] [🗑️ 🗑️ 🗑️ 🗑️ do-starter]]
+                [["topics" =] [🗑️ 🗑️ 🗑️ 🗑️ do-topics]]
+                [["skip" =] [🗑️ 🗑️ 🗑️ 🗑️ do-skip]]
+                [["reset" =] [🗑️ 🗑️ 🗑️ 🗑️ do-reset]]
+                [["check" =] [🗑️ 🗑️ •🗑️ [answer] 🔍 submit-candidate]]
+                [[✅] [🗑️ 🗑️ 🔀 ["text" =] 🛡️ ▶️
+                      [🗑️ 🗑️ as-str 👥 parse-text-candidate [second] 🛡️ ▶️
+                       [🗑️ first •🗑️ submit-candidate]
+                       [🗑️ [1️⃣] 🎒 "Could not parse `{}`. Evaluate in the live REPL and run `check-answer`, or drag `ToS` onto this weave." format emit-msg]
+                       ↔️]
+                      [🗑️ submit-candidate]
+                      ↔️]]]
+               decide]]
+             [step-once
+              [[👥 [local_in curriculum_watch progress_watch] [[1️⃣ 2️⃣ 3️⃣] 🎒] 🤹 •🗑️ attend
+                [first pipe-info [endpoint handoff] 🔍 integer?] 🛡️ ▶️
+                [🗑️ second [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [handle-input] ↔️]
+                [second [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [🗑️ reconcile] ↔️]
+                ↔️]
+               [🎁 emit [1️⃣] 🎒 "⚠️ Tutorial error: {}" format emit-msg]
+               🩹 ▶️]]]
+            [👥 [display] 🔍 🔀
+             👥 [inputs] 🔍 first 🔀
+             👥 [outputs] 🔍 first 🔀
+             [local-input] 🔍
+             [[p? TutorialProgress [[course "kcats_core_v1"]]]] [p?] graph-watch
+             [[display 5️⃣] [curriculum_watch 4️⃣] [progress_out 3️⃣] [local_in 2️⃣] [progress_watch 1️⃣]
+              [shown_id ""] [running ✅]] 🎒 association
+             reconcile
+             [[[running] 🔍] 🛡️] [🗑️ step-once] ⏳ ▶️ 🗑️]
+            let ▶️]]]
+ [[id "blog_posts"]
+  [weave_id "battery_blog_posts"]
+  [title "Blog Posts"]
+  [icon "📰"]
+  [default? ✅]
+  [description "Automatic reader for Markdown blog posts and documents across your chats, drafts, and followed streams."]
+  [note "**📰 Blog Posts — Automatic View**\n\nMarkdown documents and blog posts from your followed publishers, group rooms, chats, and local drafts appear here automatically.\n\n*You don't need to post directly into this weave — compose a Markdown document (`📝`) anywhere or `follow` a publisher, and this note disappears once your first post arrives. Hiding or deleting this weave never deletes your documents.*"]
+  [program [[display] 🔍 [[[d? DocumentSummary]] [[doc d?]] graph-watch liberator [[doc] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
+ [[id "photos"]
+  [weave_id "battery_photos"]
+  [title "Photos"]
+  [icon "🖼️"]
+  [default? ✅]
+  [description "Automatic gallery of photos and images across your chats, library, and followed streams."]
+  [note "**🖼️ Photos — Automatic View**\n\nImages and photos shared in your chats, group rooms, media library, and followed streams appear here automatically (with `List` and `Grid` views).\n\n*You don't need to post directly into this weave — share or attach an image (`🖼️`) in any conversation and this note disappears once your first photo arrives. Hiding or deleting this weave never deletes your photos.*"]
+  [program [[display] 🔍 [photos graph-watch liberator [[i] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
+ [[id "replies"]
+  [weave_id "battery_replies"]
+  [title "Replies & Comments"]
+  [icon "💬"]
+  [default? ✅]
+  [description "Automatic inbox of replies and comments across your chats, threads, and followed streams."]
+  [note "**💬 Replies & Comments — Automatic View**\n\nReplies (`responds_to`) to blog posts, messages, media, and your own replies across chats, group rooms, and followed streams gather here automatically.\n\n*You don't need to post directly into this weave — use **Respond** on any item in a conversation or stream, and this note disappears once the first reply arrives.*"]
+  [program [[display] 🔍 [[[c? [[responds_to [☯️ ☯️]]]]] [[item c?]] graph-watch liberator [[item] 🔍] each [[no_branch?] 🔍 ☯️] keep [[id] 🔍] unique-by] 🪄 pump]]]
+ [[id "voice_notes"]
+  [weave_id "battery_voice_notes"]
+  [title "Voice Notes"]
+  [icon "🎙️"]
+  [default? 🔳]
+  [description "Automatic feed of voice notes and audio recordings with inline waveform playback."]
+  [note "**🎙️ Voice Notes — Automatic View**\n\nVoice notes and audio recordings from your chats, group rooms, and followed streams appear here automatically with inline waveform playback.\n\n*You don't need to post directly into this weave — record or share a voice note (`🎙️`) in any conversation and this note disappears once your first recording arrives.*"]
+  [program [[display] 🔍 [[[a? Audio]] [[aud a?]] graph-watch liberator [[aud] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
+ [[id "people"]
+  [weave_id "battery_people"]
+  [title "Trusted Peers"]
+  [icon "🤝"]
+  [default? 🔳]
+  [description "Automatic directory of Subverse peers, contacts, and publishers in your trust graph."]
+  [note "**🤝 Trusted Peers — Automatic View**\n\nCryptographic Subverse peers and public publishers in your trust graph — people you paired with via QR, accepted introductions from, or `follow`ed — appear here automatically.\n\n*(Looking for your phone or computer's local address book instead? Enable **📇 Device Contacts Sync** from Starter Weaves.) This note disappears once your first trusted peer appears.*"]
+  [program [[display] 🔍 [node [personas trust-scope] 🔍 🔳 ask 📤 •🗑️ second [[i? SubverseIdentity [[address [1️⃣ = ☯️]]]]] 🎒 [i?] trusted graph-watch liberator [[i] 🔍] each [[address id] [or] 🤹 •🗑️] unique-by] 🪄 pump]]]
+ [[id "backup_health"]
+  [weave_id "battery_backup_health"]
+  [title "Backup Health"]
+  [icon "🛡️"]
+  [default? 🔳]
+  [description "Automatic per-device encrypted backup progress bars as peer backup providers sync chunks."]
+  [note "**🛡️ Backup Health — Automatic View**\n\nShows live encrypted blind-backup progress per device once a trusted peer accepts a backup offer for your streams.\n\n*You don't need to post directly into this weave — configure peer backup with a trusted contact and this note disappears as soon as the first backup status receipt arrives.*"]
+  [program [[display] 🔍
+            [[[m? Message]] [[msg m?]] graph-watch liberator
+             [[[msg content] 🔍] [🔳] 🩹 ▶️] each
+             [[[type] 🔍] [🔳] 🩹 ▶️ [BackupStatus "BackupStatus"] 🔀 contains?] keep
+             [[[manifest_stream_id] 🔍] [🔳] 🩹 ▶️ [string?] 🛡️ [🗑️ 📏 0 >] [🔳] ⚖️ ▶️] keep
+             [backup-status->health] each] 🪄 pump]]]
+ [[id "invoices"]
+  [weave_id "battery_invoices"]
+  [title "Invoices"]
+  [icon "⚡"]
+  [default? 🔳]
+  [description "Automatic feed of Lightning and payment invoices across your chats and followed streams."]
+  [note "**⚡ Invoices — Automatic View**\n\nLightning (`BOLT11`) and payment invoices shared in your chats, workflows, or followed streams appear here automatically.\n\n*You don't need to post directly into this weave — invoices appear automatically when received or published, and this note disappears once the first invoice arrives.*"]
+  [program [[display] 🔍 [[[i? Invoice]] [[inv i?]] graph-watch liberator [[inv] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
+ [[id "places"]
+  [weave_id "battery_places"]
+  [title "Places"]
+  [icon "📍"]
+  [default? 🔳]
+  [description "Automatic feed of shared locations, coordinates, and addresses across your streams."]
+  [note "**📍 Places — Automatic View**\n\nLocations, coordinates, and structured places shared across your chats and followed streams appear here automatically.\n\n*You don't need to post directly into this weave — places appear automatically when shared, and this note disappears once the first location arrives.*"]
+  [program [[display] 🔍 [[[l? Location]] [[loc l?]] graph-watch liberator [[loc] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
+ [[id "videos"]
+  [weave_id "battery_videos"]
+  [title "Videos"]
+  [icon "🎬"]
+  [default? 🔳]
+  [description "Automatic feed of video items across your chats and followed streams."]
+  [note "**🎬 Videos — Automatic View**\n\nVideo items published across your chats and followed streams appear here automatically.\n\n*You don't need to post directly into this weave — videos appear automatically when shared, and this note disappears once the first video arrives.*"]
+  [program [[display] 🔍 [[[v? Video]] [[vid v?]] graph-watch liberator [[vid] 🔍] each [[id] 🔍] unique-by] 🪄 pump]]]
+ [[id "contacts"]
+  [weave_id "battery_contacts"]
+  [title "Device Contacts Sync"]
+  [icon "📇"]
+  [default? 🔳]
+  [os-input "contacts"]
+  [view-output "view:os_contacts"]
+  [description "Continuously imports your phone or OS address book into your local Subverse graph in the background (asks for Contacts permission on first run)."]
+  [program [[[emit-summary
+              [[[type Message]
+                [id "os_contacts_summary"]
+                [replace_key "os_contacts_summary"]
+                [replace ✅]
+                [notify 🔳]
+                [format "markdown"]
+                [content 1️⃣]] 🎒 association
+               over [display] 🔍 🔀 📮 🗑️]]
+             [format-contacts-summary
+              [[second] 🚜 ▶️
+               [[type] 🔍 [Person "Person"] 🔀 contains?] 🧲 ▶️ 📏
+               [1️⃣] 🎒 "### Imported Contacts\n\n| Source | Contacts |\n| --- | ---: |\n| Device Address Book | {} |" format]]
+             [send-diffs
+              [over [view_out] 🔍 🔀 [📮] 🪜 ▶️ 🗑️]]
+             [on-os
+              [over [prev] 🔍 🔀 diff-assoc
+               ⚓ [prev] 🔀 assign
+               🔀 send-diffs
+               👥 [prev] 🔍 format-contacts-summary emit-summary]]
+             [step-once
+              [👥 [os_in] 🔍 📤 •🗑️
+               [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [on-os] ↔️]]]
+            [👥 [display] 🔍 🔀
+             👥 [inputs] 🔍 first 🔀
+             [outputs] 🔍 first
+             🔳 association
+             [[display 4️⃣] [os_in 3️⃣] [view_out 2️⃣] [prev 1️⃣] [running ✅]] 🎒 association
+             👥 [display] 🔍
+             [[type Message]
+              [id "os_contacts_info"]
+              [replace_key "os_contacts_info"]
+              [replace ✅]
+              [notify 🔳]
+              [format "markdown"]
+              [content "**📇 Device Contacts Sync (Local Address Book)**\n\nContinuously imports your phone or computer's OS address book into your local Subverse graph (**local-only** — nothing leaves your device unless you explicitly share a contact card; for cryptographic Subverse peers, see **🤝 Trusted Peers**).\n\nYou don't need to write to or watch this weave; leave it running or hide it so other weaves, queries, and assistants can use your address book."]]
+             association 📮 🗑️
+             "### Imported Contacts\n\nWaiting for device address book sync…" emit-summary
+             [[[running] 🔍] 🛡️] [🗑️ step-once] ⏳ ▶️ 🗑️]
+            let ▶️]]]
+ [[id "calendar"]
+  [weave_id "battery_calendar"]
+  [title "Device Calendar Sync"]
+  [icon "📅"]
+  [default? 🔳]
+  [os-input "calendar"]
+  [view-output "view:os_calendar"]
+  [description "Continuously imports your phone or OS calendars and events into your local Subverse graph in the background (asks for Calendar permission on first run)."]
+  [program [[[non-empty-str
+              [[string?] 🛡️ ▶️ [🗑️ [📏 0 >] 🛡️ ▶️ [🗑️] [🗑️ ""] ↔️] [🗑️ ""] ↔️]]
+             [cal-label
+              [[name id] [non-empty-str [📏 0 >] 🛡️ ▶️ [🗑️ •🗑️] [🗑️ non-empty-str] ↔️] 🤹 •🗑️]]
+             [event-cal-id
+              [[part_of] 🔍 [list?] 🛡️ ▶️ [🗑️ second] [🗑️ [id] 🔍] ↔️ non-empty-str]]
+             [format-cal-summary
+              [[second] 🚜 ▶️
+               👥 [[type] 🔍 [CalendarEvent "CalendarEvent"] 🔀 contains?] 🧲 ▶️
+               👥 📏 ⚓
+               [event-cal-id] 🚜 ▶️ [frequencies] assemble
+               🔀 [[type] 🔍 [Calendar "Calendar"] 🔀 contains?] 🧲 ▶️
+               [👥 [id] 🔍 non-empty-str 🔀 cal-label pair] 🚜 ▶️ association
+               🔀
+               [•👥 🍫 ⚓ 👥 🎁 •🔀 🔍 non-empty-str
+                [📏 0 >] 🛡️ ▶️ [🗑️ •🗑️] [🗑️] ↔️
+                🔀 [2️⃣ 1️⃣] 🎒 "| {} | {} |" format] 🚜 ▶️ •🗑️
+               [empty?] 🛡️ ▶️
+               [🗑️ 🗑️ 🗑️ "### Imported Calendars\n\nNo calendar events found yet."]
+               ["\n" interpose "" 🔀 [🔗] 🪜 ▶️
+                🔀 [2️⃣ 1️⃣] 🎒 "### Imported Calendars\n\n| Calendar | Events |\n| --- | ---: |\n{}\n| **Total** | **{}** |" format]
+               ↔️]]
+             [emit-summary
+              [[[type Message]
+                [id "os_calendar_summary"]
+                [replace_key "os_calendar_summary"]
+                [replace ✅]
+                [notify 🔳]
+                [format "markdown"]
+                [content 1️⃣]] 🎒 association
+               over [display] 🔍 🔀 📮 🗑️]]
+             [send-diffs
+              [over [view_out] 🔍 🔀 [📮] 🪜 ▶️ 🗑️]]
+             [on-os
+              [over [prev] 🔍 🔀 diff-assoc
+               ⚓ [prev] 🔀 assign
+               🔀 send-diffs
+               👥 [prev] 🔍 format-cal-summary emit-summary]]
+             [step-once
+              [👥 [os_in] 🔍 📤 •🗑️
+               [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [on-os] ↔️]]]
+            [👥 [display] 🔍 🔀
+             👥 [inputs] 🔍 first 🔀
+             [outputs] 🔍 first
+             🔳 association
+             [[display 4️⃣] [os_in 3️⃣] [view_out 2️⃣] [prev 1️⃣] [running ✅]] 🎒 association
+             👥 [display] 🔍
+             [[type Message]
+              [id "os_calendar_info"]
+              [replace_key "os_calendar_info"]
+              [replace ✅]
+              [notify 🔳]
+              [format "markdown"]
+              [content "**📅 Device Calendar Sync (Local Schedule)**\n\nContinuously imports your phone or computer's OS calendars and events into your local Subverse graph (**local-only** — nothing leaves your device unless you explicitly share an event).\n\nYou don't need to write to or watch this weave; leave it running or hide it so other weaves, queries, and assistants can use your schedule."]]
+             association 📮 🗑️
+             "### Imported Calendars\n\nWaiting for device calendar sync…" emit-summary
+             [[[running] 🔍] 🛡️] [🗑️ step-once] ⏳ ▶️ 🗑️]
+            let ▶️]]]]

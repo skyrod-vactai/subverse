@@ -1,0 +1,40 @@
+;; Subverse Headless Backup Service
+;;
+;; 1. Hardcodes your admin root address with `[intro_policy "auto"]`, so any friend
+;;    you directly introduce to this Backup Service is automatically accepted into its
+;;    trusted contacts (with `IntroPolicy::Off`, preventing chain-introductions) and
+;;    opens a DM weave with your admin root automatically.
+;; 2. Watches new trusted DM `Message`s (`[after graph-frontier]` so restarts never
+;;    replay old messages; existing accepted backups auto-resume from `settings` and
+;;    automatically emit updated `BackupStatus` totals every 5s whenever new chunks arrive):
+;;    - On `BackupOffer`: accepts with `5%` free disk quota and replies with initial `BackupStatus`.
+
+1500 sleep
+
+[[type SubverseIdentity] [address "<YOUR_ADMIN_ROOT>"] [name "Admin"] [intro_policy "auto"]] association follow 🗑️
+
+[[role "public"]] stream
+[[type KcatsModule]
+ [id "module_backup_service_v1"]
+ [name "Backup Service"]
+ [code [[quota-policy [[spec [🔳 [association]]]
+                      [doc "Shows this Backup Service's storage policy (5% free disk, half-life decay eviction, blind encrypted chunks)."]
+                      [definition [[[type BackupQuotaPolicy] [quota_free_pct 5.0] [eviction "half-life-decay"] [blind_encrypted ✅]] association]]]]]]
+ [suggest [[stack] 🔍
+           [[[empty?] [🗑️ [[backup-offer 100] [quota-policy 85] [backup-health 75]]]]
+            [[first [schema_type] 🔍 "BackupOffer" =] [🗑️ [[send 115]]]]
+            [[first [schema_type] 🔍 "BackupStatus" =] [🗑️ [[backup-status->health 95]]]]
+            [[✅] [🗑️ 🔳]]]
+           decide]]]
+association 📮 🗑️
+
+"BACKUP_SERVICE_READY" print
+
+graph-frontier [[m? Message] [after 1️⃣]] 🎒 [[msg m?]] trusted graph-watch
+[📤]
+[[[msg content type] 🔍] [🔳] 🩹 ▶️] 🛡️
+[[BackupOffer "BackupOffer"] 🔀 contains?
+ [🗑️ [msg content] 🔍 [quota_free_pct] 5.0 assign backup-accept emit print]
+ [🗑️]
+ ↔️] 🔗
+⏳ ▶️ 🗑️

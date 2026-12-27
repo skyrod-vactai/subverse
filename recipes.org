@@ -1,0 +1,75 @@
+* Data, Prediction, and Value ("Value Refinery")
+Subverse applications can be viewed as a "value refinery" that turns raw immutable streams into higher-value derived products and decisions:
+
+#+begin_example
+Information -> Prediction -> Value
+#+end_example
+
+Raw observations are like flour: rarely useful in isolation, yet valuable because of the predictions and decisions they enable later when combined with the right context. Completely random data carries high entropy without predictive structure, while completely uniform data carries only a single trivial prediction; meaning emerges from structured patterns in context.
+
+** Theoretical Touchstones
++ *Peirce (Semiotics)*: A sign has three parts—the sign itself, its object, and its interpretant. Meaning lives in interpretation and context, not raw bits alone (a thermometer reading of 20°C is indexical rather than self-contained).
++ *Shannon (Information Theory)*: Quantifies uncertainty reduction, distinct from semantic utility.
++ *Bateson*: "Information is a difference that makes a difference" inside a system capable of acting on it.
++ *Floridi (Philosophy of Information)*: Information operates across levels of abstraction—as reality, about reality, and for reality (instructions/programs).
++ *Kent (Data and Reality)*: Real-world phenomena are messier than schemas; data models are pragmatic abstractions shaped by intended use.
+
+** Format vs. Semantic Differences
+When weaving together streams from independent sources, discrepancies fall into three tiers:
+1. *Pure format differences* (=first_name= + =last_name= vs. =full_name=, ISO date strings vs. Unix epochs): normalized at ingest or matched via shared query definitions and =DerivedRelation= macros.
+2. *Resolution differences* (hourly airport readings vs. daily urban min/max; mismatched timezone boundaries for "a day"): choosing mean, max, or aligned windows depends on the downstream prediction goal.
+3. *Fundamental semantic differences* (city proper vs. metro area, ground-level sensor vs. satellite surface temperature): resolved per use case at query or recipe time rather than by universal up-front schema consensus.
+
+Because it is easier for participants to agree on what questions they need answered than on one universal storage layout, standardization naturally converges around shared queries, =SchemaStream= modules, and composable transformations.
+
+* Recipes as Stream Data (Code/Data Duality)
+In Subverse, a "recipe" is a program or query that consumes one or more immutable input streams and produces a derived output stream.
+
+Because =kcats= is homoiconic and =graph_store= embeds schemas directly inside the property graph (=SchemaStream=, =NodeType=, =RelationType=, =DerivedRelation=, =NamedQuery=, =QueryFunction=), recipes are not separate second-class artifacts:
++ Recipes are stored, signed, encrypted, and distributed in append-only streams just like raw observations.
++ Recipes can reference other recipes, compose intermediate derived streams into hierarchical pipelines, or generate new queries/programs.
++ Value flows through the graph as streams are refined from raw measurements into intermediate predictions and actionable outputs.
+
+* Information Economics and Prediction Markets
+** Why Selling Raw Data or Standalone Predictions Breaks Down
+Without external IP enforcement, selling raw information or standalone predictions faces structural failures:
++ *Zero marginal copying cost*: Once disclosed, buyers can copy and redistribute data freely unless value relies strictly on real-time freshness or trusted provenance.
++ *Market for lemons & adversarial incentives*: If a predictor truly has superior signal, trading on it directly is more profitable than selling it to competitors.
++ *Hidden failure / survivorship bias*: Without verifiable pre-commitment, an actor can publish 1,000 predictions across identities, bury the 990 misses, and advertise a 10-for-10 track record.
+
+** Markets with Skin in the Game
+Financial and prediction markets force accountability because wrong predictions carry real monetary cost and objective settlement. A major bottleneck today is human cognitive and transaction overhead—if evaluating a niche outcome costs more effort than the expected return, the market never forms.
+
+Subverse aims to expand viable coordination and prediction markets by:
++ Automating stream collection, verification, and synthesis into lower-overhead tools.
++ Keeping transaction friction small (e.g. automated Lightning settlement).
++ Making intermediate streams and transformation recipes reusable across tasks.
+
+** Key Risks to Design Against
++ *Agent arms races*: Better-resourced automated agents extracting zero-sum rent from slower participants rather than expanding shared utility.
++ *Preference extraction gap*: Stated preferences diverge from revealed preferences; poorly specified metrics get gamed instead of optimizing genuine user wellbeing.
++ *Bounded authority*: Financial and physical actuation recipes must have explicit, auditable permission limits rather than unbounded autonomy.
+
+* Hierarchical Stream Recipes: Smart Home & Personal Hub Example
+** Device Onboarding and Scoping
+Consider a user installing a Subverse-capable weather station and smart thermostat:
+1. Scanning each device's QR code performs an out-of-band mutual introduction and lets the user mark the device as trusted in their local graph, subscribing to its stream ID.
+2. The user scopes each device to a location subgraph (home, floor, zone) so queries distinguish multiple residences or rooms cleanly.
+3. The weather station is unidirectional (publishes environmental observations); the thermostat is bidirectional (publishes HVAC state and appears as a direct contact in the messenger UI while consuming presence, weather, and preference streams).
+4. Inside the thermostat conversation, the user introduces the thermostat directly to the weather station so the thermostat can pull weather observations directly without relaying through the phone.
+
+** Single-Owner Decision Hierarchy (Avoiding Recipe Conflicts)
+Rather than running multiple competing recipes that fight over the same actuator ("if hot set 72°F" vs. "if away set 78°F" vs. "protect houseplants at 60% humidity"), each controlled output has *one* comprehensive priority recipe backed by reusable intermediate streams:
+
++ *Level 1 (Raw streams)*: Individual resident calendars, motion/door sensors, Wi-Fi/device presence, indoor temp/humidity, outdoor weather station, HVAC state, energy pricing feeds, plant care requirements, manual overrides.
++ *Level 2 (Intermediate derived streams)*: Current occupancy, short-term arrival/departure forecast, extended "no one home" stream (no motion all day + calendars show all residents away for days), comfort index, learned schedule preferences.
++ *Level 3 (Single decision recipe)*: Combines occupancy, environment, pricing, and priority rules (e.g. human comfort > energy savings > plants while occupied; switch priority to plant protection during extended absence) to emit a single unambiguous target temperature, target humidity, and HVAC mode stream.
+
+** Transparency, Confidence, and Correction Loops
+Sensor errors happen (leaving a phone in the car, omitting a location on a calendar event). To prevent opaque black-box behavior, decision recipes should expose:
++ *Multi-source evidence & confidence*: Weight multiple signals and fall back conservatively toward comfort when confidence is low.
++ *Explainability*: Every automated adjustment records *why* it fired (e.g. no motion for 4 hours, phone away, calendar meeting until 5pm).
++ *Conversational feedback*: Manual overrides prompt lightweight clarification ("I'm actually home" / "ignore phone location for 4 hours") that refines future weighting.
+
+** Local Home Intelligence Hub
+Because large LLM inference is heavy for battery-powered mobile devices, an always-on low-power home box can act as durable local stream storage, host local models + =graph_store=, coordinate devices offline over local links, and serve as the user's private edge agent—while Subverse itself focuses first on the authenticated, private, durable, uniform, and programmable communication nervous system underneath.
