@@ -269,9 +269,16 @@ impl SubverseNode {
             }
         }
 
-        // 2. Start this node's libp2p peer actor bound explicitly to `db_path`
-        let mdns_enabled = mdns_override
-            .unwrap_or_else(|| !cfg!(test) && std::env::var_os("SUBVERSE_NO_MDNS").is_none());
+        // 2. Start this node's libp2p peer actor bound explicitly to `db_path`.
+        // On Android, libp2p-mdns binds UDP sockets to every interface (including cellular rmnet*),
+        // leaking multicast packets over the mobile radio even while on Wi-Fi and spinning
+        // futures-timer/async-io in the background. Android discovers LAN/relay peers via
+        // persisted peer_book, relays, DHT, and QR dial hints instead.
+        let mdns_enabled = mdns_override.unwrap_or_else(|| {
+            !cfg!(test)
+                && !cfg!(target_os = "android")
+                && std::env::var_os("SUBVERSE_NO_MDNS").is_none()
+        });
         let mut peer_pairs: Vec<(assoc::KeyItem, Item)> = vec![
             (fit!("db"), db_path.clone().fit()),
             (fit!("mdns"), mdns_enabled.fit()),

@@ -770,7 +770,12 @@ pub(crate) fn should_hold_multicast_lock(
     pow: &PowerSnapshot,
     app_foreground: bool,
 ) -> bool {
-    should_hold_multicast_lock_for(net, pow, app_foreground, !cfg!(test))
+    should_hold_multicast_lock_for(
+        net,
+        pow,
+        app_foreground,
+        !cfg!(test) && !cfg!(target_os = "android"),
+    )
 }
 
 pub(crate) struct ComputedScopeData {

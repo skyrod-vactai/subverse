@@ -1124,6 +1124,7 @@ pub(crate) fn spawn_backup_manifest_watcher(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Consume the immediate first tick so startup doesn't double-fire right after boot reconcile
         ticker.tick().await;
+        let mut last_bg_reconcile = std::time::Instant::now();
         loop {
             let sync_network = tokio::select! {
                 res = rx.changed() => {
@@ -1139,6 +1140,19 @@ pub(crate) fn spawn_backup_manifest_watcher(
             let Some(node_live) = weak.upgrade() else {
                 return;
             };
+            if !sync_network && !cfg!(test) {
+                let pow = node_live.state_hub.latest_power();
+                let fg = node_live
+                    .app_foreground
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if !is_ac_power_snapshot(&pow)
+                    && !fg
+                    && last_bg_reconcile.elapsed() < std::time::Duration::from_secs(600)
+                {
+                    continue;
+                }
+                last_bg_reconcile = std::time::Instant::now();
+            }
             let latest_acc = {
                 let g = node_live.inner.lock().unwrap();
                 g.backup_acceptances
@@ -1178,11 +1192,26 @@ pub(crate) fn spawn_own_backup_manifest_refresher(node: &Arc<SubverseNode>) {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_bg_refresh: Option<std::time::Instant> = None;
         loop {
             ticker.tick().await;
             let Some(node_live) = weak.upgrade() else {
                 return;
             };
+            if !cfg!(test) {
+                let pow = node_live.state_hub.latest_power();
+                let fg = node_live
+                    .app_foreground
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if !is_ac_power_snapshot(&pow)
+                    && !fg
+                    && last_bg_refresh
+                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(600))
+                {
+                    continue;
+                }
+                last_bg_refresh = Some(std::time::Instant::now());
+            }
             let has_existing_manifest = {
                 let g = node_live.inner.lock().unwrap();
                 let ak = g
