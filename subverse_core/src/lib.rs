@@ -164,7 +164,7 @@ const SUBVERSE_REPL_MODULE_SRC: &str = include_str!("subverse_repl.kcats");
 const DEFAULT_CHAT_WEAVER_SRC: &str = include_str!("chat_weaver.kcats");
 const BATTERIES_SRC: &str = include_str!("batteries.kcats");
 pub(crate) const DEFAULT_TUTORIAL_PUBLISHER_ROOT: &str =
-    "moZZPse466PNNvWj8QJ65VZZj9kKcNCMH3otS-09zgs";
+    "llYOJtAZrD_3WLnTkKYhz4rhmBNKU6dXW5c0J0Wv5VM";
 
 #[derive(Clone)]
 struct BatteryTemplate {

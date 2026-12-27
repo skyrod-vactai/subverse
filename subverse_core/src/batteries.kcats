@@ -6,7 +6,7 @@
   [local-input? ✅]
   [wrap-input? ✅]
   [role-output "tutorial"]
-  [publisher-root "moZZPse466PNNvWj8QJ65VZZj9kKcNCMH3otS-09zgs"]
+  [publisher-root "llYOJtAZrD_3WLnTkKYhz4rhmBNKU6dXW5c0J0Wv5VM"]
   [stream-key "kcats:tutorial:v1"]
   [description "Interactive step-by-step kcats tutorial synced from the mesh with live REPL grading and cross-device progress."]
   [module [[name "Tutorial"]
