@@ -11,10 +11,10 @@
   [description "Interactive step-by-step kcats tutorial synced from the mesh with live REPL grading and cross-device progress."]
   [module [[name "Tutorial"]
            [code [[check-answer [[spec [[[item candidate]] 🔳]]
-                                 [doc "Submits top-of-stack candidate value or [quotation] to fill ___ in the active 🎓 Learn kcats challenge."]
+                                 [doc "Submits top-of-stack value or [program] to fill ___ in the active 🎓 Learn kcats challenge."]
                                  [definition [[[cmd "check"] [answer 1️⃣]] 🎒 association send]]]]
                   [starter [[spec [🔳 🔳]]
-                            [doc "Shows a starter code snippet for the current 🎓 Learn kcats challenge."]
+                            [doc "Shows a starter tip for the current 🎓 Learn kcats challenge."]
                             [definition [[[cmd "starter"]] association send]]]]
                   [hint [[spec [🔳 🔳]]
                          [doc "Shows a hint for the current 🎓 Learn kcats challenge."]
@@ -29,7 +29,7 @@
                                    [doc "Resets your tutorial progress across devices back to Topic 1."]
                                    [definition [[[cmd "reset"]] association send]]]]]]
            [suggest [[stack] 🔍
-                     [[[empty?] [🗑️ [[starter 105] [hint 95] [topics 85]]]]
+                     [[[empty?] [🗑️ [[hint 105] [topics 95]]]]
                       [[✅] [🗑️ [[check-answer 125] [hint 85]]]]]
                      decide]]]]
   [program [[[as-str [[string?] 🛡️ ▶️ [🗑️] [🗑️ ""] ↔️]]
@@ -55,16 +55,23 @@
              [emit-progress
               [[[type ProgressBar] [id "tutorial_progress"] [replace_key "tutorial_progress"]
                 [current 4️⃣] [total 3️⃣] [label 2️⃣] [detail 1️⃣]] 🎒 association over [display] 🔍 🔀 📮 🗑️]]
+             [active-course
+              [[[l? TutorialLesson [[course "kcats_core_v2"]]]] [l?] graph-query empty?
+               [🗑️ "kcats_core_v1"]
+               ["kcats_core_v2"]
+               ↔️]]
+             [query-progress
+              [active-course [[[p? TutorialProgress [[course 1️⃣]]]] [p?]] 🎒 🍫 graph-query [[p] 🔍] 🚜 ▶️]]
              [ts-next
-              [[[p? TutorialProgress [[course "kcats_core_v1"]]]] [p?] graph-query [[p] 🔍] 🚜 ▶️
+              [query-progress
                [[updated_at_ms] 🔍 0 or] 🚜 ▶️ [0] 🔀 🔗 [max] 🪗 ▶️
                1 + timestamps 📤 •🗑️ max]]
              [load-lessons
-              [[[l? TutorialLesson [[course "kcats_core_v1"]]]] [l?] graph-query [[l] 🔍] 🚜 ▶️
+              [active-course [[[l? TutorialLesson [[course 1️⃣]]]] [l?]] 🎒 🍫 graph-query [[l] 🔍] 🚜 ▶️
                [👥 [id] lookup-str 🔀 pair] 🚜 ▶️ association [second] 🚜 ▶️
                [[chapter order] [[1 or] both 1000 * +] 🤹 •🗑️] sort]]
              [load-completed
-              [[[p? TutorialProgress [[course "kcats_core_v1"]]]] [p?] graph-query [[p] 🔍] 🚜 ▶️
+              [query-progress
                👥 [[status] lookup-str "reset" =] 🧲 ▶️ [[updated_at_ms] 🔍 0 or] 🚜 ▶️ [0] 🔀 🔗 [max] 🪗 ▶️
                🔀 [[status] lookup-str "completed" =] 🧲 ▶️
                [[updated_at_ms] 🔍 0 or 🔀 >] 🧲 ▶️ •🗑️
@@ -107,19 +114,35 @@
              [has-splice?
               [flatten [✂️1️⃣] first contains?]]
              [item-has-blank?
-              [🎁 flatten [✂️1️⃣ 1️⃣] intersection empty? ☯️]]
+              [🎁 flatten [___ •___ ✂️1️⃣ 1️⃣] intersection empty? ☯️]]
              [normalize-for-splice
               [[list?] 🛡️ ▶️ [🗑️ [empty?] 🛡️ ▶️ [🗑️ 🎁] [] ↔️] [🎁] ↔️]]
+             [to-bp-tmpl
+              [[[[[[___] first =] [🗑️ 🗑️ [✂️1️⃣]]]
+                 [[[•___] first =] [🗑️ 🗑️ [1️⃣]]]
+                 [[✅] [🗑️ 🎁]]]
+                decide]
+               walk ▶️]]
              [fill-equation
-              [[has-splice?] 🛡️ ▶️ [🗑️ [normalize-for-splice] 🪄 🎒] [🎒] ↔️]]
+              [to-bp-tmpl [has-splice?] 🛡️ ▶️ [🗑️ [normalize-for-splice] 🪄 🎒] [🎒] ↔️]]
              [fmt-lhs
-              [[has-splice?] 🛡️ ▶️ [🗑️ [___] 🔀 🎒 emit] [[___] first 🔀 🎒 emit] ↔️]]
+              [[[[[[•___ ✂️1️⃣ 1️⃣] 🔀 contains?] [🗑️ 🗑️ [___]]]
+                 [[✅] [🗑️ 🎁]]]
+                decide]
+               walk ▶️ emit]]
              [fmt-stack
               [[empty?] 🛡️ ▶️ [🗑️ "∅"] [emit] ↔️]]
              [pad-right
               [over 📏 - 0 max [" " 🔗] 🔀 times ▶️]]
+             [fmt-eq-pair
+              [[lhs out]
+               [[] or [item-has-blank?] 🛡️ ▶️
+                [🗑️ fmt-lhs 🔀 [] or fmt-stack pair]
+                [•🗑️ emit "___" pair]
+                ↔️]
+               🤹]]
              [format-equations
-              [[[lhs out] [[] or fmt-lhs 🔀 [] or fmt-stack pair] 🤹] 🚜 ▶️
+              [[fmt-eq-pair] 🚜 ▶️
                👥 [first 📏] 🚜 ▶️ [0] 🔀 🔗 [max] 🪗 ▶️
                🔀 [🍫 [🔀 pad-right] 🪄 [2️⃣ 1️⃣] 🎒 "{}   ──▶   {}" format] 🚜 ▶️ •🗑️
                "\n" interpose "" 🔀 [🔗] 🪜 ▶️
@@ -129,49 +152,90 @@
                [🗑️ safe-read [second] 🛡️ ▶️ [🗑️ first [association] 🚜 ▶️] [🗑️ 🔳] ↔️]
                [🗑️ 🔳]
                ↔️]]
-             [lesson-equations-block
-              [parse-lesson-equations [empty?] 🛡️ ▶️
-               [🗑️ 🗑️ ""]
-               [format-equations "\n\n**Equations:**\n\n" 🔀 🔗]
+             [lesson-target-streak
+              [👥 [target_streak] 🔍 [integer?] 🛡️ ▶️
+               [🗑️ •🗑️ 1 max]
+               [🗑️ [generator_edn] lookup-str 📏 0 > [🗑️ 3] [1] ↔️]
                ↔️]]
-             [strip-list-blank
-              [[has-splice?] 🛡️ ▶️ [🗑️ [] 🔀 🎒] [[[1️⃣] first = ☯️] 🧲 ▶️] ↔️]]
+             [fallback-problem
+              [[[parse-lesson-equations]
+                [[challenge_prompt] lookup-str]
+                [[hint] lookup-str]]
+               [▶️] 🚜 ▶️ •🗑️ 🍫
+               [[equations 3️⃣] [prompt 2️⃣] [hint 1️⃣]] 🎒 association]]
+             [normalize-generated-problem
+              [association
+               [equations] [[] or [association] 🚜 ▶️] update
+               over [challenge_prompt] lookup-str
+               over [prompt] lookup-str [📏 0 >] 🛡️ ▶️ [🗑️ •🗑️] [🗑️] ↔️
+               [prompt] 🔀 assign
+               over [hint] lookup-str
+               over [hint] lookup-str [📏 0 >] 🛡️ ▶️ [🗑️ •🗑️] [🗑️] ↔️
+               [hint] 🔀 assign
+               •🗑️]]
+             [generate-problem
+              [over [generator_edn] lookup-str [📏 0 >] 🛡️ ▶️
+               [🗑️ safe-read [second] 🛡️ ▶️
+                [🗑️ first [🎁] 🪄 eval-quot [second] 🛡️ ▶️
+                 [🗑️ first [empty?] 🛡️ ▶️
+                  [🗑️ 🗑️ fallback-problem]
+                  [first normalize-generated-problem]
+                  ↔️]
+                 [🗑️ fallback-problem]
+                 ↔️]
+                [🗑️ 🗑️ fallback-problem]
+                ↔️]
+               [🗑️ 🗑️ fallback-problem]
+               ↔️]]
+             [strip-blanks
+              [[[[[[___ •___ ✂️1️⃣ 1️⃣] 🔀 contains?] [🗑️ 🗑️ 🔳]]
+                 [[✅] [🗑️ 🎁]]]
+                decide]
+               walk ▶️]]
              [flush-run
               [🍫 [empty?] 🛡️ ▶️ [🗑️ 🗑️] ["auto" pair 📮] ↔️ [] pair]]
              [step-seg
               [[item-has-blank?] 🛡️ ▶️
                [🗑️ [flush-run] 🪄
                 [list?] 🛡️ ▶️
-                [🗑️ strip-list-blank "program" pair [🍫 🗑️] 🪄 📮 [] pair]
+                [🗑️ strip-blanks "program" pair [🍫 🗑️] 🪄 📮 [] pair]
                 [🗑️]
                 ↔️]
                [[🍫] 🪄 📮 pair]
                ↔️]]
              [make-program-card
               [[[type Program] [code 2️⃣] [value 1️⃣]] 🎒 association]]
-             [seg->item
+             [container-worth-pushing?
+              [[type [list association] 🔀 contains?] 🛡️ [🗑️ 📏 2 >=] [🔳] ⚖️ ▶️]]
+             [seg->item-or-none
               [🍫 ["program" =] 🛡️ ▶️
                [🗑️ 🗑️ 👥 🎁 emit 🔀 make-program-card]
                [🗑️ [] over eval-quot
                 [second] 🛡️ ▶️
                 [🗑️ first [📏 1 =] 🛡️ ▶️
-                 [🗑️ first [emit] 🪄 make-program-card]
-                 [🗑️ 👥 emit 🔀 make-program-card]
+                 [🗑️ first [container-worth-pushing?] 🛡️ ▶️
+                  [🗑️ [emit] 🪄 make-program-card]
+                  [🗑️ 🗑️ 🔳]
+                  ↔️]
+                 [🗑️ 🗑️ 🔳]
                  ↔️]
-                [🗑️ 👥 emit 🔀 make-program-card]
+                [🗑️ 🗑️ 🔳]
                 ↔️]
                ↔️]]
              [extract-lhs-snippets
-              [[[] []] 🔀 [step-seg] 🪜 ▶️ flush-run first
-               [first flatten 📏 4 >=] 🧲 ▶️
-               [seg->item] 🚜 ▶️]]
-             [lesson-snippets
-              [parse-lesson-equations [empty?] 🛡️ ▶️
+              [[item-has-blank?] 🛡️ ▶️
+               [🗑️ [[] []] 🔀 [step-seg] 🪜 ▶️ flush-run first
+                [first flatten 📏 4 >=] 🧲 ▶️
+                [seg->item-or-none] 🚜 ▶️ [] 🧲 ▶️]
+               [🗑️ 🔳]
+               ↔️]]
+             [problem-snippets
+              [[equations] 🔍 [] or [empty?] 🛡️ ▶️
                [🗑️ 🗑️ 🔳]
                [first [lhs] 🔍 [] or extract-lhs-snippets]
                ↔️]]
-             [emit-lesson-snippets
-              [lesson-snippets [emit-snippet] 🪜 ▶️]]
+             [emit-problem-snippets
+              [problem-snippets [emit-snippet] 🪜 ▶️]]
              [join-comma
               [[as-str] 🚜 ▶️ [📏 0 >] 🧲 ▶️ [empty?] 🛡️ ▶️ [🗑️ 🗑️ ""] [", " interpose "" 🔀 [🔗] 🪜 ▶️] ↔️]]
              [lesson-header
@@ -181,15 +245,34 @@
                [📏 0 >] 🛡️ ▶️ [🗑️ [1️⃣] 🎒 "**Words:** `{}`\n\n" format] [🗑️ ""] ↔️]]
              [lesson-starter-line
               [[starter_edn] lookup-str [📏 0 >] 🛡️ ▶️ [🗑️ [1️⃣] 🎒 "\n\n**Starter:** `{}`" format] [🗑️ ""] ↔️]]
+             [lesson-challenge-heading
+              [[les] 🔍 lesson-target-streak [1 >] 🛡️ ▶️
+               [🗑️ [1️⃣] 🎒 "\n\n**Challenge (0/{} in a row):** " format]
+               [🗑️ "\n\n**Challenge:** "]
+               ↔️]]
+             [problem-equations-block
+              [[prob equations] 🔍 [] or [empty?] 🛡️ ▶️
+               [🗑️ 🗑️ ""]
+               [format-equations "\n\n" 🔀 🔗]
+               ↔️]]
+             [card-footer-line
+              [👥 [prob equations] 🔍 [] or empty?
+               [🗑️ 🗑️ "\n\nCompute or write your answer in the REPL below and run `check-answer` (or run `hint`)."]
+               [[les code_blank?] 🔍
+                [🗑️ "\n\nWrap the missing words for `___` in `[ ... ]` on the stack and run `check-answer` (or type directly in the weave bar / run `hint`)."]
+                ["\n\nPlace the missing value for `___` on top of your stack in the REPL below and run `check-answer` (or run `hint` for a clue)."]
+                ↔️]
+               ↔️]]
              [format-lesson-card
-              [[[lesson-header]
-                [lesson-words-line]
-                [[concept_markdown] lookup-str]
-                [lesson-equations-block]
-                [🗑️ "\n\n**Challenge:** "]
-                [[challenge_prompt] lookup-str]
-                [lesson-starter-line]
-                [🗑️ "\n\nUse the REPL as a scratch workspace, then submit what goes in `___` with `[ ... ] check-answer` (or type in the weave bar / run `hint`)."]]
+              [[[les 2️⃣] [prob 1️⃣]] 🎒 association
+               [[[les] 🔍 lesson-header]
+                [[les] 🔍 lesson-words-line]
+                [[les concept_markdown] lookup-str]
+                [lesson-challenge-heading]
+                [[prob prompt] lookup-str]
+                [problem-equations-block]
+                [[les] 🔍 lesson-starter-line]
+                [card-footer-line]]
                [▶️] 🚜 ▶️ •🗑️ "" 🔀 [🔗] 🪜 ▶️]]
              [format-topics-list
               [[over over [id] lookup-str contains? [🗑️ "✅"] ["⬜"] ↔️
@@ -200,16 +283,21 @@
                🚜 ▶️ •🗑️
                [empty?] 🛡️ ▶️ [🗑️ 🗑️ "No tutorial topics synced yet."] ["\n" interpose "" 🔀 [🔗] 🪜 ▶️ "### Topics\n\n" 🔀 🔗] ↔️]]
              [write-completion
-              [ts-next 👥 [1️⃣] 🎒 "prog_{}" format "completed"
-               [[type TutorialProgress] [id 2️⃣] [course "kcats_core_v1"] [lesson_id 4️⃣] [status 1️⃣] [updated_at_ms 3️⃣]] 🎒 association
+              [active-course ts-next 👥 [1️⃣] 🎒 "prog_{}" format "completed"
+               [[type TutorialProgress] [id 2️⃣] [course 4️⃣] [lesson_id 5️⃣] [status 1️⃣] [updated_at_ms 3️⃣]] 🎒 association
                over [progress_out] 🔍 🔀 📮 🗑️]]
              [write-reset
-              [ts-next 👥 [1️⃣] 🎒 "reset_{}" format "" "reset"
-               [[type TutorialProgress] [id 3️⃣] [course "kcats_core_v1"] [lesson_id 2️⃣] [status 1️⃣] [updated_at_ms 4️⃣]] 🎒 association
+              [active-course ts-next 👥 [1️⃣] 🎒 "reset_{}" format "" "reset"
+               [[type TutorialProgress] [id 3️⃣] [course 5️⃣] [lesson_id 2️⃣] [status 1️⃣] [updated_at_ms 4️⃣]] 🎒 association
                over [progress_out] 🔍 🔀 📮 🗑️]]
-             [check-equation
-              [[lhs out] [[] or 🔀 [] or pair] 🤹 •🗑️ 🍫
-               [fill-equation] 🪄
+             [check-rhs-eq
+              [[emit] 🪄 [🎁] •🪄 •🔀
+               [=] 🛡️ ▶️
+               [🗑️ 🗑️ fmt-stack [2️⃣ 1️⃣] 🎒 "✅  {}   ──▶   {}" format ✅ pair]
+               [[fmt-stack] both [3️⃣ 1️⃣ 2️⃣] 🎒 "❌  {}   ──▶   {}   (you answered {})" format 🔳 pair]
+               ↔️]]
+             [check-lhs-eq
+              [[fill-equation] 🪄
                over [] 🔀 eval-quot
                [second] 🛡️ ▶️
                [🗑️ first
@@ -219,14 +307,16 @@
                 ↔️]
                [first •🗑️ [emit] 🪄 [2️⃣ 1️⃣] 🎒 "❌  {}   ──▶   error: {}" format 🔳 pair]
                ↔️]]
-             [grade-equations
+             [check-equation
+              [[lhs out] [[] or 🔀 [] or pair] 🤹 •🗑️ 🍫
+               [over item-has-blank?] 🛡️ ▶️
+               [🗑️ check-lhs-eq]
+               [check-rhs-eq]
+               ↔️]]
+             [check-equations-traces
               [🔀 [check-equation] 🚜 ▶️ •🗑️
                👥 [second] 💯 ▶️
-               [🗑️ 🗑️ "✅ All equations satisfied!" ✅ pair]
-               [[first] 🚜 ▶️ "\n" interpose "" 🔀 [🔗] 🪜 ▶️
-                [1️⃣] 🎒 "❌ Not quite — here is how your answer ran:\n\n```kcats\n{}\n```\n\nRun `hint` if you want a clue." format
-                🔳 pair]
-               ↔️]]
+               [[first] 🚜 ▶️ "\n" interpose "" 🔀 [🔗] 🪜 ▶️] 🪄 pair]]
              [test-case
               [👥 [in] 🔍 [] or 🛟 eval-quot
                [second] 🛡️ ▶️
@@ -245,20 +335,74 @@
                •🔀
                [📏 0 >] 🛡️ ▶️ [🗑️ [2️⃣ 1️⃣] 🎒 "{}\n\n{}" format] [🗑️] ↔️
                🔀 [emit-msg] 🪄 write-completion]]
+             [ensure-ctx-prob
+              [👥 [st active_problem] 🔍 [🔳 =] 🛡️ ▶️
+               [🗑️ 🗑️ 👥 [act] 🔍 0 generate-problem [prob] 🔀 assign]
+               [[prob] 🔀 assign]
+               ↔️
+               👥 [act] 🔍 lesson-target-streak [target] 🔀 assign]]
+             [on-eq-fail
+              [👥 [prob] 🔍 [st active_problem] 🔀 assign
+               [st streak] 0 assign
+               [st first_try?] 🔳 assign
+               [target traces]
+               [[1 >] 🛡️
+                [🗑️ [1️⃣ 2️⃣] 🎒 "❌ Not quite (streak reset to **0/{}**) — here is how your answer ran:\n\n```kcats\n{}\n```\n\nFix this problem to deal a fresh one, or run `hint` for a clue." format]
+                [🗑️ [1️⃣] 🎒 "❌ Not quite — here is how your answer ran:\n\n```kcats\n{}\n```\n\nRun `hint` if you want a clue." format]
+                ⚖️ ▶️]
+               🤹
+               🔀 [st] 🔍 🔀 emit-msg]]
+             [format-next-round-streak
+              [[next_prob target new_streak]
+               [[[[prompt] lookup-str] [[equations] 🔍 [] or format-equations]] [▶️] 🚜 ▶️ •🗑️ 🍫
+                [over over 🔀 -] •🪄
+                [5️⃣ 4️⃣ 3️⃣ 5️⃣ 4️⃣ 2️⃣ 1️⃣] 🎒
+                "✅ Correct! (**{}/{}** in a row — {} more on the first try to advance)\n\n**Next Challenge ({}/{}):** {}\n\n{}" format]
+               🤹 •🗑️]]
+             [format-next-round-fixed
+              [[next_prob target]
+               [[[[prompt] lookup-str] [[equations] 🔍 [] or format-equations]] [▶️] 🚜 ▶️ •🗑️ 🍫
+                [3️⃣ 3️⃣ 3️⃣ 2️⃣ 1️⃣] 🎒
+                "✅ Fixed! Since that took more than one try, your streak stays at **0/{}** — solve {} fresh ones in a row on the first try:\n\n**Next Challenge (0/{}):** {}\n\n{}" format]
+               🤹 •🗑️]]
+             [format-next-round
+              [👥 [was_first] 🔍 [🗑️ format-next-round-streak] [format-next-round-fixed] ↔️]]
+             [on-eq-pass
+              [👥 [st first_try?] 🔍
+               [🗑️ [was_first] ✅ assign 👥 [st streak] 🔍 0 or 1 + [new_streak] 🔀 assign]
+               [[was_first] 🔳 assign [new_streak] 0 assign]
+               ↔️
+               [target new_streak] [>=] 🤹
+               [🗑️
+                [st streak] 0 assign [st first_try?] ✅ assign [st active_problem] 🔳 assign
+                [target act st]
+                [[1 >] 🛡️
+                 [🗑️ 👥 pair "✅ **{}/{} in a row!** Topic mastered." format]
+                 [🗑️ "✅ All equations satisfied!"]
+                 ⚖️ ▶️
+                 pass-lesson]
+                🤹 •🗑️]
+               [👥 [st variant_seq] 🔍 0 or 1 + [next_seq] 🔀 assign
+                [next_seq act] [generate-problem] 🤹 [next_prob] 🔀 assign
+                👥 format-next-round [next_msg] 🔀 assign
+                👥 [new_streak] 🔍 [st streak] 🔀 assign
+                [st first_try?] ✅ assign
+                👥 [next_seq] 🔍 [st variant_seq] 🔀 assign
+                👥 [next_prob] 🔍 [st active_problem] 🔀 assign
+                [next_msg st next_prob] [emit-msg 🔀 emit-problem-snippets] 🤹 •🗑️]
+               ↔️]]
+             [grade-equation-mode
+              [[[st 3️⃣] [act 2️⃣] [cand 1️⃣]] 🎒 association
+               ensure-ctx-prob
+               [cand prob] [[[equations] 🔍 [] or] 🪄 check-equations-traces] 🤹 🍫
+               [[traces] 🔀 assign] 🪄
+               [🗑️ on-eq-pass]
+               [on-eq-fail]
+               ↔️]]
              [grade-and-advance
               [over [mode] lookup-str
                [[["equation" =]
-                 [🗑️ 🗑️
-                  over [equations_edn] lookup-str safe-read
-                  [second] 🛡️ ▶️
-                  [🗑️ first [association] 🚜 ▶️
-                   over grade-equations
-                   [second] 🛡️ ▶️
-                   [🗑️ first •🗑️ pass-lesson]
-                   [first •🗑️ •🗑️ emit-msg]
-                   ↔️]
-                  [first •🗑️ •🗑️ [1️⃣] 🎒 "Internal lesson error reading equations: {}" format emit-msg]
-                  ↔️]]
+                 [🗑️ 🗑️ grade-equation-mode]]
                 [["quotation" =]
                  [🗑️ 🗑️
                   [list?] 🛡️ ▶️
@@ -306,14 +450,22 @@
                 "🎉 **Chapter 1 Complete!**\n\nAll synced topics are marked completed. Run `topics` to review or `reset-tutorial` to start over."
                 emit-msg [shown_id] "__all_done__" assign]
                ↔️]]
+             [init-active-lesson
+              [•🔀 [shown_id] 🔀 assign
+               [streak] 0 assign [first_try?] ✅ assign [variant_seq] 0 assign
+               over 0 generate-problem
+               [[act 3️⃣] [st 2️⃣] [prob 1️⃣]] 🎒 association
+               👥 [prob] 🔍 [st active_problem] 🔀 assign]]
              [emit-active-lesson
               [over [shown_id] lookup-str over [id] lookup-str [=] 🛡️ ▶️
                [🗑️ 🗑️ 🗑️ 🗑️]
                [🔀 ["__waiting__" =] 🛡️ ▶️
-                [🗑️ 🗑️ •🔀 [shown_id] 🔀 assign over format-lesson-card
-                 "tutorial_active_lesson" 🔀 emit-replace-msg 🔀 emit-lesson-snippets]
-                [🗑️ •🔀 [shown_id] 🔀 assign over format-lesson-card
-                 emit-msg 🔀 emit-lesson-snippets]
+                [🗑️ 🗑️ init-active-lesson
+                 [prob act st] [format-lesson-card "tutorial_active_lesson" 🔀 emit-replace-msg] 🤹
+                 [[prob] 🔍] 🪄 🔀 emit-problem-snippets]
+                [🗑️ init-active-lesson
+                 [prob act st] [format-lesson-card emit-msg] 🤹
+                 [[prob] 🔍] 🪄 🔀 emit-problem-snippets]
                 ↔️]
                ↔️]]
              [reconcile
@@ -331,20 +483,29 @@
              [do-hint
               [active-or-none [🔳 =] 🛡️ ▶️
                [🗑️ 🗑️ "No active topic right now. Run `topics` or wait for curriculum sync." emit-msg]
-               [[hint] lookup-str [📏 0 >] 🛡️ ▶️ [🗑️ [1️⃣] 🎒 "💡 **Hint:** {}" format] [🗑️ "💡 Break the step down into small parts and inspect the stack after each word."] ↔️ emit-msg]
+               [over [active_problem hint] lookup-str [📏 0 >] 🛡️ ▶️
+                [🗑️ •🗑️ [1️⃣] 🎒 "💡 **Hint:** {}" format emit-msg]
+                [🗑️ [hint] lookup-str [📏 0 >] 🛡️ ▶️
+                 [🗑️ [1️⃣] 🎒 "💡 **Hint:** {}" format]
+                 [🗑️ "💡 Break the step down into small parts and inspect the stack after each word."]
+                 ↔️ emit-msg]
+                ↔️]
                ↔️]]
              [do-starter
               [active-or-none [🔳 =] 🛡️ ▶️
                [🗑️ 🗑️ "No active topic right now." emit-msg]
-               [[starter_edn] lookup-str [📏 0 >] 🛡️ ▶️
-                [🗑️ 👥 [1️⃣] 🎒 "✏️ **Starter:** `{}`\n\nExperiment in the scratch REPL, then submit your blank with `check-answer`." format
-                 •🔀 emit-msg 🔀
-                 [👥 read [empty?] 🛡️ ▶️
-                  [🗑️ 🗑️ 🗑️]
-                  [[📏 1 =] 🛡️ [🗑️ first] when ▶️ make-program-card emit-snippet]
-                  ↔️]
-                 [🗑️ 🗑️] 🩹 ▶️]
-                [🗑️ "Experiment directly on the live REPL stack and submit with `check-answer`." emit-msg]
+               [👥 [starter_edn] lookup-str [📏 0 >] 🛡️ ▶️
+                [🗑️ over [code_blank?] 🔍
+                 [🗑️ •🗑️ 👥 [1️⃣] 🎒 "✏️ **Starter:** `{}`\n\nExperiment in the scratch REPL, then submit your blank with `check-answer`." format
+                  •🔀 emit-msg 🔀
+                  [👥 read [empty?] 🛡️ ▶️
+                   [🗑️ 🗑️ 🗑️]
+                   [[📏 1 =] 🛡️ [🗑️ first] when ▶️ make-program-card emit-snippet]
+                   ↔️]
+                  [🗑️ 🗑️] 🩹 ▶️]
+                 [•🗑️ [1️⃣] 🎒 "✏️ **Starter:** `{}`\n\nType values or words directly in the REPL below, then run `check-answer`." format emit-msg]
+                 ↔️]
+                [🗑️ 🗑️ "💡 Use the REPL below as your scratch workspace—type numbers and words directly on the stack, then submit your answer with `check-answer` (or run `hint` for a clue)." emit-msg]
                 ↔️]
                ↔️]]
              [do-topics
@@ -356,7 +517,8 @@
                ↔️]]
              [do-reset
               [write-reset "🔄 Tutorial progress reset. Starting back at Lesson 1.1!" emit-msg
-               [shown_id] "" assign reconcile]]
+               [shown_id] "" assign [streak] 0 assign [first_try?] ✅ assign [variant_seq] 0 assign [active_problem] 🔳 assign
+               reconcile]]
              [submit-candidate
               [active-or-none [🔳 =] 🛡️ ▶️
                [🗑️ 🗑️ 🗑️ "All synced topics are completed (or curriculum is still syncing). Run `topics` or `reset-tutorial`." emit-msg]
@@ -408,9 +570,9 @@
              👥 [inputs] 🔍 first 🔀
              👥 [outputs] 🔍 first 🔀
              [local-input] 🔍
-             [[p? TutorialProgress [[course "kcats_core_v1"]]]] [p?] graph-watch
+             [[p? TutorialProgress]] [p?] graph-watch
              [[display 5️⃣] [curriculum_watch 4️⃣] [progress_out 3️⃣] [local_in 2️⃣] [progress_watch 1️⃣]
-              [shown_id ""] [running ✅]] 🎒 association
+              [shown_id ""] [streak 0] [first_try? ✅] [variant_seq 0] [active_problem 🔳] [running ✅]] 🎒 association
              reconcile
              [[[running] 🔍] 🛡️] [🗑️ step-once] ⏳ ▶️ 🗑️]
             let ▶️]]]

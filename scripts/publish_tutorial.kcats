@@ -1,9 +1,12 @@
-;; Interactive kcats Tutorial Curriculum Publisher (Chapter 1)
+;; Interactive kcats Tutorial Curriculum Publisher (Chapter 1 — kcats_core_v2)
 ;;
 ;; Opens the publisher's deterministic public keyed stream `"kcats:tutorial:v1"`
-;; and publishes Chapter 1 ("Foundations of kcats", 8 lessons) as `TutorialLesson`
-;; records using coupled fill-in-the-blank equations (`[mode "equation"]`).
-;; Readers subscribe using `[publisher-root "<root>"]` +
+;; and publishes Chapter 1 ("Foundations of kcats", 11 progressive lessons) as
+;; `TutorialLesson` records under `[course "kcats_core_v2"]`.
+;;
+;; Each lesson provides `[generator_edn "..."]` (`( seed -- problem_assoc )`),
+;; generating fresh equations, prompts, and hints across a 3-in-a-row first-try
+;; `check-answer` streak. Readers subscribe using `[publisher-root "<root>"]` +
 ;; `[stream-key "kcats:tutorial:v1"]` via `derive_public_keyed_stream_cap`.
 
 [[key "kcats:tutorial:v1"]
@@ -13,124 +16,443 @@
 stream
 
 [[[type TutorialLesson]
-  [id "kcats_ch1_01_postfix"]
-  [course "kcats_core_v1"]
+  [id "kcats_v2_ch1_01_stack"]
+  [course "kcats_core_v2"]
   [chapter 1]
   [order 1]
-  [title "The Stack & Postfix Math"]
-  [words_introduced ["+" "*" "-"]]
-  [concept_markdown "In `kcats`, there are no parentheses or operator precedence rules—values push left-to-right onto **the stack**, and each operator pops its inputs from the top of the stack (`ToS`) and pushes its result.\n\nFor example, `(3 + 4) * 5` is written:\n\n```kcats\n3 4 + 5 *\n```\n\n1. `3` and `4` push onto the stack\n2. `+` pops both and pushes `7`\n3. `5` pushes on top, and `*` pops `7` and `5` to push `35`\n\nEach challenge shows one or more equations with a `___` blank and the resulting stack after `──▶`. Your single answer gets substituted into `___` across **every** equation."]
-  [challenge_prompt "Fill in the missing postfix step `___` that multiplies the sum on the stack so both equations hold (submit `[ ... ] check-answer` in the REPL, or type directly in the weave bar)."]
+  [title "Meet the Stack, Items, & Words"]
+  [words_introduced ["+" "*"]]
+  [code_blank? 🔳]
+  [target_streak 3]
+  [concept_markdown "Welcome to `kcats`! You don't need any prior programming experience—`kcats` is built from just a few everyday ideas:\n\n- **Item**: A single piece of information (also called a value), such as a number (`5`) or a piece of text (`\"Bob\"`).\n- **Stack**: Where `kcats` keeps all the items you're working with, instead of named variables. Picture a stack of plates: new items go on **top** (`ToS`, top of stack), and the top item is always the first one used.\n- **Word**: An action (like `+` or `*`) that takes items from the top of the stack and puts new items back.\n- **Program**: Items and words read from left to right.\n\nWatch how `1 2 + 5 *` runs step by step (`|` separates the stack on the left from the remaining program on the right):\n\n```kcats\n;; stack | remaining program\n         | 1 2 + 5 *\n       1 | 2 + 5 *\n     1 2 | + 5 *\n       3 | 5 *\n     3 5 | *\n      15 |\n```\n\nEach round below shows an equation with a `___` blank and the result after `──▶`. Solve **3 in a row on the first try** with `check-answer` to advance!"]
+  [challenge_prompt "Find the number that belongs in `___`, place it on top of your stack in the REPL below, and run `check-answer`."]
   [mode "equation"]
-  [equations_edn "[[[lhs [12 8 + ✂️1️⃣ 10 -]] [out [50]]] [[lhs [4 3 + ✂️1️⃣ 10 -]] [out [11]]]]"]
-  [starter_edn "[2 *]"]
-  [hint "In the first equation `12 8 +` pushes `20`, and `20 * 3 - 10` is `50`. In postfix order, multiplying by `3` is `3 *`—submit `[3 *] check-answer`."]
-  [explanation "Because every operation immediately transforms the stack, multi-step arithmetic flows left to right without nested parentheses."]]
+  [generator_edn "[[3 quot] 🛡️ ▶️ 🔀 3 mod
+   [[[0 =]
+     [🗑️ 🗑️ [[2 * 2 +] [3 +] [4 mod 2 +]] [▶️] 🚜 ▶️ •🗑️ 🍫
+      [over over +] 🪄 🔀 over *
+      [[[lhs [4️⃣ 3️⃣ + 2️⃣ *]] [out [1️⃣]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"Run the expression on the left (or trace the stack step by step) to find the final result `___`, then run `check-answer`.\"]
+       [hint \"Type the left-hand expression into the REPL so the final number sits on `ToS`, then run `check-answer`.\"]] 🎒 association]]
+    [[1 =]
+     [🗑️ 🗑️ [[3 * 4 +] [2 * 5 +]] [▶️] 🚜 ▶️ •🗑️ 🍫 over +
+      [[[lhs [2️⃣ •___ +]] [out [1️⃣]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"What number goes in `___` so `+` produces the sum on the right? Push that number onto the stack and run `check-answer`.\"]
+       [hint \"Subtract the first number from the sum on the right, push that missing number onto `ToS`, and run `check-answer`.\"]] 🎒 association]]
+    [[✅]
+     [🗑️ 🗑️ [[2 +] [2 * 3 +] [4 mod 3 +]] [▶️] 🚜 ▶️ •🗑️ 🍫
+      [over over +] 🪄 *
+      [[[lhs [3️⃣ 2️⃣ + •___ *]] [out [1️⃣]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"First the two numbers are added on the stack, then multiplied by `___`. Push the missing number for `___` and run `check-answer`.\"]
+       [hint \"Add the first two numbers to see what sits on the stack before `*`, then divide the right-hand result by that sum.\"]] 🎒 association]]]
+   decide]"]
+  [hint "Place the single missing number on top of your stack and run `check-answer`."]
+  [explanation "Because every word transforms the top of the stack immediately, multi-step calculations flow naturally from left to right without parentheses."]]
 
  [[type TutorialLesson]
-  [id "kcats_ch1_02_truth"]
-  [course "kcats_core_v1"]
+  [id "kcats_v2_ch1_02_order"]
+  [course "kcats_core_v2"]
   [chapter 1]
   [order 2]
-  [title "Truth, Nothing (🔳), & Negation (☯️)"]
-  [words_introduced ["✅" "🔳" "=" ">" "☯️" "list?"]]
-  [concept_markdown "`kcats` uses `✅` for true and `🔳` (*nothing* / empty list, so `🔳 list?` is `✅`) for false.\n\nCrucially, **only `🔳` and `\"\"` (empty string) are falsy**—every other value in `kcats`, **including `0`**, is truthy!\n\n- Comparisons like `5 5 =` push `✅`, while `5 6 =` pushes `🔳`.\n- `☯️` (*negate / boolean not*) flips truthiness: `0 ☯️` -> `🔳` (since `0` is truthy!), while `🔳 ☯️` -> `✅` and `\"\" ☯️` -> `✅`."]
-  [challenge_prompt "Fill in `___` with the single value in `kcats` that is **not** a list (`list?` returns `🔳`), yet is **falsy** (so negating it with `☯️` returns `✅`)."]
+  [title "Order on the Stack (- and /)"]
+  [words_introduced ["-" "/"]]
+  [code_blank? 🔳]
+  [target_streak 3]
+  [concept_markdown "With `+` and `*`, order doesn't change the result (`2 5 +` and `5 2 +` are both `7`). With subtraction (`-`) and division (`/`), **order matters**!\n\n`kcats` follows natural left-to-right push order:\n\n- `10 3 -` computes `10 - 3` -> `7` (the older item beneath `ToS` minus `ToS`).\n- `12 3 /` computes `12 / 3` -> `4` (the older item beneath `ToS` divided by `ToS`)."]
+  [challenge_prompt "Find the missing number `___`, push it onto your stack, and run `check-answer`."]
   [mode "equation"]
-  [equations_edn "[[[lhs [✂️1️⃣ list?]] [out [🔳]]] [[lhs [✂️1️⃣ ☯️]] [out [✅]]]]"]
-  [starter_edn "0"]
-  [hint "`0` is not a list, so `0 list?` is `🔳`, but `0` is truthy in `kcats` (`0 ☯️` -> `🔳`). What is the only *other* falsy value besides `🔳`? Submit `\"\" check-answer` (or `[\"\"] check-answer`)."]
-  [explanation "Only `🔳` (empty list) and `\"\"` (empty string) are falsy in `kcats`—treating `0` as truthy lets numeric functions return `0` as a valid result while reserving `🔳` for absence."]]
+  [generator_edn "[[3 quot] 🛡️ ▶️ 🔀 3 mod
+   [[[0 =]
+     [🗑️ 🗑️ [[2 * 5 +] [3 * 4 +]] [▶️] 🚜 ▶️ •🗑️ 🍫 over + 🔀
+      [[[lhs [2️⃣ •___ -]] [out [1️⃣]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"Fill in the number `___` subtracted from the first number. Push that number onto the stack and run `check-answer`.\"]
+       [hint \"`a b -` computes `a - b`. Find `b` such that `a - b` equals the right-hand result.\"]] 🎒 association]]
+    [[1 =]
+     [🗑️ 🗑️ [[4 mod 3 +] [2 * 4 +]] [▶️] 🚜 ▶️ •🗑️ 🍫
+      [[[lhs [•___ 2️⃣ /]] [out [1️⃣]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"Fill in the starting number `___` before dividing. Push that number onto the stack and run `check-answer`.\"]
+       [hint \"`a b /` computes `a / b`, so multiply the divisor by the right-hand result to find `___`.\"]] 🎒 association]]
+    [[✅]
+     [🗑️ 🗑️ [[3 +] [4 mod 2 +] [5 +]] [▶️] 🚜 ▶️ •🗑️ 🍫
+      👥 •🔀 * [over] 🪄 +
+      [[[lhs [1️⃣ 3️⃣ - •___ /]] [out [2️⃣]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"First `-` subtracts the second number from the first, then `/` divides that difference by `___`. Push `___` and run `check-answer`.\"]
+       [hint \"Run the subtraction in the REPL first to see the difference on `ToS`, then divide it by the target result.\"]] 🎒 association]]]
+   decide]"]
+  [hint "`a b -` computes `a - b`, and `a b /` computes `a / b`."]
+  [explanation "Keeping `-` and `/` in left-to-right push order (`10 3 -` = `7`) makes arithmetic read in the same order you write it on paper."]]
 
  [[type TutorialLesson]
-  [id "kcats_ch1_03_stack_motion"]
-  [course "kcats_core_v1"]
+  [id "kcats_v2_ch1_03_containers"]
+  [course "kcats_core_v2"]
   [chapter 1]
   [order 3]
-  [title "Stack Motion (👥, 🔀, 🗑️, •🗑️)"]
-  [words_introduced ["👥" "🔀" "🗑️" "•🗑️"]]
-  [concept_markdown "Stack words reshape values without naming local variables:\n\n- `👥` (*copy*): `( a -- a a )` duplicates `ToS`.\n- `🔀` (*swap*): `( a b -- b a )` swaps the top two items.\n- `🗑️` (*drop*): `( a -- )` discards `ToS`.\n- `•🗑️` (*dropdown*): `( a b -- b )` discards the 2nd item beneath `ToS`."]
-  [challenge_prompt "Fill in `___` so the first number is discarded beneath the second, and the second number is duplicated so `*` squares it."]
+  [title "Lists, Strings, & Emoji Words (🔗 & 📏)"]
+  [words_introduced ["🔗" "📏"]]
+  [code_blank? 🔳]
+  [target_streak 3]
+  [concept_markdown "Items can also hold other items inside them—these are called **containers**:\n\n- **List**: An ordered bundle of items written in square brackets, like `[10 20 30]`. Even with several items inside, a list goes onto the stack as **one single item**.\n- **String**: Text characters inside double quotes, like `\"hello\"`.\n\n`kcats` uses emoji pictographs as ordinary word names for common actions (in the editor, type an English alias like `join` or `count` and press `Tab` to insert the emoji!):\n\n- `🔗` (*join*): links two lists (`[1 2] [3 4] 🔗` -> `[1 2 3 4]`) or two strings (`\"sun\" \"shine\" 🔗` -> `\"sunshine\"`).\n- `📏` (*count*): tells you how many items are in a list or characters in a string (`[10 20 30] 📏` -> `3`, `\"cat\" 📏` -> `3`)."]
+  [challenge_prompt "Push the missing list, string, or count for `___` onto your stack and run `check-answer`."]
   [mode "equation"]
-  [equations_edn "[[[lhs [10 4 ✂️1️⃣ *]] [out [16]]] [[lhs [99 -5 ✂️1️⃣ *]] [out [25]]] [[lhs [1 0 ✂️1️⃣ *]] [out [0]]]]"]
-  [starter_edn "[•🗑️]"]
-  [hint "`•🗑️` drops the 1st number beneath the 2nd, and `👥` duplicates the remaining number for `*`: submit `[•🗑️ 👥] check-answer` (`[🔀 🗑️ 👥]` also works)."]
-  [explanation "Idiomatic `kcats` prefers targeted stack words like `•🗑️` (or `🪄`) instead of longer `🔀 🗑️` shuffles—and checking the entire resulting stack catches any leftover items underneath `ToS`."]]
+  [generator_edn "[[3 quot] 🛡️ ▶️ 🔀 3 mod
+   [[[0 =]
+     [🗑️ 🗑️ 2 * 1 + [[0 +] [1 +] [2 +] [3 +]] [▶️] 🚜 ▶️ •🗑️ 👥 2 cut •🗑️
+      [[[lhs [1️⃣ •___ 🔗]] [out [2️⃣]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"Push the two-number list `[ ... ]` that joins onto the first list to form the result on the right, then run `check-answer`.\"]
+       [hint \"Type the missing list in square brackets (for example `[3 4]`) and run `check-answer`.\"]] 🎒 association]]
+    [[1 =]
+     [🗑️ 🗑️ 5 mod [[\"star\" \"light\"] [\"sun\" \"flower\"] [\"fire\" \"fly\"] [\"moon\" \"beam\"] [\"rain\" \"drop\"]] 🔀 cut 🗑️ first 🍫 [👥] 🪄 🔗
+      [[[lhs [2️⃣ •___ 🔗]] [out [1️⃣]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"Push the missing string in double quotes that joins with the first string to make the word on the right, then run `check-answer`.\"]
+       [hint \"Put double quotes around the missing suffix (for example, `light` inside quotes) and run `check-answer`.\"]] 🎒 association]]
+    [[✅]
+     [🗑️ 🗑️ 3 mod 2 + 👥 4 +
+      [[[lhs [[10 20 30 40] •___ 🔗 📏]] [out [1️⃣]]]] 🎒 🔀
+      [1️⃣] 🎒 \"`[10 20 30 40]` already has 4 items, so push any list with {} items (such as `[1 2]` when 2 are needed) and run `check-answer`.\" format
+      [[equations 2️⃣]
+       [prompt \"Push any list for `___` so that joining it onto `[10 20 30 40]` produces the total `📏` count on the right, then run `check-answer`.\"]
+       [hint 1️⃣]] 🎒 association]]]
+   decide]"]
+  [hint "Lists use square brackets `[1 2]` and strings use double quotes `\"text\"`."]
+  [explanation "Because `🔗` and `📏` work the same way on lists and strings, you only have to learn one set of container words."]]
 
  [[type TutorialLesson]
-  [id "kcats_ch1_04_shield_dip"]
-  [course "kcats_core_v1"]
+  [id "kcats_v2_ch1_04_stack_motion"]
+  [course "kcats_core_v2"]
   [chapter 1]
   [order 4]
-  [title "Quotations, Shield (🛡️), & Dip (🪄)"]
-  [words_introduced ["▶️" "🛡️" "🪄"]]
-  [concept_markdown "Quotations `[ ... ]` are inert lists of code until evaluated with `▶️` (*execute*).\n\n- **`🛡️` (*shield*) builds a non-destructive program**: when `▶️`d (`[prog] 🛡️ ▶️`), it runs `[prog]` on a copy of the stack, restores all original inputs, and pushes **only `[prog]`'s `ToS` result**!\n- **`🪄` (*dip*) runs immediately** (`a b [prog] 🪄`): it hides `ToS` (`b`), evaluates `[prog]` beneath it, and restores `b` on top."]
-  [challenge_prompt "Fill in `___` using `[+]`, `🛡️`, and `▶️` so both numbers stay intact on the stack with their sum pushed on top."]
+  [title "Reshaping the Stack (👥, 🔀, 🗑️, •🗑️)"]
+  [words_introduced ["👥" "🔀" "🗑️" "•🗑️"]]
+  [code_blank? 🔳]
+  [target_streak 3]
+  [concept_markdown "Since `kcats` keeps values on the stack instead of in named variables, four small emoji words rearrange the top items:\n\n- `👥` (*copy*): duplicates the top item (`5 👥` -> `5 5`, so `5 👥 *` -> `25`).\n- `🔀` (*swap*): swaps the top two items (`3 10 🔀` -> `10 3`, so `3 10 🔀 -` -> `7`).\n- `🗑️` (*drop*): discards the top item (`8 99 🗑️` -> `8`).\n- `•🗑️` (*dropdown*): discards the **second** item right beneath `ToS` (`99 8 •🗑️` -> `8`)."]
+  [challenge_prompt "Trace how the stack words rearrange the numbers, push the single missing number `___`, and run `check-answer`."]
   [mode "equation"]
-  [equations_edn "[[[lhs [3 8 ✂️1️⃣]] [out [3 8 11]]] [[lhs [10 -4 ✂️1️⃣]] [out [10 -4 6]]] [[lhs [0 0 ✂️1️⃣]] [out [0 0 0]]]]"]
-  [starter_edn "[[+] 🛡️]"]
-  [hint "`[+] 🛡️` constructs the shielded addition program; follow it with `▶️` inside your answer: `[[+] 🛡️ ▶️] check-answer`."]
-  [explanation "`🛡️` constructs a program rather than executing immediately—forgetting `▶️` after `🛡️`, `🚜`, `🧲`, or `⚖️` leaves the built program list sitting on the stack."]]
+  [generator_edn "[[3 quot] 🛡️ ▶️ 🔀 3 mod
+   [[[0 =]
+     [🗑️ 🗑️ [[3 * 7 +] [2 * 3 +]] [▶️] 🚜 ▶️ •🗑️ 🍫 over +
+      [[[lhs [•___ 1️⃣ 🔀 -]] [out [2️⃣]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"Notice `🔀` swaps `___` and the second number before `-` subtracts! Push the number for `___` and run `check-answer`.\"]
+       [hint \"After `x b 🔀`, the stack is `b x`, so `-` computes `b - x`.\"]] 🎒 association]]
+    [[1 =]
+     [🗑️ 🗑️ [[11 * 50 +] [3 + 👥 *]] [▶️] 🚜 ▶️ •🗑️ 🍫
+      [[[lhs [2️⃣ •___ •🗑️ 👥 *]] [out [1️⃣]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"`•🗑️` drops the first number beneath `___`, and `👥 *` multiplies `___` by itself. Push the positive number for `___` and run `check-answer`.\"]
+       [hint \"The first number is discarded by `•🗑️`, so `___` just needs to be the square root of the right-hand side.\"]] 🎒 association]]
+    [[✅]
+     [🗑️ 🗑️ [[7 * 99 +] [4 * 6 + 2 *]] [▶️] 🚜 ▶️ •🗑️ 🍫
+      [[[lhs [•___ 2️⃣ 🗑️ 👥 +]] [out [1️⃣]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"`🗑️` discards the distraction number on top, then `👥 +` doubles `___`. Push `___` and run `check-answer`.\"]
+       [hint \"Since `🗑️` removes the second number and `👥 +` adds `___` to itself, `___` is half of the right-hand result.\"]] 🎒 association]]]
+   decide]"]
+  [hint "Trace the stack one word at a time from left to right."]
+  [explanation "Targeted stack words like `•🗑️`, `🔀`, and `👥` let values flow directly from one step to the next without temporary variable names."]]
 
  [[type TutorialLesson]
-  [id "kcats_ch1_05_map_filter"]
-  [course "kcats_core_v1"]
+  [id "kcats_v2_ch1_05_truth"]
+  [course "kcats_core_v2"]
   [chapter 1]
   [order 5]
-  [title "Lists, Map (🚜), & Filter (🧲)"]
-  [words_introduced ["📏" "🔗" "🚜" "🧲" "🪗"]]
-  [concept_markdown "Collection combinators build transformation programs that run when followed by `▶️`:\n\n- `[pred] 🧲 ▶️` (*magnet / filter*) keeps elements satisfying `[pred]` (`[1 2 3 4] [even?] 🧲 ▶️` -> `[2 4]`).\n- `[transform] 🚜 ▶️` (*tractor / map*) transforms each element (`[2 4] [👥 *] 🚜 ▶️` -> `[4 16]`).\n- `[op] 🪗 ▶️` (*accordion / reduce*) folds a non-empty list using its first element as initial accumulator.\n\n*(Tip: tap `+` on the snippet cards below to push equation values onto your scratch stack without typing them!)*"]
-  [challenge_prompt "Fill in the filter stage `___` before `[👥 *] 🚜 ▶️` so only `even?` numbers are kept and squared."]
+  [title "Empty Means False (✅, 🔳, =, >, ☯️)"]
+  [words_introduced ["✅" "🔳" "=" ">" "<" "☯️" "or"]]
+  [code_blank? 🔳]
+  [target_streak 3]
+  [concept_markdown "Most languages invent special `true` and `false` keywords. `kcats` uses one simple rule instead: **container emptiness**!\n\n- **Empty containers**—the empty list `🔳` (also written `[]`) and the empty string `\"\"`—act as **false** (*falsy*).\n- **Everything else**—including the checkmark word `✅`, non-empty strings/lists, and **even the number `0`**—acts as **true** (*truthy*)!\n\nKey logic words:\n- Comparisons (`=`, `>`, `<`) push `✅` when true or `🔳` when false (`5 5 =` -> `✅`, `5 6 =` -> `🔳`).\n- `☯️` (*negate*) flips truthiness (`0 ☯️` -> `🔳` because `0` is truthy; `\"\" ☯️` -> `✅`; `🔳 ☯️` -> `✅`).\n- `or` keeps the first truthy item (`🔳 42 or` -> `42`, whereas `0 42 or` -> `0`!)."]
+  [challenge_prompt "Find the single value for `___` that satisfies **all** equations shown at once, push it onto your stack, and run `check-answer`."]
   [mode "equation"]
-  [equations_edn "[[[lhs [[1 2 3 4 5 6] ✂️1️⃣ [👥 *] 🚜 ▶️]] [out [[4 16 36]]]] [[lhs [[1 3 5] ✂️1️⃣ [👥 *] 🚜 ▶️]] [out [🔳]]] [[lhs [[-2 0 4] ✂️1️⃣ [👥 *] 🚜 ▶️]] [out [[4 0 16]]]]]"]
-  [starter_edn "[[even?] 🧲]"]
-  [hint "`[even?] 🧲` builds the filter program; add `▶️` to run it before `[👥 *] 🚜 ▶️`: submit `[[even?] 🧲 ▶️] check-answer`."]
-  [explanation "Because both `🧲` and `🚜` shield outer stack items automatically, collection stages snap together cleanly from left to right."]]
+  [generator_edn "[[3 quot] 🛡️ ▶️ 🔀 3 mod
+   [[[0 =]
+     [🗑️ 🗑️ 13 * 42 +
+      [[[lhs [•___ 1 <]] [out [✅]]]
+       [[lhs [•___ 1️⃣ or]] [out [0]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"Find the single number `___` that satisfies both equations (`or` returns its first input whenever that input is truthy!).\"]
+       [hint \"In `kcats`, `0` is truthy! So `0 42 or` keeps `0`, and `0 1 <` is `✅`. Push `0` and run `check-answer`.\"]] 🎒 association]]
+    [[1 =]
+     [🗑️ 🗑️ 10 * 25 +
+      [[[lhs [•___ list?]] [out [🔳]]]
+       [[lhs [•___ ☯️]] [out [✅]]]
+       [[lhs [•___ 1️⃣ or]] [out [1️⃣]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"Find the single value in `kcats` that is **not** a list (`list?` is `🔳`), yet is **falsy** (`☯️` is `✅` and `or` skips past it).\"]
+       [hint \"`🔳` is the empty list (`🔳 list?` is `✅`), and `0` is truthy (`0 ☯️` is `🔳`). The only other empty container is the empty string (two double-quotes with nothing inside)!\"]] 🎒 association]]
+    [[✅]
+     [🗑️ 🗑️ 4 * 5 + [[0 +] [1 +] [3 +]] [▶️] 🚜 ▶️ •🗑️ 🍫
+      [[[lhs [•___ 3️⃣ >]] [out [✅]]]
+       [[lhs [•___ 1️⃣ <]] [out [✅]]]
+       [[lhs [•___ 2️⃣ = ☯️]] [out [✅]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"Find the whole number `___` between the bounds in the first two equations that also makes `= ☯️` evaluate to `✅`.\"]
+       [hint \"There are only two integers strictly between the lower and upper bounds, and the third equation rules one of them out (`= ☯️` means not equal)!\"]] 🎒 association]]]
+   decide]"]
+  [hint "Remember: only `🔳` (`[]`) and `\"\"` are falsy—every number, including `0`, is truthy."]
+  [explanation "Using emptiness for falsiness means `0` is treated like any other valid number while `🔳` cleanly signals 'no result'."]]
 
  [[type TutorialLesson]
-  [id "kcats_ch1_06_conditionals"]
-  [course "kcats_core_v1"]
+  [id "kcats_v2_ch1_06_execute"]
+  [course "kcats_core_v2"]
   [chapter 1]
   [order 6]
-  [title "Conditionals (⚖️) & Asymmetric Branching"]
-  [words_introduced ["⚖️" "↔️" "decide"]]
-  [concept_markdown "Branching in `kcats` (`↔️` immediately, or `[cond] [yes] [no] ⚖️ ▶️`) follows **one crucial rule**:\n\n- When `[cond]` returns a **truthy** value, **`↔️` KEEPS that truthy value on `ToS`** entering `[yes]` (so start `[yes]` with `🗑️` if `[cond]` only pushed a boolean flag like `✅`!).\n- When `[cond]` returns **falsy** (`🔳` or `\"\"`), **`↔️` DROPS it automatically** entering `[no]`."]
-  [challenge_prompt "Fill in the true-branch body `___` inside `[___]` so negative numbers have the `✅` flag dropped and are negated to their positive absolute value."]
+  [title "Paused Programs & Execute (▶️)"]
+  [words_introduced ["▶️"]]
+  [code_blank? ✅]
+  [target_streak 3]
+  [concept_markdown "Lists don't just hold numbers and strings—a list can hold **words** too, like `[3 *]` or `[10 +]`!\n\nInside `[ ... ]`, words stay **paused**: typing `[3 *]` in the REPL does *not* multiply anything yet; it places the list `[3 *]` on top of your stack as a single item.\n\nThe word `▶️` (*execute*) unpauses a list on top of the stack and runs the words inside it:\n\n```kcats\n7 [3 *] ▶️\n;; -> 21\n```\n\nFrom this lesson onward, whenever a `___` blank asks for **words**, wrap them in `[ ... ]` so they stay paused on your stack until `check-answer` plugs them into every equation!"]
+  [challenge_prompt "Push a `[ ... ]` program list for `___` that makes `▶️` satisfy both equations, then run `check-answer`."]
   [mode "equation"]
-  [equations_edn "[[[lhs [-7 [negative?] 🛡️ [✂️1️⃣] [] ⚖️ ▶️]] [out [7]]] [[lhs [12 [negative?] 🛡️ [✂️1️⃣] [] ⚖️ ▶️]] [out [12]]] [[lhs [0 [negative?] 🛡️ [✂️1️⃣] [] ⚖️ ▶️]] [out [0]]]]"]
-  [starter_edn "[-1 *]"]
-  [hint "When `n` is `-7`, `[negative?] 🛡️` leaves `-7 ✅` entering `[___]`. Drop `✅` first with `🗑️`, then multiply by `-1`: submit `[🗑️ -1 *] check-answer`."]
-  [explanation "Keeping truthy values on `ToS` lets predicate words like `verify` hand useful data directly to the true branch, while pure flag checks start `[yes]` with `🗑️`."]]
+  [generator_edn "[[3 quot] 🛡️ ▶️ 🔀 3 mod
+   [[[0 =]
+     [🗑️ 🗑️ 2 * 3 + 👥 [[4 *] [10 *]] [▶️] 🚜 ▶️ •🗑️ 🍫
+      [[[lhs [4 •___ ▶️]] [out [2️⃣]]]
+       [[lhs [10 •___ ▶️]] [out [1️⃣]]]] 🎒 🔀
+      [1️⃣] 🎒 \"Wrap the number and `*` inside square brackets: `[{} *] check-answer`.\" format
+      [[equations 2️⃣]
+       [prompt \"Push a paused `[ ... ]` program list for `___` that multiplies the input number so both `▶️` equations hold.\"]
+       [hint 1️⃣]] 🎒 association]]
+    [[1 =]
+     [🗑️ 🗑️ 3 * 4 + 👥 [[20 🔀 -] [15 🔀 -]] [▶️] 🚜 ▶️ •🗑️ 🍫
+      [[[lhs [20 •___ ▶️]] [out [2️⃣]]]
+       [[lhs [15 •___ ▶️]] [out [1️⃣]]]] 🎒 🔀
+      [1️⃣ 1️⃣ 1️⃣] 🎒 \"In postfix order, subtracting {} is `[{} -]`. Submit `[{} -] check-answer`.\" format
+      [[equations 2️⃣]
+       [prompt \"Push a paused `[ ... ]` program list for `___` that subtracts a constant from each starting number.\"]
+       [hint 1️⃣]] 🎒 association]]
+    [[✅]
+     [🗑️ 🗑️ 2 * 1 + 👥 [[3 2 * +] [5 2 * +]] [▶️] 🚜 ▶️ •🗑️ 🍫
+      [[[lhs [3 •___ ▶️]] [out [2️⃣]]]
+       [[lhs [5 •___ ▶️]] [out [1️⃣]]]] 🎒 🔀
+      [1️⃣ 1️⃣] 🎒 \"Double first (`2 *`), then add {}: `[2 * {} +] check-answer`.\" format
+      [[equations 2️⃣]
+       [prompt \"Push a 4-word `[ ... ]` program list for `___` that doubles the input (`2 *`) and then adds the offset.\"]
+       [hint 1️⃣]] 🎒 association]]]
+   decide]"]
+  [hint "Wrap your words in `[ ... ]` on the stack, then call `check-answer`."]
+  [explanation "Treating programs as ordinary `[ ... ]` lists lets `kcats` pass, transform, and combine code just like any other data."]]
 
  [[type TutorialLesson]
-  [id "kcats_ch1_07_associations"]
-  [course "kcats_core_v1"]
+  [id "kcats_v2_ch1_07_shield_dip"]
+  [course "kcats_core_v2"]
   [chapter 1]
   [order 7]
-  [title "Associations, Lookup (🔍), & Juggle (🤹)"]
-  [words_introduced ["association" "🔍" "assign" "🤹" "🎒"]]
-  [concept_markdown "Dictionaries in `kcats` are **associations** built from key-value pairs like `[[width 6] [height 7]] association`:\n\n- `[path] 🔍` looks up nested keys (`🔳` if absent).\n- `[path] val assign` returns an updated association.\n- `[k1 k2 ...] [prog] 🤹` (*juggle*) pushes `k1` on `ToS`, `k2` beneath it, and runs `[prog]` shielded beneath the association (`assoc [k1 k2] [prog] 🤹` leaves `( assoc result )`—append `•🗑️` when you only want `result`)."]
-  [challenge_prompt "Fill in `___` to extract `width` and `height`, multiply them with `🤹`, and drop the preserved association beneath the resulting area."]
+  [title "Keeping Inputs Intact: Shield (🛡️) & Dip (🪄)"]
+  [words_introduced ["🛡️" "🪄"]]
+  [code_blank? ✅]
+  [target_streak 3]
+  [concept_markdown "Normally, words like `+` consume their inputs (`3 8 +` -> `11`). Two emoji words let you compute without losing values you still need:\n\n- **`🛡️` (*shield*) builds a non-destructive program**: `[+] 🛡️` returns a new program list, so follow it with `▶️` (`[+] 🛡️ ▶️`). It runs `[+]` on a copy of the stack, restores your original inputs, and pushes **only `[+]`'s top result** (`3 8 [+] 🛡️ ▶️` -> `3 8 11`).\n- **`🪄` (*dip*) runs immediately** (no extra `▶️`): `a b [prog] 🪄` temporarily hides `ToS` (`b`), runs `[prog]` on the stack below, and puts `b` back on top (`5 99 [2 *] 🪄` -> `10 99`)."]
+  [challenge_prompt "Wrap the missing words for `___` inside `[ ... ]` and run `check-answer`."]
   [mode "equation"]
-  [equations_edn "[[[lhs [[[width 6] [height 7]] association ✂️1️⃣]] [out [42]]] [[lhs [[[width 10] [height 0]] association ✂️1️⃣]] [out [0]]] [[lhs [[[width 3] [height 9]] association ✂️1️⃣]] [out [27]]]]"]
-  [starter_edn "[[width height] [*] 🤹]"]
-  [hint "`[width height] [*] 🤹` leaves `( rect area )` on the stack; append `•🗑️` to drop `rect`: submit `[[width height] [*] 🤹 •🗑️] check-answer`."]
-  [explanation "`🤹` preserves the original association below its result so you can chain `assign` or additional lookups whenever you still need the record."]]
+  [generator_edn "[[3 quot] 🛡️ ▶️ 🔀 3 mod
+   [[[0 =]
+     [🗑️ 🗑️ [[2 * 3 +] [4 +]] [▶️] 🚜 ▶️ •🗑️ 🍫 over over +
+      [[[lhs [3️⃣ 2️⃣ ___]] [out [3️⃣ 2️⃣ 1️⃣]]]
+       [[lhs [10 -4 ___]] [out [10 -4 6]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"Fill in `___` using `[+]`, `🛡️`, and `▶️` so both inputs remain on the stack with their sum on top.\"]
+       [hint \"`[+] 🛡️` builds the shielded program, and `▶️` runs it: submit `[[+] 🛡️ ▶️] check-answer`.\"]] 🎒 association]]
+    [[1 =]
+     [🗑️ 🗑️ 2 * 2 + 👥 [[5 *] [7 *]] [▶️] 🚜 ▶️ •🗑️ 🍫
+      [[[lhs [5 99 ___]] [out [2️⃣ 99]]]
+       [[lhs [7 42 ___]] [out [1️⃣ 42]]]] 🎒 🔀
+      [1️⃣] 🎒 \"`🪄` runs immediately without `▶️`: submit `[[{} *] 🪄] check-answer`.\" format
+      [[equations 2️⃣]
+       [prompt \"Use `🪄` (*dip*) in `___` to multiply the deeper number while keeping `99` (or `42`) untouched on top.\"]
+       [hint 1️⃣]] 🎒 association]]
+    [[✅]
+     [🗑️ 🗑️ 3 * 12 + 👥 5 -
+      [[[lhs [2️⃣ 5 ___]] [out [2️⃣ 5 1️⃣]]]
+       [[lhs [3 9 ___]] [out [3 9 -6]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"Fill in `___` using `[-]`, `🛡️`, and `▶️` so both numbers stay intact on the stack with their difference pushed on top.\"]
+       [hint \"Submit `[[-] 🛡️ ▶️] check-answer`.\"]] 🎒 association]]]
+   decide]"]
+  [hint "Remember: `🛡️` builds a program (needs `▶️`), whereas `🪄` executes immediately (no `▶️`)."]
+  [explanation "Knowing which combinators construct programs (`🛡️`, `🚜`, `🧲`, `⚖️` -> follow with `▶️`) versus run immediately (`🪄`, `↔️`, `🤹`) makes `kcats` click."]]
 
  [[type TutorialLesson]
-  [id "kcats_ch1_08_generators"]
-  [course "kcats_core_v1"]
+  [id "kcats_v2_ch1_08_map_filter"]
+  [course "kcats_core_v2"]
   [chapter 1]
   [order 8]
-  [title "Lazy Generators (reap & assemble)"]
-  [words_introduced ["integers" "generator" "dropper" "keep" "each" "taker" "collect" "reap" "assemble"]]
-  [concept_markdown "Infinite sequences work lazily through **generators** evaluated inside `reap` (or `assemble` for finite inputs):\n\n```kcats\n[integers generator 1 dropper [👥 *] each 5 taker collect] reap\n;; -> [1 4 9 16 25]\n```\n\n`keep` filters lazily, `each` maps lazily, `taker` bounds how many items to pull, and `collect` gathers the results into a list."]
-  [challenge_prompt "Fill in the lazy generator pipeline stages `___` inside `[ ... ] reap` to keep only `odd?` numbers and square each one (`[👥 *] each`)."]
+  [title "Transforming & Filtering Lists (🚜 & 🧲)"]
+  [words_introduced ["🚜" "🧲" "even?" "odd?"]]
+  [code_blank? ✅]
+  [target_streak 3]
+  [concept_markdown "Two list combinators build list-processing programs (follow each with `▶️` to run it):\n\n- **`[prog] 🚜 ▶️` (*tractor / map*)**: runs `[prog]` down every row of a list, returning a new list of results (`[1 2 3] [10 *] 🚜 ▶️` -> `[10 20 30]`).\n- **`[test] 🧲 ▶️` (*magnet / filter*)**: pulls out only the items where `[test]` is truthy (`[1 2 3 4] [even?] 🧲 ▶️` -> `[2 4]`).\n\n*(Tip: tap `+` on the list card below to push the sample list straight onto your scratch stack!)*"]
+  [challenge_prompt "Wrap the list pipeline stage for `___` in `[ ... ]` and run `check-answer`."]
   [mode "equation"]
-  [equations_edn "[[[lhs [[integers generator 1 dropper ✂️1️⃣ 5 taker collect] reap]] [out [[1 9 25 49 81]]]] [[lhs [[integers generator 3 dropper ✂️1️⃣ 3 taker collect] reap]] [out [[9 25 49]]]]]"]
-  [starter_edn "[[odd?] keep]"]
-  [hint "Chain `[odd?] keep` followed by `[👥 *] each`: submit `[[odd?] keep [👥 *] each] check-answer`."]
-  [explanation "Generators stream items on demand without materializing infinite lists, and coupled `dropper`/`taker` windows ensure your pipeline works lazily on any slice."]]]
+  [generator_edn "[[3 quot] 🛡️ ▶️ 🔀 3 mod
+   [[[0 =]
+     [🗑️ 🗑️ 2 * 3 + 👥
+      [[1 2 3 4 5] [1️⃣ *] 🚜 ▶️] 🎒 ▶️ 🔀 👥
+      [[10 0 -2] [1️⃣ *] 🚜 ▶️] 🎒 ▶️ •🔀
+      [[[lhs [[1 2 3 4 5] ___]] [out [2️⃣]]]
+       [[lhs [[10 0 -2] ___]] [out [1️⃣]]]] 🎒 🔀
+      [1️⃣] 🎒 \"Build the map program with `🚜` and run it with `▶️`: `[[{} *] 🚜 ▶️] check-answer`.\" format
+      [[equations 2️⃣]
+       [prompt \"Fill in `___` using `🚜 ▶️` to multiply every number in the list by the same factor.\"]
+       [hint 1️⃣]] 🎒 association]]
+    [[1 =]
+     [🗑️ 🗑️ 2 * 4 + 👥
+      [[2 5 3 8 6 11] [1️⃣ >] 🧲 ▶️] 🎒 ▶️
+      [[[lhs [[2 5 3 8 6 11] ___]] [out [1️⃣]]]
+       [[lhs [[1 2 4] ___]] [out [🔳]]]] 🎒 🔀
+      [1️⃣ 1️⃣] 🎒 \"Keep numbers greater than {}: `[[{} >] 🧲 ▶️] check-answer`.\" format
+      [[equations 2️⃣]
+       [prompt \"Fill in `___` using `🧲 ▶️` to keep only numbers strictly greater than the threshold.\"]
+       [hint 1️⃣]] 🎒 association]]
+    [[✅]
+     [🗑️ 🗑️ 2 mod zero?
+      [🗑️
+       [[[lhs [[1 2 3 4 5 6] ___ [👥 *] 🚜 ▶️]] [out [[4 16 36]]]]
+        [[lhs [[1 3 5] ___ [👥 *] 🚜 ▶️]] [out [🔳]]]]
+       [[equations 1️⃣]
+        [prompt \"Fill in the filter stage `___` before `[👥 *] 🚜 ▶️` so only `even?` numbers are kept and squared.\"]
+        [hint \"Submit `[[even?] 🧲 ▶️] check-answer`.\"]] 🎒 association]
+      [[[[lhs [[1 2 3 4 5 6] ___ [👥 *] 🚜 ▶️]] [out [[1 9 25]]]]
+        [[lhs [[2 4 6] ___ [👥 *] 🚜 ▶️]] [out [🔳]]]]
+       [[equations 1️⃣]
+        [prompt \"Fill in the filter stage `___` before `[👥 *] 🚜 ▶️` so only `odd?` numbers are kept and squared.\"]
+        [hint \"Submit `[[odd?] 🧲 ▶️] check-answer`.\"]] 🎒 association]
+      ↔️]]]
+   decide]"]
+  [hint "Both `🚜` and `🧲` construct programs—remember `▶️` after `🚜` or `🧲`!"]
+  [explanation "Because `🧲` and `🚜` automatically shield outer stack items, collection stages snap together cleanly from left to right."]]
+
+ [[type TutorialLesson]
+  [id "kcats_v2_ch1_09_conditionals"]
+  [course "kcats_core_v2"]
+  [chapter 1]
+  [order 9]
+  [title "Branching & Decisions (↔️ & ⚖️)"]
+  [words_introduced ["↔️" "⚖️" "negative?"]]
+  [code_blank? ✅]
+  [target_streak 3]
+  [concept_markdown "To make decisions, `[cond] [yes] [no] ⚖️ ▶️` (built on immediate `↔️`) runs `[cond]` and picks a branch—with **one important rule**:\n\n- When `[cond]` returns **falsy** (`🔳` or `\"\"`), `kcats` **drops it automatically** and runs `[no]`.\n- When `[cond]` returns **truthy**, `kcats` **keeps that truthy value on `ToS`** entering `[yes]`—so when `[cond]` pushed a `✅` flag (like `[negative?] 🛡️`), start `[yes]` with `🗑️` to drop `✅`!"]
+  [challenge_prompt "Fill in the true-branch words `___` inside `[___]` by wrapping them in `[ ... ]` and running `check-answer`."]
+  [mode "equation"]
+  [generator_edn "[[3 quot] 🛡️ ▶️ 🔀 3 mod
+   [[[0 =]
+     [🗑️ 🗑️ 3 * 7 + 👥 -1 * 🔀
+      [[[lhs [2️⃣ [negative?] 🛡️ [___] [] ⚖️ ▶️]] [out [1️⃣]]]
+       [[lhs [12 [negative?] 🛡️ [___] [] ⚖️ ▶️]] [out [12]]]
+       [[lhs [0 [negative?] 🛡️ [___] [] ⚖️ ▶️]] [out [0]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"Fill in the true-branch body `___` inside `[___]` so negative numbers drop the `✅` flag and become positive.\"]
+       [hint \"Entering `[___]`, the stack is `-n ✅`. Drop `✅` with `🗑️`, then multiply by `-1`: `[🗑️ -1 *] check-answer`.\"]] 🎒 association]]
+    [[1 =]
+     [🗑️ 🗑️ 5 * 10 + 👥 4 +
+      [[[lhs [4 [even?] 🛡️ [___] [] ⚖️ ▶️]] [out [1️⃣]]]
+       [[lhs [7 [even?] 🛡️ [___] [] ⚖️ ▶️]] [out [7]]]] 🎒 🔀
+      [1️⃣ 1️⃣] 🎒 \"Drop `✅` with `🗑️`, then add {}: `[🗑️ {} +] check-answer`.\" format
+      [[equations 2️⃣]
+       [prompt \"Fill in `___` inside `[___]` so `even?` numbers receive the bonus while odd numbers stay unchanged.\"]
+       [hint 1️⃣]] 🎒 association]]
+    [[✅]
+     [🗑️ 🗑️ 2 * 3 + 👥 5 *
+      [[[lhs [5 [odd?] 🛡️ [___] [] ⚖️ ▶️]] [out [1️⃣]]]
+       [[lhs [8 [odd?] 🛡️ [___] [] ⚖️ ▶️]] [out [8]]]] 🎒 🔀
+      [1️⃣ 1️⃣] 🎒 \"Drop `✅` with `🗑️`, then multiply by {}: `[🗑️ {} *] check-answer`.\" format
+      [[equations 2️⃣]
+       [prompt \"Fill in `___` inside `[___]` so `odd?` numbers get multiplied while even numbers stay unchanged.\"]
+       [hint 1️⃣]] 🎒 association]]]
+   decide]"]
+  [hint "When `[cond]` is truthy, `✅` stays on `ToS` entering `[___]`—start your `[ ... ]` answer with `🗑️`!"]
+  [explanation "Preserving truthy values on `ToS` lets words that return useful data on success hand that data straight into `[yes]` without re-computing it."]]
+
+ [[type TutorialLesson]
+  [id "kcats_v2_ch1_10_associations"]
+  [course "kcats_core_v2"]
+  [chapter 1]
+  [order 10]
+  [title "Key-Value Associations (🔍, assign, 🤹)"]
+  [words_introduced ["association" "🔍" "assign" "🤹"]]
+  [code_blank? ✅]
+  [target_streak 3]
+  [concept_markdown "An **association** stores named fields as `[key value]` pairs, like `[[name \"Alice\"] [age 24]]`:\n\n- **`[key] 🔍` (*lookup*)**: fetches a field's value (`🔳` if missing), automatically promoting a pair-list into an association!\n- **`[key] val assign`**: replaces an existing field's value (or adds it if new).\n- **`[k1 k2] [prog] 🤹` (*juggle*)**: extracts keys onto a shielded stack (`k1` on `ToS`, `k2` below) and runs `[prog]`, leaving `( assoc result )`—append `•🗑️` when you only want `result`.\n\n*(Tip: tap `+` on the record card below to drop it onto your scratch stack!)*"]
+  [challenge_prompt "Wrap the association words for `___` in `[ ... ]` and run `check-answer`."]
+  [mode "equation"]
+  [generator_edn "[[3 quot] 🛡️ ▶️ 🔀 3 mod
+   [[[0 =]
+     [🗑️ 🗑️ [[10 * 42 +] [10 * 95 +]] [▶️] 🚜 ▶️ •🗑️ 🍫
+      [[[lhs [[[name \"Ada\"] [score 2️⃣]] association ___]] [out [2️⃣]]]
+       [[lhs [[[name \"Bob\"] [score 1️⃣]] association ___]] [out [1️⃣]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"Fill in `___` using `🔍` to look up the `score` field from each association.\"]
+       [hint \"`🔍` runs immediately without `▶️`: submit `[[score] 🔍] check-answer`.\"]] 🎒 association]]
+    [[1 =]
+     [🗑️ 🗑️ 5 * 25 + 👥
+      [[[lhs [[[item \"book\"] [price 10]] association ___ [price] 🔍]] [out [1️⃣]]]
+       [[lhs [[[item \"pen\"] [price 3]] association ___ [item] 🔍]] [out [\"pen\"]]]] 🎒 🔀
+      [1️⃣] 🎒 \"Update `[price]` with `assign`: `[[price] {} assign] check-answer`.\" format
+      [[equations 2️⃣]
+       [prompt \"Fill in `___` using `assign` to set each record's `price` to the new value while keeping `item` intact.\"]
+       [hint 1️⃣]] 🎒 association]]
+    [[✅]
+     [🗑️ 🗑️ 2 * 6 + 👥 7 *
+      [[[lhs [[[width 2️⃣] [height 7]] association ___]] [out [1️⃣]]]
+       [[lhs [[[width 3] [height 9]] association ___]] [out [27]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"Fill in `___` using `[width height]`, `[*]`, `🤹`, and `•🗑️` to return each rectangle's area.\"]
+       [hint \"`[width height] [*] 🤹` leaves `( rect area )`; add `•🗑️` to drop `rect`: `[[width height] [*] 🤹 •🗑️] check-answer`.\"]] 🎒 association]]]
+   decide]"]
+  [hint "`🔍`, `assign`, and `🤹` all execute immediately (no `▶️` needed)."]
+  [explanation "Associations are the backbone of structured records in `kcats` and Subverse streams."]]
+
+ [[type TutorialLesson]
+  [id "kcats_v2_ch1_11_generators"]
+  [course "kcats_core_v2"]
+  [chapter 1]
+  [order 11]
+  [title "Lazy Infinite Sequences (reap & assemble)"]
+  [words_introduced ["integers" "generator" "dropper" "keep" "each" "taker" "collect" "reap"]]
+  [code_blank? ✅]
+  [target_streak 3]
+  [concept_markdown "Infinite sequences work one item at a time through **generators** evaluated inside `[ ... ] reap`:\n\n```kcats\n[integers generator 1 dropper [👥 *] each 4 taker collect] reap\n;; -> [1 4 9 16]\n```\n\n- `N dropper` skips the first `N` items\n- `[test] keep` filters lazily\n- `[prog] each` transforms lazily\n- `N taker` stops after `N` items, and `collect` gathers them into a list."]
+  [challenge_prompt "Wrap the lazy generator stages for `___` in `[ ... ]` and run `check-answer`."]
+  [mode "equation"]
+  [generator_edn "[[3 quot] 🛡️ ▶️ 🔀 3 mod
+   [[[0 =]
+     [🗑️ 🗑️ 2 * 3 + 👥
+      [[integers generator 1 dropper [even?] keep [1️⃣ *] each 4 taker collect] reap] 🎒 ▶️ 🔀 👥
+      [[integers generator 3 dropper [even?] keep [1️⃣ *] each 3 taker collect] reap] 🎒 ▶️ •🔀
+      [[[lhs [[integers generator 1 dropper ___ 4 taker collect] reap]] [out [2️⃣]]]
+       [[lhs [[integers generator 3 dropper ___ 3 taker collect] reap]] [out [1️⃣]]]] 🎒 🔀
+      [1️⃣] 🎒 \"Filter with `keep`, then transform with `each`: `[[even?] keep [{} *] each] check-answer`.\" format
+      [[equations 2️⃣]
+       [prompt \"Fill in `___` inside `[ ... ] reap` to lazily keep `even?` integers and multiply each by the factor.\"]
+       [hint 1️⃣]] 🎒 association]]
+    [[1 =]
+     [🗑️ 🗑️ 5 * 10 + 👥
+      [[integers generator 1 dropper [odd?] keep [1️⃣ +] each 4 taker collect] reap] 🎒 ▶️ 🔀 👥
+      [[integers generator 3 dropper [odd?] keep [1️⃣ +] each 3 taker collect] reap] 🎒 ▶️ •🔀
+      [[[lhs [[integers generator 1 dropper ___ 4 taker collect] reap]] [out [2️⃣]]]
+       [[lhs [[integers generator 3 dropper ___ 3 taker collect] reap]] [out [1️⃣]]]] 🎒 🔀
+      [1️⃣ 1️⃣] 🎒 \"Chain `[odd?] keep` and `[{} +] each`: `[[odd?] keep [{} +] each] check-answer`.\" format
+      [[equations 2️⃣]
+       [prompt \"Fill in `___` inside `[ ... ] reap` to lazily keep `odd?` integers and add the offset to each.\"]
+       [hint 1️⃣]] 🎒 association]]
+    [[✅]
+     [🗑️ 🗑️ 2 * 1 + 👥
+      [[integers generator 1️⃣ dropper [odd?] keep [👥 *] each 4 taker collect] reap] 🎒 ▶️
+      [[[lhs [[integers generator 2️⃣ dropper ___ 4 taker collect] reap]] [out [1️⃣]]]
+       [[lhs [[integers generator 3 dropper ___ 3 taker collect] reap]] [out [[9 25 49]]]]] 🎒
+      [[equations 1️⃣]
+       [prompt \"Fill in `___` inside `[ ... ] reap` to lazily keep `odd?` integers and square each one (`[👥 *] each`).\"]
+       [hint \"Submit `[[odd?] keep [👥 *] each] check-answer`.\"]] 🎒 association]]]
+   decide]"]
+  [hint "Generator transformers (`keep`, `each`, `taker`, `dropper`) modify the generator in place without `▶️`."]
+  [explanation "Generators pull values on demand without allocating infinite lists, and `reap` cleans up generator state automatically when finished."]]]
 
 [association 📮] 🪜 ▶️
 stream-info

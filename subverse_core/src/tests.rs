@@ -10716,8 +10716,10 @@ END:VCARD\r\n";
         let mut synced_1_1 = false;
         for _ in 0..80 {
             let texts = item_texts(&laptop);
-            let has_lesson = texts.iter().any(|t| t.contains("Lesson 1.1:"));
-            let has_prog = texts.iter().any(|t| t.contains("0/8 topics completed"));
+            let has_lesson = texts
+                .iter()
+                .any(|t| t.contains("Lesson 1.1:") && t.contains("2 3 + 2 *   ──▶   ___"));
+            let has_prog = texts.iter().any(|t| t.contains("0/11 topics completed"));
             if has_lesson && has_prog {
                 synced_1_1 = true;
                 break;
@@ -10726,111 +10728,144 @@ END:VCARD\r\n";
         }
         assert!(
             synced_1_1,
-            "Laptop did not sync Lesson 1.1 & 0/8 progress bar; lap_task={:?} items={:?}",
+            "Laptop did not sync Lesson 1.1 with explicit ___ blank & 0/11 progress bar; lap_task={:?} items={:?}",
             task_diag(&laptop),
             item_texts(&laptop)
         );
+        assert!(
+            !item_texts(&laptop).iter().any(|t| t.contains("**Starter:**")),
+            "Lesson 1.1 must not display a Starter quotation before execute is taught"
+        );
 
-        // 3. Verify contextual [suggest] boosts inside weave_kcats_tutorial
+        // 3. Verify contextual [suggest] boosts inside weave_kcats_tutorial (no `starter` boosted on empty stack)
         let empty_sugs = laptop.suggested_words("weave_kcats_tutorial".to_string());
-        assert!(empty_sugs.iter().any(|s| s.word == "starter"));
         assert!(empty_sugs.iter().any(|s| s.word == "hint"));
+        assert!(empty_sugs.iter().any(|s| s.word == "topics"));
         let push_50 = laptop.eval_kcats("weave_kcats_tutorial".to_string(), "50".to_string());
         assert!(push_50.ok);
         let tos_sugs = laptop.suggested_words("weave_kcats_tutorial".to_string());
         let check_pos = tos_sugs.iter().position(|s| s.word == "check-answer");
-        let starter_pos = tos_sugs.iter().position(|s| s.word == "starter");
+        let hint_pos = tos_sugs.iter().position(|s| s.word == "hint");
         assert!(
-            check_pos.is_some() && starter_pos.map_or(true, |sp| check_pos.unwrap() < sp),
-            "check-answer must outrank starter when stack is non-empty: {:?}",
+            check_pos.is_some() && hint_pos.map_or(true, |hp| check_pos.unwrap() < hp),
+            "check-answer must outrank hint when stack is non-empty: {:?}",
             tos_sugs.iter().take(6).map(|s| &s.word).collect::<Vec<_>>()
         );
         laptop.drop_slot(0);
 
-        // 4. Lesson 1.1 (equation mode): literal result spoofing (`50`) fails, `[3 *]` passes
-        let spoof_1 = laptop.eval_kcats(
-            "weave_kcats_tutorial".to_string(),
-            "50 check-answer".to_string(),
-        );
-        assert!(spoof_1.ok, "spoof 1.1 eval failed: {:?}", spoof_1.error_message);
-        let mut saw_spoof_fail = false;
-        for _ in 0..40 {
-            let texts = item_texts(&laptop);
-            if texts.iter().any(|t| t.contains("❌ Not quite"))
-                && texts.iter().any(|t| t.contains("0/8 topics completed"))
-            {
-                saw_spoof_fail = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(60));
-        }
+        // 4. Lesson 1.1: verify 3-in-a-row first-try streak + streak reset on miss + non-counting retry!
+        // Round 0 (`2 3 + 2 * ──▶ ___`): first-try pass -> 1/3 in a row (deals Round 1: `4 ___ + ──▶ 9`)
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "10 check-answer".to_string()).ok);
         assert!(
-            saw_spoof_fail,
-            "literal `50` should not spoof Lesson 1.1 equations; got: {:?}",
+            wait_until(4_000, || {
+                item_texts(&laptop)
+                    .iter()
+                    .any(|t| t.contains("**1/3** in a row") && t.contains("4 ___ +"))
+            }),
+            "expected 1/3 streak and Round 1 `4 ___ +`; got: {:?}",
             item_texts(&laptop)
         );
-
-        let solve_1 = laptop.eval_kcats(
-            "weave_kcats_tutorial".to_string(),
-            "[3 *] check-answer".to_string(),
-        );
-        assert!(solve_1.ok, "solve 1.1 failed: {:?}", solve_1.error_message);
-        let mut at_1_2 = false;
-        for _ in 0..50 {
-            let texts = item_texts(&laptop);
-            if texts.iter().any(|t| t.contains("Lesson 1.2:"))
-                && texts.iter().any(|t| t.contains("1/8 topics completed"))
-            {
-                at_1_2 = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(80));
-        }
+        // Miss Round 1 (`99`) -> streak resets to 0/3
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "99 check-answer".to_string()).ok);
         assert!(
-            at_1_2,
-            "expected Lesson 1.2 & 1/8; task={:?} got: {:?}",
+            wait_until(4_000, || {
+                item_texts(&laptop)
+                    .iter()
+                    .any(|t| t.contains("streak reset to **0/3**") && t.contains("4 99 +"))
+            }),
+            "expected streak reset to 0/3 on wrong answer; got: {:?}",
+            item_texts(&laptop)
+        );
+        // Fix Round 1 (`5`) -> streak stays 0/3 and deals Round 2 (`2 3 + ___ * ──▶ 15`)
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "5 check-answer".to_string()).ok);
+        assert!(
+            wait_until(4_000, || {
+                item_texts(&laptop)
+                    .iter()
+                    .any(|t| t.contains("streak stays at **0/3**") && t.contains("2 3 + ___ *"))
+            }),
+            "retrying a missed problem must keep streak at 0/3 and deal Round 2; got: {:?}",
+            item_texts(&laptop)
+        );
+        // Now get 3 fresh problems right in a row on the first try (`3`, `24`, `7`) -> advances to Lesson 1.2 (1/11)!
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "3 check-answer".to_string()).ok);
+        assert!(
+            wait_until(4_000, || {
+                item_texts(&laptop).iter().any(|t| t.contains("4 4 + 3 *   ──▶   ___"))
+            }),
+            "expected Round 3 `4 4 + 3 * ──▶ ___`; got: {:?}",
+            item_texts(&laptop)
+        );
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "24 check-answer".to_string()).ok);
+        assert!(
+            wait_until(4_000, || {
+                item_texts(&laptop).iter().any(|t| t.contains("7 ___ +   ──▶   14"))
+            }),
+            "expected Round 4 `7 ___ + ──▶ 14`; got: {:?}",
+            item_texts(&laptop)
+        );
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "7 check-answer".to_string()).ok);
+        assert!(
+            wait_until(5_000, || {
+                let texts = item_texts(&laptop);
+                texts.iter().any(|t| t.contains("Lesson 1.2:"))
+                    && texts.iter().any(|t| t.contains("1/11 topics completed"))
+            }),
+            "expected Lesson 1.2 & 1/11 after 3-in-a-row streak; task={:?} got: {:?}",
             task_diag(&laptop),
             item_texts(&laptop)
         );
 
-        // 5. Lesson 1.2 (coupled truthiness equations): falsy `🔳` drag delivers cleanly but fails `list?`,
-        //    `0` passes `list?` (`✅`) yet fails `☯️` (`❌`), and falsy `""` drag solves both equations!
+        // 5. Advance to Lesson 1.5 (Truthiness) and verify falsy `🔳` & `""` drag-and-drop + coupled equations
+        for expected_done in 2..=4 {
+            assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "skip-topic".to_string()).ok);
+            let needle = format!("{expected_done}/11 topics completed");
+            assert!(
+                wait_until(4_000, || item_texts(&laptop).iter().any(|t| t.contains(&needle))),
+                "expected {needle} after skip-topic; got: {:?}",
+                item_texts(&laptop)
+            );
+        }
+        // On Lesson 1.5 Round 0 (`___ 1 <` & `___ 42 or ──▶ 0`): drag falsy `🔳` (delivers cleanly, fails Eq 2)
         assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "🔳".to_string()).ok);
         let drag_nothing = laptop.send_stack_slot_to_weave(0, "weave_kcats_tutorial".to_string());
         assert!(drag_nothing.ok, "drag falsy 🔳 to wrapped tutorial weave failed: {:?}", drag_nothing.error_message);
-        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "0 check-answer".to_string()).ok);
-        let mut saw_zero_partial = false;
-        for _ in 0..40 {
-            let texts = item_texts(&laptop);
-            if texts.iter().any(|t| t.contains("✅  0 list?") && t.contains("❌  0 ☯️")) {
-                saw_zero_partial = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(60));
-        }
         assert!(
-            saw_zero_partial,
-            "expected per-equation ✅/❌ trace for `0` on Lesson 1.2; got: {:?}",
+            wait_until(4_000, || {
+                item_texts(&laptop).iter().any(|t| t.contains("❌  🔳 42 or"))
+            }),
+            "expected falsy 🔳 drag to fail `___ 42 or ──▶ 0`; got: {:?}",
             item_texts(&laptop)
         );
-
+        // Fix Round 0 with `0`, then pass 3 fresh rounds in a row (`""` via drag, `7`, `0`) -> Lesson 1.6 (5/11)!
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "0 check-answer".to_string()).ok);
+        assert!(
+            wait_until(4_000, || item_texts(&laptop).iter().any(|t| t.contains("___ list?"))),
+            "expected Round 1 `___ list?` on Lesson 1.5; got: {:?}",
+            item_texts(&laptop)
+        );
         assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), r#""""#.to_string()).ok);
         let drag_res = laptop.send_stack_slot_to_weave(0, "weave_kcats_tutorial".to_string());
         assert!(drag_res.ok, "drag falsy \"\" to wrapped tutorial weave failed: {:?}", drag_res.error_message);
-        let mut at_1_3 = false;
-        for _ in 0..50 {
-            let texts = item_texts(&laptop);
-            if texts.iter().any(|t| t.contains("Lesson 1.3:"))
-                && texts.iter().any(|t| t.contains("2/8 topics completed"))
-            {
-                at_1_3 = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(80));
-        }
         assert!(
-            at_1_3,
-            "falsy \"\" submission failed to advance to 1.3; task={:?} got: {:?}",
+            wait_until(4_000, || item_texts(&laptop).iter().any(|t| t.contains("___ 5 >"))),
+            "expected Round 2 `___ 5 >` after dragging falsy \"\"; got: {:?}",
+            item_texts(&laptop)
+        );
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "7 check-answer".to_string()).ok);
+        assert!(
+            wait_until(4_000, || item_texts(&laptop).iter().any(|t| t.contains("___ 55 or"))),
+            "expected Round 3 `___ 55 or`; got: {:?}",
+            item_texts(&laptop)
+        );
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "0 check-answer".to_string()).ok);
+        assert!(
+            wait_until(5_000, || {
+                let texts = item_texts(&laptop);
+                texts.iter().any(|t| t.contains("Lesson 1.6:"))
+                    && texts.iter().any(|t| t.contains("5/11 topics completed"))
+            }),
+            "expected Lesson 1.6 & 5/11; task={:?} got: {:?}",
             task_diag(&laptop),
             item_texts(&laptop)
         );
@@ -10864,68 +10899,35 @@ END:VCARD\r\n";
         }
         assert!(nw_alive, "non-wrapped weave pipe should still be open after rejected falsy sends");
 
-        // 7. Lesson 1.3 (equation mode): wrong candidate shows substituted error trace, unbracketed weave text input advances to 1.4
-        let wrong_quot = laptop.eval_kcats("weave_kcats_tutorial".to_string(), "[🗑️] check-answer".to_string());
-        assert!(wrong_quot.ok, "wrong_quot eval failed: {:?}", wrong_quot.error_message);
-        assert_eq!(wrong_quot.stack_depth, 0, "check-answer must consume [🗑️]: {:?}", laptop.stack_items_edn());
-        let mut saw_diag = false;
-        for _ in 0..40 {
-            if item_texts(&laptop)
-                .iter()
-                .any(|t| t.contains("10 4 🗑️ *") && t.contains("error:"))
-            {
-                saw_diag = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(60));
-        }
-        assert!(
-            saw_diag,
-            "expected substituted equation error diagnostic; task={:?} stack={:?} items={:?}",
-            task_diag(&laptop),
-            laptop.stack_items_edn(),
-            item_texts(&laptop)
-        );
-
-        laptop.send_to_weave("weave_kcats_tutorial".to_string(), "•🗑️ 👥".to_string());
-        let mut at_1_4 = false;
-        for _ in 0..50 {
-            let texts = item_texts(&laptop);
-            if texts.iter().any(|t| t.contains("Lesson 1.4:"))
-                && texts.iter().any(|t| t.contains("3/8 topics completed"))
-            {
-                at_1_4 = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(80));
-        }
-        assert!(
-            at_1_4,
-            "expected Lesson 1.4 & 3/8; task={:?} got: {:?}",
-            task_diag(&laptop),
-            item_texts(&laptop)
-        );
-
-        // 7b. Exercise `hint`, `starter`, and `topics` commands without altering 3/8 completion
+        // 7. Exercise `hint`, `starter` (no list push!), and `topics` at 5/11, then solve Lesson 1.6 (`▶️`) 3-in-a-row -> 6/11 Lesson 1.7
         assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "hint".to_string()).ok);
         assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "starter".to_string()).ok);
         assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "topics".to_string()).ok);
-        let mut saw_helpers = false;
-        for _ in 0..40 {
-            let texts = item_texts(&laptop);
-            if texts.iter().any(|t| t.contains("💡 **Hint:**"))
-                && texts.iter().any(|t| t.contains("✏️ **Starter:**"))
-                && texts.iter().any(|t| t.contains("### Topics"))
-                && texts.iter().any(|t| t.contains("3/8 topics completed"))
-            {
-                saw_helpers = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(60));
-        }
+        assert_eq!(laptop.stack_items_edn().len(), 0, "starter must not push a list onto the REPL stack");
         assert!(
-            saw_helpers,
-            "expected hint/starter/topics output while keeping 3/8; task={:?} got: {:?}",
+            wait_until(4_000, || {
+                let texts = item_texts(&laptop);
+                texts.iter().any(|t| t.contains("💡 **Hint:**") && t.contains("[3 *]"))
+                    && texts.iter().any(|t| t.contains("scratch workspace"))
+                    && texts.iter().any(|t| t.contains("### Topics"))
+                    && texts.iter().any(|t| t.contains("5/11 topics completed"))
+            }),
+            "expected dynamic variant hint, scratch-workspace starter note, and topics at 5/11; got: {:?}",
+            item_texts(&laptop)
+        );
+
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "[3 *] check-answer".to_string()).ok);
+        assert!(wait_until(4_000, || item_texts(&laptop).iter().any(|t| t.contains("20 ___ ▶️"))));
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "[4 -] check-answer".to_string()).ok);
+        assert!(wait_until(4_000, || item_texts(&laptop).iter().any(|t| t.contains("3 ___ ▶️"))));
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "[2 * 1 +] check-answer".to_string()).ok);
+        assert!(
+            wait_until(5_000, || {
+                let texts = item_texts(&laptop);
+                texts.iter().any(|t| t.contains("Lesson 1.7:"))
+                    && texts.iter().any(|t| t.contains("6/11 topics completed"))
+            }),
+            "expected Lesson 1.7 & 6/11; task={:?} got: {:?}",
             task_diag(&laptop),
             item_texts(&laptop)
         );
@@ -10961,102 +10963,102 @@ END:VCARD\r\n";
         assert!(phone_ready, "Phone failed pairing");
 
         let _ = phone.enable_battery_weave("kcats_tutorial".to_string());
-        let mut phone_at_1_4 = false;
+        let mut phone_at_1_7 = false;
         for _ in 0..90 {
             let texts = item_texts(&phone);
-            if texts.iter().any(|t| t.contains("Lesson 1.4:"))
-                && texts.iter().any(|t| t.contains("3/8 topics completed"))
+            if texts.iter().any(|t| t.contains("Lesson 1.7:"))
+                && texts.iter().any(|t| t.contains("6/11 topics completed"))
             {
-                phone_at_1_4 = true;
+                phone_at_1_7 = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(120));
         }
         assert!(
-            phone_at_1_4,
-            "Phone did not converge to Laptop's 3/8 Lesson 1.4 progress; task={:?} got: {:?}",
+            phone_at_1_7,
+            "Phone did not converge to Laptop's 6/11 Lesson 1.7 progress; task={:?} got: {:?}",
             task_diag(&phone),
             item_texts(&phone)
         );
 
-        // Solve Lesson 1.4 on Phone -> Laptop must reactively advance to 4/8 & Lesson 1.5 (with auto-emitted size >= 4 `+` snippet cards)!
+        // Solve Lesson 1.7 3-in-a-row on Phone -> Laptop must reactively advance to 7/11 & Lesson 1.8 (with `[1 2 3 4 5]` `+` data snippet card)!
         assert!(phone.eval_kcats("weave_kcats_tutorial".to_string(), "[[+] 🛡️ ▶️] check-answer".to_string()).ok);
-        let mut laptop_at_1_5 = false;
+        assert!(wait_until(4_000, || item_texts(&phone).iter().any(|t| t.contains("5 99 ___"))));
+        assert!(phone.eval_kcats("weave_kcats_tutorial".to_string(), "[[2 *] 🪄] check-answer".to_string()).ok);
+        assert!(wait_until(4_000, || item_texts(&phone).iter().any(|t| t.contains("12 5 ___"))));
+        phone.send_to_weave("weave_kcats_tutorial".to_string(), "[-] 🛡️ ▶️".to_string());
+
+        let mut laptop_at_1_8 = false;
         let mut list_snippet_handle = None;
-        let mut prog_snippet_seen = false;
         for _ in 0..90 {
             let texts = item_texts(&laptop);
-            if texts.iter().any(|t| t.contains("Lesson 1.5:"))
-                && texts.iter().any(|t| t.contains("4/8 topics completed"))
+            if texts.iter().any(|t| t.contains("Lesson 1.8:"))
+                && texts.iter().any(|t| t.contains("7/11 topics completed"))
             {
                 for wi in laptop.weave_items("weave_kcats_tutorial".to_string()) {
                     for n in &wi.content.nodes {
                         if let UiKind::Program { code } = &n.kind {
-                            if code == "[1 2 3 4 5 6]" && n.item_handle.is_some() {
+                            if code == "[1 2 3 4 5]" && n.item_handle.is_some() {
                                 list_snippet_handle = n.item_handle.clone();
-                            }
-                            if code == "[👥 *] 🚜 ▶️" {
-                                prog_snippet_seen = true;
                             }
                         }
                     }
                 }
-                if list_snippet_handle.is_some() && prog_snippet_seen {
-                    laptop_at_1_5 = true;
+                if list_snippet_handle.is_some() {
+                    laptop_at_1_8 = true;
                     break;
                 }
             }
             std::thread::sleep(Duration::from_millis(120));
         }
         assert!(
-            laptop_at_1_5,
-            "Laptop did not advance to 4/8 Lesson 1.5 with size>=4 pushable snippet cards; list_handle={:?} prog_seen={} got: {:?}",
+            laptop_at_1_8,
+            "Laptop did not advance to 7/11 Lesson 1.8 with [1 2 3 4 5] pushable data snippet card; list_handle={:?} got: {:?}",
             list_snippet_handle,
-            prog_snippet_seen,
             item_texts(&laptop)
         );
         laptop.tap_item_handle(list_snippet_handle.unwrap());
         assert_eq!(
             laptop.stack_items_edn().first().map(String::as_str),
-            Some("[1 2 3 4 5 6]"),
-            "tapping `+` on Lesson 1.5 equation snippet card should push [1 2 3 4 5 6] onto scratch REPL stack"
+            Some("[1 2 3 4 5]"),
+            "tapping `+` on Lesson 1.8 data snippet card should push [1 2 3 4 5] onto scratch REPL stack"
         );
         laptop.drop_slot(0);
 
-        // 8b. Exercise `skip-topic` on Laptop (5/8 & Lesson 1.6), verify Phone syncs to 5/8, then `reset-tutorial` on Phone -> Laptop resets to 0/8 & Lesson 1.1
+        // 8b. Exercise `skip-topic` on Laptop (8/11 & Lesson 1.9), verify Phone syncs to 8/11, then `reset-tutorial` on Phone -> Laptop resets to 0/11 & Lesson 1.1
         assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "skip-topic".to_string()).ok);
-        let mut laptop_at_1_6 = false;
+        let mut laptop_at_1_9 = false;
         for _ in 0..60 {
             let texts = item_texts(&laptop);
-            if texts.iter().any(|t| t.contains("Lesson 1.6:"))
-                && texts.iter().any(|t| t.contains("5/8 topics completed"))
+            if texts.iter().any(|t| t.contains("Lesson 1.9:"))
+                && texts.iter().any(|t| t.contains("8/11 topics completed"))
             {
-                laptop_at_1_6 = true;
+                laptop_at_1_9 = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(80));
         }
         assert!(
-            laptop_at_1_6,
-            "skip-topic failed to advance Laptop to 5/8 Lesson 1.6; task={:?} got: {:?}",
+            laptop_at_1_9,
+            "skip-topic failed to advance Laptop to 8/11 Lesson 1.9; task={:?} got: {:?}",
             task_diag(&laptop),
             item_texts(&laptop)
         );
 
-        let mut phone_at_1_6 = false;
+        let mut phone_at_1_9 = false;
         for _ in 0..90 {
             let texts = item_texts(&phone);
-            if texts.iter().any(|t| t.contains("Lesson 1.6:"))
-                && texts.iter().any(|t| t.contains("5/8 topics completed"))
+            if texts.iter().any(|t| t.contains("Lesson 1.9:"))
+                && texts.iter().any(|t| t.contains("8/11 topics completed"))
             {
-                phone_at_1_6 = true;
+                phone_at_1_9 = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(120));
         }
         assert!(
-            phone_at_1_6,
-            "Phone did not reactively converge to 5/8 Lesson 1.6 after Laptop ran skip-topic; task={:?} got: {:?}",
+            phone_at_1_9,
+            "Phone did not reactively converge to 8/11 Lesson 1.9 after Laptop ran skip-topic; task={:?} got: {:?}",
             task_diag(&phone),
             item_texts(&phone)
         );
@@ -11066,7 +11068,7 @@ END:VCARD\r\n";
         for _ in 0..90 {
             let texts = item_texts(&laptop);
             if texts.iter().any(|t| t.contains("Lesson 1.1:"))
-                && texts.iter().any(|t| t.contains("0/8 topics completed"))
+                && texts.iter().any(|t| t.contains("0/11 topics completed"))
             {
                 laptop_reset_1_1 = true;
                 break;
@@ -11075,7 +11077,7 @@ END:VCARD\r\n";
         }
         assert!(
             laptop_reset_1_1,
-            "Laptop did not reactively reset to 0/8 Lesson 1.1 after Phone ran reset-tutorial; task={:?} got: {:?}",
+            "Laptop did not reactively reset to 0/11 Lesson 1.1 after Phone ran reset-tutorial; task={:?} got: {:?}",
             task_diag(&laptop),
             item_texts(&laptop)
         );
@@ -11280,7 +11282,7 @@ END:VCARD\r\n";
         let laptop_synced = wait_until(12_000, || {
             let texts = item_texts(&laptop);
             texts.iter().any(|t| t.contains("Lesson 1.1:"))
-                && texts.iter().any(|t| t.contains("0/8 topics completed"))
+                && texts.iter().any(|t| t.contains("0/11 topics completed"))
         });
         assert!(
             laptop_synced,
@@ -11288,20 +11290,24 @@ END:VCARD\r\n";
             item_texts(&laptop)
         );
 
-        // Solve Lesson 1.1 on Laptop (1/8 -> Lesson 1.2 must appear AFTER "✅ All equations satisfied!" at the bottom)
-        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "[3 *] check-answer".to_string()).ok);
+        // Solve Lesson 1.1 3-in-a-row on Laptop (1/11 -> Lesson 1.2 must appear AFTER "✅ **3/3 in a row!**" at the bottom)
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "10 check-answer".to_string()).ok);
+        assert!(wait_until(4_000, || item_texts(&laptop).iter().any(|t| t.contains("4 ___ +"))));
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "5 check-answer".to_string()).ok);
+        assert!(wait_until(4_000, || item_texts(&laptop).iter().any(|t| t.contains("2 3 + ___ *"))));
+        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "3 check-answer".to_string()).ok);
         assert!(
             wait_until(6_000, || {
                 let texts = item_texts(&laptop);
                 texts.iter().any(|t| t.contains("Lesson 1.2:"))
-                    && texts.iter().any(|t| t.contains("1/8 topics completed"))
+                    && texts.iter().any(|t| t.contains("1/11 topics completed"))
                     && texts.last().is_some_and(|t| t.contains("Lesson 1.2:"))
             }),
-            "Laptop did not append Lesson 1.2 at the bottom after solving 1.1; got: {:?}",
+            "Laptop did not append Lesson 1.2 at the bottom after solving 1.1 3-in-a-row; got: {:?}",
             item_texts(&laptop)
         );
 
-        // 3. Pair Phone with Laptop; Phone should auto-sync `weave_kcats_tutorial` AND curriculum + 1/8 progress WITHOUT manually calling enable_battery_weave!
+        // 3. Pair Phone with Laptop; Phone should auto-sync `weave_kcats_tutorial` AND curriculum + 1/11 progress WITHOUT manually calling enable_battery_weave!
         let PairDeviceStage::WaitingForExistingDevice { qr_payload, .. } =
             phone.start_pair_new_device()
         else {
@@ -11330,7 +11336,7 @@ END:VCARD\r\n";
         let phone_synced = wait_until(12_000, || {
             let texts = item_texts(&phone);
             texts.iter().any(|t| t.contains("Lesson 1.2:"))
-                && texts.iter().any(|t| t.contains("1/8 topics completed"))
+                && texts.iter().any(|t| t.contains("1/11 topics completed"))
         });
         assert!(
             phone_synced,
