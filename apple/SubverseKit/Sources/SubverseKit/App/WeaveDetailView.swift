@@ -736,7 +736,8 @@ public struct WeaveDetailView: View {
     }
 
     private var feedContextKey: String {
-        "\(weave.weaveId)|\(scope?.focusId ?? "")|\(scope?.activeMode.rawValue ?? 0)"
+        let modeKey = scope.map { String(describing: $0.activeMode) } ?? "none"
+        return "\(weave.weaveId)|\(scope?.focusId ?? "")|\(modeKey)"
     }
 
     private var timelineArea: some View {
