@@ -10804,27 +10804,96 @@ END:VCARD\r\n";
         );
         laptop.drop_slot(0);
 
-        // 4. Lesson 1.1: verify 3-in-a-row first-try streak + streak reset on miss + non-counting retry!
+        // 3b. Empty-stack `check-answer` and raw REPL errors: clean summaries, no re-triggered banner, `🗑️` boosted #1
+        let empty_chk = laptop.eval_kcats(
+            "weave_kcats_tutorial".to_string(),
+            "check-answer".to_string(),
+        );
+        assert!(
+            empty_chk.ok,
+            "empty-stack check-answer should post friendly tutorial nudge without error banner: {:?}",
+            empty_chk.error_message
+        );
+        assert!(wait_until(4_000, || {
+            item_texts(&laptop)
+                .iter()
+                .any(|t| t.contains("Your stack is empty"))
+        }));
+
+        let div_zero = laptop.eval_kcats("weave_kcats_tutorial".to_string(), "1 0 /".to_string());
+        assert!(!div_zero.ok);
+        assert_eq!(
+            div_zero.error_message.as_deref(),
+            Some("division by zero (in /)"),
+            "REPL runtime error should format concisely instead of raw Rust Debug"
+        );
+        let err_sugs = laptop.suggested_words("weave_kcats_tutorial".to_string());
+        assert_eq!(
+            err_sugs.first().map(|s| s.word.as_str()),
+            Some("🗑️"),
+            "🗑️ must be boosted #1 when ToS is an error item"
+        );
+        let hint_while_err =
+            laptop.eval_kcats("weave_kcats_tutorial".to_string(), "hint".to_string());
+        assert!(
+            hint_while_err.ok,
+            "subsequent non-error command must not re-trigger stale ToS error banner: {:?}",
+            hint_while_err.error_message
+        );
+        while !laptop.stack_strip().is_empty() {
+            laptop.drop_slot(0);
+        }
+
+        // 4. Lesson 1.1: verify "You" turn bubble, filled ✅ trace on pass, 3-in-a-row streak, and unhandled `1 0 / check-answer` graded as normal incorrect answer!
         // Round 0 (`2 3 + 2 * ──▶ ___`): first-try pass -> 1/3 in a row (deals Round 1: `4 ___ + ──▶ 9`)
         assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "10 check-answer".to_string()).ok);
         assert!(
             wait_until(4_000, || {
-                item_texts(&laptop)
-                    .iter()
-                    .any(|t| t.contains("**1/3** in a row") && t.contains("4 ___ +"))
+                item_texts(&laptop).iter().any(|t| {
+                    t.contains("**1/3** in a row")
+                        && t.contains("✅  2 3 + 2 *   ──▶   10")
+                        && t.contains("4 ___ +")
+                })
             }),
-            "expected 1/3 streak and Round 1 `4 ___ +`; got: {:?}",
+            "expected 1/3 streak with filled ✅ trace and Round 1 `4 ___ +`; got: {:?}",
             item_texts(&laptop)
         );
-        // Miss Round 1 (`99`) -> streak resets to 0/3
-        assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "99 check-answer".to_string()).ok);
+        let has_you_turn = laptop
+            .weave_items("weave_kcats_tutorial".to_string())
+            .into_iter()
+            .any(|wi| {
+                wi.content.nodes.iter().any(|n| {
+                    matches!(&n.kind, UiKind::Message { is_own: true, .. })
+                }) && wi.content.nodes.iter().any(|n| {
+                    matches!(&n.kind, UiKind::Program { code } if code == "10")
+                })
+            });
+        assert!(
+            has_you_turn,
+            "Tutorial should display an outgoing 'You' turn bubble with the submitted ToS item"
+        );
+
+        // Deliberately submit an unhandled error (`1 0 / check-answer`) on Round 1 -> must NOT leave error on stack or show red banner; resets streak 1/3 -> 0/3 inside tutorial response!
+        let err_sub = laptop.eval_kcats(
+            "weave_kcats_tutorial".to_string(),
+            "1 0 / check-answer".to_string(),
+        );
+        assert!(
+            err_sub.ok,
+            "unhandled error in `... check-answer` should be handled as an incorrect tutorial response: {:?}",
+            err_sub.error_message
+        );
+        while !laptop.stack_strip().is_empty() {
+            laptop.drop_slot(0);
+        }
         assert!(
             wait_until(4_000, || {
-                item_texts(&laptop)
-                    .iter()
-                    .any(|t| t.contains("streak reset to **0/3**") && t.contains("4 99 +"))
+                item_texts(&laptop).iter().any(|t| {
+                    t.contains("streak reset to **0/3**")
+                        && t.contains("error: division by zero   (in /)")
+                })
             }),
-            "expected streak reset to 0/3 on wrong answer; got: {:?}",
+            "expected streak reset to 0/3 with error trace in tutorial feed; got: {:?}",
             item_texts(&laptop)
         );
         // Fix Round 1 (`5`) -> streak stays 0/3 and deals Round 2 (`2 3 + ___ * ──▶ 15`)

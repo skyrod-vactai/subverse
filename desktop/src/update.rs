@@ -1374,6 +1374,14 @@ impl SubverseDesktop {
 
             Message::DismissError => {
                 self.last_error = None;
+                if self
+                    .stack
+                    .first()
+                    .is_some_and(|p| p.type_name.eq_ignore_ascii_case("error"))
+                {
+                    self.node.drop_slot(0);
+                    self.refresh_stack_and_suggestions();
+                }
             }
 
             Message::RelayInputChanged(val) => {

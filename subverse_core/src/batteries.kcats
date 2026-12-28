@@ -12,7 +12,17 @@
   [module [[name "Tutorial"]
            [code [[check-answer [[spec [[[item candidate]] 🔳]]
                                  [doc "Submits top-of-stack item to fill ___ in the active Learn kcats challenge."]
-                                 [definition [[[cmd "check"] [answer 1️⃣]] 🎒 association send]]]]
+                                 [definition
+                                  [[type [error] first =] 🛡️ ▶️
+                                   [🗑️
+                                    [[reason] 🔍 "Execution error" or] 🛡️ ▶️
+                                    🔀 [trace] 🔍 [] or [empty?] 🛡️ ▶️ [🗑️ 🗑️ ""] [first 🎁 emit] ↔️
+                                    "check-error" [cmd trace reason] label send]
+                                   [["check" [cmd answer] label send]
+                                    [[reason] 🔍 "Cannot submit this item" or •🗑️
+                                     "" "check-error" [cmd trace reason] label send]
+                                    🩹 ▶️]
+                                   ↔️]]]]
                   [starter [[spec [🔳 🔳]]
                             [doc "Shows a starter tip for the current Learn kcats challenge."]
                             [definition [[[cmd "starter"]] association send]]]]
@@ -30,6 +40,7 @@
                                    [definition [[[cmd "reset"]] association send]]]]]]
            [suggest [[stack] 🔍
                      [[[empty?] [🗑️ [[hint 105] [topics 95]]]]
+                      [[first [kcats_type] 🔍 "error" =] [🗑️ [[🗑️ 120] [check-answer 55]]]]
                       [[✅] [🗑️ [[check-answer 125] [hint 85]]]]]
                      decide]]]]
   [program [[[as-str [[string?] 🛡️ ▶️ [🗑️] [🗑️ ""] ↔️]]
@@ -209,6 +220,14 @@
                ↔️]]
              [make-program-card
               [[[type Program] [code 2️⃣] [value 1️⃣]] 🎒 association]]
+             [emit-user-turn
+              [👥 🎁 emit 🔀 make-program-card
+               [[type Message] [author "You"] [notify 🔳] [content 1️⃣]] 🎒 association
+               over [display] 🔍 🔀 📮 🗑️]]
+             [emit-user-code-turn
+              [[[type Program] [code 1️⃣]] 🎒 association
+               [[type Message] [author "You"] [notify 🔳] [content 1️⃣]] 🎒 association
+               over [display] 🔍 🔀 📮 🗑️]]
              [container-worth-pushing?
               [[type [list association] 🔀 contains?] 🛡️ [🗑️ 📏 2 >=] [🔳] ⚖️ ▶️]]
              [seg->item-or-none
@@ -357,17 +376,17 @@
                🤹
                🔀 [st] 🔍 🔀 emit-msg]]
              [format-next-round-streak
-              [[next_prob target new_streak]
+              [[next_prob target new_streak traces]
                [[[[prompt] lookup-str] [[equations] 🔍 [] or format-equations]] [▶️] 🚜 ▶️ •🗑️ 🍫
                 [over over 🔀 -] •🪄
-                [5️⃣ 4️⃣ 3️⃣ 5️⃣ 4️⃣ 2️⃣ 1️⃣] 🎒
-                "✅ Correct! (**{}/{}** in a row — {} more on the first try to advance)\n\n**Next Challenge ({}/{}):** {}\n\n{}" format]
+                [5️⃣ 4️⃣ 3️⃣ 6️⃣ 5️⃣ 4️⃣ 2️⃣ 1️⃣] 🎒
+                "✅ Correct! (**{}/{}** in a row — {} more on the first try to advance)\n\n```kcats\n{}\n```\n\n**Next Challenge ({}/{}):** {}\n\n{}" format]
                🤹 •🗑️]]
              [format-next-round-fixed
-              [[next_prob target]
+              [[next_prob target traces]
                [[[[prompt] lookup-str] [[equations] 🔍 [] or format-equations]] [▶️] 🚜 ▶️ •🗑️ 🍫
-                [3️⃣ 3️⃣ 3️⃣ 2️⃣ 1️⃣] 🎒
-                "✅ Fixed! Since that took more than one try, your streak stays at **0/{}** — solve {} fresh ones in a row on the first try:\n\n**Next Challenge (0/{}):** {}\n\n{}" format]
+                [3️⃣ 3️⃣ 4️⃣ 3️⃣ 2️⃣ 1️⃣] 🎒
+                "✅ Fixed! Since that took more than one try, your streak stays at **0/{}** — solve {} fresh ones in a row on the first try:\n\n```kcats\n{}\n```\n\n**Next Challenge (0/{}):** {}\n\n{}" format]
                🤹 •🗑️]]
              [format-next-round
               [👥 [was_first] 🔍 [🗑️ format-next-round-streak] [format-next-round-fixed] ↔️]]
@@ -379,11 +398,12 @@
                [target new_streak] [>=] 🤹
                [🗑️
                 [st streak] 0 assign [st first_try?] ✅ assign [st active_problem] 🔳 assign
-                [target act st]
-                [[1 >] 🛡️
+                [traces target act st]
+                [🔀 [1 >] 🛡️
                  [🗑️ 👥 pair "✅ **{}/{} in a row!** Topic mastered." format]
                  [🗑️ "✅ All equations satisfied!"]
                  ⚖️ ▶️
+                 🔀 [2️⃣ 1️⃣] 🎒 "{}\n\n```kcats\n{}\n```" format
                  pass-lesson]
                 🤹 •🗑️]
                [👥 [st variant_seq] 🔍 0 or 1 + [next_seq] 🔀 assign
@@ -523,11 +543,49 @@
               [write-reset "🔄 Tutorial progress reset. Starting back at Lesson 1.1!" emit-msg
                [shown_id] "" assign [streak] 0 assign [first_try?] ✅ assign [variant_seq] 0 assign [active_problem] 🔳 assign
                reconcile]]
+             [do-empty-check
+              ["⚠️ Your stack is empty — push a value or `[ ... ]` program onto `ToS` in the REPL below first, then run `check-answer`." emit-msg]]
+             [format-err-trace
+              [[trace reason]
+               [as-str 🔀 as-str
+                [over 📏 0 >] 🛡️ ▶️
+                [🗑️ [1️⃣ 2️⃣] 🎒 "error: {}   (in {})" format]
+                [•🗑️ [1️⃣] 🎒 "error: {}" format]
+                ↔️]
+               🤹 •🗑️]]
+             [do-check-error
+              [active-or-none [🔳 =] 🛡️ ▶️
+               [🗑️ 🗑️ 🗑️ "All synced topics are completed (or curriculum is still syncing). Run `topics` or `reset-tutorial`." emit-msg]
+               [[[st 3️⃣] [err 2️⃣] [act 1️⃣]] 🎒 association
+                ensure-ctx-prob
+                👥 [err] 🔍 👥 [code] lookup-str [📏 0 >] 🛡️ ▶️ [🗑️ •🗑️] [🗑️ format-err-trace] ↔️
+                over [st] 🔍 🔀 emit-user-code-turn [st] 🔀 assign
+                👥 [err] 🔍 format-err-trace [traces] 🔀 assign
+                on-eq-fail]
+               ↔️]]
              [submit-candidate
               [active-or-none [🔳 =] 🛡️ ▶️
                [🗑️ 🗑️ 🗑️ "All synced topics are completed (or curriculum is still syncing). Run `topics` or `reset-tutorial`." emit-msg]
-               [🔀 grade-and-advance reconcile]
+               [[over over emit-user-turn 🗑️] 🪄 🔀 grade-and-advance reconcile]
                ↔️]]
+             [handle-text-submission
+              [[👥 read
+                [empty?] 🛡️ ▶️
+                [🗑️ 🗑️ 🗑️ do-empty-check]
+                [[📏 1 =] 🛡️
+                 [🗑️ first •🗑️ submit-candidate]
+                 [[] 🔀 eval-quot
+                  [second] 🛡️ ▶️
+                  [🗑️ first [empty?] 🛡️ ▶️
+                   [🗑️ 🗑️ emit-user-code-turn do-empty-check]
+                   [reverse first •🗑️ submit-candidate]
+                   ↔️]
+                  [first "" [trace reason code] label do-check-error]
+                  ↔️]
+                 ⚖️ ▶️]
+                ↔️]
+               [🗑️ "Invalid kcats syntax (check matching brackets and quotes)" "" [trace reason code] label do-check-error]
+               🩹 ▶️]]
              [resolve-cmd
               [[📏 0 >] 🛡️ ▶️
                [🗑️ •🗑️ •🗑️]
@@ -540,6 +598,7 @@
                   [["skip-topic" =] [🗑️ 🗑️ "skip"]]
                   [["reset" =] [🗑️ 🗑️ "reset"]]
                   [["reset-tutorial" =] [🗑️ 🗑️ "reset"]]
+                  [["check-answer" =] [🗑️ 🗑️ "empty-check"]]
                   [[✅] [🗑️ 🗑️ ""]]]
                  decide]
                 [🗑️ 🗑️ ""]
@@ -553,12 +612,11 @@
                 [["topics" =] [🗑️ 🗑️ 🗑️ 🗑️ do-topics]]
                 [["skip" =] [🗑️ 🗑️ 🗑️ 🗑️ do-skip]]
                 [["reset" =] [🗑️ 🗑️ 🗑️ 🗑️ do-reset]]
+                [["empty-check" =] [🗑️ 🗑️ 🗑️ 🗑️ do-empty-check]]
+                [["check-error" =] [🗑️ 🗑️ •🗑️ do-check-error]]
                 [["check" =] [🗑️ 🗑️ •🗑️ [answer] 🔍 submit-candidate]]
                 [[✅] [🗑️ 🗑️ 🔀 ["text" =] 🛡️ ▶️
-                      [🗑️ 🗑️ as-str 👥 parse-text-candidate [second] 🛡️ ▶️
-                       [🗑️ first •🗑️ submit-candidate]
-                       [🗑️ [1️⃣] 🎒 "Could not parse `{}`. Evaluate in the live REPL and run `check-answer`, or drag `ToS` onto this weave." format emit-msg]
-                       ↔️]
+                      [🗑️ 🗑️ as-str handle-text-submission]
                       [🗑️ submit-candidate]
                       ↔️]]]
                decide]]
@@ -568,7 +626,7 @@
                 [🗑️ second [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [handle-input] ↔️]
                 [second [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [🗑️ reconcile] ↔️]
                 ↔️]
-               [🎁 emit [1️⃣] 🎒 "⚠️ Tutorial error: {}" format emit-msg]
+               [🎁 emit 🎁 "⚠️ Tutorial error: {}" format emit-msg]
                🩹 ▶️]]]
             [👥 [publisher-root] lookup-str "llYOJtAZrD_3WLnTkKYhz4rhmBNKU6dXW5c0J0Wv5VM" or 🔀
              👥 [display] 🔍 🔀

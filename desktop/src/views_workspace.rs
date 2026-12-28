@@ -1267,6 +1267,15 @@ impl SubverseDesktop {
                         dark,
                     ));
                     pill_inner = pill_inner.push(edit_ops);
+                } else if pill.type_name.eq_ignore_ascii_case("error") {
+                    pill_inner = pill_inner.push(with_tooltip(
+                        button(text("✕").size(11).color(p.danger))
+                            .padding([2, 6])
+                            .style(subtle_button(dark, false, 4.0))
+                            .on_press(Message::DropStackSlot(pill.index)),
+                        "Dismiss error item",
+                        dark,
+                    ));
                 }
 
                 let pill_box = container(pill_inner)

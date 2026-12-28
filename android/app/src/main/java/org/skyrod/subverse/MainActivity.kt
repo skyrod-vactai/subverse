@@ -1919,7 +1919,15 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         Text("Copy", style = MaterialTheme.typography.labelSmall)
                                     }
                                     IconButton(
-                                        onClick = { errorBanner = null },
+                                        onClick = {
+                                            errorBanner = null
+                                            if (stackPills.firstOrNull()?.typeName?.equals("error", ignoreCase = true) == true) {
+                                                scope.launch(Dispatchers.IO) {
+                                                    node.dropSlot(0u)
+                                                    withContext(Dispatchers.Main) { refreshTick++ }
+                                                }
+                                            }
+                                        },
                                         modifier = Modifier.size(28.dp)
                                     ) {
                                         Icon(

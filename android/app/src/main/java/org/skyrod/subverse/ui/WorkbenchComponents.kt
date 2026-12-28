@@ -1761,6 +1761,7 @@ private fun StackStripSection(
                 pills.forEachIndexed { idx, pill ->
                     val isSelected = highlightSelection && idx == selectedSlot
                     val isMovingThis = movingIdx == idx
+                    val isErrorPill = pill.typeName.equals("error", ignoreCase = true)
                     val isDragTargetCandidate =
                         dragSourceIdx != null && dragSourceIdx != idx && pill.isContainer
                     val isDragHoveredTarget =
@@ -1790,11 +1791,13 @@ private fun StackStripSection(
                         shape = RoundedCornerShape(12.dp),
                         color = when {
                             isMovingThis || isDragHoveredTarget -> accent.copy(alpha = 0.18f)
+                            isErrorPill -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.32f)
                             else -> MaterialTheme.colorScheme.surface
                         },
                         border = BorderStroke(
-                            width = if (isSelected || canAcceptPut || isMovingThis) 2.dp else 1.dp,
+                            width = if (isSelected || canAcceptPut || isMovingThis || isErrorPill) 2.dp else 1.dp,
                             color = when {
+                                isErrorPill -> MaterialTheme.colorScheme.error
                                 canAcceptPut -> accent
                                 isDragTargetCandidate -> accent.copy(alpha = 0.5f)
                                 isSelected -> accent
@@ -1870,6 +1873,22 @@ private fun StackStripSection(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.width(width = if (isWorkspace) 104.dp else 110.dp)
                                 )
+                            }
+                            if (isErrorPill) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .clickable { onDropSlot(idx) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Default.Close,
+                                        contentDescription = "Dismiss error item",
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
                             }
                         }
                     }

@@ -915,6 +915,9 @@ public struct WeaveDetailView: View {
             Spacer()
             Button {
                 runtime.bannerError = nil
+                if runtime.stackPills.first?.typeName.lowercased() == "error" {
+                    runtime.dropStackSlot(0)
+                }
             } label: {
                 Image(systemName: "xmark.circle.fill")
             }

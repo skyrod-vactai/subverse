@@ -1,6 +1,31 @@
 #[allow(unused_imports)]
 use crate::*;
 
+fn format_kcats_error_summary(err: &kcats::types::container::error::Error) -> String {
+    let reason = err
+        .reason()
+        .and_then(item_as_str)
+        .or_else(|| err.data.get(&fit!("reason")).and_then(item_as_str))
+        .unwrap_or_else(|| "Execution error".to_string());
+    if reason == "word is not defined" {
+        if let Some(actual) = err.data.get(&fit!("actual")).map(|v| v.emit()) {
+            if !actual.is_empty() {
+                return format!("{reason}: {actual}");
+            }
+        }
+    }
+    let trace_head = match err.data.get(&fit!("trace")) {
+        Some(Item::List(l)) => l.front().map(|v| v.emit()),
+        Some(other) => Some(other.emit()),
+        None => None,
+    }
+    .filter(|s| !s.is_empty());
+    match trace_head {
+        Some(tr) => format!("{reason} (in {tr})"),
+        None => reason,
+    }
+}
+
 #[uniffi::export]
 impl SubverseNode {
     #[uniffi::constructor]
@@ -3537,17 +3562,24 @@ impl SubverseNode {
         let active_writer_opt = active_writer
             .provisioned
             .then(|| active_writer.root_address.clone());
-        let (overlay, self_weak, prev_running) = {
+        let (overlay, self_weak, prev_running, prev_top_err) = {
             let guard = self.inner.lock().unwrap();
             let pr: Vec<(String, bool)> = guard
                 .weaves
                 .iter()
                 .map(|(id, w)| (id.clone(), w.summary.is_running))
                 .collect();
+            let p_err = guard
+                .env
+                .stack
+                .front()
+                .filter(|it| matches!(it, Item::Error(_)))
+                .cloned();
             (
                 build_weave_overlay_env(&self.db_path, &guard, &weave_id),
                 guard.self_ref.clone(),
                 pr,
+                p_err,
             )
         };
         let mut env_val = overlay.env;
@@ -3557,6 +3589,8 @@ impl SubverseNode {
         let overlay_modules_len = overlay.overlay_modules_len;
         let program_with_handler = format!("{trimmed} handle");
         let parse_res = serialize::parse_input(&mut env_val, program_with_handler);
+
+        let mut tutorial_forwarded_input: Option<Item> = None;
 
         let (outcome, peer_assoc_out, msg_writes, updated_weaves) = match parse_res {
             Ok(_) => {
@@ -3569,6 +3603,7 @@ impl SubverseNode {
                 // Unwrap top-of-stack Subverse axiom errors cleanly while preserving restored inputs
                 let mut unwrapped_subverse_err: Option<String> = None;
                 if let Some(Item::Error(err)) = env_val.stack.front().cloned() {
+                    let is_new_err = prev_top_err.as_ref() != env_val.stack.front();
                     let is_subverse = err
                         .data
                         .get(&fit!("asked"))
@@ -3582,9 +3617,65 @@ impl SubverseNode {
                             .data
                             .get(&fit!("reason"))
                             .and_then(item_as_str)
-                            .unwrap_or_else(|| format!("{err:?}"));
+                            .unwrap_or_else(|| format_kcats_error_summary(&err));
                         env_val.stack.pop_front();
                         unwrapped_subverse_err = Some(reason);
+                    } else if is_new_err && weave_id == "weave_kcats_tutorial" {
+                        let trace_words: Vec<String> = match err.data.get(&fit!("trace")) {
+                            Some(Item::List(l)) => l.iter().map(|v| v.emit()).collect(),
+                            Some(other) => vec![other.emit()],
+                            None => Vec::new(),
+                        };
+                        let unwound_words: Vec<String> = match err.data.get(&fit!("unwound")) {
+                            Some(Item::List(l)) => l.iter().map(|v| v.emit()).collect(),
+                            Some(other) => vec![other.emit()],
+                            None => Vec::new(),
+                        };
+                        let reason = err
+                            .reason()
+                            .and_then(item_as_str)
+                            .or_else(|| err.data.get(&fit!("reason")).and_then(item_as_str))
+                            .unwrap_or_else(|| "Execution error".to_string());
+                        let is_empty_check_answer = reason == "not enough items on stack"
+                            && (trace_words.iter().any(|w| w == "check-answer")
+                                || trimmed == "check-answer");
+                        let unwound_check_answer =
+                            unwound_words.iter().any(|w| w == "check-answer");
+                        if is_empty_check_answer {
+                            env_val.stack.pop_front();
+                            tutorial_forwarded_input = Some(
+                                assoc::Association::derive_iter([(
+                                    fit!("cmd"),
+                                    "empty-check".to_string().fit(),
+                                )])
+                                .fit(),
+                            );
+                        } else if unwound_check_answer {
+                            env_val.stack.pop_front();
+                            let trace_str = trace_words.first().cloned().unwrap_or_default();
+                            let actual_word = if reason == "word is not defined" {
+                                err.data
+                                    .get(&fit!("actual"))
+                                    .map(|v| v.emit())
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            let full_reason = if !actual_word.is_empty() {
+                                format!("{reason}: {actual_word}")
+                            } else {
+                                reason
+                            };
+                            tutorial_forwarded_input = Some(
+                                assoc::Association::derive_iter([
+                                    (fit!("cmd"), "check-error".to_string().fit()),
+                                    (fit!("code"), trimmed.to_string().fit()),
+                                    (fit!("reason"), full_reason.fit()),
+                                    (fit!("trace"), trace_str.fit()),
+                                ])
+                                .fit(),
+                            );
+                        }
                     }
                 }
 
@@ -3655,8 +3746,11 @@ impl SubverseNode {
                         }
                     }
                     let err_msg = blocked_errs.into_iter().next().or_else(|| {
+                        if prev_top_err.as_ref() == guard.env.stack.front() {
+                            return None;
+                        }
                         match guard.env.stack.front() {
-                            Some(Item::Error(e)) => Some(format!("{e:?}")),
+                            Some(Item::Error(e)) => Some(format_kcats_error_summary(e)),
                             _ => None,
                         }
                     });
@@ -3686,18 +3780,58 @@ impl SubverseNode {
                 let mut guard = self.inner.lock().unwrap();
                 guard.env = env_val;
                 let peer_assoc = guard.peer_assoc.clone();
-                (
-                    EvalOutcome {
-                        ok: false,
-                        error_message: Some(format!("{e:?}")),
-                        stack_depth: depth,
-                    },
-                    peer_assoc,
-                    Vec::new(),
-                    Vec::new(),
-                )
+                let parse_reason = e
+                    .reason()
+                    .and_then(item_as_str)
+                    .or_else(|| e.data.get(&fit!("reason")).and_then(item_as_str))
+                    .unwrap_or_else(|| format_kcats_error_summary(&e));
+                if weave_id == "weave_kcats_tutorial" && trimmed.contains("check-answer") {
+                    tutorial_forwarded_input = Some(
+                        assoc::Association::derive_iter([
+                            (fit!("cmd"), "check-error".to_string().fit()),
+                            (fit!("code"), trimmed.to_string().fit()),
+                            (fit!("reason"), parse_reason.fit()),
+                            (fit!("trace"), String::new().fit()),
+                        ])
+                        .fit(),
+                    );
+                    (
+                        EvalOutcome {
+                            ok: true,
+                            error_message: None,
+                            stack_depth: depth,
+                        },
+                        peer_assoc,
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                } else {
+                    (
+                        EvalOutcome {
+                            ok: false,
+                            error_message: Some(parse_reason),
+                            stack_depth: depth,
+                        },
+                        peer_assoc,
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                }
             }
         };
+
+        if let Some(tut_payload) = tutorial_forwarded_input {
+            let tx_opt = {
+                let guard = self.inner.lock().unwrap();
+                guard
+                    .weaves
+                    .get("weave_kcats_tutorial")
+                    .and_then(|w| w.local_input_pipe.as_ref().and_then(|p| p.sender.clone()))
+            };
+            if let Some(tx) = tx_opt {
+                let _ = tx.send(wrap_weave_input_envelope("module", tut_payload));
+            }
+        }
 
         if !msg_writes.is_empty() {
             let publish_root = self.keys_snapshot();

@@ -1095,8 +1095,16 @@ pub fn suggest_words_for_draft_with_context(
         let (module, is_peer_word) = resolve_module_and_peer(entry, w_str, ctx);
         *module_counts.entry(module.clone()).or_insert(0) += 1;
 
-        let boost = boosts.get(w_str).copied().unwrap_or(0);
-        let (score, is_primary) = score_fitting_word(
+        let is_error_tos = proj_stack.first().is_some_and(|s| match s {
+            ProjectedSlot::Concrete(Item::Error(_)) => true,
+            ProjectedSlot::Abstract { type_name, .. } => type_name == "error",
+            _ => false,
+        });
+        let mut boost = boosts.get(w_str).copied().unwrap_or(0);
+        if is_error_tos && w_str == "🗑️" {
+            boost += 120;
+        }
+        let (mut score, mut is_primary) = score_fitting_word(
             w_str,
             entry,
             &proj_stack,
@@ -1105,6 +1113,10 @@ pub fn suggest_words_for_draft_with_context(
             boost,
             is_peer_word,
         );
+        if is_error_tos && w_str == "🗑️" {
+            score += 60;
+            is_primary = true;
+        }
 
         let tie_key = suggest_tie_key(w_str, &entry.names);
         ranked_words.push((
@@ -1623,7 +1635,16 @@ pub fn complete_token_with_context(
         let (fits, slot_checks) =
             check_entry_fits_stack(w_str, entry, &proj_stack, weave_id, env);
         let (module, is_peer_word) = resolve_module_and_peer(entry, w_str, ctx);
-        let boost = boosts.get(w_str).copied().unwrap_or(0);
+        let mut boost = boosts.get(w_str).copied().unwrap_or(0);
+        if w_str == "🗑️"
+            && proj_stack.first().is_some_and(|s| match s {
+                ProjectedSlot::Concrete(Item::Error(_)) => true,
+                ProjectedSlot::Abstract { type_name, .. } => type_name == "error",
+                _ => false,
+            })
+        {
+            boost += 120;
+        }
         let (base_score, _) = if fits {
             score_fitting_word(
                 w_str,

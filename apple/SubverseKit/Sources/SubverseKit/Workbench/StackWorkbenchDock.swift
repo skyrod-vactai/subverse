@@ -255,6 +255,16 @@ public struct StackWorkbenchDock: View {
                 }
                 .buttonStyle(.plain)
                 .help("Drop from Stack (🗑️)")
+            } else if pill.typeName.lowercased() == "error" {
+                Button {
+                    runtime.dropStackSlot(pill.index)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss error from Stack")
             }
         }
         .padding(.horizontal, 10)
