@@ -36,6 +36,17 @@ const SCHEMA_META_TYPES: &[&str] = &[
     "QueryFunction",
 ];
 
+/// Internal workflow engine metadata types that live in schema/system streams and should not
+/// crowd out user data anchors during conversational pre-grounding.
+const INTERNAL_ENGINE_TYPES: &[&str] = &[
+    "State",
+    "Workflow",
+    "AgentPersona",
+    "WorkflowRun",
+    "WorkflowStep",
+    "ToolCall",
+];
+
 fn is_stopword(w: &str) -> bool {
     matches!(
         w,
@@ -311,7 +322,9 @@ pub fn ground_query_scoped(
     let mut data_anchors = Vec::new();
     let mut schema_anchors = Vec::new();
     for node in activated {
-        if node.node_type == "ValueType" {
+        if node.node_type == "ValueType"
+            || INTERNAL_ENGINE_TYPES.contains(&node.node_type.as_str())
+        {
             continue;
         }
         if SCHEMA_META_TYPES.contains(&node.node_type.as_str()) {
@@ -329,18 +342,47 @@ pub fn ground_query_scoped(
     })
 }
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let kept: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{kept}…")
+    } else {
+        kept
+    }
+}
+
 fn clean_anchor_props(props: &Value) -> Value {
     let Some(map) = props.as_object() else {
         return json!({});
     };
     let mut out = serde_json::Map::new();
     for (k, v) in map {
-        if k.starts_with('_') || matches!(k.as_str(), "stream_id" | "body_text" | "text" | "body") {
+        if k.starts_with('_')
+            || matches!(
+                k.as_str(),
+                "stream_id"
+                    | "body_text"
+                    | "text"
+                    | "body"
+                    | "responds_to"
+                    | "replace_key"
+                    | "replace"
+                    | "notify"
+                    | "ui"
+                    | "ui_tree"
+            )
+        {
             continue;
         }
         if let Some(s) = v.as_str() {
-            if s.len() > 200 {
-                out.insert(k.clone(), Value::String(format!("{}…", &s[..200])));
+            out.insert(k.clone(), Value::String(truncate_chars(s, 200)));
+            continue;
+        }
+        if v.is_object() || v.is_array() {
+            let serialized = v.to_string();
+            if serialized.chars().count() > 200 {
+                out.insert(k.clone(), Value::String(truncate_chars(&serialized, 200)));
                 continue;
             }
         }
