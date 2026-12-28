@@ -10769,7 +10769,11 @@ END:VCARD\r\n";
             let texts = item_texts(&laptop);
             let has_lesson = texts
                 .iter()
-                .any(|t| t.contains("Lesson 1.1:") && t.contains("2 3 + 2 *   ──▶   ___"));
+                .any(|t| {
+                    t.contains("Lesson 1.1:")
+                        && t.contains("**Challenge (1/3):**")
+                        && t.contains("2 3 + 2 *   ──▶   ___")
+                });
             let has_prog = texts.iter().any(|t| t.contains("0/11 topics completed"));
             if has_lesson && has_prog {
                 synced_1_1 = true;
@@ -10852,10 +10856,11 @@ END:VCARD\r\n";
                 item_texts(&laptop).iter().any(|t| {
                     t.contains("**1/3** in a row")
                         && t.contains("✅  2 3 + 2 *   ──▶   10")
+                        && t.contains("**Next Challenge (2/3):**")
                         && t.contains("4 ___ +")
                 })
             }),
-            "expected 1/3 streak with filled ✅ trace and Round 1 `4 ___ +`; got: {:?}",
+            "expected 1/3 streak with filled ✅ trace and Round 1 `4 ___ +` labeled Next Challenge (2/3); got: {:?}",
             item_texts(&laptop)
         );
         let has_you_turn = laptop
@@ -10896,32 +10901,40 @@ END:VCARD\r\n";
             "expected streak reset to 0/3 with error trace in tutorial feed; got: {:?}",
             item_texts(&laptop)
         );
-        // Fix Round 1 (`5`) -> streak stays 0/3 and deals Round 2 (`2 3 + ___ * ──▶ 15`)
+        // Fix Round 1 (`5`) -> streak stays 0/3 and deals Round 2 (`2 3 + ___ * ──▶ 15`) as Next Challenge (1/3)
         assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "5 check-answer".to_string()).ok);
         assert!(
             wait_until(4_000, || {
-                item_texts(&laptop)
-                    .iter()
-                    .any(|t| t.contains("streak stays at **0/3**") && t.contains("2 3 + ___ *"))
+                item_texts(&laptop).iter().any(|t| {
+                    t.contains("streak stays at **0/3**")
+                        && t.contains("**Next Challenge (1/3):**")
+                        && t.contains("2 3 + ___ *")
+                })
             }),
-            "retrying a missed problem must keep streak at 0/3 and deal Round 2; got: {:?}",
+            "retrying a missed problem must keep streak at 0/3 and deal Round 2 as Next Challenge (1/3); got: {:?}",
             item_texts(&laptop)
         );
         // Now get 3 fresh problems right in a row on the first try (`3`, `24`, `7`) -> advances to Lesson 1.2 (1/11)!
         assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "3 check-answer".to_string()).ok);
         assert!(
             wait_until(4_000, || {
-                item_texts(&laptop).iter().any(|t| t.contains("4 4 + 3 *   ──▶   ___"))
+                item_texts(&laptop).iter().any(|t| {
+                    t.contains("**Next Challenge (2/3):**")
+                        && t.contains("4 4 + 3 *   ──▶   ___")
+                })
             }),
-            "expected Round 3 `4 4 + 3 * ──▶ ___`; got: {:?}",
+            "expected Round 3 `4 4 + 3 * ──▶ ___` labeled Next Challenge (2/3); got: {:?}",
             item_texts(&laptop)
         );
         assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "24 check-answer".to_string()).ok);
         assert!(
             wait_until(4_000, || {
-                item_texts(&laptop).iter().any(|t| t.contains("7 ___ +   ──▶   14"))
+                item_texts(&laptop).iter().any(|t| {
+                    t.contains("**Next Challenge (3/3):**")
+                        && t.contains("7 ___ +   ──▶   14")
+                })
             }),
-            "expected Round 4 `7 ___ + ──▶ 14`; got: {:?}",
+            "expected Round 4 `7 ___ + ──▶ 14` labeled Next Challenge (3/3); got: {:?}",
             item_texts(&laptop)
         );
         assert!(laptop.eval_kcats("weave_kcats_tutorial".to_string(), "7 check-answer".to_string()).ok);

@@ -270,7 +270,7 @@
               [[starter_edn] lookup-str [📏 0 >] 🛡️ ▶️ [🗑️ [1️⃣] 🎒 "\n\n**Starter:** `{}`" format] [🗑️ ""] ↔️]]
              [lesson-challenge-heading
               [[les] 🔍 lesson-target-streak [1 >] 🛡️ ▶️
-               [🗑️ [1️⃣] 🎒 "\n\n**Challenge (0/{} in a row):** " format]
+               [🗑️ [1️⃣] 🎒 "\n\n**Challenge (1/{}):** " format]
                [🗑️ "\n\n**Challenge:** "]
                ↔️]]
              [problem-equations-block
@@ -378,15 +378,15 @@
              [format-next-round-streak
               [[next_prob target new_streak traces]
                [[[[prompt] lookup-str] [[equations] 🔍 [] or format-equations]] [▶️] 🚜 ▶️ •🗑️ 🍫
-                [over over 🔀 -] •🪄
-                [5️⃣ 4️⃣ 3️⃣ 6️⃣ 5️⃣ 4️⃣ 2️⃣ 1️⃣] 🎒
+                [over over 🔀 👥 1 + ⚓ -] •🪄
+                [6️⃣ 5️⃣ 3️⃣ 7️⃣ 4️⃣ 5️⃣ 2️⃣ 1️⃣] 🎒
                 "✅ Correct! (**{}/{}** in a row — {} more on the first try to advance)\n\n```kcats\n{}\n```\n\n**Next Challenge ({}/{}):** {}\n\n{}" format]
                🤹 •🗑️]]
              [format-next-round-fixed
               [[next_prob target traces]
                [[[[prompt] lookup-str] [[equations] 🔍 [] or format-equations]] [▶️] 🚜 ▶️ •🗑️ 🍫
                 [3️⃣ 3️⃣ 4️⃣ 3️⃣ 2️⃣ 1️⃣] 🎒
-                "✅ Fixed! Since that took more than one try, your streak stays at **0/{}** — solve {} fresh ones in a row on the first try:\n\n```kcats\n{}\n```\n\n**Next Challenge (0/{}):** {}\n\n{}" format]
+                "✅ Fixed! Since that took more than one try, your streak stays at **0/{}** — solve {} fresh ones in a row on the first try:\n\n```kcats\n{}\n```\n\n**Next Challenge (1/{}):** {}\n\n{}" format]
                🤹 •🗑️]]
              [format-next-round
               [👥 [was_first] 🔍 [🗑️ format-next-round-streak] [format-next-round-fixed] ↔️]]
