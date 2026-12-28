@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -43,6 +44,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -84,10 +86,12 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -95,6 +99,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
@@ -293,6 +298,16 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var historyEntries by remember { mutableStateOf<List<HistoryEntry>>(emptyList()) }
 
     var isKcatsMode by remember { mutableStateOf(false) }
+    var feedPinnedToBottom by remember { mutableStateOf(true) }
+    var feedUnreadBelowCount by remember { mutableIntStateOf(0) }
+    var feedForceFollowUntilMs by remember { mutableLongStateOf(0L) }
+    val markWeaveUserSubmit: () -> Unit = {
+        if (activeWeaveId != null && activeWeaveId != "workspace") {
+            feedPinnedToBottom = true
+            feedUnreadBelowCount = 0
+            feedForceFollowUntilMs = SystemClock.uptimeMillis() + 2500L
+        }
+    }
     var composerText by remember { mutableStateOf("") }
     var composerCursor by remember { mutableIntStateOf(0) }
     var errorBanner by remember { mutableStateOf<String?>(null) }
@@ -1188,6 +1203,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             }
         }
         val runKcatsWord: (String) -> Unit = { w ->
+            markWeaveUserSubmit()
             scope.launch(Dispatchers.IO) {
                 val outcome = node.evalKcats(cidNonNull, w)
                 withContext(Dispatchers.Main) {
@@ -1208,6 +1224,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             if (text.isNotEmpty()) {
                 composerText = ""
                 composerCursor = 0
+                markWeaveUserSubmit()
                 scope.launch(Dispatchers.IO) {
                     if (isWorkspace || !hasLocalInput || isKcatsMode) {
                         val outcome = node.evalKcats(cidNonNull, text)
@@ -1945,6 +1962,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             },
                             onPillDropAtRoot = { slotIdx, rootPos ->
                                 if (hasLocalInput && rootPos.y < dockTopRootY) {
+                                    markWeaveUserSubmit()
                                     scope.launch(Dispatchers.IO) {
                                         val outcome = node.sendStackSlotToWeave(slotIdx.toUInt(), cidNonNull)
                                         withContext(Dispatchers.Main) {
@@ -1956,6 +1974,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             },
                             onSendSlotToWeave = { slotIdx ->
                                 if (hasLocalInput) {
+                                    markWeaveUserSubmit()
                                     scope.launch(Dispatchers.IO) {
                                         val outcome = node.sendStackSlotToWeave(slotIdx.toUInt(), cidNonNull)
                                         withContext(Dispatchers.Main) {
@@ -2109,6 +2128,89 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         val scopeNavBar = activeScope?.takeIf {
                             it.focusId != null || it.branchOnInput
                         }
+                        val headerItem = activeScope
+                            ?.takeIf { it.focusId != null && !it.branchOnInput }
+                            ?.focusedHeader
+                        val colTree = activeScope
+                            ?.takeIf { it.activeMode != CollectionMode.LIST }
+                            ?.collectionTree
+                        val prefixLazyCount =
+                            (if (starterActions.isNotEmpty()) 1 + starterActions.size else 0) +
+                                (if (headerItem != null) 1 else 0)
+                        val totalLazyCount = when {
+                            colTree != null -> prefixLazyCount + 1
+                            isZoomed && displayItems.isEmpty() -> prefixLazyCount + 1
+                            else -> prefixLazyCount + displayItems.size
+                        }
+                        val feedListState = rememberLazyListState()
+                        var prevFeedContextKey by remember { mutableStateOf<String?>(null) }
+                        var prevDisplayCount by remember { mutableIntStateOf(0) }
+                        var prevLastItemId by remember { mutableStateOf<String?>(null) }
+                        var prevFeedHeightPx by remember { mutableIntStateOf(0) }
+
+                        LaunchedEffect(feedListState) {
+                            snapshotFlow {
+                                val info = feedListState.layoutInfo
+                                val total = info.totalItemsCount
+                                val lastVis = info.visibleItemsInfo.lastOrNull()
+                                val nearEnd = total == 0 ||
+                                    !feedListState.canScrollForward ||
+                                    (lastVis != null &&
+                                        lastVis.index >= total - 1 &&
+                                        (lastVis.offset + lastVis.size - info.viewportEndOffset) <= 120)
+                                nearEnd to feedListState.isScrollInProgress
+                            }.collect { (nearEnd, scrolling) ->
+                                if (nearEnd) {
+                                    feedPinnedToBottom = true
+                                    feedUnreadBelowCount = 0
+                                } else if (scrolling && SystemClock.uptimeMillis() > feedForceFollowUntilMs) {
+                                    feedPinnedToBottom = false
+                                }
+                            }
+                        }
+
+                        val feedContextKey =
+                            "${cidNonNull}|${activeScope?.focusId ?: ""}|${activeScope?.activeMode ?: CollectionMode.LIST}"
+                        val latestItemId = displayItems.lastOrNull()?.id
+                        val latestNodeCount = displayItems.lastOrNull()?.content?.nodes?.size ?: 0
+                        LaunchedEffect(feedContextKey, displayItems.size, latestItemId, latestNodeCount) {
+                            val switchedContext = prevFeedContextKey != feedContextKey
+                            val prevCount = prevDisplayCount
+                            val prevLast = prevLastItemId
+                            prevFeedContextKey = feedContextKey
+                            prevDisplayCount = displayItems.size
+                            prevLastItemId = latestItemId
+
+                            if (totalLazyCount <= 0) {
+                                feedUnreadBelowCount = 0
+                                return@LaunchedEffect
+                            }
+                            val lastLazyIdx = (totalLazyCount - 1).coerceAtLeast(0)
+                            if (switchedContext) {
+                                feedPinnedToBottom = true
+                                feedUnreadBelowCount = 0
+                                feedListState.scrollToItem(lastLazyIdx, Int.MAX_VALUE / 4)
+                                return@LaunchedEffect
+                            }
+                            val hasNewItems = displayItems.size > prevCount ||
+                                (displayItems.isNotEmpty() && latestItemId != prevLast && displayItems.size >= prevCount)
+                            val inForceWindow = SystemClock.uptimeMillis() <= feedForceFollowUntilMs
+                            if (hasNewItems || inForceWindow) {
+                                if (feedPinnedToBottom || inForceWindow) {
+                                    feedPinnedToBottom = true
+                                    feedUnreadBelowCount = 0
+                                    val targetIdx = if (inForceWindow && displayItems.size > prevCount && prevCount > 0) {
+                                        (prefixLazyCount + prevCount).coerceIn(0, lastLazyIdx)
+                                    } else {
+                                        lastLazyIdx
+                                    }
+                                    feedListState.animateScrollToItem(targetIdx)
+                                } else if (hasNewItems) {
+                                    feedUnreadBelowCount += (displayItems.size - prevCount).coerceAtLeast(1)
+                                }
+                            }
+                        }
+
                         Column(modifier = Modifier.fillMaxSize()) {
                             if (scopeNavBar != null) {
                                 val rootTitle = displayTitle
@@ -2194,8 +2296,22 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .weight(1f)
+                                    .onSizeChanged { sz ->
+                                        val h = sz.height
+                                        val prevH = prevFeedHeightPx
+                                        prevFeedHeightPx = h
+                                        if (h > 0 && prevH > 0 && h < prevH - 40 && feedPinnedToBottom && totalLazyCount > 0) {
+                                            scope.launch {
+                                                feedListState.scrollToItem(
+                                                    (totalLazyCount - 1).coerceAtLeast(0),
+                                                    Int.MAX_VALUE / 4
+                                                )
+                                            }
+                                        }
+                                    }
                             ) {
                             LazyColumn(
+                                state = feedListState,
                                 modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -2212,6 +2328,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                     items(starterActions, key = { "starter_${it.word}" }) { action ->
                                         Surface(
                                             onClick = {
+                                                markWeaveUserSubmit()
                                                 scope.launch(Dispatchers.IO) {
                                                     val outcome = node.evalKcats(cidNonNull, action.word)
                                                     withContext(Dispatchers.Main) {
@@ -2274,11 +2391,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         }
                                     }
                                 }
-                                val headerItem = activeScope
-                                    ?.takeIf { it.focusId != null && !it.branchOnInput }
-                                    ?.focusedHeader
                                 if (headerItem != null) {
-                                    item(key = "focused_header_${activeScope.focusId}") {
+                                    item(key = "focused_header_${activeScope?.focusId}") {
                                         Surface(
                                             shape = RoundedCornerShape(12.dp),
                                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -2304,11 +2418,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         }
                                     }
                                 }
-                                val colTree = activeScope
-                                    ?.takeIf { it.activeMode != CollectionMode.LIST }
-                                    ?.collectionTree
                                 if (colTree != null) {
-                                    item(key = "scope_collection_${activeScope.focusId ?: "root"}_${activeScope.activeMode}") {
+                                    item(key = "scope_collection_${activeScope?.focusId ?: "root"}_${activeScope?.activeMode}") {
                                         UiTreeView(
                                             tree = colTree,
                                             callbacks = uiCallbacks.copy(hideRootCollectionBar = true),
@@ -2390,6 +2501,53 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                             }
                                         }
                                     }
+                                }
+                            }
+                            if (totalLazyCount > 0 && (feedUnreadBelowCount > 0 || !feedPinnedToBottom)) {
+                                val hasUnread = feedUnreadBelowCount > 0
+                                val pillLabel = if (hasUnread) {
+                                    if (feedUnreadBelowCount == 1) "↓ 1 new message" else "↓ $feedUnreadBelowCount new messages"
+                                } else {
+                                    "↓ Latest"
+                                }
+                                Surface(
+                                    onClick = {
+                                        feedPinnedToBottom = true
+                                        feedUnreadBelowCount = 0
+                                        scope.launch {
+                                            feedListState.animateScrollToItem(
+                                                (totalLazyCount - 1).coerceAtLeast(0),
+                                                Int.MAX_VALUE / 4
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(bottom = 12.dp, end = 12.dp),
+                                    shape = CircleShape,
+                                    color = if (hasUnread) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f)
+                                    },
+                                    contentColor = if (hasUnread) {
+                                        MaterialTheme.colorScheme.onPrimary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    shadowElevation = 4.dp,
+                                    border = if (hasUnread) {
+                                        null
+                                    } else {
+                                        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                    }
+                                ) {
+                                    Text(
+                                        text = pillLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (hasUnread) FontWeight.SemiBold else FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                    )
                                 }
                             }
                             }

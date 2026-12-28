@@ -80,6 +80,14 @@ public final class SubverseRuntime {
     public private(set) var activeWeavePersonaStatus: WeavePersonaStatus?
     public private(set) var activeContactProvenance: ContactProvenance?
     public private(set) var lastEvalOutput: String?
+    public private(set) var weaveSubmitSeq: UInt64 = 0
+    public private(set) var lastWeaveSubmitAt: Date = .distantPast
+
+    public func markWeaveUserSubmit(weaveId: String?) {
+        guard let wid = weaveId, wid != "workspace" else { return }
+        weaveSubmitSeq &+= 1
+        lastWeaveSubmitAt = Date()
+    }
 
     public var selectedWeaveId: String? = "workspace"
     public var selectedStackSlot: UInt32?
@@ -1293,6 +1301,7 @@ public final class SubverseRuntime {
         guard let node, let wid = selectedWeaveId else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        markWeaveUserSubmit(weaveId: wid)
         Task.detached(priority: .userInitiated) { [weak self] in
             node.sendToWeave(weaveId: wid, text: trimmed)
             await MainActor.run {
@@ -1305,6 +1314,7 @@ public final class SubverseRuntime {
     public func evalSmokeKcats(_ code: String, weaveId: String? = nil) {
         guard let node else { return }
         let wid = weaveId ?? selectedWeaveId ?? "workspace"
+        markWeaveUserSubmit(weaveId: wid)
         let inspectedIdx = self.selectedStackSlot
         Task.detached(priority: .userInitiated) { [weak self] in
             let outcome = node.evalKcats(weaveId: wid, code: code)
@@ -1415,6 +1425,7 @@ public final class SubverseRuntime {
 
     public func sendStackSlotToWeave(slotIdx: UInt32, weaveId: String) {
         guard let node else { return }
+        markWeaveUserSubmit(weaveId: weaveId)
         Task.detached(priority: .userInitiated) { [weak self] in
             let outcome = node.sendStackSlotToWeave(slotIdx: slotIdx, weaveId: weaveId)
             await self?.syncStackAndSuggestions(node: node, weaveId: weaveId)
@@ -1432,6 +1443,7 @@ public final class SubverseRuntime {
 
     public func sendSelectedStackSlotsToWeave(weaveId: String) {
         guard let node, !selectedStackSlots.isEmpty else { return }
+        markWeaveUserSubmit(weaveId: weaveId)
         let indicesAsc = selectedStackSlots.sorted()
         selectedStackSlots.removeAll()
         Task.detached(priority: .userInitiated) { [weak self] in

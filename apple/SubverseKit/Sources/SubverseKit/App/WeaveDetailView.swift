@@ -34,6 +34,11 @@ public struct WeaveDetailView: View {
     @State private var showNotifyPolicySheet: Bool = false
     @State private var showQrIntroFromHelp: Bool = false
     @State private var isDropTargetedOnTimeline: Bool = false
+    @State private var feedPinnedToBottom: Bool = true
+    @State private var feedUnreadBelowCount: Int = 0
+    @State private var prevFeedContextKey: String?
+    @State private var prevItemCount: Int = 0
+    @State private var prevLastItemId: String?
 
     public init(runtime: SubverseRuntime, weave: WeaveSummary) {
         self.runtime = runtime
@@ -730,47 +735,158 @@ public struct WeaveDetailView: View {
         }
     }
 
+    private var feedContextKey: String {
+        "\(weave.weaveId)|\(scope?.focusId ?? "")|\(scope?.activeMode.rawValue ?? 0)"
+    }
+
     private var timelineArea: some View {
         ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    if let headerItem = scope?.focusedHeader {
-                        UiTreeView(tree: headerItem.content, callbacks: renderCallbacks)
-                            .padding(.bottom, 4)
-                        Divider()
-                    }
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        if let headerItem = scope?.focusedHeader {
+                            UiTreeView(tree: headerItem.content, callbacks: renderCallbacks)
+                                .padding(.bottom, 4)
+                            Divider()
+                        }
 
-                    if let colTree = scope?.collectionTree, scope?.activeMode != .list {
-                        UiTreeView(tree: colTree, callbacks: renderCallbacks)
-                    } else if items.isEmpty {
-                        ContentUnavailableView(
-                            "No Messages Yet",
-                            systemImage: "bubble.left.and.bubble.right",
-                            description: Text("Send a message below—or drag any item from your Stack into this conversation.")
-                        )
-                        .padding(.top, 48)
-                    } else {
-                        ForEach(items, id: \.id) { item in
-                            UiTreeView(tree: item.content, callbacks: renderCallbacks)
-                                .id(item.id)
+                        if let colTree = scope?.collectionTree, scope?.activeMode != .list {
+                            UiTreeView(tree: colTree, callbacks: renderCallbacks)
+                        } else if items.isEmpty {
+                            ContentUnavailableView(
+                                "No Messages Yet",
+                                systemImage: "bubble.left.and.bubble.right",
+                                description: Text("Send a message below—or drag any item from your Stack into this conversation.")
+                            )
+                            .padding(.top, 48)
+                        } else {
+                            ForEach(items, id: \.id) { item in
+                                UiTreeView(tree: item.content, callbacks: renderCallbacks)
+                                    .id(item.id)
+                            }
                         }
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-            }
-            .onChange(of: items.last?.id) { _, lastId in
-                if let lastId {
-                    withAnimation(.easeOut(duration: 0.2)) {
+                .defaultScrollAnchor(.bottom)
+                .onScrollGeometryChange(for: Bool.self) { geo in
+                    let remaining = max(
+                        0,
+                        geo.contentSize.height - geo.containerSize.height - geo.contentOffset.y + geo.contentInsets.bottom
+                    )
+                    return geo.contentSize.height <= geo.containerSize.height + 4 || remaining <= 80
+                } action: { _, nearBottom in
+                    if nearBottom {
+                        feedPinnedToBottom = true
+                        feedUnreadBelowCount = 0
+                    } else if Date().timeIntervalSince(runtime.lastWeaveSubmitAt) > 2.5 {
+                        feedPinnedToBottom = false
+                    }
+                }
+                .onChange(of: feedContextKey) { _, newKey in
+                    prevFeedContextKey = newKey
+                    prevItemCount = items.count
+                    prevLastItemId = items.last?.id
+                    feedPinnedToBottom = true
+                    feedUnreadBelowCount = 0
+                    if let lastId = items.last?.id {
                         proxy.scrollTo(lastId, anchor: .bottom)
                     }
                 }
+                .onChange(of: items.count) { _, _ in
+                    handleFeedItemsUpdate(proxy: proxy)
+                }
+                .onChange(of: items.last?.id) { _, _ in
+                    handleFeedItemsUpdate(proxy: proxy)
+                }
+                .onChange(of: runtime.weaveSubmitSeq) { _, _ in
+                    feedPinnedToBottom = true
+                    feedUnreadBelowCount = 0
+                    if let lastId = items.last?.id {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo(lastId, anchor: .bottom)
+                        }
+                    }
+                }
+                .onAppear {
+                    prevFeedContextKey = feedContextKey
+                    prevItemCount = items.count
+                    prevLastItemId = items.last?.id
+                    feedPinnedToBottom = true
+                    feedUnreadBelowCount = 0
+                    if let lastId = items.last?.id {
+                        proxy.scrollTo(lastId, anchor: .bottom)
+                    }
+                }
+
+                if !items.isEmpty && (feedUnreadBelowCount > 0 || !feedPinnedToBottom) {
+                    let hasUnread = feedUnreadBelowCount > 0
+                    let label = hasUnread
+                        ? (feedUnreadBelowCount == 1 ? "↓ 1 new message" : "↓ \(feedUnreadBelowCount) new messages")
+                        : "↓ Latest"
+                    Button {
+                        feedPinnedToBottom = true
+                        feedUnreadBelowCount = 0
+                        if let lastId = items.last?.id {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo(lastId, anchor: .bottom)
+                            }
+                        }
+                    } label: {
+                        Text(label)
+                            .font(.caption.weight(hasUnread ? .semibold : .medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(hasUnread ? Color.accentColor : Color.secondary.opacity(0.28))
+                    .clipShape(Capsule())
+                    .shadow(radius: 3, y: 1)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 12)
+                }
             }
-            .onAppear {
-                if let lastId = items.last?.id {
+        }
+    }
+
+    private func handleFeedItemsUpdate(proxy: ScrollViewProxy) {
+        let curKey = feedContextKey
+        let prevCount = prevItemCount
+        let prevLast = prevLastItemId
+        let switched = prevFeedContextKey != curKey
+        prevFeedContextKey = curKey
+        prevItemCount = items.count
+        prevLastItemId = items.last?.id
+
+        guard let lastId = items.last?.id else {
+            feedUnreadBelowCount = 0
+            return
+        }
+        if switched {
+            feedPinnedToBottom = true
+            feedUnreadBelowCount = 0
+            proxy.scrollTo(lastId, anchor: .bottom)
+            return
+        }
+        let hasNew = items.count > prevCount || (lastId != prevLast && items.count >= prevCount)
+        guard hasNew else { return }
+        let inForce = Date().timeIntervalSince(runtime.lastWeaveSubmitAt) <= 2.5
+        if feedPinnedToBottom || inForce {
+            feedPinnedToBottom = true
+            feedUnreadBelowCount = 0
+            if inForce && items.count > prevCount + 1 && prevCount > 0 {
+                let firstNewId = items[prevCount].id
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo(firstNewId, anchor: .top)
+                }
+            } else {
+                withAnimation(.easeOut(duration: 0.2)) {
                     proxy.scrollTo(lastId, anchor: .bottom)
                 }
             }
+        } else {
+            feedUnreadBelowCount += max(1, items.count - prevCount)
         }
     }
 

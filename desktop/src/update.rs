@@ -118,14 +118,61 @@ impl SubverseDesktop {
         self.weave_persona_statuses = map;
     }
 
+    pub(crate) fn mark_weave_user_submit(&mut self) {
+        if self
+            .active_weave_id
+            .as_deref()
+            .is_some_and(|w| w != "workspace")
+        {
+            self.weave_feed_at_bottom = true;
+            self.weave_feed_unread_below = 0;
+            self.weave_feed_force_follow_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(2500));
+            self.pending_weave_scroll_bottom = true;
+        }
+    }
+
     pub(crate) fn refresh_active_weave_scope(&mut self, wid: &str) {
+        let prev_ctx = self.weave_feed_last_ctx.clone();
+        let prev_len = self.weave_items.len();
+        let prev_last_id = self.weave_items.last().map(|i| i.id.clone());
+
         if wid == "workspace" {
             self.weave_scope = None;
             self.weave_items = self.node.weave_items(wid.to_string());
+            self.weave_feed_last_ctx = Some((wid.to_string(), None));
+            self.weave_feed_unread_below = 0;
         } else {
             let scope = self.node.weave_scope_view(wid.to_string());
+            let focus_id = scope.focus_id.clone();
             self.weave_items = scope.items.clone();
             self.weave_scope = Some(scope);
+
+            let next_ctx = (wid.to_string(), focus_id);
+            let switched = prev_ctx.as_ref() != Some(&next_ctx);
+            self.weave_feed_last_ctx = Some(next_ctx);
+
+            let next_len = self.weave_items.len();
+            let next_last_id = self.weave_items.last().map(|i| i.id.clone());
+            let has_new = next_len > prev_len
+                || (next_len > 0 && next_last_id != prev_last_id && next_len >= prev_len);
+            let in_force = self
+                .weave_feed_force_follow_until
+                .is_some_and(|t| std::time::Instant::now() <= t);
+
+            if switched {
+                self.weave_feed_at_bottom = true;
+                self.weave_feed_unread_below = 0;
+                self.pending_weave_scroll_bottom = true;
+            } else if has_new || in_force {
+                if self.weave_feed_at_bottom || in_force {
+                    self.weave_feed_at_bottom = true;
+                    self.weave_feed_unread_below = 0;
+                    self.pending_weave_scroll_bottom = true;
+                } else if has_new {
+                    self.weave_feed_unread_below += next_len.saturating_sub(prev_len).max(1);
+                }
+            }
         }
     }
 
@@ -341,6 +388,7 @@ impl SubverseDesktop {
         if trimmed.is_empty() {
             return;
         }
+        self.mark_weave_user_submit();
         let outcome = self.node.eval_kcats(self.active_context_id(), trimmed);
         if outcome.ok {
             self.last_error = None;
@@ -760,7 +808,7 @@ impl SubverseDesktop {
             }
 
             Message::SendToWeave => {
-                if let Some(ref wid) = self.active_weave_id {
+                if let Some(wid) = self.active_weave_id.clone() {
                     let writable = self
                         .active_weave_persona_status
                         .as_ref()
@@ -780,6 +828,7 @@ impl SubverseDesktop {
                     } else {
                         let msg = self.input_draft.trim().to_string();
                         if !msg.is_empty() {
+                            self.mark_weave_user_submit();
                             self.node.send_to_weave(wid.clone(), msg);
                             self.input_draft.clear();
                             self.refresh_weaves();
@@ -961,6 +1010,9 @@ impl SubverseDesktop {
                             .get(drag.slot as usize)
                             .is_some_and(|p| p.can_send_to_weave);
                         if accepts_input && can_send {
+                            if self.active_weave_id.as_deref() == Some(wid.as_str()) {
+                                self.mark_weave_user_submit();
+                            }
                             let out = self.node.send_stack_slot_to_weave(drag.slot, wid.clone());
                             if !out.ok {
                                 self.last_error = out.error_message;
@@ -1046,6 +1098,7 @@ impl SubverseDesktop {
 
             Message::SendSlotToWeave(slot_idx) => {
                 if let Some(ref wid) = self.active_weave_id.clone() {
+                    self.mark_weave_user_submit();
                     let out = self.node.send_stack_slot_to_weave(slot_idx, wid.clone());
                     if !out.ok {
                         self.last_error = out.error_message;
@@ -2902,6 +2955,37 @@ impl SubverseDesktop {
             }
 
             Message::PaneDragged(_) => {}
+
+            Message::WeaveFeedScrolled(viewport) => {
+                let bounds = viewport.bounds();
+                let content = viewport.content_bounds();
+                let offset = viewport.absolute_offset();
+                let remaining = (content.height - bounds.height - offset.y).max(0.0);
+                let near_bottom = content.height <= bounds.height + 4.0 || remaining <= 72.0;
+                if near_bottom {
+                    self.weave_feed_at_bottom = true;
+                    self.weave_feed_unread_below = 0;
+                } else if !self
+                    .weave_feed_force_follow_until
+                    .is_some_and(|t| std::time::Instant::now() <= t)
+                {
+                    self.weave_feed_at_bottom = false;
+                }
+            }
+
+            Message::JumpWeaveFeedToBottom => {
+                self.weave_feed_at_bottom = true;
+                self.weave_feed_unread_below = 0;
+                self.pending_weave_scroll_bottom = true;
+            }
+        }
+
+        if self.pending_weave_scroll_bottom {
+            self.pending_weave_scroll_bottom = false;
+            return scrollable::snap_to(
+                DocScope::WeaveFeed.scrollable_id(),
+                scrollable::RelativeOffset::END,
+            );
         }
 
         Task::none()

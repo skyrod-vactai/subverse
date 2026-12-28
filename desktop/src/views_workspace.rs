@@ -772,6 +772,7 @@ impl SubverseDesktop {
                     .width(Length::Fill),
             )
             .id(DocScope::WeaveFeed.scrollable_id())
+            .on_scroll(Message::WeaveFeedScrolled)
             .height(Length::Fill)
             .into()
         };
@@ -836,7 +837,7 @@ impl SubverseDesktop {
             }
         }
 
-        let items_area: Element<'_, Message> = if let Some(overlay) = floating_mode_overlay {
+        let mut items_area: Element<'_, Message> = if let Some(overlay) = floating_mode_overlay {
             stack![items_body, overlay]
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -844,6 +845,47 @@ impl SubverseDesktop {
         } else {
             items_body
         };
+
+        if !display_items.is_empty()
+            && (self.weave_feed_unread_below > 0 || !self.weave_feed_at_bottom)
+        {
+            let has_unread = self.weave_feed_unread_below > 0;
+            let pill_label = if has_unread {
+                if self.weave_feed_unread_below == 1 {
+                    "↓ 1 new message".to_string()
+                } else {
+                    format!("↓ {} new messages", self.weave_feed_unread_below)
+                }
+            } else {
+                "↓ Latest".to_string()
+            };
+            let jump_btn = if has_unread {
+                button(text(pill_label).size(12))
+                    .padding([6, 12])
+                    .style(primary_button(dark, 16.0))
+                    .on_press(Message::JumpWeaveFeedToBottom)
+            } else {
+                button(text(pill_label).size(12))
+                    .padding([6, 12])
+                    .style(subtle_button(dark, true, 16.0))
+                    .on_press(Message::JumpWeaveFeedToBottom)
+            };
+            let jump_overlay = container(jump_btn)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Right)
+                .align_y(iced::alignment::Vertical::Bottom)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 20.0,
+                    bottom: 12.0,
+                    left: 0.0,
+                });
+            items_area = stack![items_area, jump_overlay]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
 
         weave_inner = weave_inner.push(items_area);
 
