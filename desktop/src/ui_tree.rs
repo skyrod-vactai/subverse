@@ -1132,7 +1132,7 @@ fn render_ui_node<'a>(
             let bubble = container(bubble_col)
                 .padding([8, 12])
                 .width(Length::Shrink)
-                .max_width(580.0)
+                .max_width(860.0)
                 .style(message_bubble_box(dark, *is_own));
 
             let rel_footer = if show_actions {
@@ -1166,6 +1166,12 @@ fn render_ui_node<'a>(
                     msg_col = msg_col.push(container(bottom_row).padding([0, 4]));
                 }
                 container(msg_col)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                        left: 24.0,
+                    })
                     .width(Length::Fill)
                     .align_x(Alignment::End)
                     .into()
@@ -1209,6 +1215,12 @@ fn render_ui_node<'a>(
                     msg_col = msg_col.push(container(rf).padding([0, 4]));
                 }
                 container(msg_col)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 24.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
                     .width(Length::Fill)
                     .align_x(Alignment::Start)
                     .into()

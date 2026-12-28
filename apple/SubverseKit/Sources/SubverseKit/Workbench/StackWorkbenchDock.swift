@@ -88,16 +88,7 @@ public struct StackWorkbenchDock: View {
 
             stackHeaderBar
 
-            if runtime.stackPills.isEmpty {
-                HStack {
-                    Text("Stack is empty — tap + on any card or evaluate kcats expressions.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 8)
-            } else {
+            if !runtime.stackPills.isEmpty {
                 stackStripRow
             }
         }
@@ -108,7 +99,7 @@ public struct StackWorkbenchDock: View {
 
     private var stackHeaderBar: some View {
         HStack(spacing: 8) {
-            Text("Stack (\(runtime.stackPills.count)) · ToS Left")
+            Text(runtime.stackPills.isEmpty ? "Stack · Empty" : "Stack (\(runtime.stackPills.count)) · ToS Left")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 

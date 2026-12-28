@@ -1172,13 +1172,20 @@ impl SubverseDesktop {
             Message::EditorOpenBracket => {
                 let draft = draft_before_cursor(&self.editor);
                 let scan = subverse_core::word_help::tokenize_kcats_draft(&draft);
-                if self.editor.selection().is_none() && !scan.in_string && !scan.in_comment {
-                    self.editor
-                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
-                            Arc::new("[]".to_string()),
-                        )));
-                    self.editor
-                        .perform(text_editor::Action::Move(text_editor::Motion::Left));
+                if !scan.in_string && !scan.in_comment {
+                    if let Some(selected) = self.editor.selection() {
+                        self.editor
+                            .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                                Arc::new(format!("[{selected}]")),
+                            )));
+                    } else {
+                        self.editor
+                            .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                                Arc::new("[]".to_string()),
+                            )));
+                        self.editor
+                            .perform(text_editor::Action::Move(text_editor::Motion::Left));
+                    }
                 } else {
                     self.editor
                         .perform(text_editor::Action::Edit(text_editor::Edit::Insert('[')));
@@ -1208,16 +1215,21 @@ impl SubverseDesktop {
             Message::EditorBackspace => {
                 let draft = draft_before_cursor(&self.editor);
                 let scan = subverse_core::word_help::tokenize_kcats_draft(&draft);
-                if self.editor.selection().is_none()
-                    && !scan.in_string
-                    && !scan.in_comment
-                    && draft.ends_with('[')
-                    && char_after_cursor(&self.editor) == Some(']')
-                {
-                    self.editor
-                        .perform(text_editor::Action::Edit(text_editor::Edit::Backspace));
-                    self.editor
-                        .perform(text_editor::Action::Edit(text_editor::Edit::Delete));
+                if self.editor.selection().is_none() && !scan.in_string && !scan.in_comment {
+                    if draft.ends_with('[') && char_after_cursor(&self.editor) == Some(']') {
+                        self.editor
+                            .perform(text_editor::Action::Edit(text_editor::Edit::Backspace));
+                        self.editor
+                            .perform(text_editor::Action::Edit(text_editor::Edit::Delete));
+                    } else if draft.ends_with("[]") {
+                        self.editor
+                            .perform(text_editor::Action::Edit(text_editor::Edit::Backspace));
+                        self.editor
+                            .perform(text_editor::Action::Edit(text_editor::Edit::Backspace));
+                    } else {
+                        self.editor
+                            .perform(text_editor::Action::Edit(text_editor::Edit::Backspace));
+                    }
                 } else {
                     self.editor
                         .perform(text_editor::Action::Edit(text_editor::Edit::Backspace));

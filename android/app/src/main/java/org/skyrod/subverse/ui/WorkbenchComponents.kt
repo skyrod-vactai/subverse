@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.DisableSelection
@@ -78,12 +79,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isShiftPressed
@@ -502,6 +505,129 @@ fun insertPairedDelimiter(current: TextFieldValue, open: String, close: String):
 }
 
 /**
+ * Applies balanced bracket pairing for interactive `kcats` typing and deletion:
+ * - Typing `[` outside strings/comments inserts `[]` with cursor inside (or wraps active selection).
+ * - Typing `]` right before an existing `]` outside strings/comments skips over it.
+ * - Deleting either `[` or `]` of an empty `[]` pair outside strings/comments deletes both brackets.
+ */
+fun applyKcatsBracketPairing(
+    previous: TextFieldValue,
+    incoming: TextFieldValue
+): TextFieldValue {
+    val oldText = previous.text
+    val newText = incoming.text
+    if (oldText == newText) return incoming
+
+    val oldStart = previous.selection.min.coerceIn(0, oldText.length)
+    val oldEnd = previous.selection.max.coerceIn(0, oldText.length)
+
+    // 1. Typing `[` with a non-empty selection wraps the selection in `[...]`
+    if (oldStart < oldEnd &&
+        incoming.selection.collapsed &&
+        incoming.selection.start == oldStart + 1 &&
+        newText == oldText.substring(0, oldStart) + "[" + oldText.substring(oldEnd)
+    ) {
+        val scan = scanKcatsDraftPrefix(oldText.substring(0, oldStart))
+        if (!scan.inString && !scan.inComment) {
+            val selected = oldText.substring(oldStart, oldEnd)
+            val wrapped = "[$selected]"
+            val result = oldText.substring(0, oldStart) + wrapped + oldText.substring(oldEnd)
+            return TextFieldValue(
+                text = result,
+                selection = TextRange(oldStart + wrapped.length)
+            )
+        }
+        return incoming
+    }
+
+    if (!previous.selection.collapsed || !incoming.selection.collapsed) {
+        return incoming
+    }
+
+    val pos = oldStart
+    val newPos = incoming.selection.start.coerceIn(0, newText.length)
+
+    // 2. Single character inserted at `pos`
+    if (newText.length == oldText.length + 1 &&
+        newPos == pos + 1 &&
+        newText.substring(0, pos) == oldText.substring(0, pos) &&
+        newText.substring(pos + 1) == oldText.substring(pos)
+    ) {
+        val inserted = newText[pos]
+        val scan = scanKcatsDraftPrefix(oldText.substring(0, pos))
+        if (!scan.inString && !scan.inComment) {
+            if (inserted == '[') {
+                val result = oldText.substring(0, pos) + "[]" + oldText.substring(pos)
+                return TextFieldValue(
+                    text = result,
+                    selection = TextRange(pos + 1)
+                )
+            }
+            if (inserted == ']' && pos < oldText.length && oldText[pos] == ']') {
+                return TextFieldValue(
+                    text = oldText,
+                    selection = TextRange(pos + 1)
+                )
+            }
+        }
+        return incoming
+    }
+
+    // 3. Single character deleted (Backspace at `pos - 1` or forward Delete at `pos`)
+    if (oldText.length == newText.length + 1) {
+        // 3a. Backspace deleted character at `pos - 1`
+        if (pos > 0 &&
+            newPos == pos - 1 &&
+            newText == oldText.substring(0, pos - 1) + oldText.substring(pos)
+        ) {
+            val deleted = oldText[pos - 1]
+            // Cursor was between `[` and `]` (`[|]`): delete both
+            if (deleted == '[' && pos < oldText.length && oldText[pos] == ']') {
+                val scan = scanKcatsDraftPrefix(oldText.substring(0, pos - 1))
+                if (!scan.inString && !scan.inComment) {
+                    val result = oldText.substring(0, pos - 1) + oldText.substring(pos + 1)
+                    return TextFieldValue(
+                        text = result,
+                        selection = TextRange(pos - 1)
+                    )
+                }
+            }
+            // Cursor was right after empty `[]` (`[]|`): delete both
+            if (deleted == ']' && pos >= 2 && oldText[pos - 2] == '[') {
+                val scan = scanKcatsDraftPrefix(oldText.substring(0, pos - 2))
+                if (!scan.inString && !scan.inComment) {
+                    val result = oldText.substring(0, pos - 2) + oldText.substring(pos)
+                    return TextFieldValue(
+                        text = result,
+                        selection = TextRange(pos - 2)
+                    )
+                }
+            }
+        }
+
+        // 3b. Forward Delete removed `[` at `pos` when immediately followed by `]`
+        if (pos < oldText.length &&
+            newPos == pos &&
+            newText == oldText.substring(0, pos) + oldText.substring(pos + 1) &&
+            oldText[pos] == '[' &&
+            pos + 1 < oldText.length &&
+            oldText[pos + 1] == ']'
+        ) {
+            val scan = scanKcatsDraftPrefix(oldText.substring(0, pos))
+            if (!scan.inString && !scan.inComment) {
+                val result = oldText.substring(0, pos) + oldText.substring(pos + 2)
+                return TextFieldValue(
+                    text = result,
+                    selection = TextRange(pos)
+                )
+            }
+        }
+    }
+
+    return incoming
+}
+
+/**
  * Returns whether the composer dock is operating in kcats REPL mode (and should therefore display
  * kcats word hints and completions) rather than plain message mode.
  */
@@ -731,13 +857,13 @@ private fun KcatsCompletionsStrip(
         modifier = Modifier
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 10.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(horizontal = 8.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         completions.forEach { comp ->
             val isInspected = inspectedWordName == comp.word
-            val shape = RoundedCornerShape(10.dp)
+            val shape = RoundedCornerShape(9.dp)
             val borderColor = when {
                 isInspected -> accent
                 comp.fitsStack -> accent.copy(alpha = 0.45f)
@@ -750,7 +876,7 @@ private fun KcatsCompletionsStrip(
             }
             Row(
                 modifier = Modifier
-                    .height(30.dp)
+                    .height(28.dp)
                     .clip(shape)
                     .background(bgColor, shape)
                     .border(BorderStroke(if (isInspected) 1.5.dp else 1.dp, borderColor), shape)
@@ -758,7 +884,7 @@ private fun KcatsCompletionsStrip(
                         onClick = { onApplyCompletion(comp) },
                         onLongClick = { onInspectWord(comp.word) }
                     )
-                    .padding(horizontal = 9.dp),
+                    .padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
@@ -824,7 +950,7 @@ private fun SuggestedWordChip(
 
     Box(
         modifier = Modifier
-            .height(32.dp)
+            .height(28.dp)
             .clip(shape)
             .background(containerColor, shape)
             .then(if (border != null) Modifier.border(border, shape) else Modifier)
@@ -832,7 +958,7 @@ private fun SuggestedWordChip(
                 onClick = onClick,
                 onLongClick = onLongClick
             )
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -1130,7 +1256,7 @@ private fun KcatsWordPalette(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 4.dp),
+                .padding(horizontal = 8.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -1139,7 +1265,7 @@ private fun KcatsWordPalette(
                     .weight(1f)
                     .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 if (suggestedWords.isNotEmpty()) {
                     DockMiniChip(
@@ -1168,7 +1294,7 @@ private fun KcatsWordPalette(
             }
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 DockMiniChip(
@@ -1198,60 +1324,13 @@ private fun KcatsWordPalette(
 
         if (suggestedWords.isNotEmpty()) {
             if (!wordsExpanded) {
-                val useTwoRows = !imeVisible && completions.isEmpty() && suggestedWords.size > 5
-                if (useTwoRows) {
-                    val topRow = suggestedWords.filterIndexed { i, _ -> i % 2 == 0 }
-                    val bottomRow = suggestedWords.filterIndexed { i, _ -> i % 2 == 1 }
+                if (completions.isEmpty()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                topRow.forEach { w ->
-                                    SuggestedWordChip(
-                                        word = w,
-                                        isInspected = inspectedWordName == w.word,
-                                        accent = accent,
-                                        onAccent = onAccent,
-                                        peerAccent = peerAccent,
-                                        onPeerAccent = onPeerAccent,
-                                        onClick = { handleSuggestedTap(w) },
-                                        onLongClick = { toggleInspect(w.word) }
-                                    )
-                                }
-                            }
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                bottomRow.forEach { w ->
-                                    SuggestedWordChip(
-                                        word = w,
-                                        isInspected = inspectedWordName == w.word,
-                                        accent = accent,
-                                        onAccent = onAccent,
-                                        peerAccent = peerAccent,
-                                        onPeerAccent = onPeerAccent,
-                                        onClick = { handleSuggestedTap(w) },
-                                        onLongClick = { toggleInspect(w.word) }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         suggestedWords.forEach { w ->
@@ -1363,6 +1442,84 @@ private fun Modifier.kcatsEnterKeyHandler(
 }
 
 @Composable
+private fun CompactKcatsTextField(
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
+    placeholder: String,
+    isKcatsMode: Boolean,
+    maxLines: Int = 4,
+    onSubmitInput: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var focused by remember { mutableStateOf(false) }
+    val borderColor = if (focused) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.outline
+    }
+    val textStyle = MaterialTheme.typography.bodyMedium.copy(
+        fontFamily = if (isKcatsMode) FontFamily.Monospace else FontFamily.Default,
+        color = MaterialTheme.colorScheme.onSurface
+    )
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(if (focused) 1.5.dp else 1.dp, borderColor),
+        modifier = modifier
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 38.dp)
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            if (value.text.isEmpty()) {
+                Text(
+                    text = placeholder,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = if (isKcatsMode) FontFamily.Monospace else FontFamily.Default,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = { incoming ->
+                    val next = if (isKcatsMode) {
+                        applyKcatsBracketPairing(previous = value, incoming = incoming)
+                    } else {
+                        incoming
+                    }
+                    onValueChange(next)
+                },
+                textStyle = textStyle,
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                singleLine = false,
+                minLines = 1,
+                maxLines = maxLines,
+                keyboardOptions = KeyboardOptions(
+                    capitalization = if (isKcatsMode) KeyboardCapitalization.None else KeyboardCapitalization.Sentences,
+                    autoCorrectEnabled = !isKcatsMode,
+                    imeAction = ImeAction.Send
+                ),
+                keyboardActions = KeyboardActions(onSend = { onSubmitInput() }),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { focused = it.isFocused }
+                    .kcatsEnterKeyHandler(
+                        getTextFieldValue = { value },
+                        onUpdateTextFieldValue = onValueChange,
+                        onSubmitInput = onSubmitInput
+                    )
+            )
+        }
+    }
+}
+
+@Composable
 private fun StackStripSection(
     pills: List<StackPill>,
     selectedSlot: Int,
@@ -1393,7 +1550,7 @@ private fun StackStripSection(
 ) {
     val accent = MaterialTheme.colorScheme.primary
     val onAccent = MaterialTheme.colorScheme.onPrimary
-    val isCompactWorkspaceEmpty = isWorkspace && pills.isEmpty()
+    val isEmpty = pills.isEmpty()
     var showAddContentMenu by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -1401,20 +1558,20 @@ private fun StackStripSection(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 2.dp),
+                .padding(horizontal = 10.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = if (showExpandToggle) {
+                modifier = if (showExpandToggle && !isEmpty) {
                     Modifier.clickable { onToggleExpand() }
                 } else {
                     Modifier
                 }
             ) {
-                if (showExpandToggle) {
+                if (showExpandToggle && !isEmpty) {
                     Icon(
                         imageVector = if (expanded) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowUp,
                         contentDescription = "Toggle Stack Canvas",
@@ -1431,10 +1588,10 @@ private fun StackStripSection(
                     color = MaterialTheme.colorScheme.secondaryContainer
                 ) {
                     Text(
-                        text = pills.size.toString(),
+                        text = if (isEmpty) "Empty" else pills.size.toString(),
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
                     )
                 }
                 if (!isWorkspace && canSendToWeave && pills.any { it.canSendToWeave } && !editMode) {
@@ -1505,7 +1662,7 @@ private fun StackStripSection(
                     }
                 }
 
-                if (!isCompactWorkspaceEmpty) {
+                if (!isEmpty) {
                     Box(
                         modifier = Modifier
                             .size(24.dp)
@@ -1531,18 +1688,14 @@ private fun StackStripSection(
                         modifier = Modifier
                             .size(24.dp)
                             .clip(CircleShape)
-                            .clickable(enabled = pills.isNotEmpty()) { onDropSlot(0) },
+                            .clickable { onDropSlot(0) },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             Icons.Default.DeleteOutline,
                             contentDescription = "Drop ToS",
                             modifier = Modifier.size(15.dp),
-                            tint = if (pills.isNotEmpty()) {
-                                MaterialTheme.colorScheme.onSurface
-                            } else {
-                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-                            }
+                            tint = MaterialTheme.colorScheme.onSurface
                         )
                     }
                 }
@@ -1564,7 +1717,7 @@ private fun StackStripSection(
             }
         }
 
-        if (isCompactWorkspaceEmpty) {
+        if (isEmpty) {
             return
         }
 
@@ -1577,7 +1730,7 @@ private fun StackStripSection(
                 },
                 style = MaterialTheme.typography.labelSmall,
                 color = accent,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
             )
         }
 
@@ -1589,17 +1742,10 @@ private fun StackStripSection(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp, vertical = 5.dp),
+                .padding(horizontal = 10.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (pills.isEmpty()) {
-                Text(
-                    text = "Empty stack",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            } else {
-                if (editMode) {
+            if (editMode) {
                     GapTargetSlot(
                         active = movingIdx != null && movingIdx != 0,
                         accent = accent,
@@ -1698,7 +1844,7 @@ private fun StackStripSection(
                             }
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
@@ -1795,7 +1941,6 @@ private fun StackStripSection(
                         )
                     }
                 }
-            }
         }
     }
 }
@@ -2174,55 +2319,33 @@ fun PersonalWorkspaceBody(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.Bottom,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    OutlinedTextField(
+                    CompactKcatsTextField(
                         value = textFieldValue,
                         onValueChange = updateDraft,
-                        singleLine = false,
-                        minLines = 2,
-                        maxLines = 5,
-                        keyboardOptions = KeyboardOptions(
-                            capitalization = KeyboardCapitalization.None,
-                            autoCorrectEnabled = false,
-                            imeAction = ImeAction.Send
-                        ),
-                        keyboardActions = KeyboardActions(onSend = { onSubmitInput() }),
-                        placeholder = {
-                            Text(
-                                text = ">_ Evaluate kcats…",
-                                fontFamily = FontFamily.Monospace,
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        },
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(
-                            fontFamily = FontFamily.Monospace
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .kcatsEnterKeyHandler(
-                                getTextFieldValue = { textFieldValue },
-                                onUpdateTextFieldValue = updateDraft,
-                                onSubmitInput = onSubmitInput
-                            )
+                        placeholder = ">_ Evaluate kcats…",
+                        isKcatsMode = true,
+                        maxLines = 4,
+                        onSubmitInput = onSubmitInput,
+                        modifier = Modifier.weight(1f)
                     )
 
                     Button(
                         onClick = onSubmitInput,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = accent,
                             contentColor = onAccent
                         ),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-                        modifier = Modifier.height(48.dp)
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                        modifier = Modifier.height(38.dp)
                     ) {
                         Text(
                             text = "▶ Run",
-                            style = MaterialTheme.typography.labelLarge,
+                            style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
@@ -2417,17 +2540,14 @@ fun StackWorkbenchDock(
                         updateDraft(applyTokenCompletion(textFieldValue, word))
                     }
                 )
-                HorizontalDivider()
-            }
-
-            // [spec]-Matched Suggested Words Row
-            if (effectiveKcats && suggestedWords.isNotEmpty()) {
+            } else if (effectiveKcats && suggestedWords.isNotEmpty()) {
+                // [spec]-Matched Suggested Words Row (hidden while active token completions are showing)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     suggestedWords.forEach { w ->
@@ -2438,58 +2558,22 @@ fun StackWorkbenchDock(
                                 onRunWord(w.word)
                             }
                         }
-                        if (w.isPrimary || w.isPeerWord) {
-                            val chipContainer = if (w.isPeerWord) {
-                                if (w.isPrimary) peerAccent else peerAccent.copy(alpha = 0.16f)
-                            } else {
-                                accent
-                            }
-                            val chipContent = if (w.isPeerWord) {
-                                if (w.isPrimary) onPeerAccent else peerAccent
-                            } else {
-                                onAccent
-                            }
-                            val chipBorder = if (w.isPeerWord && !w.isPrimary) {
-                                BorderStroke(1.dp, peerAccent)
-                            } else {
-                                null
-                            }
-                            Button(
-                                onClick = onTapWord,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                border = chipBorder,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = chipContainer,
-                                    contentColor = chipContent
-                                ),
-                                modifier = Modifier.height(32.dp)
-                            ) {
-                                Text(
-                                    text = w.label,
-                                    fontFamily = FontFamily.Monospace,
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-                        } else {
-                            OutlinedButton(
-                                onClick = onTapWord,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                modifier = Modifier.height(32.dp)
-                            ) {
-                                Text(
-                                    text = w.label,
-                                    fontFamily = FontFamily.Monospace,
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-                        }
+                        SuggestedWordChip(
+                            word = w,
+                            isInspected = false,
+                            accent = accent,
+                            onAccent = onAccent,
+                            peerAccent = peerAccent,
+                            onPeerAccent = onPeerAccent,
+                            onClick = onTapWord,
+                            onLongClick = onTapWord
+                        )
                     }
                 }
-                HorizontalDivider()
             }
 
             if (isRecording) {
-                Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                Box(modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
                     RecordingBanner(
                         elapsedMs = recordingElapsedMs,
                         liveBars = recordingBars,
@@ -2497,14 +2581,13 @@ fun StackWorkbenchDock(
                         onStopToStack = onStopVoiceRecording
                     )
                 }
-                HorizontalDivider()
             } else if (!showStackPanel && canUseInputDock) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     DockMiniChip(label = "📝 New Doc", active = false, onClick = onOpenDocComposer)
@@ -2512,85 +2595,57 @@ fun StackWorkbenchDock(
                     DockMiniChip(label = "🖼️ Image", active = false, onClick = onPickImage)
                     DockMiniChip(label = "📎 File", active = false, onClick = onAttachFile)
                 }
-                HorizontalDivider()
             }
 
             // Input Composer (Input / kcats toggle when local-input is active; kcats-only on read-only weaves)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                if (!canUseInputDock) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                    ) {
-                        Text(
-                            text = if (isWorkspace) ">_ REPL" else ">_ kcats",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)
-                        )
-                    }
-                } else {
+                if (canUseInputDock) {
                     Surface(
                         onClick = onToggleInputMode,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(10.dp),
                         color = MaterialTheme.colorScheme.secondaryContainer,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.height(38.dp)
                     ) {
-                        Text(
-                            text = if (effectiveKcats) ">_ kcats" else "💬 Input",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)
-                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 9.dp)
+                        ) {
+                            Text(
+                                text = if (effectiveKcats) ">_" else "💬",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = if (effectiveKcats) FontFamily.Monospace else FontFamily.Default,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
 
-                OutlinedTextField(
+                CompactKcatsTextField(
                     value = textFieldValue,
                     onValueChange = updateDraft,
-                    singleLine = false,
+                    placeholder = if (effectiveKcats) ">_ Evaluate kcats…" else "Send to $weaveTitle…",
+                    isKcatsMode = effectiveKcats,
                     maxLines = 4,
-                    keyboardOptions = KeyboardOptions(
-                        capitalization = if (effectiveKcats) KeyboardCapitalization.None else KeyboardCapitalization.Sentences,
-                        autoCorrectEnabled = !effectiveKcats,
-                        imeAction = ImeAction.Send
-                    ),
-                    keyboardActions = KeyboardActions(onSend = { onSubmitInput() }),
-                    placeholder = {
-                        Text(
-                            text = if (effectiveKcats) "Evaluate kcats…" else "Send to $weaveTitle…",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    },
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(
-                        fontFamily = if (effectiveKcats) FontFamily.Monospace else FontFamily.Default
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .kcatsEnterKeyHandler(
-                            getTextFieldValue = { textFieldValue },
-                            onUpdateTextFieldValue = updateDraft,
-                            onSubmitInput = onSubmitInput
-                        )
+                    onSubmitInput = onSubmitInput,
+                    modifier = Modifier.weight(1f)
                 )
 
                 Button(
                     onClick = onSubmitInput,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = accent,
                         contentColor = onAccent
                     ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier.height(38.dp)
                 ) {
                     Text(
                         text = if (effectiveKcats) "Run" else "Send",

@@ -184,6 +184,72 @@ public enum KcatsDraftScanner {
         "subverse-slot:\(index)"
     }
 
+    /// Applies balanced bracket pairing on single-character insertions (`[` -> `[]`)
+    /// and paired deletions of empty `[]` pairs outside strings and `;;` comments.
+    public static func applyBracketPairing(previous: String, incoming: String) -> String {
+        if previous == incoming { return incoming }
+        let oldChars = Array(previous)
+        let newChars = Array(incoming)
+
+        // Single character inserted
+        if newChars.count == oldChars.count + 1 {
+            var prefix = 0
+            while prefix < oldChars.count && oldChars[prefix] == newChars[prefix] {
+                prefix += 1
+            }
+            var suffix = 0
+            while suffix < oldChars.count - prefix
+                && oldChars[oldChars.count - 1 - suffix] == newChars[newChars.count - 1 - suffix]
+            {
+                suffix += 1
+            }
+            if prefix + suffix == oldChars.count && newChars[prefix] == "[" {
+                let before = String(oldChars[..<prefix])
+                let state = scan(draftBeforeCursor: before)
+                if !state.inString && !state.inComment {
+                    return before + "[]" + String(oldChars[prefix...])
+                }
+            }
+            return incoming
+        }
+
+        // Single character deleted
+        if oldChars.count == newChars.count + 1 {
+            var prefix = 0
+            while prefix < newChars.count && oldChars[prefix] == newChars[prefix] {
+                prefix += 1
+            }
+            var suffix = 0
+            while suffix < newChars.count - prefix
+                && oldChars[oldChars.count - 1 - suffix] == newChars[newChars.count - 1 - suffix]
+            {
+                suffix += 1
+            }
+            if prefix + suffix == newChars.count {
+                let deletedIdx = prefix
+                let deleted = oldChars[deletedIdx]
+                // Deleted `[` immediately followed by `]`
+                if deleted == "[" && deletedIdx + 1 < oldChars.count && oldChars[deletedIdx + 1] == "]" {
+                    let before = String(oldChars[..<deletedIdx])
+                    let state = scan(draftBeforeCursor: before)
+                    if !state.inString && !state.inComment {
+                        return before + String(oldChars[(deletedIdx + 2)...])
+                    }
+                }
+                // Deleted `]` immediately preceded by `[`
+                if deleted == "]" && deletedIdx > 0 && oldChars[deletedIdx - 1] == "[" {
+                    let before = String(oldChars[..<(deletedIdx - 1)])
+                    let state = scan(draftBeforeCursor: before)
+                    if !state.inString && !state.inComment {
+                        return before + String(oldChars[(deletedIdx + 1)...])
+                    }
+                }
+            }
+        }
+
+        return incoming
+    }
+
     /// Returns whether the composer dock is operating in `kcats` REPL mode (and should therefore
     /// display `kcats` word hints and completions) rather than plain message mode.
     public static func shouldShowKcatsWordHints(

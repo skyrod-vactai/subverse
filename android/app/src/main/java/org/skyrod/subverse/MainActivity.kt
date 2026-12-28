@@ -1275,20 +1275,21 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                                .padding(horizontal = 4.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
                                 IconButton(
                                     onClick = {
                                         showWorkspaceHelp = false
                                         activeWeaveId = null
-                                    }
+                                    },
+                                    modifier = Modifier.size(36.dp)
                                 ) {
                                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Weaves")
                                 }
@@ -1297,14 +1298,14 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                     VisualHashBadge(
                                         rootId = peerRoot,
                                         label = "${currentSummary?.title ?: "Contact"} Root ID",
-                                        size = 34.dp
+                                        size = 28.dp
                                     )
                                 }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
+                                        .clip(RoundedCornerShape(8.dp))
                                         .clickable {
                                             if (isWorkspace) {
                                                 showWorkspaceHelp = true
@@ -1312,16 +1313,19 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                                 showContactInfo = !showContactInfo
                                             }
                                         }
-                                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                                        .padding(horizontal = 4.dp, vertical = 2.dp)
                                 ) {
                                     if (peerRoot == null) {
                                         Surface(
                                             shape = CircleShape,
                                             color = MaterialTheme.colorScheme.secondaryContainer,
-                                            modifier = Modifier.size(32.dp)
+                                            modifier = Modifier.size(26.dp)
                                         ) {
                                             Box(contentAlignment = Alignment.Center) {
-                                                Text(text = currentSummary?.avatarGlyph ?: starterFallback?.icon ?: "💬")
+                                                Text(
+                                                    text = currentSummary?.avatarGlyph ?: starterFallback?.icon ?: "💬",
+                                                    style = MaterialTheme.typography.labelMedium
+                                                )
                                             }
                                         }
                                     }
@@ -1331,7 +1335,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         } else {
                                             displayTitle
                                         },
-                                        style = MaterialTheme.typography.titleMedium,
+                                        style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -2313,8 +2317,8 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             LazyColumn(
                                 state = feedListState,
                                 modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 if (starterActions.isNotEmpty()) {
                                     item(key = "quick_actions_header") {

@@ -369,17 +369,9 @@ public struct KcatsComposerBar: View {
     }
 
     private func handleAutoPairIfNeeded(oldValue: String, newValue: String) {
-        // Only auto-pair when a single trailing `[` was just typed outside a string/comment.
-        guard newValue.count == oldValue.count + 1,
-              newValue.hasPrefix(oldValue),
-              let typed = newValue.last
-        else { return }
-
-        let before = KcatsDraftScanner.scan(draftBeforeCursor: oldValue)
-        guard !before.inString, !before.inComment else { return }
-
-        if typed == "[" {
-            draft = newValue + "]"
+        let paired = KcatsDraftScanner.applyBracketPairing(previous: oldValue, incoming: newValue)
+        if paired != newValue {
+            draft = paired
         }
     }
 

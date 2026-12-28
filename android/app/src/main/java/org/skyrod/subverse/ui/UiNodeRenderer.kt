@@ -512,11 +512,30 @@ fun UiNodeView(
             val summaryHint = innerNode?.let { nodeSummaryHint(tree, it) } ?: "Message"
 
             Row(
-                modifier = modifier.fillMaxWidth(),
+                modifier = modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = if (k.isOwn) 16.dp else 0.dp,
+                        end = if (k.isOwn) 0.dp else 16.dp
+                    ),
                 horizontalArrangement = if (k.isOwn) Arrangement.End else Arrangement.Start
             ) {
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = if (k.isOwn) {
+                        RoundedCornerShape(
+                            topStart = 14.dp,
+                            topEnd = 4.dp,
+                            bottomEnd = 14.dp,
+                            bottomStart = 14.dp
+                        )
+                    } else {
+                        RoundedCornerShape(
+                            topStart = 4.dp,
+                            topEnd = 14.dp,
+                            bottomEnd = 14.dp,
+                            bottomStart = 14.dp
+                        )
+                    },
                     color = if (k.isOwn) {
                         MaterialTheme.colorScheme.primaryContainer
                     } else {
@@ -529,15 +548,15 @@ fun UiNodeView(
                     },
                     tonalElevation = if (k.isOwn) 0.dp else 1.dp,
                     border = if (k.isOwn) {
-                        null
+                        BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f))
                     } else {
-                        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
                     },
-                    modifier = Modifier.widthIn(max = 340.dp)
+                    modifier = Modifier.widthIn(max = 720.dp)
                 ) {
                     Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         if (showActions && parentRef != null) {
                             RespondsToChip(

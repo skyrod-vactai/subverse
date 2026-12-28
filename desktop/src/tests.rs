@@ -728,6 +728,14 @@
             let _ = app.update(Message::EditorBackspace);
             assert_eq!(app.editor.text().trim_end_matches('\n'), "");
 
+            // Immediately after empty `[]`, Backspace deletes the empty pair together
+            let _ = app.update(Message::ClearEditor);
+            let _ = app.update(Message::EditorOpenBracket);
+            let _ = app.update(Message::EditorCloseBracket);
+            assert_eq!(draft_before_cursor(&app.editor), "[]");
+            let _ = app.update(Message::EditorBackspace);
+            assert_eq!(app.editor.text().trim_end_matches('\n'), "");
+
             // Inside string literal `"..."` or `;;` comment, `[` does NOT auto-pair
             let _ = app.update(Message::LoadEditorText("\"".to_string()));
             app.editor.perform(text_editor::Action::Move(

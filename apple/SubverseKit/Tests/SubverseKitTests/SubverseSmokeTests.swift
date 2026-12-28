@@ -179,6 +179,12 @@ final class SubverseSmokeTests: XCTestCase {
         XCTAssertTrue(
             KcatsDraftScanner.shouldShowKcatsWordHints(isWorkspace: true, hasLocalInput: false, isReplMode: false)
         )
+        XCTAssertEqual(KcatsDraftScanner.applyBracketPairing(previous: "", incoming: "["), "[]")
+        XCTAssertEqual(KcatsDraftScanner.applyBracketPairing(previous: "[]", incoming: "]"), "")
+        XCTAssertEqual(KcatsDraftScanner.applyBracketPairing(previous: "[]", incoming: "["), "")
+        XCTAssertEqual(KcatsDraftScanner.applyBracketPairing(previous: "[[]]", incoming: "[]]"), "[]")
+        XCTAssertEqual(KcatsDraftScanner.applyBracketPairing(previous: "\"", incoming: "\"["), "\"[")
+        XCTAssertEqual(KcatsDraftScanner.applyBracketPairing(previous: "\"[]\"", incoming: "\"]\""), "\"]\"")
 
         // 2. Verify live stack operations, suggestions, completions, and history on SubverseNode
         let fm = FileManager.default

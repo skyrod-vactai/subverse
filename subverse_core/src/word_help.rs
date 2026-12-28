@@ -1045,6 +1045,22 @@ pub fn suggest_words_for_draft(
     suggest_words_for_draft_with_context(env, weave_id, draft_before_cursor, &ctx, mru_words)
 }
 
+fn suggest_tie_key(w_str: &str, names: &[String]) -> (usize, usize, String) {
+    let leading_dots = w_str.chars().take_while(|&c| c == '•').count();
+    let best_name = names
+        .iter()
+        .filter(|n| !n.trim().is_empty())
+        .map(|n| n.to_lowercase())
+        .min_by(|a, b| {
+            a.chars()
+                .count()
+                .cmp(&b.chars().count())
+                .then_with(|| a.cmp(b))
+        })
+        .unwrap_or_else(|| w_str.to_lowercase());
+    (leading_dots, best_name.chars().count(), best_name)
+}
+
 pub fn suggest_words_for_draft_with_context(
     env: &Environment,
     weave_id: &str,
@@ -1057,7 +1073,7 @@ pub fn suggest_words_for_draft_with_context(
         .dynamic_boost_fn
         .map(|f| f(&proj_stack))
         .unwrap_or_default();
-    let mut words: Vec<SuggestedWord> = Vec::new();
+    let mut ranked_words: Vec<((usize, usize, String), SuggestedWord)> = Vec::new();
     let mut module_counts: BTreeMap<String, u32> = BTreeMap::new();
 
     for (w, entry) in env.dictionary.lingo.iter() {
@@ -1090,43 +1106,52 @@ pub fn suggest_words_for_draft_with_context(
             is_peer_word,
         );
 
-        words.push(SuggestedWord {
-            word: w_str.to_string(),
-            label: w_str.to_string(),
-            doc: entry.doc.clone(),
-            is_primary,
-            is_peer_word,
-            module,
-            spec_summary: format_spec_summary(entry),
-            slot_checks,
-            examples: extract_word_examples(entry),
-            score,
-        });
+        let tie_key = suggest_tie_key(w_str, &entry.names);
+        ranked_words.push((
+            tie_key,
+            SuggestedWord {
+                word: w_str.to_string(),
+                label: w_str.to_string(),
+                doc: entry.doc.clone(),
+                is_primary,
+                is_peer_word,
+                module,
+                spec_summary: format_spec_summary(entry),
+                slot_checks,
+                examples: extract_word_examples(entry),
+                score,
+            },
+        ));
     }
 
     // Surface `🔳` literal (empty list / false) cleanly when stack is empty
     if proj_stack.is_empty() {
         let module = "Collections".to_string();
         *module_counts.entry(module.clone()).or_insert(0) += 1;
-        words.push(SuggestedWord {
-            word: "🔳".to_string(),
-            label: "🔳".to_string(),
-            doc: Some("Empty list / false literal".to_string()),
-            is_primary: false,
-            is_peer_word: false,
-            module,
-            spec_summary: "( -- list )".to_string(),
-            slot_checks: Vec::new(),
-            examples: Vec::new(),
-            score: 20,
-        });
+        ranked_words.push((
+            (0, 3, "nil".to_string()),
+            SuggestedWord {
+                word: "🔳".to_string(),
+                label: "🔳".to_string(),
+                doc: Some("Empty list / false literal".to_string()),
+                is_primary: false,
+                is_peer_word: false,
+                module,
+                spec_summary: "( -- list )".to_string(),
+                slot_checks: Vec::new(),
+                examples: Vec::new(),
+                score: 20,
+            },
+        ));
     }
 
-    words.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| a.word.cmp(&b.word))
+    ranked_words.sort_by(|a, b| {
+        b.1.score
+            .cmp(&a.1.score)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.word.cmp(&b.1.word))
     });
+    let words: Vec<SuggestedWord> = ranked_words.into_iter().map(|(_, w)| w).collect();
 
     let mut modules: Vec<WordModuleCount> = module_counts
         .into_iter()
@@ -1532,9 +1557,18 @@ pub fn complete_token_with_context(
         .map(|f| f(&proj_stack))
         .unwrap_or_default();
 
-    // (match_tier, fits, score, WordCompletion)
-    // match_tier: 0 = canonical exact, 1 = canonical starts_with, 2 = alias exact, 3 = alias starts_with, 4 = canonical/alias contains
-    let mut candidates: Vec<(u8, bool, i32, WordCompletion)> = Vec::new();
+    struct CompletionCandidate {
+        /// 0 = exact (canonical or alias), 1 = prefix (canonical or alias), 2 = contains
+        match_strength: u8,
+        fits: bool,
+        base_score: i32,
+        matched_len: usize,
+        is_alias: bool,
+        matched_lower: String,
+        completion: WordCompletion,
+    }
+
+    let mut candidates: Vec<CompletionCandidate> = Vec::new();
 
     for (w, entry) in env.dictionary.lingo.iter() {
         let w_str = w.data.as_str();
@@ -1543,30 +1577,45 @@ pub fn complete_token_with_context(
         }
         let w_lower = w_str.to_lowercase();
 
-        let (tier, matched_alias): (u8, Option<String>) = if w_lower == q_lower {
-            (0, None)
+        let shortest_matching_alias = |pred: &dyn Fn(&str) -> bool| -> Option<(String, String)> {
+            entry
+                .names
+                .iter()
+                .filter_map(|n| {
+                    let lower = n.to_lowercase();
+                    pred(&lower).then(|| (n.clone(), lower))
+                })
+                .min_by(|a, b| {
+                    a.1.chars()
+                        .count()
+                        .cmp(&b.1.chars().count())
+                        .then_with(|| a.1.cmp(&b.1))
+                })
+        };
+
+        let (match_strength, is_alias, matched_alias, matched_lower): (
+            u8,
+            bool,
+            Option<String>,
+            String,
+        ) = if w_lower == q_lower {
+            (0, false, None, w_lower)
+        } else if let Some((alias, alias_lower)) =
+            shortest_matching_alias(&|n| n == q_lower)
+        {
+            (0, true, Some(alias), alias_lower)
         } else if w_lower.starts_with(&q_lower) {
-            (1, None)
-        } else if let Some(alias) = entry
-            .names
-            .iter()
-            .find(|n| n.to_lowercase() == q_lower)
+            (1, false, None, w_lower)
+        } else if let Some((alias, alias_lower)) =
+            shortest_matching_alias(&|n| n.starts_with(&q_lower))
         {
-            (2, Some(alias.clone()))
-        } else if let Some(alias) = entry
-            .names
-            .iter()
-            .find(|n| n.to_lowercase().starts_with(&q_lower))
-        {
-            (3, Some(alias.clone()))
+            (1, true, Some(alias), alias_lower)
         } else if w_lower.contains(&q_lower) {
-            (4, None)
-        } else if let Some(alias) = entry
-            .names
-            .iter()
-            .find(|n| n.to_lowercase().contains(&q_lower))
+            (2, false, None, w_lower)
+        } else if let Some((alias, alias_lower)) =
+            shortest_matching_alias(&|n| n.contains(&q_lower))
         {
-            (4, Some(alias.clone()))
+            (2, true, Some(alias), alias_lower)
         } else {
             continue;
         };
@@ -1594,11 +1643,15 @@ pub fn complete_token_with_context(
             compute_bridges_for_word(w_str, entry, &proj_stack, weave_id, env)
         };
 
-        candidates.push((
-            tier,
+        let matched_len = matched_lower.chars().count();
+        candidates.push(CompletionCandidate {
+            match_strength,
             fits,
             base_score,
-            WordCompletion {
+            matched_len,
+            is_alias,
+            matched_lower,
+            completion: WordCompletion {
                 word: w_str.to_string(),
                 matched_alias,
                 module,
@@ -1609,26 +1662,34 @@ pub fn complete_token_with_context(
                 examples: extract_word_examples(entry),
                 bridges,
             },
-        ));
+        });
     }
 
     // Also include `🔳` literal for empty/nothing/false/nil
     const NOTHING_ALIASES: &[&str] = &["nothing", "empty", "false", "nil"];
     let nothing_match = if "🔳" == q {
-        Some((0u8, None))
+        Some((0u8, false, None, "🔳".to_string()))
     } else if let Some(&a) = NOTHING_ALIASES.iter().find(|a| **a == q_lower) {
-        Some((2u8, Some(a.to_string())))
-    } else if let Some(&a) = NOTHING_ALIASES.iter().find(|a| a.starts_with(&q_lower)) {
-        Some((3u8, Some(a.to_string())))
+        Some((0u8, true, Some(a.to_string()), a.to_string()))
+    } else if let Some(&a) = NOTHING_ALIASES
+        .iter()
+        .filter(|a| a.starts_with(&q_lower))
+        .min_by_key(|a| (a.len(), **a))
+    {
+        Some((1u8, true, Some(a.to_string()), a.to_string()))
     } else {
         None
     };
-    if let Some((tier, matched_alias)) = nothing_match {
-        candidates.push((
-            tier,
-            true,
-            20,
-            WordCompletion {
+    if let Some((match_strength, is_alias, matched_alias, matched_lower)) = nothing_match {
+        let matched_len = matched_lower.chars().count();
+        candidates.push(CompletionCandidate {
+            match_strength,
+            fits: true,
+            base_score: 20,
+            matched_len,
+            is_alias,
+            matched_lower,
+            completion: WordCompletion {
                 word: "🔳".to_string(),
                 matched_alias,
                 module: "Collections".to_string(),
@@ -1639,20 +1700,24 @@ pub fn complete_token_with_context(
                 examples: Vec::new(),
                 bridges: Vec::new(),
             },
-        ));
+        });
     }
 
     candidates.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.3.word.cmp(&b.3.word))
+        a.match_strength
+            .cmp(&b.match_strength)
+            .then_with(|| b.fits.cmp(&a.fits))
+            .then_with(|| b.base_score.cmp(&a.base_score))
+            .then_with(|| a.matched_len.cmp(&b.matched_len))
+            .then_with(|| a.is_alias.cmp(&b.is_alias))
+            .then_with(|| a.matched_lower.cmp(&b.matched_lower))
+            .then_with(|| a.completion.word.cmp(&b.completion.word))
     });
 
     candidates
         .into_iter()
         .take(12)
-        .map(|(_, _, _, item)| item)
+        .map(|c| c.completion)
         .collect()
 }
 

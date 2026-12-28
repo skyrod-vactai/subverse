@@ -471,7 +471,7 @@ public struct UiNodeView: View {
     ) -> some View {
         HStack(alignment: .top, spacing: 8) {
             if isOwn {
-                Spacer(minLength: 36)
+                Spacer(minLength: 14)
             } else if !authorId.isEmpty {
                 VisualHashAvatar(rootId: authorId, size: 30)
                     .padding(.top, 2)
@@ -518,7 +518,7 @@ public struct UiNodeView: View {
             }
 
             if !isOwn {
-                Spacer(minLength: 36)
+                Spacer(minLength: 14)
             }
         }
     }

@@ -6097,6 +6097,57 @@ END:VCARD\r\n";
             after_swap > before_swap,
             "expected MRU boost for `🔀` ({before_swap} -> {after_swap})"
         );
+
+        // 8. Equal-score tie-breaking prefers shorter prefix (including aliases):
+        //    `drop` (`🗑️`) must precede `dropdown` (`•🗑️`) in both completions and suggestions.
+        let drop_exact = node.complete_kcats_token(
+            "workspace".to_string(),
+            "drop".to_string(),
+            "1 2 drop".to_string(),
+        );
+        assert_eq!(
+            drop_exact.first().map(|c| c.word.as_str()),
+            Some("🗑️"),
+            "exact alias `drop` must rank first, got: {:?}",
+            drop_exact
+                .iter()
+                .map(|c| (&c.word, &c.matched_alias))
+                .collect::<Vec<_>>()
+        );
+
+        let dro_prefix = node.complete_kcats_token(
+            "workspace".to_string(),
+            "dro".to_string(),
+            "1 2 dro".to_string(),
+        );
+        let drop_pos = dro_prefix
+            .iter()
+            .position(|c| c.word == "🗑️")
+            .expect("`dro` completion should include `🗑️`");
+        let dropdown_pos = dro_prefix
+            .iter()
+            .position(|c| c.word == "•🗑️")
+            .expect("`dro` completion should include `•🗑️`");
+        assert!(
+            drop_pos < dropdown_pos,
+            "prefix alias `drop` (`🗑️` @{drop_pos}) must precede `dropdown` (`•🗑️` @{dropdown_pos})"
+        );
+
+        let sug_on_two = node.suggest_words_for_draft("workspace".to_string(), String::new());
+        let sug_drop_pos = sug_on_two
+            .words
+            .iter()
+            .position(|w| w.word == "🗑️")
+            .expect("suggestions on 2-item stack should include `🗑️`");
+        let sug_dropdown_pos = sug_on_two
+            .words
+            .iter()
+            .position(|w| w.word == "•🗑️")
+            .expect("suggestions on 2-item stack should include `•🗑️`");
+        assert!(
+            sug_drop_pos < sug_dropdown_pos,
+            "equal-score suggestions must place `🗑️` (drop, @{sug_drop_pos}) before `•🗑️` (dropdown, @{sug_dropdown_pos})"
+        );
     }
 
     #[test]
