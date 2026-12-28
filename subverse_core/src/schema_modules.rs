@@ -1124,6 +1124,18 @@ pub(crate) fn build_weave_overlay_env(
         } else {
             String::new()
         };
+        let writable_output_stream = if (!w.output_caps.is_empty() || w.role_output.is_some())
+            && is_weave_writable_by(w, &guard.active_root_address)
+        {
+            format!(
+                " [output-stream [[spec [🔳 [pipe]]] \
+                   [doc \"Pushes '{title_safe}' persisted output stream onto ToS, ready to drag into another conversation.\"] \
+                   [definition [node [weaves output] 🔍 {wid_lit} ask 📤 •🗑️ \
+                                [pipe?] 🛡️ [🗑️] [[message] 🔍 error fail] ⚖️ ▶️]]]]"
+            )
+        } else {
+            String::new()
+        };
         let overlay_src = format!(
             "[[focus [[spec [[[[association string boolean] target]] [WeaveScope]]] \
                [doc \"Zooms '{title_safe}' into a part_of scope item or ID (pass 🔳 for weave root).\"] \
@@ -1136,7 +1148,7 @@ pub(crate) fn build_weave_overlay_env(
                [definition [node [weaves scope] 🔍 {wid_lit} ask 📤 •🗑️]]]] \
               [scope-mode [[spec [[[string mode]] [WeaveScope]]] \
                [doc \"Sets '{title_safe}' active scope view mode (\\\"list\\\", \\\"grid\\\", or \\\"table\\\").\"] \
-               [definition [[[weave {wid_lit}] [mode 1️⃣]] 🎒 association node [weaves focus] 🔍 🔀 ask 📤 •🗑️]]]]{writable_send}]"
+               [definition [[[weave {wid_lit}] [mode 1️⃣]] 🎒 association node [weaves focus] 🔍 🔀 ask 📤 •🗑️]]]]{writable_send}{writable_output_stream}]"
         );
         let cached_overlay = guard
             .schema_registry

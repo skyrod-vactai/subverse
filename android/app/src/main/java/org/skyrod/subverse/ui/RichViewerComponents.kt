@@ -405,7 +405,7 @@ fun RelationsFooterRow(
     modifier: Modifier = Modifier,
     allowBranch: Boolean = false
 ) {
-    val hasRespond = itemHandle != null && callbacks.onStartRespond != null
+    val hasRespond = itemHandle != null && itemId != null && callbacks.onStartRespond != null
     val tid = itemId
     val hasBranch = allowBranch && tid != null && callbacks.onFocusScope != null
     val hasCounts = tid != null && (responseCount > 0u || citedByCount > 0u) && callbacks.onOpenRelations != null

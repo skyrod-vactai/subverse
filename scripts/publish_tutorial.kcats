@@ -249,32 +249,32 @@ stream
   [words_introduced ["🛡️" "🪄"]]
   [code_blank? ✅]
   [target_streak 3]
-  [concept_markdown "Normally, words like `+` consume their inputs (`3 8 +` -> `11`). Two emoji words let you compute without losing values you still need:\n\n- **`🛡️` (*shield*) builds a non-destructive program**: `[+] 🛡️` returns a new program list, so follow it with `▶️` (`[+] 🛡️ ▶️`). It runs `[+]` on a copy of the stack, restores your original inputs, and pushes **only `[+]`'s top result** (`3 8 [+] 🛡️ ▶️` -> `3 8 11`).\n- **`🪄` (*dip*) runs immediately** (no extra `▶️`): `a b [prog] 🪄` temporarily hides `ToS` (`b`), runs `[prog]` on the stack below, and puts `b` back on top (`5 99 [2 *] 🪄` -> `10 99`)."]
-  [challenge_prompt "Wrap the missing words for `___` inside `[ ... ]` and run `check-answer`."]
+  [concept_markdown "Normally, words like `+` consume their inputs (`3 8 +` -> `11`). Two emoji words let you compute without losing values you still need:\n\n- **`🛡️` (*shield*) builds a non-destructive program**: `[+] 🛡️` returns a new program list on `ToS`, ready for `▶️` to run (`3 8 [+] 🛡️ ▶️` -> `3 8 11`). It runs `[+]` on a copy of the stack, restores your original inputs, and pushes **only `[+]`'s top result**.\n- **`🪄` (*dip*) runs immediately** (it does *not* return a program): `a b [prog] 🪄` temporarily hides `ToS` (`b`), runs `[prog]` on the stack below, and puts `b` back on top (`5 99 [2 *] 🪄` -> `10 99`). When an equation ends with `___ ▶️`, wrap `[... 🪄]` inside `[ ... ]` (`[[2 *] 🪄]`) so it stays paused on `ToS` until `▶️` runs it!"]
+  [challenge_prompt "Place a program list on `ToS` for `___` so `▶️` satisfies both equations, then run `check-answer`."]
   [mode "equation"]
   [generator_edn "[[3 quot] 🛡️ ▶️ 🔀 3 mod
    [[[0 =]
      [🗑️ 🗑️ [[2 * 3 +] [4 +]] [▶️] 🚜 ▶️ •🗑️ 🍫 over over +
-      [[[lhs [3️⃣ 2️⃣ ___]] [out [3️⃣ 2️⃣ 1️⃣]]]
-       [[lhs [10 -4 ___]] [out [10 -4 6]]]] 🎒
+      [[[lhs [3️⃣ 2️⃣ ___ ▶️]] [out [3️⃣ 2️⃣ 1️⃣]]]
+       [[lhs [10 -4 ___ ▶️]] [out [10 -4 6]]]] 🎒
       [[equations 1️⃣]
-       [prompt \"Fill in `___` using `[+]`, `🛡️`, and `▶️` so both inputs remain on the stack with their sum on top.\"]
-       [hint \"`[+] 🛡️` builds the shielded program, and `▶️` runs it: submit `[[+] 🛡️ ▶️] check-answer`.\"]] 🎒 association]]
+       [prompt \"Fill in `___` before `▶️` using `[+]` and `🛡️` so both inputs remain on the stack with their sum on top.\"]
+       [hint \"`[+] 🛡️` returns a shielded program list on `ToS` ready for `▶️`: run `[+] 🛡️ check-answer` (or `[[+] 🛡️ ▶️] check-answer`).\"]] 🎒 association]]
     [[1 =]
      [🗑️ 🗑️ 2 * 2 + 👥 [[5 *] [7 *]] [▶️] 🚜 ▶️ •🗑️ 🍫
-      [[[lhs [5 99 ___]] [out [2️⃣ 99]]]
-       [[lhs [7 42 ___]] [out [1️⃣ 42]]]] 🎒 🔀
-      [1️⃣] 🎒 \"`🪄` runs immediately without `▶️`: submit `[[{} *] 🪄] check-answer`.\" format
+      [[[lhs [5 99 ___ ▶️]] [out [2️⃣ 99]]]
+       [[lhs [7 42 ___ ▶️]] [out [1️⃣ 42]]]] 🎒 🔀
+      [1️⃣] 🎒 \"Because `🪄` runs immediately, pause it inside `[ ... ]` for `▶️`: submit `[[{} *] 🪄] check-answer`.\" format
       [[equations 2️⃣]
-       [prompt \"Use `🪄` (*dip*) in `___` to multiply the deeper number while keeping `99` (or `42`) untouched on top.\"]
+       [prompt \"Use `🪄` (*dip*) inside `[ ... ]` for `___` so `▶️` multiplies the deeper number while keeping `99` (and `42`) untouched on top.\"]
        [hint 1️⃣]] 🎒 association]]
     [[✅]
      [🗑️ 🗑️ 3 * 12 + 👥 5 -
-      [[[lhs [2️⃣ 5 ___]] [out [2️⃣ 5 1️⃣]]]
-       [[lhs [3 9 ___]] [out [3 9 -6]]]] 🎒
+      [[[lhs [2️⃣ 5 ___ ▶️]] [out [2️⃣ 5 1️⃣]]]
+       [[lhs [3 9 ___ ▶️]] [out [3 9 -6]]]] 🎒
       [[equations 1️⃣]
-       [prompt \"Fill in `___` using `[-]`, `🛡️`, and `▶️` so both numbers stay intact on the stack with their difference pushed on top.\"]
-       [hint \"Submit `[[-] 🛡️ ▶️] check-answer`.\"]] 🎒 association]]]
+       [prompt \"Fill in `___` before `▶️` using `[-]` and `🛡️` so both numbers stay intact on the stack with their difference pushed on top.\"]
+       [hint \"Run `[-] 🛡️ check-answer` (or `[[-] 🛡️ ▶️] check-answer`).\"]] 🎒 association]]]
    decide]"]
   [hint "Remember: `🛡️` builds a program (needs `▶️`), whereas `🪄` executes immediately (no `▶️`)."]
   [explanation "Knowing which combinators construct programs (`🛡️`, `🚜`, `🧲`, `⚖️` -> follow with `▶️`) versus run immediately (`🪄`, `↔️`, `🤹`) makes `kcats` click."]]
@@ -289,41 +289,41 @@ stream
   [code_blank? ✅]
   [target_streak 3]
   [concept_markdown "Two list combinators build list-processing programs (follow each with `▶️` to run it):\n\n- **`[prog] 🚜 ▶️` (*tractor / map*)**: runs `[prog]` down every row of a list, returning a new list of results (`[1 2 3] [10 *] 🚜 ▶️` -> `[10 20 30]`).\n- **`[test] 🧲 ▶️` (*magnet / filter*)**: pulls out only the items where `[test]` is truthy (`[1 2 3 4] [even?] 🧲 ▶️` -> `[2 4]`).\n\n*(Tip: tap `+` on the list card below to push the sample list straight onto your scratch stack!)*"]
-  [challenge_prompt "Wrap the list pipeline stage for `___` in `[ ... ]` and run `check-answer`."]
+  [challenge_prompt "Place the `🚜` or `🧲` program list on `ToS` for `___` so `▶️` transforms or filters each list, then run `check-answer`."]
   [mode "equation"]
   [generator_edn "[[3 quot] 🛡️ ▶️ 🔀 3 mod
    [[[0 =]
      [🗑️ 🗑️ 2 * 3 + 👥
       [[1 2 3 4 5] [1️⃣ *] 🚜 ▶️] 🎒 ▶️ 🔀 👥
       [[10 0 -2] [1️⃣ *] 🚜 ▶️] 🎒 ▶️ •🔀
-      [[[lhs [[1 2 3 4 5] ___]] [out [2️⃣]]]
-       [[lhs [[10 0 -2] ___]] [out [1️⃣]]]] 🎒 🔀
-      [1️⃣] 🎒 \"Build the map program with `🚜` and run it with `▶️`: `[[{} *] 🚜 ▶️] check-answer`.\" format
+      [[[lhs [[1 2 3 4 5] ___ ▶️]] [out [2️⃣]]]
+       [[lhs [[10 0 -2] ___ ▶️]] [out [1️⃣]]]] 🎒 🔀
+      [1️⃣ 1️⃣] 🎒 \"`[{} *] 🚜` returns a map program on `ToS` ready for `▶️`: run `[{} *] 🚜 check-answer`.\" format
       [[equations 2️⃣]
-       [prompt \"Fill in `___` using `🚜 ▶️` to multiply every number in the list by the same factor.\"]
+       [prompt \"Build a `🚜` (*map*) program for `___` so `▶️` multiplies every number in the list by the same factor.\"]
        [hint 1️⃣]] 🎒 association]]
     [[1 =]
      [🗑️ 🗑️ 2 * 4 + 👥
       [[2 5 3 8 6 11] [1️⃣ >] 🧲 ▶️] 🎒 ▶️
-      [[[lhs [[2 5 3 8 6 11] ___]] [out [1️⃣]]]
-       [[lhs [[1 2 4] ___]] [out [🔳]]]] 🎒 🔀
-      [1️⃣ 1️⃣] 🎒 \"Keep numbers greater than {}: `[[{} >] 🧲 ▶️] check-answer`.\" format
+      [[[lhs [[2 5 3 8 6 11] ___ ▶️]] [out [1️⃣]]]
+       [[lhs [[1 2 4] ___ ▶️]] [out [🔳]]]] 🎒 🔀
+      [1️⃣ 1️⃣] 🎒 \"Keep numbers greater than {}: run `[{} >] 🧲 check-answer`.\" format
       [[equations 2️⃣]
-       [prompt \"Fill in `___` using `🧲 ▶️` to keep only numbers strictly greater than the threshold.\"]
+       [prompt \"Build a `🧲` (*filter*) program for `___` so `▶️` keeps only numbers strictly greater than the threshold.\"]
        [hint 1️⃣]] 🎒 association]]
     [[✅]
      [🗑️ 🗑️ 2 mod zero?
       [🗑️
-       [[[lhs [[1 2 3 4 5 6] ___ [👥 *] 🚜 ▶️]] [out [[4 16 36]]]]
-        [[lhs [[1 3 5] ___ [👥 *] 🚜 ▶️]] [out [🔳]]]]
+       [[[lhs [[1 2 3 4 5 6] ___ ▶️ [👥 *] 🚜 ▶️]] [out [[4 16 36]]]]
+        [[lhs [[1 3 5] ___ ▶️ [👥 *] 🚜 ▶️]] [out [🔳]]]]
        [[equations 1️⃣]
-        [prompt \"Fill in the filter stage `___` before `[👥 *] 🚜 ▶️` so only `even?` numbers are kept and squared.\"]
-        [hint \"Submit `[[even?] 🧲 ▶️] check-answer`.\"]] 🎒 association]
-      [[[[lhs [[1 2 3 4 5 6] ___ [👥 *] 🚜 ▶️]] [out [[1 9 25]]]]
-        [[lhs [[2 4 6] ___ [👥 *] 🚜 ▶️]] [out [🔳]]]]
+        [prompt \"Build the `🧲` filter program for `___` before `▶️ [👥 *] 🚜 ▶️` so only `even?` numbers are kept and squared.\"]
+        [hint \"Run `[even?] 🧲 check-answer`.\"]] 🎒 association]
+      [[[[lhs [[1 2 3 4 5 6] ___ ▶️ [👥 *] 🚜 ▶️]] [out [[1 9 25]]]]
+        [[lhs [[2 4 6] ___ ▶️ [👥 *] 🚜 ▶️]] [out [🔳]]]]
        [[equations 1️⃣]
-        [prompt \"Fill in the filter stage `___` before `[👥 *] 🚜 ▶️` so only `odd?` numbers are kept and squared.\"]
-        [hint \"Submit `[[odd?] 🧲 ▶️] check-answer`.\"]] 🎒 association]
+        [prompt \"Build the `🧲` filter program for `___` before `▶️ [👥 *] 🚜 ▶️` so only `odd?` numbers are kept and squared.\"]
+        [hint \"Run `[odd?] 🧲 check-answer`.\"]] 🎒 association]
       ↔️]]]
    decide]"]
   [hint "Both `🚜` and `🧲` construct programs—remember `▶️` after `🚜` or `🧲`!"]
@@ -339,35 +339,35 @@ stream
   [code_blank? ✅]
   [target_streak 3]
   [concept_markdown "To make decisions, `[cond] [yes] [no] ⚖️ ▶️` (built on immediate `↔️`) runs `[cond]` and picks a branch—with **one important rule**:\n\n- When `[cond]` returns **falsy** (`🔳` or `\"\"`), `kcats` **drops it automatically** and runs `[no]`.\n- When `[cond]` returns **truthy**, `kcats` **keeps that truthy value on `ToS`** entering `[yes]`—so when `[cond]` pushed a `✅` flag (like `[negative?] 🛡️`), start `[yes]` with `🗑️` to drop `✅`!"]
-  [challenge_prompt "Fill in the true-branch words `___` inside `[___]` by wrapping them in `[ ... ]` and running `check-answer`."]
+  [challenge_prompt "Push the `[ ... ]` true-branch program list for `___` before `[] ⚖️ ▶️` and run `check-answer`."]
   [mode "equation"]
   [generator_edn "[[3 quot] 🛡️ ▶️ 🔀 3 mod
    [[[0 =]
      [🗑️ 🗑️ 3 * 7 + 👥 -1 * 🔀
-      [[[lhs [2️⃣ [negative?] 🛡️ [___] [] ⚖️ ▶️]] [out [1️⃣]]]
-       [[lhs [12 [negative?] 🛡️ [___] [] ⚖️ ▶️]] [out [12]]]
-       [[lhs [0 [negative?] 🛡️ [___] [] ⚖️ ▶️]] [out [0]]]] 🎒
+      [[[lhs [2️⃣ [negative?] 🛡️ ___ [] ⚖️ ▶️]] [out [1️⃣]]]
+       [[lhs [12 [negative?] 🛡️ ___ [] ⚖️ ▶️]] [out [12]]]
+       [[lhs [0 [negative?] 🛡️ ___ [] ⚖️ ▶️]] [out [0]]]] 🎒
       [[equations 1️⃣]
-       [prompt \"Fill in the true-branch body `___` inside `[___]` so negative numbers drop the `✅` flag and become positive.\"]
-       [hint \"Entering `[___]`, the stack is `-n ✅`. Drop `✅` with `🗑️`, then multiply by `-1`: `[🗑️ -1 *] check-answer`.\"]] 🎒 association]]
+       [prompt \"Push the `[ ... ]` true-branch list `___` so negative numbers drop the `✅` flag and become positive.\"]
+       [hint \"Entering the true branch, the stack is `-n ✅`. Drop `✅` with `🗑️`, then multiply by `-1`: `[🗑️ -1 *] check-answer`.\"]] 🎒 association]]
     [[1 =]
      [🗑️ 🗑️ 5 * 10 + 👥 4 +
-      [[[lhs [4 [even?] 🛡️ [___] [] ⚖️ ▶️]] [out [1️⃣]]]
-       [[lhs [7 [even?] 🛡️ [___] [] ⚖️ ▶️]] [out [7]]]] 🎒 🔀
+      [[[lhs [4 [even?] 🛡️ ___ [] ⚖️ ▶️]] [out [1️⃣]]]
+       [[lhs [7 [even?] 🛡️ ___ [] ⚖️ ▶️]] [out [7]]]] 🎒 🔀
       [1️⃣ 1️⃣] 🎒 \"Drop `✅` with `🗑️`, then add {}: `[🗑️ {} +] check-answer`.\" format
       [[equations 2️⃣]
-       [prompt \"Fill in `___` inside `[___]` so `even?` numbers receive the bonus while odd numbers stay unchanged.\"]
+       [prompt \"Push the `[ ... ]` true-branch list `___` so `even?` numbers receive the bonus while odd numbers stay unchanged.\"]
        [hint 1️⃣]] 🎒 association]]
     [[✅]
      [🗑️ 🗑️ 2 * 3 + 👥 5 *
-      [[[lhs [5 [odd?] 🛡️ [___] [] ⚖️ ▶️]] [out [1️⃣]]]
-       [[lhs [8 [odd?] 🛡️ [___] [] ⚖️ ▶️]] [out [8]]]] 🎒 🔀
+      [[[lhs [5 [odd?] 🛡️ ___ [] ⚖️ ▶️]] [out [1️⃣]]]
+       [[lhs [8 [odd?] 🛡️ ___ [] ⚖️ ▶️]] [out [8]]]] 🎒 🔀
       [1️⃣ 1️⃣] 🎒 \"Drop `✅` with `🗑️`, then multiply by {}: `[🗑️ {} *] check-answer`.\" format
       [[equations 2️⃣]
-       [prompt \"Fill in `___` inside `[___]` so `odd?` numbers get multiplied while even numbers stay unchanged.\"]
+       [prompt \"Push the `[ ... ]` true-branch list `___` so `odd?` numbers get multiplied while even numbers stay unchanged.\"]
        [hint 1️⃣]] 🎒 association]]]
    decide]"]
-  [hint "When `[cond]` is truthy, `✅` stays on `ToS` entering `[___]`—start your `[ ... ]` answer with `🗑️`!"]
+  [hint "When `[cond]` is truthy, `✅` stays on `ToS` entering the true branch `___`—start your `[ ... ]` list with `🗑️`!"]
   [explanation "Preserving truthy values on `ToS` lets words that return useful data on success hand that data straight into `[yes]` without re-computing it."]]
 
  [[type TutorialLesson]
@@ -380,30 +380,30 @@ stream
   [code_blank? ✅]
   [target_streak 3]
   [concept_markdown "An **association** stores named fields as `[key value]` pairs, like `[[name \"Alice\"] [age 24]]`:\n\n- **`[key] 🔍` (*lookup*)**: fetches a field's value (`🔳` if missing), automatically promoting a pair-list into an association!\n- **`[key] val assign`**: replaces an existing field's value (or adds it if new).\n- **`[k1 k2] [prog] 🤹` (*juggle*)**: extracts keys onto a shielded stack (`k1` on `ToS`, `k2` below) and runs `[prog]`, leaving `( assoc result )`—append `•🗑️` when you only want `result`.\n\n*(Tip: tap `+` on the record card below to drop it onto your scratch stack!)*"]
-  [challenge_prompt "Wrap the association words for `___` in `[ ... ]` and run `check-answer`."]
+  [challenge_prompt "Push a `[ ... ]` program list for `___` before `▶️` and run `check-answer`."]
   [mode "equation"]
   [generator_edn "[[3 quot] 🛡️ ▶️ 🔀 3 mod
    [[[0 =]
      [🗑️ 🗑️ [[10 * 42 +] [10 * 95 +]] [▶️] 🚜 ▶️ •🗑️ 🍫
-      [[[lhs [[[name \"Ada\"] [score 2️⃣]] association ___]] [out [2️⃣]]]
-       [[lhs [[[name \"Bob\"] [score 1️⃣]] association ___]] [out [1️⃣]]]] 🎒
+      [[[lhs [[[name \"Ada\"] [score 2️⃣]] association ___ ▶️]] [out [2️⃣]]]
+       [[lhs [[[name \"Bob\"] [score 1️⃣]] association ___ ▶️]] [out [1️⃣]]]] 🎒
       [[equations 1️⃣]
-       [prompt \"Fill in `___` using `🔍` to look up the `score` field from each association.\"]
-       [hint \"`🔍` runs immediately without `▶️`: submit `[[score] 🔍] check-answer`.\"]] 🎒 association]]
+       [prompt \"Push a `[ ... ]` program list for `___` using `🔍` so `▶️` looks up the `score` field from each association.\"]
+       [hint \"Pause `[score] 🔍` in `[ ... ]` for `▶️`: submit `[[score] 🔍] check-answer`.\"]] 🎒 association]]
     [[1 =]
      [🗑️ 🗑️ 5 * 25 + 👥
-      [[[lhs [[[item \"book\"] [price 10]] association ___ [price] 🔍]] [out [1️⃣]]]
-       [[lhs [[[item \"pen\"] [price 3]] association ___ [item] 🔍]] [out [\"pen\"]]]] 🎒 🔀
+      [[[lhs [[[item \"book\"] [price 10]] association ___ ▶️ [price] 🔍]] [out [1️⃣]]]
+       [[lhs [[[item \"pen\"] [price 3]] association ___ ▶️ [item] 🔍]] [out [\"pen\"]]]] 🎒 🔀
       [1️⃣] 🎒 \"Update `[price]` with `assign`: `[[price] {} assign] check-answer`.\" format
       [[equations 2️⃣]
-       [prompt \"Fill in `___` using `assign` to set each record's `price` to the new value while keeping `item` intact.\"]
+       [prompt \"Push a `[ ... ]` program list for `___` using `assign` so `▶️` sets each record's `price` to the new value while keeping `item` intact.\"]
        [hint 1️⃣]] 🎒 association]]
     [[✅]
      [🗑️ 🗑️ 2 * 6 + 👥 7 *
-      [[[lhs [[[width 2️⃣] [height 7]] association ___]] [out [1️⃣]]]
-       [[lhs [[[width 3] [height 9]] association ___]] [out [27]]]] 🎒
+      [[[lhs [[[width 2️⃣] [height 7]] association ___ ▶️]] [out [1️⃣]]]
+       [[lhs [[[width 3] [height 9]] association ___ ▶️]] [out [27]]]] 🎒
       [[equations 1️⃣]
-       [prompt \"Fill in `___` using `[width height]`, `[*]`, `🤹`, and `•🗑️` to return each rectangle's area.\"]
+       [prompt \"Push a `[ ... ]` program list for `___` using `[width height]`, `[*]`, `🤹`, and `•🗑️` so `▶️` returns each rectangle's area.\"]
        [hint \"`[width height] [*] 🤹` leaves `( rect area )`; add `•🗑️` to drop `rect`: `[[width height] [*] 🤹 •🗑️] check-answer`.\"]] 🎒 association]]]
    decide]"]
   [hint "`🔍`, `assign`, and `🤹` all execute immediately (no `▶️` needed)."]
@@ -419,36 +419,36 @@ stream
   [code_blank? ✅]
   [target_streak 3]
   [concept_markdown "Infinite sequences work one item at a time through **generators** evaluated inside `[ ... ] reap`:\n\n```kcats\n[integers generator 1 dropper [👥 *] each 4 taker collect] reap\n;; -> [1 4 9 16]\n```\n\n- `N dropper` skips the first `N` items\n- `[test] keep` filters lazily\n- `[prog] each` transforms lazily\n- `N taker` stops after `N` items, and `collect` gathers them into a list."]
-  [challenge_prompt "Wrap the lazy generator stages for `___` in `[ ... ]` and run `check-answer`."]
+  [challenge_prompt "Push a `[ ... ]` program list of lazy generator stages for `___` before `▶️` and run `check-answer`."]
   [mode "equation"]
   [generator_edn "[[3 quot] 🛡️ ▶️ 🔀 3 mod
    [[[0 =]
      [🗑️ 🗑️ 2 * 3 + 👥
       [[integers generator 1 dropper [even?] keep [1️⃣ *] each 4 taker collect] reap] 🎒 ▶️ 🔀 👥
       [[integers generator 3 dropper [even?] keep [1️⃣ *] each 3 taker collect] reap] 🎒 ▶️ •🔀
-      [[[lhs [[integers generator 1 dropper ___ 4 taker collect] reap]] [out [2️⃣]]]
-       [[lhs [[integers generator 3 dropper ___ 3 taker collect] reap]] [out [1️⃣]]]] 🎒 🔀
+      [[[lhs [[integers generator 1 dropper ___ ▶️ 4 taker collect] reap]] [out [2️⃣]]]
+       [[lhs [[integers generator 3 dropper ___ ▶️ 3 taker collect] reap]] [out [1️⃣]]]] 🎒 🔀
       [1️⃣] 🎒 \"Filter with `keep`, then transform with `each`: `[[even?] keep [{} *] each] check-answer`.\" format
       [[equations 2️⃣]
-       [prompt \"Fill in `___` inside `[ ... ] reap` to lazily keep `even?` integers and multiply each by the factor.\"]
+       [prompt \"Push a `[ ... ]` program list for `___` before `▶️` inside `[ ... ] reap` to lazily keep `even?` integers and multiply each by the factor.\"]
        [hint 1️⃣]] 🎒 association]]
     [[1 =]
      [🗑️ 🗑️ 5 * 10 + 👥
       [[integers generator 1 dropper [odd?] keep [1️⃣ +] each 4 taker collect] reap] 🎒 ▶️ 🔀 👥
       [[integers generator 3 dropper [odd?] keep [1️⃣ +] each 3 taker collect] reap] 🎒 ▶️ •🔀
-      [[[lhs [[integers generator 1 dropper ___ 4 taker collect] reap]] [out [2️⃣]]]
-       [[lhs [[integers generator 3 dropper ___ 3 taker collect] reap]] [out [1️⃣]]]] 🎒 🔀
+      [[[lhs [[integers generator 1 dropper ___ ▶️ 4 taker collect] reap]] [out [2️⃣]]]
+       [[lhs [[integers generator 3 dropper ___ ▶️ 3 taker collect] reap]] [out [1️⃣]]]] 🎒 🔀
       [1️⃣ 1️⃣] 🎒 \"Chain `[odd?] keep` and `[{} +] each`: `[[odd?] keep [{} +] each] check-answer`.\" format
       [[equations 2️⃣]
-       [prompt \"Fill in `___` inside `[ ... ] reap` to lazily keep `odd?` integers and add the offset to each.\"]
+       [prompt \"Push a `[ ... ]` program list for `___` before `▶️` inside `[ ... ] reap` to lazily keep `odd?` integers and add the offset to each.\"]
        [hint 1️⃣]] 🎒 association]]
     [[✅]
      [🗑️ 🗑️ 2 * 1 + 👥
       [[integers generator 1️⃣ dropper [odd?] keep [👥 *] each 4 taker collect] reap] 🎒 ▶️
-      [[[lhs [[integers generator 2️⃣ dropper ___ 4 taker collect] reap]] [out [1️⃣]]]
-       [[lhs [[integers generator 3 dropper ___ 3 taker collect] reap]] [out [[9 25 49]]]]] 🎒
+      [[[lhs [[integers generator 2️⃣ dropper ___ ▶️ 4 taker collect] reap]] [out [1️⃣]]]
+       [[lhs [[integers generator 3 dropper ___ ▶️ 3 taker collect] reap]] [out [[9 25 49]]]]] 🎒
       [[equations 1️⃣]
-       [prompt \"Fill in `___` inside `[ ... ] reap` to lazily keep `odd?` integers and square each one (`[👥 *] each`).\"]
+       [prompt \"Push a `[ ... ]` program list for `___` before `▶️` inside `[ ... ] reap` to lazily keep `odd?` integers and square each one (`[👥 *] each`).\"]
        [hint \"Submit `[[odd?] keep [👥 *] each] check-answer`.\"]] 🎒 association]]]
    decide]"]
   [hint "Generator transformers (`keep`, `each`, `taker`, `dropper`) modify the generator in place without `▶️`."]

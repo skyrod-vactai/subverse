@@ -250,6 +250,40 @@ pub(crate) fn ensure_role_output_registered_locked(
     }
 }
 
+pub(crate) fn weave_has_persisted_reply_output(w: &WeaveInstance) -> bool {
+    match w.kind {
+        WeaveKind::Peer | WeaveKind::Group => w.summary.has_local_input,
+        WeaveKind::Custom => w.role_output.is_some() || !w.output_caps.is_empty(),
+        WeaveKind::Workspace => false,
+    }
+}
+
+pub(crate) fn resolve_weave_persisted_output_cap_locked(
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    wid: &str,
+    pending_vault_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+) -> Option<StreamWriteCap> {
+    let (first_out, role_opt) = {
+        let w = guard.weaves.get(wid)?;
+        (w.output_caps.first().cloned(), w.role_output.clone())
+    };
+    if let Some(cap) = first_out {
+        return Some(cap);
+    }
+    let role = role_opt.filter(|s| !s.trim().is_empty())?;
+    ensure_role_output_registered_locked(keys, guard, Some(&role), pending_vault_writes);
+    let ak = resolve_anchor_keys(guard, keys)?;
+    Some(
+        guard
+            .persona_role_caps
+            .get(&ak.root_address)
+            .and_then(|m| m.get(&role))
+            .cloned()
+            .unwrap_or_else(|| ak.derive_role_cap(&role)),
+    )
+}
+
 pub(crate) struct ParsedCustomWeaveMeta {
     pub(crate) spec: BTreeMap<String, Item>,
     pub(crate) title: String,
@@ -260,6 +294,7 @@ pub(crate) struct ParsedCustomWeaveMeta {
     pub(crate) role_output: Option<String>,
     pub(crate) os_input: Option<String>,
     pub(crate) view_output: Option<String>,
+    pub(crate) publisher_root: Option<String>,
     pub(crate) derived_input_caps: Vec<StreamReadCap>,
     pub(crate) is_curriculum_battery: bool,
     pub(crate) is_anonymous: bool,
@@ -417,6 +452,7 @@ pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCus
         role_output,
         os_input,
         view_output,
+        publisher_root,
         derived_input_caps,
         is_curriculum_battery,
         is_anonymous,
@@ -596,6 +632,7 @@ pub(crate) async fn launch_custom_weave_instance_async(
     let role_output = meta.role_output;
     let os_input = meta.os_input;
     let view_output = meta.view_output;
+    let publisher_root = meta.publisher_root;
     let derived_input_caps = meta.derived_input_caps;
     let is_curriculum_battery = meta.is_curriculum_battery;
     let is_anonymous = meta.is_anonymous;
@@ -902,6 +939,9 @@ pub(crate) async fn launch_custom_weave_instance_async(
             ];
             if let Some(prog_src) = prog_src_opt {
                 ctx_pairs.push((fit!("local-input"), Item::Handoff(Box::new(prog_src))));
+            }
+            if let Some(ref pr) = publisher_root {
+                ctx_pairs.push((fit!("publisher-root"), pr.clone().fit()));
             }
             let ctx_assoc = assoc::Association::derive_iter(ctx_pairs).fit();
 

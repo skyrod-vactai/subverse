@@ -35,7 +35,7 @@
 | `mesh_watchers.rs` | Own/sibling/public profile watchers, `Snippet` → `view:` stream materializer (`materialize_snippet_event_async`), deterministic vault-slot probing & epoch rotation handler, authenticated `ProfileSlotBeacon` and `DmSlotBeacon` stream discovery (replacing mutable DHT KV slot lists), system & role stream watchers, universal commit-bus substream/key watcher, relay dialer, background mesh worker |
 | `pairing_qr.rs` | Multi-device pairing offer/grant payloads & watcher, onboarding status snapshot, QR presenter/scanner handshakes, trusted intro commit & auto-intros |
 | `intro.rs` | Introduction / brokered-introduction protocol primitives & payload codecs |
-| `node_actor.rs` | Single `node` (`AXIOM_NODE` / `AXIOM_WEAVE_NODE`) `kcats` axiom & async actor bridging per-action `handoff` pipes (`streams`, `weaves/{scope,focus,wait,items,...}`, `personas`, `follow`, `notify`, `gc`, `backup`, `os`) to `SubverseNode` |
+| `node_actor.rs` | Single `node` (`AXIOM_NODE` / `AXIOM_WEAVE_NODE`) `kcats` axiom & async actor bridging per-action `handoff` pipes (`streams`, `weaves/{scope,focus,output,wait,items,...}`, `personas`, `follow`, `notify`, `gc`, `backup`, `os`) to `SubverseNode` |
 | `axioms.rs` | Async domain helpers called by `node_actor.rs`, persona & intro-party resolvers, profile spec parser |
 | `blobs.rs` | Blob/image/audio/file stream builders, attachment filename/MIME/open-safety checks, unified substream extractor & commit-driven recursive substream/key scanner (`scan_commits_for_keys_and_substreams`), read/write cap store registration |
 | `backup.rs` | F2F blind backup manifest (`BackupTarget`), DM `BackupOffer`/`BackupAcceptance`/`BackupStatus`, per-contact MB/`% free` quota enforcement & `half_life` decay eviction |
@@ -45,7 +45,7 @@
 | `ui_model.rs` | Platform-neutral `UiNode` / `UiAction` (`FocusScope`), `WeaveScopeView`, `ScopeRollup`, `CollectionMode`, `PeerMeshStatus` / `RelayStatusItem` / `RecentSyncItem`, and snapshot types exported over UniFFI |
 | `mapper.rs` | Maps `kcats` `Item`s and weave records into `UiNode` trees (`ui_model.rs`) & computes scoped `part_of` projections/rollups |
 | `markdown_doc.rs` | Markdown document parsing, anchor extraction, and `UiNode` rendering |
-| `schema_modules.rs` | `SchemaModuleRegistry` $O(1)$ `TypeOracle` & compiled module/overlay cache (`compiled_trampolines`/`compiled_overlays`), per-weave `KcatsModule` `confine` overlays (`focus`/`unfocus`/`scope`/`scope-mode`/`send`), pure-`functional` `[suggest]` booster |
+| `schema_modules.rs` | `SchemaModuleRegistry` $O(1)$ `TypeOracle` & compiled module/overlay cache (`compiled_trampolines`/`compiled_overlays`), per-weave `KcatsModule` `confine` overlays (`focus`/`unfocus`/`scope`/`scope-mode`/`send`/`output-stream`), pure-`functional` `[suggest]` booster |
 | `word_help.rs` | `kcats` word completion, dictionary docs, continuous stack + `[suggest]` scoring, counterparty `is_peer_word` tagging |
 | `audio.rs` | Audio waveform/metadata helpers |
 | `vcard.rs` | vCard (`.vcf`) parser/exporter, structured `NativeContactRecord` → typed snapshot assoc, & persona-scoped DB resolver |

@@ -233,6 +233,8 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
     let weaves_list = spawn_stream_pipe(&weak, &mut aborts, "weaves/list", handle_weaves_list);
     let weaves_new = spawn_single_pipe(&weak, &mut aborts, "weaves/new", handle_weaves_new);
     let weaves_input = spawn_single_pipe(&weak, &mut aborts, "weaves/input", handle_weaves_input);
+    let weaves_output =
+        spawn_single_pipe(&weak, &mut aborts, "weaves/output", handle_weaves_output);
     let weaves_send = spawn_single_pipe(&weak, &mut aborts, "weaves/send", handle_weaves_send);
     let weaves_task = spawn_single_pipe(&weak, &mut aborts, "weaves/task", handle_weaves_task);
     let weaves_items = spawn_stream_pipe(&weak, &mut aborts, "weaves/items", handle_weaves_items);
@@ -273,6 +275,7 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
         ("list", weaves_list),
         ("new", weaves_new),
         ("input", weaves_input),
+        ("output", weaves_output),
         ("send", weaves_send),
         ("task", weaves_task),
         ("items", weaves_items),
@@ -657,14 +660,19 @@ async fn handle_streams_open(node: Arc<SubverseNode>, arg: Item) -> Result<Item,
         return open_new_stream_with_meta(&node, &keys, peer_assoc, meta_assoc).await;
     }
 
-    // 2. Association: public role, keyed stream, existing StreamMeta/record reopen, or new stream metadata.
+    // 2. Association: public role, built-in Vault role, keyed stream, existing StreamMeta/record reopen, or new stream metadata.
     if let Some(entries) = extract_assoc_entries(&arg) {
-        if entries
-            .get("role")
-            .and_then(item_as_str)
-            .is_some_and(|r| r.trim().eq_ignore_ascii_case("public"))
-        {
-            return open_public_profile_stream(&node).await;
+        if let Some(role_raw) = entries.get("role").and_then(item_as_str) {
+            let role_clean = role_raw.trim().to_ascii_lowercase();
+            if role_clean == "public" {
+                return open_public_profile_stream(&node).await;
+            }
+            if DEFAULT_ROLES.contains(&role_clean.as_str())
+                && !entries.contains_key("key")
+                && !entries.contains_key("secret")
+            {
+                return open_builtin_role_stream(&node, &role_clean).await;
+            }
         }
         if entries.contains_key("key")
             || entries.contains_key("role")
@@ -764,6 +772,69 @@ async fn open_new_stream_with_meta(
         }
     }
     Ok(stream_in)
+}
+
+async fn open_builtin_role_stream(node: &Arc<SubverseNode>, role: &str) -> Result<Item, String> {
+    let keys = node.keys_snapshot();
+    if !keys.provisioned {
+        return Err(format!("Complete key setup before opening role stream '{role}'."));
+    }
+    let (peer_assoc, cap, owner_root, writer_root, vault_writes) = {
+        let mut guard = node.inner.lock().unwrap();
+        let mut vault_writes = Vec::new();
+        let target_keys = if is_global_vault_role(role) {
+            resolve_anchor_keys(&guard, &keys).unwrap_or_else(|| keys.clone())
+        } else {
+            keys.clone()
+        };
+        if is_global_vault_role(role) {
+            ensure_role_output_registered_locked(
+                &keys,
+                &mut guard,
+                Some(role),
+                &mut vault_writes,
+            );
+        }
+        let cap = guard
+            .persona_role_caps
+            .get(&target_keys.root_address)
+            .and_then(|m| m.get(role))
+            .cloned()
+            .or_else(|| {
+                (target_keys.root_address == keys.root_address)
+                    .then(|| guard.role_caps.get(role).cloned())
+                    .flatten()
+            })
+            .unwrap_or_else(|| target_keys.derive_role_cap(role));
+        let writer_root = cap
+            .root_id
+            .map(|rid| encode_b64(&rid))
+            .unwrap_or_else(|| target_keys.root_address.clone());
+        (
+            guard.peer_assoc.clone(),
+            cap,
+            target_keys.root_address.clone(),
+            writer_root,
+            vault_writes,
+        )
+    };
+    if !vault_writes.is_empty() {
+        flush_pending_writes_async(&peer_assoc, vault_writes).await;
+    }
+    let opened = kcats_p2p::with_scoped_writer_root(
+        Some(writer_root),
+        kcats_p2p::stream_open(peer_assoc.clone(), cap.to_open_opts()).into_future(),
+    )
+    .await
+    .map_err(|e| format!("open role stream '{role}' failed: {e:?}"))?;
+    grant_stream_to_persona(&node.db_path, &owner_root, &cap.stream_id);
+    if owner_root != keys.root_address {
+        grant_stream_to_persona(&node.db_path, &keys.root_address, &cap.stream_id);
+    }
+    let _ = kcats_p2p::stream_follow(peer_assoc, cap.to_read_cap().to_watch_spec(0, true))
+        .into_future()
+        .await;
+    Ok(opened)
 }
 
 async fn handle_streams_roles(node: Arc<SubverseNode>, _arg: Item) -> Result<Item, String> {
@@ -974,6 +1045,53 @@ async fn handle_weaves_send(node: Arc<SubverseNode>, arg: Item) -> Result<Item, 
         }
     }
     Ok(true.fit())
+}
+
+async fn handle_weaves_output(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
+    let wid_q = item_as_str(&raw_wid)
+        .ok_or_else(|| "weaves/output requires a weave_id or title string.".to_string())?;
+    let keys = node.keys_snapshot();
+    let (peer_assoc, cap, writer_root, active_root, vault_writes) = {
+        let mut guard = node.inner.lock().unwrap();
+        let wid = lookup_weave_id_for_active(&guard, &wid_q)
+            .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
+        ensure_weave_writable_by_active(&guard, &guard.active_root_address, &wid)?;
+        let mut vault_writes = Vec::new();
+        let cap = resolve_weave_persisted_output_cap_locked(
+            &keys,
+            &mut guard,
+            &wid,
+            &mut vault_writes,
+        )
+        .ok_or_else(|| format!("Weave '{wid_q}' does not have a persisted output stream."))?;
+        let writer_root = cap
+            .root_id
+            .map(|rid| encode_b64(&rid))
+            .unwrap_or_else(|| keys.root_address.clone());
+        (
+            guard.peer_assoc.clone(),
+            cap,
+            writer_root,
+            guard.active_root_address.clone(),
+            vault_writes,
+        )
+    };
+    if !vault_writes.is_empty() {
+        flush_pending_writes_async(&peer_assoc, vault_writes).await;
+    }
+    let opened = kcats_p2p::with_scoped_writer_root(
+        (!writer_root.is_empty()).then_some(writer_root),
+        kcats_p2p::stream_open(peer_assoc.clone(), cap.to_open_opts()).into_future(),
+    )
+    .await
+    .map_err(|e| format!("weaves/output stream-open failed: {e:?}"))?;
+    if !active_root.is_empty() {
+        grant_stream_to_persona(&node.db_path, &active_root, &cap.stream_id);
+    }
+    let _ = kcats_p2p::stream_follow(peer_assoc, cap.to_read_cap().to_watch_spec(0, true))
+        .into_future()
+        .await;
+    Ok(opened)
 }
 
 async fn handle_weaves_task(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {

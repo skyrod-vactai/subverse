@@ -10981,12 +10981,84 @@ END:VCARD\r\n";
             item_texts(&phone)
         );
 
-        // Solve Lesson 1.7 3-in-a-row on Phone -> Laptop must reactively advance to 7/11 & Lesson 1.8 (with `[1 2 3 4 5]` `+` data snippet card)!
-        assert!(phone.eval_kcats("weave_kcats_tutorial".to_string(), "[[+] 🛡️ ▶️] check-answer".to_string()).ok);
-        assert!(wait_until(4_000, || item_texts(&phone).iter().any(|t| t.contains("5 99 ___"))));
+        let tut_summary = phone
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id == "weave_kcats_tutorial")
+            .expect("weave_kcats_tutorial summary on phone");
+        assert_eq!(
+            tut_summary.title, "Learn kcats",
+            "weave_kcats_tutorial title should not duplicate the 🎓 icon"
+        );
+
+        // Verify `↩ Respond` on Lesson 1.7 card saves Comment + responds_to edge into `"tutorial"`
+        // role stream without triggering REPL grading, syncs across Phone -> Laptop (`Replies & Comments`),
+        // and `output-stream` pushes the writable `"tutorial"` StreamIn pipe onto ToS!
+        let mut lesson_1_7_handle = None;
+        for wi in phone.weave_items("weave_kcats_tutorial".to_string()) {
+            let root_node = &wi.content.nodes[wi.content.root as usize];
+            if root_node.item_id.as_deref() == Some("kcats_v2_ch1_07_shield_dip") {
+                lesson_1_7_handle = root_node.item_handle.clone();
+            }
+        }
+        let l17_h = lesson_1_7_handle.expect("Lesson 1.7 card must carry canonical item_id and handle");
+        let resp_targets = phone.response_targets_for_handle(
+            l17_h.clone(),
+            Some("weave_kcats_tutorial".to_string()),
+        );
+        assert_eq!(resp_targets[0].kind, "weave");
+        assert_eq!(resp_targets[0].target_id, "weave_kcats_tutorial");
+        assert!(
+            resp_targets[0].label.contains("Learn kcats"),
+            "expected Learn kcats first response target, got {:?}",
+            resp_targets[0]
+        );
+        let resp_out = phone.send_response(
+            l17_h,
+            "weave".to_string(),
+            "weave_kcats_tutorial".to_string(),
+            "Leave execute in the template so there is no magic!".to_string(),
+            None,
+        );
+        assert!(
+            resp_out.ok,
+            "send_response on Lesson 1.7 failed: {:?}",
+            resp_out.error_message
+        );
+        assert!(
+            !item_texts(&phone).iter().any(|t| t.contains("Not quite")),
+            "send_response to Learn kcats must write to tutorial stream, NOT trigger REPL grader: {:?}",
+            item_texts(&phone)
+        );
+        let _ = laptop.enable_battery_weave("replies".to_string());
+        assert!(
+            wait_until(8_000, || {
+                laptop
+                    .inspect_item_relations("kcats_v2_ch1_07_shield_dip".to_string())
+                    .responses
+                    .len()
+                    == 1
+            }),
+            "Lesson 1.7 response on Phone should sync via tutorial role stream to Laptop"
+        );
+        let out_stream_eval = phone.eval_kcats(
+            "weave_kcats_tutorial".to_string(),
+            "output-stream".to_string(),
+        );
+        assert!(
+            out_stream_eval.ok,
+            "output-stream failed in weave_kcats_tutorial: {:?}",
+            out_stream_eval.error_message
+        );
+        assert_eq!(out_stream_eval.stack_depth, 1);
+        phone.drop_slot(0);
+
+        // Solve Lesson 1.7 3-in-a-row on Phone (including evaluating `[+] 🛡️` directly on stack for `___ ▶️`!) -> Laptop must reactively advance to 7/11 & Lesson 1.8 (with `[1 2 3 4 5]` `+` data snippet card)!
+        assert!(phone.eval_kcats("weave_kcats_tutorial".to_string(), "[+] 🛡️ check-answer".to_string()).ok);
+        assert!(wait_until(4_000, || item_texts(&phone).iter().any(|t| t.contains("5 99 ___ ▶️"))));
         assert!(phone.eval_kcats("weave_kcats_tutorial".to_string(), "[[2 *] 🪄] check-answer".to_string()).ok);
-        assert!(wait_until(4_000, || item_texts(&phone).iter().any(|t| t.contains("12 5 ___"))));
-        phone.send_to_weave("weave_kcats_tutorial".to_string(), "[-] 🛡️ ▶️".to_string());
+        assert!(wait_until(4_000, || item_texts(&phone).iter().any(|t| t.contains("12 5 ___ ▶️"))));
+        phone.send_to_weave("weave_kcats_tutorial".to_string(), "[[-] 🛡️ ▶️]".to_string());
 
         let mut laptop_at_1_8 = false;
         let mut list_snippet_handle = None;

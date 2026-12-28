@@ -1,6 +1,6 @@
 [[[id "kcats_tutorial"]
   [weave_id "weave_kcats_tutorial"]
-  [title "🎓 Learn kcats"]
+  [title "Learn kcats"]
   [icon "🎓"]
   [default? ✅]
   [local-input? ✅]
@@ -11,13 +11,13 @@
   [description "Interactive step-by-step kcats tutorial synced from the mesh with live REPL grading and cross-device progress."]
   [module [[name "Tutorial"]
            [code [[check-answer [[spec [[[item candidate]] 🔳]]
-                                 [doc "Submits top-of-stack value or [program] to fill ___ in the active 🎓 Learn kcats challenge."]
+                                 [doc "Submits top-of-stack item to fill ___ in the active Learn kcats challenge."]
                                  [definition [[[cmd "check"] [answer 1️⃣]] 🎒 association send]]]]
                   [starter [[spec [🔳 🔳]]
-                            [doc "Shows a starter tip for the current 🎓 Learn kcats challenge."]
+                            [doc "Shows a starter tip for the current Learn kcats challenge."]
                             [definition [[[cmd "starter"]] association send]]]]
                   [hint [[spec [🔳 🔳]]
-                         [doc "Shows a hint for the current 🎓 Learn kcats challenge."]
+                         [doc "Shows a hint for the current Learn kcats challenge."]
                          [definition [[[cmd "hint"]] association send]]]]
                   [skip-topic [[spec [🔳 🔳]]
                                [doc "Marks the current tutorial topic completed and advances to the next topic."]
@@ -40,20 +40,21 @@
                [🗑️ 🗑️ "Invalid kcats syntax" 🔳 pair]
                🩹 ▶️]]
              [parse-text-candidate
-              [[read [empty?] 🛡️ ▶️
-                [🗑️ 🗑️ "Empty input" 🔳 pair]
-                [[📏 1 =] 🛡️ [🗑️ first] when ▶️ ✅ pair]
-                ↔️]
-               [🗑️ 🗑️ "Invalid kcats syntax" 🔳 pair]
-               🩹 ▶️]]
+              [safe-read]]
              [emit-msg
               [[[type Message] [format "markdown"] [content 1️⃣]] 🎒 association over [display] 🔍 🔀 📮 🗑️]]
              [emit-snippet
               [[[type Message] [notify 🔳] [content 1️⃣]] 🎒 association over [display] 🔍 🔀 📮 🗑️]]
              [emit-replace-msg
-              [[[type Message] [id 2️⃣] [replace_key 2️⃣] [format "markdown"] [content 1️⃣]] 🎒 association over [display] 🔍 🔀 📮 🗑️]]
+              [[[type Message] [replace_key 2️⃣] [format "markdown"] [content 1️⃣]] 🎒 association over [display] 🔍 🔀 📮 🗑️]]
+             [lesson-card-title
+              [[chapter order title] [1 or 🔀 1 or 🛟 as-str ⚓ [2️⃣ 1️⃣ 3️⃣] 🎒 "Lesson {}.{}: {}" format] 🤹 •🗑️]]
+             [emit-lesson-msg
+              [[over [pub_root] lookup-str 🔀 👥 [id] lookup-str 🔀 lesson-card-title] •🪄
+               [[type Message] [id 4️⃣] [replace_key 2️⃣] [title 3️⃣] [author_id 5️⃣] [format "markdown"] [content 1️⃣]] 🎒 association
+               over [display] 🔍 🔀 📮 🗑️]]
              [emit-progress
-              [[[type ProgressBar] [id "tutorial_progress"] [replace_key "tutorial_progress"]
+              [[[type ProgressBar] [replace_key "tutorial_progress"]
                 [current 4️⃣] [total 3️⃣] [label 2️⃣] [detail 1️⃣]] 🎒 association over [display] 🔍 🔀 📮 🗑️]]
              [active-course
               [[[l? TutorialLesson [[course "kcats_core_v2"]]]] [l?] graph-query empty?
@@ -111,20 +112,15 @@
                 ↔️]
                [[reason] 🔍 "Execution failed" or •🗑️ •🗑️ 🔳 pair]
                🩹 ▶️]]
-             [has-splice?
-              [flatten [✂️1️⃣] first contains?]]
              [item-has-blank?
               [🎁 flatten [___ •___ ✂️1️⃣ 1️⃣] intersection empty? ☯️]]
-             [normalize-for-splice
-              [[list?] 🛡️ ▶️ [🗑️ [empty?] 🛡️ ▶️ [🗑️ 🎁] [] ↔️] [🎁] ↔️]]
              [to-bp-tmpl
-              [[[[[[___] first =] [🗑️ 🗑️ [✂️1️⃣]]]
-                 [[[•___] first =] [🗑️ 🗑️ [1️⃣]]]
+              [[[[[[___ •___ ✂️1️⃣] 🔀 contains?] [🗑️ 🗑️ [1️⃣]]]
                  [[✅] [🗑️ 🎁]]]
                 decide]
                walk ▶️]]
              [fill-equation
-              [to-bp-tmpl [has-splice?] 🛡️ ▶️ [🗑️ [normalize-for-splice] 🪄 🎒] [🎒] ↔️]]
+              [to-bp-tmpl 🎒]]
              [fmt-lhs
               [[[[[[•___ ✂️1️⃣ 1️⃣] 🔀 contains?] [🗑️ 🗑️ [___]]]
                  [[✅] [🗑️ 🎁]]]
@@ -187,11 +183,19 @@
                 ↔️]
                [🗑️ 🗑️ fallback-problem]
                ↔️]]
+             [drop-blank-exec-step
+              [[🍫] 🪄
+               [[___ •___ ✂️1️⃣ 1️⃣] 🔀 contains?] 🛡️ ▶️
+               [🗑️ 🗑️ 🗑️ ✅ pair]
+               [[[▶️] first = over and] 🛡️
+                [🗑️ 🗑️ 🗑️ 🔳 pair]
+                [•🗑️ 📮 🔳 pair]
+                ⚖️ ▶️]
+               ↔️]]
+             [strip-blank-exec-list
+              [[[] 🔳] 🔀 [drop-blank-exec-step] 🪜 ▶️ first]]
              [strip-blanks
-              [[[[[[___ •___ ✂️1️⃣ 1️⃣] 🔀 contains?] [🗑️ 🗑️ 🔳]]
-                 [[✅] [🗑️ 🎁]]]
-                decide]
-               walk ▶️]]
+              [strip-blank-exec-list [[list?] 🛡️ [🗑️ strip-blank-exec-list] when ▶️] 🚜 ▶️]]
              [flush-run
               [🍫 [empty?] 🛡️ ▶️ [🗑️ 🗑️] ["auto" pair 📮] ↔️ [] pair]]
              [step-seg
@@ -259,7 +263,7 @@
               [👥 [prob equations] 🔍 [] or empty?
                [🗑️ 🗑️ "\n\nCompute or write your answer in the REPL below and run `check-answer` (or run `hint`)."]
                [[les code_blank?] 🔍
-                [🗑️ "\n\nWrap the missing words for `___` in `[ ... ]` on the stack and run `check-answer` (or type directly in the weave bar / run `hint`)."]
+                [🗑️ "\n\nPlace a `[ ... ]` program list on top of your stack in the REPL below and run `check-answer` (or run `hint` for a clue)."]
                 ["\n\nPlace the missing value for `___` on top of your stack in the REPL below and run `check-answer` (or run `hint` for a clue)."]
                 ↔️]
                ↔️]]
@@ -440,7 +444,7 @@
               [👥 [shown_id] lookup-str ["__waiting__" =] 🛡️ ▶️
                [🗑️ 🗑️]
                [🗑️ "tutorial_active_lesson"
-                "⏳ Waiting to sync **🎓 Learn kcats** curriculum from mesh peers...\n\nOnce synced, Chapter 1 topics and live REPL challenges will appear here."
+                "⏳ Waiting to sync **Learn kcats** curriculum from mesh peers...\n\nOnce synced, Chapter 1 topics and live REPL challenges will appear here."
                 emit-replace-msg [shown_id] "__waiting__" assign]
                ↔️]]
              [emit-all-done
@@ -461,10 +465,10 @@
                [🗑️ 🗑️ 🗑️ 🗑️]
                [🔀 ["__waiting__" =] 🛡️ ▶️
                 [🗑️ 🗑️ init-active-lesson
-                 [prob act st] [format-lesson-card "tutorial_active_lesson" 🔀 emit-replace-msg] 🤹
+                 [prob act st] [•👥 format-lesson-card ["tutorial_active_lesson"] 🪄 emit-lesson-msg] 🤹
                  [[prob] 🔍] 🪄 🔀 emit-problem-snippets]
                 [🗑️ init-active-lesson
-                 [prob act st] [format-lesson-card emit-msg] 🤹
+                 [prob act st] [•👥 format-lesson-card [👥 [id] lookup-str] 🪄 emit-lesson-msg] 🤹
                  [[prob] 🔍] 🪄 🔀 emit-problem-snippets]
                 ↔️]
                ↔️]]
@@ -566,12 +570,13 @@
                 ↔️]
                [🎁 emit [1️⃣] 🎒 "⚠️ Tutorial error: {}" format emit-msg]
                🩹 ▶️]]]
-            [👥 [display] 🔍 🔀
+            [👥 [publisher-root] lookup-str "llYOJtAZrD_3WLnTkKYhz4rhmBNKU6dXW5c0J0Wv5VM" or 🔀
+             👥 [display] 🔍 🔀
              👥 [inputs] 🔍 first 🔀
              👥 [outputs] 🔍 first 🔀
              [local-input] 🔍
              [[p? TutorialProgress]] [p?] graph-watch
-             [[display 5️⃣] [curriculum_watch 4️⃣] [progress_out 3️⃣] [local_in 2️⃣] [progress_watch 1️⃣]
+             [[pub_root 6️⃣] [display 5️⃣] [curriculum_watch 4️⃣] [progress_out 3️⃣] [local_in 2️⃣] [progress_watch 1️⃣]
               [shown_id ""] [streak 0] [first_try? ✅] [variant_seq 0] [active_problem 🔳] [running ✅]] 🎒 association
              reconcile
              [[[running] 🔍] 🛡️] [🗑️ step-once] ⏳ ▶️ 🗑️]

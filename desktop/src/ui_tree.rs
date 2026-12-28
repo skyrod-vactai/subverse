@@ -2767,24 +2767,27 @@ fn relations_footer_row<'a>(
     allow_branch: bool,
     dark: bool,
 ) -> Option<Element<'a, UiAction>> {
+    let can_respond = item_handle.is_some() && item_id.is_some();
     let can_branch = allow_branch && item_id.is_some();
-    if item_handle.is_none()
+    if !can_respond
         && !can_branch
         && (item_id.is_none() || (response_count == 0 && cited_by_count == 0))
     {
         return None;
     }
     let mut r = row![].spacing(6).align_y(Alignment::Center);
-    if let Some(h) = item_handle {
-        r = r.push(
-            button(text("↩ Respond").size(11))
-                .padding([2, 8])
-                .style(subtle_button(dark, false, 6.0))
-                .on_press(UiAction::StartRespond {
-                    item_handle: h.clone(),
-                    summary: summary_hint.clone(),
-                }),
-        );
+    if can_respond {
+        if let Some(h) = item_handle {
+            r = r.push(
+                button(text("↩ Respond").size(11))
+                    .padding([2, 8])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(UiAction::StartRespond {
+                        item_handle: h.clone(),
+                        summary: summary_hint.clone(),
+                    }),
+            );
+        }
     }
     if let Some(tid) = item_id {
         if allow_branch {

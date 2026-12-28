@@ -1140,7 +1140,7 @@ public struct UiNodeView: View {
 
     @ViewBuilder
     private func relationsFooterRow(summaryHint: String, allowBranch: Bool) -> some View {
-        let canRespond = !inStackContext && node.itemHandle != nil
+        let canRespond = !inStackContext && node.itemHandle != nil && node.itemId != nil
         let canBranch = allowBranch && node.itemId != nil && node.scopeRollup == nil
         let hasRelations = node.itemId != nil && (node.responseCount > 0 || node.citedByCount > 0)
 

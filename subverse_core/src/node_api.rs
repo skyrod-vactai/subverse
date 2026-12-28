@@ -1888,12 +1888,22 @@ impl SubverseNode {
             }
         };
 
-        // 1. Active writable weave (not workspace)
+        let weave_dest_label = |prefix: &str, w: &WeaveInstance| -> String {
+            if w.kind == WeaveKind::Custom {
+                format!("{prefix} · {} (saved to your stream)", w.summary.title)
+            } else {
+                format!("{prefix} · {}", w.summary.title)
+            }
+        };
+
+        // 1. Active weave with a persisted output stream (not workspace or output-less query weaves)
         if let Some(ref wid) = active_weave_id {
             if wid != "workspace" {
                 if let Some(w) = guard.weaves.get(wid) {
-                    if w.summary.has_local_input && is_weave_writable_by(w, &guard.active_root_address) {
-                        push_opt("weave", wid.clone(), format!("Current Weave · {}", w.summary.title));
+                    if weave_has_persisted_reply_output(w)
+                        && is_weave_writable_by(w, &guard.active_root_address)
+                    {
+                        push_opt("weave", wid.clone(), weave_dest_label("Current Weave", w));
                     }
                 }
             }
@@ -1968,14 +1978,16 @@ impl SubverseNode {
             }
         }
 
-        // 5. Other writable weaves
+        // 5. Other weaves with persisted output streams
         for wid in &guard.weave_order {
             if wid == "workspace" {
                 continue;
             }
             if let Some(w) = guard.weaves.get(wid) {
-                if w.summary.has_local_input && is_weave_writable_by(w, &guard.active_root_address) {
-                    push_opt("weave", wid.clone(), format!("Weave · {}", w.summary.title));
+                if weave_has_persisted_reply_output(w)
+                    && is_weave_writable_by(w, &guard.active_root_address)
+                {
+                    push_opt("weave", wid.clone(), weave_dest_label("Weave", w));
                 }
             }
         }
@@ -2008,13 +2020,13 @@ impl SubverseNode {
         }
         enum RespDelivery {
             None,
-            DirectToCustomWeave(flume::Sender<Item>, Item),
             StreamWrite(Item, StreamWriteCap, Vec<Item>),
             PutToStreamPipe(Item, Vec<Item>),
             LocalOnly(String),
         }
 
         let mut delivery = RespDelivery::None;
+        let mut vault_writes: Vec<(StreamWriteCap, Vec<Item>)> = Vec::new();
         let (ok, error_message, depth, touched_wid) = {
             let mut guard = self.inner.lock().unwrap();
             let peer_assoc = guard.peer_assoc.clone();
@@ -2044,7 +2056,13 @@ impl SubverseNode {
                 }
             };
 
-            let for_weave = matches!(dest_kind.as_str(), "weave" | "room" | "dm");
+            let is_custom_dest_weave = dest_kind == "weave"
+                && guard
+                    .weaves
+                    .get(&dest_id)
+                    .is_some_and(|w| w.kind == WeaveKind::Custom);
+            let for_weave =
+                matches!(dest_kind.as_str(), "weave" | "room" | "dm") && !is_custom_dest_weave;
             let author_id = keys.root_address.clone();
             let author_label = guard.public_identity.display_name.clone();
             let now_ms = now_epoch_ms();
@@ -2245,71 +2263,61 @@ impl SubverseNode {
                                 &guard.active_root_address,
                                 &wid,
                             );
-                            let custom_info = guard
+                            let is_custom = guard
                                 .weaves
                                 .get(&wid)
-                                .filter(|w| w.kind == WeaveKind::Custom && w.summary.has_local_input)
-                                .map(|w| {
-                                    (
-                                        w.local_input_pipe.as_ref().and_then(|p| p.sender.clone()),
-                                        w.wrap_local_input,
-                                    )
-                                });
-                            let writable = guard
-                                .weaves
-                                .get(&wid)
-                                .is_some_and(|w| w.summary.has_local_input);
+                                .is_some_and(|w| w.kind == WeaveKind::Custom);
                             if let Err(msg) = write_check {
                                 (false, Some(msg), guard.env.stack.len() as u32, None)
-                            } else if !writable {
-                                (
-                                    false,
-                                    Some("Selected weave does not accept local input.".to_string()),
-                                    guard.env.stack.len() as u32,
-                                    None,
-                                )
-                            } else if let Some((tx_opt, wrap_input)) = custom_info {
-                                if !wrap_input && !axiom::is_truthy(&resp_item) {
+                            } else if is_custom {
+                                if let Some(out_cap) = resolve_weave_persisted_output_cap_locked(
+                                    &keys,
+                                    &mut guard,
+                                    &wid,
+                                    &mut vault_writes,
+                                ) {
+                                    remove_slot_if_any(&mut guard);
+                                    let items = with_relation_edges(resp_item);
+                                    delivery = RespDelivery::StreamWrite(peer_assoc, out_cap, items);
+                                    (true, None, guard.env.stack.len() as u32, Some(wid))
+                                } else {
                                     (
                                         false,
                                         Some(
-                                            "Empty value (🔳 / \"\") cannot be sent to a non-wrapped weave (it would close its input pipe)."
+                                            "Selected weave does not have a persisted output stream."
                                                 .to_string(),
                                         ),
                                         guard.env.stack.len() as u32,
                                         None,
                                     )
-                                } else if let Some(tx) = tx_opt {
-                                    remove_slot_if_any(&mut guard);
-                                    let item_to_send = if wrap_input {
-                                        wrap_weave_input_envelope("reply", resp_item)
-                                    } else {
-                                        resp_item
-                                    };
-                                    delivery = RespDelivery::DirectToCustomWeave(tx, item_to_send);
-                                    (true, None, guard.env.stack.len() as u32, Some(wid))
-                                } else {
+                                }
+                            } else {
+                                let writable = guard
+                                    .weaves
+                                    .get(&wid)
+                                    .is_some_and(|w| w.summary.has_local_input);
+                                if !writable {
                                     (
                                         false,
-                                        Some("Selected weave local-input pipe is not open.".to_string()),
+                                        Some("Selected weave does not accept local input.".to_string()),
                                         guard.env.stack.len() as u32,
                                         None,
                                     )
-                                }
-                            } else {
-                                remove_slot_if_any(&mut guard);
-                                if let Some((out_cap, msg_item)) = append_outbound_item_to_weave(
-                                    &self.db_path,
-                                    &mut guard,
-                                    &wid,
-                                    resp_item,
-                                ) {
-                                    let items = with_relation_edges(msg_item);
-                                    delivery = RespDelivery::StreamWrite(peer_assoc, out_cap, items);
                                 } else {
-                                    delivery = RespDelivery::LocalOnly(wid.clone());
+                                    remove_slot_if_any(&mut guard);
+                                    if let Some((out_cap, msg_item)) = append_outbound_item_to_weave(
+                                        &self.db_path,
+                                        &mut guard,
+                                        &wid,
+                                        resp_item,
+                                    ) {
+                                        let items = with_relation_edges(msg_item);
+                                        delivery = RespDelivery::StreamWrite(peer_assoc, out_cap, items);
+                                    } else {
+                                        delivery = RespDelivery::LocalOnly(wid.clone());
+                                    }
+                                    (true, None, guard.env.stack.len() as u32, Some(wid))
                                 }
-                                (true, None, guard.env.stack.len() as u32, Some(wid))
                             }
                         }
                     }
@@ -2317,11 +2325,13 @@ impl SubverseNode {
             }
         };
 
+        if !vault_writes.is_empty() {
+            let pa = self.inner.lock().unwrap().peer_assoc.clone();
+            flush_pending_writes_sync(&pa, vault_writes);
+        }
+
         match delivery {
             RespDelivery::None => {}
-            RespDelivery::DirectToCustomWeave(tx, item) => {
-                let _ = tx.send(item);
-            }
             RespDelivery::StreamWrite(peer_assoc, out_cap, items) => {
                 let active_r = self.keys_snapshot().root_address;
                 let root_opt = (!active_r.is_empty()).then_some(active_r.as_str());
