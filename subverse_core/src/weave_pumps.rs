@@ -282,7 +282,15 @@ pub(crate) fn append_outbound_item_to_weave(
         .map(|(subj, _)| format!("🔗 Sent introduction to {subj}"))
         .unwrap_or_else(|| preview_summary_for_item(db_path, &item));
 
-    let (is_anon, out_cap_opt, peer_announce, owner_root_for_weave, current_focus_id, focused_branch_on_input) = {
+    let (
+        is_anon,
+        out_cap_opt,
+        peer_announce,
+        owner_root_for_weave,
+        resolved_focus_id,
+        focused_branch_on_input,
+        focus_popped,
+    ) = {
         let Some(weave) = guard.weaves.get_mut(weave_id) else {
             return None;
         };
@@ -292,27 +300,16 @@ pub(crate) fn append_outbound_item_to_weave(
         } else {
             None
         };
-        let fid = weave.focus_id.clone();
-        let branch_on_in = fid
-            .as_deref()
-            .and_then(|target| {
-                weave
-                    .items
-                    .iter()
-                    .rev()
-                    .find(|r| {
-                        r.id == target || extract_weave_item_meta(&r.id, &r.item).matches_id(target)
-                    })
-                    .map(|r| extract_weave_item_meta(&r.id, &r.item).branch_on_input)
-            })
-            .unwrap_or(false);
+        let (resolved_fid, branch_on_in, popped) =
+            resolve_outbound_focus_scope(&weave.items, weave.focus_id.as_deref());
         (
             weave.summary.is_anonymous,
             weave.output_caps.first().cloned(),
             ann,
             weave.owner_root.clone(),
-            fid,
+            resolved_fid,
             branch_on_in,
+            popped,
         )
     };
     if let Some((peer_root, peer_dh_pub)) = peer_announce {
@@ -374,7 +371,10 @@ pub(crate) fn append_outbound_item_to_weave(
     }
 
     let outbound_meta = extract_weave_item_meta("", &item);
-    let effective_part_of = outbound_meta.parent_id.clone().or(current_focus_id);
+    let effective_part_of = outbound_meta
+        .parent_id
+        .clone()
+        .or_else(|| resolved_focus_id.clone());
 
     // Unpack optional `[type ReplyText]` wrapper and hoist `[responds_to ...]` / `[part_of ...]` / `[half_life ...]` / `[no_branch? ...]` onto Message envelope
     let (content_item, responds_to_opt, replace_flag, replace_key_opt, notify_opt, half_life_opt, no_branch_flag) =
@@ -473,6 +473,9 @@ pub(crate) fn append_outbound_item_to_weave(
                     msg_item.clone(),
                     None,
                 );
+                if focus_popped && outbound_meta.parent_id.is_none() && !outbound_meta.no_branch {
+                    weave.focus_id = resolved_focus_id.clone();
+                }
                 if focused_branch_on_input
                     && !outbound_meta.no_branch
                     && outbound_meta.replace_id.is_none()
@@ -528,6 +531,9 @@ pub(crate) fn append_outbound_item_to_weave(
             local_msg.clone(),
             None,
         );
+        if focus_popped && outbound_meta.parent_id.is_none() && !outbound_meta.no_branch {
+            weave.focus_id = resolved_focus_id.clone();
+        }
         if focused_branch_on_input
             && !outbound_meta.no_branch
             && outbound_meta.replace_id.is_none()
