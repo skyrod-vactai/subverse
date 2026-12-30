@@ -2185,7 +2185,7 @@ fun ImageLightboxDialog(
     bytes: ByteArray,
     onDismiss: () -> Unit
 ) {
-    val bmp = rememberDecodedBitmap(bytes)
+    val bmp = rememberDecodedBitmap(bytes, maxDimensionPx = 2560)
     var scale by remember { mutableFloatStateOf(1f) }
     var offsetX by remember { mutableFloatStateOf(0f) }
     var offsetY by remember { mutableFloatStateOf(0f) }

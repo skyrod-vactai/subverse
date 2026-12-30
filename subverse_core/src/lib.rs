@@ -778,6 +778,28 @@ fn local_identity_list(guard: &SessionInner) -> Vec<String> {
     out
 }
 
+pub(crate) struct CachedDbRelations {
+    pub(crate) identity_commit_seq: i64,
+    pub(crate) identity_names: Arc<HashMap<String, String>>,
+    pub(crate) relations_commit_seq: i64,
+    pub(crate) relation_counts: Arc<HashMap<String, (u32, u32)>>,
+    pub(crate) schemas_commit_seq: i64,
+    pub(crate) loaded_schemas: Option<Arc<Vec<SchemaSummary>>>,
+}
+
+impl CachedDbRelations {
+    pub(crate) fn new() -> Self {
+        Self {
+            identity_commit_seq: -1,
+            identity_names: Arc::new(HashMap::new()),
+            relations_commit_seq: -1,
+            relation_counts: Arc::new(HashMap::new()),
+            schemas_commit_seq: -1,
+            loaded_schemas: None,
+        }
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct SubverseNode {
     db_path: PathBuf,
@@ -790,6 +812,7 @@ pub struct SubverseNode {
     use_default_relay: bool,
     mesh_wake_tx: tokio::sync::watch::Sender<u64>,
     pub(crate) weave_seq_tx: tokio::sync::watch::Sender<u64>,
+    pub(crate) db_relations_cache: Mutex<CachedDbRelations>,
     eval_lock: Mutex<()>,
     inner: Mutex<SessionInner>,
 }

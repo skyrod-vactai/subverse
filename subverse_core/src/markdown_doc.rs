@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 /// Parsed Markdown blocks paired with referenced Subverse media, citation target IDs,
 /// and resolved intra-document anchor offsets.
+#[derive(Clone)]
 pub struct ParsedMarkdown {
     pub blocks: Vec<MdBlock>,
     pub anchors: Vec<MdAnchor>,
@@ -323,6 +324,32 @@ fn map_table_alignment(a: Alignment) -> MdTableAlign {
 /// Parses CommonMark/GFM Markdown into flat `MdBlock` / `MdSpan` nodes with strict
 /// Subverse privacy rules (no remote image fetches; external URLs stay copy-only).
 pub fn parse_markdown_raw(md: &str) -> ParsedMarkdown {
+    const MAX_CACHEABLE_MD_BYTES: usize = 262_144;
+    const MAX_MD_CACHE_ENTRIES: usize = 256;
+    static MD_PARSE_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, ParsedMarkdown>>> =
+        std::sync::OnceLock::new();
+
+    if md.len() <= MAX_CACHEABLE_MD_BYTES {
+        let cache = MD_PARSE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(hit) = guard.get(md) {
+                return hit.clone();
+            }
+        }
+        let parsed = parse_markdown_uncached(md);
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= MAX_MD_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(md.to_string(), parsed.clone());
+        }
+        return parsed;
+    }
+
+    parse_markdown_uncached(md)
+}
+
+fn parse_markdown_uncached(md: &str) -> ParsedMarkdown {
     let opts = Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_TABLES

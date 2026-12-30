@@ -1,6 +1,7 @@
 package org.skyrod.subverse.ui
 
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -51,6 +52,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -66,6 +68,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.skyrod.subverse.audio.ActiveAudioPlayback
 import org.skyrod.subverse.ffi.CollectionMode
 import org.skyrod.subverse.ffi.StackPill
@@ -296,6 +300,14 @@ fun UiNodeView(
                                         callbacks.onOpenImageLightbox?.invoke(k.alt, bytes)
                                     }
                                 }
+                        )
+                    } else if (k.previewBytes != null && k.previewBytes.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(140.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.55f))
                         )
                     } else {
                         Surface(
@@ -1626,15 +1638,60 @@ private fun ComparisonTableView(
     }
 }
 
-@Composable
-internal fun rememberDecodedBitmap(bytes: ByteArray?): ImageBitmap? {
-    if (bytes == null || bytes.isEmpty()) return null
-    val key = remember(bytes) { bytes.contentHashCode() to bytes.size }
-    return remember(key) {
-        runCatching {
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-        }.getOrNull()
+private val decodedBitmapCache = object : LruCache<Triple<Int, Int, Int>, ImageBitmap>(32 * 1024) {
+    override fun sizeOf(key: Triple<Int, Int, Int>, value: ImageBitmap): Int {
+        return ((value.width * value.height * 4) / 1024).coerceAtLeast(1)
     }
+}
+
+private fun decodeSampledImageBitmap(bytes: ByteArray, maxDimensionPx: Int): ImageBitmap? {
+    return runCatching {
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+        var sample = 1
+        val w = boundsOpts.outWidth
+        val h = boundsOpts.outHeight
+        if (w > 0 && h > 0 && maxDimensionPx > 0) {
+            while ((w / sample) > maxDimensionPx * 2 || (h / sample) > maxDimensionPx * 2) {
+                sample *= 2
+            }
+            if ((w / sample) > maxDimensionPx || (h / sample) > maxDimensionPx) {
+                sample *= 2
+            }
+        }
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)?.asImageBitmap()
+    }.getOrNull()
+}
+
+@Composable
+internal fun rememberDecodedBitmap(bytes: ByteArray?, maxDimensionPx: Int = 1024): ImageBitmap? {
+    if (bytes == null || bytes.isEmpty()) return null
+    val key = remember(bytes, maxDimensionPx) {
+        Triple(bytes.contentHashCode(), bytes.size, maxDimensionPx)
+    }
+    val cached = remember(key) {
+        decodedBitmapCache.get(key) ?: if (bytes.size <= 49_152) {
+            decodeSampledImageBitmap(bytes, maxDimensionPx)?.also {
+                decodedBitmapCache.put(key, it)
+            }
+        } else {
+            null
+        }
+    }
+    var asyncBmp by remember(key) { mutableStateOf(cached) }
+    if (cached == null && asyncBmp == null) {
+        LaunchedEffect(key) {
+            val decoded = withContext(Dispatchers.Default) {
+                decodedBitmapCache.get(key)
+                    ?: decodeSampledImageBitmap(bytes, maxDimensionPx)?.also {
+                        decodedBitmapCache.put(key, it)
+                    }
+            }
+            asyncBmp = decoded
+        }
+    }
+    return cached ?: asyncBmp
 }
 
 private fun formatBytes(bytes: Long): String {

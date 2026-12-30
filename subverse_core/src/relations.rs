@@ -2,6 +2,88 @@
 use crate::*;
 
 
+/// Reads the current `commit_clock.seq` watermark from `GraphStore` in O(1).
+/// Must NOT be called while holding `self.inner`.
+pub(crate) fn read_db_commit_seq(db_path: &Path) -> Option<i64> {
+    let shared = kcats_db::open_shared_store(db_path).ok()?;
+    let store = shared.lock().ok()?;
+    store
+        .connection()
+        .query_row(
+            "SELECT COALESCE(seq, 0) FROM commit_clock WHERE id = 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+}
+
+impl SubverseNode {
+    /// Returns `commit_clock`-cached `SubverseIdentity` display names from `GraphStore`.
+    /// Must NOT be called while holding `self.inner`.
+    pub(crate) fn cached_identity_names(&self) -> Arc<HashMap<String, String>> {
+        if let Some(clock_seq) = read_db_commit_seq(&self.db_path) {
+            {
+                let guard = self.db_relations_cache.lock().unwrap();
+                if guard.identity_commit_seq == clock_seq {
+                    return Arc::clone(&guard.identity_names);
+                }
+            }
+            let loaded = Arc::new(load_subverse_identity_names(&self.db_path));
+            let mut guard = self.db_relations_cache.lock().unwrap();
+            guard.identity_commit_seq = clock_seq;
+            guard.identity_names = Arc::clone(&loaded);
+            return loaded;
+        }
+        Arc::new(load_subverse_identity_names(&self.db_path))
+    }
+
+    /// Returns `commit_clock`-cached `(identity_names, relation_counts)` from `GraphStore`.
+    /// Must NOT be called while holding `self.inner`.
+    pub(crate) fn cached_db_relations(
+        &self,
+    ) -> (
+        Arc<HashMap<String, String>>,
+        Arc<HashMap<String, (u32, u32)>>,
+    ) {
+        if let Some(clock_seq) = read_db_commit_seq(&self.db_path) {
+            let (cached_names, cached_rels) = {
+                let guard = self.db_relations_cache.lock().unwrap();
+                (
+                    (guard.identity_commit_seq == clock_seq)
+                        .then(|| Arc::clone(&guard.identity_names)),
+                    (guard.relations_commit_seq == clock_seq)
+                        .then(|| Arc::clone(&guard.relation_counts)),
+                )
+            };
+            let names = match cached_names {
+                Some(n) => n,
+                None => {
+                    let loaded = Arc::new(load_subverse_identity_names(&self.db_path));
+                    let mut guard = self.db_relations_cache.lock().unwrap();
+                    guard.identity_commit_seq = clock_seq;
+                    guard.identity_names = Arc::clone(&loaded);
+                    loaded
+                }
+            };
+            let rels = match cached_rels {
+                Some(r) => r,
+                None => {
+                    let loaded = Arc::new(load_relation_counts(&self.db_path));
+                    let mut guard = self.db_relations_cache.lock().unwrap();
+                    guard.relations_commit_seq = clock_seq;
+                    guard.relation_counts = Arc::clone(&loaded);
+                    loaded
+                }
+            };
+            return (names, rels);
+        }
+        (
+            Arc::new(load_subverse_identity_names(&self.db_path)),
+            Arc::new(load_relation_counts(&self.db_path)),
+        )
+    }
+}
+
 /// Loads authoritative `address -> display_name` from local `GraphStore` `SubverseIdentity` nodes,
 /// preferring the latest `updated_at_ms` (and self-asserted rows on timestamp ties).
 /// Must NOT be called while holding `self.inner`.
@@ -856,6 +938,53 @@ pub(crate) struct ComputedScopeData {
     pub(crate) active_mode: CollectionMode,
     pub(crate) slice_records: Vec<WeaveRecord>,
     pub(crate) rollups: HashMap<String, ScopeRollup>,
+    pub(crate) known_items: HashMap<String, Item>,
+}
+
+pub(crate) fn build_weave_known_items_map(records: &[WeaveRecord]) -> HashMap<String, Item> {
+    let mut map = HashMap::with_capacity(records.len() * 2);
+    for r in records {
+        let meta = extract_weave_item_meta(&r.id, &r.item);
+        insert_known_weave_item(&mut map, &r.id, &meta, &r.item);
+    }
+    map
+}
+
+fn insert_known_weave_item(
+    map: &mut HashMap<String, Item>,
+    rec_id: &str,
+    meta: &WeaveItemMeta,
+    item: &Item,
+) {
+    map.insert(rec_id.to_string(), item.clone());
+    if let Some(ref oid) = meta.outer_id {
+        map.insert(oid.clone(), item.clone());
+    }
+    let canon_target = extract_assoc_entries(item)
+        .and_then(|entries| {
+            let t = entries
+                .get("type")
+                .and_then(item_as_str)
+                .unwrap_or_default()
+                .to_lowercase();
+            if matches!(t.as_str(), "message" | "chatmessage") {
+                entries
+                    .get("content")
+                    .or_else(|| entries.get("payload"))
+                    .filter(|inner| {
+                        extract_assoc_entries(inner).is_some_and(|ie| {
+                            ie.contains_key("id")
+                                || ie.contains_key("doc_id")
+                                || ie.contains_key("audio_id")
+                        })
+                    })
+                    .cloned()
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| item.clone());
+    map.insert(meta.canonical_id.clone(), canon_target);
 }
 
 fn truncate_chars_40(s: &str) -> String {
@@ -931,12 +1060,14 @@ pub(crate) fn compute_weave_scope_data_for(
         .collect();
 
     let mut id_to_idx: HashMap<String, usize> = HashMap::with_capacity(n * 2);
+    let mut known_items: HashMap<String, Item> = HashMap::with_capacity(n * 2);
     for (i, r) in w.items.iter().enumerate() {
         id_to_idx.insert(r.id.clone(), i);
         id_to_idx.insert(metas[i].canonical_id.clone(), i);
         if let Some(ref oid) = metas[i].outer_id {
             id_to_idx.insert(oid.clone(), i);
         }
+        insert_known_weave_item(&mut known_items, &r.id, &metas[i], &r.item);
     }
 
     let parent_idx: Vec<Option<usize>> = metas
@@ -1134,5 +1265,6 @@ pub(crate) fn compute_weave_scope_data_for(
         active_mode,
         slice_records,
         rollups,
+        known_items,
     }
 }

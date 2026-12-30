@@ -1139,6 +1139,9 @@ pub struct ArenaBuilder<'a> {
     pub is_tos_slot: bool,
     pub inspected_slot_index: Option<usize>,
     pub subverse_ns: Option<&'a [u8]>,
+    pub known_items: Option<&'a HashMap<String, Item>>,
+    pub handle_prefix: Option<String>,
+    pub summary_only_docs: bool,
 }
 
 fn format_key_literal(key: &KeyItem) -> Option<String> {
@@ -1272,11 +1275,16 @@ impl<'a> ArenaBuilder<'a> {
             .and_then(item_as_str)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| truncate_str(&target_id, 24));
-        let item_handle = lookup_item_in_store(self.db_path, &target_id).map(|target_item| {
-            let h = format!("h_{}", *self.next_handle_seq);
-            *self.next_handle_seq += 1;
-            self.handle_registry.insert(h.clone(), target_item);
-            h
+        let ref_handle_key = format!("h_ref_{target_id}");
+        let target_opt = self
+            .known_items
+            .and_then(|m| m.get(&target_id))
+            .cloned()
+            .or_else(|| self.handle_registry.get(&ref_handle_key).cloned())
+            .or_else(|| lookup_item_in_store(self.db_path, &target_id));
+        let item_handle = target_opt.map(|target_item| {
+            self.handle_registry.insert(ref_handle_key.clone(), target_item);
+            ref_handle_key
         });
         Some(UiItemRef {
             target_id,
@@ -1300,8 +1308,13 @@ impl<'a> ArenaBuilder<'a> {
         let safe_raw = raw_item.filter(|it| !contains_non_stream_pipe(it));
         let (handle, on_stack, sealed_in_tos, item_id, responds_to, response_count, cited_by_count) =
             if let Some(it) = safe_raw {
-                let h = format!("h_{}", *self.next_handle_seq);
-                *self.next_handle_seq += 1;
+                let h = if let Some(ref pfx) = self.handle_prefix {
+                    format!("h_{pfx}{id}")
+                } else {
+                    let h = format!("h_{}", *self.next_handle_seq);
+                    *self.next_handle_seq += 1;
+                    h
+                };
                 self.handle_registry.insert(h.clone(), it.clone());
                 let on_st = self.is_item_on_stack(it);
                 let sealed = self.is_sealed_in_tos_stream(it);
@@ -3259,6 +3272,16 @@ impl<'a> ArenaBuilder<'a> {
                 return Some(h.clone());
             }
         }
+        if let Some(found) = self.known_items.and_then(|m| m.get(ref_id)) {
+            return Some(found.clone());
+        }
+        if let Some(found) = self
+            .handle_registry
+            .get(&format!("h_cite_{ref_id}"))
+            .or_else(|| self.handle_registry.get(&format!("h_ref_{ref_id}")))
+        {
+            return Some(found.clone());
+        }
         lookup_item_in_store(self.db_path, ref_id)
     }
 
@@ -3311,59 +3334,64 @@ impl<'a> ArenaBuilder<'a> {
             .and_then(item_as_i64)
             .map(|n| n.max(1) as u32);
 
-        if let Some(ref doc_sid) = doc_stream_id {
-            let sub_items = read_stream_items_at_db(self.db_path, doc_sid);
-            for sub in sub_items.iter().rev() {
-                let Some(se) = extract_assoc_entries(sub) else {
-                    continue;
-                };
-                let st = se
-                    .get("type")
-                    .and_then(item_as_str)
-                    .unwrap_or_default()
-                    .to_lowercase();
-                if matches!(
-                    st.as_str(),
-                    "document" | "documentsummary" | "article" | "blogpost"
-                ) {
-                    if raw_markdown.is_empty() {
-                        raw_markdown = se
-                            .get("body")
-                            .or_else(|| se.get("markdown"))
-                            .or_else(|| se.get("content"))
-                            .and_then(item_as_str)
-                            .unwrap_or_default();
+        let needs_substream_read = !self.summary_only_docs
+            || title.is_empty()
+            || (summary.is_empty() && raw_markdown.is_empty());
+        if needs_substream_read {
+            if let Some(ref doc_sid) = doc_stream_id {
+                let sub_items = read_stream_items_at_db(self.db_path, doc_sid);
+                for sub in sub_items.iter().rev() {
+                    let Some(se) = extract_assoc_entries(sub) else {
+                        continue;
+                    };
+                    let st = se
+                        .get("type")
+                        .and_then(item_as_str)
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    if matches!(
+                        st.as_str(),
+                        "document" | "documentsummary" | "article" | "blogpost"
+                    ) {
+                        if raw_markdown.is_empty() {
+                            raw_markdown = se
+                                .get("body")
+                                .or_else(|| se.get("markdown"))
+                                .or_else(|| se.get("content"))
+                                .and_then(item_as_str)
+                                .unwrap_or_default();
+                        }
+                        if title.is_empty() {
+                            title = se
+                                .get("title")
+                                .or_else(|| se.get("name"))
+                                .and_then(item_as_str)
+                                .unwrap_or_default();
+                        }
+                        if summary.is_empty() {
+                            summary = se
+                                .get("summary")
+                                .or_else(|| se.get("description"))
+                                .and_then(item_as_str)
+                                .unwrap_or_default();
+                        }
+                        if attachments.is_empty() {
+                            attachments = extract_item_vec(&se, "attachments");
+                        }
+                        if citations.is_empty() {
+                            citations = extract_item_vec(&se, "citations");
+                        }
+                        if hero_opt.is_none() {
+                            hero_opt = se.get("hero_image").cloned();
+                        }
+                        if reading_time_mins.is_none() {
+                            reading_time_mins = se
+                                .get("reading_time_mins")
+                                .and_then(item_as_i64)
+                                .map(|n| n.max(1) as u32);
+                        }
+                        break;
                     }
-                    if title.is_empty() {
-                        title = se
-                            .get("title")
-                            .or_else(|| se.get("name"))
-                            .and_then(item_as_str)
-                            .unwrap_or_default();
-                    }
-                    if summary.is_empty() {
-                        summary = se
-                            .get("summary")
-                            .or_else(|| se.get("description"))
-                            .and_then(item_as_str)
-                            .unwrap_or_default();
-                    }
-                    if attachments.is_empty() {
-                        attachments = extract_item_vec(&se, "attachments");
-                    }
-                    if citations.is_empty() {
-                        citations = extract_item_vec(&se, "citations");
-                    }
-                    if hero_opt.is_none() {
-                        hero_opt = se.get("hero_image").cloned();
-                    }
-                    if reading_time_mins.is_none() {
-                        reading_time_mins = se
-                            .get("reading_time_mins")
-                            .and_then(item_as_i64)
-                            .map(|n| n.max(1) as u32);
-                    }
-                    break;
                 }
             }
         }
@@ -3420,6 +3448,49 @@ impl<'a> ArenaBuilder<'a> {
             .as_ref()
             .map(|h_item| self.build_node_at_depth(h_item, true, depth + 1, None));
 
+        if self.summary_only_docs {
+            if hero_media_node.is_none() && raw_markdown.contains("subverse:") {
+                let (media_refs, _) =
+                    markdown_doc::extract_subverse_refs_from_markdown(&raw_markdown);
+                for ref_id in &media_refs {
+                    if let Some(m_item) = self.resolve_embedded_or_cited_item(
+                        ref_id,
+                        &attachments,
+                        &citations,
+                        hero_opt.as_ref(),
+                    ) {
+                        let cid = self.build_node_at_depth(&m_item, true, depth + 1, None);
+                        if matches!(
+                            self.nodes.get(cid as usize).map(|n| &n.kind),
+                            Some(UiKind::Image { .. })
+                        ) {
+                            hero_media_node = Some(cid);
+                            break;
+                        }
+                    }
+                }
+            }
+            return self.alloc(
+                UiKind::Document {
+                    doc_id,
+                    stream_id: doc_stream_id,
+                    title,
+                    summary,
+                    author_id,
+                    author_name,
+                    published_at_ms,
+                    published_at_display,
+                    reading_time_mins,
+                    hero_media_node,
+                    blocks: Vec::new(),
+                    anchors: Vec::new(),
+                    raw_markdown: String::new(),
+                    body_loaded,
+                },
+                Some(raw_item),
+            );
+        }
+
         let mut parsed = markdown_doc::parse_markdown_raw(&raw_markdown);
         for block in &mut parsed.blocks {
             match block {
@@ -3471,8 +3542,7 @@ impl<'a> ArenaBuilder<'a> {
                                             .and_then(resolve_stream_id_field)
                                     });
                                 }
-                                let h = format!("h_{}", *self.next_handle_seq);
-                                *self.next_handle_seq += 1;
+                                let h = format!("h_cite_{target_id}");
                                 self.handle_registry.insert(h.clone(), c_item);
                                 *item_handle = Some(h);
                             }
@@ -3505,8 +3575,7 @@ impl<'a> ArenaBuilder<'a> {
                                                 .and_then(resolve_stream_id_field)
                                         });
                                     }
-                                    let h = format!("h_{}", *self.next_handle_seq);
-                                    *self.next_handle_seq += 1;
+                                    let h = format!("h_cite_{target_id}");
                                     self.handle_registry.insert(h.clone(), c_item);
                                     *item_handle = Some(h);
                                 }
@@ -3604,6 +3673,76 @@ impl<'a> ArenaBuilder<'a> {
             }
         }
         assoc::Association::derive_iter(pairs).fit()
+    }
+
+    fn is_non_card_assoc_type_tag(type_tag: &str) -> bool {
+        matches!(
+            type_tag,
+            "program"
+                | "money"
+                | "timestamp"
+                | "progressbar"
+                | "progress"
+                | "image"
+                | "photo"
+                | "audio"
+                | "voice"
+                | "voicenote"
+                | "document"
+                | "documentsummary"
+                | "article"
+                | "blogpost"
+                | "video"
+                | "file"
+                | "attachment"
+                | "storedfile"
+                | "rawfile"
+                | "location"
+                | "postaladdress"
+                | "geopoint"
+                | "invoice"
+                | "introductioninvite"
+                | "introinvite"
+                | "stream"
+                | "message"
+                | "chatmessage"
+        )
+    }
+
+    /// Lightweight metadata pass over `slice_items` to check Table projection eligibility and
+    /// shared column names without building a duplicate `UiTree` when `active_mode == List`.
+    pub fn inspect_scope_table_columns(slice_items: &[Item]) -> (bool, Vec<String>) {
+        if slice_items.len() < 2 {
+            return (false, Vec::new());
+        }
+        let mut shared_cols: Vec<String> = Vec::new();
+        for (idx, raw) in slice_items.iter().enumerate() {
+            let elem = Self::unwrap_scope_collection_elem(raw);
+            let Some(entries) = extract_assoc_entries(&elem) else {
+                return (false, Vec::new());
+            };
+            let type_tag = entries
+                .get("type")
+                .and_then(item_as_str)
+                .unwrap_or_default()
+                .to_lowercase();
+            if Self::is_non_card_assoc_type_tag(&type_tag) {
+                return (false, Vec::new());
+            }
+            if idx == 0 {
+                shared_cols = entries
+                    .keys()
+                    .filter(|k| !Self::is_skipped_table_col(k.as_str()))
+                    .cloned()
+                    .collect();
+            } else {
+                shared_cols.retain(|col| entries.contains_key(col));
+            }
+            if shared_cols.is_empty() {
+                return (false, Vec::new());
+            }
+        }
+        (true, shared_cols)
     }
 
     pub fn build_scope_collection_tree(

@@ -573,7 +573,7 @@ public struct WeaveDetailView: View {
 
             Spacer(minLength: 4)
 
-            if scope.supportsTable || scope.collectionTree != nil {
+            if scope.items.count >= 2 || scope.supportsTable || scope.collectionTree != nil {
                 Picker("Mode", selection: Binding(
                     get: { scope.activeMode },
                     set: { runtime.setWeaveScopeMode(weaveId: weave.weaveId, mode: $0) }

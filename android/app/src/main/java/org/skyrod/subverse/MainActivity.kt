@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -91,6 +92,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -129,6 +131,7 @@ import org.skyrod.subverse.ffi.HostNetworkState
 import org.skyrod.subverse.ffi.ItemRelationsView
 import org.skyrod.subverse.ffi.IntroIdentityChoice
 import org.skyrod.subverse.ffi.IntroPolicy
+import org.skyrod.subverse.ffi.NodeEvent
 import org.skyrod.subverse.ffi.OnboardingStage
 import org.skyrod.subverse.ffi.OnboardingStatus
 import org.skyrod.subverse.ffi.PairDeviceStage
@@ -317,6 +320,12 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
 
     var activeWeaveId by remember { mutableStateOf<String?>("workspace") }
     var refreshTick by remember { mutableIntStateOf(0) }
+    var activeWeaveTick by remember { mutableIntStateOf(0) }
+    var weaveListTick by remember { mutableIntStateOf(0) }
+    var stackTick by remember { mutableIntStateOf(0) }
+    var meshTick by remember { mutableIntStateOf(0) }
+    var qrTick by remember { mutableIntStateOf(0) }
+    var pairTick by remember { mutableIntStateOf(0) }
 
     var weaves by remember { mutableStateOf<List<WeaveSummary>>(emptyList()) }
     var starterWeaves by remember { mutableStateOf<List<StarterWeaveInfo>>(emptyList()) }
@@ -568,23 +577,82 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var draggingPill by remember { mutableStateOf<StackPill?>(null) }
     var dragRootOffset by remember { mutableStateOf<Offset?>(null) }
 
+    val currentActiveWeaveId by rememberUpdatedState(activeWeaveId)
+
     LaunchedEffect(lifecycleOwner, host) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             refreshTick++
-            var lastRefreshMs = android.os.SystemClock.uptimeMillis()
-            var pendingRefreshJob: Job? = null
-            host.events.collect {
-                val now = android.os.SystemClock.uptimeMillis()
-                val elapsed = now - lastRefreshMs
-                if (elapsed >= 120L && pendingRefreshJob?.isActive != true) {
-                    lastRefreshMs = now
-                    refreshTick++
-                } else if (pendingRefreshJob?.isActive != true) {
-                    pendingRefreshJob = launch {
-                        delay((120L - elapsed).coerceAtLeast(30L))
-                        lastRefreshMs = android.os.SystemClock.uptimeMillis()
-                        refreshTick++
+            var lastWeaveMs = SystemClock.uptimeMillis()
+            var pendingWeaveJob: Job? = null
+            var pendingActiveWeaveDirty = false
+            var lastStackMs = SystemClock.uptimeMillis()
+            var pendingStackJob: Job? = null
+            var lastMeshMs = SystemClock.uptimeMillis()
+            var pendingMeshJob: Job? = null
+
+            host.events.collect { ev ->
+                val now = SystemClock.uptimeMillis()
+                when (ev) {
+                    is NodeEvent.WeaveUpdated -> {
+                        val hitsActive = ev.weaveId == currentActiveWeaveId
+                        val elapsed = now - lastWeaveMs
+                        if (elapsed >= 100L && pendingWeaveJob?.isActive != true) {
+                            lastWeaveMs = now
+                            weaveListTick++
+                            if (hitsActive) {
+                                activeWeaveTick++
+                            }
+                        } else {
+                            if (hitsActive) {
+                                pendingActiveWeaveDirty = true
+                            }
+                            if (pendingWeaveJob?.isActive != true) {
+                                pendingWeaveJob = launch {
+                                    delay((100L - elapsed).coerceAtLeast(25L))
+                                    lastWeaveMs = SystemClock.uptimeMillis()
+                                    val bumpActive = pendingActiveWeaveDirty
+                                    pendingActiveWeaveDirty = false
+                                    weaveListTick++
+                                    if (bumpActive) {
+                                        activeWeaveTick++
+                                    }
+                                }
+                            }
+                        }
                     }
+
+                    is NodeEvent.StackChanged -> {
+                        val elapsed = now - lastStackMs
+                        if (elapsed >= 80L && pendingStackJob?.isActive != true) {
+                            lastStackMs = now
+                            stackTick++
+                        } else if (pendingStackJob?.isActive != true) {
+                            pendingStackJob = launch {
+                                delay((80L - elapsed).coerceAtLeast(20L))
+                                lastStackMs = SystemClock.uptimeMillis()
+                                stackTick++
+                            }
+                        }
+                    }
+
+                    is NodeEvent.NetworkChanged, is NodeEvent.PeersChanged -> {
+                        val elapsed = now - lastMeshMs
+                        if (elapsed >= 500L && pendingMeshJob?.isActive != true) {
+                            lastMeshMs = now
+                            meshTick++
+                        } else if (pendingMeshJob?.isActive != true) {
+                            pendingMeshJob = launch {
+                                delay((500L - elapsed).coerceAtLeast(100L))
+                                lastMeshMs = SystemClock.uptimeMillis()
+                                meshTick++
+                            }
+                        }
+                    }
+
+                    NodeEvent.QrIntroChanged -> qrTick++
+                    NodeEvent.DevicePairChanged -> pairTick++
+                    NodeEvent.OnboardingChanged -> refreshTick++
+                    is NodeEvent.Notify -> Unit
                 }
             }
         }
@@ -596,7 +664,6 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             errorBanner = null
             activeWeaveId = targetId
             SubverseNotifications.cancelForWeave(context, targetId)
-            refreshTick++
         }
     }
 
@@ -647,131 +714,206 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         }
     }
 
-    LaunchedEffect(activeWeaveId, selectedSlot, stackExpanded, refreshTick) {
-        val snapshot = withContext(Dispatchers.IO) {
-            val weaveList = node.weaves()
-            val starters = node.starterWeaves()
-            val schemas = node.loadedSchemas()
-            val wid = activeWeaveId
-            val isWs = wid == "workspace"
-            val hasLocalIn = weaveList.find { it.weaveId == wid }?.hasLocalInput == true
-            val effectiveKcats = shouldShowKcatsWordHints(
-                isWorkspace = isWs,
-                hasLocalInput = hasLocalIn,
-                isKcatsMode = isKcatsMode
-            )
-            val scopeView = if (wid != null && !isWs) node.weaveScopeView(wid) else null
-            val items = if (wid != null && scopeView == null) node.weaveItems(wid) else emptyList()
-            val pills = node.stackStrip()
-            val safeSlot = selectedSlot.coerceIn(0, (pills.size - 1).coerceAtLeast(0))
-            val tree = if ((isWs || stackExpanded) && pills.isNotEmpty()) {
-                node.inspectSlot(safeSlot.toUInt())
+    var lastOwnerSyncedWeaveId by remember { mutableStateOf<String?>(null) }
+
+    // 1. Fast-path active conversation scope & feed loader (never blocked by mesh/schemas/REPL).
+    LaunchedEffect(activeWeaveId, activeWeaveTick, refreshTick) {
+        val wid = activeWeaveId
+        if (wid == null) {
+            lastOwnerSyncedWeaveId = null
+            weaveScope = null
+            weaveItems = emptyList()
+            activeProvenance = null
+            activeWeavePersonaStatus = null
+            return@LaunchedEffect
+        }
+        val isWs = wid == "workspace"
+        val needOwnerSelect = !isWs && wid != lastOwnerSyncedWeaveId
+        val (scopeView, items) = withContext(Dispatchers.IO) {
+            if (needOwnerSelect) {
+                runCatching { node.selectWeaveAsOwner(wid) }
+            }
+            val sv = if (!isWs) node.weaveScopeView(wid) else null
+            val it = if (sv == null) node.weaveItems(wid) else emptyList()
+            sv to it
+        }
+        lastOwnerSyncedWeaveId = wid
+        weaveScope = scopeView
+        weaveItems = items
+
+        val curDoc = docReaderState
+        val curRel = relationsModalState
+        val needStarterWords = !isWs &&
+            (scopeView?.items.isNullOrEmpty()) &&
+            scopeView?.focusId == null &&
+            !isKcatsMode
+        val meta = withContext(Dispatchers.IO) {
+            val prov = if (!isWs) node.contactProvenance(wid) else null
+            val curWeavePersona = node.weavePersonaStatus(wid)
+            val ownerPersonaRefresh = if (needOwnerSelect) {
+                node.activePersona() to node.publicIdentity()
             } else {
                 null
             }
-            val draftBefore = if (effectiveKcats) {
-                composerText.substring(0, composerCursor.coerceIn(0, composerText.length))
-            } else {
-                ""
-            }
-            val wordRes = if (wid != null) {
-                node.suggestWordsForDraft(wid, draftBefore)
+            val starterWords = if (needStarterWords) {
+                node.suggestWordsForDraft(wid, "")
             } else {
                 null
             }
-            val words = wordRes?.words ?: emptyList()
-            val modules = wordRes?.modules ?: emptyList()
-            val projected = if (effectiveKcats) wordRes?.draftProjectedTypes ?: emptyList() else emptyList()
-            val comps = if (wid != null && effectiveKcats) {
-                val scan = scanKcatsDraftPrefix(draftBefore)
-                if (!scan.inString && !scan.inComment && scan.trailingPrefix.isNotEmpty()) {
-                    node.completeKcatsToken(wid, scan.trailingPrefix, draftBefore)
-                } else {
-                    emptyList()
-                }
-            } else {
-                emptyList()
-            }
-            val hist = node.commandHistory()
-            val addr = node.shippingAddress()
-            val mesh = node.peerMeshStatus()
-            val onb = node.onboardingStatus()
-            val pubId = node.publicIdentity()
-            val qrSt = node.qrIntroStatus()
-            val pairSt = node.devicePairStatus()
-            val delInfo = node.deviceDelegationInfo()
-            val prov = if (wid != null) node.contactProvenance(wid) else null
-            val openDoc = docReaderState?.let { dr ->
+            val openDoc = curDoc?.let { dr ->
                 val updatedTree = dr.docId.takeIf { it.isNotBlank() }?.let { node.inspectItemByHandleOrId(it) }
                     ?: dr.itemHandle?.let { node.inspectItemByHandleOrId(it) }
                 val updatedRel = node.inspectItemRelations(dr.docId)
                 updatedTree to updatedRel
             }
-            val openRel = relationsModalState?.let { rm ->
+            val openRel = curRel?.let { rm ->
                 val tid = rm.view.targetId
                 node.inspectItemByHandleOrId(tid) to node.inspectItemRelations(tid)
             }
-            val pending = node.pendingIntroductions()
-            val trusted = node.trustedContacts()
-            val personaList = node.personas()
-            val curPersona = node.activePersona()
-            val curWeavePersona = if (wid != null) node.weavePersonaStatus(wid) else null
-            val allWeavePersonas = if (personaList.size > 1) {
-                buildMap {
-                    for (w in weaveList) {
-                        node.weavePersonaStatus(w.weaveId)?.let { put(w.weaveId, it) }
-                    }
-                }
-            } else {
-                emptyMap()
-            }
-            RefreshSnapshot(weaveList, starters, schemas, items, scopeView, pills, safeSlot, tree, words, modules, projected, comps, hist, addr, mesh, onb, pubId, qrSt, pairSt, delInfo, prov, openDoc, openRel, pending, trusted, personaList, curPersona, curWeavePersona, allWeavePersonas)
+            ActiveWeaveMetaSnapshot(prov, curWeavePersona, ownerPersonaRefresh, starterWords, openDoc, openRel)
         }
-        weaves = snapshot.weaves
-        starterWeaves = snapshot.starterWeaves
-        loadedSchemas = snapshot.loadedSchemas
-        weaveItems = snapshot.items
-        weaveScope = snapshot.weaveScope
-        stackPills = snapshot.pills
-        selectedSlot = snapshot.safeSlot
-        inspectedTree = snapshot.tree
-        suggestedWords = snapshot.words
-        wordModules = snapshot.wordModules
-        draftProjectedTypes = snapshot.draftProjectedTypes
-        wordCompletions = snapshot.wordCompletions
-        historyEntries = snapshot.history
-        shippingAddress = snapshot.shippingAddress
-        peerMesh = snapshot.peerMesh
-        onboardingStatus = snapshot.onboarding
-        publicIdentity = snapshot.publicIdentity
-        if (snapshot.qrStage is QrIntroStage.Confirming && qrIntroStatus !is QrIntroStage.Confirming) {
-            showQrIntroSheet = true
+        activeProvenance = meta.provenance
+        activeWeavePersonaStatus = meta.weavePersonaStatus
+        meta.ownerPersonaRefresh?.let { (ap, pubId) ->
+            activePersona = ap
+            publicIdentity = pubId
         }
-        qrIntroStatus = snapshot.qrStage
-        pairStage = snapshot.pairStage
-        delegationInfo = snapshot.delegationInfo
-        activeProvenance = snapshot.provenance
-        snapshot.openDocRefresh?.let { (t, rel) ->
+        meta.starterWords?.let { sw ->
+            suggestedWords = sw.words
+            wordModules = sw.modules
+        }
+        meta.openDocRefresh?.let { (t, rel) ->
             docReaderState = docReaderState?.copy(tree = t ?: docReaderState!!.tree, relations = rel)
         }
-        snapshot.openRelRefresh?.let { (t, rel) ->
+        meta.openRelRefresh?.let { (t, rel) ->
             relationsModalState = relationsModalState?.copy(targetTree = t, view = rel)
         }
-        pendingIntros = snapshot.pendingIntros
-        trustedContacts = snapshot.trustedContacts
-        personas = snapshot.personas
-        activePersona = snapshot.activePersona
-        activeWeavePersonaStatus = snapshot.activeWeavePersonaStatus
-        weavePersonaStatuses = snapshot.weavePersonaStatuses
     }
 
-    LaunchedEffect(activeWeaveId, isKcatsMode, composerText, composerCursor, weaves) {
+    // 2. Weaves list, introductions & persona directory (background weave updates skip active scope rebuild).
+    var lastFullDirectoryRefreshTick by remember { mutableIntStateOf(-1) }
+    LaunchedEffect(weaveListTick, refreshTick) {
+        val fullSync = refreshTick != lastFullDirectoryRefreshTick
+        val prevIds = weaves.map { it.weaveId }
+        val snap = withContext(Dispatchers.IO) {
+            val weaveList = node.weaves()
+            val idsChanged = weaveList.size != prevIds.size ||
+                weaveList.indices.any { idx -> weaveList[idx].weaveId != prevIds[idx] }
+            val pending = node.pendingIntroductions()
+            if (fullSync || idsChanged || personas.isEmpty()) {
+                val starters = node.starterWeaves()
+                val trusted = node.trustedContacts()
+                val personaList = node.personas()
+                val curPersona = node.activePersona()
+                val pubId = node.publicIdentity()
+                val addr = node.shippingAddress()
+                val allWeavePersonas = if (personaList.size > 1) {
+                    buildMap {
+                        for (w in weaveList) {
+                            node.weavePersonaStatus(w.weaveId)?.let { put(w.weaveId, it) }
+                        }
+                    }
+                } else {
+                    emptyMap()
+                }
+                WeaveDirectorySnapshot(
+                    weaves = weaveList,
+                    pendingIntros = pending,
+                    starterWeaves = starters,
+                    trustedContacts = trusted,
+                    personas = personaList,
+                    activePersona = curPersona,
+                    publicIdentity = pubId,
+                    shippingAddress = addr,
+                    weavePersonaStatuses = allWeavePersonas
+                )
+            } else {
+                WeaveDirectorySnapshot(
+                    weaves = weaveList,
+                    pendingIntros = pending
+                )
+            }
+        }
+        lastFullDirectoryRefreshTick = refreshTick
+        weaves = snap.weaves
+        pendingIntros = snap.pendingIntros
+        snap.starterWeaves?.let { starterWeaves = it }
+        snap.trustedContacts?.let { trustedContacts = it }
+        snap.personas?.let { personas = it }
+        snap.activePersona?.let { activePersona = it }
+        snap.publicIdentity?.let { publicIdentity = it }
+        snap.shippingAddress?.let { shippingAddress = it }
+        snap.weavePersonaStatuses?.let { weavePersonaStatuses = it }
+    }
+
+    // 3. Stack strip & slot inspector.
+    val isWorkspaceActive = activeWeaveId == "workspace"
+    LaunchedEffect(selectedSlot, stackExpanded, isWorkspaceActive, stackTick, refreshTick) {
+        val (pills, safeSlot, tree, hist) = withContext(Dispatchers.IO) {
+            val p = node.stackStrip()
+            val slot = selectedSlot.coerceIn(0, (p.size - 1).coerceAtLeast(0))
+            val t = if ((isWorkspaceActive || stackExpanded) && p.isNotEmpty()) {
+                node.inspectSlot(slot.toUInt())
+            } else {
+                null
+            }
+            val h = node.commandHistory()
+            StackSnapshot(p, slot, t, h)
+        }
+        stackPills = pills
+        selectedSlot = safeSlot
+        inspectedTree = tree
+        historyEntries = hist
+    }
+
+    // 4. Independent peer mesh status (Tokio actor query never blocks UI or weave loading).
+    LaunchedEffect(meshTick, refreshTick) {
+        peerMesh = withContext(Dispatchers.IO) { node.peerMeshStatus() }
+    }
+
+    // 5. Lazy schema list (only needed in Workspace, History/Schemas sheet, or Help dialog).
+    val needLoadedSchemas = isWorkspaceActive || showHistorySheet || showWorkspaceHelp
+    LaunchedEffect(needLoadedSchemas, refreshTick) {
+        if (needLoadedSchemas) {
+            loadedSchemas = withContext(Dispatchers.IO) { node.loadedSchemas() }
+        }
+    }
+
+    // 6. Onboarding, QR intro, and device pairing state.
+    LaunchedEffect(qrTick, pairTick, refreshTick) {
+        val (onb, qrSt, pairSt, delInfo) = withContext(Dispatchers.IO) {
+            AuthStagesSnapshot(
+                node.onboardingStatus(),
+                node.qrIntroStatus(),
+                node.devicePairStatus(),
+                node.deviceDelegationInfo()
+            )
+        }
+        onboardingStatus = onb
+        if (qrSt is QrIntroStage.Confirming && qrIntroStatus !is QrIntroStage.Confirming) {
+            showQrIntroSheet = true
+        }
+        qrIntroStatus = qrSt
+        pairStage = pairSt
+        delegationInfo = delInfo
+    }
+
+    // 7. kcats REPL draft suggestions & completions (keyed on boolean hasLocalInput, not full weaves list).
+    val activeHasLocalInput = weaves.find { it.weaveId == activeWeaveId }?.hasLocalInput == true
+    LaunchedEffect(
+        activeWeaveId,
+        activeHasLocalInput,
+        isKcatsMode,
+        composerText,
+        composerCursor,
+        stackTick,
+        refreshTick
+    ) {
         val wid = activeWeaveId
         val isWs = wid == "workspace"
-        val hasLocalIn = weaves.find { it.weaveId == wid }?.hasLocalInput == true
         val effectiveKcats = shouldShowKcatsWordHints(
             isWorkspace = isWs,
-            hasLocalInput = hasLocalIn,
+            hasLocalInput = activeHasLocalInput,
             isKcatsMode = isKcatsMode
         )
         if (wid != null && effectiveKcats) {
@@ -1152,10 +1294,6 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 showContactInfo = false
                 errorBanner = null
                 activeWeaveId = id
-                scope.launch(Dispatchers.IO) {
-                    node.selectWeaveAsOwner(id)
-                    withContext(Dispatchers.Main) { refreshTick++ }
-                }
             },
             onEnableBatteryWeave = { batteryId, targetWeaveId ->
                 scope.launch(Dispatchers.IO) {
@@ -2162,9 +2300,10 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         val dark = isSystemInDarkTheme()
                         val peerAccent = if (dark) Color(0xFFF59E0B) else Color(0xFFB45309)
                         val activeScope = weaveScope?.takeIf { !isWorkspace && it.weaveId == cidNonNull }
-                        val displayItems = activeScope?.items ?: weaveItems
+                        val isLoadingScope = !isWorkspace && activeScope == null
+                        val displayItems = activeScope?.items ?: emptyList()
                         val isZoomed = activeScope?.focusId != null
-                        val starterActions = if (displayItems.isEmpty() && !isZoomed) {
+                        val starterActions = if (!isLoadingScope && displayItems.isEmpty() && !isZoomed) {
                             suggestedWords.filter {
                                 it.specSummary.startsWith("( 🔳 --") &&
                                     (it.isPeerWord || it.score >= 50) &&
@@ -2186,17 +2325,30 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             (if (starterActions.isNotEmpty()) 1 + starterActions.size else 0) +
                                 (if (headerItem != null) 1 else 0)
                         val totalLazyCount = when {
+                            isLoadingScope -> 1
                             colTree != null -> prefixLazyCount + 1
                             isZoomed && displayItems.isEmpty() -> prefixLazyCount + 1
                             else -> prefixLazyCount + displayItems.size
                         }
-                        val feedListState = rememberLazyListState()
+                        val feedContextKey =
+                            "${cidNonNull}|${activeScope?.focusId ?: ""}|${activeScope?.activeMode ?: CollectionMode.LIST}"
+                        val feedListState = remember(feedContextKey, isLoadingScope) {
+                            if (isLoadingScope || totalLazyCount <= 0) {
+                                LazyListState()
+                            } else {
+                                LazyListState(
+                                    firstVisibleItemIndex = (totalLazyCount - 1).coerceAtLeast(0),
+                                    firstVisibleItemScrollOffset = Int.MAX_VALUE / 4
+                                )
+                            }
+                        }
                         var prevFeedContextKey by remember { mutableStateOf<String?>(null) }
                         var prevDisplayCount by remember { mutableIntStateOf(0) }
                         var prevLastItemId by remember { mutableStateOf<String?>(null) }
                         var prevFeedHeightPx by remember { mutableIntStateOf(0) }
 
-                        LaunchedEffect(feedListState) {
+                        LaunchedEffect(feedListState, isLoadingScope) {
+                            if (isLoadingScope) return@LaunchedEffect
                             snapshotFlow {
                                 val info = feedListState.layoutInfo
                                 val total = info.totalItemsCount
@@ -2217,11 +2369,16 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             }
                         }
 
-                        val feedContextKey =
-                            "${cidNonNull}|${activeScope?.focusId ?: ""}|${activeScope?.activeMode ?: CollectionMode.LIST}"
                         val latestItemId = displayItems.lastOrNull()?.id
                         val latestNodeCount = displayItems.lastOrNull()?.content?.nodes?.size ?: 0
-                        LaunchedEffect(feedContextKey, displayItems.size, latestItemId, latestNodeCount) {
+                        LaunchedEffect(
+                            isLoadingScope,
+                            feedContextKey,
+                            displayItems.size,
+                            latestItemId,
+                            latestNodeCount
+                        ) {
+                            if (isLoadingScope) return@LaunchedEffect
                             val switchedContext = prevFeedContextKey != feedContextKey
                             val prevCount = prevDisplayCount
                             val prevLast = prevLastItemId
@@ -2466,7 +2623,21 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         }
                                     }
                                 }
-                                if (colTree != null) {
+                                if (isLoadingScope) {
+                                    item(key = "loading_scope_$cidNonNull") {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 32.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(28.dp),
+                                                strokeWidth = 2.5.dp
+                                            )
+                                        }
+                                    }
+                                } else if (colTree != null) {
                                     item(key = "scope_collection_${activeScope?.focusId ?: "root"}_${activeScope?.activeMode}") {
                                         UiTreeView(
                                             tree = colTree,
@@ -3802,36 +3973,39 @@ private data class RespondUiState(
     val errorMessage: String? = null
 )
 
-private data class RefreshSnapshot(
+private data class ActiveWeaveMetaSnapshot(
+    val provenance: ContactProvenance?,
+    val weavePersonaStatus: WeavePersonaStatus?,
+    val ownerPersonaRefresh: Pair<PersonaInfo, PublicIdentity>?,
+    val starterWords: org.skyrod.subverse.ffi.WordSuggestionsResult?,
+    val openDocRefresh: Pair<UiTree?, ItemRelationsView>?,
+    val openRelRefresh: Pair<UiTree?, ItemRelationsView>?
+)
+
+private data class WeaveDirectorySnapshot(
     val weaves: List<WeaveSummary>,
-    val starterWeaves: List<StarterWeaveInfo>,
-    val loadedSchemas: List<SchemaSummary>,
-    val items: List<WeaveItem>,
-    val weaveScope: WeaveScopeView?,
+    val pendingIntros: List<PendingIntroView>,
+    val starterWeaves: List<StarterWeaveInfo>? = null,
+    val trustedContacts: List<ContactProvenance>? = null,
+    val personas: List<PersonaInfo>? = null,
+    val activePersona: PersonaInfo? = null,
+    val publicIdentity: PublicIdentity? = null,
+    val shippingAddress: String? = null,
+    val weavePersonaStatuses: Map<String, WeavePersonaStatus>? = null
+)
+
+private data class StackSnapshot(
     val pills: List<StackPill>,
     val safeSlot: Int,
     val tree: UiTree?,
-    val words: List<SuggestedWord>,
-    val wordModules: List<WordModuleCount>,
-    val draftProjectedTypes: List<String>,
-    val wordCompletions: List<WordCompletion>,
-    val history: List<HistoryEntry>,
-    val shippingAddress: String,
-    val peerMesh: PeerMeshStatus,
+    val history: List<HistoryEntry>
+)
+
+private data class AuthStagesSnapshot(
     val onboarding: OnboardingStatus,
-    val publicIdentity: PublicIdentity,
     val qrStage: QrIntroStage,
     val pairStage: PairDeviceStage,
-    val delegationInfo: DeviceDelegationInfo,
-    val provenance: ContactProvenance?,
-    val openDocRefresh: Pair<UiTree?, ItemRelationsView>? = null,
-    val openRelRefresh: Pair<UiTree?, ItemRelationsView>? = null,
-    val pendingIntros: List<PendingIntroView>,
-    val trustedContacts: List<ContactProvenance>,
-    val personas: List<PersonaInfo>,
-    val activePersona: PersonaInfo,
-    val activeWeavePersonaStatus: WeavePersonaStatus?,
-    val weavePersonaStatuses: Map<String, WeavePersonaStatus>
+    val delegationInfo: DeviceDelegationInfo
 )
 
 @Composable

@@ -714,7 +714,7 @@ pub(crate) fn maybe_evaluate_and_emit_notification(
     default_body: &str,
     timestamp_ms: i64,
 ) {
-    let db_names = load_subverse_identity_names(&node.db_path);
+    let db_names = (*node.cached_identity_names()).clone();
     let snapshot = {
         let guard = node.inner.lock().unwrap();
         if guard.active_foreground_weave.as_deref() == Some(weave_id) {

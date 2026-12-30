@@ -87,6 +87,15 @@ impl SubverseNode {
     }
 
     pub fn loaded_schemas(&self) -> Vec<SchemaSummary> {
+        let clock_seq = read_db_commit_seq(&self.db_path);
+        if let Some(seq) = clock_seq {
+            let guard = self.db_relations_cache.lock().unwrap();
+            if guard.schemas_commit_seq == seq {
+                if let Some(ref cached) = guard.loaded_schemas {
+                    return (**cached).clone();
+                }
+            }
+        }
         let mut query_env = self.inner.lock().unwrap().env.clone();
         query_env.stack = Default::default();
         if serialize::parse_input(&mut query_env, "schemas graph-query".to_string()).is_err() {
@@ -121,6 +130,11 @@ impl SubverseNode {
             }
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
+        if let Some(seq) = clock_seq {
+            let mut guard = self.db_relations_cache.lock().unwrap();
+            guard.schemas_commit_seq = seq;
+            guard.loaded_schemas = Some(Arc::new(out.clone()));
+        }
         out
     }
 
@@ -1897,10 +1911,10 @@ impl SubverseNode {
         item_handle: String,
         active_weave_id: Option<String>,
     ) -> Vec<ResponseTargetOption> {
-        let db_names = load_subverse_identity_names(&self.db_path);
+        let db_names = self.cached_identity_names();
         let guard = self.inner.lock().unwrap();
         let keys = self.keys_snapshot();
-        let author_names = build_known_author_names(db_names, &guard);
+        let author_names = build_known_author_names((*db_names).clone(), &guard);
         let mut opts: Vec<ResponseTargetOption> = Vec::new();
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut push_opt = |kind: &str, target_id: String, label: String| {
@@ -2396,12 +2410,11 @@ impl SubverseNode {
 
     /// Loads all trusted `responds_to` responses and `cites` backlinks for `target_id`.
     pub fn inspect_item_relations(&self, target_id: String) -> ItemRelationsView {
-        let db_names = load_subverse_identity_names(&self.db_path);
-        let rel_counts = load_relation_counts(&self.db_path);
+        let (db_names, rel_counts) = self.cached_db_relations();
         let mut guard = self.inner.lock().unwrap();
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
-        let author_names = build_known_author_names(db_names, &guard);
+        let author_names = build_known_author_names((*db_names).clone(), &guard);
         let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
 
         let target_title = mapper::lookup_item_in_store(&self.db_path, &target_id)
@@ -2433,6 +2446,8 @@ impl SubverseNode {
                         ref subverse_module_ns,
                         ..
                     } = *g;
+                    let rid = mapper::canonical_target_id_for_item(&it)
+                        .unwrap_or_else(|| format!("{prefix}_{idx}"));
                     let mut builder = ArenaBuilder {
                         db_path,
                         nodes: Vec::new(),
@@ -2451,9 +2466,10 @@ impl SubverseNode {
                         is_tos_slot: false,
                         inspected_slot_index: None,
                         subverse_ns: subverse_module_ns.as_deref(),
+                        known_items: None,
+                        handle_prefix: Some(format!("rel:{target_id}:{prefix}:{rid}:")),
+                        summary_only_docs: false,
                     };
-                    let rid = mapper::canonical_target_id_for_item(&it)
-                        .unwrap_or_else(|| format!("{prefix}_{idx}"));
                     WeaveItem {
                         id: rid,
                         content: builder.build_tree(&it, true),
@@ -2695,11 +2711,11 @@ impl SubverseNode {
             }
         };
 
-        let db_names = load_subverse_identity_names(&self.db_path);
+        let db_names = self.cached_identity_names();
         let (notify_dict, identity, title, category, is_anon, sample_items, author_names) = {
             let guard = self.inner.lock().unwrap();
             let local_ids = local_identity_list(&guard);
-            let author_names = build_known_author_names(db_names, &guard);
+            let author_names = build_known_author_names((*db_names).clone(), &guard);
             let Some(w) = guard.weaves.get(&weave_id) else {
                 return NotifyTestReport {
                     valid: false,
@@ -2841,18 +2857,21 @@ impl SubverseNode {
     }
 
     pub fn weave_items(&self, weave_id: String) -> Vec<WeaveItem> {
-        let db_names = load_subverse_identity_names(&self.db_path);
-        let rel_counts = load_relation_counts(&self.db_path);
+        let (db_names, rel_counts) = self.cached_db_relations();
         let mut guard = self.inner.lock().unwrap();
+        if guard.handles.len() > 24_576 {
+            guard.handles.clear();
+        }
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
-        let author_names = build_known_author_names(db_names, &guard);
+        let author_names = build_known_author_names((*db_names).clone(), &guard);
         let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
         let items = guard
             .weaves
             .get(&weave_id)
             .map(|w| w.items.clone())
             .unwrap_or_default();
+        let known_items = build_weave_known_items_map(&items);
 
         let db_path = &self.db_path;
         items
@@ -2884,6 +2903,9 @@ impl SubverseNode {
                     is_tos_slot: false,
                     inspected_slot_index: None,
                     subverse_ns: subverse_module_ns.as_deref(),
+                    known_items: Some(&known_items),
+                    handle_prefix: Some(format!("w:{weave_id}:{}:", rec.id)),
+                    summary_only_docs: cfg!(target_os = "android"),
                 };
                 let tree = builder.build_tree(&rec.item, true);
                 WeaveItem {
@@ -2897,12 +2919,14 @@ impl SubverseNode {
     /// Returns the scoped slice, breadcrumb chain, rollup metadata, and optional `CollectionView`
     /// projection for `weave_id` at its active `focus_id`.
     pub fn weave_scope_view(&self, weave_id: String) -> WeaveScopeView {
-        let db_names = load_subverse_identity_names(&self.db_path);
-        let rel_counts = load_relation_counts(&self.db_path);
+        let (db_names, rel_counts) = self.cached_db_relations();
         let mut guard = self.inner.lock().unwrap();
+        if guard.handles.len() > 24_576 {
+            guard.handles.clear();
+        }
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
-        let author_names = build_known_author_names(db_names, &guard);
+        let author_names = build_known_author_names((*db_names).clone(), &guard);
         let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
 
         let computed = match guard.weaves.get(&weave_id) {
@@ -2952,6 +2976,9 @@ impl SubverseNode {
                 is_tos_slot: false,
                 inspected_slot_index: None,
                 subverse_ns: subverse_module_ns.as_deref(),
+                known_items: Some(&computed.known_items),
+                handle_prefix: Some(format!("w:{weave_id}:hdr:{}:", rec.id)),
+                summary_only_docs: cfg!(target_os = "android"),
             };
             WeaveItem {
                 id: rec.id.clone(),
@@ -2981,6 +3008,9 @@ impl SubverseNode {
                     is_tos_slot: false,
                     inspected_slot_index: None,
                     subverse_ns: subverse_module_ns.as_deref(),
+                    known_items: Some(&computed.known_items),
+                    handle_prefix: Some(format!("w:{weave_id}:{}:", rec.id)),
+                    summary_only_docs: cfg!(target_os = "android"),
                 };
                 WeaveItem {
                     id: rec.id.clone(),
@@ -2994,28 +3024,36 @@ impl SubverseNode {
             .iter()
             .map(|r| r.item.clone())
             .collect();
-        let (supports_table, table_columns, collection_tree) = {
-            let mut builder = ArenaBuilder {
-                db_path,
-                nodes: Vec::new(),
-                handle_registry: handles,
-                slot_drills: None,
-                next_handle_seq,
-                stack_items: &stack_snapshot,
-                handoff_labels,
-                local_identities: &local_ids,
-                author_names: &author_names,
-                known_contact_addrs: &known_contact_addrs,
-                intro_statuses,
-                relation_counts: &rel_counts,
-                scope_rollups: Some(&computed.rollups),
-                shallow_drilldown: false,
-                is_tos_slot: false,
-                inspected_slot_index: None,
-                subverse_ns: subverse_module_ns.as_deref(),
+        let (supports_table, table_columns, collection_tree) =
+            if computed.active_mode == CollectionMode::List {
+                let (sup_tbl, tbl_cols) =
+                    ArenaBuilder::inspect_scope_table_columns(&slice_raw_items);
+                (sup_tbl, tbl_cols, None)
+            } else {
+                let mut builder = ArenaBuilder {
+                    db_path,
+                    nodes: Vec::new(),
+                    handle_registry: handles,
+                    slot_drills: None,
+                    next_handle_seq,
+                    stack_items: &stack_snapshot,
+                    handoff_labels,
+                    local_identities: &local_ids,
+                    author_names: &author_names,
+                    known_contact_addrs: &known_contact_addrs,
+                    intro_statuses,
+                    relation_counts: &rel_counts,
+                    scope_rollups: Some(&computed.rollups),
+                    shallow_drilldown: false,
+                    is_tos_slot: false,
+                    inspected_slot_index: None,
+                    subverse_ns: subverse_module_ns.as_deref(),
+                    known_items: Some(&computed.known_items),
+                    handle_prefix: Some(format!("w:{weave_id}:col:")),
+                    summary_only_docs: cfg!(target_os = "android"),
+                };
+                builder.build_scope_collection_tree(&slice_raw_items, computed.active_mode)
             };
-            builder.build_scope_collection_tree(&slice_raw_items, computed.active_mode)
-        };
 
         WeaveScopeView {
             weave_id,
@@ -3118,12 +3156,11 @@ impl SubverseNode {
 
     /// Projects stack slot `index` into a semantic `UiTree` for the expandable Stack Detail Canvas.
     pub fn inspect_slot(&self, index: u32) -> Option<UiTree> {
-        let db_names = load_subverse_identity_names(&self.db_path);
-        let rel_counts = load_relation_counts(&self.db_path);
+        let (db_names, rel_counts) = self.cached_db_relations();
         let mut guard = self.inner.lock().unwrap();
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
-        let author_names = build_known_author_names(db_names, &guard);
+        let author_names = build_known_author_names((*db_names).clone(), &guard);
         let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
         let target = stack_snapshot.get(index as usize)?.clone();
         let SessionInner {
@@ -3153,6 +3190,9 @@ impl SubverseNode {
             is_tos_slot: index == 0,
             inspected_slot_index: Some(index as usize),
             subverse_ns: subverse_module_ns.as_deref(),
+            known_items: None,
+            handle_prefix: None,
+            summary_only_docs: false,
         };
         Some(builder.build_tree(&target, true))
     }
@@ -3160,12 +3200,11 @@ impl SubverseNode {
     /// Inspects any handle (`h_...`) or canonical `GraphStore` id (`doc_...`, `aud_...`, `msg_...`),
     /// unwrapping `Message.content` when pointing at an embedded `Document` or matching inner item id.
     pub fn inspect_item_by_handle_or_id(&self, handle_or_id: String) -> Option<UiTree> {
-        let db_names = load_subverse_identity_names(&self.db_path);
-        let rel_counts = load_relation_counts(&self.db_path);
+        let (db_names, rel_counts) = self.cached_db_relations();
         let mut guard = self.inner.lock().unwrap();
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
-        let author_names = build_known_author_names(db_names, &guard);
+        let author_names = build_known_author_names((*db_names).clone(), &guard);
         let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
 
         let base_key = handle_or_id.split('#').next().unwrap_or(&handle_or_id);
@@ -3268,6 +3307,9 @@ impl SubverseNode {
             is_tos_slot: false,
             inspected_slot_index: None,
             subverse_ns: subverse_module_ns.as_deref(),
+            known_items: None,
+            handle_prefix: Some(format!("insp:{base_key}:")),
+            summary_only_docs: false,
         };
         Some(builder.build_tree(&target, true))
     }
@@ -3327,8 +3369,7 @@ impl SubverseNode {
         summary: String,
         markdown_body: String,
     ) -> UiTree {
-        let db_names = load_subverse_identity_names(&self.db_path);
-        let rel_counts = load_relation_counts(&self.db_path);
+        let (db_names, rel_counts) = self.cached_db_relations();
         let keys = self.keys_snapshot();
         let (media_refs, citation_refs) =
             markdown_doc::extract_subverse_refs_from_markdown(&markdown_body);
@@ -3336,7 +3377,7 @@ impl SubverseNode {
         let mut guard = self.inner.lock().unwrap();
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
-        let author_names = build_known_author_names(db_names, &guard);
+        let author_names = build_known_author_names((*db_names).clone(), &guard);
         let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
         let author_id = keys.root_address.clone();
         let author_label = if !guard.public_identity.display_name.trim().is_empty()
@@ -3457,6 +3498,9 @@ impl SubverseNode {
             is_tos_slot: false,
             inspected_slot_index: None,
             subverse_ns: subverse_module_ns.as_deref(),
+            known_items: None,
+            handle_prefix: None,
+            summary_only_docs: false,
         };
         builder.build_tree(&draft_item, false)
     }

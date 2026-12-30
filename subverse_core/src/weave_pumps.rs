@@ -1096,7 +1096,7 @@ pub(crate) fn spawn_weave_input_watchers(
                 let msg_author_id = extract_assoc_entries(&msg_item)
                     .and_then(|e| e.get("author_id").and_then(item_as_str))
                     .unwrap_or_default();
-                let db_author_names = load_subverse_identity_names(&node_live.db_path);
+                let db_author_names = (*node_live.cached_identity_names()).clone();
                 let msg_for_notify = msg_item.clone();
                 let (notif_body, inserted, was_replacement, replay_target_opt, watch_sender_root) = {
                     let mut g = node_live.inner.lock().unwrap();

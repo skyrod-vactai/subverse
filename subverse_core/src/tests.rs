@@ -4634,6 +4634,9 @@ END:VCARD\r\n";
                 is_tos_slot: false,
                 inspected_slot_index: None,
                 subverse_ns: None,
+                known_items: None,
+                handle_prefix: None,
+                summary_only_docs: false,
             };
             builder.build_tree(&legacy_leaked_msg, false)
         };
@@ -11590,6 +11593,9 @@ END:VCARD\r\n";
                 is_tos_slot: false,
                 inspected_slot_index: None,
                 subverse_ns: None,
+                known_items: None,
+                handle_prefix: None,
+                summary_only_docs: false,
             };
             builder.build_tree(item, false)
         };
@@ -14207,4 +14213,165 @@ END:VCARD\r\n";
         );
         std::thread::sleep(Duration::from_millis(150));
         introduce_via_qr(&scanner2, &presenter, "Scanner2", "Emitt", false);
+    }
+
+    #[test]
+    fn test_weave_scope_view_fast_path_stable_handles_and_summary_docs() {
+        let node = boot_ide_test_node("scope_fast_path");
+        let jr = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [weaves room] 🔍 "perf_room" ask 📤 •🗑️"#.to_string(),
+        );
+        assert!(jr.ok, "join-room failed: {:?}", jr.error_message);
+        node.drop_slot(0);
+        let wid = node
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id.starts_with("room:") || w.title.contains("perf_room"))
+            .expect("room weave")
+            .weave_id;
+
+        push_item_to_weave_input(
+            &node,
+            &wid,
+            r#"[[type "Workspace"]
+                [id "ws_alpha"]
+                [name "alpha"]
+                [status "active"]
+                [branch "main"]] association"#,
+        );
+        push_item_to_weave_input(
+            &node,
+            &wid,
+            r#"[[type "Workspace"]
+                [id "ws_beta"]
+                [name "beta"]
+                [status "idle"]
+                [branch "feat"]
+                [responds_to [[type "ItemRef"]
+                              [target_id "ws_alpha"]
+                              [target_type "Workspace"]
+                              [title "alpha"]]]] association"#,
+        );
+
+        let ready = wait_until(2500, || node.weave_scope_view(wid.clone()).items.len() == 2);
+        assert!(ready, "expected 2 items in perf_room");
+
+        // 1. In List mode, supports_table & table_columns are detected without building collection_tree.
+        let v1 = node.weave_scope_view(wid.clone());
+        assert_eq!(v1.active_mode, CollectionMode::List);
+        assert!(v1.supports_table);
+        assert!(v1.table_columns.contains(&"branch".to_string()));
+        assert!(
+            v1.collection_tree.is_none(),
+            "List mode must skip duplicate collection_tree construction"
+        );
+
+        // 2. Repeated weave_scope_view calls produce identical deterministic handles and zero handle bloat.
+        let handles_after_v1 = node.inner.lock().unwrap().handles.len();
+        let v2 = node.weave_scope_view(wid.clone());
+        let handles_after_v2 = node.inner.lock().unwrap().handles.len();
+        assert_eq!(
+            handles_after_v1, handles_after_v2,
+            "handles map must not grow across identical refreshes"
+        );
+        assert_eq!(v1.items.len(), v2.items.len());
+        for (a, b) in v1.items.iter().zip(v2.items.iter()) {
+            assert_eq!(a.id, b.id);
+            for (na, nb) in a.content.nodes.iter().zip(b.content.nodes.iter()) {
+                assert_eq!(
+                    na.item_handle, nb.item_handle,
+                    "UiNode item_handle must remain stable across refreshes"
+                );
+                assert_eq!(
+                    na.responds_to.as_ref().map(|r| (&r.target_id, &r.item_handle)),
+                    nb.responds_to.as_ref().map(|r| (&r.target_id, &r.item_handle))
+                );
+            }
+        }
+
+        // 3. In-memory responds_to target resolution populates UiItemRef.item_handle and is inspectable.
+        let beta_tree = &v1.items[1].content;
+        let beta_rto = beta_tree
+            .nodes
+            .iter()
+            .find_map(|n| n.responds_to.as_ref())
+            .expect("ws_beta responds_to ref");
+        assert_eq!(beta_rto.target_id, "ws_alpha");
+        let rto_handle = beta_rto
+            .item_handle
+            .clone()
+            .expect("in-memory responds_to handle");
+        assert!(node.inspect_item_by_handle_or_id(rto_handle).is_some());
+
+        // 4. Switching to Grid/Table still builds collection_tree.
+        node.set_weave_scope_mode(wid.clone(), CollectionMode::Grid);
+        let grid_view = node.weave_scope_view(wid);
+        assert_eq!(grid_view.active_mode, CollectionMode::Grid);
+        assert!(grid_view.collection_tree.is_some());
+
+        // 5. Summary-only Document mapping (used on Android timelines) omits blocks/raw_markdown while keeping summary.
+        let doc_item = parse_kcats_literal(
+            r###"[[type "Document"]
+                  [id "doc_perf_1"]
+                  [title "Architecture Notes"]
+                  [body "## Heading\n\nParagraph with **bold** details and [ref](subverse:ws_alpha)."]] association"###,
+        );
+        let mut handles = HashMap::new();
+        let mut seq = 1u64;
+        let labels = HashMap::new();
+        let local_ids = Vec::new();
+        let author_names = HashMap::new();
+        let contacts = HashSet::new();
+        let intros = HashMap::new();
+        let rels = HashMap::new();
+        let tmp_db = std::env::temp_dir().join("subverse_summary_doc_perf_test.db");
+        let summary_tree = {
+            let mut builder = ArenaBuilder {
+                db_path: &tmp_db,
+                nodes: Vec::new(),
+                handle_registry: &mut handles,
+                slot_drills: None,
+                next_handle_seq: &mut seq,
+                stack_items: &[],
+                handoff_labels: &labels,
+                local_identities: &local_ids,
+                author_names: &author_names,
+                known_contact_addrs: &contacts,
+                intro_statuses: &intros,
+                relation_counts: &rels,
+                scope_rollups: None,
+                shallow_drilldown: false,
+                is_tos_slot: false,
+                inspected_slot_index: None,
+                subverse_ns: None,
+                known_items: None,
+                handle_prefix: Some("test:".to_string()),
+                summary_only_docs: true,
+            };
+            builder.build_tree(&doc_item, true)
+        };
+        match &summary_tree.nodes[summary_tree.root as usize].kind {
+            UiKind::Document {
+                title,
+                summary,
+                blocks,
+                anchors,
+                raw_markdown,
+                ..
+            } => {
+                assert_eq!(title, "Architecture Notes");
+                assert!(
+                    summary.contains("Paragraph with bold details"),
+                    "summary excerpt missing: {summary}"
+                );
+                assert!(blocks.is_empty(), "summary_only_docs must omit parsed blocks");
+                assert!(anchors.is_empty(), "summary_only_docs must omit anchors");
+                assert!(
+                    raw_markdown.is_empty(),
+                    "summary_only_docs must omit raw_markdown over FFI"
+                );
+            }
+            other => panic!("expected UiKind::Document, got {other:?}"),
+        }
     }

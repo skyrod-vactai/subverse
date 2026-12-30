@@ -918,6 +918,7 @@ impl SubverseNode {
             use_default_relay,
             mesh_wake_tx,
             weave_seq_tx,
+            db_relations_cache: Mutex::new(CachedDbRelations::new()),
             eval_lock: Mutex::new(()),
             inner: Mutex::new(inner),
         });
