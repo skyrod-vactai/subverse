@@ -1498,6 +1498,7 @@ where
             &mut Vec<(String, StreamReadCap, u64)>,
             &mut Vec<String>,
             &mut bool,
+            &mut Vec<PendingCustomWeaveLaunch>,
         ) -> Result<Item, String>
         + Send
         + 'static,
@@ -1508,7 +1509,8 @@ where
     let mut watchers: Vec<(String, StreamReadCap, u64)> = Vec::new();
     let mut touched_weaves: Vec<String> = Vec::new();
     let mut prefs_dirty = false;
-    let res = {
+    let mut deferred_launches: Vec<PendingCustomWeaveLaunch> = Vec::new();
+    let mut res = {
         let mut guard = node.inner.lock().unwrap();
         op(
             &node.db_path,
@@ -1519,8 +1521,34 @@ where
             &mut watchers,
             &mut touched_weaves,
             &mut prefs_dirty,
+            &mut deferred_launches,
         )
     };
+    if res.is_ok() && !deferred_launches.is_empty() {
+        let mut launched_ok = Vec::new();
+        for pending in deferred_launches {
+            match execute_pending_custom_weave_launch_async(&node.db_path, pending).await {
+                Ok(l) => launched_ok.push(l),
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+        if res.is_ok() && !launched_ok.is_empty() {
+            let mut guard = node.inner.lock().unwrap();
+            for l in launched_ok {
+                let _ = commit_launched_custom_weave_locked(
+                    &keys,
+                    &mut guard,
+                    l,
+                    &mut writes,
+                    &mut pumps,
+                    &mut touched_weaves,
+                );
+            }
+        }
+    }
     if prefs_dirty {
         let bytes = {
             let g = node.inner.lock().unwrap();
@@ -1546,7 +1574,7 @@ where
 
 async fn handle_weaves_pause(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
     let wid_q = item_as_str(&raw_wid).ok_or_else(|| "weaves/pause requires a weave_id string.".to_string())?;
-    run_weave_lifecycle_op(node, move |_, keys, guard, writes, _, _, touched, _| {
+    run_weave_lifecycle_op(node, move |_, keys, guard, writes, _, _, touched, _, _| {
         pause_weave_locked(keys, guard, &wid_q, writes, touched).map(|_| true.fit())
     })
     .await
@@ -1554,8 +1582,8 @@ async fn handle_weaves_pause(node: Arc<SubverseNode>, raw_wid: Item) -> Result<I
 
 async fn handle_weaves_resume(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
     let wid_q = item_as_str(&raw_wid).ok_or_else(|| "weaves/resume requires a weave_id string.".to_string())?;
-    run_weave_lifecycle_op(node, move |db_path, keys, guard, writes, pumps, watchers, touched, _| {
-        resume_weave_locked(db_path, keys, guard, &wid_q, writes, pumps, watchers, touched)
+    run_weave_lifecycle_op(node, move |db_path, keys, guard, writes, pumps, watchers, touched, _, deferred| {
+        resume_weave_locked(db_path, keys, guard, &wid_q, writes, pumps, watchers, touched, deferred)
             .map(|_| true.fit())
     })
     .await
@@ -1563,7 +1591,7 @@ async fn handle_weaves_resume(node: Arc<SubverseNode>, raw_wid: Item) -> Result<
 
 async fn handle_weaves_hide(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
     let wid_q = item_as_str(&raw_wid).ok_or_else(|| "weaves/hide requires a weave_id string.".to_string())?;
-    run_weave_lifecycle_op(node, move |_, keys, guard, writes, _, _, touched, _| {
+    run_weave_lifecycle_op(node, move |_, keys, guard, writes, _, _, touched, _, _| {
         set_weave_hidden_locked(keys, guard, &wid_q, true, writes, touched).map(|_| true.fit())
     })
     .await
@@ -1571,7 +1599,7 @@ async fn handle_weaves_hide(node: Arc<SubverseNode>, raw_wid: Item) -> Result<It
 
 async fn handle_weaves_show(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
     let wid_q = item_as_str(&raw_wid).ok_or_else(|| "weaves/show requires a weave_id string.".to_string())?;
-    run_weave_lifecycle_op(node, move |_, keys, guard, writes, _, _, touched, _| {
+    run_weave_lifecycle_op(node, move |_, keys, guard, writes, _, _, touched, _, _| {
         set_weave_hidden_locked(keys, guard, &wid_q, false, writes, touched).map(|_| true.fit())
     })
     .await
@@ -1579,7 +1607,7 @@ async fn handle_weaves_show(node: Arc<SubverseNode>, raw_wid: Item) -> Result<It
 
 async fn handle_weaves_delete(node: Arc<SubverseNode>, raw_wid: Item) -> Result<Item, String> {
     let wid_q = item_as_str(&raw_wid).ok_or_else(|| "weaves/delete requires a weave_id string.".to_string())?;
-    run_weave_lifecycle_op(node, move |_, keys, guard, writes, _, _, touched, prefs_dirty| {
+    run_weave_lifecycle_op(node, move |_, keys, guard, writes, _, _, touched, prefs_dirty, _| {
         delete_weave_locked(keys, guard, &wid_q, writes, touched, prefs_dirty).map(|_| true.fit())
     })
     .await
@@ -1630,8 +1658,8 @@ async fn handle_weaves_enable_battery(
 ) -> Result<Item, String> {
     let bid_q = item_as_str(&raw_bid)
         .ok_or_else(|| "weaves/enable-battery requires a battery_id or title string.".to_string())?;
-    run_weave_lifecycle_op(node, move |db_path, keys, guard, writes, pumps, _, touched, _| {
-        enable_battery_weave_locked(db_path, keys, guard, &bid_q, writes, pumps, touched)
+    run_weave_lifecycle_op(node, move |db_path, keys, guard, writes, pumps, _, touched, _, deferred| {
+        enable_battery_weave_locked(db_path, keys, guard, &bid_q, writes, pumps, touched, deferred)
             .map(|wid| wid.fit())
     })
     .await

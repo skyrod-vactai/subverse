@@ -587,9 +587,10 @@ pub(crate) fn spawn_sibling_vault_watcher(node: &Arc<SubverseNode>, v_cap: Strea
 }
 
 /// Synchronously registers and hydrates any already-persisted role streams
-/// (`settings`, `contacts`, `weaves`) for `sibling_slot` in read-only mode across all known vault epochs.
+/// (`settings`, `contacts`, `weaves`) for `sibling_slot` in read-only mode across all known vault epochs,
+/// deferring any custom weave launches so `SessionInner` is never locked across `block_on_tokio`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn hydrate_sibling_role_streams_sync(
+pub(crate) fn hydrate_sibling_role_streams_deferred(
     db_path: &Path,
     keys: &NodeKeys,
     sibling_slot: &str,
@@ -598,10 +599,11 @@ pub(crate) fn hydrate_sibling_role_streams_sync(
     display_pumps_out: &mut Vec<(String, flume::Receiver<Item>)>,
     links_out: &mut Vec<(String, String, i64)>,
     auto_intros_out: &mut Vec<PendingAutoIntro>,
+    deferred_launches: &mut Vec<PendingCustomWeaveLaunch>,
 ) -> Vec<(String, StreamReadCap, u64, Option<String>)> {
     let mut role_caps_frontiers: Vec<(String, StreamReadCap, u64, Option<String>)> = Vec::new();
     for (epoch, ep_secret) in keys.all_vault_epoch_secrets() {
-        role_caps_frontiers.extend(hydrate_sibling_role_streams_for_epoch_sync(
+        role_caps_frontiers.extend(hydrate_sibling_role_streams_for_epoch_deferred(
             db_path,
             keys,
             sibling_slot,
@@ -612,13 +614,14 @@ pub(crate) fn hydrate_sibling_role_streams_sync(
             display_pumps_out,
             links_out,
             auto_intros_out,
+            deferred_launches,
         ));
     }
     role_caps_frontiers
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn hydrate_sibling_role_streams_for_epoch_sync(
+pub(crate) fn hydrate_sibling_role_streams_for_epoch_deferred(
     db_path: &Path,
     keys: &NodeKeys,
     sibling_slot: &str,
@@ -629,6 +632,7 @@ pub(crate) fn hydrate_sibling_role_streams_for_epoch_sync(
     display_pumps_out: &mut Vec<(String, flume::Receiver<Item>)>,
     links_out: &mut Vec<(String, String, i64)>,
     auto_intros_out: &mut Vec<PendingAutoIntro>,
+    deferred_launches: &mut Vec<PendingCustomWeaveLaunch>,
 ) -> Vec<(String, StreamReadCap, u64, Option<String>)> {
     let mut role_caps_frontiers: Vec<(String, StreamReadCap, u64, Option<String>)> = Vec::new();
 
@@ -728,15 +732,62 @@ pub(crate) fn hydrate_sibling_role_streams_for_epoch_sync(
     }
 
     // 4. Global `"weaves"` LAST so every weave resolves its `owner_root` and per-persona contacts cleanly.
+    // Pre-scan `last_idx_by_wid` so historical superseded Custom weave revisions in a sibling stream
+    // are skipped instead of redundantly compiling/launching.
     {
         let wcap =
             keys.derive_role_read_cap_for_slot_at_epoch("weaves", sibling_slot, epoch, ep_secret);
         let wf = register_read_cap_in_store(db_path, &wcap);
         let (items, _) = read_stream_with_frontier(db_path, &wcap.stream_id);
-        for item in &items {
-            if let Some((_wid, ws, p_opt, links, autos)) =
-                apply_persisted_weave_item(db_path, keys, true, guard, item)
-            {
+        let mut last_idx_by_wid: HashMap<String, usize> = HashMap::new();
+        for (idx, item) in items.iter().enumerate() {
+            if let Some(entries) = extract_assoc_entries(item) {
+                if let Some(wid) = entries
+                    .get("id")
+                    .or_else(|| entries.get("weave_id"))
+                    .and_then(item_as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    last_idx_by_wid.insert(wid, idx);
+                }
+            }
+        }
+        for (idx, item) in items.iter().enumerate() {
+            if let Some(entries) = extract_assoc_entries(item) {
+                let kind_str = entries
+                    .get("weave_kind")
+                    .and_then(item_as_str)
+                    .unwrap_or_default();
+                if kind_str.eq_ignore_ascii_case("custom") {
+                    if let Some(wid) = entries
+                        .get("id")
+                        .or_else(|| entries.get("weave_id"))
+                        .and_then(item_as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        if last_idx_by_wid.get(&wid).copied().unwrap_or(idx) > idx {
+                            if let Some(bid) = entries
+                                .get("battery_id")
+                                .and_then(item_as_str)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                if !guard.seeded_batteries.contains(&bid) {
+                                    guard.seeded_batteries.push(bid);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Some((_wid, ws, p_opt, links, autos)) = apply_persisted_weave_item_deferred(
+                db_path,
+                keys,
+                true,
+                guard,
+                item,
+                deferred_launches,
+            ) {
                 watchers_out.extend(ws);
                 if let Some(p) = p_opt {
                     display_pumps_out.push(p);
@@ -777,7 +828,7 @@ pub(crate) fn attach_sibling_device_slot_for_epoch(
     let _ = register_read_cap_in_store(&node.db_path, &v_cap);
     let (v_items, vf) = read_stream_with_frontier(&node.db_path, &v_cap.stream_id);
     spawn_sibling_vault_watcher(node, v_cap, vf);
-    let role_caps_frontiers = {
+    let (rcfs, new_watchers, mut pump_list, deferred_launches) = {
         let mut guard = node.inner.lock().unwrap();
         for v_item in &v_items {
             if let Some(e) = extract_assoc_entries(v_item) {
@@ -792,7 +843,8 @@ pub(crate) fn attach_sibling_device_slot_for_epoch(
         let mut pump_list = Vec::new();
         let mut all_links = Vec::new();
         let mut all_auto_intros = Vec::new();
-        let rcfs = hydrate_sibling_role_streams_for_epoch_sync(
+        let mut deferred_launches = Vec::new();
+        let rcfs = hydrate_sibling_role_streams_for_epoch_deferred(
             &node.db_path,
             &anchor_keys,
             &clean_slot,
@@ -803,19 +855,43 @@ pub(crate) fn attach_sibling_device_slot_for_epoch(
             &mut pump_list,
             &mut all_links,
             &mut all_auto_intros,
+            &mut deferred_launches,
         );
-        (rcfs, new_watchers, pump_list)
+        (rcfs, new_watchers, pump_list, deferred_launches)
     };
-    for (role, rcap, rf, owner_opt) in role_caps_frontiers.0 {
+    if !deferred_launches.is_empty() {
+        let mut launched_ok = Vec::new();
+        for pending in deferred_launches {
+            if let Ok(l) = execute_pending_custom_weave_launch_sync(&node.db_path, pending) {
+                launched_ok.push(l);
+            }
+        }
+        if !launched_ok.is_empty() {
+            let mut guard = node.inner.lock().unwrap();
+            let mut dummy_writes = Vec::new();
+            let mut dummy_touched = Vec::new();
+            for l in launched_ok {
+                let _ = commit_launched_custom_weave_locked(
+                    &anchor_keys,
+                    &mut guard,
+                    l,
+                    &mut dummy_writes,
+                    &mut pump_list,
+                    &mut dummy_touched,
+                );
+            }
+        }
+    }
+    for (role, rcap, rf, owner_opt) in rcfs {
         spawn_role_stream_watcher(node, &role, rcap, rf, true, owner_opt);
     }
     let mut pump_wids = Vec::new();
-    for (pwid, rx) in role_caps_frontiers.2 {
+    for (pwid, rx) in pump_list {
         pump_wids.push(pwid.clone());
         spawn_weave_display_pump(Arc::downgrade(node), pwid, rx);
     }
-    if !role_caps_frontiers.1.is_empty() {
-        spawn_weave_input_watchers(node, role_caps_frontiers.1);
+    if !new_watchers.is_empty() {
+        spawn_weave_input_watchers(node, new_watchers);
     }
     if !pump_wids.is_empty() {
         spawn_weave_local_input_pumps(node);
@@ -893,13 +969,15 @@ pub(crate) fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot:
     let (
         role_caps_frontiers,
         watchers_to_spawn,
-        pump_list,
-        updated_wids,
+        mut pump_list,
+        mut updated_wids,
         pending_links,
         pending_autos,
         contact_roots,
         drawer_to_save,
         peer_assoc,
+        mut deferred_launches,
+        module_refresh_inputs,
     ) = {
         let mut guard = node.inner.lock().unwrap();
         for v_item in &all_v_items {
@@ -915,7 +993,8 @@ pub(crate) fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot:
         let mut pump_list = Vec::new();
         let mut all_links = Vec::new();
         let mut all_auto_intros = Vec::new();
-        let role_caps_frontiers = hydrate_sibling_role_streams_sync(
+        let mut deferred_launches = Vec::new();
+        let role_caps_frontiers = hydrate_sibling_role_streams_deferred(
             &node.db_path,
             &keys,
             &clean_slot,
@@ -924,6 +1003,7 @@ pub(crate) fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot:
             &mut pump_list,
             &mut all_links,
             &mut all_auto_intros,
+            &mut deferred_launches,
         );
         let mut contact_roots_set: HashSet<String> = guard.contacts.keys().cloned().collect();
         for cmap in guard.persona_contacts.values() {
@@ -948,6 +1028,18 @@ pub(crate) fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot:
             .cloned()
             .unwrap_or_else(|| guard.role_caps.clone());
 
+        let module_refresh_inputs = (
+            guard.env.clone(),
+            guard.peer_assoc.clone(),
+            active_keys_now,
+            guard.role_caps.clone(),
+            guard.subverse_module_ns.clone(),
+            guard.subverse_repl_ns.clone(),
+            guard.extra_module_ns.clone(),
+            guard.extra_modules.clone(),
+            guard.schema_registry.clone(),
+        );
+
         let (touched_wids, peer_assoc_out) = {
             let SessionInner {
                 ref mut weaves,
@@ -961,34 +1053,8 @@ pub(crate) fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot:
                 ref mut intro_statuses,
                 ref role_caps,
                 ref peer_assoc,
-                ref mut env,
-                ref mut notify_dict,
-                ref mut weave_dict,
-                ref mut subverse_module_ns,
-                ref mut subverse_repl_ns,
-                ref mut extra_module_ns,
-                ref extra_modules,
-                ref schema_registry,
                 ..
             } = *guard;
-
-            let (mut new_env, new_subverse_ns, new_repl_ns, new_extra_ns) = install_subverse_module(
-                env.clone(),
-                peer_assoc,
-                &active_keys_now,
-                role_caps,
-                subverse_module_ns.as_deref(),
-                subverse_repl_ns.as_deref(),
-                extra_module_ns,
-                extra_modules,
-            );
-            new_env.dictionary.type_oracle = Some(schema_registry.clone());
-            *notify_dict = build_notify_dictionary(&new_env, &new_extra_ns);
-            *weave_dict = build_weave_dictionary(&new_env, &new_extra_ns);
-            *env = new_env;
-            *subverse_module_ns = new_subverse_ns;
-            *subverse_repl_ns = new_repl_ns;
-            *extra_module_ns = new_extra_ns;
 
             let mut touched_wids = Vec::new();
             for (wid, weave) in weaves.iter_mut() {
@@ -1079,8 +1145,63 @@ pub(crate) fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot:
             contact_roots,
             drawer_snap,
             peer_assoc_out,
+            deferred_launches,
+            module_refresh_inputs,
         )
     };
+    {
+        let (
+            env_in,
+            pa_in,
+            active_keys_now,
+            rc_in,
+            sub_ns_in,
+            repl_ns_in,
+            extra_ns_in,
+            extra_mods_in,
+            schema_reg_in,
+        ) = module_refresh_inputs;
+        let (mut new_env, new_subverse_ns, new_repl_ns, new_extra_ns) = install_subverse_module(
+            env_in,
+            &pa_in,
+            &active_keys_now,
+            &rc_in,
+            sub_ns_in.as_deref(),
+            repl_ns_in.as_deref(),
+            &extra_ns_in,
+            &extra_mods_in,
+        );
+        new_env.dictionary.type_oracle = Some(schema_reg_in);
+        let new_notify_dict = build_notify_dictionary(&new_env, &new_extra_ns);
+        let new_weave_dict = build_weave_dictionary(&new_env, &new_extra_ns);
+        for pending in &mut deferred_launches {
+            pending.weave_dict = new_weave_dict.clone();
+        }
+        let mut launched_ok = Vec::new();
+        for pending in deferred_launches {
+            if let Ok(l) = execute_pending_custom_weave_launch_sync(&node.db_path, pending) {
+                launched_ok.push(l);
+            }
+        }
+        let mut guard = node.inner.lock().unwrap();
+        guard.notify_dict = new_notify_dict;
+        guard.weave_dict = new_weave_dict;
+        guard.env = new_env;
+        guard.subverse_module_ns = new_subverse_ns;
+        guard.subverse_repl_ns = new_repl_ns;
+        guard.extra_module_ns = new_extra_ns;
+        let mut dummy_writes = Vec::new();
+        for l in launched_ok {
+            let _ = commit_launched_custom_weave_locked(
+                &keys,
+                &mut guard,
+                l,
+                &mut dummy_writes,
+                &mut pump_list,
+                &mut updated_wids,
+            );
+        }
+    }
     if let Some(ref dr) = drawer_to_save {
         let _ = save_drawer_state(&node.host, dr);
     }
@@ -2845,22 +2966,46 @@ pub(crate) fn spawn_role_stream_watcher(
                     }
                 }
                 "weaves" => {
-                    let (res, anchor_keys) = {
+                    let (mut res, anchor_keys, deferred_launches) = {
                         let mut g = node_live.inner.lock().unwrap();
                         let ak = g
                             .personas_order
                             .first()
                             .and_then(|r| g.personas_keys.get(r).cloned())
                             .unwrap_or_else(|| node_live.keys_snapshot());
-                        let r = apply_persisted_weave_item(
+                        let mut deferred = Vec::new();
+                        let r = apply_persisted_weave_item_deferred(
                             &node_live.db_path,
                             &ak,
                             from_sibling,
                             &mut g,
                             &ev_item,
+                            &mut deferred,
                         );
-                        (r, ak)
+                        (r, ak, deferred)
                     };
+                    for pending in deferred_launches {
+                        if let Ok(launched) =
+                            execute_pending_custom_weave_launch_async(&node_live.db_path, pending)
+                                .await
+                        {
+                            let mut pumps = Vec::new();
+                            let wid = {
+                                let mut g = node_live.inner.lock().unwrap();
+                                let mut dummy_writes = Vec::new();
+                                let mut dummy_touched = Vec::new();
+                                commit_launched_custom_weave_locked(
+                                    &anchor_keys,
+                                    &mut g,
+                                    launched,
+                                    &mut dummy_writes,
+                                    &mut pumps,
+                                    &mut dummy_touched,
+                                )
+                            };
+                            res = Some((wid, Vec::new(), pumps.into_iter().next(), Vec::new(), Vec::new()));
+                        }
+                    }
                     if let Some((wid, mut watchers, pump_opt, pending_links, pending_auto)) = res {
                         let mut touched = vec![wid.clone()];
                         if !pending_links.is_empty() || !pending_auto.is_empty() {

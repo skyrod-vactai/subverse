@@ -593,6 +593,168 @@ pub(crate) fn build_paused_custom_weave_instance(
     Ok(inst)
 }
 
+pub(crate) struct PendingCustomWeaveLaunch {
+    pub(crate) wid: String,
+    pub(crate) spec_item: Item,
+    pub(crate) peer_assoc: Item,
+    pub(crate) weave_dict: Dictionary,
+    pub(crate) effective_owner_root: Option<String>,
+    pub(crate) anchor_keys_opt: Option<NodeKeys>,
+    pub(crate) is_hidden: bool,
+    pub(crate) linked_local_roots: Vec<String>,
+    pub(crate) battery_id: Option<String>,
+    pub(crate) preserve_existing_items: bool,
+    pub(crate) persist_weave: bool,
+    pub(crate) persist_settings: bool,
+    pub(crate) register_role_output: bool,
+}
+
+pub(crate) struct LaunchedCustomWeave {
+    pub(crate) pending: PendingCustomWeaveLaunch,
+    pub(crate) instance: WeaveInstance,
+    pub(crate) display_rx: flume::Receiver<Item>,
+    pub(crate) new_labels: HashMap<usize, String>,
+}
+
+pub(crate) fn queue_pending_custom_weave_launch(
+    deferred: &mut Vec<PendingCustomWeaveLaunch>,
+    launch: PendingCustomWeaveLaunch,
+) {
+    if let Some(pos) = deferred.iter().position(|p| p.wid == launch.wid) {
+        deferred[pos] = launch;
+    } else {
+        deferred.push(launch);
+    }
+}
+
+pub(crate) fn execute_pending_custom_weave_launch_sync(
+    db_path: &Path,
+    pending: PendingCustomWeaveLaunch,
+) -> Result<LaunchedCustomWeave, String> {
+    let mut new_labels = HashMap::new();
+    let (instance, display_rx) = launch_custom_weave_instance(
+        db_path,
+        &pending.peer_assoc,
+        &pending.weave_dict,
+        &mut new_labels,
+        &pending.spec_item,
+        pending.effective_owner_root.as_deref(),
+        pending.anchor_keys_opt.as_ref(),
+    )?;
+    Ok(LaunchedCustomWeave {
+        pending,
+        instance,
+        display_rx,
+        new_labels,
+    })
+}
+
+pub(crate) async fn execute_pending_custom_weave_launch_async(
+    db_path: &Path,
+    pending: PendingCustomWeaveLaunch,
+) -> Result<LaunchedCustomWeave, String> {
+    let mut new_labels = HashMap::new();
+    let (instance, display_rx) = launch_custom_weave_instance_async(
+        db_path,
+        &pending.peer_assoc,
+        &pending.weave_dict,
+        &mut new_labels,
+        &pending.spec_item,
+        pending.effective_owner_root.as_deref(),
+        pending.anchor_keys_opt.as_ref(),
+    )
+    .await?;
+    Ok(LaunchedCustomWeave {
+        pending,
+        instance,
+        display_rx,
+        new_labels,
+    })
+}
+
+pub(crate) fn commit_launched_custom_weave_locked(
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    launched: LaunchedCustomWeave,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+    display_pumps: &mut Vec<(String, flume::Receiver<Item>)>,
+    touched_weaves: &mut Vec<String>,
+) -> String {
+    let LaunchedCustomWeave {
+        pending,
+        mut instance,
+        display_rx,
+        new_labels,
+    } = launched;
+    let wid = pending.wid;
+    if pending.register_role_output {
+        let launched_role_output = instance.role_output.clone();
+        ensure_role_output_registered_locked(
+            keys,
+            guard,
+            launched_role_output.as_deref(),
+            pending_writes,
+        );
+    }
+    guard.handoff_labels.extend(new_labels);
+    if let Some(prev) = guard.weaves.get(&wid) {
+        if pending.preserve_existing_items {
+            instance.items = prev.items.clone();
+            sync_weave_intro_note(&mut instance);
+            instance.seen_msg_ids = prev.seen_msg_ids.clone();
+        }
+        if instance.explicit_notify_policy.is_none() {
+            instance.explicit_notify_policy = prev.explicit_notify_policy.clone();
+        }
+    }
+    if instance.explicit_notify_policy.is_none() {
+        instance.explicit_notify_policy = guard.persisted_weave_policies.get(&wid).cloned();
+    }
+    instance.is_paused = false;
+    instance.is_hidden = pending.is_hidden;
+    for lr in &pending.linked_local_roots {
+        if !instance.linked_local_roots.contains(lr) {
+            instance.linked_local_roots.push(lr.clone());
+        }
+    }
+    if instance.battery_id.is_none() {
+        instance.battery_id = pending.battery_id;
+    }
+    sync_weave_notify_summary(&mut instance, &guard.category_defaults);
+    if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
+        ah.abort();
+    }
+    if let Some(mut prev) = guard.weaves.insert(wid.clone(), instance) {
+        for (_, ah) in prev.watched_inputs.drain() {
+            ah.abort();
+        }
+        if let Some(Item::Task(old_t)) = prev.task_handle.take() {
+            old_t.halt();
+        }
+    }
+    if !guard.weave_order.contains(&wid) {
+        guard.weave_order.push(wid.clone());
+    }
+    if keys.provisioned {
+        if pending.persist_weave {
+            queue_weave_persist(keys, guard, &wid, pending_writes);
+        }
+        if pending.persist_settings {
+            let s_item = build_settings_item(
+                &guard.shipping_address,
+                &guard.saved_relays,
+                &guard.seeded_batteries,
+            );
+            queue_role_write(keys, guard, "settings", s_item, pending_writes);
+        }
+    }
+    display_pumps.push((wid.clone(), display_rx));
+    if !touched_weaves.contains(&wid) {
+        touched_weaves.push(wid.clone());
+    }
+    wid
+}
+
 pub(crate) fn launch_custom_weave_instance(
     db_path: &Path,
     peer_assoc: &Item,
@@ -1137,6 +1299,50 @@ pub(crate) fn apply_persisted_weave_item(
     Vec<(String, String, i64)>,
     Vec<PendingAutoIntro>,
 )> {
+    let mut deferred = Vec::new();
+    let mut out = apply_persisted_weave_item_deferred(
+        db_path,
+        keys,
+        from_sibling,
+        guard,
+        spec_item,
+        &mut deferred,
+    );
+    for pending in deferred {
+        if let Ok(launched) = execute_pending_custom_weave_launch_sync(db_path, pending) {
+            let mut dummy_writes = Vec::new();
+            let mut pumps = Vec::new();
+            let mut dummy_touched = Vec::new();
+            let wid = commit_launched_custom_weave_locked(
+                keys,
+                guard,
+                launched,
+                &mut dummy_writes,
+                &mut pumps,
+                &mut dummy_touched,
+            );
+            let pump_opt = pumps.into_iter().next();
+            out = Some((wid, Vec::new(), pump_opt, Vec::new(), Vec::new()));
+        }
+    }
+    out
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn apply_persisted_weave_item_deferred(
+    db_path: &Path,
+    keys: &NodeKeys,
+    from_sibling: bool,
+    guard: &mut SessionInner,
+    spec_item: &Item,
+    deferred_launches: &mut Vec<PendingCustomWeaveLaunch>,
+) -> Option<(
+    String,
+    Vec<(String, StreamReadCap, u64)>,
+    Option<(String, flume::Receiver<Item>)>,
+    Vec<(String, String, i64)>,
+    Vec<PendingAutoIntro>,
+)> {
     let entries = extract_assoc_entries(spec_item)?;
     let t = entries
         .get("type")
@@ -1173,7 +1379,8 @@ pub(crate) fn apply_persisted_weave_item(
         .get("status")
         .and_then(item_as_str)
         .unwrap_or_else(|| "active".to_string());
-    if status.eq_ignore_ascii_case("archived") {
+        if status.eq_ignore_ascii_case("archived") {
+        deferred_launches.retain(|p| p.wid != wid);
         guard.archived_weaves.insert(wid.clone());
         if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
             ah.abort();
@@ -1310,6 +1517,7 @@ pub(crate) fn apply_persisted_weave_item(
             .map(|m| m.program_source.clone())
             .or_else(|| entries.get("program").map(|p| p.emit()));
         if is_paused {
+            deferred_launches.retain(|p| p.wid != wid);
             if let Ok(mut inst) = build_paused_custom_weave_instance(db_path, spec_item) {
                 if inst.owner_root.is_none() && !inst.output_caps.is_empty() {
                     inst.owner_root = effective_owner_root.clone();
@@ -1354,13 +1562,20 @@ pub(crate) fn apply_persisted_weave_item(
                 let same_inline_mod = ex.inline_module.as_ref().map(|x| x.emit())
                     == m.inline_module.as_ref().map(|x| x.emit());
                 let same_derived_inputs = if m.is_curriculum_battery {
-                    let cur: Vec<&str> = ex.input_caps.iter().map(|c| c.stream_id.as_str()).collect();
-                    let inc: Vec<&str> = m
-                        .derived_input_caps
-                        .iter()
-                        .map(|c| c.stream_id.as_str())
-                        .collect();
-                    cur == inc
+                    if from_sibling && ex.battery_id.is_some() && ex.battery_id == battery_id {
+                        // Do not clobber an already-running local curriculum battery because a
+                        // sibling device's persisted copy lists its own device-slot tutorial stream.
+                        true
+                    } else {
+                        let cur: HashSet<&str> =
+                            ex.input_caps.iter().map(|c| c.stream_id.as_str()).collect();
+                        let inc: HashSet<&str> = m
+                            .derived_input_caps
+                            .iter()
+                            .map(|c| c.stream_id.as_str())
+                            .collect();
+                        cur == inc
+                    }
                 } else {
                     true
                 };
@@ -1412,53 +1627,31 @@ pub(crate) fn apply_persisted_weave_item(
                     }
                 }
                 sync_weave_notify_summary(ex, &guard.category_defaults);
+                deferred_launches.retain(|p| p.wid != wid);
                 return Some((wid, Vec::new(), None, Vec::new(), Vec::new()));
             }
         }
         let anchor_keys_opt = resolve_anchor_keys(guard, keys);
         let weave_dict = guard.weave_dict.clone();
         let peer_assoc = guard.peer_assoc.clone();
-        let mut new_labels: HashMap<usize, String> = HashMap::new();
-        let res = launch_custom_weave_instance(
-            db_path,
-            &peer_assoc,
-            &weave_dict,
-            &mut new_labels,
-            spec_item,
-            effective_owner_root.as_deref(),
-            anchor_keys_opt.as_ref(),
+        queue_pending_custom_weave_launch(
+            deferred_launches,
+            PendingCustomWeaveLaunch {
+                wid,
+                spec_item: spec_item.clone(),
+                peer_assoc,
+                weave_dict,
+                effective_owner_root,
+                anchor_keys_opt,
+                is_hidden,
+                linked_local_roots,
+                battery_id,
+                preserve_existing_items: false,
+                persist_weave: false,
+                persist_settings: false,
+                register_role_output: false,
+            },
         );
-        if let Ok((mut inst, display_rx)) = res {
-            guard.handoff_labels.extend(new_labels);
-            inst.is_hidden = is_hidden;
-            for lr in &linked_local_roots {
-                if !inst.linked_local_roots.contains(lr) {
-                    inst.linked_local_roots.push(lr.clone());
-                }
-            }
-            if inst.battery_id.is_none() {
-                inst.battery_id = battery_id;
-            }
-            if inst.explicit_notify_policy.is_none() {
-                inst.explicit_notify_policy = guard.persisted_weave_policies.get(&wid).cloned();
-            }
-            sync_weave_notify_summary(&mut inst, &guard.category_defaults);
-            if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
-                ah.abort();
-            }
-            if let Some(mut prev) = guard.weaves.insert(wid.clone(), inst) {
-                for (_, ah) in prev.watched_inputs.drain() {
-                    ah.abort();
-                }
-                if let Some(Item::Task(old_t)) = prev.task_handle.take() {
-                    old_t.halt();
-                }
-            }
-            if !guard.weave_order.contains(&wid) {
-                guard.weave_order.push(wid.clone());
-            }
-            return Some((wid.clone(), Vec::new(), Some((wid, display_rx)), Vec::new(), Vec::new()));
-        }
         return None;
     }
 
@@ -1886,14 +2079,16 @@ pub(crate) fn find_battery_template(query: &str) -> Option<&'static BatteryTempl
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn enable_battery_weave_locked(
-    db_path: &Path,
+    _db_path: &Path,
     keys: &NodeKeys,
     guard: &mut SessionInner,
     battery_id_or_query: &str,
     pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
-    display_pumps: &mut Vec<(String, flume::Receiver<Item>)>,
+    _display_pumps: &mut Vec<(String, flume::Receiver<Item>)>,
     touched_weaves: &mut Vec<String>,
+    deferred_launches: &mut Vec<PendingCustomWeaveLaunch>,
 ) -> Result<String, String> {
     let Some(tpl) = find_battery_template(battery_id_or_query) else {
         return Err(format!("Unknown starter weave: \"{battery_id_or_query}\""));
@@ -1941,67 +2136,32 @@ pub(crate) fn enable_battery_weave_locked(
     let anchor_keys_opt = resolve_anchor_keys(guard, keys);
     let peer_assoc = guard.peer_assoc.clone();
     let weave_dict = guard.weave_dict.clone();
-    let mut new_labels: HashMap<usize, String> = HashMap::new();
-    let (mut inst, rx) = launch_custom_weave_instance(
-        db_path,
-        &peer_assoc,
-        &weave_dict,
-        &mut new_labels,
-        &spec_item,
-        keys.provisioned.then_some(keys.root_address.as_str()),
-        anchor_keys_opt.as_ref(),
-    )?;
-    ensure_role_output_registered_locked(keys, guard, tpl.role_output.as_deref(), pending_writes);
-    guard.handoff_labels.extend(new_labels);
-    if let Some(prev) = guard.weaves.get(&wid) {
-        if inst.explicit_notify_policy.is_none() {
-            inst.explicit_notify_policy = prev.explicit_notify_policy.clone();
-        }
-    }
-    if inst.explicit_notify_policy.is_none() {
-        inst.explicit_notify_policy = guard.persisted_weave_policies.get(&wid).cloned();
-    }
-    sync_weave_notify_summary(&mut inst, &guard.category_defaults);
-
-    if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
-        ah.abort();
-    }
-    if let Some(mut prev) = guard.weaves.insert(wid.clone(), inst) {
-        for (_, ah) in prev.watched_inputs.drain() {
-            ah.abort();
-        }
-        if let Some(Item::Task(old_t)) = prev.task_handle.take() {
-            old_t.halt();
-        }
-    }
-    if !guard.weave_order.contains(&wid) {
-        guard.weave_order.push(wid.clone());
-    }
-    if keys.provisioned {
-        queue_weave_persist(keys, guard, &wid, pending_writes);
-        if settings_dirty {
-            let s_item = build_settings_item(
-                &guard.shipping_address,
-                &guard.saved_relays,
-                &guard.seeded_batteries,
-            );
-            queue_role_write(keys, guard, "settings", s_item, pending_writes);
-        }
-    }
-    display_pumps.push((wid.clone(), rx));
-    if !touched_weaves.contains(&wid) {
-        touched_weaves.push(wid.clone());
-    }
+    queue_pending_custom_weave_launch(
+        deferred_launches,
+        PendingCustomWeaveLaunch {
+            wid: wid.clone(),
+            spec_item,
+            peer_assoc,
+            weave_dict,
+            effective_owner_root: keys.provisioned.then(|| keys.root_address.clone()),
+            anchor_keys_opt,
+            is_hidden: false,
+            linked_local_roots: Vec::new(),
+            battery_id: Some(tpl.battery_id.clone()),
+            preserve_existing_items: false,
+            persist_weave: true,
+            persist_settings: settings_dirty,
+            register_role_output: true,
+        },
+    );
     Ok(wid)
 }
 
-pub(crate) fn seed_default_batteries_locked(
-    db_path: &Path,
+pub(crate) fn seed_default_batteries_deferred(
     keys: &NodeKeys,
     guard: &mut SessionInner,
     pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
-    display_pumps: &mut Vec<(String, flume::Receiver<Item>)>,
-    touched_weaves: &mut Vec<String>,
+    deferred_launches: &mut Vec<PendingCustomWeaveLaunch>,
 ) {
     let mut settings_dirty = false;
     for tpl in load_battery_templates() {
@@ -2021,40 +2181,24 @@ pub(crate) fn seed_default_batteries_locked(
         let anchor_keys_opt = resolve_anchor_keys(guard, keys);
         let peer_assoc = guard.peer_assoc.clone();
         let weave_dict = guard.weave_dict.clone();
-        let mut new_labels: HashMap<usize, String> = HashMap::new();
-        if let Ok((mut inst, rx)) = launch_custom_weave_instance(
-            db_path,
-            &peer_assoc,
-            &weave_dict,
-            &mut new_labels,
-            &spec_item,
-            keys.provisioned.then_some(keys.root_address.as_str()),
-            anchor_keys_opt.as_ref(),
-        ) {
-            ensure_role_output_registered_locked(
-                keys,
-                guard,
-                tpl.role_output.as_deref(),
-                pending_writes,
-            );
-            guard.handoff_labels.extend(new_labels);
-            if inst.explicit_notify_policy.is_none() {
-                inst.explicit_notify_policy =
-                    guard.persisted_weave_policies.get(&tpl.weave_id).cloned();
-            }
-            sync_weave_notify_summary(&mut inst, &guard.category_defaults);
-            guard.weaves.insert(tpl.weave_id.clone(), inst);
-            if !guard.weave_order.contains(&tpl.weave_id) {
-                guard.weave_order.push(tpl.weave_id.clone());
-            }
-            if keys.provisioned {
-                queue_weave_persist(keys, guard, &tpl.weave_id, pending_writes);
-            }
-            display_pumps.push((tpl.weave_id.clone(), rx));
-            if !touched_weaves.contains(&tpl.weave_id) {
-                touched_weaves.push(tpl.weave_id.clone());
-            }
-        }
+        queue_pending_custom_weave_launch(
+            deferred_launches,
+            PendingCustomWeaveLaunch {
+                wid: tpl.weave_id.clone(),
+                spec_item,
+                peer_assoc,
+                weave_dict,
+                effective_owner_root: keys.provisioned.then(|| keys.root_address.clone()),
+                anchor_keys_opt,
+                is_hidden: false,
+                linked_local_roots: Vec::new(),
+                battery_id: Some(tpl.battery_id.clone()),
+                preserve_existing_items: false,
+                persist_weave: true,
+                persist_settings: false,
+                register_role_output: true,
+            },
+        );
     }
     if settings_dirty && keys.provisioned {
         let s_item = build_settings_item(
@@ -2063,6 +2207,30 @@ pub(crate) fn seed_default_batteries_locked(
             &guard.seeded_batteries,
         );
         queue_role_write(keys, guard, "settings", s_item, pending_writes);
+    }
+}
+
+pub(crate) fn seed_default_batteries_locked(
+    db_path: &Path,
+    keys: &NodeKeys,
+    guard: &mut SessionInner,
+    pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
+    display_pumps: &mut Vec<(String, flume::Receiver<Item>)>,
+    touched_weaves: &mut Vec<String>,
+) {
+    let mut deferred = Vec::new();
+    seed_default_batteries_deferred(keys, guard, pending_writes, &mut deferred);
+    for pending in deferred {
+        if let Ok(launched) = execute_pending_custom_weave_launch_sync(db_path, pending) {
+            let _ = commit_launched_custom_weave_locked(
+                keys,
+                guard,
+                launched,
+                pending_writes,
+                display_pumps,
+                touched_weaves,
+            );
+        }
     }
 }
 
@@ -2129,9 +2297,10 @@ pub(crate) fn resume_weave_locked(
     guard: &mut SessionInner,
     query: &str,
     pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
-    display_pumps: &mut Vec<(String, flume::Receiver<Item>)>,
+    _display_pumps: &mut Vec<(String, flume::Receiver<Item>)>,
     new_watchers: &mut Vec<(String, StreamReadCap, u64)>,
     touched_weaves: &mut Vec<String>,
+    deferred_launches: &mut Vec<PendingCustomWeaveLaunch>,
 ) -> Result<String, String> {
     let wid = lookup_weave_id_flexible(&guard.weaves, query)
         .ok_or_else(|| format!("Unknown weave: \"{query}\""))?;
@@ -2170,58 +2339,27 @@ pub(crate) fn resume_weave_locked(
             let anchor_keys_opt = resolve_anchor_keys(guard, keys);
             let peer_assoc = guard.peer_assoc.clone();
             let weave_dict = guard.weave_dict.clone();
-            let mut new_labels: HashMap<usize, String> = HashMap::new();
-            let (mut inst, rx) = launch_custom_weave_instance(
-                db_path,
-                &peer_assoc,
-                &weave_dict,
-                &mut new_labels,
-                &spec_item,
-                w_owner_opt
-                    .as_deref()
-                    .or_else(|| keys.provisioned.then_some(keys.root_address.as_str())),
-                anchor_keys_opt.as_ref(),
-            )?;
-            let launched_role_output = inst.role_output.clone();
-            ensure_role_output_registered_locked(
-                keys,
-                guard,
-                launched_role_output.as_deref(),
-                pending_writes,
+            let (_, _, _, old_hidden, old_battery) = old_state;
+            let eff_owner = w_owner_opt
+                .or_else(|| keys.provisioned.then(|| keys.root_address.clone()));
+            queue_pending_custom_weave_launch(
+                deferred_launches,
+                PendingCustomWeaveLaunch {
+                    wid: wid.clone(),
+                    spec_item,
+                    peer_assoc,
+                    weave_dict,
+                    effective_owner_root: eff_owner,
+                    anchor_keys_opt,
+                    is_hidden: old_hidden,
+                    linked_local_roots: Vec::new(),
+                    battery_id: old_battery,
+                    preserve_existing_items: true,
+                    persist_weave: true,
+                    persist_settings: false,
+                    register_role_output: true,
+                },
             );
-            guard.handoff_labels.extend(new_labels);
-            let (old_items, old_seen, old_explicit, old_hidden, old_battery) = old_state;
-            inst.items = old_items;
-            sync_weave_intro_note(&mut inst);
-            inst.seen_msg_ids = old_seen;
-            if inst.explicit_notify_policy.is_none() {
-                inst.explicit_notify_policy = old_explicit
-                    .or_else(|| guard.persisted_weave_policies.get(&wid).cloned());
-            }
-            inst.is_paused = false;
-            inst.is_hidden = old_hidden;
-            if inst.battery_id.is_none() {
-                inst.battery_id = old_battery;
-            }
-            sync_weave_notify_summary(&mut inst, &guard.category_defaults);
-            if let Some(ah) = guard.watched_local_inputs.remove(&wid) {
-                ah.abort();
-            }
-            if let Some(mut prev) = guard.weaves.insert(wid.clone(), inst) {
-                for (_, ah) in prev.watched_inputs.drain() {
-                    ah.abort();
-                }
-                if let Some(Item::Task(old_t)) = prev.task_handle.take() {
-                    old_t.halt();
-                }
-            }
-            if keys.provisioned {
-                queue_weave_persist(keys, guard, &wid, pending_writes);
-            }
-            display_pumps.push((wid.clone(), rx));
-            if !touched_weaves.contains(&wid) {
-                touched_weaves.push(wid.clone());
-            }
             Ok(wid)
         }
         WeaveKind::Peer | WeaveKind::Group => {

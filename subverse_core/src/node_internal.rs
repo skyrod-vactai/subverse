@@ -799,17 +799,68 @@ impl SubverseNode {
             }
         }
         if is_provisioned {
+            // Pre-scan sibling `"settings"` and `"weaves"` battery/archive flags before seeding
+            // default batteries; full sibling hydration runs once in `attach_sibling_device_slot` below.
             for slot in &sibling_slots_init {
-                let _ = hydrate_sibling_role_streams_sync(
-                    &db_path_buf,
-                    &anchor_keys,
-                    slot,
-                    &mut inner,
-                    &mut pending_watchers,
-                    &mut pending_display_pumps,
-                    &mut pending_links,
-                    &mut pending_auto_intros,
-                );
+                let clean_slot = slot.trim().to_ascii_lowercase();
+                if clean_slot.is_empty() || clean_slot == anchor_keys.base_device_slot_hex {
+                    continue;
+                }
+                for (epoch, ep_secret) in anchor_keys.all_vault_epoch_secrets() {
+                    let scap = anchor_keys.derive_role_read_cap_for_slot_at_epoch(
+                        "settings",
+                        &clean_slot,
+                        epoch,
+                        &ep_secret,
+                    );
+                    let _ = register_read_cap_in_store(&db_path_buf, &scap);
+                    let (s_items, _) = read_stream_with_frontier(&db_path_buf, &scap.stream_id);
+                    for item in &s_items {
+                        let _ = apply_node_settings_item(
+                            item,
+                            &mut inner.shipping_address,
+                            &mut inner.saved_relays,
+                            &mut inner.seeded_batteries,
+                        );
+                    }
+                    let wcap = anchor_keys.derive_role_read_cap_for_slot_at_epoch(
+                        "weaves",
+                        &clean_slot,
+                        epoch,
+                        &ep_secret,
+                    );
+                    let _ = register_read_cap_in_store(&db_path_buf, &wcap);
+                    let (w_items, _) = read_stream_with_frontier(&db_path_buf, &wcap.stream_id);
+                    for item in &w_items {
+                        if let Some(entries) = extract_assoc_entries(item) {
+                            if let Some(bid) = entries
+                                .get("battery_id")
+                                .and_then(item_as_str)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                if !inner.seeded_batteries.contains(&bid) {
+                                    inner.seeded_batteries.push(bid);
+                                }
+                            }
+                            if let Some(wid) = entries
+                                .get("id")
+                                .or_else(|| entries.get("weave_id"))
+                                .and_then(item_as_str)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                let st = entries
+                                    .get("status")
+                                    .and_then(item_as_str)
+                                    .unwrap_or_default();
+                                if st.eq_ignore_ascii_case("archived") {
+                                    inner.archived_weaves.insert(wid);
+                                } else if !st.is_empty() {
+                                    inner.archived_weaves.remove(&wid);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         if anchor_keys.provisioned && !pending_links.is_empty() {
@@ -1471,19 +1522,21 @@ impl SubverseNode {
             &mut Vec<(String, StreamReadCap, u64)>,
             &mut Vec<String>,
             &mut bool,
+            &mut Vec<PendingCustomWeaveLaunch>,
         ) -> Result<String, String>,
     {
         let keys = self.keys_snapshot();
         let (
-            res,
+            mut res,
             depth,
             peer_assoc,
             self_weak,
-            writes,
-            display_pumps,
+            mut writes,
+            mut display_pumps,
             new_watchers,
-            touched_weaves,
+            mut touched_weaves,
             prefs_bytes,
+            deferred_launches,
         ) = {
             let mut guard = self.inner.lock().unwrap();
             let mut writes = Vec::new();
@@ -1491,6 +1544,7 @@ impl SubverseNode {
             let mut new_watchers = Vec::new();
             let mut touched_weaves = Vec::new();
             let mut prefs_dirty = false;
+            let mut deferred_launches = Vec::new();
             let res = f(
                 &keys,
                 &mut guard,
@@ -1499,6 +1553,7 @@ impl SubverseNode {
                 &mut new_watchers,
                 &mut touched_weaves,
                 &mut prefs_dirty,
+                &mut deferred_launches,
             );
             let prefs_bytes = if prefs_dirty {
                 serialize_notify_prefs_bytes(&guard)
@@ -1518,8 +1573,34 @@ impl SubverseNode {
                 new_watchers,
                 touched_weaves,
                 prefs_bytes,
+                deferred_launches,
             )
         };
+        if res.is_ok() && !deferred_launches.is_empty() {
+            let mut launched_ok = Vec::new();
+            for pending in deferred_launches {
+                match execute_pending_custom_weave_launch_sync(&self.db_path, pending) {
+                    Ok(l) => launched_ok.push(l),
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
+            }
+            if res.is_ok() && !launched_ok.is_empty() {
+                let mut guard = self.inner.lock().unwrap();
+                for l in launched_ok {
+                    let _ = commit_launched_custom_weave_locked(
+                        &keys,
+                        &mut guard,
+                        l,
+                        &mut writes,
+                        &mut display_pumps,
+                        &mut touched_weaves,
+                    );
+                }
+            }
+        }
         flush_pending_writes_sync(&peer_assoc, writes);
         if let Some(bytes) = prefs_bytes {
             let _ = self.host.secure_set(NOTIFY_PREFS_KEY.to_string(), bytes);
@@ -3030,7 +3111,7 @@ impl SubverseNode {
         let mut battery_pumps = Vec::new();
         let mut battery_wids = Vec::new();
         let mut updated_rec_opt = None;
-        let (new_pub, self_arc_for_pumps) = {
+        let (new_pub, self_arc_for_pumps, deferred_batteries) = {
             let mut guard = self.inner.lock().unwrap();
             let (initials, handle) = compute_initials_and_handle(&clean_name);
             let new_pub = PublicIdentity {
@@ -3082,14 +3163,13 @@ impl SubverseNode {
                 false
             };
             let prev_seeded_len = guard.seeded_batteries.len();
+            let mut deferred_batteries = Vec::new();
             if guard.auto_seed_batteries {
-                seed_default_batteries_locked(
-                    &self.db_path,
+                seed_default_batteries_deferred(
                     &keys,
                     &mut guard,
                     &mut vault_writes,
-                    &mut battery_pumps,
-                    &mut battery_wids,
+                    &mut deferred_batteries,
                 );
             }
             if had_ship_update && guard.seeded_batteries.len() == prev_seeded_len {
@@ -3116,8 +3196,33 @@ impl SubverseNode {
                 }
                 dr.sync_legacy_fields_from_active();
             }
-            (new_pub, guard.self_ref.as_ref().and_then(Weak::upgrade))
+            (
+                new_pub,
+                guard.self_ref.as_ref().and_then(Weak::upgrade),
+                deferred_batteries,
+            )
         };
+        if !deferred_batteries.is_empty() {
+            let mut launched_ok = Vec::new();
+            for pending in deferred_batteries {
+                if let Ok(l) = execute_pending_custom_weave_launch_sync(&self.db_path, pending) {
+                    launched_ok.push(l);
+                }
+            }
+            if !launched_ok.is_empty() {
+                let mut guard = self.inner.lock().unwrap();
+                for l in launched_ok {
+                    let _ = commit_launched_custom_weave_locked(
+                        &keys,
+                        &mut guard,
+                        l,
+                        &mut vault_writes,
+                        &mut battery_pumps,
+                        &mut battery_wids,
+                    );
+                }
+            }
+        }
         flush_pending_writes_sync(&peer_assoc, vault_writes);
         if let Some(node_arc) = self_arc_for_pumps {
             for (wid, rx) in battery_pumps {

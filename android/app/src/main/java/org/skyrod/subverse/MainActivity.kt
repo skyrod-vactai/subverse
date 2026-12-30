@@ -59,6 +59,7 @@ import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.filled.ViewList
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -198,9 +199,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        SubverseNotifications.ensureChannels(applicationContext)
-        val (platformHost, subverseNode) = SubverseRuntime.ensure(applicationContext)
-        SubverseRuntime.syncBackgroundSchedule(applicationContext)
+        val appCtx = applicationContext
+        SubverseNotifications.ensureChannels(appCtx)
+        SubverseRuntime.syncBackgroundSchedule(appCtx)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             !SubverseNotifications.canPostNotifications(this)
@@ -208,14 +209,46 @@ class MainActivity : ComponentActivity() {
             requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
-        if (savedInstanceState == null) {
-            SubverseRuntime.ingestShareIntent(applicationContext, subverseNode, intent)
-        }
+        val initialShareIntent = if (savedInstanceState == null) intent else null
         handleOpenWeaveIntent(intent)
 
         setContent {
             SubverseTheme {
-                SubverseApp(node = subverseNode, host = platformHost)
+                var readyPair by remember { mutableStateOf(SubverseRuntime.peek()) }
+                LaunchedEffect(Unit) {
+                    val pair = readyPair ?: withContext(Dispatchers.IO) {
+                        SubverseRuntime.ensure(appCtx)
+                    }.also { readyPair = it }
+                    if (initialShareIntent != null) {
+                        SubverseRuntime.ingestShareIntent(appCtx, pair.second, initialShareIntent)
+                    }
+                }
+                val activePair = readyPair
+                if (activePair != null) {
+                    SubverseApp(node = activePair.second, host = activePair.first)
+                } else {
+                    Surface(
+                        modifier = Modifier.fillMaxSize(),
+                        color = MaterialTheme.colorScheme.background
+                    ) {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(16.dp)
+                            ) {
+                                CircularProgressIndicator()
+                                Text(
+                                    text = "Opening Subverse…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -233,9 +266,12 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val (_, subverseNode) = SubverseRuntime.ensure(applicationContext)
-        SubverseRuntime.ingestShareIntent(applicationContext, subverseNode, intent)
         handleOpenWeaveIntent(intent)
+        val appCtx = applicationContext
+        SubverseRuntime.ioScope.launch {
+            val (_, subverseNode) = SubverseRuntime.ensure(appCtx)
+            SubverseRuntime.ingestShareIntent(appCtx, subverseNode, intent)
+        }
     }
 }
 

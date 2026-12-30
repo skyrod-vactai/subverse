@@ -6976,7 +6976,7 @@ impl SubverseNode {
     }
 
     pub fn enable_battery_weave(&self, battery_id: String) -> EvalOutcome {
-        self.run_weave_lifecycle_op(|keys, guard, writes, pumps, _watchers, touched, _pd| {
+        self.run_weave_lifecycle_op(|keys, guard, writes, pumps, _watchers, touched, _pd, deferred| {
             enable_battery_weave_locked(
                 &self.db_path,
                 keys,
@@ -6985,18 +6985,19 @@ impl SubverseNode {
                 writes,
                 pumps,
                 touched,
+                deferred,
             )
         })
     }
 
     pub fn pause_weave(&self, weave_id: String) -> EvalOutcome {
-        self.run_weave_lifecycle_op(|keys, guard, writes, _pumps, _watchers, touched, _pd| {
+        self.run_weave_lifecycle_op(|keys, guard, writes, _pumps, _watchers, touched, _pd, _| {
             pause_weave_locked(keys, guard, &weave_id, writes, touched)
         })
     }
 
     pub fn resume_weave(&self, weave_id: String) -> EvalOutcome {
-        self.run_weave_lifecycle_op(|keys, guard, writes, pumps, watchers, touched, _pd| {
+        self.run_weave_lifecycle_op(|keys, guard, writes, pumps, watchers, touched, _pd, deferred| {
             resume_weave_locked(
                 &self.db_path,
                 keys,
@@ -7006,18 +7007,19 @@ impl SubverseNode {
                 pumps,
                 watchers,
                 touched,
+                deferred,
             )
         })
     }
 
     pub fn set_weave_hidden(&self, weave_id: String, hidden: bool) -> EvalOutcome {
-        self.run_weave_lifecycle_op(|keys, guard, writes, _pumps, _watchers, touched, _pd| {
+        self.run_weave_lifecycle_op(|keys, guard, writes, _pumps, _watchers, touched, _pd, _| {
             set_weave_hidden_locked(keys, guard, &weave_id, hidden, writes, touched)
         })
     }
 
     pub fn delete_weave(&self, weave_id: String) -> EvalOutcome {
-        self.run_weave_lifecycle_op(|keys, guard, writes, _pumps, _watchers, touched, prefs_dirty| {
+        self.run_weave_lifecycle_op(|keys, guard, writes, _pumps, _watchers, touched, prefs_dirty, _| {
             delete_weave_locked(keys, guard, &weave_id, writes, touched, prefs_dirty)
         })
     }

@@ -141,6 +141,12 @@ internal object SubverseRuntime {
         }
     }
 
+    fun peek(): Pair<AndroidPlatformHost, SubverseNode>? {
+        val h = host
+        val n = node
+        return if (h != null && n != null) (h to n) else null
+    }
+
     @Synchronized
     fun ensure(appContext: Context): Pair<AndroidPlatformHost, SubverseNode> {
         val ctx = appContext.applicationContext
