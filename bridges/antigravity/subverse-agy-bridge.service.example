@@ -1,0 +1,30 @@
+# Copy to ~/.config/systemd/user/subverse-agy-bridge.service and customize if needed:
+#   mkdir -p ~/.config/systemd/user
+#   cp bridges/antigravity/subverse-agy-bridge.service.example ~/.config/systemd/user/subverse-agy-bridge.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now subverse-agy-bridge.service
+#
+# Configure machine-specific workspaces & flags in ~/.config/subverse-agy-bridge.env (untracked):
+#   SUBVERSE_AGY_WORKSPACES="subverse=/path/to/subverse,kcats=/path/to/kcats"
+#   SUBVERSE_AGY_POLICY="confirm"
+#   SUBVERSE_BRIDGE_EXTRA_ARGS="--listen /ip4/0.0.0.0/tcp/0 --listen /ip6/::/tcp/0"
+
+[Unit]
+Description=Subverse <-> Antigravity ACP P2P Bridge
+After=network-online.target subverse-relay.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+LimitNOFILE=8192
+Environment="PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="PYTHONUNBUFFERED=1"
+EnvironmentFile=-%h/.config/subverse-agy-bridge.env
+WorkingDirectory=%h/workspace/subverse/bridges/antigravity
+ExecStart=%h/workspace/subverse/bridges/antigravity/run_bridge.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

@@ -13,6 +13,7 @@
 | `ios/` | Earlier iOS-only SwiftUI bootstrap + `IosPimBridge.swift` reference (superseded by universal `apple/`) |
 | `headless/` | CLI/headless node binary for automation, relays, and scripted peers |
 | `assistant/` | Native Rust LocalAI research & Graph DB assistant (`subverse-assistant`) with DB-persisted resumable `StateGraph` |
+| `bridges/antigravity/` | Python P2P bridge connecting Subverse DM weaves to local Antigravity CLI workspaces via `agy acp` (stdio JSON-RPC 2.0 + Google OAuth) |
 | `connectors/` | External knowledge connectors (`wikipedia.rs`, `wikidata.rs`, `gutenberg.rs`, `connectors.kcats`) |
 | `assets/` | Shared cross-platform app assets (`app_icon.png` single-source 1024×1024 opaque master icon synced across Apple, Android, and Desktop) |
 | `scripts/` | Dev/build helpers (`run_desktop.sh` defaulting to `--release`, `run_relay_hub.sh`, `sync_icons.sh`, `sync_android.sh`, `sync_apple.sh`, `publish_tutorial.kcats`) |
@@ -133,6 +134,18 @@ Parity spec & milestone plan: `apple.org`. Rebuild XCFramework & Swift bindings 
 | `state_graph.rs` | DB-backed resumable `StateGraphEngine` executing `Workflow`/`State`/`[:transitions_to]` from `agents_and_workflows.json`, checkpointing `WorkflowRun`/`WorkflowStep`/`ToolCall` + depth-bounded sub-tasks |
 | `weave_router.rs` | Event-driven `NodeEvent::WeaveUpdated` router, 1:1 vs group `@mention`/`responds_to` gatekeeper, `Image`/`File`/`Document` staging, replaceable `💭`/`▶`/`✓` cards, and final `Document` replies |
 | `tools/{mod,web,graph_rag}.rs` | `schemars`-typed `AgentTool` registry, shared turn `ResearchBudget`, `Tavily`/`SearXNG`/keyless `DuckDuckGo` + SSRF-safe HTML-to-CommonMark scraper, scoped Text2Cypher + Spreading Activation, `spawn_subtask`, `signal_topic_change` |
+
+---
+
+## `bridges/antigravity/` Module Map
+
+| File | Responsibility |
+|---|---|
+| `antigravity_bridge/backend.py` | `AcpAntigravityBackend` speaking ACP v1 JSON-RPC 2.0 over stdio to `agy acp` (strips `GEMINI_API_KEY` for Google OAuth, `session/load` + `-32002` `session/new` fallback, dynamic `strict`/`confirm`/`turbo` permission handler, 20/30 MiB inline media + `.subverse_inbox/`, `/usage` quota queries) + `MockAntigravityBackend` |
+| `antigravity_bridge/bridge.py` | `AntigravityBridge` event-driven router (`wait_weave_change`), `Workspace` scope seeding, `bridge_state.json` (`convo_id -> acp_session_id`), replaceable `💭`/`▶`/`✓`/`✗` steps (`1h` `half_life`), `ToolApprovalRequest` cards, `agy-status` / `agy-usage`, CLI entrypoint |
+| `antigravity_bridge/subverse_client.py` | Async length-prefixed stdio IPC driver for headless `subverse -i` (`eval_json`, CAS `blob-file` export, `wait_weave_change`) |
+| `agy_module.kcats` | Counterparty `KcatsModule` (`Antigravity`) published to `[[role "public"]] stream`: `model-*`, `effort-*`, `policy-*`, `agy-status`, `agy-usage`, `agy-send`, `approve*` / `deny*` |
+| `run_bridge.sh` / `subverse-agy-bridge.service.example` | `uv`/venv + `headless` launcher and `systemd --user` service template (`EnvironmentFile=-%h/.config/subverse-agy-bridge.env`) |
 
 ---
 

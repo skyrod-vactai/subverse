@@ -971,6 +971,92 @@ Inside an assistant DM weave, `assistant/src/assistant_module.kcats` provides am
 
 ---
 
+## Antigravity ACP P2P Bridge (`bridges/antigravity/`)
+
+`bridges/antigravity/` pairs a headless `subverse -i` P2P node with the local Antigravity CLI's built-in **Agent Client Protocol** server (`agy acp`, JSON-RPC 2.0 over `stdin`/`stdout`). Turns run directly against your cached personal Google AI Pro / Ultra OAuth subscription (`~/.gemini/antigravity-cli/antigravity-oauth-token`) rather than an API key—by default, `AcpAntigravityBackend` strips any ambient `GEMINI_API_KEY` from the `agy acp` child environment so turns never silently route to Google AI Studio Free Tier or API billing.
+
+### 1. Prerequisites & Headless `agy acp --login` Authentication
+
+1. Verify `agy` is installed (`~/.local/bin/agy` or on `PATH`) and supports `acp`:
+   ```bash
+   agy --version
+   agy acp --help
+   ```
+2. On a headless Linux server over SSH, authenticate once using terminal login (paste the one-time auth code when prompted):
+   ```bash
+   agy acp --login
+   ```
+   Confirm `~/.gemini/antigravity-cli/settings.json` does **not** force `"modelProvider": "gemini"`, and verify model access with `agy models`.
+
+### 2. Running Manually & CLI / Environment Configuration
+
+```bash
+./bridges/antigravity/run_bridge.sh \
+  --workspace "subverse=/path/to/subverse" \
+  --workspace "kcats=/path/to/kcats" \
+  --listen /ip4/0.0.0.0/tcp/0 \
+  --listen /ip6/::/tcp/0
+```
+
+`run_bridge.sh` automatically bootstraps `bridges/antigravity/.venv` (zero external runtime dependencies beyond Python 3.12+), builds `headless/target/release/subverse` if missing, stores persistent node keys and `bridge_state.json` (`convo_id -> acp_session_id`) in `~/.local/share/subverse_agy_bridge`, and prints the bridge's **`Root Address:`** and **`QR Invite:`** at startup.
+
+| Flag | Env Var | Default / Description |
+| --- | --- | --- |
+| `--data-dir <PATH>` | `SUBVERSE_BRIDGE_DATA_DIR` | Bridge & headless Subverse state directory (`~/.local/share/subverse_agy_bridge`) |
+| `--agy-bin <PATH>` | `SUBVERSE_AGY_BIN` | Path to `agy` CLI binary (`which agy` or `~/.local/bin/agy`) |
+| `--workspace <SLUG=PATH>` | `SUBVERSE_AGY_WORKSPACES` | Repeatable workspace `slug=/abs/path` (or comma-separated in `SUBVERSE_AGY_WORKSPACES`; defaults to the `subverse` repo root) |
+| `--default-policy <POL>` | `SUBVERSE_AGY_POLICY` | Initial safety policy for workspaces: `strict`, `confirm` *(default)*, or `turbo` |
+| `--step-half-life <SECS>` | `SUBVERSE_AGY_STEP_HALF_LIFE` | Half-life for ephemeral `💭` thinking, `▶`/`✓`/`✗` tool, and status/usage cards (`3600` = 1h) |
+| `--allow-gemini-api-key` | `SUBVERSE_AGY_ALLOW_GEMINI_API_KEY` | Opt in to passing `GEMINI_API_KEY` through to `agy acp` (stripped by default) |
+| `--listen <MULTIADDR>` / `--relay <MULTIADDR>` | `SUBVERSE_BRIDGE_EXTRA_ARGS` | Repeatable `libp2p` listen / relay flags forwarded via `run_bridge.sh` |
+
+### 3. Always-On Server Deployment (`systemd --user`)
+
+Keep machine-specific repository paths in an untracked `~/.config/subverse-agy-bridge.env` file outside git:
+
+```bash
+mkdir -p ~/.config/systemd/user
+
+cat >~/.config/subverse-agy-bridge.env <<'EOF'
+SUBVERSE_AGY_WORKSPACES="subverse=/path/to/workspace/subverse,kcats=/path/to/workspace/kcats"
+SUBVERSE_AGY_POLICY="confirm"
+SUBVERSE_BRIDGE_EXTRA_ARGS="--listen /ip4/0.0.0.0/tcp/0 --listen /ip6/::/tcp/0"
+EOF
+
+cp bridges/antigravity/subverse-agy-bridge.service.example \
+   ~/.config/systemd/user/subverse-agy-bridge.service
+
+systemctl --user daemon-reload
+systemctl --user enable --now subverse-agy-bridge.service
+
+# Enable lingering once so the user service starts on boot and survives SSH logout:
+loginctl show-user "$USER" -p Linger
+sudo loginctl enable-linger "$USER"
+
+# Read the bridge's Root Address and QR Invite for pairing Desktop / Android / iOS:
+journalctl --user -u subverse-agy-bridge.service -n 50 --no-pager
+```
+
+### 4. Workspaces, Sessions, Controls & Interactive Approvals in Subverse
+
+Once paired via QR Invite or `"<BRIDGE_ROOT_ADDRESS>" follow`, the bridge seeds a `[type Workspace]` scope card (`ws_<slug>`) per configured workspace and publishes the `Antigravity` counterparty `KcatsModule` (`bridges/antigravity/agy_module.kcats`):
+
+- **Persistent ACP Sessions**: Zoom into any `Workspace` card (`Open ›`) and send a message to start a scoped conversation branch (`convo_id`). The bridge maps each `convo_id` to an ACP `sessionId` in `bridge_state.json`, resuming across turns and bridge restarts via `session/load` (and automatically falling back to `session/new` + prepended Subverse thread context if a session expires with `-32002`).
+- **Models & Thinking Levels**:
+  - `model-auto` (`/auto`), `model-pro` (`/pro` → frontier Neon/Carbon tier), `model-flash` (`/flash` → fast Hydrogen/Helium tier), or `/model <slug>` (e.g. `/model gemini-4-carbon`, `/model gemini-4-neon`, `/model claude-sonnet-5-5`).
+  - `effort-low`, `effort-medium`, `effort-high`, `effort-xhigh`, `effort-max` (`/effort low|medium|high|xhigh|max` → ACP `thought_level`).
+- **Dynamic Safety Policies & Tool Approvals**:
+  - `policy-strict` (`/strict`, ACP `default` mode): prompts in Subverse before every file edit and shell command.
+  - `policy-confirm` (`/confirm`, ACP `accept-edits` mode): auto-approves file creations/edits inside the active workspace directory and posts a `ToolApprovalRequest` card for shell commands or outside-workspace mutations.
+  - `policy-turbo` (`/turbo`): auto-approves all ACP permission requests immediately (and unblocks any currently paused `ToolApprovalRequest` in scope).
+  - Resolve a pending `ToolApprovalRequest` via `approve-latest send`, `deny-latest send`, tapping `+` on the request card then `approve send` / `deny send`, or replying `"approve"` / `"deny"`.
+- **Attachments**: Send `Image` or `File` items into a workspace or conversation scope—they stage quietly (`📎 N attachment(s) staged`) until you send prompt text or run `agy-send` (`/send`, or `agy-clear-staged` / `/clear` to discard). Images, audio, PDFs, and videos up to ACP's `20 MiB` per-item / `30 MiB` total inline limit pass directly as ACP media/resource blocks; other or oversized files stage into `<workspace>/.subverse_inbox/`.
+- **Status & Live Quota Inspection**:
+  - `agy-status` (`/status`): updates an in-place `AgyStatus` card with the active workspace, ACP `sessionId`, resolved ACP model, thinking level, policy/mode, subscription tier, and quota summary.
+  - `agy-usage` (`/usage` or `/quota`): queries ACP `/usage` (zero model turn cost) and posts a replaceable `Document` card with context window token usage and Google AI 5-hour / weekly quota remaining.
+
+---
+
 ## Native Contacts & Calendar Pipes, Materializer Weaves, and 1-Tap Sharing
 
 Device contacts and calendar events stay completely inert until you opt in by enabling the **📇 Device Contacts Sync** (`battery_contacts`) or **📅 Device Calendar Sync** (`battery_calendar`) starter weave — or by reading `node [os contacts]` / `node [os calendar]` directly. Imported native data lives exclusively in local-only `view:os_contacts` and `view:os_calendar` views scoped to your primary persona (`0`) and is never uploaded to peers or the DHT unless you explicitly share an item (for cryptographic Subverse peers, use **🤝 Trusted Peers** / `identities trusted`).
