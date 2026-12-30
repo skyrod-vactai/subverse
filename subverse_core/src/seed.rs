@@ -611,64 +611,12 @@ pub struct PersistedDrawerStateV1 {
 }
 
 impl PersistedDrawerStateV1 {
-    /// Returns all persisted personas cleanly, synthesizing index `0` from top-level fields
-    /// if `personas` was omitted in a legacy `drawer_bundle_v1` record.
+    /// Returns all persisted personas for this drawer.
     pub fn normalized_personas(&self) -> Vec<PersistedPersonaRecord> {
-        let fallback_group =
-            hkdf_derive_32(&self.vault_master_secret, b"subverse-legacy-p0-fallback-v1", b"group");
-        let fallback_slot =
-            hkdf_derive_32(&self.vault_master_secret, b"subverse-legacy-p0-fallback-v1", b"slot");
-        if !self.personas.is_empty() {
-            let mut list = self.personas.clone();
-            if !self.deleg_bundle_edn.is_empty() {
-                if let Some(p0) = list.iter_mut().find(|p| p.index == 0) {
-                    p0.deleg_bundle_edn = self.deleg_bundle_edn.clone();
-                    p0.hop_depth = if self.hop_depth > 0 { self.hop_depth } else { 1 };
-                    p0.child_hash = self.child_hash;
-                    if self.working_pk != [0u8; 32] {
-                        p0.working_sk = self.working_sk;
-                        p0.working_pk = self.working_pk;
-                    }
-                    if self.working_dh_pk != [0u8; 32] {
-                        p0.working_dh_sk = self.working_dh_sk;
-                        p0.working_dh_pk = self.working_dh_pk;
-                    }
-                    if p0.persona_group_secret == [0u8; 32] {
-                        p0.persona_group_secret = fallback_group;
-                    }
-                    if p0.persona_slot_key == [0u8; 32] {
-                        p0.persona_slot_key = fallback_slot;
-                    }
-                }
-            }
-            return list;
-        }
-        vec![PersistedPersonaRecord {
-            index: 0,
-            is_anonymous: false,
-            cold_derived: true,
-            label: String::new(),
-            avatar_glyph: "🙂".to_string(),
-            root_published: true,
-            root_address: self.root_address.clone(),
-            root_id_bytes: self.root_id_bytes,
-            root_pk: self.root_pk,
-            deleg_bundle_edn: self.deleg_bundle_edn.clone(),
-            working_sk: self.working_sk,
-            working_pk: self.working_pk,
-            working_dh_sk: self.working_dh_sk,
-            working_dh_pk: self.working_dh_pk,
-            persona_dh_sk: self.persona_dh_sk,
-            persona_dh_pk: self.persona_dh_pk,
-            persona_group_secret: fallback_group,
-            persona_slot_key: fallback_slot,
-            cold_recovery_box: Vec::new(),
-            hop_depth: if self.hop_depth > 0 { self.hop_depth } else { 1 },
-            child_hash: self.child_hash,
-        }]
+        self.personas.clone()
     }
 
-    /// Ensures `next_persona_index`, `active_root_address`, and top-level legacy fields stay consistent.
+    /// Ensures `next_persona_index`, `active_root_address`, and top-level anchor fields stay consistent.
     pub fn sync_legacy_fields_from_active(&mut self) {
         if self.personas.is_empty() {
             return;

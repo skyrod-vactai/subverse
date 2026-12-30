@@ -420,10 +420,7 @@ pub(crate) fn build_kcats_chain_grant(
     let parent_entries = extract_assoc_entries(&parent_item)
         .ok_or_else(|| "Corrupt parent delegation bundle association".to_string())?;
     if !parent_entries.contains_key("wrap-proof") {
-        return Err(
-            "This device uses a legacy 1-hop key that cannot delegate to other devices yet. Open your Profile menu and tap Upgrade with your 12-word recovery phrase once (your address and data stay the same), then try linking again."
-                .to_string(),
-        );
+        return Err("Parent delegation bundle is missing [wrap-proof]".to_string());
     }
     let child_pub: Item = assoc::Association::derive_iter([
         (fit!("type"), fit!("elliptic-curve-key")),
@@ -991,16 +988,8 @@ impl NodeKeys {
             base_known_device_slots.push(drawer.device_slot_hex.clone());
         }
 
-        let persona_slot_key = if persona.persona_slot_key != [0u8; 32] {
-            persona.persona_slot_key
-        } else {
-            hkdf_derive_32(&drawer.vault_master_secret, b"subverse-legacy-p0-fallback-v1", b"slot")
-        };
-        let persona_group_secret = if persona.persona_group_secret != [0u8; 32] {
-            persona.persona_group_secret
-        } else {
-            hkdf_derive_32(&drawer.vault_master_secret, b"subverse-legacy-p0-fallback-v1", b"group")
-        };
+        let persona_slot_key = persona.persona_slot_key;
+        let persona_group_secret = persona.persona_group_secret;
 
         let persona_slot_hex = seed::derive_persona_device_slot_with_key(
             &persona_slot_key,
@@ -1408,7 +1397,10 @@ pub(crate) fn load_or_migrate_drawer_state(
 ) -> Option<(seed::PersistedDrawerStateV1, bool)> {
     if let Some(raw) = host.secure_get(DRAWER_STATE_KEY.to_string()) {
         if let Ok(mut drawer) = serde_json::from_slice::<seed::PersistedDrawerStateV1>(&raw) {
-            if !drawer.root_address.is_empty() && !drawer.deleg_bundle_edn.is_empty() {
+            if !drawer.personas.is_empty()
+                && !drawer.root_address.is_empty()
+                && !drawer.deleg_bundle_edn.is_empty()
+            {
                 if drawer.slot_token_key == [0u8; 32] {
                     drawer.slot_token_key = hkdf_derive_32(
                         &drawer.vault_master_secret,
@@ -1416,18 +1408,6 @@ pub(crate) fn load_or_migrate_drawer_state(
                         b"base",
                     );
                 }
-                return Some((drawer, false));
-            }
-        }
-    }
-    if let Some(legacy_vec) = host.secure_get("root_seed_v1".to_string()) {
-        if legacy_vec.len() == 32 {
-            let mut legacy_arr = Zeroizing::new([0u8; 32]);
-            legacy_arr.copy_from_slice(&legacy_vec);
-            if let Ok(drawer) = provision_drawer_from_master_seed(&*legacy_arr, None, true) {
-                let _ = save_drawer_state(host, &drawer);
-                // Permanently wipe legacy raw seed from device storage
-                let _ = host.secure_set("root_seed_v1".to_string(), Vec::new());
                 return Some((drawer, false));
             }
         }

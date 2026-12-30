@@ -347,6 +347,12 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
         "personas/trust-scope",
         handle_personas_trust_scope,
     );
+    let personas_upgrade_hop1 = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "personas/upgrade-hop1",
+        handle_personas_upgrade_hop1,
+    );
 
     let personas_assoc = assoc_from_pairs(vec![
         ("list", personas_list),
@@ -360,6 +366,7 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
         ("encryption-key", personas_enc_key),
         ("shared-secret", personas_shared_secret),
         ("trust-scope", personas_trust_scope.clone()),
+        ("upgrade-hop1", personas_upgrade_hop1),
     ]);
 
     // --- notify (swap-semantic policy & category default pipes) ---
@@ -1946,11 +1953,12 @@ async fn handle_personas_shared_secret(
     Ok(shared.to_vec().fit())
 }
 
-async fn handle_personas_trust_scope(node: Arc<SubverseNode>, _arg: Item) -> Result<Item, String> {
-    let keys = node.keys_snapshot();
-    let guard = node.inner.lock().unwrap();
+fn build_trust_scope_item_for_keys(
+    keys: &NodeKeys,
+    role_caps: &HashMap<String, StreamWriteCap>,
+) -> Item {
     let contacts_sids: Vec<Item> = keys
-        .all_contacts_stream_ids(&guard.role_caps)
+        .all_contacts_stream_ids(role_caps)
         .into_iter()
         .map(|s| s.fit())
         .collect();
@@ -1983,8 +1991,7 @@ async fn handle_personas_trust_scope(node: Arc<SubverseNode>, _arg: Item) -> Res
         if r == "contacts" {
             continue;
         }
-        let sid = guard
-            .role_caps
+        let sid = role_caps
             .get(r)
             .map(|c| c.stream_id.clone())
             .unwrap_or_else(|| keys.derive_role_cap(r).stream_id);
@@ -2004,7 +2011,88 @@ async fn handle_personas_trust_scope(node: Arc<SubverseNode>, _arg: Item) -> Res
         List::derive_iter(contacts_sids).fit(),
         List::derive_iter(own_streams).fit(),
     ];
-    Ok(List::derive_iter(scope_items).fit())
+    List::derive_iter(scope_items).fit()
+}
+
+async fn handle_personas_trust_scope(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let keys = node.keys_snapshot();
+    let guard = node.inner.lock().unwrap();
+    if item_as_str(&arg).as_deref() == Some("all") {
+        let empty_roles = HashMap::new();
+        let mut scopes: Vec<Item> = Vec::new();
+        for root in &guard.personas_order {
+            if let Some(pkeys) = guard.personas_keys.get(root) {
+                let proles = guard.persona_role_caps.get(root).unwrap_or(&empty_roles);
+                scopes.push(build_trust_scope_item_for_keys(pkeys, proles));
+            }
+        }
+        if scopes.is_empty() {
+            scopes.push(build_trust_scope_item_for_keys(&keys, &guard.role_caps));
+        }
+        return Ok(List::derive_iter(scopes).fit());
+    }
+    Ok(build_trust_scope_item_for_keys(&keys, &guard.role_caps))
+}
+
+async fn handle_personas_upgrade_hop1(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let (phrase, passphrase) = if let Some(s) = item_as_str(&arg) {
+        (s, String::new())
+    } else if let Some(entries) = extract_assoc_entries(&arg) {
+        let p = entries
+            .get("phrase")
+            .or_else(|| entries.get("mnemonic"))
+            .and_then(item_as_str)
+            .ok_or_else(|| {
+                "personas/upgrade-hop1 association requires [phrase \"...\"] (and optional [passphrase \"...\"])."
+                    .to_string()
+            })?;
+        let pp = entries
+            .get("passphrase")
+            .and_then(item_as_str)
+            .unwrap_or_default();
+        (p, pp)
+    } else if let Item::List(l) = arg {
+        if l.is_empty() || l.len() > 2 {
+            return Err(
+                "personas/upgrade-hop1 expects a 12-word phrase string, [phrase passphrase], or [[phrase \"...\"] [passphrase \"...\"]]."
+                    .to_string(),
+            );
+        }
+        let p = item_as_str(l.index(0))
+            .ok_or_else(|| "personas/upgrade-hop1 phrase must be a string.".to_string())?;
+        let pp = if l.len() == 2 {
+            item_as_str(l.index(1))
+                .ok_or_else(|| "personas/upgrade-hop1 passphrase must be a string.".to_string())?
+        } else {
+            String::new()
+        };
+        (p, pp)
+    } else {
+        return Err(
+            "personas/upgrade-hop1 expects a 12-word phrase string or [[phrase \"...\"] [passphrase \"...\"]]."
+                .to_string(),
+        );
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let out = node.upgrade_delegation_with_mnemonic(phrase, passphrase);
+        if !out.ok {
+            return Err(out
+                .error_message
+                .unwrap_or_else(|| "upgrade-hop1 failed".to_string()));
+        }
+        let info = node.device_delegation_info();
+        Ok(assoc::Association::derive_iter([
+            (fit!("type"), fit!("DelegationUpgraded")),
+            (fit!("ok"), true.fit()),
+            (fit!("address"), info.root_address.fit()),
+            (fit!("device_slot"), info.device_slot_hex.fit()),
+            (fit!("hop_depth"), Item::Int(info.hop_depth as i64)),
+        ])
+        .fit())
+    })
+    .await
+    .map_err(|e| format!("personas/upgrade-hop1 task error: {e}"))?
 }
 
 // ---------------------------------------------------------------------------

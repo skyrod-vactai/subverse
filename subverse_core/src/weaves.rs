@@ -56,7 +56,7 @@ pub(crate) fn ensure_workspace_weave(guard: &mut SessionInner) {
             preview: "Try: node, schemas graph-query, photos trusted graph-query, identity graph-query, peers".to_string(),
             source_count: 1,
             output_count: 0,
-            is_running: false,
+            is_running: true,
             is_paused: false,
             is_hidden: false,
             is_deletable: false,
@@ -316,7 +316,7 @@ pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCus
             "new-weave expects a spec association ([[title ...] [program [ ... ]]]).".to_string(),
         );
     };
-    let Some(title) = spec
+    let Some(raw_title) = spec
         .get("title")
         .or_else(|| spec.get("name"))
         .and_then(item_as_str)
@@ -329,8 +329,8 @@ pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCus
         .or_else(|| spec.get("id"))
         .and_then(item_as_str)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("weave_{}", slugify_weave_id(&title)));
-    let icon = spec
+        .unwrap_or_else(|| format!("weave_{}", slugify_weave_id(&raw_title)));
+    let raw_icon = spec
         .get("icon")
         .or_else(|| spec.get("avatar_glyph"))
         .and_then(item_as_str)
@@ -344,11 +344,23 @@ pub(crate) fn parse_custom_weave_spec_meta(spec_item: &Item) -> Result<ParsedCus
         .get("hidden?")
         .map(mapper::item_as_bool)
         .unwrap_or(false);
-    let battery_id = spec
+    let explicit_battery_id = spec
         .get("battery_id")
         .and_then(item_as_str)
         .filter(|s| !s.trim().is_empty());
-    let tpl_opt = battery_id.as_deref().and_then(find_battery_template);
+    let tpl_opt = explicit_battery_id
+        .as_deref()
+        .and_then(find_battery_template)
+        .or_else(|| {
+            if weave_id.starts_with("battery_") || weave_id == "weave_kcats_tutorial" {
+                find_battery_template(&weave_id)
+            } else {
+                None
+            }
+        });
+    let battery_id = explicit_battery_id.or_else(|| tpl_opt.map(|t| t.battery_id.clone()));
+    let title = tpl_opt.map(|t| t.title.clone()).unwrap_or(raw_title);
+    let icon = tpl_opt.map(|t| t.icon.clone()).unwrap_or(raw_icon);
     let has_local_input = spec
         .get("local-input?")
         .or_else(|| spec.get("local_input?"))
@@ -1945,16 +1957,33 @@ pub(crate) fn persisted_battery_program_is_stale(spec_item: &Item) -> bool {
     let Some(entries) = extract_assoc_entries(spec_item) else {
         return false;
     };
-    let Some(bid) = entries
+    let wid_opt = entries
+        .get("weave_id")
+        .or_else(|| entries.get("id"))
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty());
+    let explicit_bid = entries
         .get("battery_id")
         .and_then(item_as_str)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.trim().is_empty());
+    let Some(tpl) = explicit_bid
+        .as_deref()
+        .and_then(find_battery_template)
+        .or_else(|| {
+            wid_opt.as_deref().and_then(|wid| {
+                if wid.starts_with("battery_") || wid == "weave_kcats_tutorial" {
+                    find_battery_template(wid)
+                } else {
+                    None
+                }
+            })
+        })
     else {
         return false;
     };
-    let Some(tpl) = find_battery_template(&bid) else {
-        return false;
-    };
+    if explicit_bid.as_deref() != Some(tpl.battery_id.as_str()) {
+        return true;
+    }
     if entries
         .get("title")
         .or_else(|| entries.get("name"))
@@ -2540,14 +2569,12 @@ pub(crate) fn ensure_peer_weave_locked(
         .map(str::to_string)
         .unwrap_or_else(|| "E2EE P2P Peer".to_string());
     let my_out_cap = keys.derive_my_dm_out_cap(remote_root_addr, remote_dh_pk);
-    let legacy_peer_in_cap =
-        keys.derive_peer_in_cap_for_slot(remote_root_addr, remote_dh_pk, remote_author_pk, None);
     let my_own_reads: Vec<StreamReadCap> = keys
         .known_device_slots
         .iter()
         .map(|slot| keys.derive_my_dm_read_cap_for_slot(remote_root_addr, remote_dh_pk, slot))
         .collect();
-    let mut peer_in_caps: Vec<StreamReadCap> = vec![legacy_peer_in_cap];
+    let mut peer_in_caps: Vec<StreamReadCap> = Vec::new();
     let remote_slots = guard
         .persona_contacts
         .get(&keys.root_address)
