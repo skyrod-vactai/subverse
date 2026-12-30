@@ -5727,9 +5727,8 @@ impl SubverseNode {
             child_hash_b64: encode_b64(&keys.child_hash),
             hop_depth: keys.hop_depth,
             known_device_count: keys.known_device_slots.len().max(vault_len) as u32,
-            can_upgrade_to_direct: keys.provisioned
-                && (keys.hop_depth > 1 || !keys.supports_chain_delegation),
-            supports_chain_delegation: keys.supports_chain_delegation,
+            can_upgrade_to_direct: keys.provisioned && keys.hop_depth > 1,
+            supports_chain_delegation: true,
         }
     }
 
@@ -6410,27 +6409,14 @@ impl SubverseNode {
                 stack_depth: depth,
             };
         }
-        if anchor_keys.child_hash != [0u8; 32] {
-            let expected_matches = if anchor_keys.supports_chain_delegation {
-                derived_child_hash == anchor_keys.child_hash
-            } else {
-                let derived_inner_hash = serialize::parse(new_bundle_edn.clone())
-                    .ok()
-                    .and_then(|mut l| l.pop_front())
-                    .and_then(|it| extract_assoc_entries(&it))
-                    .and_then(|e| e.get("child-inner-hash").and_then(extract_bytes_32));
-                derived_child_hash == anchor_keys.child_hash
-                    || derived_inner_hash == Some(anchor_keys.child_hash)
+        if anchor_keys.child_hash != [0u8; 32] && derived_child_hash != anchor_keys.child_hash {
+            return EvalOutcome {
+                ok: false,
+                error_message: Some(
+                    "Upgraded child key hash mismatch for this device key.".to_string(),
+                ),
+                stack_depth: depth,
             };
-            if !expected_matches {
-                return EvalOutcome {
-                    ok: false,
-                    error_message: Some(
-                        "Upgraded child key hash mismatch for this device key.".to_string(),
-                    ),
-                    stack_depth: depth,
-                };
-            }
         }
 
         let peer_assoc = self.inner.lock().unwrap().peer_assoc.clone();

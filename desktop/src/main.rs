@@ -32,8 +32,8 @@ use iced::{
 use onboarding::{
     view_broker_intro_modal, view_intro_policy_picker, view_link_device_modal,
     view_onboarding_overlay, view_online_accept_modal, view_persona_profile_modal,
-    view_qr_intro_modal, view_upgrade_delegation_modal, BrokerIntroModalState, OnboardingAction,
-    OnboardingUiState, PendingOnlineAccept, ProfileModalMode, WelcomeChoice,
+    view_qr_intro_modal, BrokerIntroModalState, OnboardingAction, OnboardingUiState,
+    PendingOnlineAccept, ProfileModalMode, WelcomeChoice,
 };
 use platform::{
     default_device_name, resolve_desktop_data_dir, resolve_kcats_cache_dir, resolve_schemas_dir,
@@ -120,7 +120,6 @@ enum Message {
     NewPersonaGlyphChanged(String),
     CreateNamedPersonaSubmit,
     CreateAnonymousPersona,
-    StartFreshAnonChat(String),
     UnmaskWeaveAs(String),
     InputDraftChanged(String),
     SendToWeave,

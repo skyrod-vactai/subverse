@@ -114,6 +114,7 @@ pub(crate) const NOTIFY_REVOKED_WORDS: &[&str] = &[
     "stream-unfollow",
     "stream-unlock",
     "timer",
+    "upgrade-hop1",
     "weave",
 ];
 
@@ -171,6 +172,7 @@ pub(crate) const WEAVE_REVOKED_WORDS: &[&str] = &[
     "persona",
     "act-as",
     "set-profile",
+    "upgrade-hop1",
     "follow",
     "peers",
 ];
@@ -337,8 +339,10 @@ pub(crate) fn build_weave_summary(
     s.is_hidden = w.is_hidden;
     s.is_deletable = w.kind != WeaveKind::Workspace;
     s.battery_id = w.battery_id.clone();
-    s.is_running = if w.is_paused || w.kind == WeaveKind::Workspace {
+    s.is_running = if w.is_paused {
         false
+    } else if w.kind == WeaveKind::Workspace {
+        true
     } else if let Some(Item::Task(ref t)) = w.task_handle {
         t.status_str() == "running"
     } else {

@@ -68,7 +68,6 @@ public struct PersonaIdentitySheet: View {
     @State private var showIntroduceContacts = false
     @State private var acceptingPendingIntro: PendingIntroView?
     @State private var revokingDevice: VaultDeviceInfo?
-    @State private var showUpgradeDelegation = false
 
     public init(runtime: SubverseRuntime) {
         self.runtime = runtime
@@ -131,9 +130,6 @@ public struct PersonaIdentitySheet: View {
                 if let dev = revokingDevice {
                     DeviceMnemonicAuthSheet(runtime: runtime, mode: .revoke(dev))
                 }
-            }
-            .sheet(isPresented: $showUpgradeDelegation) {
-                DeviceMnemonicAuthSheet(runtime: runtime, mode: .upgradeHop1)
             }
         }
         .frame(minWidth: 380, minHeight: 460)
@@ -314,15 +310,7 @@ public struct PersonaIdentitySheet: View {
     private var devicesSection: some View {
         Section("Devices & Delegation") {
             if let info = runtime.delegationInfo {
-                LabeledContent("Delegation Hop Depth", value: "\(info.hopDepth)")
                 LabeledContent("Known Devices", value: "\(info.knownDeviceCount)")
-                if info.canUpgradeToDirect {
-                    Button {
-                        showUpgradeDelegation = true
-                    } label: {
-                        Label("Upgrade This Device to Hop-1 Direct…", systemImage: "arrow.up.shield")
-                    }
-                }
             }
             ForEach(runtime.knownDevices, id: \.childHashB64) { dev in
                 HStack {
@@ -343,7 +331,7 @@ public struct PersonaIdentitySheet: View {
                                     .foregroundStyle(.red)
                             }
                         }
-                        Text("Hop \(dev.hopDepth) · \(dev.deviceSlotHex)")
+                        Text(dev.deviceSlotHex)
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                     }
@@ -401,7 +389,6 @@ public struct PersonaProfileEditorSheet: View {
     @State private var avatarGlyph: String = "🙂"
     @State private var bio: String = ""
     @State private var fields: [ProfileFieldItem] = []
-    @State private var shippingAddress: String = ""
     @State private var avatarUpload: AvatarUpload?
     @State private var clearAvatar: Bool = false
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -465,11 +452,6 @@ public struct PersonaProfileEditorSheet: View {
                     }
                 }
 
-                Section("Private Shipping Address (Encrypted Vault Only)") {
-                    TextField("Shipping Address", text: $shippingAddress, axis: .vertical)
-                        .lineLimit(2...3)
-                }
-
                 if let errorMessage {
                     Section {
                         Text(errorMessage)
@@ -502,7 +484,6 @@ public struct PersonaProfileEditorSheet: View {
                     if !draft.displayName.isEmpty { displayName = draft.displayName }
                     if !draft.bio.isEmpty { bio = draft.bio }
                     if !draft.fields.isEmpty { fields = draft.fields }
-                    if !draft.privateShippingAddress.isEmpty { shippingAddress = draft.privateShippingAddress }
                 }
             }
             .onChange(of: selectedPhotoItem) { _, newItem in
@@ -527,7 +508,6 @@ public struct PersonaProfileEditorSheet: View {
             avatarGlyph = runtime.activePersona?.avatarGlyph ?? "🙂"
             bio = draft.bio
             fields = draft.fields
-            shippingAddress = draft.privateShippingAddress
         } else {
             fields = [
                 ProfileFieldItem(kind: .phone, label: "Phone", value: "", publishPublic: false),
@@ -543,7 +523,6 @@ public struct PersonaProfileEditorSheet: View {
         let cleanName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanGlyph = avatarGlyph.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanBio = bio.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanShip = shippingAddress.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let patch = PersonaProfilePatch(
             displayName: cleanName,
@@ -552,7 +531,7 @@ public struct PersonaProfileEditorSheet: View {
             checkedFields: fields,
             avatar: avatarUpload,
             clearAvatar: clearAvatar,
-            privateShippingAddress: cleanShip.isEmpty ? nil : cleanShip
+            privateShippingAddress: nil
         )
 
         Task {
@@ -577,11 +556,10 @@ public struct PersonaProfileEditorSheet: View {
 }
 
 /// Cold 12-word recovery phrase authorization sheet for revoking a lost/compromised paired device
-/// (rotating Vault epoch keys) or upgrading a multi-hop chained device directly to Hop-1.
+/// and rotating Vault epoch keys.
 public struct DeviceMnemonicAuthSheet: View {
     public enum Mode {
         case revoke(VaultDeviceInfo)
-        case upgradeHop1
     }
 
     @Bindable var runtime: SubverseRuntime
@@ -602,7 +580,6 @@ public struct DeviceMnemonicAuthSheet: View {
     private var titleText: String {
         switch mode {
         case .revoke(let dev): return "Revoke \(dev.deviceName)"
-        case .upgradeHop1: return "Upgrade to Hop-1"
         }
     }
 
@@ -613,10 +590,6 @@ public struct DeviceMnemonicAuthSheet: View {
                     switch mode {
                     case .revoke(let dev):
                         Text("Enter your 12-word recovery phrase to cryptographically revoke **\(dev.deviceName)** (`\(dev.deviceSlotHex)`) and rotate your Vault epoch keys. Your phrase is used once in memory and never stored on disk.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    case .upgradeHop1:
-                        Text("Enter your 12-word recovery phrase to upgrade this device's delegation certificate directly to Hop-1 under your root identity. Your phrase is used once in memory and never stored on disk.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -634,7 +607,8 @@ public struct DeviceMnemonicAuthSheet: View {
                     SecureField("Optional BIP-39 Passphrase", text: $passphrase)
                 }
 
-                if case .revoke = mode {
+                switch mode {
+                case .revoke:
                     Section("Optional Revocation Note") {
                         TextField("Reason (e.g. Lost phone)", text: $reason)
                     }
@@ -671,7 +645,6 @@ public struct DeviceMnemonicAuthSheet: View {
     private var actionButtonLabel: String {
         switch mode {
         case .revoke: return "Revoke"
-        case .upgradeHop1: return "Upgrade"
         }
     }
 
@@ -691,11 +664,6 @@ public struct DeviceMnemonicAuthSheet: View {
                     passphrase: cleanPass,
                     targetChildHashB64: dev.childHashB64,
                     reason: cleanReason.isEmpty ? nil : cleanReason
-                )
-            case .upgradeHop1:
-                err = await runtime.upgradeDeviceDelegation(
-                    phrase: cleanPhrase,
-                    passphrase: cleanPass
                 )
             }
             isSubmitting = false

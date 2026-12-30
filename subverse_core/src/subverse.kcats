@@ -159,7 +159,7 @@
                                               ↔️]
                                              ⏳ ▶️]]] 🎒 association]]]]
   [backup-status->health [[spec [[[BackupStatus status]] [BackupHealth]]]
-                          [doc "Pure weave-safe transform converting a BackupStatus association into a materialized BackupHealth card (with [replace ✅]) by comparing stream_heads against local BackupTarget nodes and live stream-info. Returns [type Skip] for legacy BackupStatus items missing manifest_stream_id (never 🔳, which signals generator EOF)."]
+                          [doc "Pure weave-safe transform converting a BackupStatus association into a materialized BackupHealth card (with [replace ✅] and canonical [replace_key]) by comparing stream_heads against local BackupTarget nodes and live stream-info."]
                           [definition [[[[manifest_stream_id] 🔍] [🔳] 🩹 ▶️ [string?] 🛡️ [🗑️ 📏 0 >] [🔳] ⚖️ ▶️] 🛡️ ▶️
                                        [🗑️
                                         [[manifest_stream_id] 🔍 "" or
@@ -183,7 +183,10 @@
                                         [first] 🛡️ [🎁 🔀 second assign] 🔗 🪜 ▶️
                                         [[synced_streams] 🔍 0 or] 🛡️ ▶️ over [[ahead_streams] 🔍 0 or] 🛡️ ▶️ •🗑️ + [total_streams] 🔀 assign
                                         [[total_bytes] 🔍 0 or] 🛡️ ▶️ [zero?] 🛡️ ▶️ [🗑️ 🗑️ 1.0] [over [[backed_up_bytes] 🔍 0 or] 🛡️ ▶️ •🗑️ 1.0 * 🔀 /] ↔️ [progress] 🔀 assign
-                                        [[provider_root] 🔍 "" or] 🛡️ ▶️ over [[manifest_stream_id] 🔍 "" or] 🛡️ ▶️ •🗑️ "backup_health_" 🛟 🔗 "_" 🔗 🔀 🔗 [id] 🔀 assign
+                                        [[provider_root] 🔍 "" or] 🛡️ ▶️ over [[manifest_stream_id] 🔍 "" or] 🛡️ ▶️ •🗑️ "backup_health_" 🛟 🔗 "_" 🔗 🔀 🔗
+                                        [id] 🔀 assign
+                                        [[id] 🔍] 🛡️ ▶️ [replace_key] 🔀 assign
+                                        [[updated_at_ms] 🔍] 🛡️ ▶️ [integer?] 🛡️ [🗑️ [sent_at] 🔀 assign] [🗑️] ⚖️ ▶️
                                         [type] [BackupHealth] first assign
                                         [replace] ✅ assign
                                         [stream_heads] unassign]

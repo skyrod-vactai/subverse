@@ -374,12 +374,6 @@ impl SubverseDesktop {
                     .style(subtle_button(dark, false, 6.0))
                     .on_press(Message::OpenBrokerIntroModal(Some(prov.address.clone()))),
             );
-            header_actions = header_actions.push(
-                button(text("🕶️ Fresh Anon Chat").size(11))
-                    .padding([4, 9])
-                    .style(subtle_button(dark, false, 6.0))
-                    .on_press(Message::StartFreshAnonChat(wid.to_string())),
-            );
         }
         if !io_badge.is_empty() {
             header_actions = header_actions.push(

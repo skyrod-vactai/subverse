@@ -19,13 +19,12 @@ public struct IntroPolicyPicker: View {
     }
 }
 
-/// In-person QR Introduction sheet: choose persona → show QR or scan/paste peer QR → confirm SAS emoji → open DM!
+/// In-person QR Introduction sheet: introduce active persona via QR or scan/paste peer QR → confirm SAS emoji → open DM!
 public struct QrIntroSheet: View {
     @Bindable var runtime: SubverseRuntime
     @Environment(\.dismiss) private var dismiss
 
     @State private var modeTab: Int = 0 // 0 = Show My QR, 1 = Scan / Paste Peer QR
-    @State private var selectedIdentityKind: Int = 0 // 0 = active, 1 = fresh anon
     @State private var pastedPayload: String = ""
     @State private var localName: String = ""
     @State private var introPolicy: IntroPolicy = .ask
@@ -117,26 +116,22 @@ public struct QrIntroSheet: View {
     }
 
     private var startView: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Choose which persona to share for this introduction:")
+        let personaName = runtime.activePersona?.displayName ?? runtime.publicIdentity?.displayName ?? "Current Persona"
+        let isAnon = runtime.activePersona?.isAnonymous == true
+        let activeSummary = isAnon ? "\(personaName) · Anonymous" : personaName
+
+        return VStack(alignment: .leading, spacing: 16) {
+            Text("Introduces your active persona (\(activeSummary)). To introduce anonymously, create or switch to an anonymous persona first, then tap Introduce.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
-            Picker("Identity", selection: $selectedIdentityKind) {
-                Text(runtime.activePersona?.displayName ?? "Current Persona").tag(0)
-                Text("Fresh Anonymous").tag(1)
-            }
-            .pickerStyle(.segmented)
-
             Button {
                 errorMsg = nil
-                let choice: IntroIdentityChoice
-                if selectedIdentityKind == 1 {
-                    choice = .freshAnonymous
-                } else if let addr = runtime.activePersona?.rootAddress, !addr.isEmpty {
+                let choice: IntroIdentityChoice?
+                if let addr = runtime.activePersona?.rootAddress ?? runtime.publicIdentity?.address, !addr.isEmpty {
                     choice = .existing(rootAddress: addr)
                 } else {
-                    choice = .freshAnonymous
+                    choice = nil
                 }
                 Task { await runtime.startQrIntro(choice: choice) }
             } label: {
@@ -363,12 +358,12 @@ public struct LinkNewDeviceSheet: View {
                             .buttonStyle(.borderedProminent)
                             .disabled(runtime.isBusy)
                         }
-                    case .completed(_, let hopDepth):
+                    case .completed:
                         VStack(spacing: 12) {
                             Image(systemName: "checkmark.seal.fill")
                                 .font(.system(size: 48))
                                 .foregroundStyle(.green)
-                            Text("Device Paired (Hop \(hopDepth))")
+                            Text("Device Paired")
                                 .font(.title3.bold())
                             Text("Your encrypted vault, contacts, and personas will sync automatically.")
                                 .font(.footnote)

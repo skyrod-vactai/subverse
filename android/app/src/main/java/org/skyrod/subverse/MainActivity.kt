@@ -179,7 +179,6 @@ import org.skyrod.subverse.ui.TypeIconBadge
 import org.skyrod.subverse.ui.UiRenderCallbacks
 import org.skyrod.subverse.ui.UiTreeView
 import org.skyrod.subverse.ui.VisualHashBadge
-import org.skyrod.subverse.ui.UpgradeDelegationDialog
 import org.skyrod.subverse.ui.WorkspaceHelpButton
 import org.skyrod.subverse.ui.WorkspaceHelpDialog
 import org.skyrod.subverse.ui.isEmptyListPill
@@ -366,7 +365,6 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var showHistorySheet by remember { mutableStateOf(false) }
     var showQrIntroSheet by remember { mutableStateOf(false) }
     var showLinkDeviceSheet by remember { mutableStateOf(false) }
-    var showUpgradeDelegationDialog by remember { mutableStateOf(false) }
     var pendingOnlineInvite by remember { mutableStateOf<UiKind.IntroInvite?>(null) }
     var showDocComposer by remember { mutableStateOf(false) }
     var docReaderState by remember { mutableStateOf<DocReaderUiState?>(null) }
@@ -552,7 +550,6 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var identityResolutionModal by remember { mutableStateOf<IdentityResolutionView?>(null) }
     var pendingIntros by remember { mutableStateOf<List<PendingIntroView>>(emptyList()) }
     var trustedContacts by remember { mutableStateOf<List<ContactProvenance>>(emptyList()) }
-    var shippingAddress by remember { mutableStateOf("") }
     var peerMesh by remember {
         mutableStateOf(
             PeerMeshStatus(
@@ -809,7 +806,6 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 val personaList = node.personas()
                 val curPersona = node.activePersona()
                 val pubId = node.publicIdentity()
-                val addr = node.shippingAddress()
                 val allWeavePersonas = if (personaList.size > 1) {
                     buildMap {
                         for (w in weaveList) {
@@ -827,7 +823,6 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     personas = personaList,
                     activePersona = curPersona,
                     publicIdentity = pubId,
-                    shippingAddress = addr,
                     weavePersonaStatuses = allWeavePersonas
                 )
             } else {
@@ -845,7 +840,6 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         snap.personas?.let { personas = it }
         snap.activePersona?.let { activePersona = it }
         snap.publicIdentity?.let { publicIdentity = it }
-        snap.shippingAddress?.let { shippingAddress = it }
         snap.weavePersonaStatuses?.let { weavePersonaStatuses = it }
     }
 
@@ -1515,7 +1509,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         }
                                     }
                                     Text(
-                                        text = if (currentSummary != null && !currentSummary.isRunning) {
+                                        text = if (currentSummary != null && !isWorkspace && !currentSummary.isRunning) {
                                             "⏸ $displayTitle"
                                         } else {
                                             displayTitle
@@ -1766,29 +1760,6 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                                     ) {
                                                         Text("🛡️ Backup Offer", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                                     }
-                                                }
-                                            }
-                                            if (cidNonNull.startsWith("peer:")) {
-                                                OutlinedButton(
-                                                    onClick = {
-                                                        showContactInfo = false
-                                                        scope.launch(Dispatchers.IO) {
-                                                            val res = node.startFreshAnonChatWeave(cidNonNull)
-                                                            withContext(Dispatchers.Main) {
-                                                                if (res.ok && res.weaveId != null) {
-                                                                    errorBanner = null
-                                                                    statusBanner = "Started fresh anonymous chat"
-                                                                    activeWeaveId = res.weaveId
-                                                                } else {
-                                                                    errorBanner = res.errorMessage ?: "Failed to start anonymous chat"
-                                                                }
-                                                                refreshTick++
-                                                            }
-                                                        }
-                                                    },
-                                                    modifier = Modifier.fillMaxWidth()
-                                                ) {
-                                                    Text("🕶️ Start Fresh Anonymous Chat with ${prov.localName}")
                                                 }
                                             }
                                         }
@@ -3123,7 +3094,6 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         val curRoot = curPersona?.rootAddress?.takeIf { it.isNotBlank() } ?: publicIdentity.address
         val curDisplayName = curPersona?.displayName?.takeIf { it.isNotBlank() } ?: publicIdentity.displayName
         val currentAnon = weaves.find { it.weaveId == cid }?.isAnonymous == true
-        var editedAddr by remember(shippingAddress) { mutableStateOf(shippingAddress) }
         val avatarBmp = if (!curIsAnon) rememberDecodedBitmap(publicIdentity.avatarBytes) else null
         val personaSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -3328,28 +3298,11 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     }
                 }
 
-                if (delegationInfo.canUpgradeToDirect) {
-                    OutlinedButton(
-                        onClick = {
-                            showPersonaSheet = false
-                            showUpgradeDelegationDialog = true
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        val upgradeLabel = if (!delegationInfo.supportsChainDelegation) {
-                            "🔑 Legacy 1-Hop Key · Upgrade for Multi-Device"
-                        } else {
-                            "🔗 ${delegationInfo.hopDepth}-hop Chained · Upgrade to 1-Hop Direct"
-                        }
-                        Text(upgradeLabel)
-                    }
-                } else {
-                    Text(
-                        text = "🛡️ ${delegationInfo.hopDepth.toInt().coerceAtLeast(1)}-hop Direct · ${delegationInfo.knownDeviceCount} Device(s)",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
+                Text(
+                    text = "🛡️ ${delegationInfo.knownDeviceCount.toInt().coerceAtLeast(1)} Device(s)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
                 Button(
                     onClick = {
                         showPersonaSheet = false
@@ -3368,22 +3321,6 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("🤝 Introduce as $curDisplayName (QR)")
-                }
-                OutlinedButton(
-                    onClick = {
-                        showPersonaSheet = false
-                        scope.launch(Dispatchers.IO) {
-                            val st = node.startQrIntroWithChoice(IntroIdentityChoice.FreshAnonymous)
-                            withContext(Dispatchers.Main) {
-                                qrIntroStatus = st
-                                showQrIntroSheet = true
-                                refreshTick++
-                            }
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("🕶️ Introduce as Fresh Anonymous (QR)")
                 }
                 OutlinedButton(
                     onClick = {
@@ -3415,38 +3352,9 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 ) {
                     Text("🔗 Link New Device")
                 }
-                OutlinedButton(
-                    onClick = {
-                        showPersonaSheet = false
-                        val backupInstalled = starterWeaves.any { it.batteryId == "backup_health" && it.installed }
-                        if (backupInstalled) {
-                            showContactInfo = false
-                            errorBanner = null
-                            activeWeaveId = "battery_backup_health"
-                        } else {
-                            scope.launch(Dispatchers.IO) {
-                                val out = node.enableBatteryWeave("backup_health")
-                                withContext(Dispatchers.Main) {
-                                    if (out.ok) {
-                                        showContactInfo = false
-                                        errorBanner = null
-                                        statusBanner = "Opened Backup Health"
-                                        activeWeaveId = "battery_backup_health"
-                                    } else {
-                                        errorBanner = out.errorMessage ?: "Failed to open Backup Health"
-                                    }
-                                    refreshTick++
-                                }
-                            }
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("🛡️ Backup Health")
-                }
 
-                HorizontalDivider()
                 if (cid != null) {
+                    HorizontalDivider()
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         FilterChip(
                             selected = currentAnon,
@@ -3469,24 +3377,6 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             label = { Text("${publicIdentity.displayName} (Public)") }
                         )
                     }
-                }
-                OutlinedTextField(
-                    value = editedAddr,
-                    onValueChange = { editedAddr = it },
-                    label = { Text("Private Vault Shipping Address") },
-                    modifier = Modifier.fillMaxWidth()
-                )
-                TextButton(
-                    onClick = {
-                        scope.launch(Dispatchers.IO) {
-                            node.setShippingAddress(editedAddr)
-                            withContext(Dispatchers.Main) { refreshTick++ }
-                        }
-                        showPersonaSheet = false
-                    },
-                    modifier = Modifier.align(Alignment.End)
-                ) {
-                    Text("Save")
                 }
             }
         }
@@ -3557,18 +3447,6 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                     node.cancelDevicePairing()
                     withContext(Dispatchers.Main) { refreshTick++ }
                 }
-            }
-        )
-    }
-
-    if (showUpgradeDelegationDialog) {
-        UpgradeDelegationDialog(
-            node = node,
-            info = delegationInfo,
-            onDismiss = { showUpgradeDelegationDialog = false },
-            onUpgraded = {
-                showUpgradeDelegationDialog = false
-                refreshTick++
             }
         )
     }
@@ -4008,7 +3886,6 @@ private data class WeaveDirectorySnapshot(
     val personas: List<PersonaInfo>? = null,
     val activePersona: PersonaInfo? = null,
     val publicIdentity: PublicIdentity? = null,
-    val shippingAddress: String? = null,
     val weavePersonaStatuses: Map<String, WeavePersonaStatus>? = null
 )
 
@@ -4296,7 +4173,7 @@ private fun WeavesScreen(
                                         }
                                     }
                                 }
-                                if (!w.isRunning) {
+                                if (w.weaveId != "workspace" && !w.isRunning) {
                                     Text(
                                         text = "⏸",
                                         style = MaterialTheme.typography.labelSmall
@@ -4397,7 +4274,7 @@ private fun WeavesScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                if (!hw.isRunning) {
+                                if (hw.weaveId != "workspace" && !hw.isRunning) {
                                     Text("⏸", style = MaterialTheme.typography.labelSmall)
                                 }
                             }

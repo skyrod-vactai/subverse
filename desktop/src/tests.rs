@@ -646,12 +646,6 @@
             let _ = app.view();
             let _ = app.update(Message::Onboarding(OnboardingAction::CloseLinkDeviceModal));
             assert!(!app.onboarding.pair_modal_open);
-
-            let _ = app.update(Message::Onboarding(OnboardingAction::OpenUpgradeModal));
-            assert!(app.onboarding.upgrade_modal_open);
-            let _ = app.view();
-            let _ = app.update(Message::Onboarding(OnboardingAction::CloseUpgradeModal));
-            assert!(!app.onboarding.upgrade_modal_open);
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -2337,13 +2331,12 @@
                 "Global Stack must still remain intact after weave auto-switch"
             );
 
-            // 5. Lazy anonymous persona minting & QR Introduce modal picker
+            // 5. Lazy anonymous persona minting & 2-step QR Introduce modal
             let _ = app.update(Message::CreateAnonymousPersona);
             assert!(app.active_persona.is_anonymous);
             assert!(!app.active_persona.root_published);
             let _ = app.update(Message::OpenIntroduceModal);
             assert!(app.onboarding.qr_modal_open);
-            let _ = app.update(Message::Onboarding(OnboardingAction::QrSelectFreshAnon));
             let _ = app.view();
             let _ = app.update(Message::Onboarding(OnboardingAction::CloseQrModal));
             assert!(!app.onboarding.qr_modal_open);

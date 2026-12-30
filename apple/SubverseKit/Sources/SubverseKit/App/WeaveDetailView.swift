@@ -46,7 +46,7 @@ public struct WeaveDetailView: View {
         self.weave = weave
     }
 
-    private var isWorkspace: Bool { weave.category == .workspace }
+    private var isWorkspace: Bool { weave.category == .workspace || weave.weaveId == "workspace" }
     private var scope: WeaveScopeView? { runtime.activeWeaveScope }
     private var items: [WeaveItem] { scope?.items ?? runtime.activeWeaveItems }
     private var shouldShowStackDock: Bool {
@@ -60,7 +60,7 @@ public struct WeaveDetailView: View {
                 Divider()
             }
 
-            if weave.isPaused {
+            if !isWorkspace && weave.isPaused {
                 pausedBanner
             }
 

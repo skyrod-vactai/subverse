@@ -101,6 +101,7 @@ public struct WeavesSidebarView: View {
 
     @ViewBuilder
     private func weaveRow(_ weave: WeaveSummary) -> some View {
+        let isWorkspace = weave.category == .workspace || weave.weaveId == "workspace"
         Button {
             onSelectWeave(weave.weaveId)
         } label: {
@@ -128,7 +129,7 @@ public struct WeavesSidebarView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
-                        if weave.isPaused {
+                        if !isWorkspace && weave.isPaused {
                             Text("Paused")
                                 .font(.caption2)
                                 .foregroundStyle(.orange)
@@ -138,7 +139,7 @@ public struct WeavesSidebarView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
-                        if weave.isMuted {
+                        if !isWorkspace && weave.isMuted {
                             Image(systemName: "bell.slash")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -165,7 +166,7 @@ public struct WeavesSidebarView: View {
         .tag(weave.weaveId)
         .dropDestination(for: String.self) { payloads, _ in
             guard weave.hasLocalInput,
-                  weave.category != .workspace,
+                  !isWorkspace,
                   let first = payloads.first,
                   let slotIdx = KcatsDraftScanner.parseDraggedStackSlot(first)
             else { return false }
@@ -180,7 +181,7 @@ public struct WeavesSidebarView: View {
                     Label("Delete", systemImage: "trash")
                 }
             }
-            if weave.category != .workspace {
+            if !isWorkspace {
                 Button {
                     Task { await runtime.setWeaveHidden(weave.weaveId, hidden: !weave.isHidden) }
                 } label: {
@@ -190,7 +191,7 @@ public struct WeavesSidebarView: View {
             }
         }
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
-            if weave.category != .workspace {
+            if !isWorkspace {
                 Button {
                     Task { await runtime.setWeavePaused(weave.weaveId, paused: !weave.isPaused) }
                 } label: {
@@ -200,7 +201,7 @@ public struct WeavesSidebarView: View {
             }
         }
         .contextMenu {
-            if weave.category != .workspace {
+            if !isWorkspace {
                 Button {
                     Task { await runtime.setWeavePaused(weave.weaveId, paused: !weave.isPaused) }
                 } label: {

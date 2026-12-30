@@ -5399,111 +5399,6 @@ END:VCARD\r\n";
     }
 
     #[test]
-    fn legacy_delegate_auth_upgrade_then_pair_2hop() {
-        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
-            .unwrap()
-            .data_dir()
-            .join("cache");
-        let schemas_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../graph_node/schemas");
-        let unique_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let db_phone = std::env::temp_dir().join(format!("subverse_leg_{unique_ns}.db"));
-        let ks_phone = Arc::new(Mutex::new(HashMap::new()));
-
-        let (phone, phrase) = provision_via_onboarding(
-            &cache_dir,
-            &schemas_dir,
-            &db_phone,
-            Arc::clone(&ks_phone),
-            "Legacy Phone",
-            "Alice Legacy",
-            "Bio",
-        );
-        let original_root = phone.public_identity().address;
-        let orig_keys = phone.keys_snapshot();
-        assert!(orig_keys.supports_chain_delegation);
-        drop(phone);
-
-        // Synthesize a legacy `delegate-auth` bundle for the exact same root + working keypairs
-        let (words, _) = seed::validate_and_decode_mnemonic_12(&phrase).unwrap();
-        let bip39_seed = seed::mnemonic_to_bip39_seed(&words, "");
-        let master_seed = seed::master_seed_from_bip39(&*bip39_seed);
-        let hierarchy = seed::derive_master_hierarchy(&*master_seed);
-        let (root_sk, root_pk) = signing_keypair_from_seed(&*hierarchy.root_sk_seed);
-        let root_kp: Item = assoc::Association::derive_iter([
-            (fit!("type"), fit!("elliptic-curve-key")),
-            (fit!("public"), root_pk.to_vec().fit()),
-            (fit!("secret"), root_sk.to_vec().fit()),
-        ])
-        .fit();
-        let child_kp: Item = assoc::Association::derive_iter([
-            (fit!("type"), fit!("elliptic-curve-key")),
-            (fit!("public"), orig_keys.author_pk.to_vec().fit()),
-            (fit!("secret"), orig_keys.author_sk.to_vec().fit()),
-        ])
-        .fit();
-        let mut lenv = Environment::default();
-        lenv.stack.push_front(root_kp);
-        lenv.stack.push_front(child_kp);
-        serialize::parse_input(&mut lenv, "delegate-auth".to_string()).unwrap();
-        let mut ldone = block_on_tokio(axiom::eval(lenv));
-        let leg_bundle = ldone.stack.pop_front().unwrap();
-        let leg_entries = extract_assoc_entries(&leg_bundle).unwrap();
-        let leg_child_hash = extract_bytes_32(leg_entries.get("child-hash").unwrap()).unwrap();
-        assert!(!leg_entries.contains_key("wrap-proof"));
-
-        let host = Arc::new(SharedKeystoreHost {
-            store: Arc::clone(&ks_phone),
-        });
-        let host_dyn: Arc<dyn PlatformHost> = host.clone();
-        let (mut dr, _) = load_or_migrate_drawer_state(&host_dyn).unwrap();
-        dr.deleg_bundle_edn = leg_bundle.emit();
-        dr.child_hash = leg_child_hash;
-        dr.hop_depth = 1;
-        save_drawer_state(&host_dyn, &dr).unwrap();
-
-        let legacy_phone = SubverseNode::new_unprovisioned(
-            cache_dir.to_string_lossy().to_string(),
-            schemas_dir.to_string_lossy().to_string(),
-            db_phone.to_string_lossy().to_string(),
-            "Legacy Phone".to_string(),
-            host,
-        );
-        let info_before = legacy_phone.device_delegation_info();
-        assert_eq!(info_before.root_address, original_root);
-        assert_eq!(info_before.hop_depth, 1);
-        assert!(!info_before.supports_chain_delegation);
-        assert!(info_before.can_upgrade_to_direct);
-
-        let (laptop_sk, laptop_pk) = signing_keypair_from_seed(&[0x42u8; 32]);
-        let pre_upg = build_kcats_chain_grant(&legacy_phone.keys_snapshot().deleg_bundle_edn, &laptop_pk);
-        assert!(
-            matches!(pre_upg, Err(ref m) if m.contains("legacy 1-hop key")),
-            "Legacy delegate-auth must fail with actionable message, got: {pre_upg:?}"
-        );
-
-        let upg = legacy_phone.upgrade_delegation_with_mnemonic(phrase, String::new());
-        assert!(upg.ok, "Legacy upgrade failed: {:?}", upg.error_message);
-        let info_after = legacy_phone.device_delegation_info();
-        assert_eq!(info_after.root_address, original_root);
-        assert_eq!(info_after.hop_depth, 1);
-        assert!(info_after.supports_chain_delegation);
-        assert!(!info_after.can_upgrade_to_direct);
-
-        let (grant_edn, _ch, grant_hop) =
-            build_kcats_chain_grant(&legacy_phone.keys_snapshot().deleg_bundle_edn, &laptop_pk)
-                .expect("Upgraded device must issue 2-hop grant");
-        assert_eq!(grant_hop, 2);
-        let (_, _, _, laptop_root_id, _, completed_hop) =
-            complete_kcats_chain_grant(&grant_edn, &laptop_pk, &laptop_sk)
-                .expect("Laptop must complete 2-hop grant");
-        assert_eq!(completed_hop, 2);
-        assert_eq!(laptop_root_id, legacy_phone.keys_snapshot().root_id_bytes);
-    }
-
-    #[test]
     fn isolated_device_keys_vault_epoch_rotation_and_zero_dht_kv_seed_recovery() {
         let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
             .unwrap()
@@ -9614,36 +9509,43 @@ END:VCARD\r\n";
         );
         assert!(mk_stream.ok, "mk_stream failed: {:?}", mk_stream.error_message);
 
-        // Emit two successive BackupStatus messages for the same device + one for a sibling device
-        let write_status = |node_id: &str, manifest: &str, dev: &str, stored: i64, ts_ms: i64| {
-            let code = format!(
-                r#"👥 [[id "{node_id}"]
-                       [type Message]
-                       [content [[type BackupStatus]
-                                 [id "backup_status_{manifest}"]
-                                 [provider_root "prov_bob"]
-                                 [manifest_stream_id "{manifest}"]
-                                 [device_name "{dev}"]
-                                 [pinned_streams 3]
-                                 [stored_bytes {stored}]
-                                 [quota_bytes 1000000]
-                                 [evicted_streams 0]
-                                 [stream_heads []]
-                                 [updated_at_ms {ts_ms}]]]]
-                   association 📮 🗑️"#
-            );
-            let res = alice.eval_kcats("workspace".to_string(), code);
-            assert!(res.ok, "write_status {node_id} failed: {:?}", res.error_message);
-        };
+        // Emit BackupStatus messages both without and with `replace_key` (as emitted by
+        // `reconcile_backup_acceptance_async`) to ensure they coalesce into a single card per device.
+        let write_status =
+            |node_id: &str, manifest: &str, dev: &str, stored: i64, ts_ms: i64, with_rk: bool| {
+                let rk_field = if with_rk {
+                    format!(r#"[replace_key "backup_status_{manifest}"]"#)
+                } else {
+                    String::new()
+                };
+                let code = format!(
+                    r#"👥 [[id "{node_id}"]
+                           [type Message]
+                           [content [[type BackupStatus]
+                                     [id "backup_status_{manifest}"]
+                                     {rk_field}
+                                     [provider_root "prov_bob"]
+                                     [manifest_stream_id "{manifest}"]
+                                     [device_name "{dev}"]
+                                     [pinned_streams 3]
+                                     [stored_bytes {stored}]
+                                     [quota_bytes 1000000]
+                                     [evicted_streams 0]
+                                     [stream_heads []]
+                                     [updated_at_ms {ts_ms}]]]]
+                       association 📮 🗑️"#
+                );
+                let res = alice.eval_kcats("workspace".to_string(), code);
+                assert!(res.ok, "write_status {node_id} failed: {:?}", res.error_message);
+            };
 
-        // First write a legacy pre-manifest BackupStatus (missing `manifest_stream_id`):
-        // must be skipped cleanly without terminating the `each` generator!
-        let legacy_res = alice.eval_kcats(
+        // Malformed BackupStatus missing `manifest_stream_id` is skipped cleanly without EOF.
+        let malformed_res = alice.eval_kcats(
             "workspace".to_string(),
-            r#"👥 [[id "m_st_legacy"]
+            r#"👥 [[id "m_st_malformed"]
                    [type Message]
                    [content [[type BackupStatus]
-                             [id "backup_status_legacy"]
+                             [id "backup_status_missing"]
                              [provider_root "prov_bob"]
                              [pinned_streams 5]
                              [stored_bytes 512]
@@ -9654,11 +9556,11 @@ END:VCARD\r\n";
                association 📮 🗑️"#
                 .to_string(),
         );
-        assert!(legacy_res.ok, "legacy status write failed: {:?}", legacy_res.error_message);
+        assert!(malformed_res.ok, "malformed status write failed: {:?}", malformed_res.error_message);
 
-        write_status("m_st_1", "man_desktop", "AliceDesktop", 1024, 1000);
-        write_status("m_st_2", "man_desktop", "AliceDesktop", 4096, 2000);
-        write_status("m_st_3", "man_phone", "AlicePhone", 2048, 2500);
+        write_status("m_st_1", "man_desktop", "AliceDesktop", 1024, 1000, false);
+        write_status("m_st_2", "man_desktop", "AliceDesktop", 4096, 2000, true);
+        write_status("m_st_3", "man_phone", "AlicePhone", 2048, 2500, true);
 
         let mut ok = false;
         for _ in 0..80 {
@@ -14675,4 +14577,161 @@ END:VCARD\r\n";
         }
 
         let _ = std::fs::remove_file(&db_user);
+    }
+
+    #[test]
+    fn repl_upgrade_hop1_and_trusted_peers_across_paired_devices() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let db_desktop = std::env::temp_dir().join(format!("subverse_tp_desk_{unique_ns}.db"));
+        let db_phone = std::env::temp_dir().join(format!("subverse_tp_phone_{unique_ns}.db"));
+        let db_bob = std::env::temp_dir().join(format!("subverse_tp_bob_{unique_ns}.db"));
+
+        let (desktop, phrase) = provision_via_onboarding(
+            &cache_dir,
+            &schemas_dir,
+            &db_desktop,
+            Arc::new(Mutex::new(HashMap::new())),
+            "Alice Desktop",
+            "Alice",
+            "Bio",
+        );
+        let (bob, _bob_phrase) = provision_via_onboarding(
+            &cache_dir,
+            &schemas_dir,
+            &db_bob,
+            Arc::new(Mutex::new(HashMap::new())),
+            "Bob Phone",
+            "Bob",
+            "Distributed builder",
+        );
+        let phone = SubverseNode::new_unprovisioned(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_phone.to_string_lossy().to_string(),
+            "Alice Android".to_string(),
+            Arc::new(SharedKeystoreHost {
+                store: Arc::new(Mutex::new(HashMap::new())),
+            }),
+        );
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_hop1_tp_hub_{unique_ns}.db"));
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+
+        assert!(desktop.connect_relay(hub_addr.clone()).ok);
+        assert!(bob.connect_relay(hub_addr.clone()).ok);
+        assert!(phone.connect_relay(hub_addr).ok);
+
+        // Verify Personal Workspace reports is_running = true when ensure_workspace_weave runs.
+        {
+            let mut g = phone.inner.lock().unwrap();
+            ensure_workspace_weave(&mut g);
+        }
+        let ws_summary = phone
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id == "workspace")
+            .expect("workspace weave");
+        assert!(ws_summary.is_running, "Personal Workspace must report is_running = true");
+
+        // Pair Alice's Desktop with Bob via QR BEFORE pairing Alice's Android phone!
+        introduce_via_qr(&desktop, &bob, "Bob", "Alice", true);
+        let bob_root = bob.public_identity().address;
+
+        // Pair Alice's Android phone as a 2-hop chained device.
+        let PairDeviceStage::WaitingForExistingDevice { qr_payload, .. } =
+            phone.start_pair_new_device()
+        else {
+            panic!("expected WaitingForExistingDevice");
+        };
+        assert!(desktop.submit_scanned_pair_qr(qr_payload).ok);
+        let mut p_sid = None;
+        for _ in 0..80 {
+            if let PairDeviceStage::Confirming {
+                session_id,
+                is_authorizer: true,
+                ..
+            } = desktop.device_pair_status()
+            {
+                p_sid = Some(session_id);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(desktop.confirm_device_pairing(p_sid.expect("desktop Confirming")).ok);
+
+        let mut phone_paired = false;
+        for _ in 0..100 {
+            if matches!(phone.device_pair_status(), PairDeviceStage::Completed { hop_depth: 2, .. }) {
+                phone_paired = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(phone_paired, "Phone must complete 2-hop pairing");
+        assert_eq!(phone.device_delegation_info().hop_depth, 2);
+
+        // Enable `people` ("Trusted Peers") on the 2-hop paired Android phone:
+        // Bob (introduced on Desktop!) MUST show up on the phone!
+        assert!(phone.enable_battery_weave("people".to_string()).ok);
+        let mut phone_saw_bob = false;
+        for _ in 0..100 {
+            let items = phone.weave_items("battery_people".to_string());
+            if items
+                .iter()
+                .any(|it| it.id != WEAVE_INTRO_NOTE_ID && format!("{:?}", it.content).contains(&bob_root))
+            {
+                phone_saw_bob = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert!(
+            phone_saw_bob,
+            "Trusted Peers weave on paired phone must display Bob synced from Desktop's contacts stream; got {:?}",
+            phone.weave_items("battery_people".to_string())
+        );
+
+        // Upgrade Phone from 2-hop chained -> 1-hop direct via the `upgrade-hop1` kcats REPL word!
+        let upg_repl = phone.eval_kcats(
+            "workspace".to_string(),
+            format!(r#""{phrase}" upgrade-hop1"#),
+        );
+        assert!(
+            upg_repl.ok,
+            "REPL upgrade-hop1 failed: {:?}",
+            upg_repl.error_message
+        );
+        let info_after = phone.device_delegation_info();
+        assert_eq!(info_after.hop_depth, 1);
+        assert!(!info_after.can_upgrade_to_direct);
+
+        let _ = block_on_tokio(kcats_p2p::peer_stop(hub_peer).into_future());
+        let _ = std::fs::remove_file(&hub_db);
+        let _ = std::fs::remove_file(&db_desktop);
+        let _ = std::fs::remove_file(&db_phone);
+        let _ = std::fs::remove_file(&db_bob);
     }

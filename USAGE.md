@@ -585,6 +585,7 @@ Subverse supports multiple independent cryptographic identities ("personas" / "w
 | `link-identity` | `[spec -- assoc]` | Signs a `same_actor_as` assertion from the active persona (`"<target_addr>"` or `[[target "<addr>"] [weave "..."] [role "persona"\|"proxy"] [label "..."] [primary "<addr>"]]`) via `node [personas link]`. |
 | `unlink-identity` | `[spec -- assoc]` | Revokes the active persona's `same_actor_as` assertion to `<target_addr>` (`"<target_addr>"` or `[[target "<addr>"] [weave "..."]]`) via `node [personas unlink]`. |
 | `resolve-identity` | `[target -- IdentityResolution]` | Explains how `<target_addr>` resolves to its canonical display identity from your local perspective, listing equivalence group members and verified `same_actor_as` proofs via `node [personas resolve]`. |
+| `upgrade-hop1` | `[mnemonic-or-spec -- assoc]` | Power-user REPL action (`node [personas upgrade-hop1]`): upgrades a QR-paired multi-hop chained device key in place to a direct 1-hop root delegation using your 12-word recovery phrase string (or `[[phrase "..."] [passphrase "..."]]`), making this device independent of the device that paired it without changing stream IDs. |
 | `new-stream` | `[meta -- pipe]` | Opens an append-only stream signed under the active persona and grants it in `persona_streams`. |
 
 Examples in the Desktop Workbench or headless `subverse -p`:
@@ -619,12 +620,13 @@ Expected: creates lazy anonymous persona, switches active persona while keeping 
 ```
 Expected: emits `[[type IdentityLinkSent] [ok ✅] [current_address ...] [linked_address ...]]` over the encrypted peer channel without mutating the weave's cryptographic owner.
 
-### Desktop GUI Workflows
+### Desktop, Android & Apple GUI Workflows
 - **Top-Right Acting-As Pill**: Displays the active persona's avatar and name (plus compact `🔗` badges for any personas you have unmasked inside the currently selected weave).
-- **Identity Drawer (`Acting As:`)**: Lists your named personas plus the currently active anonymous persona (without cluttering the menu with hundreds of prior anonymous identities), alongside `+ New Persona`, `🕶️ New Anonymous`, `✏️ Edit Public Profile` (for named personas), and `Unmask / Link Persona in this Weave:` chips when viewing a writable weave.
-- **Public Profile Modal (`+ New Persona` & `✏️ Edit Public Profile`)**: Clicking **`+ New Persona`** opens the same Public Profile Stream modal used during initial onboarding (emoji glyph, avatar photo chooser, `.vcf` vCard import, Display Name, Bio, Phone/Email/Organization/Address fields with privacy-safe `Public` opt-in checkboxes, and private encrypted Vault shipping address). Clicking **`✏️ Edit Public Profile`** opens the modal pre-populated with the active named persona's current profile data.
+- **Identity Drawer / Persona Sheet (`Acting As:`)**: Lists your named personas plus the currently active anonymous persona (without cluttering the menu with hundreds of prior anonymous identities), alongside `+ New Persona`, `🕶️ New Anonymous` (`🕶️ New Anon`), `✏️ Edit Public Profile` (for named personas), and `Unmask / Link Persona in this Weave:` chips when viewing a writable weave.
+- **Public Profile Modal (`+ New Persona` & `✏️ Edit Public Profile`)**: Clicking **`+ New Persona`** opens the same Public Profile Stream modal used during initial onboarding (emoji glyph, avatar photo chooser, `.vcf` vCard import, Display Name, Bio, and Phone/Email/Organization/Address fields with privacy-safe `Public` opt-in checkboxes). Clicking **`✏️ Edit Public Profile`** opens the modal pre-populated with the active named persona's current profile data.
 - **Auto-Switch & Read-Only Write-Gating**: Clicking a weave in the sidebar automatically switches Acting-As to that weave's owner while keeping your Global Stack intact; manually switching Acting-As via the top-right drawer keeps the current weave open in read-only mode (`🔒 Read-only while acting as ... — owned by ...` with a one-click `Act as <owner>` button) and blocks text submission, `+ Push weave-pipe`, drag-and-drop, and `↑ Weave`.
-- **Just-in-Time Anonymous Circles**: Use **`Introduce myself as:`** (`Existing`, `🕶️ Fresh Anonymous`, or `+ New Persona`) inside **`🤝 Introduce (QR / URI)`**, or click **`🕶️ Fresh Anon Chat`** in any 1:1 peer weave header.
+- **Two-Step Anonymous Introductions**: To introduce yourself anonymously, first create/switch to an anonymous persona (`🕶️ New Anonymous` / `🕶️ New Anon`), then open **`🤝 Introduce`**.
+- **REPL-Only Direct 1-Hop Delegation Upgrade (`upgrade-hop1`)**: Devices paired via QR from another device start with a 2-hop chained delegation (`Root → Authorizing Device → This Device`). To decouple this device so revoking the authorizing device later will not invalidate it, run `"word1 word2 ... word12" upgrade-hop1` (or `[[phrase "word1 ... word12"] [passphrase "..."]] upgrade-hop1`) in your Personal Workspace REPL.
 
 ---
 
@@ -670,7 +672,7 @@ All external Subverse runtime state (streams, weaves, personas, contacts/follow,
   - `node [streams roles] 🔍` — active persona's role stream IDs (including `tutorial_stream`)
   - `node [weaves list|new|send|input|task|items|pause|resume|hide|show|delete|room|batteries|enable-battery] 🔍`
   - `node [weaves jobs start|list|stop] 🔍`
-  - `node [personas list|current|new|anon|act-as|profile|unmask|introduce|encryption-key|shared-secret|trust-scope] 🔍`
+  - `node [personas list|current|new|anon|act-as|profile|unmask|introduce|encryption-key|shared-secret|trust-scope|upgrade-hop1] 🔍` (`trust-scope` accepts `🔳` for the active persona or `"all"` for all local personas across attached device slots)
   - `node [notify policy|default] 🔍` — swap-semantic notification predicate pipes (`["party" []]` reads, `["party" [[["pizza"] keywords]]]` updates & returns previous policy, `["party" [🔳]]` resets to inherited/factory default)
   - `node [gc now|threshold|interval|space-pct] 🔍` — periodic half-life mark-and-sweep GC:
     - `node [gc now] 🔍 ✅ ask 📤 •🗑️`: triggers an immediate sweep for any truthy payload and returns a `GcStats` association (`nodes_expired`, `edges_expired`, `view_nodes_deleted`, `threshold`, `effective_threshold`, `db_bytes`, `free_disk_bytes`, `total_disk_bytes`, `details`; supports `[dry_run ✅]`); falsy `🔳` is a no-op returning `🔳`.
@@ -694,7 +696,7 @@ Pure `kcats` shortcuts built strictly on `node` + `ask`:
 - `stream` — create, reopen, or open keyed/public stream (`"Notes" stream`)
 - `parcel` — create or open a shared, followed stream (`stream` + `stream-follow` with `[share ✅]` on `node [peer]`) from a title string, stream spec, existing stream pipe, or content object (wrapping content objects in a titled stream and appending them), leaving the writable stream pipe on the stack ready to append more items or drag directly into a conversation (`"Trip Photos" parcel`, or `<doc-or-note> parcel`)
 - `weave` — polymorphic launcher accepting either a Weave spec assoc or a `Stream`/`Pipe` (`"Notes" stream 👥 weave`)
-- `persona`, `act-as`, `set-profile`, `follow`, `peers`
+- `persona`, `act-as`, `set-profile`, `upgrade-hop1`, `follow`, `peers`
 
 ### Examples
 
@@ -746,7 +748,7 @@ Bob follows your `backup_manifest` stream, blindly pins your `core` streams firs
 ### 3. Live `🛡️ Backup Health` materialized weave & manual status commands
 - **Live Backup Health weave (recommended):** Enable **🛡️ Backup Health** from **`+ Starter Weaves`** (or `node [weaves enable-battery] 🔍 "backup_health" ask 📤 •🗑️`).
   - Backup providers check every **5 seconds** for newly arrived chunks and push an updated `BackupStatus` total **only when something changed**.
-  - The pure-`kcats` **Backup Health** weave (`backup-status->health`) compares each device's `BackupStatus` against local `BackupTarget`s and live `stream-info`, and materializes **one progress-bar card per device** (dropping older status updates in place via `[replace ✅]`).
+  - The pure-`kcats` **Backup Health** weave (`backup-status->health`) compares each device's `BackupStatus` against local `BackupTarget`s and live `stream-info`, and materializes **one card per device** (`Backed Up` and `Server Quota` progress bars across Desktop, Android, and Apple, replacing older status updates in place via canonical `[replace_key]`).
 - **Manual REPL commands:**
 ```kcats
 backup-status
