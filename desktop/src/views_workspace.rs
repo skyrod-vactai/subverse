@@ -218,7 +218,9 @@ impl SubverseDesktop {
         let is_drop_hovered =
             show_drop_banner && self.stack_slot_drop_target == Some(self.selected_slot);
 
-        let mut inspector_col = column![header, horizontal_rule(1)].spacing(8).height(Length::Fill);
+        let mut inspector_top = column![header, horizontal_rule(1)]
+            .spacing(8)
+            .width(Length::Fill);
 
         if show_drop_banner {
             if let (Some(drag_pill), Some(dst_pill)) = (active_drag_pill, slot_pill) {
@@ -244,7 +246,7 @@ impl SubverseDesktop {
                         p.accent,
                     ),
                 };
-                inspector_col = inspector_col.push(
+                inspector_top = inspector_top.push(
                     container(text(banner_text).size(12).color(banner_color))
                         .padding([6, 10])
                         .width(Length::Fill)
@@ -253,11 +255,14 @@ impl SubverseDesktop {
             }
         }
 
-        inspector_col = inspector_col.push(
+        let inspector_col = column![
+            inspector_top,
             scrollable(container(rendered).padding([4, 6]).width(Length::Fill))
                 .id(DocScope::Inspector.scrollable_id())
                 .height(Length::Fill),
-        );
+        ]
+        .spacing(8)
+        .height(Length::Fill);
 
         let inspector_box = if show_drop_banner {
             container(inspector_col)
@@ -272,14 +277,13 @@ impl SubverseDesktop {
                 .height(Length::Fill)
         };
 
+        let mut inspector_area = mouse_area(inspector_box);
         if is_container_slot {
-            mouse_area(inspector_box)
+            inspector_area = inspector_area
                 .on_enter(Message::StackSlotDropTargetEnter(self.selected_slot))
-                .on_exit(Message::StackSlotDropTargetExit(self.selected_slot))
-                .into()
-        } else {
-            inspector_box.into()
+                .on_exit(Message::StackSlotDropTargetExit(self.selected_slot));
         }
+        inspector_area.into()
     }
 
     pub(crate) fn view_weave_and_inspector(&self, wid: &str) -> Element<'_, Message> {
@@ -785,12 +789,17 @@ impl SubverseDesktop {
         let is_drop_hovered = active_drag_pill.is_some()
             && self.weave_drop_target.as_deref() == Some(wid);
 
-        let mut weave_inner = column![weave_header, horizontal_rule(1)]
+        // Keep `weave_top` at child index 0 and `items_area` at child index 1 of `weave_inner`,
+        // and keep `items_body` (the feed `Scrollable`) at child index 0 of a single flat `Stack`.
+        // Conditionally nesting `stack!` or inserting siblings before `items_area` shifts widget
+        // positions in `iced`'s positional `Tree::diff`, destroying `scrollable::State` and
+        // resetting the feed scroll offset to 0.0 (the top).
+        let mut weave_top = column![weave_header, horizontal_rule(1)]
             .spacing(8)
-            .height(Length::Fill);
+            .width(Length::Fill);
 
         if let Some(sb) = scope_bar {
-            weave_inner = weave_inner.push(sb);
+            weave_top = weave_top.push(sb);
         }
 
         if let Some(drag_pill) = active_drag_pill {
@@ -818,7 +827,7 @@ impl SubverseDesktop {
                         format_pill_colon_label(drag_pill)
                     )
                 };
-                weave_inner = weave_inner.push(
+                weave_top = weave_top.push(
                     container(
                         text(banner_text)
                             .size(12)
@@ -837,57 +846,54 @@ impl SubverseDesktop {
             }
         }
 
-        let mut items_area: Element<'_, Message> = if let Some(overlay) = floating_mode_overlay {
-            stack![items_body, overlay]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        } else {
-            items_body
-        };
-
-        if !display_items.is_empty()
-            && (self.weave_feed_unread_below > 0 || !self.weave_feed_at_bottom)
-        {
-            let has_unread = self.weave_feed_unread_below > 0;
-            let pill_label = if has_unread {
-                if self.weave_feed_unread_below == 1 {
-                    "↓ 1 new message".to_string()
+        let jump_overlay: Option<Element<'_, Message>> = (!display_items.is_empty()
+            && (self.weave_feed_unread_below > 0 || !self.weave_feed_at_bottom))
+            .then(|| {
+                let has_unread = self.weave_feed_unread_below > 0;
+                let pill_label = if has_unread {
+                    if self.weave_feed_unread_below == 1 {
+                        "↓ 1 new message".to_string()
+                    } else {
+                        format!("↓ {} new messages", self.weave_feed_unread_below)
+                    }
                 } else {
-                    format!("↓ {} new messages", self.weave_feed_unread_below)
-                }
-            } else {
-                "↓ Latest".to_string()
-            };
-            let jump_btn = if has_unread {
-                button(text(pill_label).size(12))
-                    .padding([6, 12])
-                    .style(primary_button(dark, 16.0))
-                    .on_press(Message::JumpWeaveFeedToBottom)
-            } else {
-                button(text(pill_label).size(12))
-                    .padding([6, 12])
-                    .style(subtle_button(dark, true, 16.0))
-                    .on_press(Message::JumpWeaveFeedToBottom)
-            };
-            let jump_overlay = container(jump_btn)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(iced::alignment::Horizontal::Right)
-                .align_y(iced::alignment::Vertical::Bottom)
-                .padding(Padding {
-                    top: 0.0,
-                    right: 20.0,
-                    bottom: 12.0,
-                    left: 0.0,
-                });
-            items_area = stack![items_area, jump_overlay]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
-        }
+                    "↓ Latest".to_string()
+                };
+                let jump_btn = if has_unread {
+                    button(text(pill_label).size(12))
+                        .padding([6, 12])
+                        .style(primary_button(dark, 16.0))
+                        .on_press(Message::JumpWeaveFeedToBottom)
+                } else {
+                    button(text(pill_label).size(12))
+                        .padding([6, 12])
+                        .style(subtle_button(dark, true, 16.0))
+                        .on_press(Message::JumpWeaveFeedToBottom)
+                };
+                container(jump_btn)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Right)
+                    .align_y(iced::alignment::Vertical::Bottom)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 20.0,
+                        bottom: 12.0,
+                        left: 0.0,
+                    })
+                    .into()
+            });
 
-        weave_inner = weave_inner.push(items_area);
+        let items_area: Element<'_, Message> = stack![items_body]
+            .push_maybe(floating_mode_overlay)
+            .push_maybe(jump_overlay)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+
+        let mut weave_inner = column![weave_top, items_area]
+            .spacing(8)
+            .height(Length::Fill);
 
         if allow_local_write {
             let input_placeholder = if scope_opt.is_some_and(|s| s.branch_on_input) {
@@ -1015,14 +1021,13 @@ impl SubverseDesktop {
                 .height(Length::Fill)
         };
 
+        let mut weave_area = mouse_area(weave_box);
         if allow_local_write {
-            mouse_area(weave_box)
+            weave_area = weave_area
                 .on_enter(Message::WeaveDropTargetEnter(wid.to_string()))
-                .on_exit(Message::WeaveDropTargetExit(wid.to_string()))
-                .into()
-        } else {
-            weave_box.into()
+                .on_exit(Message::WeaveDropTargetExit(wid.to_string()));
         }
+        weave_area.into()
     }
 
     pub(crate) fn view_workbench(&self) -> Element<'_, Message> {

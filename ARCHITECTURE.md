@@ -65,7 +65,7 @@
 | `update.rs` | `SubverseDesktop::update` (event-coalesced `NodeEvent` draining & scope-filtered `refresh_for_weave_updates`), `subscription`, event handling, and state mutation helpers |
 | `views_chrome.rs` | Top-level `view()`, reachability top-bar pill, minimal Network Status drawer (active relays, read-only bandwidth donation, 10s sync feed, collapsed Bootstrap Relays), collapsible drawers, left sidebar |
 | `views_workspace.rs` | Stack inspector canvas, active weave breadcrumb + `List \| Grid \| Table` view & inspector, kcats workbench/REPL |
-| `views_modals.rs` | Doc composer, doc reader, relations, and response modals + `modal_backdrop` |
+| `views_modals.rs` | Doc composer, doc reader, relations, and response modals + `modal_backdrop_layer` |
 | `ui_tree.rs` | Renders `subverse_core::ui_model::UiNode` trees (`ScopeRollup`, `CollectionMode::Table`, `FocusScope` `⑂ Branch`) into `iced` widgets |
 | `selectable_text.rs` | Selectable plain/rich text widgets (`SelectableText`, `SelectableRich`) with drag, double/triple-click, Shift+Click, `Ctrl+C`/`Ctrl+A`, Primary clipboard, and right-click context menu |
 | `tooltips.rs` | Word chips, rich completion tooltips, drag-drop checks, `FindDocAnchorOffset` |

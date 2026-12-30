@@ -1275,6 +1275,388 @@
     }
 
     #[test]
+    fn weave_feed_scroll_up_from_bottom_preserves_state_across_overlays_and_toasts() {
+        use iced::advanced::layout::Limits;
+        use iced::advanced::widget::tree::{self, Tree};
+        use iced::advanced::{Clipboard, Layout, Shell};
+        use iced::{Event, Size, Vector};
+
+        struct DummyClipboard;
+        impl Clipboard for DummyClipboard {
+            fn read(&self, _kind: iced::advanced::clipboard::Kind) -> Option<String> {
+                None
+            }
+            fn write(&mut self, _kind: iced::advanced::clipboard::Kind, _contents: String) {}
+        }
+
+        struct QueryScrollTranslation {
+            target_id: WidgetId,
+            found: Option<Vector>,
+        }
+        impl Operation<Option<Vector>> for QueryScrollTranslation {
+            fn scrollable(
+                &mut self,
+                _state: &mut dyn operation::Scrollable,
+                id: Option<&WidgetId>,
+                _bounds: Rectangle,
+                _content_bounds: Rectangle,
+                translation: Vector,
+            ) {
+                if id == Some(&self.target_id) {
+                    self.found = Some(translation);
+                }
+            }
+            fn container(
+                &mut self,
+                _id: Option<&WidgetId>,
+                _bounds: Rectangle,
+                operate_on_children: &mut dyn FnMut(&mut dyn Operation<Option<Vector>>),
+            ) {
+                operate_on_children(self);
+            }
+            fn finish(&self) -> operation::Outcome<Option<Vector>> {
+                operation::Outcome::Some(self.found)
+            }
+        }
+
+        // 1. Verify pixel-level wheel scroll up from bottom across flat `stack![items_body]`
+        //    overlay appearance/disappearance (reproducing the exact Emitt weave scroll jump).
+        let build_feed_area =
+            |show_mode_pill: bool,
+             show_jump_pill: bool|
+             -> iced::advanced::graphics::core::Element<'static, Message, Theme, ()> {
+                let feed: iced::advanced::graphics::core::Element<'static, Message, Theme, ()> =
+                    scrollable(
+                        self::column![
+                            Space::new(360.0, 600.0),
+                            Space::new(360.0, 600.0),
+                            Space::new(360.0, 600.0),
+                        ]
+                        .width(Length::Fill),
+                    )
+                    .id(DocScope::WeaveFeed.scrollable_id())
+                    .on_scroll(Message::WeaveFeedScrolled)
+                    .height(Length::Fill)
+                    .into();
+                let mode_overlay = show_mode_pill.then(|| {
+                    container(opaque(container(Space::new(48.0, 24.0))))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                });
+                let jump_overlay = show_jump_pill.then(|| {
+                    container(Space::new(88.0, 28.0))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                });
+                stack![feed]
+                    .push_maybe(mode_overlay)
+                    .push_maybe(jump_overlay)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            };
+
+        let read_translation_y =
+            |el: &iced::advanced::graphics::core::Element<'static, Message, Theme, ()>,
+             tree: &mut Tree,
+             limits: &Limits|
+             -> f32 {
+                let node = el.as_widget().layout(tree, &(), limits);
+                let mut q = QueryScrollTranslation {
+                    target_id: DocScope::WeaveFeed.scrollable_id().into(),
+                    found: None,
+                };
+                el.as_widget().operate(
+                    tree,
+                    Layout::new(&node),
+                    &(),
+                    &mut operation::black_box(&mut q),
+                );
+                match q.finish() {
+                    operation::Outcome::Some(Some(v)) => v.y,
+                    other => panic!("expected weave feed scrollable translation, got {other:?}"),
+                }
+            };
+
+        let limits = Limits::new(Size::ZERO, Size::new(400.0, 300.0));
+        // Content is 1800px tall in a 300px viewport -> max scroll offset is 1500px.
+        let mut el = build_feed_area(true, false);
+        let mut feed_tree = Tree::new(&el);
+        let layout_node = el.as_widget().layout(&mut feed_tree, &(), &limits);
+        let mut snap_end = operation::scrollable::snap_to::<()>(
+            DocScope::WeaveFeed.scrollable_id().into(),
+            scrollable::RelativeOffset::END,
+        );
+        el.as_widget().operate(
+            &mut feed_tree,
+            Layout::new(&layout_node),
+            &(),
+            &mut operation::black_box(&mut snap_end),
+        );
+        assert!(
+            (read_translation_y(&el, &mut feed_tree, &limits) - 1500.0).abs() < 0.5,
+            "expected snapped bottom translation 1500.0"
+        );
+
+        // Scroll up slightly (2 wheel lines = 120px > 72px threshold -> jump pill appears).
+        let mut published = Vec::new();
+        let mut shell = Shell::new(&mut published);
+        let mut cb = DummyClipboard;
+        let layout_node = el.as_widget().layout(&mut feed_tree, &(), &limits);
+        let _ = el.as_widget_mut().on_event(
+            &mut feed_tree,
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y: 2.0 },
+            }),
+            Layout::new(&layout_node),
+            mouse::Cursor::Available(Point::new(180.0, 150.0)),
+            &(),
+            &mut cb,
+            &mut shell,
+            &Rectangle::with_size(Size::new(400.0, 300.0)),
+        );
+        assert_eq!(published.len(), 1, "expected WeaveFeedScrolled message");
+
+        // Now verify full `SubverseDesktop::update` + `SubverseDesktop::view()` widget-tree diffing!
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("subverse_desktop_scroll_test_{ns}"));
+        std::env::set_var("SUBVERSE_DATA_DIR", &tmp_dir);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut app, _task) = SubverseDesktop::boot();
+
+            let wid = "peer:emitt".to_string();
+            let mk_item = |id: &str, txt: &str| subverse_core::WeaveItem {
+                id: id.to_string(),
+                content: subverse_core::UiTree {
+                    root: 0,
+                    nodes: vec![subverse_core::UiNode {
+                        id: 0,
+                        kind: UiKind::Text {
+                            value: txt.to_string(),
+                            monospace: false,
+                        },
+                        item_handle: None,
+                        item_id: Some(id.to_string()),
+                        responds_to: None,
+                        response_count: 0,
+                        cited_by_count: 0,
+                        on_stack: false,
+                        sealed_in_tos_stream: false,
+                        scope_rollup: None,
+                    }],
+                },
+            };
+            let item_a = mk_item("msg-1", "Hello Emitt");
+            let item_b = mk_item("msg-2", "Long assistant response");
+
+            app.weaves.push(subverse_core::WeaveSummary {
+                weave_id: wid.clone(),
+                title: "Emitt".to_string(),
+                avatar_glyph: "🤖".to_string(),
+                peer_root_address: None,
+                has_local_input: true,
+                is_anonymous: false,
+                provenance: "Trusted peer".to_string(),
+                preview: "Long assistant response".to_string(),
+                source_count: 2,
+                output_count: 1,
+                is_running: true,
+                is_paused: false,
+                is_hidden: false,
+                is_deletable: false,
+                battery_id: None,
+                category: subverse_core::WeaveCategory::Agent,
+                notify_predicate: "default".to_string(),
+                notify_inherited: true,
+                is_muted: false,
+                last_notify_error: None,
+            });
+            app.active_weave_id = Some(wid.clone());
+            app.weave_feed_at_bottom = true;
+            app.weave_feed_unread_below = 0;
+            app.weave_items = vec![item_a.clone(), item_b.clone()];
+            app.weave_scope = Some(subverse_core::WeaveScopeView {
+                weave_id: wid.clone(),
+                focus_id: None,
+                breadcrumbs: vec![],
+                focused_header: None,
+                branch_on_input: false,
+                active_mode: CollectionMode::List,
+                supports_table: false,
+                table_columns: vec![],
+                items: vec![item_a.clone(), item_b.clone()],
+                collection_tree: None,
+            });
+
+            // Feed the real `WeaveFeedScrolled` event into `app.update` and diff `build_feed_area`.
+            let scroll_msg = published.remove(0);
+            let _ = app.update(scroll_msg);
+            assert!(
+                !app.weave_feed_at_bottom,
+                "scrolling 120px above bottom must mark weave_feed_at_bottom = false"
+            );
+
+            let el_after_up = build_feed_area(true, !app.weave_feed_at_bottom);
+            feed_tree.diff(&el_after_up);
+            let y_after_up = read_translation_y(&el_after_up, &mut feed_tree, &limits);
+            assert!(
+                (y_after_up - 1380.0).abs() < 0.5,
+                "expected scroll offset to stay at 1380.0 (not jump to 0.0), got {y_after_up}"
+            );
+
+            // Also verify `scrollable::State` heap allocation identity inside the FULL `app.view()`
+            // across all dynamic UI transitions!
+            let probe_scroll: Element<'_, Message> = scrollable(Space::new(1.0, 1.0)).into();
+            let scrollable_tag = Tree::new(probe_scroll.as_widget()).tag;
+            let probe_mouse_area: Element<'_, Message> = mouse_area(Space::new(1.0, 1.0)).into();
+            let mouse_area_tag = Tree::new(probe_mouse_area.as_widget()).tag;
+
+            let weave_feed_state_ptr = |root: &Tree| -> usize {
+                // Path: root_stack -> [0] base_root (root_col) -> [3] pane_grid
+                //       -> Inspector pane Content (the unique pane whose body root is `mouse_area`)
+                //       -> [0] body (mouse_area) -> [0] weave_inner
+                //       -> [1] items_area (Stack) -> [0] Scrollable(WeaveFeed)
+                let inspector_content = root.children[0].children[3]
+                    .children
+                    .iter()
+                    .find(|c| c.children.first().is_some_and(|b| b.tag == mouse_area_tag))
+                    .expect("IdePane::Inspector content in pane_grid");
+                let inspector_body = &inspector_content.children[0];
+                let weave_scroll = &inspector_body.children[0].children[1].children[0];
+                assert_eq!(
+                    weave_scroll.tag, scrollable_tag,
+                    "expected WeaveFeed Scrollable at stable widget-tree path"
+                );
+                match &weave_scroll.state {
+                    tree::State::Some(boxed) => (&**boxed as *const dyn std::any::Any) as *const () as usize,
+                    tree::State::None => panic!("expected stateful Scrollable node"),
+                }
+            };
+
+            // Start at bottom (`weave_feed_at_bottom = true`, no jump pill)
+            app.weave_feed_at_bottom = true;
+            app.weave_feed_unread_below = 0;
+            let mut app_tree = {
+                let initial_view = app.view();
+                Tree::new(initial_view.as_widget())
+            };
+            let initial_ptr = weave_feed_state_ptr(&app_tree);
+            assert_ne!(initial_ptr, 0);
+
+            let assert_preserved = |app: &SubverseDesktop, tree: &mut Tree, step: &str| {
+                let v = app.view();
+                tree.diff(v.as_widget());
+                let ptr = weave_feed_state_ptr(tree);
+                assert_eq!(
+                    ptr, initial_ptr,
+                    "WeaveFeed scrollable::State was destroyed/recreated during transition: {step}"
+                );
+            };
+
+            // (a) Scroll up slightly from bottom -> jump pill ("↓ Latest") appears
+            app.weave_feed_at_bottom = false;
+            assert_preserved(&app, &mut app_tree, "scroll up from bottom (show jump pill)");
+
+            // (b) New message arrives while scrolled up -> pill updates to "↓ 2 new messages"
+            app.weave_feed_unread_below = 2;
+            assert_preserved(&app, &mut app_tree, "unread count pill while scrolled up");
+
+            // (c) Scroll back down to bottom -> jump pill disappears
+            app.weave_feed_at_bottom = true;
+            app.weave_feed_unread_below = 0;
+            assert_preserved(&app, &mut app_tree, "scroll back to bottom (hide jump pill)");
+
+            // (d) 1-item weave (no List|Grid mode pill) -> 2-item weave (mode pill appears)
+            if let Some(ref mut s) = app.weave_scope {
+                s.items = vec![item_a.clone()];
+            }
+            app.weave_items = vec![item_a.clone()];
+            assert_preserved(&app, &mut app_tree, "1-item weave without mode overlay");
+            if let Some(ref mut s) = app.weave_scope {
+                s.items = vec![item_a.clone(), item_b.clone()];
+            }
+            app.weave_items = vec![item_a, item_b];
+            assert_preserved(&app, &mut app_tree, "2-item weave with mode overlay");
+
+            // (e) Scope breadcrumb bar toggles (`branch_on_input`)
+            if let Some(ref mut s) = app.weave_scope {
+                s.branch_on_input = true;
+            }
+            assert_preserved(&app, &mut app_tree, "show scope nav bar");
+            if let Some(ref mut s) = app.weave_scope {
+                s.branch_on_input = false;
+            }
+            assert_preserved(&app, &mut app_tree, "hide scope nav bar");
+
+            // (f) Dragging a stack pill (shows weave drag banner + root drag ghost)
+            app.stack.push(StackPill {
+                index: 0,
+                type_name: "Text".to_string(),
+                type_hue: 180,
+                summary: "\"hello\"".to_string(),
+                is_container: false,
+                is_append_only: false,
+                can_send_to_weave: true,
+            });
+            app.stack_drag = Some(StackDragState {
+                slot: 0,
+                origin: Some(Point::new(50.0, 600.0)),
+                current: Some(Point::new(400.0, 220.0)),
+                active: true,
+            });
+            assert_preserved(&app, &mut app_tree, "active stack drag banner + ghost");
+            app.stack_drag = None;
+            assert_preserved(&app, &mut app_tree, "end stack drag");
+
+            // (g) Copy toast appears and clears at root level
+            let _ = app.update(Message::CopyText("snippet".to_string(), "hello".to_string()));
+            assert!(app.copy_toast.is_some());
+            assert_preserved(&app, &mut app_tree, "show copy_toast overlay");
+            app.copy_toast = None;
+            assert_preserved(&app, &mut app_tree, "clear copy_toast overlay");
+
+            // (h) Peek ID modal and Doc Composer modal open and close
+            app.peek_id = Some(PeekIdState {
+                label: "Emitt Root ID".to_string(),
+                raw_id: "sv1testroot".to_string(),
+                show_portrait: true,
+            });
+            assert_preserved(&app, &mut app_tree, "open peek_id modal");
+            app.peek_id = None;
+            assert_preserved(&app, &mut app_tree, "close peek_id modal");
+
+            let _ = app.update(Message::OpenDocComposer);
+            assert!(app.doc_composer.is_some());
+            assert_preserved(&app, &mut app_tree, "open doc_composer modal");
+            let _ = app.update(Message::CloseDocComposer);
+            assert_preserved(&app, &mut app_tree, "close doc_composer modal");
+
+            // (i) Read-only persona status toggle (`allow_local_write` true -> false -> true)
+            app.active_weave_persona_status = Some(subverse_core::WeavePersonaStatus {
+                weave_id: wid.clone(),
+                owner: None,
+                linked_personas: vec![],
+                active_persona: PersonaBadgeInfo {
+                    root_address: app.active_persona.root_address.clone(),
+                    display_name: app.active_persona.display_name.clone(),
+                    avatar_glyph: app.active_persona.avatar_glyph.clone(),
+                    is_anonymous: app.active_persona.is_anonymous,
+                },
+                writable_by_active: false,
+            });
+            assert_preserved(&app, &mut app_tree, "switch weave to read-only persona");
+            app.active_weave_persona_status = None;
+            assert_preserved(&app, &mut app_tree, "switch weave back to writable persona");
+        });
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn desktop_document_composer_reader_voice_note_stack_and_responds_to_flow() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let ns = SystemTime::now()

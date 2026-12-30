@@ -439,8 +439,7 @@ impl SubverseDesktop {
 
 }
 
-pub(crate) fn modal_backdrop<'a>(
-    base: Element<'a, Message>,
+pub(crate) fn modal_backdrop_layer<'a>(
     card: impl Into<Element<'a, Message>>,
     pad: u16,
 ) -> Element<'a, Message> {
@@ -454,9 +453,6 @@ pub(crate) fn modal_backdrop<'a>(
             background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.78))),
             ..Default::default()
         });
-    stack![base, opaque(backdrop)]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    opaque(backdrop).into()
 }
 

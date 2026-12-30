@@ -93,14 +93,18 @@ impl SubverseDesktop {
             })
             .into();
 
-        let mut active_layer: Element<'_, Message> = if self.onboarding.status.stage
-            != OnboardingStage::Ready
-        {
+        // Always keep `base_root` at child index 0 of a single top-level `Stack` and push
+        // transient overlays (modals, drag ghosts, peek-ID, copy toast) as sibling layers above it.
+        // Switching between bare `base_root` and nested `stack![base_root, ...]` changes the root
+        // child layout in `iced`'s positional `Tree::diff`, wiping out `pane_grid`, `Scrollable`
+        // offsets, and `TextEditor` focus whenever an overlay opens or closes.
+        let mut root_stack = stack![base_root]
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        if self.onboarding.status.stage != OnboardingStage::Ready {
             let overlay = view_onboarding_overlay(&self.onboarding, dark).map(Message::Onboarding);
-            stack![base_root, opaque(overlay)]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+            root_stack = root_stack.push(opaque(overlay));
         } else if self.onboarding.profile_modal_open {
             let overlay = view_persona_profile_modal(
                 &self.onboarding,
@@ -108,36 +112,21 @@ impl SubverseDesktop {
                 dark,
             )
             .map(Message::Onboarding);
-            stack![base_root, opaque(overlay)]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+            root_stack = root_stack.push(opaque(overlay));
         } else if self.onboarding.qr_modal_open {
             let overlay = view_qr_intro_modal(&self.onboarding, dark).map(Message::Onboarding);
-            stack![base_root, opaque(overlay)]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+            root_stack = root_stack.push(opaque(overlay));
         } else if self.onboarding.pair_modal_open {
             let overlay = view_link_device_modal(&self.onboarding, dark).map(Message::Onboarding);
-            stack![base_root, opaque(overlay)]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+            root_stack = root_stack.push(opaque(overlay));
         } else if self.onboarding.upgrade_modal_open {
             let overlay =
                 view_upgrade_delegation_modal(&self.onboarding, &self.delegation_info, dark)
                     .map(Message::Onboarding);
-            stack![base_root, opaque(overlay)]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+            root_stack = root_stack.push(opaque(overlay));
         } else if let Some(ref pending) = self.onboarding.online_accept {
             let overlay = view_online_accept_modal(pending, dark).map(Message::Onboarding);
-            stack![base_root, opaque(overlay)]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+            root_stack = root_stack.push(opaque(overlay));
         } else if self.onboarding.broker_intro.open {
             let overlay = view_broker_intro_modal(
                 &self.onboarding.broker_intro,
@@ -145,10 +134,7 @@ impl SubverseDesktop {
                 dark,
             )
             .map(Message::Onboarding);
-            stack![base_root, opaque(overlay)]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+            root_stack = root_stack.push(opaque(overlay));
         } else if let Some(ref lb) = self.lightbox {
             let (w, h) = lb.dimensions;
             let modal_header = row![
@@ -191,15 +177,16 @@ impl SubverseDesktop {
             .height(Length::Fill)
             .style(card_box(dark, true, 12.0));
 
-            modal_backdrop(base_root, modal_card, 28)
+            root_stack = root_stack.push(modal_backdrop_layer(modal_card, 28));
         } else if let Some(ref draft) = self.response_draft {
-            modal_backdrop(base_root, self.view_response_modal(draft), 48)
+            root_stack = root_stack.push(modal_backdrop_layer(self.view_response_modal(draft), 48));
         } else if let Some(ref rm) = self.relations_modal {
-            modal_backdrop(base_root, self.view_relations_modal(rm), 36)
+            root_stack = root_stack.push(modal_backdrop_layer(self.view_relations_modal(rm), 36));
         } else if let Some(ref dr) = self.doc_reader {
-            modal_backdrop(base_root, self.view_doc_reader_modal(dr), 28)
+            root_stack = root_stack.push(modal_backdrop_layer(self.view_doc_reader_modal(dr), 28));
         } else if let Some(ref comp) = self.doc_composer {
-            modal_backdrop(base_root, self.view_doc_composer_modal(comp), 28)
+            root_stack =
+                root_stack.push(modal_backdrop_layer(self.view_doc_composer_modal(comp), 28));
         } else if let Some(drag) = self.stack_drag.as_ref().filter(|d| d.active) {
             if let (Some(pos), Some(pill)) = (drag.current, self.stack.get(drag.slot as usize)) {
                 let type_color = hue_to_color(pill.type_hue, dark);
@@ -250,8 +237,8 @@ impl SubverseDesktop {
                         .into()
                 };
                 let ghost = container(column![ghost_top, ghost_summary].spacing(2))
-                .padding([6, 10])
-                .style(card_box(dark, true, 8.0));
+                    .padding([6, 10])
+                    .style(card_box(dark, true, 8.0));
 
                 let positioned = container(ghost)
                     .padding(Padding {
@@ -263,19 +250,12 @@ impl SubverseDesktop {
                     .width(Length::Fill)
                     .height(Length::Fill);
 
-                stack![base_root, positioned]
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
-            } else {
-                base_root
+                root_stack = root_stack.push(positioned);
             }
-        } else {
-            base_root
-        };
+        }
 
         if let Some(ref peek) = self.peek_id {
-            active_layer = modal_backdrop(active_layer, self.view_peek_id_modal(peek), 24);
+            root_stack = root_stack.push(modal_backdrop_layer(self.view_peek_id_modal(peek), 24));
         }
 
         if let Some((_, ref msg)) = self.copy_toast {
@@ -311,13 +291,10 @@ impl SubverseDesktop {
                 .align_x(Alignment::Center)
                 .align_y(Alignment::End);
 
-            active_layer = stack![active_layer, toast_overlay]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
+            root_stack = root_stack.push(toast_overlay);
         }
 
-        active_layer
+        root_stack.into()
     }
 
     pub(crate) fn ui_render_ctx<'a>(
