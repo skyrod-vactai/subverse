@@ -920,7 +920,14 @@ async fn handle_weaves_list(node: Arc<SubverseNode>, _arg: Item) -> Result<Vec<I
             (fit!("paused?"), w.is_paused.fit()),
             (fit!("hidden?"), w.is_hidden.fit()),
             (fit!("local-input?"), w.summary.has_local_input.fit()),
+            (
+                fit!("source_count"),
+                Item::Int(w.input_caps.len().max(1) as i64),
+            ),
         ];
+        if let Some(ref pr) = w.peer_root {
+            pairs.push((fit!("peer_root_address"), pr.clone().fit()));
+        }
         if let Some(ref bid) = w.battery_id {
             pairs.push((fit!("battery_id"), bid.clone().fit()));
         }
@@ -1292,12 +1299,13 @@ async fn handle_weaves_scope(node: Arc<SubverseNode>, arg: Item) -> Result<Item,
             .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
         let ov_ref = focus_override.as_ref().map(|o| o.as_deref());
         let item = build_weave_scope_item(&node.db_path, &wid, w, ov_ref);
-        let has_peer_cap = w.peer_root.as_ref().is_some_and(|pr| {
+        let peer_cap_count = w.peer_root.as_ref().map_or(0, |pr| {
             w.input_caps
                 .iter()
-                .any(|c| c.root_id.map(|r| encode_b64(&r)).as_deref() == Some(pr.as_str()))
+                .filter(|c| c.root_id.map(|r| encode_b64(&r)).as_deref() == Some(pr.as_str()))
+                .count()
         });
-        let poll_needed = w.kind == WeaveKind::Peer && (w.input_caps.len() <= 2 || !has_peer_cap);
+        let poll_needed = w.kind == WeaveKind::Peer && peer_cap_count <= 1;
         (item, poll_needed)
     };
     if needs_dm_slot_poll {
@@ -1442,12 +1450,13 @@ async fn handle_weaves_items(node: Arc<SubverseNode>, raw_wid: Item) -> Result<V
         } else {
             w.items.iter().map(|r| r.item.clone()).collect()
         };
-        let has_peer_cap = w.peer_root.as_ref().is_some_and(|pr| {
+        let peer_cap_count = w.peer_root.as_ref().map_or(0, |pr| {
             w.input_caps
                 .iter()
-                .any(|c| c.root_id.map(|r| encode_b64(&r)).as_deref() == Some(pr.as_str()))
+                .filter(|c| c.root_id.map(|r| encode_b64(&r)).as_deref() == Some(pr.as_str()))
+                .count()
         });
-        let poll_needed = w.kind == WeaveKind::Peer && (w.input_caps.len() <= 2 || !has_peer_cap);
+        let poll_needed = w.kind == WeaveKind::Peer && peer_cap_count <= 1;
         (items, poll_needed)
     };
     if needs_dm_slot_poll {

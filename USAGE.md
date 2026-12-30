@@ -582,6 +582,9 @@ Subverse supports multiple independent cryptographic identities ("personas" / "w
 | `new-anon` | `[ -- assoc]` | Mints and activates a fresh lazy anonymous persona (`published?` starts `🔳`). |
 | `act-as` | `[target -- assoc]` | Switches the active persona by root address or label while preserving the Global Stack. |
 | `unmask-as` (`prove-identity`) | `[weave-id target-persona -- assoc]` | Sends a counterparty-scoped deniable X25519 identity-link proof tying the weave owner to `target-persona` (`same_actor_as`), returning `[[type IdentityLinkSent] [ok ✅] [current_address ...] [linked_address ...]]`. |
+| `link-identity` | `[spec -- assoc]` | Signs a `same_actor_as` assertion from the active persona (`"<target_addr>"` or `[[target "<addr>"] [weave "..."] [role "persona"\|"proxy"] [label "..."] [primary "<addr>"]]`) via `node [personas link]`. |
+| `unlink-identity` | `[spec -- assoc]` | Revokes the active persona's `same_actor_as` assertion to `<target_addr>` (`"<target_addr>"` or `[[target "<addr>"] [weave "..."]]`) via `node [personas unlink]`. |
+| `resolve-identity` | `[target -- IdentityResolution]` | Explains how `<target_addr>` resolves to its canonical display identity from your local perspective, listing equivalence group members and verified `same_actor_as` proofs via `node [personas resolve]`. |
 | `new-stream` | `[meta -- pipe]` | Opens an append-only stream signed under the active persona and grants it in `persona_streams`. |
 
 Examples in the Desktop Workbench or headless `subverse -p`:
@@ -1014,3 +1017,32 @@ node [os add-native] 🔍 <person-or-event> ask 📤 •🗑️
   - **Android**: Opens `Intent.ACTION_INSERT` directly in the native Contacts or Calendar save screen (no `.vcf`/`.ics` file juggling).
   - **iOS**: Presents `CNContactViewController` or `EKEventEditViewController` modally inside Subverse.
   - **Desktop**: Writes `<data_dir>/pim_exports/<slug>.vcf` or `.ics` and opens it with the OS default handler (suppressed when `SUBVERSE_NO_SPAWN=1`).
+
+---
+
+## Automatic Mutual Identity Merging (`same_actor_as`) & Clickable Provenance (`🔗 via <label>`)
+
+When two cryptographic Subverse identities `X` and `Y` **mutually** assert `(subverse_X)-[:same_actor_as]->(subverse_Y)` (signed on a stream owned by `X`) and `(subverse_Y)-[:same_actor_as]->(subverse_X)` (signed on a stream owned by `Y`, with neither link nor root identity revoked), Subverse automatically collapses them into one equivalence class in the UI without requiring third-party viewers to confirm manually:
+
+- **Viewer-Relative Canonical Ranking**: When an equivalence group `{Y, X, P, ...}` contains multiple identities, each viewer deterministically selects the canonical display identity matching their own mental model:
+  1. Viewer's own local persona (primary `index 0` > weave's active owner persona > local named persona > local anonymous persona) — renders right-aligned as **You (`is_own = true`)**.
+  2. Closest Web-of-Trust distance (`hop_depth = 1` direct contact > shortest `introduced` path `2..6` > unintroduced).
+  3. Non-proxy (`primary`) identity over `role = "proxy"`.
+  4. Named public profile over anonymous/unnamed root.
+  5. Earliest `introduced` timestamp, then lexicographical Root Address.
+- **Leaf-Only Proxy Non-Transitivity (`role = "proxy"`)**: A proxy identity `X` authorized by `Y` (`Y ↔ X` with `role: "proxy"`, `primary: Y`) displays as `Y`, but **cannot transitively bridge** a third identity `Z` (`X ↔ Z`) into `Y`'s equivalence class unless `Y` itself signs `Y → Z`. Revoking `Y → X` (`unlink-identity`) detaches `X` immediately.
+- **Clickable Provenance Badge (`🔗 via <label>`)**: Whenever a message's actual stream signer differs from its resolved canonical identity (on both incoming messages and your own proxy messages), Desktop, Android, and Apple render a clickable **`🔗 via <signer_label>`** pill (and a **`🔗 Identity Resolution`** button inside Peek ID) opening the **Identity Resolution** modal with the canonical identity, selection reason, actual stream signer, equivalence group members, and verified `same_actor_as` assertions.
+
+```kcats
+;; Authorize a headless proxy identity X from your active persona Y inside a weave
+[[target "<PROXY_ROOT_ADDRESS>"]
+ [weave "room:dev"]
+ [role "proxy"]
+ [label "Workstation Proxy"]] link-identity
+
+;; Inspect how any signer address resolves and list all verified same_actor_as edges
+"<PROXY_ROOT_ADDRESS>" resolve-identity
+
+;; Revoke the link at any time
+[[target "<PROXY_ROOT_ADDRESS>"] [weave "room:dev"]] unlink-identity
+```
