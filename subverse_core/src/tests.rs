@@ -11970,6 +11970,218 @@ END:VCARD\r\n";
     }
 
     #[test]
+    fn test_orphaned_part_of_items_resurface_at_top_level() {
+        let node = boot_ide_test_node("orphaned_part_of");
+        let jr = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [weaves room] 🔍 "orphan_room" ask 📤 •🗑️"#.to_string(),
+        );
+        assert!(jr.ok, "join-room failed: {:?}", jr.error_message);
+        node.drop_slot(0);
+        let wid = node
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id.starts_with("room:") || w.title.contains("orphan_room"))
+            .expect("room weave")
+            .weave_id;
+
+        // Durable message whose parent `thought_expired` is missing / already GC'd
+        push_item_to_weave_input(
+            &node,
+            &wid,
+            r#"[[type "Document"]
+                [id "durable_reply_1"]
+                [title "Durable Reply"]
+                [part_of "thought_expired"]
+                [body "Still readable after parent GC"]] association"#,
+        );
+        assert!(wait_until(2000, || node.weave_items(wid.clone()).len() == 1));
+
+        let root_view = node.weave_scope_view(wid.clone());
+        assert_eq!(
+            root_view.items.len(),
+            1,
+            "orphaned durable item must resurface at top level instead of vanishing"
+        );
+        assert!(find_node_by_id(&root_view.items[0].content, "durable_reply_1").is_some());
+
+        // Once the parent exists, the child neatly nests under it instead of duplicating at top level
+        push_item_to_weave_input(
+            &node,
+            &wid,
+            r#"[[type "Document"]
+                [id "thought_expired"]
+                [title "Parent Scope"]
+                [scope? ✅]] association"#,
+        );
+        assert!(wait_until(2000, || node.weave_items(wid.clone()).len() == 2));
+
+        let nested_root = node.weave_scope_view(wid.clone());
+        assert_eq!(nested_root.items.len(), 1);
+        assert!(find_node_by_id(&nested_root.items[0].content, "thought_expired").is_some());
+
+        node.set_weave_focus(wid.clone(), Some("thought_expired".to_string()));
+        let zoomed = node.weave_scope_view(wid.clone());
+        assert_eq!(zoomed.items.len(), 1);
+        assert!(find_node_by_id(&zoomed.items[0].content, "durable_reply_1").is_some());
+    }
+
+    #[test]
+    fn test_ephemeral_thinking_scope_does_not_trap_outbound_replies() {
+        let node = boot_ide_test_node("thinking_scope_no_trap");
+        let jr = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [weaves room] 🔍 "thinking_room" ask 📤 •🗑️"#.to_string(),
+        );
+        assert!(jr.ok, "join-room failed: {:?}", jr.error_message);
+        node.drop_slot(0);
+        let wid = node
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id.starts_with("room:") || w.title.contains("thinking_room"))
+            .expect("room weave")
+            .weave_id;
+
+        // 1. Top-level ephemeral Thinking card
+        push_item_to_weave_input(
+            &node,
+            &wid,
+            r#"[[type "Thinking"]
+                [id "thought_top"]
+                [title "💭 Thinking…"]
+                [scope? ✅]
+                [no_branch? ✅]
+                [half_life 3600]] association"#,
+        );
+        assert!(wait_until(2000, || node.weave_items(wid.clone()).len() == 1));
+        node.set_weave_focus(wid.clone(), Some("thought_top".to_string()));
+        assert_eq!(
+            node.weave_scope_view(wid.clone()).focus_id.as_deref(),
+            Some("thought_top")
+        );
+
+        // Explicit part_of targeting the Thinking card (e.g. tool progress) stays inside it and leaves focus intact
+        push_item_to_weave_input(
+            &node,
+            &wid,
+            r#"[[type "ReplyText"]
+                [id "tool_step_1"]
+                [text "▶ web_search"]
+                [part_of "thought_top"]
+                [no_branch? ✅]
+                [half_life 3600]] association"#,
+        );
+        assert!(wait_until(2000, || {
+            node.weave_scope_view(wid.clone()).items.len() == 1
+        }));
+        assert_eq!(
+            node.weave_scope_view(wid.clone()).focus_id.as_deref(),
+            Some("thought_top")
+        );
+
+        // Sending a normal chat message while viewing `thought_top` posts at top level and pops focus back to root
+        node.send_to_weave(wid.clone(), "Top-level follow-up".to_string());
+        assert!(wait_until(2000, || {
+            node.weave_scope_view(wid.clone()).focus_id.is_none()
+        }));
+        let root_after_top = node.weave_scope_view(wid.clone());
+        assert_eq!(root_after_top.focus_id, None);
+        assert_eq!(
+            root_after_top.items.len(),
+            2,
+            "chat reply must land at top level beside thought_top, not nested inside it"
+        );
+        {
+            let guard = node.inner.lock().unwrap();
+            let w = guard.weaves.get(&wid).unwrap();
+            let reply_rec = w
+                .items
+                .iter()
+                .find(|r| r.item.emit().contains("Top-level follow-up"))
+                .expect("top-level follow-up record");
+            assert_eq!(
+                extract_weave_item_meta(&reply_rec.id, &reply_rec.item).parent_id,
+                None
+            );
+        }
+
+        // 2. Thinking card nested inside a real conversation scope (`conv_1`)
+        push_item_to_weave_input(
+            &node,
+            &wid,
+            r#"[[type "Document"]
+                [id "conv_1"]
+                [title "Real Thread"]
+                [scope? ✅]] association"#,
+        );
+        push_item_to_weave_input(
+            &node,
+            &wid,
+            r#"[[type "Thinking"]
+                [id "thought_nested"]
+                [title "💭 Nested Thinking…"]
+                [part_of "conv_1"]
+                [scope? ✅]
+                [no_branch? ✅]
+                [half_life 3600]] association"#,
+        );
+        assert!(wait_until(2000, || node.weave_items(wid.clone()).len() == 5));
+        node.set_weave_focus(wid.clone(), Some("thought_nested".to_string()));
+
+        node.send_to_weave(wid.clone(), "Thread follow-up".to_string());
+        assert!(wait_until(2000, || {
+            node.weave_scope_view(wid.clone()).focus_id.as_deref() == Some("conv_1")
+        }));
+        let conv_view = node.weave_scope_view(wid.clone());
+        assert_eq!(conv_view.focus_id.as_deref(), Some("conv_1"));
+        assert_eq!(
+            conv_view.items.len(),
+            2,
+            "chat reply must land inside enclosing conv_1 beside thought_nested"
+        );
+        {
+            let guard = node.inner.lock().unwrap();
+            let w = guard.weaves.get(&wid).unwrap();
+            let reply_rec = w
+                .items
+                .iter()
+                .find(|r| r.item.emit().contains("Thread follow-up"))
+                .expect("thread follow-up record");
+            assert_eq!(
+                extract_weave_item_meta(&reply_rec.id, &reply_rec.item)
+                    .parent_id
+                    .as_deref(),
+                Some("conv_1")
+            );
+        }
+
+        // 3. Stale focus_id pointing at a missing/GC'd item does not stamp a zombie part_of
+        node.set_weave_focus(wid.clone(), Some("gc_deleted_scope".to_string()));
+        node.send_to_weave(wid.clone(), "After GC reply".to_string());
+        assert!(wait_until(2000, || {
+            let guard = node.inner.lock().unwrap();
+            guard
+                .weaves
+                .get(&wid)
+                .is_some_and(|w| w.items.iter().any(|r| r.item.emit().contains("After GC reply")))
+        }));
+        {
+            let guard = node.inner.lock().unwrap();
+            let w = guard.weaves.get(&wid).unwrap();
+            assert_eq!(w.focus_id, None);
+            let reply_rec = w
+                .items
+                .iter()
+                .find(|r| r.item.emit().contains("After GC reply"))
+                .expect("after GC reply record");
+            assert_eq!(
+                extract_weave_item_meta(&reply_rec.id, &reply_rec.item).parent_id,
+                None
+            );
+        }
+    }
+
+    #[test]
     fn test_peer_replace_and_snippet_materialization_live_and_hydrated() {
         let unique_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -13898,4 +14110,101 @@ END:VCARD\r\n";
                 .any(|e| e.title == "Design Review" && e.location == "Room 4B"),
             "Bob's native host should have received full Design Review calendar event"
         );
+    }
+
+    #[test]
+    fn headless_qr_presenter_zero_poll_works_over_preconnected_and_relay_sockets() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_zp_qr_hub_{unique_ns}.db"));
+        let db_pres = std::env::temp_dir().join(format!("subverse_zp_qr_pres_{unique_ns}.db"));
+        let db_scan1 = std::env::temp_dir().join(format!("subverse_zp_qr_scan1_{unique_ns}.db"));
+        let db_scan2 = std::env::temp_dir().join(format!("subverse_zp_qr_scan2_{unique_ns}.db"));
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+
+        let presenter = SubverseNode::new_headless(
+            HeadlessNodeConfig {
+                cache_path: cache_dir.to_string_lossy().to_string(),
+                schemas_path: schemas_dir.to_string_lossy().to_string(),
+                db_path: db_pres.to_string_lossy().to_string(),
+                device_name: "HeadlessEmitt".to_string(),
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+                relays: vec![hub_addr.clone()],
+                mdns: false,
+                use_default_relay: false,
+                relay_server: false,
+            },
+            Arc::new(MockHost),
+        );
+        let scanner1 = SubverseNode::new_headless(
+            HeadlessNodeConfig {
+                cache_path: cache_dir.to_string_lossy().to_string(),
+                schemas_path: schemas_dir.to_string_lossy().to_string(),
+                db_path: db_scan1.to_string_lossy().to_string(),
+                device_name: "ScannerRelayOnly".to_string(),
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+                relays: vec![hub_addr.clone()],
+                mdns: false,
+                use_default_relay: false,
+                relay_server: false,
+            },
+            Arc::new(MockHost),
+        );
+        let scanner2 = SubverseNode::new_headless(
+            HeadlessNodeConfig {
+                cache_path: cache_dir.to_string_lossy().to_string(),
+                schemas_path: schemas_dir.to_string_lossy().to_string(),
+                db_path: db_scan2.to_string_lossy().to_string(),
+                device_name: "ScannerPreconnected".to_string(),
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+                relays: vec![hub_addr],
+                mdns: false,
+                use_default_relay: false,
+                relay_server: false,
+            },
+            Arc::new(MockHost),
+        );
+
+        // Give relay reservations 350ms to settle, then verify relay-circuit zero-poll QR handshake:
+        std::thread::sleep(Duration::from_millis(350));
+        introduce_via_qr(&scanner1, &presenter, "Scanner1", "Emitt", false);
+
+        // Pre-connect scanner2 directly to presenter BEFORE presenter generates a new QR invite,
+        // verifying that targeted PushHead + pre_subscriptions work with zero polling on open LAN sockets!
+        let pres_direct = presenter
+            .peer_mesh_status()
+            .listen_addrs
+            .into_iter()
+            .find(|a| !a.contains("/p2p-circuit"))
+            .expect("presenter direct addr");
+        let s2_peer = scanner2.inner.lock().unwrap().peer_assoc.clone();
+        let _ = block_on_tokio(
+            kcats_p2p::peer_connect(s2_peer, pres_direct.fit()).into_future(),
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        introduce_via_qr(&scanner2, &presenter, "Scanner2", "Emitt", false);
     }

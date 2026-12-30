@@ -63,6 +63,8 @@ pub(crate) struct WeaveItemMeta {
     pub(crate) explicit_scope: bool,
     pub(crate) branch_on_input: bool,
     pub(crate) no_branch: bool,
+    pub(crate) half_life_secs: Option<i64>,
+    pub(crate) entity_type_low: String,
     pub(crate) status_badge: Option<String>,
     pub(crate) hinted_mode: Option<CollectionMode>,
 }
@@ -73,6 +75,63 @@ impl WeaveItemMeta {
             || self.outer_id.as_deref() == Some(id)
             || self.replace_id.as_deref() == Some(id)
     }
+
+    /// Returns `true` when this item is an ephemeral or non-branchable trace/status scope
+    /// (e.g. an assistant `Thinking` card, a `no_branch?` card, or a short-lived `half_life`
+    /// item <= 24h) that users may open to inspect, but should NOT silently become the
+    /// `part_of` parent of normal chat replies.
+    pub(crate) fn is_non_conversational_scope(&self) -> bool {
+        self.no_branch
+            || self.entity_type_low == "thinking"
+            || self.half_life_secs.is_some_and(|hl| hl > 0 && hl <= 86_400)
+    }
+}
+
+/// Resolves the nearest enclosing conversational scope for outbound input when the weave
+/// is currently focused on `focus_id`. Walks up `part_of` ancestors past any missing or
+/// non-conversational / ephemeral trace scopes and returns:
+/// `(resolved_parent_id, branch_on_input, focus_popped)`.
+pub(crate) fn resolve_outbound_focus_scope(
+    items: &[WeaveRecord],
+    focus_id: Option<&str>,
+) -> (Option<String>, bool, bool) {
+    let Some(start) = focus_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, false, false);
+    };
+    let mut cur_id: Option<String> = Some(start.to_string());
+    let mut popped = false;
+    let mut visited: HashSet<String> = HashSet::new();
+
+    for _ in 0..32 {
+        let Some(target) = cur_id.clone() else {
+            return (None, false, popped);
+        };
+        if !visited.insert(target.clone()) {
+            return (None, false, true);
+        }
+        let Some(rec) = items
+            .iter()
+            .rev()
+            .find(|r| r.id == target || extract_weave_item_meta(&r.id, &r.item).matches_id(&target))
+        else {
+            // Focused item was GC'd or removed: never stamp a zombie `part_of`.
+            return (None, false, true);
+        };
+        let meta = extract_weave_item_meta(&rec.id, &rec.item);
+        if meta.is_non_conversational_scope() {
+            popped = true;
+            cur_id = meta.parent_id;
+            continue;
+        }
+        let resolved = if popped {
+            Some(meta.canonical_id)
+        } else {
+            Some(target)
+        };
+        return (resolved, meta.branch_on_input, popped);
+    }
+
+    (None, false, true)
 }
 
 /// Looks up the latest live materialized record matching `target_id` across active/known weaves.
@@ -189,6 +248,8 @@ pub(crate) fn extract_weave_item_meta(rec_id: &str, item: &Item) -> WeaveItemMet
             explicit_scope: false,
             branch_on_input: false,
             no_branch: false,
+            half_life_secs: None,
+            entity_type_low: String::new(),
             status_badge: None,
             hinted_mode: None,
         };
@@ -235,6 +296,13 @@ pub(crate) fn extract_weave_item_meta(rec_id: &str, item: &Item) -> WeaveItemMet
         || inner_opt
             .as_ref()
             .is_some_and(|ie| assoc_truthy(ie, &["no_branch?", "no_branch"]));
+    let extract_hl = |m: &BTreeMap<String, Item>| {
+        m.get("half_life")
+            .or_else(|| m.get("half_life_seconds"))
+            .and_then(mapper::item_as_i64)
+            .filter(|&v| v > 0)
+    };
+    let half_life_secs = extract_hl(&entries).or_else(|| inner_opt.as_ref().and_then(extract_hl));
 
     let raw_status = assoc_nonempty_str(&entries, &["active_status"])
         .or_else(|| inner_opt.as_ref().and_then(|ie| assoc_nonempty_str(ie, &["active_status"])))
@@ -288,6 +356,8 @@ pub(crate) fn extract_weave_item_meta(rec_id: &str, item: &Item) -> WeaveItemMet
         explicit_scope,
         branch_on_input,
         no_branch,
+        half_life_secs,
+        entity_type_low,
         status_badge,
         hinted_mode,
     }
@@ -1017,7 +1087,7 @@ pub(crate) fn compute_weave_scope_data_for(
 
     let mut slice_indices: Vec<usize> = (0..n)
         .filter(|&i| match focus_idx {
-            None => metas[i].parent_id.is_none(),
+            None => parent_idx[i].is_none(),
             Some(fidx) => parent_idx[i] == Some(fidx),
         })
         .collect();

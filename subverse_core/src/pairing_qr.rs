@@ -771,7 +771,7 @@ pub(crate) async fn recv_rendezvous_with_resync(
         peer_assoc,
         cap,
         deadline,
-        Duration::from_millis(450),
+        Duration::from_secs(3),
     )
     .await
 }
@@ -956,23 +956,33 @@ pub(crate) fn spawn_qr_presenter_watcher(
             return;
         };
 
-        let (ttl_dur, poll_slice) = if is_headless {
-            // Headless daemons print/expose their QR invite asynchronously without a live modal;
-            // keep the presenter watcher active until scanned or explicitly rotated.
-            (Duration::from_secs(365 * 24 * 3600), Duration::from_millis(2500))
+        let ttl_dur = if is_headless {
+            // Headless daemons expose a standing QR invite with zero background polling:
+            // scanners dial the presenter and push `QrClaim` directly via `PushHead`.
+            Duration::from_secs(365 * 24 * 3600)
         } else {
-            (Duration::from_millis(intro::QR_TTL_MS as u64), Duration::from_millis(450))
+            Duration::from_millis(intro::QR_TTL_MS as u64)
         };
         let deadline = tokio::time::Instant::now() + ttl_dur;
-        while let Some(ev_item) = recv_rendezvous_with_resync_slice(
-            &stream_out.receiver,
-            &peer_assoc,
-            &claim_cap,
-            deadline,
-            poll_slice,
-        )
-        .await
-        {
+        loop {
+            let next_ev = if is_headless {
+                match tokio::time::timeout_at(deadline, stream_out.receiver.recv_async()).await {
+                    Ok(Ok(ev)) => Some(ev),
+                    _ => None,
+                }
+            } else {
+                recv_rendezvous_with_resync_slice(
+                    &stream_out.receiver,
+                    &peer_assoc,
+                    &claim_cap,
+                    deadline,
+                    Duration::from_secs(3),
+                )
+                .await
+            };
+            let Some(ev_item) = next_ev else {
+                break;
+            };
             let Some(entries) = extract_assoc_entries(&ev_item) else {
                 continue;
             };
@@ -1297,6 +1307,11 @@ pub(crate) fn spawn_qr_scanner_handshake(
             }
             return;
         }
+        kcats_p2p::peer_push_head_to_dial_hints(
+            &peer_assoc,
+            &decoded.dial_hints,
+            &claim_write_cap.stream_id,
+        );
 
         let Ok(ack_out) = ack_watch_res else {
             return;

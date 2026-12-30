@@ -5928,7 +5928,11 @@ impl SubverseNode {
                 (fit!("ciphertext"), ct.fit()),
             ])
             .fit();
-            put_items_to_write_stream_async(&peer_assoc, &cap, &[offer_item]).await
+            let res = put_items_to_write_stream_async(&peer_assoc, &cap, &[offer_item]).await;
+            if res.is_ok() {
+                kcats_p2p::peer_push_head_to_dial_hints(&peer_assoc, &hints, &cap.stream_id);
+            }
+            res
         });
 
         if let Err(msg) = write_res {

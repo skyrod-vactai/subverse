@@ -3273,6 +3273,12 @@ pub(crate) fn select_qr_dial_hints(
 
     if let Some(c) = best_circuit {
         hints.push(c);
+    } else if let Some(loopback_circuit) = all_circuits.first().copied().filter(|_| {
+        saved_relays
+            .first()
+            .is_some_and(|r| r.contains("/127.0.0.1/") || r.contains("/::1/"))
+    }) {
+        hints.push(loopback_circuit.clone());
     } else if let Some(r) = saved_relays.first() {
         hints.push(r.clone());
     }
