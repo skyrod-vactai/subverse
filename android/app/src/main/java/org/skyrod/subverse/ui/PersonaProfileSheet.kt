@@ -67,9 +67,6 @@ fun PersonaProfileSheet(
     var bio by remember(mode, initialDraft) {
         mutableStateOf(if (mode == ProfileSheetMode.EditActive) initialDraft?.bio.orEmpty() else "")
     }
-    var shippingAddress by remember(mode, initialDraft) {
-        mutableStateOf(initialDraft?.privateShippingAddress.orEmpty())
-    }
     val fields = remember(mode, initialDraft) {
         mutableStateListOf<ProfileFieldItem>().apply {
             val base = if (mode == ProfileSheetMode.EditActive && initialDraft != null) {
@@ -208,12 +205,6 @@ fun PersonaProfileSheet(
             }
 
             HorizontalDivider()
-            OutlinedTextField(
-                value = shippingAddress,
-                onValueChange = { shippingAddress = it },
-                label = { Text("Private Vault Shipping Address") },
-                modifier = Modifier.fillMaxWidth()
-            )
 
             if (!errorMsg.isNullOrBlank()) {
                 Text(
@@ -241,7 +232,6 @@ fun PersonaProfileSheet(
                         val cleanGlyph = avatarGlyph.trim().ifEmpty { "🙂" }
                         val fieldSnapshot = fields.toList()
                         val bioText = bio.trim()
-                        val shipText = shippingAddress.trim()
                         saving = true
                         errorMsg = null
                         scope.launch(Dispatchers.IO) {
@@ -262,7 +252,7 @@ fun PersonaProfileSheet(
                                 checkedFields = fieldSnapshot,
                                 avatar = null,
                                 clearAvatar = false,
-                                privateShippingAddress = shipText
+                                privateShippingAddress = null
                             )
                             val patchRes = node.applyProfilePatch(patch)
                             withContext(Dispatchers.Main) {

@@ -119,11 +119,6 @@ impl SubverseDesktop {
         } else if self.onboarding.pair_modal_open {
             let overlay = view_link_device_modal(&self.onboarding, dark).map(Message::Onboarding);
             root_stack = root_stack.push(opaque(overlay));
-        } else if self.onboarding.upgrade_modal_open {
-            let overlay =
-                view_upgrade_delegation_modal(&self.onboarding, &self.delegation_info, dark)
-                    .map(Message::Onboarding);
-            root_stack = root_stack.push(opaque(overlay));
         } else if let Some(ref pending) = self.onboarding.online_accept {
             let overlay = view_online_accept_modal(pending, dark).map(Message::Onboarding);
             root_stack = root_stack.push(opaque(overlay));
@@ -931,32 +926,14 @@ impl SubverseDesktop {
                     .spacing(1),
                 );
                 profile_head = profile_head.push(horizontal_space());
-                if self.delegation_info.can_upgrade_to_direct {
-                    let upgrade_label = if !self.delegation_info.supports_chain_delegation {
-                        "🔑 Legacy 1-Hop Key · Upgrade for Multi-Device".to_string()
-                    } else {
-                        format!(
-                            "🔗 {}-hop Chained · Upgrade",
-                            self.delegation_info.hop_depth
-                        )
-                    };
-                    profile_head = profile_head.push(
-                        button(text(upgrade_label).size(11))
-                            .padding([3, 8])
-                            .style(subtle_button(dark, true, 6.0))
-                            .on_press(Message::Onboarding(OnboardingAction::OpenUpgradeModal)),
-                    );
-                } else {
-                    profile_head = profile_head.push(
-                        selectable_text(format!(
-                            "🛡️ {}-hop Direct · {} Device(s)",
-                            self.delegation_info.hop_depth.max(1),
-                            self.delegation_info.known_device_count.max(1)
-                        ))
-                        .size(11)
-                        .color(p.ok),
-                    );
-                }
+                profile_head = profile_head.push(
+                    selectable_text(format!(
+                        "🛡️ {} Device(s)",
+                        self.delegation_info.known_device_count.max(1)
+                    ))
+                    .size(11)
+                    .color(p.ok),
+                );
 
                 let mut drawer_col = column![
                     profile_head,
@@ -1217,13 +1194,15 @@ impl SubverseDesktop {
                                 );
                             }
                         }
-                        if !w.is_running {
-                            title_row = title_row.push(text("⏸").size(12).font(EMOJI_FONT));
-                        }
-                        if w.is_muted {
-                            title_row = title_row.push(text("🔕").size(12).font(EMOJI_FONT));
-                        } else if !w.notify_inherited {
-                            title_row = title_row.push(text("⚡").size(12).font(EMOJI_FONT));
+                        if w.weave_id != "workspace" {
+                            if !w.is_running {
+                                title_row = title_row.push(text("⏸").size(12).font(EMOJI_FONT));
+                            }
+                            if w.is_muted {
+                                title_row = title_row.push(text("🔕").size(12).font(EMOJI_FONT));
+                            } else if !w.notify_inherited {
+                                title_row = title_row.push(text("⚡").size(12).font(EMOJI_FONT));
+                            }
                         }
                         let pending_count = self
                             .pending_intros
@@ -1292,7 +1271,7 @@ impl SubverseDesktop {
                                 ]
                                 .spacing(6)
                                 .align_y(Alignment::Center);
-                                if !hw.is_running {
+                                if hw.weave_id != "workspace" && !hw.is_running {
                                     htitle = htitle.push(text("⏸").size(11).font(EMOJI_FONT));
                                 }
                                 list = list.push(

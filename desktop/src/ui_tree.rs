@@ -1633,6 +1633,9 @@ fn render_ui_node<'a>(
                     if let Some(val_node) = tree.nodes.get(f.value_node as usize) {
                         if let Some(preview) = scalar_preview(val_node) {
                             scalar_chips.push((f.key.as_str(), preview));
+                        } else if matches!(val_node.kind, UiKind::ProgressBar { .. }) {
+                            field_rows =
+                                field_rows.push(render_ui_node(tree, val_node, ctx, false, false));
                         } else {
                             field_rows = field_rows.push(
                                 column![

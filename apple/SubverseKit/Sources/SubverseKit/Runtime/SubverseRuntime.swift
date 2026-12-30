@@ -817,10 +817,14 @@ public final class SubverseRuntime {
         }
     }
 
-    public func startQrIntro(choice: IntroIdentityChoice) async {
+    public func startQrIntro(choice: IntroIdentityChoice? = nil) async {
         guard let node else { return }
         let stage = await Task.detached(priority: .userInitiated) {
-            node.startQrIntroWithChoice(choice: choice)
+            if let choice {
+                node.startQrIntroWithChoice(choice: choice)
+            } else {
+                node.startQrIntroduction()
+            }
         }.value
         self.qrIntroStage = stage
     }

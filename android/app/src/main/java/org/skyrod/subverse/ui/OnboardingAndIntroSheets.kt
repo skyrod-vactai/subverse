@@ -109,7 +109,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.skyrod.subverse.ffi.AvatarUpload
 import org.skyrod.subverse.ffi.ContactProvenance
-import org.skyrod.subverse.ffi.DeviceDelegationInfo
 import org.skyrod.subverse.ffi.IntroPolicy
 import org.skyrod.subverse.ffi.OnboardingStage
 import org.skyrod.subverse.ffi.OnboardingStatus
@@ -169,8 +168,6 @@ fun GettingStartedScreen(
             ProfileFieldItem(ProfileFieldKind.ORGANIZATION, "Organization", "", false)
         )
     }
-    var privateShipping by remember { mutableStateOf("") }
-    var saveShippingPrivately by remember { mutableStateOf(true) }
     var avatarUpload by remember { mutableStateOf<AvatarUpload?>(null) }
 
     // Prevent screenshots / screen recordings while 12-word recovery phrase is displayed!
@@ -218,10 +215,6 @@ fun GettingStartedScreen(
                             profileFields.clear()
                             profileFields.addAll(draft.fields)
                         }
-                        if (draft.privateShippingAddress.isNotBlank()) {
-                            privateShipping = draft.privateShippingAddress
-                            saveShippingPrivately = draft.saveShippingPrivately
-                        }
                         errorMsg = null
                     }
                 } else {
@@ -247,10 +240,6 @@ fun GettingStartedScreen(
                         if (draft.fields.isNotEmpty()) {
                             profileFields.clear()
                             profileFields.addAll(draft.fields)
-                        }
-                        if (draft.privateShippingAddress.isNotBlank()) {
-                            privateShipping = draft.privateShippingAddress
-                            saveShippingPrivately = draft.saveShippingPrivately
                         }
                         errorMsg = null
                     }
@@ -983,38 +972,16 @@ fun GettingStartedScreen(
                     }
 
                     HorizontalDivider()
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Checkbox(
-                            checked = saveShippingPrivately,
-                            onCheckedChange = { saveShippingPrivately = it }
-                        )
-                        Text(
-                            text = "Save shipping address to Private Vault only (never public)",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                    OutlinedTextField(
-                        value = privateShipping,
-                        onValueChange = { privateShipping = it },
-                        label = { Text("Private Vault Shipping Address") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
 
                     Button(
                         onClick = {
                             scope.launch(Dispatchers.IO) {
-                                val privAddr = privateShipping.trim().takeIf {
-                                    saveShippingPrivately && it.isNotEmpty()
-                                }
                                 val out = node.completeProfileSetup(
                                     displayName,
                                     bio,
                                     profileFields.toList(),
                                     avatarUpload,
-                                    privAddr
+                                    null
                                 )
                                 val next = node.onboardingStatus()
                                 withContext(Dispatchers.Main) {
@@ -1837,93 +1804,6 @@ fun LinkNewDeviceSheet(
             Spacer(modifier = Modifier.height(12.dp))
         }
     }
-}
-
-@Composable
-fun UpgradeDelegationDialog(
-    node: SubverseNode,
-    info: DeviceDelegationInfo,
-    onDismiss: () -> Unit,
-    onUpgraded: () -> Unit
-) {
-    val scope = rememberCoroutineScope()
-    var phrase by remember { mutableStateOf("") }
-    var passphrase by remember { mutableStateOf("") }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
-
-    val dialogTitle = if (!info.supportsChainDelegation) {
-        "🔑 Upgrade Key for Multi-Device"
-    } else {
-        "🛡️ Upgrade to 1-Hop Direct"
-    }
-    val dialogBody = if (!info.supportsChainDelegation) {
-        "This device uses a legacy 1-hop key that cannot delegate to other devices yet. Enter your 12-word recovery phrase once to upgrade it in place — your Subverse address and streams stay the same."
-    } else {
-        "Current path depth: ${info.hopDepth}-hop chained. Enter your 12-word recovery phrase once to mint a direct 1-hop root delegation without changing existing streams."
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(dialogTitle) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = dialogBody,
-                    style = MaterialTheme.typography.bodySmall
-                )
-                OutlinedTextField(
-                    value = phrase,
-                    onValueChange = { phrase = it },
-                    label = { Text("12-word recovery phrase") },
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = passphrase,
-                    onValueChange = { passphrase = it },
-                    label = { Text("Optional passphrase") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (!errorMsg.isNullOrBlank()) {
-                    SelectionContainer {
-                        Text(
-                            text = errorMsg!!,
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                enabled = phrase.isNotBlank(),
-                onClick = {
-                    val p = phrase
-                    val pp = passphrase
-                    scope.launch(Dispatchers.IO) {
-                        val out = node.upgradeDelegationWithMnemonic(p, pp)
-                        withContext(Dispatchers.Main) {
-                            if (out.ok) {
-                                phrase = ""
-                                passphrase = ""
-                                onUpgraded()
-                            } else {
-                                errorMsg = out.errorMessage
-                            }
-                        }
-                    }
-                }
-            ) {
-                Text("Upgrade")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
-        }
-    )
 }
 
 @Composable

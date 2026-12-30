@@ -97,15 +97,12 @@ public struct OnboardingFlowView: View {
         ProfileFieldItem(kind: .organization, label: "Organization", value: "", publishPublic: false),
         ProfileFieldItem(kind: .address, label: "Address", value: "", publishPublic: false),
     ]
-    @State private var privateShipping: String = ""
-    @State private var saveShippingPrivately: Bool = true
     @State private var avatarUpload: AvatarUpload?
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var showVcardImporter: Bool = false
     @State private var profileError: String?
 
-    // Pair existing device (paste QR payload in M1; camera QR arrives in M5)
-    @State private var pairPayloadInput: String = ""
+    // Pair existing device
     @State private var pairStatusMessage: String?
 
     public init(runtime: SubverseRuntime) {
@@ -699,18 +696,6 @@ public struct OnboardingFlowView: View {
                 }
             }
 
-            Divider()
-
-            VStack(alignment: .leading, spacing: 6) {
-                Toggle("Save Private Shipping Address (Encrypted Vault Only)", isOn: $saveShippingPrivately)
-                    .font(.footnote.weight(.medium))
-                if saveShippingPrivately {
-                    TextField("Shipping Address (never public)", text: $privateShipping, axis: .vertical)
-                        .textFieldStyle(.roundedBorder)
-                        .lineLimit(2...3)
-                }
-            }
-
             if let profileError {
                 Text(profileError)
                     .font(.footnote)
@@ -721,15 +706,12 @@ public struct OnboardingFlowView: View {
                 profileError = nil
                 Task {
                     let cleanName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let shipping = saveShippingPrivately && !privateShipping.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? privateShipping.trimmingCharacters(in: .whitespacesAndNewlines)
-                        : nil
                     let outcome = await runtime.completeProfileSetup(
                         displayName: cleanName.isEmpty ? "Subverse User" : cleanName,
                         bio: bio.trimmingCharacters(in: .whitespacesAndNewlines),
                         checkedFields: fields,
                         avatar: avatarUpload,
-                        privateShippingAddress: shipping
+                        privateShippingAddress: nil
                     )
                     if let outcome, !outcome.ok {
                         profileError = outcome.errorMessage ?? "Could not complete profile setup"
@@ -760,9 +742,5 @@ public struct OnboardingFlowView: View {
         if !draft.displayName.isEmpty { displayName = draft.displayName }
         if !draft.bio.isEmpty { bio = draft.bio }
         if !draft.fields.isEmpty { fields = draft.fields }
-        if !draft.privateShippingAddress.isEmpty {
-            privateShipping = draft.privateShippingAddress
-            saveShippingPrivately = draft.saveShippingPrivately
-        }
     }
 }

@@ -679,12 +679,8 @@ impl SubverseDesktop {
                     self.onboarding.profile_modal_open = false;
                     self.onboarding.error = None;
                 } else {
-                    let draft = self.node.active_persona_profile_draft();
-                    self.onboarding.open_create_persona_modal(
-                        &self.new_persona_name,
-                        &self.new_persona_glyph,
-                        draft.private_shipping_address,
-                    );
+                    self.onboarding
+                        .open_create_persona_modal(&self.new_persona_name, &self.new_persona_glyph);
                 }
                 self.new_persona_form_open = false;
             }
@@ -771,23 +767,6 @@ impl SubverseDesktop {
                 }
                 self.refresh_weaves();
                 self.refresh_stack_and_suggestions();
-            }
-
-            Message::StartFreshAnonChat(existing_wid) => {
-                match self.node.start_fresh_anon_chat(existing_wid) {
-                    Ok(new_wid) => {
-                        self.last_error = None;
-                        self.status_note = Some(
-                            "Started fresh anonymous conversation — link it later only if you choose"
-                                .to_string(),
-                        );
-                        self.refresh_weaves();
-                        self.select_weave(new_wid);
-                    }
-                    Err(msg) => {
-                        self.last_error = Some(msg);
-                    }
-                }
             }
 
             Message::UnmaskWeaveAs(target_root) => {
@@ -2555,31 +2534,18 @@ impl SubverseDesktop {
                         publish_public: false,
                     });
                 }
-                OnboardingAction::PrivateShippingChanged(v) => {
-                    self.onboarding.private_shipping = v;
-                }
-                OnboardingAction::SaveShippingPrivatelyToggled(b) => {
-                    self.onboarding.save_shipping_privately = b;
-                }
                 OnboardingAction::CloseProfileModal => {
                     self.onboarding.profile_modal_open = false;
                     self.onboarding.error = None;
                 }
                 OnboardingAction::CompleteProfile => {
                     if self.onboarding.status.stage != OnboardingStage::Ready {
-                        let priv_ship = if self.onboarding.save_shipping_privately
-                            && !self.onboarding.private_shipping.trim().is_empty()
-                        {
-                            Some(self.onboarding.private_shipping.clone())
-                        } else {
-                            None
-                        };
                         let out = self.node.complete_profile_setup(
                             self.onboarding.profile_display_name.clone(),
                             self.onboarding.profile_bio.clone(),
                             self.onboarding.profile_fields.clone(),
                             self.onboarding.avatar_upload.clone(),
-                            priv_ship,
+                            None,
                         );
                         if out.ok {
                             self.onboarding.error = None;
@@ -2599,11 +2565,6 @@ impl SubverseDesktop {
                         }
                         let glyph_opt = (!self.onboarding.profile_avatar_glyph.trim().is_empty())
                             .then(|| self.onboarding.profile_avatar_glyph.trim().to_string());
-                        let priv_ship = Some(if self.onboarding.save_shipping_privately {
-                            self.onboarding.private_shipping.trim().to_string()
-                        } else {
-                            String::new()
-                        });
                         if self.onboarding.profile_modal_mode == ProfileModalMode::CreateNew {
                             if let Err(msg) = self
                                 .node
@@ -2621,7 +2582,7 @@ impl SubverseDesktop {
                                 checked_fields: Some(self.onboarding.profile_fields.clone()),
                                 avatar: self.onboarding.avatar_upload.clone(),
                                 clear_avatar: self.onboarding.profile_avatar_cleared,
-                                private_shipping_address: priv_ship,
+                                private_shipping_address: None,
                             },
                         ) {
                             Ok(new_ident) => {
@@ -2690,23 +2651,6 @@ impl SubverseDesktop {
                     match self.node.start_qr_introduction_as(choice) {
                         Ok(st) => {
                             self.onboarding.qr_error = None;
-                            self.onboarding.sync_qr_stage(st);
-                            self.refresh_weaves();
-                        }
-                        Err(msg) => self.onboarding.qr_error = Some(msg),
-                    }
-                }
-                OnboardingAction::QrSelectFreshAnon => {
-                    self.onboarding.qr_identity_choice = IntroIdentityChoice::FreshAnonymous;
-                    match self
-                        .node
-                        .start_qr_introduction_as(IntroIdentityChoice::FreshAnonymous)
-                    {
-                        Ok(st) => {
-                            self.onboarding.qr_error = None;
-                            let minted = self.node.active_persona().root_address;
-                            self.onboarding.qr_identity_choice =
-                                IntroIdentityChoice::Existing { root_address: minted };
                             self.onboarding.sync_qr_stage(st);
                             self.refresh_weaves();
                         }
@@ -2888,37 +2832,6 @@ impl SubverseDesktop {
                         self.refresh_weaves();
                     } else {
                         self.onboarding.pair_error = out.error_message;
-                    }
-                }
-                OnboardingAction::OpenUpgradeModal => {
-                    self.onboarding.upgrade_modal_open = true;
-                    self.onboarding.upgrade_error = None;
-                }
-                OnboardingAction::CloseUpgradeModal => {
-                    self.onboarding.upgrade_modal_open = false;
-                    self.onboarding.upgrade_phrase.clear();
-                    self.onboarding.upgrade_passphrase.clear();
-                    self.onboarding.upgrade_error = None;
-                }
-                OnboardingAction::UpgradePhraseChanged(v) => {
-                    self.onboarding.upgrade_phrase = v;
-                }
-                OnboardingAction::UpgradePassphraseChanged(v) => {
-                    self.onboarding.upgrade_passphrase = v;
-                }
-                OnboardingAction::SubmitUpgradeDelegation => {
-                    let phrase = self.onboarding.upgrade_phrase.clone();
-                    let pass = self.onboarding.upgrade_passphrase.clone();
-                    let out = self.node.upgrade_delegation_with_mnemonic(phrase, pass);
-                    if out.ok {
-                        self.onboarding.upgrade_modal_open = false;
-                        self.onboarding.upgrade_phrase.clear();
-                        self.onboarding.upgrade_passphrase.clear();
-                        self.onboarding.upgrade_error = None;
-                        self.delegation_info = self.node.device_delegation_info();
-                        self.status_note = Some("Upgraded to 1-hop direct delegation".to_string());
-                    } else {
-                        self.onboarding.upgrade_error = out.error_message;
                     }
                 }
                 OnboardingAction::IdBadge(action) => {

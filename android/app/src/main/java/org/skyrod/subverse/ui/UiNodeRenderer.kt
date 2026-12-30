@@ -1128,25 +1128,71 @@ fun UiNodeView(
                     }
 
                     if (k.fields.isNotEmpty()) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            k.fields.forEach { f ->
-                                val vIdx = f.valueNode.toInt()
-                                if (vIdx in tree.nodes.indices) {
-                                    val vText = scalarTextPreview(tree.nodes[vIdx])
-                                    if (vText != null) {
-                                        Surface(
-                                            shape = RoundedCornerShape(6.dp),
-                                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                        val scalarFields = mutableListOf<Pair<String, String>>()
+                        val nonScalarFields = mutableListOf<Pair<String, UiNode>>()
+                        k.fields.forEach { f ->
+                            val vIdx = f.valueNode.toInt()
+                            if (vIdx in tree.nodes.indices) {
+                                val valNode = tree.nodes[vIdx]
+                                val vText = scalarTextPreview(valNode)
+                                if (vText != null) {
+                                    scalarFields.add(f.key to vText)
+                                } else {
+                                    nonScalarFields.add(f.key to valNode)
+                                }
+                            }
+                        }
+
+                        if (nonScalarFields.isNotEmpty()) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                nonScalarFields.forEach { (key, valNode) ->
+                                    if (valNode.kind is UiKind.ProgressBar) {
+                                        UiNodeView(
+                                            tree = tree,
+                                            node = valNode,
+                                            callbacks = callbacks,
+                                            showActions = false
+                                        )
+                                    } else {
+                                        Column(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
                                         ) {
                                             Text(
-                                                text = "${f.key}: $vText",
+                                                text = key,
                                                 style = MaterialTheme.typography.labelSmall,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            UiNodeView(
+                                                tree = tree,
+                                                node = valNode,
+                                                callbacks = callbacks,
+                                                showActions = false
                                             )
                                         }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (scalarFields.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                scalarFields.forEach { (key, vText) ->
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                    ) {
+                                        Text(
+                                            text = "$key: $vText",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
                                     }
                                 }
                             }

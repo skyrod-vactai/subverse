@@ -11,9 +11,9 @@ use iced::{Alignment, Background, Color, ContentFit, Element, Font, Length};
 use qrcode::{EcLevel, QrCode};
 use std::time::Instant;
 use subverse_core::{
-    AvatarUpload, ContactProvenance, DeviceDelegationInfo, IntroIdentityChoice, IntroPolicy,
-    OnboardingStage, OnboardingStatus, PairDeviceStage, ParsedProfileDraft, PersonaInfo,
-    ProfileFieldItem, ProfileFieldKind, QrIntroStage,
+    AvatarUpload, ContactProvenance, IntroIdentityChoice, IntroPolicy, OnboardingStage,
+    OnboardingStatus, PairDeviceStage, ParsedProfileDraft, PersonaInfo, ProfileFieldItem,
+    ProfileFieldKind, QrIntroStage,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,8 +64,6 @@ pub struct OnboardingUiState {
     pub profile_display_name: String,
     pub profile_bio: String,
     pub profile_fields: Vec<ProfileFieldItem>,
-    pub private_shipping: String,
-    pub save_shipping_privately: bool,
     pub avatar_upload: Option<AvatarUpload>,
     pub avatar_preview: Option<iced_image::Handle>,
     pub profile_modal_open: bool,
@@ -99,12 +97,6 @@ pub struct OnboardingUiState {
     pub pair_modal_open: bool,
     pub pair_uri_input: String,
     pub pair_error: Option<String>,
-
-    // Delegation upgrade modal state
-    pub upgrade_modal_open: bool,
-    pub upgrade_phrase: String,
-    pub upgrade_passphrase: String,
-    pub upgrade_error: Option<String>,
 }
 
 impl OnboardingUiState {
@@ -124,8 +116,6 @@ impl OnboardingUiState {
             profile_display_name: default_name.to_string(),
             profile_bio: String::new(),
             profile_fields: Self::default_blank_profile_fields(),
-            private_shipping: String::new(),
-            save_shipping_privately: true,
             avatar_upload: None,
             avatar_preview: None,
             profile_modal_open: false,
@@ -153,10 +143,6 @@ impl OnboardingUiState {
             pair_modal_open: false,
             pair_uri_input: String::new(),
             pair_error: None,
-            upgrade_modal_open: false,
-            upgrade_phrase: String::new(),
-            upgrade_passphrase: String::new(),
-            upgrade_error: None,
         };
         s.sync_qr_cache();
         s
@@ -185,12 +171,7 @@ impl OnboardingUiState {
         ]
     }
 
-    pub fn open_create_persona_modal(
-        &mut self,
-        initial_name: &str,
-        initial_glyph: &str,
-        private_shipping: String,
-    ) {
+    pub fn open_create_persona_modal(&mut self, initial_name: &str, initial_glyph: &str) {
         self.profile_modal_open = true;
         self.profile_modal_mode = ProfileModalMode::CreateNew;
         self.profile_display_name = initial_name.to_string();
@@ -201,8 +182,6 @@ impl OnboardingUiState {
         };
         self.profile_bio.clear();
         self.profile_fields = Self::default_blank_profile_fields();
-        self.private_shipping = private_shipping;
-        self.save_shipping_privately = true;
         self.avatar_upload = None;
         self.avatar_preview = None;
         self.profile_avatar_cleared = false;
@@ -229,8 +208,6 @@ impl OnboardingUiState {
         } else {
             draft.fields
         };
-        self.private_shipping = draft.private_shipping_address;
-        self.save_shipping_privately = draft.save_shipping_privately;
         self.avatar_upload = None;
         self.avatar_preview = avatar_preview;
         self.profile_avatar_cleared = false;
@@ -246,10 +223,6 @@ impl OnboardingUiState {
         }
         if !draft.fields.is_empty() {
             self.profile_fields = draft.fields;
-        }
-        if !draft.private_shipping_address.trim().is_empty() {
-            self.private_shipping = draft.private_shipping_address;
-            self.save_shipping_privately = draft.save_shipping_privately;
         }
     }
 
@@ -374,8 +347,6 @@ pub enum OnboardingAction {
     FieldValueChanged(usize, String),
     FieldPublicToggled(usize, bool),
     AddContactField(ProfileFieldKind),
-    PrivateShippingChanged(String),
-    SaveShippingPrivatelyToggled(bool),
     CompleteProfile,
     CloseProfileModal,
 
@@ -385,7 +356,6 @@ pub enum OnboardingAction {
     ScanUriChanged(String),
     SubmitScannedQr,
     QrSelectExistingPersona(String),
-    QrSelectFreshAnon,
     QrSelectNewNamedMode,
     QrNewPersonaNameChanged(String),
     QrNewPersonaGlyphChanged(String),
@@ -407,7 +377,7 @@ pub enum OnboardingAction {
     BrokerNoteChanged(String),
     SubmitBrokerIntro,
 
-    // Device pairing & 1-hop delegation upgrade
+    // Device pairing
     ChoosePairDevice,
     CopyPairQrPayload(String),
     OpenLinkDeviceModal,
@@ -415,11 +385,6 @@ pub enum OnboardingAction {
     PairUriChanged(String),
     SubmitPairUri,
     ConfirmDevicePair(String),
-    OpenUpgradeModal,
-    CloseUpgradeModal,
-    UpgradePhraseChanged(String),
-    UpgradePassphraseChanged(String),
-    SubmitUpgradeDelegation,
 
     // Visual hash / ID badge interactions
     IdBadge(IdBadgeAction),
@@ -1132,15 +1097,6 @@ pub fn view_qr_intro_modal<'a>(
             ));
             chip_els.push(btn.into());
         }
-        let fresh_sel = matches!(ui.qr_identity_choice, IntroIdentityChoice::FreshAnonymous);
-        let fresh_base = button(text("🕶️ Fresh Anonymous").size(11)).padding([4, 9]);
-        let fresh_btn = if fresh_sel {
-            fresh_base.style(primary_button(dark, 6.0))
-        } else {
-            fresh_base.style(subtle_button(dark, false, 6.0))
-        }
-        .on_press(OnboardingAction::QrSelectFreshAnon);
-        chip_els.push(fresh_btn.into());
         let new_named_sel = matches!(ui.qr_identity_choice, IntroIdentityChoice::NewNamed { .. });
         let new_named_base = button(text("+ New Persona").size(11)).padding([4, 9]);
         let new_named_btn = if new_named_sel {
@@ -1586,91 +1542,6 @@ pub fn view_link_device_modal<'a>(
     .into()
 }
 
-pub fn view_upgrade_delegation_modal<'a>(
-    ui: &'a OnboardingUiState,
-    info: &'a DeviceDelegationInfo,
-    dark: bool,
-) -> Element<'a, OnboardingAction> {
-    let p = Palette::for_theme(dark);
-
-    let (modal_title, modal_desc) = if !info.supports_chain_delegation {
-        (
-            "🔑 Upgrade Legacy Key for Multi-Device",
-            "This device uses a legacy 1-hop key that cannot delegate to other devices yet. Enter your 12-word recovery phrase once to upgrade it in place (your address and streams stay the same)."
-                .to_string(),
-        )
-    } else {
-        (
-            "🛡️ Upgrade to 1-Hop Direct Delegation",
-            format!(
-                "Current path depth: {}-hop chained. Enter your 12-word recovery phrase once to sign a direct 1-hop root delegation without changing any existing streams.",
-                info.hop_depth
-            ),
-        )
-    };
-
-    let header = row![
-        text(modal_title)
-            .size(16)
-            .color(p.text_primary),
-        horizontal_space(),
-        button(text("✕ Cancel").size(12))
-            .padding([4, 10])
-            .style(subtle_button(dark, false, 6.0))
-            .on_press(OnboardingAction::CloseUpgradeModal),
-    ]
-    .align_y(Alignment::Center);
-
-    let mut col = column![
-        header,
-        horizontal_rule(1),
-        text(modal_desc)
-        .size(12)
-        .color(p.text_muted),
-        text_input(
-            "12 BIP-39 recovery words separated by spaces",
-            &ui.upgrade_phrase,
-        )
-        .size(13)
-        .font(Font::MONOSPACE)
-        .on_input(OnboardingAction::UpgradePhraseChanged),
-        text_input(
-            "Optional BIP-39 passphrase (leave empty if none)",
-            &ui.upgrade_passphrase,
-        )
-        .size(12)
-        .on_input(OnboardingAction::UpgradePassphraseChanged),
-        row![
-            horizontal_space(),
-            button(text("Upgrade Now →").size(13))
-                .padding([8, 16])
-                .style(primary_button(dark, 8.0))
-                .on_press(OnboardingAction::SubmitUpgradeDelegation),
-        ],
-    ]
-    .spacing(10);
-
-    if let Some(ref err) = ui.upgrade_error {
-        col = col.push(selectable_text(err.as_str()).size(12).color(p.danger));
-    }
-
-    container(
-        container(col)
-            .padding(20)
-            .max_width(520.0)
-            .style(card_box(dark, true, 12.0)),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center)
-    .style(move |_theme| container::Style {
-        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.78))),
-        ..Default::default()
-    })
-    .into()
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_profile_form_body<'a>(
     ui: &'a OnboardingUiState,
@@ -1844,23 +1715,6 @@ fn render_profile_form_body<'a>(
             .spacing(6),
         )
         .push(horizontal_rule(1))
-        .push(
-            checkbox(
-                "Save shipping address to Private Encrypted Vault only (never public)",
-                ui.save_shipping_privately,
-            )
-            .size(14)
-            .text_size(12)
-            .on_toggle(OnboardingAction::SaveShippingPrivatelyToggled),
-        )
-        .push(
-            text_input(
-                "Private shipping address (stored only in your encrypted Vault)",
-                &ui.private_shipping,
-            )
-            .size(12)
-            .on_input(OnboardingAction::PrivateShippingChanged),
-        )
         .push(footer_row);
 
     col.into()

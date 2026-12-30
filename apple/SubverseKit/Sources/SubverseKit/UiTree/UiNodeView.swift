@@ -1013,12 +1013,17 @@ public struct UiNodeView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(fields, id: \.key) { field in
                         if let val = nodeMap[field.valueNode] {
-                            HStack(alignment: .top, spacing: 8) {
-                                Text(field.key)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .frame(minWidth: 70, alignment: .leading)
+                            if case .progressBar = val.kind {
                                 UiNodeView(node: val, nodeMap: nodeMap, inStackContext: inStackContext, callbacks: callbacks, depth: depth + 1)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            } else {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text(field.key)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .frame(minWidth: 70, alignment: .leading)
+                                    UiNodeView(node: val, nodeMap: nodeMap, inStackContext: inStackContext, callbacks: callbacks, depth: depth + 1)
+                                }
                             }
                         }
                     }
