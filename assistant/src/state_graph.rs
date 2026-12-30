@@ -32,9 +32,9 @@ use tokio::task::JoinSet;
 
 pub const DEFAULT_MAX_DEPTH: u32 = 2;
 pub const DEFAULT_MAX_ITERATIONS: u32 = 12;
-/// Approximate character threshold above which `state_asst_fold` compacts verbose tool scrapes
-/// so multi-page research leaves enough output headroom inside 8,192-token LocalAI slots.
-const CONTEXT_FOLD_CHAR_THRESHOLD: usize = 10_000;
+/// Approximate character threshold above which `state_asst_fold` compacts verbose tool scrapes.
+/// Sized for 64K-token LocalAI slots (with deterministic overflow compaction fallback for smaller 8K models).
+const CONTEXT_FOLD_CHAR_THRESHOLD: usize = 80_000;
 
 fn is_context_overflow_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
@@ -986,7 +986,12 @@ impl StateGraphEngine {
                     .filter(|s| !s.is_empty())
                 {
                     sys_prompt.push_str("\n\n## Pre-Activated Graph Entities in Scope\n");
-                    sys_prompt.push_str(g_ctx);
+                    let mut chars = g_ctx.chars();
+                    let kept: String = chars.by_ref().take(4_000).collect();
+                    sys_prompt.push_str(&kept);
+                    if chars.next().is_some() {
+                        sys_prompt.push_str("\n…[additional graph entities available via ask_graph]");
+                    }
                 }
 
                 // Use the fast `small` tier (`--small-model` or `--model` with `reasoning_effort: none`)
