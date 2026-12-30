@@ -258,6 +258,13 @@ impl SubverseDesktop {
             root_stack = root_stack.push(modal_backdrop_layer(self.view_peek_id_modal(peek), 24));
         }
 
+        if let Some(ref id_res) = self.identity_resolution_modal {
+            root_stack = root_stack.push(modal_backdrop_layer(
+                self.view_identity_resolution_modal(id_res),
+                24,
+            ));
+        }
+
         if let Some((_, ref msg)) = self.copy_toast {
             let toast_pill = container(
                 text(msg.as_str())

@@ -421,6 +421,148 @@ public struct PeekIdSheet: View {
     }
 }
 
+/// Sheet presenting how a merged `signerAddress` resolved to `canonicalAddress` via mutual `same_actor_as` proofs.
+public struct IdentityResolutionSheet: View {
+    public let view: IdentityResolutionView
+    @Environment(\.dismiss) private var dismiss
+    @State private var copiedSigner = false
+
+    public init(view: IdentityResolutionView) {
+        self.view = view
+    }
+
+    public var body: some View {
+        let shownTitle = view.isOwn ? "\(view.canonicalName) (You)" : view.canonicalName
+
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("DISPLAYED AS")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 12) {
+                            if !view.canonicalAddress.isEmpty {
+                                VisualHashAvatar(rootId: view.canonicalAddress, size: 42)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(shownTitle)
+                                    .font(.headline)
+                                    .textSelection(.enabled)
+                                Text("Why selected: \(view.selectionReason)")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.accentColor)
+                                    .textSelection(.enabled)
+                                Text(view.canonicalAddress)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+
+                    if view.signerAddress != view.canonicalAddress && !view.signerAddress.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("SIGNED BY STREAM AUTHOR")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 12) {
+                                VisualHashAvatar(rootId: view.signerAddress, size: 36)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(view.signerName)
+                                        .font(.subheadline.weight(.semibold))
+                                        .textSelection(.enabled)
+                                    Text(view.signerAddress)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                                Spacer()
+                                Button {
+                                    PlatformClipboard.copy(view.signerAddress)
+                                    copiedSigner = true
+                                } label: {
+                                    Label(copiedSigner ? "Copied" : "Copy", systemImage: copiedSigner ? "checkmark" : "doc.on.doc")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+                    }
+
+                    if view.members.count > 1 {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("MERGED EQUIVALENCE GROUP (\(view.members.count))")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            ForEach(view.members, id: \.address) { m in
+                                let tags = [
+                                    m.role,
+                                    m.isSigner ? "signer" : nil,
+                                    m.isLocalPersona ? "local key" : nil
+                                ].compactMap { $0 }.joined(separator: " · ")
+                                HStack(spacing: 8) {
+                                    VisualHashAvatar(rootId: m.address, size: 22)
+                                    Text(m.displayName)
+                                        .font(.callout.weight(.medium))
+                                        .textSelection(.enabled)
+                                    Text("(\(tags))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text(String(m.address.prefix(10)))
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+                    }
+
+                    if !view.proofs.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("VERIFIED MUTUAL ASSERTIONS (\(view.proofs.count))")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            ForEach(Array(view.proofs.enumerated()), id: \.offset) { _, pr in
+                                let lbl = pr.label.map { " · \"\($0)\"" } ?? ""
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("✓ \(pr.fromName) ──same_actor_as──▶ \(pr.toName)")
+                                        .font(.caption.weight(.medium))
+                                        .textSelection(.enabled)
+                                    Text("role: \(pr.role)\(lbl) · scope: \(pr.scope) · \(pr.verifiedAtDisplay)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+                    }
+                }
+                .padding(18)
+            }
+            .navigationTitle("🔗 Identity Resolution")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .frame(minWidth: 420, minHeight: 380)
+    }
+}
+
 public enum PlatformClipboard {
     public static func copy(_ text: String) {
         #if os(iOS)

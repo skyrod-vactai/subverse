@@ -1,5 +1,6 @@
 #[allow(unused_imports)]
 use crate::*;
+use crate::selectable_text::selectable_text;
 #[allow(unused_imports)]
 use iced::widget::column;
 
@@ -1827,6 +1828,12 @@ impl SubverseDesktop {
                 UiAction::IdBadge(action) => {
                     return self.handle_id_badge_action(action);
                 }
+                UiAction::InspectIdentityResolution { signer_id } => {
+                    self.identity_resolution_modal = Some(
+                        self.node
+                            .explain_identity_resolution(signer_id, self.active_weave_id.clone()),
+                    );
+                }
                 UiAction::FocusScope { target_id } => {
                     if let Some(wid) = self.active_weave_id.clone() {
                         self.node.set_weave_focus(wid, Some(target_id));
@@ -1836,7 +1843,9 @@ impl SubverseDesktop {
             },
 
             Message::CloseLightbox => {
-                if self.peek_id.is_some() {
+                if self.identity_resolution_modal.is_some() {
+                    self.identity_resolution_modal = None;
+                } else if self.peek_id.is_some() {
                     self.peek_id = None;
                 } else if self.lightbox.is_some() {
                     self.lightbox = None;
@@ -2952,6 +2961,18 @@ impl SubverseDesktop {
                 self.peek_id = None;
             }
 
+            Message::OpenIdentityResolution(signer_id) => {
+                self.peek_id = None;
+                self.identity_resolution_modal = Some(
+                    self.node
+                        .explain_identity_resolution(signer_id, self.active_weave_id.clone()),
+                );
+            }
+
+            Message::CloseIdentityResolution => {
+                self.identity_resolution_modal = None;
+            }
+
             Message::ClearCopyToast(seq) => {
                 if let Some((active_seq, _)) = self.copy_toast {
                     if active_seq == seq {
@@ -3117,6 +3138,10 @@ impl SubverseDesktop {
                     .size(11)
                     .color(p.text_muted),
                 horizontal_space(),
+                button(text("🔗 Identity Resolution").size(12))
+                    .padding([6, 10])
+                    .style(subtle_button(dark, false, 7.0))
+                    .on_press(Message::OpenIdentityResolution(peek.raw_id.clone())),
                 button(text("📋 Copy Full ID").size(12))
                     .padding([6, 12])
                     .style(primary_button(dark, 7.0))
@@ -3129,6 +3154,194 @@ impl SubverseDesktop {
         container(col)
             .padding(18)
             .max_width(480.0)
+            .width(Length::Fill)
+            .style(card_box(dark, true, 12.0))
+            .into()
+    }
+
+    pub(crate) fn view_identity_resolution_modal<'a>(
+        &'a self,
+        res: &'a subverse_core::IdentityResolutionView,
+    ) -> Element<'a, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+
+        let mut col = column![
+            row![
+                text("🔗 Identity Resolution").size(16).color(p.text_primary),
+                horizontal_space(),
+                button(text("✕ Close").size(12))
+                    .padding([4, 9])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(Message::CloseIdentityResolution),
+            ]
+            .align_y(Alignment::Center),
+            horizontal_rule(1),
+        ]
+        .spacing(12);
+
+        let shown_title = if res.is_own {
+            format!("{} (You)", res.canonical_name)
+        } else {
+            res.canonical_name.clone()
+        };
+        let canonical_card = container(
+            column![
+                text("DISPLAYED AS (CANONICAL IDENTITY)")
+                    .size(10)
+                    .color(p.text_muted),
+                row![
+                    visual_hash::visual_hash_avatar(&res.canonical_address, 42.0),
+                    column![
+                        selectable_text(shown_title).size(14).color(p.text_primary),
+                        selectable_text(format!("Why selected: {}", res.selection_reason))
+                            .size(11)
+                            .color(p.accent),
+                        selectable_text(res.canonical_address.as_str())
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(text("📋 Copy").size(11))
+                        .padding([4, 8])
+                        .style(subtle_button(dark, false, 6.0))
+                        .on_press(Message::CopyText(
+                            "Canonical Root ID".to_string(),
+                            res.canonical_address.clone(),
+                        )),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(6),
+        )
+        .padding(10)
+        .width(Length::Fill)
+        .style(card_box(dark, false, 8.0));
+        col = col.push(canonical_card);
+
+        if res.signer_address != res.canonical_address {
+            let signer_card = container(
+                column![
+                    text("SIGNED BY STREAM AUTHOR")
+                        .size(10)
+                        .color(p.text_muted),
+                    row![
+                        visual_hash::visual_hash_avatar(&res.signer_address, 36.0),
+                        column![
+                            selectable_text(res.signer_name.as_str())
+                                .size(13)
+                                .color(p.text_primary),
+                            selectable_text(res.signer_address.as_str())
+                                .size(10)
+                                .font(Font::MONOSPACE)
+                                .color(p.text_muted),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        button(text("📋 Copy").size(11))
+                            .padding([4, 8])
+                            .style(subtle_button(dark, false, 6.0))
+                            .on_press(Message::CopyText(
+                                "Signer Root ID".to_string(),
+                                res.signer_address.clone(),
+                            )),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(6),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(card_box(dark, false, 8.0));
+            col = col.push(signer_card);
+        }
+
+        if res.members.len() > 1 {
+            let mut members_col = column![
+                text(format!("MERGED EQUIVALENCE GROUP ({})", res.members.len()))
+                    .size(10)
+                    .color(p.text_muted)
+            ]
+            .spacing(6);
+            for m in &res.members {
+                let mut tags = vec![m.role.clone()];
+                if m.is_signer {
+                    tags.push("message signer".to_string());
+                }
+                if m.is_local_persona {
+                    tags.push("local key".to_string());
+                }
+                members_col = members_col.push(
+                    row![
+                        visual_hash::visual_hash_avatar(&m.address, 22.0),
+                        selectable_text(m.display_name.as_str())
+                            .size(12)
+                            .color(p.text_primary),
+                        selectable_text(format!("({})", tags.join(" · ")))
+                            .size(11)
+                            .color(p.text_muted),
+                        horizontal_space(),
+                        selectable_text(&m.address[..m.address.len().min(12)])
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+            col = col.push(
+                container(members_col)
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(card_box(dark, false, 8.0)),
+            );
+        }
+
+        if !res.proofs.is_empty() {
+            let mut proofs_col = column![
+                text(format!("VERIFIED MUTUAL ASSERTIONS ({})", res.proofs.len()))
+                    .size(10)
+                    .color(p.text_muted)
+            ]
+            .spacing(6);
+            for pr in &res.proofs {
+                let lbl_sfx = pr
+                    .label
+                    .as_deref()
+                    .map(|l| format!(" · \"{l}\""))
+                    .unwrap_or_default();
+                proofs_col = proofs_col.push(
+                    column![
+                        selectable_text(format!("✓ {} ──same_actor_as──▶ {}", pr.from_name, pr.to_name))
+                            .size(12)
+                            .color(p.text_primary),
+                        selectable_text(format!(
+                            "role: {}{} · scope: {} · {}",
+                            pr.role, lbl_sfx, pr.scope, pr.verified_at_display
+                        ))
+                        .size(10)
+                        .color(p.text_muted),
+                    ]
+                    .spacing(1),
+                );
+            }
+            col = col.push(
+                container(scrollable(proofs_col).height(Length::Shrink))
+                    .max_height(190.0)
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(card_box(dark, false, 8.0)),
+            );
+        }
+
+        container(col)
+            .padding(18)
+            .max_width(560.0)
             .width(Length::Fill)
             .style(card_box(dark, true, 12.0))
             .into()

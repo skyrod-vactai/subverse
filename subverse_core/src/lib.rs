@@ -11,6 +11,7 @@ pub mod word_help;
 
 mod keys;
 mod relations;
+mod identity_resolution;
 mod notifications;
 mod blobs;
 mod vault_sync;
@@ -30,6 +31,7 @@ mod schema_modules;
 #[allow(unused_imports)]
 use keys::*;
 use relations::*;
+use identity_resolution::*;
 use notifications::*;
 use blobs::*;
 use vault_sync::*;
@@ -785,6 +787,8 @@ pub(crate) struct CachedDbRelations {
     pub(crate) relation_counts: Arc<HashMap<String, (u32, u32)>>,
     pub(crate) schemas_commit_seq: i64,
     pub(crate) loaded_schemas: Option<Arc<Vec<SchemaSummary>>>,
+    pub(crate) identity_links_commit_seq: i64,
+    pub(crate) identity_link_graph: Arc<RawIdentityLinkGraph>,
 }
 
 impl CachedDbRelations {
@@ -796,6 +800,8 @@ impl CachedDbRelations {
             relation_counts: Arc::new(HashMap::new()),
             schemas_commit_seq: -1,
             loaded_schemas: None,
+            identity_links_commit_seq: -1,
+            identity_link_graph: Arc::new(RawIdentityLinkGraph::default()),
         }
     }
 }

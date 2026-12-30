@@ -1131,6 +1131,7 @@ pub struct ArenaBuilder<'a> {
     pub handoff_labels: &'a HashMap<usize, String>,
     pub local_identities: &'a [String],
     pub author_names: &'a HashMap<String, String>,
+    pub(crate) identity_resolver: Option<&'a crate::identity_resolution::IdentityResolver>,
     pub known_contact_addrs: &'a HashSet<String>,
     pub intro_statuses: &'a HashMap<String, String>,
     pub relation_counts: &'a HashMap<String, (u32, u32)>,
@@ -1249,22 +1250,32 @@ impl<'a> ArenaBuilder<'a> {
             .get("stream_id")
             .and_then(resolve_stream_id_field)
             .filter(|s| !s.is_empty());
-        let author_id = re
+        let raw_author_id = re
             .get("author_id")
             .or_else(|| re.get("author"))
             .and_then(item_as_str)
             .filter(|s| !s.is_empty());
-        let author_name = author_id
-            .as_deref()
-            .and_then(|aid| {
-                self.author_names
-                    .get(aid)
-                    .filter(|s| !s.trim().is_empty())
-                    .cloned()
-            })
-            .or_else(|| re.get("author_name").and_then(item_as_str))
-            .or_else(|| author_id.as_deref().map(|aid| truncate_str(aid, 12)))
-            .unwrap_or_default();
+        let wire_ref_name = re.get("author_name").and_then(item_as_str);
+        let (author_id, author_name) = match (raw_author_id.as_deref(), self.identity_resolver) {
+            (Some(aid), Some(resolver)) => {
+                let res = resolver.resolve_fast(aid, self.author_names, wire_ref_name.as_deref());
+                (Some(res.canonical_id), res.canonical_name)
+            }
+            _ => {
+                let name = raw_author_id
+                    .as_deref()
+                    .and_then(|aid| {
+                        self.author_names
+                            .get(aid)
+                            .filter(|s| !s.trim().is_empty())
+                            .cloned()
+                    })
+                    .or(wire_ref_name)
+                    .or_else(|| raw_author_id.as_deref().map(|aid| truncate_str(aid, 12)))
+                    .unwrap_or_default();
+                (raw_author_id, name)
+            }
+        };
         let target_type = re
             .get("target_type")
             .and_then(item_as_str)
@@ -2922,34 +2933,51 @@ impl<'a> ArenaBuilder<'a> {
                 );
             }
             "message" | "chatmessage" => {
-                let author_id = entries
+                let raw_author_id = entries
                     .get("author_id")
                     .or_else(|| entries.get("author"))
                     .or_else(|| entries.get("sender"))
                     .and_then(item_as_str)
                     .unwrap_or_default();
-                let is_own = !author_id.is_empty()
-                    && self
-                        .local_identities
-                        .iter()
-                        .any(|id| !id.is_empty() && id == &author_id);
-                let author_name = if author_id == "anon" {
-                    "Anonymous".to_string()
-                } else if let Some(resolved) = self
-                    .author_names
-                    .get(&author_id)
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    resolved.clone()
-                } else {
-                    entries
-                        .get("author_name")
-                        .or_else(|| entries.get("author"))
-                        .or_else(|| entries.get("sender"))
-                        .and_then(item_as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| truncate_str(&author_id, 12))
-                };
+                let wire_fb = entries
+                    .get("author_name")
+                    .or_else(|| entries.get("author"))
+                    .or_else(|| entries.get("sender"))
+                    .and_then(item_as_str)
+                    .filter(|s| !s.is_empty());
+                let (author_id, author_name, is_own, signer_id, signer_label) =
+                    if let Some(resolver) = self.identity_resolver {
+                        let res = resolver.resolve_fast(
+                            &raw_author_id,
+                            self.author_names,
+                            wire_fb.as_deref(),
+                        );
+                        (
+                            res.canonical_id,
+                            res.canonical_name,
+                            res.is_own,
+                            res.signer_id,
+                            res.signer_label,
+                        )
+                    } else {
+                        let own = !raw_author_id.is_empty()
+                            && self
+                                .local_identities
+                                .iter()
+                                .any(|id| !id.is_empty() && id == &raw_author_id);
+                        let name = if raw_author_id == "anon" {
+                            "Anonymous".to_string()
+                        } else if let Some(resolved) = self
+                            .author_names
+                            .get(&raw_author_id)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            resolved.clone()
+                        } else {
+                            wire_fb.unwrap_or_else(|| truncate_str(&raw_author_id, 12))
+                        };
+                        (raw_author_id, name, own, None, None)
+                    };
                 let sent_at_ms = entries
                     .get("sent_at")
                     .or_else(|| entries.get("timestamp"))
@@ -3008,6 +3036,8 @@ impl<'a> ArenaBuilder<'a> {
                         sent_at_ms,
                         sent_at_display,
                         content_node,
+                        signer_id,
+                        signer_label,
                     },
                     raw_opt,
                     depth,
@@ -3411,30 +3441,34 @@ impl<'a> ArenaBuilder<'a> {
             }
         });
 
-        let author_id = entries
+        let raw_author_id = entries
             .get("author_id")
             .or_else(|| entries.get("author"))
             .and_then(item_as_str)
             .unwrap_or_default();
-        let author_name = if author_id.is_empty() {
-            entries
-                .get("author")
-                .or_else(|| entries.get("author_name"))
-                .and_then(item_as_str)
-                .unwrap_or_else(|| "Author".to_string())
+        let doc_wire_fb = entries
+            .get("author")
+            .or_else(|| entries.get("author_name"))
+            .and_then(item_as_str)
+            .filter(|s| !s.is_empty());
+        let (author_id, author_name) = if raw_author_id.is_empty() {
+            (
+                String::new(),
+                doc_wire_fb.unwrap_or_else(|| "Author".to_string()),
+            )
+        } else if let Some(resolver) = self.identity_resolver {
+            let res =
+                resolver.resolve_fast(&raw_author_id, self.author_names, doc_wire_fb.as_deref());
+            (res.canonical_id, res.canonical_name)
         } else if let Some(resolved) = self
             .author_names
-            .get(&author_id)
+            .get(&raw_author_id)
             .filter(|s| !s.trim().is_empty())
         {
-            resolved.clone()
+            (raw_author_id, resolved.clone())
         } else {
-            entries
-                .get("author")
-                .or_else(|| entries.get("author_name"))
-                .and_then(item_as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| truncate_str(&author_id, 12))
+            let name = doc_wire_fb.unwrap_or_else(|| truncate_str(&raw_author_id, 12));
+            (raw_author_id, name)
         };
 
         let published_at_ms = entries
@@ -3921,7 +3955,7 @@ pub fn suggest_words_from_specs(env: &Environment, weave_id: &str) -> Vec<Sugges
     word_help::suggest_words_for_draft(env, weave_id, "", None, &[]).words
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_str(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {

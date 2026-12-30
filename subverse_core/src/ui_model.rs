@@ -364,6 +364,8 @@ pub enum UiKind {
         sent_at_ms: Option<i64>,
         sent_at_display: String,
         content_node: u32,
+        signer_id: Option<String>,
+        signer_label: Option<String>,
     },
     AssociationCard {
         type_label: Option<String>,
@@ -793,6 +795,43 @@ pub struct LinkedIdentityView {
     pub source_address: String,
     pub target_address: String,
     pub verified_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct IdentityLinkEvidence {
+    pub from_address: String,
+    pub from_name: String,
+    pub to_address: String,
+    pub to_name: String,
+    pub role: String,
+    pub label: Option<String>,
+    pub scope: String,
+    pub stream_id: String,
+    pub verified_at_ms: i64,
+    pub verified_at_display: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct IdentityGroupMember {
+    pub address: String,
+    pub display_name: String,
+    pub role: String,
+    pub is_local_persona: bool,
+    pub is_signer: bool,
+    pub is_canonical: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct IdentityResolutionView {
+    pub signer_address: String,
+    pub signer_name: String,
+    pub canonical_address: String,
+    pub canonical_name: String,
+    pub is_merged: bool,
+    pub is_own: bool,
+    pub selection_reason: String,
+    pub members: Vec<IdentityGroupMember>,
+    pub proofs: Vec<IdentityLinkEvidence>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

@@ -423,6 +423,77 @@ pub(crate) fn append_outbound_item_to_weave(
             .is_some_and(|t| t.eq_ignore_ascii_case("identitylinkproof"))
     });
 
+    // Outbound `[type "IdentityLinkClaim"]` / `[type "IdentityUnlinkClaim"]` writes a signed
+    // `same_actor_as` edge directly onto `out_cap` (without creating a visible chat bubble).
+    if let Some(ce) = extract_assoc_entries(&content_item) {
+        let ctype = ce
+            .get("type")
+            .and_then(item_as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if ctype == "identitylinkclaim" || ctype == "identityunlinkclaim" {
+            let target_addr = ce
+                .get("target")
+                .or_else(|| ce.get("target_address"))
+                .or_else(|| ce.get("linked_address"))
+                .and_then(item_as_str)
+                .map(|s| s.trim().strip_prefix("subverse_").unwrap_or(s.trim()).to_string())
+                .unwrap_or_default();
+            if let Some(out_cap) = out_cap_opt {
+                if !target_addr.is_empty() && target_addr != author_id {
+                    let role = ce
+                        .get("role")
+                        .and_then(item_as_str)
+                        .unwrap_or_else(|| "persona".to_string())
+                        .to_ascii_lowercase();
+                    let label = ce.get("label").and_then(item_as_str);
+                    let revoked = ctype == "identityunlinkclaim"
+                        || ce.get("revoked").is_some_and(axiom::is_truthy);
+                    let self_is_proxy = ce.get("self_is_proxy?").is_some_and(axiom::is_truthy);
+                    let primary = ce
+                        .get("primary")
+                        .and_then(item_as_str)
+                        .map(|s| s.trim().strip_prefix("subverse_").unwrap_or(s.trim()).to_string())
+                        .or_else(|| {
+                            (role == "proxy").then(|| {
+                                if self_is_proxy {
+                                    target_addr.clone()
+                                } else {
+                                    author_id.clone()
+                                }
+                            })
+                        });
+                    let edge_item = build_same_actor_edge_item_ext(
+                        &author_id,
+                        &target_addr,
+                        sent_at_ms,
+                        &author_id,
+                        Some(&role),
+                        label.as_deref(),
+                        primary.as_deref(),
+                        revoked,
+                    );
+                    return Some((out_cap, edge_item));
+                }
+            }
+            return None;
+        }
+        if ctype == "weavestreamgrant" {
+            if let (Some(out_cap), Some(stream_val)) = (out_cap_opt, ce.get("stream").cloned()) {
+                if StreamReadCap::from_item(&stream_val).is_some() {
+                    let grant_item = assoc::Association::derive_iter([
+                        (fit!("type"), fit!("WeaveStreamGrant")),
+                        (fit!("stream"), stream_val),
+                        (fit!("sent_at"), Item::Int(sent_at_ms)),
+                    ])
+                    .fit();
+                    return Some((out_cap, grant_item));
+                }
+            }
+            return None;
+        }
+    }
+
     if let Some(out_cap) = out_cap_opt {
         let mut rand_id = [0u8; 16];
         if getrandom::getrandom(&mut rand_id).is_err() {
@@ -851,6 +922,93 @@ pub(crate) fn spawn_weave_input_watchers(
                 let Some((msg_id, sent_at, msg_item)) =
                     parse_message_from_stream_item(&ev_item, &sid_task, seq_idx)
                 else {
+                    if let Some(granted_cap) = extract_weave_stream_grant(&ev_item) {
+                        let granted_root_opt = granted_cap.root_id.map(|r| encode_b64(&r));
+                        let (grant_writes, extra_watchers, need_profile_watch) = {
+                            let mut g = node_live.inner.lock().unwrap();
+                            let owner_keys = g
+                                .weaves
+                                .get(&wid_task)
+                                .and_then(|w| w.owner_root.as_deref())
+                                .and_then(|r| g.personas_keys.get(r).cloned())
+                                .unwrap_or_else(|| node_live.keys_snapshot());
+                            let mut writes = Vec::new();
+                            let mut watchers = Vec::new();
+                            let mut added = false;
+                            if let Some(w) = g.weaves.get_mut(&wid_task) {
+                                if (w.kind == WeaveKind::Peer || w.kind == WeaveKind::Group)
+                                    && w.input_caps.len() < 16
+                                    && !w.input_caps.iter().any(|c| c.stream_id == granted_cap.stream_id)
+                                {
+                                    let _ = register_read_cap_in_store(&node_live.db_path, &granted_cap);
+                                    grant_stream_to_persona(
+                                        &node_live.db_path,
+                                        &owner_keys.root_address,
+                                        &granted_cap.stream_id,
+                                    );
+                                    w.input_caps.push(granted_cap);
+                                    w.summary.source_count = w.input_caps.len().max(1) as u32;
+                                    watchers = hydrate_weave_inputs_sync(&node_live.db_path, w, None)
+                                        .into_iter()
+                                        .map(|(c, f)| (wid_task.clone(), c, f))
+                                        .collect();
+                                    added = true;
+                                }
+                            }
+                            if added && owner_keys.provisioned {
+                                queue_weave_persist(&owner_keys, &mut g, &wid_task, &mut writes);
+                            }
+                            let watch_prof = granted_root_opt.filter(|gr| {
+                                !gr.is_empty()
+                                    && !local_identity_list(&g).contains(gr)
+                                    && !g.watched_public_profiles.contains_key(gr)
+                            });
+                            (writes, watchers, watch_prof)
+                        };
+                        if !grant_writes.is_empty() {
+                            flush_pending_writes_async(&peer_assoc, grant_writes).await;
+                        }
+                        if let Some(ref groot) = need_profile_watch {
+                            if stream_tree_size_in_store(&node_live.db_path, groot) == 0 {
+                                if let Ok(lbytes) = decode_digest_32(groot) {
+                                    let r_spec = assoc::Association::derive_iter([
+                                        (fit!("id"), groot.clone().fit()),
+                                        (fit!("root-id"), lbytes.to_vec().fit()),
+                                        (fit!("script-hash"), lbytes.to_vec().fit()),
+                                        (fit!("kind"), fit!("root")),
+                                        (fit!("encrypted"), false.fit()),
+                                        (fit!("timeout-ms"), Item::Int(1000)),
+                                        (fit!("min-tree-size"), Item::Int(1)),
+                                        (fit!("share"), true.fit()),
+                                    ])
+                                    .fit();
+                                    let _ = kcats_p2p::stream_sync(peer_assoc.clone(), r_spec)
+                                        .into_future()
+                                        .await;
+                                }
+                            }
+                            spawn_public_profile_watcher(&node_live, groot);
+                        }
+                        if !extra_watchers.is_empty() {
+                            spawn_weave_input_watchers(&node_live, extra_watchers);
+                            let _ = node_live.weave_seq_tx.send_modify(|s| *s = s.wrapping_add(1));
+                            node_live.host.on_event(NodeEvent::WeaveUpdated {
+                                weave_id: wid_task.clone(),
+                            });
+                        }
+                        continue;
+                    }
+                    let is_same_actor_edge = extract_assoc_entries(&ev_item).is_some_and(|ee| {
+                        ee.get("relation")
+                            .and_then(item_as_str)
+                            .is_some_and(|r| r == "same_actor_as")
+                    });
+                    if is_same_actor_edge {
+                        let _ = node_live.weave_seq_tx.send_modify(|s| *s = s.wrapping_add(1));
+                        node_live.host.on_event(NodeEvent::WeaveUpdated {
+                            weave_id: wid_task.clone(),
+                        });
+                    }
                     continue;
                 };
 

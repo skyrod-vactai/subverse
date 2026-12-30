@@ -1056,6 +1056,12 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
 
 
 
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1124,6 +1130,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_apply_profile_patch(`ptr`: Pointer,`patch`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_assert_identity_link(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`targetAddress`: RustBuffer.ByValue,`role`: RustBuffer.ByValue,`label`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_cancel_device_pairing(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_cancel_qr_introduction(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1165,6 +1173,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_method_subversenode_ensure_document_synced(`ptr`: Pointer,`docHandleOrStreamId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     fun uniffi_subverse_core_fn_method_subversenode_eval_kcats(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_explain_identity_resolution(`ptr`: Pointer,`signerAddress`: RustBuffer.ByValue,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_export_file_attachment(`ptr`: Pointer,`itemHandle`: RustBuffer.ByValue,`forOpen`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1255,6 +1265,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_method_subversenode_resume_weave(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_revoke_device_with_mnemonic(`ptr`: Pointer,`phrase`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,`targetChildHashB64`: RustBuffer.ByValue,`reason`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_revoke_identity_link(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`targetAddress`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_saved_relays(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1486,6 +1498,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_apply_profile_patch(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_assert_identity_link(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_cancel_device_pairing(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_cancel_qr_introduction(
@@ -1527,6 +1541,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_ensure_document_synced(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_eval_kcats(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_explain_identity_resolution(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_export_file_attachment(
     ): Short
@@ -1617,6 +1633,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_resume_weave(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_revoke_device_with_mnemonic(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_revoke_identity_link(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_saved_relays(
     ): Short
@@ -1774,6 +1792,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_apply_profile_patch() != 28410.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_assert_identity_link() != 5702.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_cancel_device_pairing() != 55614.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1835,6 +1856,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_eval_kcats() != 46991.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_explain_identity_resolution() != 32628.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_export_file_attachment() != 34118.toShort()) {
@@ -1970,6 +1994,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_revoke_device_with_mnemonic() != 7770.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_revoke_identity_link() != 59418.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_saved_relays() != 2009.toShort()) {
@@ -3207,6 +3234,13 @@ public interface SubverseNodeInterface {
     
     fun `applyProfilePatch`(`patch`: PersonaProfilePatch): EvalOutcome
     
+    /**
+     * Asserts a signed `same_actor_as` edge from the active persona to `target_address`
+     * (`role = "persona" | "proxy"`), writing to `weave_id` (when supplied) and to the
+     * active persona's `"contacts"` vault role stream.
+     */
+    fun `assertIdentityLink`(`weaveId`: kotlin.String?, `targetAddress`: kotlin.String, `role`: kotlin.String, `label`: kotlin.String?): EvalOutcome
+    
     fun `cancelDevicePairing`()
     
     fun `cancelQrIntroduction`()
@@ -3257,6 +3291,12 @@ public interface SubverseNodeInterface {
     fun `ensureDocumentSynced`(`docHandleOrStreamId`: kotlin.String): kotlin.Boolean
     
     fun `evalKcats`(`weaveId`: kotlin.String, `code`: kotlin.String): EvalOutcome
+    
+    /**
+     * Explains how `signer_address` resolves to a canonical display identity, including all
+     * members in its equivalence group and verified `same_actor_as` assertions.
+     */
+    fun `explainIdentityResolution`(`signerAddress`: kotlin.String, `weaveId`: kotlin.String?): IdentityResolutionView
     
     /**
      * Syncs (if needed), verifies, decrypts, and exports a read-only friendly-named file for a
@@ -3417,6 +3457,12 @@ public interface SubverseNodeInterface {
     fun `resumeWeave`(`weaveId`: kotlin.String): EvalOutcome
     
     fun `revokeDeviceWithMnemonic`(`phrase`: kotlin.String, `passphrase`: kotlin.String, `targetChildHashB64`: kotlin.String, `reason`: kotlin.String?): EvalOutcome
+    
+    /**
+     * Revokes the active persona's `same_actor_as` assertion to `target_address` in `weave_id`
+     * (when supplied) and in the active persona's `"contacts"` vault role stream.
+     */
+    fun `revokeIdentityLink`(`weaveId`: kotlin.String?, `targetAddress`: kotlin.String): EvalOutcome
     
     fun `savedRelays`(): List<kotlin.String>
     
@@ -3675,6 +3721,23 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    
+    /**
+     * Asserts a signed `same_actor_as` edge from the active persona to `target_address`
+     * (`role = "persona" | "proxy"`), writing to `weave_id` (when supplied) and to the
+     * active persona's `"contacts"` vault role stream.
+     */override fun `assertIdentityLink`(`weaveId`: kotlin.String?, `targetAddress`: kotlin.String, `role`: kotlin.String, `label`: kotlin.String?): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_assert_identity_link(
+        it, FfiConverterOptionalString.lower(`weaveId`),FfiConverterString.lower(`targetAddress`),FfiConverterString.lower(`role`),FfiConverterOptionalString.lower(`label`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `cancelDevicePairing`()
         = 
     callWithPointer {
@@ -3927,6 +3990,22 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_eval_kcats(
         it, FfiConverterString.lower(`weaveId`),FfiConverterString.lower(`code`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Explains how `signer_address` resolves to a canonical display identity, including all
+     * members in its equivalence group and verified `same_actor_as` assertions.
+     */override fun `explainIdentityResolution`(`signerAddress`: kotlin.String, `weaveId`: kotlin.String?): IdentityResolutionView {
+            return FfiConverterTypeIdentityResolutionView.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_explain_identity_resolution(
+        it, FfiConverterString.lower(`signerAddress`),FfiConverterOptionalString.lower(`weaveId`),_status)
 }
     }
     )
@@ -4533,6 +4612,22 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_revoke_device_with_mnemonic(
         it, FfiConverterString.lower(`phrase`),FfiConverterString.lower(`passphrase`),FfiConverterString.lower(`targetChildHashB64`),FfiConverterOptionalString.lower(`reason`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Revokes the active persona's `same_actor_as` assertion to `target_address` in `weave_id`
+     * (when supplied) and in the active persona's `"contacts"` vault role stream.
+     */override fun `revokeIdentityLink`(`weaveId`: kotlin.String?, `targetAddress`: kotlin.String): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_revoke_identity_link(
+        it, FfiConverterOptionalString.lower(`weaveId`),FfiConverterString.lower(`targetAddress`),_status)
 }
     }
     )
@@ -5487,6 +5582,178 @@ public object FfiConverterTypeHostPowerState: FfiConverterRustBuffer<HostPowerSt
             FfiConverterOptionalLong.write(value.`level`, buf)
             FfiConverterBoolean.write(value.`charging`, buf)
             FfiConverterBoolean.write(value.`saver`, buf)
+    }
+}
+
+
+
+data class IdentityGroupMember (
+    var `address`: kotlin.String, 
+    var `displayName`: kotlin.String, 
+    var `role`: kotlin.String, 
+    var `isLocalPersona`: kotlin.Boolean, 
+    var `isSigner`: kotlin.Boolean, 
+    var `isCanonical`: kotlin.Boolean
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeIdentityGroupMember: FfiConverterRustBuffer<IdentityGroupMember> {
+    override fun read(buf: ByteBuffer): IdentityGroupMember {
+        return IdentityGroupMember(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: IdentityGroupMember) = (
+            FfiConverterString.allocationSize(value.`address`) +
+            FfiConverterString.allocationSize(value.`displayName`) +
+            FfiConverterString.allocationSize(value.`role`) +
+            FfiConverterBoolean.allocationSize(value.`isLocalPersona`) +
+            FfiConverterBoolean.allocationSize(value.`isSigner`) +
+            FfiConverterBoolean.allocationSize(value.`isCanonical`)
+    )
+
+    override fun write(value: IdentityGroupMember, buf: ByteBuffer) {
+            FfiConverterString.write(value.`address`, buf)
+            FfiConverterString.write(value.`displayName`, buf)
+            FfiConverterString.write(value.`role`, buf)
+            FfiConverterBoolean.write(value.`isLocalPersona`, buf)
+            FfiConverterBoolean.write(value.`isSigner`, buf)
+            FfiConverterBoolean.write(value.`isCanonical`, buf)
+    }
+}
+
+
+
+data class IdentityLinkEvidence (
+    var `fromAddress`: kotlin.String, 
+    var `fromName`: kotlin.String, 
+    var `toAddress`: kotlin.String, 
+    var `toName`: kotlin.String, 
+    var `role`: kotlin.String, 
+    var `label`: kotlin.String?, 
+    var `scope`: kotlin.String, 
+    var `streamId`: kotlin.String, 
+    var `verifiedAtMs`: kotlin.Long, 
+    var `verifiedAtDisplay`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeIdentityLinkEvidence: FfiConverterRustBuffer<IdentityLinkEvidence> {
+    override fun read(buf: ByteBuffer): IdentityLinkEvidence {
+        return IdentityLinkEvidence(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: IdentityLinkEvidence) = (
+            FfiConverterString.allocationSize(value.`fromAddress`) +
+            FfiConverterString.allocationSize(value.`fromName`) +
+            FfiConverterString.allocationSize(value.`toAddress`) +
+            FfiConverterString.allocationSize(value.`toName`) +
+            FfiConverterString.allocationSize(value.`role`) +
+            FfiConverterOptionalString.allocationSize(value.`label`) +
+            FfiConverterString.allocationSize(value.`scope`) +
+            FfiConverterString.allocationSize(value.`streamId`) +
+            FfiConverterLong.allocationSize(value.`verifiedAtMs`) +
+            FfiConverterString.allocationSize(value.`verifiedAtDisplay`)
+    )
+
+    override fun write(value: IdentityLinkEvidence, buf: ByteBuffer) {
+            FfiConverterString.write(value.`fromAddress`, buf)
+            FfiConverterString.write(value.`fromName`, buf)
+            FfiConverterString.write(value.`toAddress`, buf)
+            FfiConverterString.write(value.`toName`, buf)
+            FfiConverterString.write(value.`role`, buf)
+            FfiConverterOptionalString.write(value.`label`, buf)
+            FfiConverterString.write(value.`scope`, buf)
+            FfiConverterString.write(value.`streamId`, buf)
+            FfiConverterLong.write(value.`verifiedAtMs`, buf)
+            FfiConverterString.write(value.`verifiedAtDisplay`, buf)
+    }
+}
+
+
+
+data class IdentityResolutionView (
+    var `signerAddress`: kotlin.String, 
+    var `signerName`: kotlin.String, 
+    var `canonicalAddress`: kotlin.String, 
+    var `canonicalName`: kotlin.String, 
+    var `isMerged`: kotlin.Boolean, 
+    var `isOwn`: kotlin.Boolean, 
+    var `selectionReason`: kotlin.String, 
+    var `members`: List<IdentityGroupMember>, 
+    var `proofs`: List<IdentityLinkEvidence>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeIdentityResolutionView: FfiConverterRustBuffer<IdentityResolutionView> {
+    override fun read(buf: ByteBuffer): IdentityResolutionView {
+        return IdentityResolutionView(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeIdentityGroupMember.read(buf),
+            FfiConverterSequenceTypeIdentityLinkEvidence.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: IdentityResolutionView) = (
+            FfiConverterString.allocationSize(value.`signerAddress`) +
+            FfiConverterString.allocationSize(value.`signerName`) +
+            FfiConverterString.allocationSize(value.`canonicalAddress`) +
+            FfiConverterString.allocationSize(value.`canonicalName`) +
+            FfiConverterBoolean.allocationSize(value.`isMerged`) +
+            FfiConverterBoolean.allocationSize(value.`isOwn`) +
+            FfiConverterString.allocationSize(value.`selectionReason`) +
+            FfiConverterSequenceTypeIdentityGroupMember.allocationSize(value.`members`) +
+            FfiConverterSequenceTypeIdentityLinkEvidence.allocationSize(value.`proofs`)
+    )
+
+    override fun write(value: IdentityResolutionView, buf: ByteBuffer) {
+            FfiConverterString.write(value.`signerAddress`, buf)
+            FfiConverterString.write(value.`signerName`, buf)
+            FfiConverterString.write(value.`canonicalAddress`, buf)
+            FfiConverterString.write(value.`canonicalName`, buf)
+            FfiConverterBoolean.write(value.`isMerged`, buf)
+            FfiConverterBoolean.write(value.`isOwn`, buf)
+            FfiConverterString.write(value.`selectionReason`, buf)
+            FfiConverterSequenceTypeIdentityGroupMember.write(value.`members`, buf)
+            FfiConverterSequenceTypeIdentityLinkEvidence.write(value.`proofs`, buf)
     }
 }
 
@@ -9367,7 +9634,9 @@ sealed class UiKind {
         val `isOwn`: kotlin.Boolean, 
         val `sentAtMs`: kotlin.Long?, 
         val `sentAtDisplay`: kotlin.String, 
-        val `contentNode`: kotlin.UInt) : UiKind() {
+        val `contentNode`: kotlin.UInt, 
+        val `signerId`: kotlin.String?, 
+        val `signerLabel`: kotlin.String?) : UiKind() {
         companion object
     }
     
@@ -9557,6 +9826,8 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterOptionalLong.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterUInt.read(buf),
+                FfiConverterOptionalString.read(buf),
+                FfiConverterOptionalString.read(buf),
                 )
             19 -> UiKind.AssociationCard(
                 FfiConverterOptionalString.read(buf),
@@ -9797,6 +10068,8 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 + FfiConverterOptionalLong.allocationSize(value.`sentAtMs`)
                 + FfiConverterString.allocationSize(value.`sentAtDisplay`)
                 + FfiConverterUInt.allocationSize(value.`contentNode`)
+                + FfiConverterOptionalString.allocationSize(value.`signerId`)
+                + FfiConverterOptionalString.allocationSize(value.`signerLabel`)
             )
         }
         is UiKind.AssociationCard -> {
@@ -10025,6 +10298,8 @@ public object FfiConverterTypeUiKind : FfiConverterRustBuffer<UiKind>{
                 FfiConverterOptionalLong.write(value.`sentAtMs`, buf)
                 FfiConverterString.write(value.`sentAtDisplay`, buf)
                 FfiConverterUInt.write(value.`contentNode`, buf)
+                FfiConverterOptionalString.write(value.`signerId`, buf)
+                FfiConverterOptionalString.write(value.`signerLabel`, buf)
                 Unit
             }
             is UiKind.AssociationCard -> {
@@ -10831,6 +11106,62 @@ public object FfiConverterSequenceTypeHistoryEntry: FfiConverterRustBuffer<List<
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeHistoryEntry.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeIdentityGroupMember: FfiConverterRustBuffer<List<IdentityGroupMember>> {
+    override fun read(buf: ByteBuffer): List<IdentityGroupMember> {
+        val len = buf.getInt()
+        return List<IdentityGroupMember>(len) {
+            FfiConverterTypeIdentityGroupMember.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<IdentityGroupMember>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeIdentityGroupMember.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<IdentityGroupMember>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeIdentityGroupMember.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeIdentityLinkEvidence: FfiConverterRustBuffer<List<IdentityLinkEvidence>> {
+    override fun read(buf: ByteBuffer): List<IdentityLinkEvidence> {
+        val len = buf.getInt()
+        return List<IdentityLinkEvidence>(len) {
+            FfiConverterTypeIdentityLinkEvidence.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<IdentityLinkEvidence>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeIdentityLinkEvidence.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<IdentityLinkEvidence>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeIdentityLinkEvidence.write(it, buf)
         }
     }
 }

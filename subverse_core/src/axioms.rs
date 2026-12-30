@@ -980,9 +980,36 @@ pub(crate) async fn join_room_async(
     node: Arc<SubverseNode>,
     raw_rid: Item,
 ) -> Result<Item, String> {
-    let rid = item_as_str(&raw_rid).unwrap_or_default();
+    let (rid, extra_caps): (String, Vec<StreamReadCap>) = if let Some(s) = item_as_str(&raw_rid) {
+        (s, Vec::new())
+    } else if let Some(entries) = extract_assoc_entries(&raw_rid) {
+        let r = entries
+            .get("room")
+            .or_else(|| entries.get("id"))
+            .or_else(|| entries.get("name"))
+            .and_then(item_as_str)
+            .unwrap_or_default();
+        let mut caps: Vec<StreamReadCap> = Vec::new();
+        for key in ["inputs", "streams"] {
+            for it in extract_spec_list(entries.get(key)) {
+                if let Some(rc) = StreamReadCap::from_item(&it) {
+                    if !caps.iter().any(|c| c.stream_id == rc.stream_id) {
+                        caps.push(rc);
+                    }
+                }
+            }
+        }
+        if let Some(rc) = entries.get("stream").and_then(StreamReadCap::from_item) {
+            if !caps.iter().any(|c| c.stream_id == rc.stream_id) {
+                caps.push(rc);
+            }
+        }
+        (r, caps)
+    } else {
+        (String::new(), Vec::new())
+    };
     if rid.trim().is_empty() {
-        return Err("weaves/room expects a non-empty room name string.".to_string());
+        return Err("weaves/room expects a non-empty room name string or [[room \"...\"] [inputs [...]]] association.".to_string());
     }
     let keys = node.keys_snapshot();
     if keys.provisioned {
@@ -992,22 +1019,46 @@ pub(crate) async fn join_room_async(
             .await
             .map_err(|e| format!("task join error: {e}"))??;
     }
-    let (peer_assoc, wid, pipe, created, watchers, writes) = {
+    let (peer_assoc, wid, pipe, changed, watchers, writes) = {
         let mut guard = node.inner.lock().unwrap();
         let mut writes = Vec::new();
-        let (wid, pipe, created, _cap_added, watchers) = ensure_group_weave_locked(
+        let (wid, pipe, created, mut any_cap_added, mut watchers) = ensure_group_weave_locked(
             &node.db_path,
             &keys,
             &mut guard,
             &rid,
-            None,
+            extra_caps.first(),
             &mut writes,
         );
-        (guard.peer_assoc.clone(), wid, pipe, created, watchers, writes)
+        for extra in extra_caps.iter().skip(1) {
+            let (_, _, _, added, more_watchers) = ensure_group_weave_locked(
+                &node.db_path,
+                &keys,
+                &mut guard,
+                &rid,
+                Some(extra),
+                &mut writes,
+            );
+            any_cap_added |= added;
+            for mw in more_watchers {
+                if !watchers.iter().any(|w| w.1.stream_id == mw.1.stream_id) {
+                    watchers.push(mw);
+                }
+            }
+        }
+        (
+            guard.peer_assoc.clone(),
+            wid,
+            pipe,
+            created || any_cap_added,
+            watchers,
+            writes,
+        )
     };
     flush_pending_writes_async(&peer_assoc, writes).await;
     spawn_weave_input_watchers(&node, watchers);
-    if created {
+    spawn_weave_local_input_pumps(&node);
+    if changed {
         node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
     }
     Ok(Item::Handoff(Box::new(pipe)))

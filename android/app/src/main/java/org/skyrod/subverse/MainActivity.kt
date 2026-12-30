@@ -128,6 +128,7 @@ import org.skyrod.subverse.ffi.ContactProvenance
 import org.skyrod.subverse.ffi.DeviceDelegationInfo
 import org.skyrod.subverse.ffi.HistoryEntry
 import org.skyrod.subverse.ffi.HostNetworkState
+import org.skyrod.subverse.ffi.IdentityResolutionView
 import org.skyrod.subverse.ffi.ItemRelationsView
 import org.skyrod.subverse.ffi.IntroIdentityChoice
 import org.skyrod.subverse.ffi.IntroPolicy
@@ -158,6 +159,7 @@ import org.skyrod.subverse.ffi.WordModuleCount
 import org.skyrod.subverse.ui.DocumentReaderDialog
 import org.skyrod.subverse.ui.CopyIdChip
 import org.skyrod.subverse.ui.GettingStartedScreen
+import org.skyrod.subverse.ui.IdentityResolutionDialog
 import org.skyrod.subverse.ui.ImageLightboxDialog
 import org.skyrod.subverse.ui.ItemRelationsDialog
 import org.skyrod.subverse.ui.IntroPolicySelector
@@ -547,6 +549,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var pairStage by remember { mutableStateOf(node.devicePairStatus()) }
     var delegationInfo by remember { mutableStateOf(node.deviceDelegationInfo()) }
     var activeProvenance by remember { mutableStateOf<ContactProvenance?>(null) }
+    var identityResolutionModal by remember { mutableStateOf<IdentityResolutionView?>(null) }
     var pendingIntros by remember { mutableStateOf<List<PendingIntroView>>(emptyList()) }
     var trustedContacts by remember { mutableStateOf<List<ContactProvenance>>(emptyList()) }
     var shippingAddress by remember { mutableStateOf("") }
@@ -1187,6 +1190,14 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("Subverse $label", text))
             statusBanner = "Copied $label to clipboard"
+        },
+        onInspectIdentity = { signerId ->
+            scope.launch(Dispatchers.IO) {
+                val res = node.explainIdentityResolution(signerId, activeWeaveId)
+                withContext(Dispatchers.Main) {
+                    identityResolutionModal = res
+                }
+            }
         },
         onOpenImageLightbox = { title, bytes ->
             lightboxImage = title to bytes
@@ -3629,6 +3640,13 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
             targetTree = rm.targetTree,
             callbacks = uiCallbacks,
             onDismiss = { relationsModalState = null }
+        )
+    }
+
+    identityResolutionModal?.let { idRes ->
+        IdentityResolutionDialog(
+            view = idRes,
+            onDismiss = { identityResolutionModal = null }
         )
     }
 

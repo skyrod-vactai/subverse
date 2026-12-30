@@ -24,6 +24,7 @@ public struct UiRenderCallbacks: Sendable {
     public var onSaveFileAttachment: @MainActor @Sendable (String) -> Void
     public var onStartRespond: @MainActor @Sendable (String, String) -> Void
     public var onInspectRelations: @MainActor @Sendable (String, String?, String) -> Void
+    public var onInspectIdentity: @MainActor @Sendable (String) -> Void
 
     public init(
         activeAudio: ActiveVoicePlayback? = nil,
@@ -46,7 +47,8 @@ public struct UiRenderCallbacks: Sendable {
         onOpenFileAttachment: @escaping @MainActor @Sendable (String) -> Void = { _ in },
         onSaveFileAttachment: @escaping @MainActor @Sendable (String) -> Void = { _ in },
         onStartRespond: @escaping @MainActor @Sendable (String, String) -> Void = { _, _ in },
-        onInspectRelations: @escaping @MainActor @Sendable (String, String?, String) -> Void = { _, _, _ in }
+        onInspectRelations: @escaping @MainActor @Sendable (String, String?, String) -> Void = { _, _, _ in },
+        onInspectIdentity: @escaping @MainActor @Sendable (String) -> Void = { _ in }
     ) {
         self.activeAudio = activeAudio
         self.stickyAudioSpeed = stickyAudioSpeed
@@ -69,6 +71,7 @@ public struct UiRenderCallbacks: Sendable {
         self.onSaveFileAttachment = onSaveFileAttachment
         self.onStartRespond = onStartRespond
         self.onInspectRelations = onInspectRelations
+        self.onInspectIdentity = onInspectIdentity
     }
 }
 
@@ -348,13 +351,15 @@ public struct UiNodeView: View {
             .padding(10)
             .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
 
-        case .message(let authorId, let authorName, let isOwn, _, let sentAtDisplay, let contentNode):
+        case .message(let authorId, let authorName, let isOwn, _, let sentAtDisplay, let contentNode, let signerId, let signerLabel):
             messageBubble(
                 authorId: authorId,
                 authorName: authorName,
                 isOwn: isOwn,
                 sentAtDisplay: sentAtDisplay,
-                contentNode: contentNode
+                contentNode: contentNode,
+                signerId: signerId,
+                signerLabel: signerLabel
             )
 
         case .associationCard(let typeLabel, let title, let metricNode, let mediaNode, let description, let fields):
@@ -467,9 +472,17 @@ public struct UiNodeView: View {
         authorName: String,
         isOwn: Bool,
         sentAtDisplay: String,
-        contentNode: UInt32
+        contentNode: UInt32,
+        signerId: String?,
+        signerLabel: String?
     ) -> some View {
-        HStack(alignment: .top, spacing: 8) {
+        let resolvedViaLabel: String? = {
+            guard let sig = signerId, !sig.isEmpty else { return nil }
+            if let lbl = signerLabel, !lbl.isEmpty { return lbl }
+            return String(sig.prefix(10))
+        }()
+
+        return HStack(alignment: .top, spacing: 8) {
             if isOwn {
                 Spacer(minLength: 14)
             } else if !authorId.isEmpty {
@@ -483,6 +496,20 @@ public struct UiNodeView: View {
                         Text(authorName)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
+                    }
+                    if let sig = signerId, !sig.isEmpty, let via = resolvedViaLabel {
+                        Button {
+                            callbacks.onInspectIdentity(sig)
+                        } label: {
+                            Text("🔗 via \(via)")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.quaternary.opacity(0.55), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Inspect merged identity & verified same_actor_as proof")
                     }
                     if !sentAtDisplay.isEmpty {
                         Text(sentAtDisplay)

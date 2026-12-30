@@ -4626,6 +4626,7 @@ END:VCARD\r\n";
                 handoff_labels,
                 local_identities: &local_ids,
                 author_names: &author_names,
+                identity_resolver: None,
                 known_contact_addrs: &known_contact_addrs,
                 intro_statuses,
                 relation_counts: &HashMap::new(),
@@ -11585,6 +11586,7 @@ END:VCARD\r\n";
                 handoff_labels: &labels,
                 local_identities: &local_ids,
                 author_names: &author_names,
+                identity_resolver: None,
                 known_contact_addrs: &contacts,
                 intro_statuses: &intros,
                 relation_counts: &rels,
@@ -14337,6 +14339,7 @@ END:VCARD\r\n";
                 handoff_labels: &labels,
                 local_identities: &local_ids,
                 author_names: &author_names,
+                identity_resolver: None,
                 known_contact_addrs: &contacts,
                 intro_statuses: &intros,
                 relation_counts: &rels,
@@ -14374,4 +14377,302 @@ END:VCARD\r\n";
             }
             other => panic!("expected UiKind::Document, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mutual_identity_resolution_merges_proxy_enforces_leaf_non_transitivity_and_revokes() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_user = std::env::temp_dir().join(format!("subverse_idres_user_{unique_ns}.db"));
+        let user_node = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            db_user.to_string_lossy().to_string(),
+            "Alice".to_string(),
+            Arc::new(MockHost),
+        );
+        let y_addr = user_node.public_identity().address;
+        assert!(!y_addr.is_empty());
+
+        let (_, x_pk) = signing_keypair_from_seed(b"agy-proxy-root-x");
+        let x_addr = encode_b64(&x_pk);
+        let (_, atk_pk) = signing_keypair_from_seed(b"rogue-attacker-root");
+        let atk_addr = encode_b64(&atk_pk);
+        let (_, bob_pk) = signing_keypair_from_seed(b"contact-bob-main");
+        let bob_addr = encode_b64(&bob_pk);
+        let (_, bob_work_pk) = signing_keypair_from_seed(b"contact-bob-work");
+        let bob_work_addr = encode_b64(&bob_work_pk);
+
+        // Open a room weave on `user_node` and inject signed streams for X, Attacker, Bob, BobWork
+        assert!(
+            user_node
+                .eval_kcats(
+                    "workspace".to_string(),
+                    r#"node [weaves room] 🔍 "Antigravity" ask 📤 •🗑️ 🗑️"#.to_string(),
+                )
+                .ok
+        );
+        let wid = user_node
+            .weaves()
+            .into_iter()
+            .find(|w| w.weave_id == "room:Antigravity")
+            .expect("Antigravity group weave")
+            .weave_id;
+
+        {
+            let shared = kcats_db::open_shared_store(&db_user).expect("open db");
+            let mut store = shared.lock().unwrap();
+            store
+                .create_stream("stream_proxy_x", &x_pk, "stream", false)
+                .unwrap();
+            store
+                .create_stream("stream_attacker", &atk_pk, "stream", false)
+                .unwrap();
+            store
+                .create_stream("stream_bob_main", &bob_pk, "stream", false)
+                .unwrap();
+            store
+                .create_stream("stream_bob_work", &bob_work_pk, "stream", false)
+                .unwrap();
+
+            // 1. Unilateral claim X -> Y alone MUST NOT merge X into Y
+            store
+                .append_edge_upsert(
+                    "stream_proxy_x",
+                    Some(&format!("same_{x_addr}_{y_addr}")),
+                    &format!("subverse_{x_addr}"),
+                    "same_actor_as",
+                    &format!("subverse_{y_addr}"),
+                    &serde_json::json!({
+                        "role": "proxy",
+                        "label": "AGY Client",
+                        "primary": y_addr,
+                        "verified_at_ms": 1_700_000_000_000i64
+                    }),
+                    1_700_000_000,
+                )
+                .unwrap();
+        }
+
+        let unmerged = user_node.explain_identity_resolution(x_addr.clone(), Some(wid.clone()));
+        assert!(
+            !unmerged.is_merged && !unmerged.is_own && unmerged.canonical_address == x_addr,
+            "Unilateral claim must never merge: {unmerged:?}"
+        );
+
+        // Inject a message authored by proxy X into the weave
+        {
+            let mut g = user_node.inner.lock().unwrap();
+            let w = g.weaves.get_mut(&wid).unwrap();
+            let proxy_msg = parse_kcats_literal(&format!(
+                r#"[[type "Message"]
+                    [id "msg_from_proxy_1"]
+                    [author_id "{x_addr}"]
+                    [sent_at 1700000001000]
+                    [content "Typed in Antigravity client"]] association"#
+            ));
+            let _ = insert_or_replace_weave_record(
+                &db_user,
+                w,
+                "msg_from_proxy_1".to_string(),
+                1_700_000_001_000,
+                proxy_msg,
+                None,
+            );
+        }
+
+        // Before Y links X, X's message renders left-aligned (is_own = false, signer_id = None)
+        let before_items = user_node.weave_items(wid.clone());
+        match &before_items[0].content.nodes[before_items[0].content.root as usize].kind {
+            UiKind::Message {
+                is_own,
+                author_id,
+                signer_id,
+                ..
+            } => {
+                assert!(!*is_own);
+                assert_eq!(author_id, &x_addr);
+                assert!(signer_id.is_none());
+            }
+            other => panic!("expected Message, got {other:?}"),
+        }
+
+        // 2. User Y asserts their half (Y -> X, role = proxy, label = AGY Client)
+        assert!(
+            user_node
+                .assert_identity_link(
+                    Some(wid.clone()),
+                    x_addr.clone(),
+                    "proxy".to_string(),
+                    Some("AGY Client".to_string()),
+                )
+                .ok
+        );
+
+        let merged = user_node.explain_identity_resolution(x_addr.clone(), Some(wid.clone()));
+        assert!(merged.is_merged, "Mutual link must merge: {merged:?}");
+        assert!(merged.is_own, "Proxy linked to local root must resolve is_own");
+        assert_eq!(merged.canonical_address, y_addr);
+        assert_eq!(merged.signer_name, "AGY Client");
+        assert_eq!(merged.members.len(), 2);
+        assert_eq!(merged.proofs.len(), 2);
+
+        // Now X's message automatically collapses to Y (is_own = true, signer_id = Some(X))!
+        let after_items = user_node.weave_items(wid.clone());
+        match &after_items[0].content.nodes[after_items[0].content.root as usize].kind {
+            UiKind::Message {
+                is_own,
+                author_id,
+                signer_id,
+                signer_label,
+                ..
+            } => {
+                assert!(*is_own, "Proxy message must render as own after mutual link");
+                assert_eq!(author_id, &y_addr);
+                assert_eq!(signer_id.as_deref(), Some(x_addr.as_str()));
+                assert_eq!(signer_label.as_deref(), Some("AGY Client"));
+            }
+            other => panic!("expected Message, got {other:?}"),
+        }
+
+        // Verify `resolve-identity` REPL combinator works end-to-end
+        let repl_out = user_node.eval_kcats(
+            "workspace".to_string(),
+            format!(r#""{x_addr}" resolve-identity [is_merged is_own canonical_address] [pair pair] 🤹 •🗑️"#),
+        );
+        assert!(repl_out.ok, "resolve-identity failed: {:?}", repl_out.error_message);
+
+        // 3. Compromised proxy X mutually links with rogue Attacker (X <-> Attacker):
+        //    leaf-only proxy rule MUST block Attacker from transitively merging into Y!
+        {
+            let shared = kcats_db::open_shared_store(&db_user).unwrap();
+            let mut store = shared.lock().unwrap();
+            store
+                .append_edge_upsert(
+                    "stream_proxy_x",
+                    Some(&format!("same_{x_addr}_{atk_addr}")),
+                    &format!("subverse_{x_addr}"),
+                    "same_actor_as",
+                    &format!("subverse_{atk_addr}"),
+                    &serde_json::json!({
+                        "role": "persona",
+                        "verified_at_ms": 1_700_000_005_000i64
+                    }),
+                    1_700_000_005,
+                )
+                .unwrap();
+            store
+                .append_edge_upsert(
+                    "stream_attacker",
+                    Some(&format!("same_{atk_addr}_{x_addr}")),
+                    &format!("subverse_{atk_addr}"),
+                    "same_actor_as",
+                    &format!("subverse_{x_addr}"),
+                    &serde_json::json!({
+                        "role": "proxy",
+                        "primary": atk_addr,
+                        "verified_at_ms": 1_700_000_005_000i64
+                    }),
+                    1_700_000_005,
+                )
+                .unwrap();
+        }
+        let atk_res = user_node.explain_identity_resolution(atk_addr.clone(), Some(wid.clone()));
+        assert_ne!(
+            atk_res.canonical_address, y_addr,
+            "Proxy leaf X must NEVER bridge rogue Attacker into Y: {atk_res:?}"
+        );
+
+        // 4. External contact cluster {Bob (direct contact), BobWork (unintroduced)} resolves to Bob
+        {
+            user_node.inner.lock().unwrap().contacts.insert(
+                bob_addr.clone(),
+                PeerContactInfo {
+                    root_address: bob_addr.clone(),
+                    device_name: "Bob".to_string(),
+                    dh_pubkey: [7u8; 32],
+                    author_pubkey: None,
+                    known_device_slots: Vec::new(),
+                    last_seen_ms: 1_700_000_000_000,
+                },
+            );
+            let shared = kcats_db::open_shared_store(&db_user).unwrap();
+            let mut store = shared.lock().unwrap();
+            store
+                .append_node_upsert(
+                    "stream_bob_work",
+                    &format!("subverse_{bob_work_addr}"),
+                    "SubverseIdentity",
+                    "Bob (Work)",
+                    &serde_json::json!({
+                        "address": bob_work_addr,
+                        "display_name": "Bob (Work)",
+                        "updated_at_ms": 1_700_000_010_000i64
+                    }),
+                    1_700_000_010,
+                )
+                .unwrap();
+            store
+                .append_edge_upsert(
+                    "stream_bob_main",
+                    Some(&format!("same_{bob_addr}_{bob_work_addr}")),
+                    &format!("subverse_{bob_addr}"),
+                    "same_actor_as",
+                    &format!("subverse_{bob_work_addr}"),
+                    &serde_json::json!({"role": "persona", "verified_at_ms": 1_700_000_010_000i64}),
+                    1_700_000_010,
+                )
+                .unwrap();
+            store
+                .append_edge_upsert(
+                    "stream_bob_work",
+                    Some(&format!("same_{bob_work_addr}_{bob_addr}")),
+                    &format!("subverse_{bob_work_addr}"),
+                    "same_actor_as",
+                    &format!("subverse_{bob_addr}"),
+                    &serde_json::json!({"role": "persona", "verified_at_ms": 1_700_000_010_000i64}),
+                    1_700_000_010,
+                )
+                .unwrap();
+        }
+        let bob_res =
+            user_node.explain_identity_resolution(bob_work_addr.clone(), Some(wid.clone()));
+        assert!(bob_res.is_merged && !bob_res.is_own);
+        assert_eq!(bob_res.canonical_address, bob_addr);
+        assert_eq!(bob_res.canonical_name, "Bob");
+        assert_eq!(bob_res.signer_name, "Bob (Work)");
+
+        // 5. Revoking Y -> X immediately detaches X from Y (leaving X only in {X, Attacker}, never Y)
+        assert!(
+            user_node
+                .revoke_identity_link(Some(wid.clone()), x_addr.clone())
+                .ok
+        );
+        let after_revoke =
+            user_node.explain_identity_resolution(x_addr.clone(), Some(wid.clone()));
+        assert!(
+            !after_revoke.is_own
+                && after_revoke.canonical_address != y_addr
+                && !after_revoke.members.iter().any(|m| m.address == y_addr),
+            "Revoking Y -> X must detach X from Y immediately: {after_revoke:?}"
+        );
+        let revoked_items = user_node.weave_items(wid);
+        match &revoked_items[0].content.nodes[revoked_items[0].content.root as usize].kind {
+            UiKind::Message {
+                is_own, author_id, ..
+            } => {
+                assert!(!*is_own, "After Y revokes X, X must no longer appear as own");
+                assert_ne!(author_id, &y_addr);
+            }
+            other => panic!("expected Message, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_file(&db_user);
     }

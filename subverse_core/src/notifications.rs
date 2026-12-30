@@ -715,6 +715,7 @@ pub(crate) fn maybe_evaluate_and_emit_notification(
     timestamp_ms: i64,
 ) {
     let db_names = (*node.cached_identity_names()).clone();
+    let raw_id_graph = node.cached_identity_link_graph();
     let snapshot = {
         let guard = node.inner.lock().unwrap();
         if guard.active_foreground_weave.as_deref() == Some(weave_id) {
@@ -746,8 +747,18 @@ pub(crate) fn maybe_evaluate_and_emit_notification(
                 .filter(|s| !s.trim().is_empty())
         });
         let author_names = build_known_author_names(db_names, &guard);
-        let sender_name =
-            resolve_author_name_from_map(&author_names, &author_id, wire_sender.as_deref());
+        let id_resolver =
+            IdentityResolver::from_session(&raw_id_graph, &guard, w.owner_root.as_deref());
+        let resolved_author =
+            id_resolver.resolve_fast(&author_id, &author_names, wire_sender.as_deref());
+        if resolved_author.is_own {
+            return;
+        }
+        let sender_name = if !resolved_author.canonical_name.is_empty() {
+            Some(resolved_author.canonical_name)
+        } else {
+            resolve_author_name_from_map(&author_names, &author_id, wire_sender.as_deref())
+        };
         (
             guard.notify_dict.clone(),
             guard.public_identity.clone(),

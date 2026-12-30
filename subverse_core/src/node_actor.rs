@@ -347,6 +347,20 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
         "personas/trust-scope",
         handle_personas_trust_scope,
     );
+    let personas_link =
+        spawn_single_pipe(&weak, &mut aborts, "personas/link", handle_personas_link);
+    let personas_unlink = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "personas/unlink",
+        handle_personas_unlink,
+    );
+    let personas_resolve = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "personas/resolve",
+        handle_personas_resolve,
+    );
 
     let personas_assoc = assoc_from_pairs(vec![
         ("list", personas_list),
@@ -356,6 +370,9 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
         ("act-as", personas_act_as),
         ("profile", personas_profile),
         ("unmask", personas_unmask),
+        ("link", personas_link),
+        ("unlink", personas_unlink),
+        ("resolve", personas_resolve),
         ("introduce", personas_introduce),
         ("encryption-key", personas_enc_key),
         ("shared-secret", personas_shared_secret),
@@ -1275,7 +1292,12 @@ async fn handle_weaves_scope(node: Arc<SubverseNode>, arg: Item) -> Result<Item,
             .ok_or_else(|| format!("Weave '{wid_q}' not found."))?;
         let ov_ref = focus_override.as_ref().map(|o| o.as_deref());
         let item = build_weave_scope_item(&node.db_path, &wid, w, ov_ref);
-        let poll_needed = w.kind == WeaveKind::Peer && w.input_caps.len() <= 2;
+        let has_peer_cap = w.peer_root.as_ref().is_some_and(|pr| {
+            w.input_caps
+                .iter()
+                .any(|c| c.root_id.map(|r| encode_b64(&r)).as_deref() == Some(pr.as_str()))
+        });
+        let poll_needed = w.kind == WeaveKind::Peer && (w.input_caps.len() <= 2 || !has_peer_cap);
         (item, poll_needed)
     };
     if needs_dm_slot_poll {
@@ -1420,7 +1442,12 @@ async fn handle_weaves_items(node: Arc<SubverseNode>, raw_wid: Item) -> Result<V
         } else {
             w.items.iter().map(|r| r.item.clone()).collect()
         };
-        let poll_needed = w.kind == WeaveKind::Peer && w.input_caps.len() <= 2;
+        let has_peer_cap = w.peer_root.as_ref().is_some_and(|pr| {
+            w.input_caps
+                .iter()
+                .any(|c| c.root_id.map(|r| encode_b64(&r)).as_deref() == Some(pr.as_str()))
+        });
+        let poll_needed = w.kind == WeaveKind::Peer && (w.input_caps.len() <= 2 || !has_peer_cap);
         (items, poll_needed)
     };
     if needs_dm_slot_poll {
@@ -1904,6 +1931,149 @@ async fn handle_personas_introduce(node: Arc<SubverseNode>, arg: Item) -> Result
     let (party_a, party_b) =
         extract_pair_arg(arg, "personas/introduce", &["party-a", "a"], &["party-b", "b"])?;
     introduce_parties_async(node, party_a, party_b).await
+}
+
+async fn handle_personas_link(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let (weave_id, target_raw, role, label, primary, self_is_proxy) = if let Some(s) =
+        item_as_str(&arg)
+    {
+        (None, s, "persona".to_string(), None, None, false)
+    } else if let Some(entries) = extract_assoc_entries(&arg) {
+        let tgt = entries
+            .get("target")
+            .or_else(|| entries.get("target_address"))
+            .or_else(|| entries.get("address"))
+            .and_then(item_as_str)
+            .ok_or_else(|| "personas/link requires `[target \"<address>\"]`.".to_string())?;
+        let wid = entries
+            .get("weave")
+            .or_else(|| entries.get("weave_id"))
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty());
+        let rl = entries
+            .get("role")
+            .and_then(item_as_str)
+            .unwrap_or_else(|| "persona".to_string());
+        let lbl = entries
+            .get("label")
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty());
+        let prim = entries
+            .get("primary")
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty());
+        let sip = entries
+            .get("self_is_proxy?")
+            .is_some_and(axiom::is_truthy);
+        (wid, tgt, rl, lbl, prim, sip)
+    } else {
+        return Err(
+            "personas/link requires a target address string or `[[target \"...\"] ...]` association."
+                .to_string(),
+        );
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let out = node.write_identity_link_assertion(
+            weave_id.clone(),
+            target_raw.clone(),
+            role.clone(),
+            label,
+            primary,
+            self_is_proxy,
+            false,
+        );
+        if !out.ok {
+            return Err(out
+                .error_message
+                .unwrap_or_else(|| "personas/link failed".to_string()));
+        }
+        let active = node.inner.lock().unwrap().active_root_address.clone();
+        Ok(assoc::Association::derive_iter([
+            (fit!("type"), fit!("IdentityLinkAsserted")),
+            (fit!("ok"), true.fit()),
+            (fit!("source_address"), active.fit()),
+            (fit!("target_address"), target_raw.trim().to_string().fit()),
+            (fit!("role"), role.fit()),
+        ])
+        .fit())
+    })
+    .await
+    .map_err(|e| format!("personas/link task error: {e}"))?
+}
+
+async fn handle_personas_unlink(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let (weave_id, target_raw) = if let Some(s) = item_as_str(&arg) {
+        (None, s)
+    } else if let Some(entries) = extract_assoc_entries(&arg) {
+        let tgt = entries
+            .get("target")
+            .or_else(|| entries.get("target_address"))
+            .or_else(|| entries.get("address"))
+            .and_then(item_as_str)
+            .ok_or_else(|| "personas/unlink requires `[target \"<address>\"]`.".to_string())?;
+        let wid = entries
+            .get("weave")
+            .or_else(|| entries.get("weave_id"))
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty());
+        (wid, tgt)
+    } else {
+        return Err(
+            "personas/unlink requires a target address string or `[[target \"...\"] ...]` association."
+                .to_string(),
+        );
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let out = node.revoke_identity_link(weave_id, target_raw.clone());
+        if !out.ok {
+            return Err(out
+                .error_message
+                .unwrap_or_else(|| "personas/unlink failed".to_string()));
+        }
+        let active = node.inner.lock().unwrap().active_root_address.clone();
+        Ok(assoc::Association::derive_iter([
+            (fit!("type"), fit!("IdentityLinkRevoked")),
+            (fit!("ok"), true.fit()),
+            (fit!("source_address"), active.fit()),
+            (fit!("target_address"), target_raw.trim().to_string().fit()),
+        ])
+        .fit())
+    })
+    .await
+    .map_err(|e| format!("personas/unlink task error: {e}"))?
+}
+
+async fn handle_personas_resolve(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let (target_addr, weave_id) = if let Some(s) = item_as_str(&arg) {
+        (s, None)
+    } else if let Some(entries) = extract_assoc_entries(&arg) {
+        let addr = entries
+            .get("address")
+            .or_else(|| entries.get("signer_address"))
+            .or_else(|| entries.get("author_id"))
+            .or_else(|| entries.get("target"))
+            .and_then(item_as_str)
+            .ok_or_else(|| "personas/resolve requires an address.".to_string())?;
+        let wid = entries
+            .get("weave")
+            .or_else(|| entries.get("weave_id"))
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty());
+        (addr, wid)
+    } else {
+        return Err(
+            "personas/resolve requires a root address string or association.".to_string(),
+        );
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let view = node.explain_identity_resolution(target_addr, weave_id);
+        Ok(identity_resolution_view_to_item(&view))
+    })
+    .await
+    .map_err(|e| format!("personas/resolve task error: {e}"))?
 }
 
 async fn handle_personas_encryption_key(

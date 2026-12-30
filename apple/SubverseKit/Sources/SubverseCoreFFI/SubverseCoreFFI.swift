@@ -1170,6 +1170,13 @@ public protocol SubverseNodeProtocol : AnyObject {
     
     func applyProfilePatch(patch: PersonaProfilePatch)  -> EvalOutcome
     
+    /**
+     * Asserts a signed `same_actor_as` edge from the active persona to `target_address`
+     * (`role = "persona" | "proxy"`), writing to `weave_id` (when supplied) and to the
+     * active persona's `"contacts"` vault role stream.
+     */
+    func assertIdentityLink(weaveId: String?, targetAddress: String, role: String, label: String?)  -> EvalOutcome
+    
     func cancelDevicePairing() 
     
     func cancelQrIntroduction() 
@@ -1220,6 +1227,12 @@ public protocol SubverseNodeProtocol : AnyObject {
     func ensureDocumentSynced(docHandleOrStreamId: String)  -> Bool
     
     func evalKcats(weaveId: String, code: String)  -> EvalOutcome
+    
+    /**
+     * Explains how `signer_address` resolves to a canonical display identity, including all
+     * members in its equivalence group and verified `same_actor_as` assertions.
+     */
+    func explainIdentityResolution(signerAddress: String, weaveId: String?)  -> IdentityResolutionView
     
     /**
      * Syncs (if needed), verifies, decrypts, and exports a read-only friendly-named file for a
@@ -1380,6 +1393,12 @@ public protocol SubverseNodeProtocol : AnyObject {
     func resumeWeave(weaveId: String)  -> EvalOutcome
     
     func revokeDeviceWithMnemonic(phrase: String, passphrase: String, targetChildHashB64: String, reason: String?)  -> EvalOutcome
+    
+    /**
+     * Revokes the active persona's `same_actor_as` assertion to `target_address` in `weave_id`
+     * (when supplied) and in the active persona's `"contacts"` vault role stream.
+     */
+    func revokeIdentityLink(weaveId: String?, targetAddress: String)  -> EvalOutcome
     
     func savedRelays()  -> [String]
     
@@ -1619,6 +1638,22 @@ open func applyProfilePatch(patch: PersonaProfilePatch) -> EvalOutcome {
 })
 }
     
+    /**
+     * Asserts a signed `same_actor_as` edge from the active persona to `target_address`
+     * (`role = "persona" | "proxy"`), writing to `weave_id` (when supplied) and to the
+     * active persona's `"contacts"` vault role stream.
+     */
+open func assertIdentityLink(weaveId: String?, targetAddress: String, role: String, label: String?) -> EvalOutcome {
+    return try!  FfiConverterTypeEvalOutcome.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_assert_identity_link(self.uniffiClonePointer(),
+        FfiConverterOptionString.lower(weaveId),
+        FfiConverterString.lower(targetAddress),
+        FfiConverterString.lower(role),
+        FfiConverterOptionString.lower(label),$0
+    )
+})
+}
+    
 open func cancelDevicePairing() {try! rustCall() {
     uniffi_subverse_core_fn_method_subversenode_cancel_device_pairing(self.uniffiClonePointer(),$0
     )
@@ -1797,6 +1832,19 @@ open func evalKcats(weaveId: String, code: String) -> EvalOutcome {
     uniffi_subverse_core_fn_method_subversenode_eval_kcats(self.uniffiClonePointer(),
         FfiConverterString.lower(weaveId),
         FfiConverterString.lower(code),$0
+    )
+})
+}
+    
+    /**
+     * Explains how `signer_address` resolves to a canonical display identity, including all
+     * members in its equivalence group and verified `same_actor_as` assertions.
+     */
+open func explainIdentityResolution(signerAddress: String, weaveId: String?) -> IdentityResolutionView {
+    return try!  FfiConverterTypeIdentityResolutionView.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_explain_identity_resolution(self.uniffiClonePointer(),
+        FfiConverterString.lower(signerAddress),
+        FfiConverterOptionString.lower(weaveId),$0
     )
 })
 }
@@ -2239,6 +2287,19 @@ open func revokeDeviceWithMnemonic(phrase: String, passphrase: String, targetChi
         FfiConverterString.lower(passphrase),
         FfiConverterString.lower(targetChildHashB64),
         FfiConverterOptionString.lower(reason),$0
+    )
+})
+}
+    
+    /**
+     * Revokes the active persona's `same_actor_as` assertion to `target_address` in `weave_id`
+     * (when supplied) and in the active persona's `"contacts"` vault role stream.
+     */
+open func revokeIdentityLink(weaveId: String?, targetAddress: String) -> EvalOutcome {
+    return try!  FfiConverterTypeEvalOutcome.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_revoke_identity_link(self.uniffiClonePointer(),
+        FfiConverterOptionString.lower(weaveId),
+        FfiConverterString.lower(targetAddress),$0
     )
 })
 }
@@ -3426,6 +3487,356 @@ public func FfiConverterTypeHostPowerState_lift(_ buf: RustBuffer) throws -> Hos
 #endif
 public func FfiConverterTypeHostPowerState_lower(_ value: HostPowerState) -> RustBuffer {
     return FfiConverterTypeHostPowerState.lower(value)
+}
+
+
+public struct IdentityGroupMember {
+    public var address: String
+    public var displayName: String
+    public var role: String
+    public var isLocalPersona: Bool
+    public var isSigner: Bool
+    public var isCanonical: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(address: String, displayName: String, role: String, isLocalPersona: Bool, isSigner: Bool, isCanonical: Bool) {
+        self.address = address
+        self.displayName = displayName
+        self.role = role
+        self.isLocalPersona = isLocalPersona
+        self.isSigner = isSigner
+        self.isCanonical = isCanonical
+    }
+}
+
+
+
+extension IdentityGroupMember: Equatable, Hashable {
+    public static func ==(lhs: IdentityGroupMember, rhs: IdentityGroupMember) -> Bool {
+        if lhs.address != rhs.address {
+            return false
+        }
+        if lhs.displayName != rhs.displayName {
+            return false
+        }
+        if lhs.role != rhs.role {
+            return false
+        }
+        if lhs.isLocalPersona != rhs.isLocalPersona {
+            return false
+        }
+        if lhs.isSigner != rhs.isSigner {
+            return false
+        }
+        if lhs.isCanonical != rhs.isCanonical {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(address)
+        hasher.combine(displayName)
+        hasher.combine(role)
+        hasher.combine(isLocalPersona)
+        hasher.combine(isSigner)
+        hasher.combine(isCanonical)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeIdentityGroupMember: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IdentityGroupMember {
+        return
+            try IdentityGroupMember(
+                address: FfiConverterString.read(from: &buf), 
+                displayName: FfiConverterString.read(from: &buf), 
+                role: FfiConverterString.read(from: &buf), 
+                isLocalPersona: FfiConverterBool.read(from: &buf), 
+                isSigner: FfiConverterBool.read(from: &buf), 
+                isCanonical: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: IdentityGroupMember, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.address, into: &buf)
+        FfiConverterString.write(value.displayName, into: &buf)
+        FfiConverterString.write(value.role, into: &buf)
+        FfiConverterBool.write(value.isLocalPersona, into: &buf)
+        FfiConverterBool.write(value.isSigner, into: &buf)
+        FfiConverterBool.write(value.isCanonical, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIdentityGroupMember_lift(_ buf: RustBuffer) throws -> IdentityGroupMember {
+    return try FfiConverterTypeIdentityGroupMember.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIdentityGroupMember_lower(_ value: IdentityGroupMember) -> RustBuffer {
+    return FfiConverterTypeIdentityGroupMember.lower(value)
+}
+
+
+public struct IdentityLinkEvidence {
+    public var fromAddress: String
+    public var fromName: String
+    public var toAddress: String
+    public var toName: String
+    public var role: String
+    public var label: String?
+    public var scope: String
+    public var streamId: String
+    public var verifiedAtMs: Int64
+    public var verifiedAtDisplay: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(fromAddress: String, fromName: String, toAddress: String, toName: String, role: String, label: String?, scope: String, streamId: String, verifiedAtMs: Int64, verifiedAtDisplay: String) {
+        self.fromAddress = fromAddress
+        self.fromName = fromName
+        self.toAddress = toAddress
+        self.toName = toName
+        self.role = role
+        self.label = label
+        self.scope = scope
+        self.streamId = streamId
+        self.verifiedAtMs = verifiedAtMs
+        self.verifiedAtDisplay = verifiedAtDisplay
+    }
+}
+
+
+
+extension IdentityLinkEvidence: Equatable, Hashable {
+    public static func ==(lhs: IdentityLinkEvidence, rhs: IdentityLinkEvidence) -> Bool {
+        if lhs.fromAddress != rhs.fromAddress {
+            return false
+        }
+        if lhs.fromName != rhs.fromName {
+            return false
+        }
+        if lhs.toAddress != rhs.toAddress {
+            return false
+        }
+        if lhs.toName != rhs.toName {
+            return false
+        }
+        if lhs.role != rhs.role {
+            return false
+        }
+        if lhs.label != rhs.label {
+            return false
+        }
+        if lhs.scope != rhs.scope {
+            return false
+        }
+        if lhs.streamId != rhs.streamId {
+            return false
+        }
+        if lhs.verifiedAtMs != rhs.verifiedAtMs {
+            return false
+        }
+        if lhs.verifiedAtDisplay != rhs.verifiedAtDisplay {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(fromAddress)
+        hasher.combine(fromName)
+        hasher.combine(toAddress)
+        hasher.combine(toName)
+        hasher.combine(role)
+        hasher.combine(label)
+        hasher.combine(scope)
+        hasher.combine(streamId)
+        hasher.combine(verifiedAtMs)
+        hasher.combine(verifiedAtDisplay)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeIdentityLinkEvidence: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IdentityLinkEvidence {
+        return
+            try IdentityLinkEvidence(
+                fromAddress: FfiConverterString.read(from: &buf), 
+                fromName: FfiConverterString.read(from: &buf), 
+                toAddress: FfiConverterString.read(from: &buf), 
+                toName: FfiConverterString.read(from: &buf), 
+                role: FfiConverterString.read(from: &buf), 
+                label: FfiConverterOptionString.read(from: &buf), 
+                scope: FfiConverterString.read(from: &buf), 
+                streamId: FfiConverterString.read(from: &buf), 
+                verifiedAtMs: FfiConverterInt64.read(from: &buf), 
+                verifiedAtDisplay: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: IdentityLinkEvidence, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.fromAddress, into: &buf)
+        FfiConverterString.write(value.fromName, into: &buf)
+        FfiConverterString.write(value.toAddress, into: &buf)
+        FfiConverterString.write(value.toName, into: &buf)
+        FfiConverterString.write(value.role, into: &buf)
+        FfiConverterOptionString.write(value.label, into: &buf)
+        FfiConverterString.write(value.scope, into: &buf)
+        FfiConverterString.write(value.streamId, into: &buf)
+        FfiConverterInt64.write(value.verifiedAtMs, into: &buf)
+        FfiConverterString.write(value.verifiedAtDisplay, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIdentityLinkEvidence_lift(_ buf: RustBuffer) throws -> IdentityLinkEvidence {
+    return try FfiConverterTypeIdentityLinkEvidence.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIdentityLinkEvidence_lower(_ value: IdentityLinkEvidence) -> RustBuffer {
+    return FfiConverterTypeIdentityLinkEvidence.lower(value)
+}
+
+
+public struct IdentityResolutionView {
+    public var signerAddress: String
+    public var signerName: String
+    public var canonicalAddress: String
+    public var canonicalName: String
+    public var isMerged: Bool
+    public var isOwn: Bool
+    public var selectionReason: String
+    public var members: [IdentityGroupMember]
+    public var proofs: [IdentityLinkEvidence]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(signerAddress: String, signerName: String, canonicalAddress: String, canonicalName: String, isMerged: Bool, isOwn: Bool, selectionReason: String, members: [IdentityGroupMember], proofs: [IdentityLinkEvidence]) {
+        self.signerAddress = signerAddress
+        self.signerName = signerName
+        self.canonicalAddress = canonicalAddress
+        self.canonicalName = canonicalName
+        self.isMerged = isMerged
+        self.isOwn = isOwn
+        self.selectionReason = selectionReason
+        self.members = members
+        self.proofs = proofs
+    }
+}
+
+
+
+extension IdentityResolutionView: Equatable, Hashable {
+    public static func ==(lhs: IdentityResolutionView, rhs: IdentityResolutionView) -> Bool {
+        if lhs.signerAddress != rhs.signerAddress {
+            return false
+        }
+        if lhs.signerName != rhs.signerName {
+            return false
+        }
+        if lhs.canonicalAddress != rhs.canonicalAddress {
+            return false
+        }
+        if lhs.canonicalName != rhs.canonicalName {
+            return false
+        }
+        if lhs.isMerged != rhs.isMerged {
+            return false
+        }
+        if lhs.isOwn != rhs.isOwn {
+            return false
+        }
+        if lhs.selectionReason != rhs.selectionReason {
+            return false
+        }
+        if lhs.members != rhs.members {
+            return false
+        }
+        if lhs.proofs != rhs.proofs {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(signerAddress)
+        hasher.combine(signerName)
+        hasher.combine(canonicalAddress)
+        hasher.combine(canonicalName)
+        hasher.combine(isMerged)
+        hasher.combine(isOwn)
+        hasher.combine(selectionReason)
+        hasher.combine(members)
+        hasher.combine(proofs)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeIdentityResolutionView: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IdentityResolutionView {
+        return
+            try IdentityResolutionView(
+                signerAddress: FfiConverterString.read(from: &buf), 
+                signerName: FfiConverterString.read(from: &buf), 
+                canonicalAddress: FfiConverterString.read(from: &buf), 
+                canonicalName: FfiConverterString.read(from: &buf), 
+                isMerged: FfiConverterBool.read(from: &buf), 
+                isOwn: FfiConverterBool.read(from: &buf), 
+                selectionReason: FfiConverterString.read(from: &buf), 
+                members: FfiConverterSequenceTypeIdentityGroupMember.read(from: &buf), 
+                proofs: FfiConverterSequenceTypeIdentityLinkEvidence.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: IdentityResolutionView, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.signerAddress, into: &buf)
+        FfiConverterString.write(value.signerName, into: &buf)
+        FfiConverterString.write(value.canonicalAddress, into: &buf)
+        FfiConverterString.write(value.canonicalName, into: &buf)
+        FfiConverterBool.write(value.isMerged, into: &buf)
+        FfiConverterBool.write(value.isOwn, into: &buf)
+        FfiConverterString.write(value.selectionReason, into: &buf)
+        FfiConverterSequenceTypeIdentityGroupMember.write(value.members, into: &buf)
+        FfiConverterSequenceTypeIdentityLinkEvidence.write(value.proofs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIdentityResolutionView_lift(_ buf: RustBuffer) throws -> IdentityResolutionView {
+    return try FfiConverterTypeIdentityResolutionView.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIdentityResolutionView_lower(_ value: IdentityResolutionView) -> RustBuffer {
+    return FfiConverterTypeIdentityResolutionView.lower(value)
 }
 
 
@@ -9736,7 +10147,7 @@ public enum UiKind {
     )
     case program(code: String
     )
-    case message(authorId: String, authorName: String, isOwn: Bool, sentAtMs: Int64?, sentAtDisplay: String, contentNode: UInt32
+    case message(authorId: String, authorName: String, isOwn: Bool, sentAtMs: Int64?, sentAtDisplay: String, contentNode: UInt32, signerId: String?, signerLabel: String?
     )
     case associationCard(typeLabel: String?, title: String?, metricNode: UInt32?, mediaNode: UInt32?, description: String?, fields: [UiField]
     )
@@ -9814,7 +10225,7 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
         case 17: return .program(code: try FfiConverterString.read(from: &buf)
         )
         
-        case 18: return .message(authorId: try FfiConverterString.read(from: &buf), authorName: try FfiConverterString.read(from: &buf), isOwn: try FfiConverterBool.read(from: &buf), sentAtMs: try FfiConverterOptionInt64.read(from: &buf), sentAtDisplay: try FfiConverterString.read(from: &buf), contentNode: try FfiConverterUInt32.read(from: &buf)
+        case 18: return .message(authorId: try FfiConverterString.read(from: &buf), authorName: try FfiConverterString.read(from: &buf), isOwn: try FfiConverterBool.read(from: &buf), sentAtMs: try FfiConverterOptionInt64.read(from: &buf), sentAtDisplay: try FfiConverterString.read(from: &buf), contentNode: try FfiConverterUInt32.read(from: &buf), signerId: try FfiConverterOptionString.read(from: &buf), signerLabel: try FfiConverterOptionString.read(from: &buf)
         )
         
         case 19: return .associationCard(typeLabel: try FfiConverterOptionString.read(from: &buf), title: try FfiConverterOptionString.read(from: &buf), metricNode: try FfiConverterOptionUInt32.read(from: &buf), mediaNode: try FfiConverterOptionUInt32.read(from: &buf), description: try FfiConverterOptionString.read(from: &buf), fields: try FfiConverterSequenceTypeUiField.read(from: &buf)
@@ -9993,7 +10404,7 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
             FfiConverterString.write(code, into: &buf)
             
         
-        case let .message(authorId,authorName,isOwn,sentAtMs,sentAtDisplay,contentNode):
+        case let .message(authorId,authorName,isOwn,sentAtMs,sentAtDisplay,contentNode,signerId,signerLabel):
             writeInt(&buf, Int32(18))
             FfiConverterString.write(authorId, into: &buf)
             FfiConverterString.write(authorName, into: &buf)
@@ -10001,6 +10412,8 @@ public struct FfiConverterTypeUiKind: FfiConverterRustBuffer {
             FfiConverterOptionInt64.write(sentAtMs, into: &buf)
             FfiConverterString.write(sentAtDisplay, into: &buf)
             FfiConverterUInt32.write(contentNode, into: &buf)
+            FfiConverterOptionString.write(signerId, into: &buf)
+            FfiConverterOptionString.write(signerLabel, into: &buf)
             
         
         case let .associationCard(typeLabel,title,metricNode,mediaNode,description,fields):
@@ -10723,6 +11136,56 @@ fileprivate struct FfiConverterSequenceTypeHistoryEntry: FfiConverterRustBuffer 
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeHistoryEntry.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeIdentityGroupMember: FfiConverterRustBuffer {
+    typealias SwiftType = [IdentityGroupMember]
+
+    public static func write(_ value: [IdentityGroupMember], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeIdentityGroupMember.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [IdentityGroupMember] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [IdentityGroupMember]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeIdentityGroupMember.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeIdentityLinkEvidence: FfiConverterRustBuffer {
+    typealias SwiftType = [IdentityLinkEvidence]
+
+    public static func write(_ value: [IdentityLinkEvidence], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeIdentityLinkEvidence.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [IdentityLinkEvidence] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [IdentityLinkEvidence]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeIdentityLinkEvidence.read(from: &buf))
         }
         return seq
     }
@@ -11779,6 +12242,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_subverse_core_checksum_method_subversenode_apply_profile_patch() != 28410) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_subverse_core_checksum_method_subversenode_assert_identity_link() != 5702) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_subverse_core_checksum_method_subversenode_cancel_device_pairing() != 55614) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -11840,6 +12306,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_eval_kcats() != 46991) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_subverse_core_checksum_method_subversenode_explain_identity_resolution() != 32628) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_export_file_attachment() != 34118) {
@@ -11975,6 +12444,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_revoke_device_with_mnemonic() != 7770) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_subverse_core_checksum_method_subversenode_revoke_identity_link() != 59418) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_saved_relays() != 2009) {

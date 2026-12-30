@@ -1380,7 +1380,30 @@ pub(crate) fn build_same_actor_edge_item(
     verified_at_ms: i64,
     peer_address: &str,
 ) -> Item {
-    assoc::Association::derive_iter([
+    build_same_actor_edge_item_ext(
+        source_address,
+        target_address,
+        verified_at_ms,
+        peer_address,
+        None,
+        None,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_same_actor_edge_item_ext(
+    source_address: &str,
+    target_address: &str,
+    verified_at_ms: i64,
+    peer_address: &str,
+    role: Option<&str>,
+    label: Option<&str>,
+    primary: Option<&str>,
+    revoked: bool,
+) -> Item {
+    let mut pairs = vec![
         (
             fit!("edge_id"),
             format!("same_{source_address}_{target_address}").fit(),
@@ -1396,8 +1419,20 @@ pub(crate) fn build_same_actor_edge_item(
         ),
         (fit!("verified_at_ms"), Item::Int(verified_at_ms)),
         (fit!("peer_address"), peer_address.to_string().fit()),
-    ])
-    .fit()
+    ];
+    if let Some(r) = role.map(str::trim).filter(|s| !s.is_empty()) {
+        pairs.push((fit!("role"), r.to_string().fit()));
+    }
+    if let Some(l) = label.map(str::trim).filter(|s| !s.is_empty()) {
+        pairs.push((fit!("label"), l.to_string().fit()));
+    }
+    if let Some(p) = primary.map(str::trim).filter(|s| !s.is_empty()) {
+        pairs.push((fit!("primary"), p.to_string().fit()));
+    }
+    if revoked {
+        pairs.push((fit!("revoked"), true.fit()));
+    }
+    assoc::Association::derive_iter(pairs).fit()
 }
 
 pub(crate) fn normalize_intro_method(raw: &str, is_self: bool) -> &'static str {
@@ -2169,6 +2204,15 @@ pub(crate) fn unwrap_snippet_item(ev_item: &Item) -> Option<Item> {
     None
 }
 
+pub(crate) fn extract_weave_stream_grant(ev_item: &Item) -> Option<StreamReadCap> {
+    let entries = extract_assoc_entries(ev_item)?;
+    let t = entries.get("type").and_then(item_as_str)?;
+    if !t.eq_ignore_ascii_case("weavestreamgrant") {
+        return None;
+    }
+    entries.get("stream").and_then(StreamReadCap::from_item)
+}
+
 pub(crate) fn parse_message_from_stream_item(
     ev_item: &Item,
     stream_id: &str,
@@ -2490,7 +2534,6 @@ pub(crate) fn hydrate_weave_inputs_sync(
     if w.kind == WeaveKind::Custom || w.kind == WeaveKind::Workspace {
         return Vec::new();
     }
-    let caps = w.input_caps.clone();
     let mut to_watch = Vec::new();
     enum HydrateOp {
         Message {
@@ -2508,8 +2551,11 @@ pub(crate) fn hydrate_weave_inputs_sync(
         },
     }
     let mut pending_ops: Vec<(i64, usize, usize, HydrateOp)> = Vec::new();
-    for (cap_idx, cap) in caps.into_iter().enumerate() {
+    let mut cap_idx = 0usize;
+    while cap_idx < w.input_caps.len() {
+        let cap = w.input_caps[cap_idx].clone();
         if w.watched_inputs.contains_key(&cap.stream_id) {
+            cap_idx += 1;
             continue;
         }
         let _ = register_read_cap_in_store(db_path, &cap);
@@ -2531,6 +2577,19 @@ pub(crate) fn hydrate_weave_inputs_sync(
             }
         }
         for (idx, item) in items.iter().enumerate() {
+            if let Some(gcap) = extract_weave_stream_grant(item) {
+                if (w.kind == WeaveKind::Peer || w.kind == WeaveKind::Group)
+                    && w.input_caps.len() < 16
+                    && !w.input_caps.iter().any(|c| c.stream_id == gcap.stream_id)
+                {
+                    let _ = register_read_cap_in_store(db_path, &gcap);
+                    if let Some(ref own) = w.owner_root {
+                        grant_stream_to_persona(db_path, own, &gcap.stream_id);
+                    }
+                    w.input_caps.push(gcap);
+                }
+                continue;
+            }
             if let Some((target_id, op, code, sent_at, _)) = extract_snippet_from_stream_item(item) {
                 pending_ops.push((
                     sent_at,
@@ -2676,6 +2735,7 @@ pub(crate) fn hydrate_weave_inputs_sync(
             }
         }
         to_watch.push((cap, frontier));
+        cap_idx += 1;
     }
     pending_ops.sort_by_key(|(ts, cidx, sidx, _)| (*ts, *cidx, *sidx));
     for (sent_at, _, _, op) in pending_ops {

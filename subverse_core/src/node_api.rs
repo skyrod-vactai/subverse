@@ -2411,10 +2411,16 @@ impl SubverseNode {
     /// Loads all trusted `responds_to` responses and `cites` backlinks for `target_id`.
     pub fn inspect_item_relations(&self, target_id: String) -> ItemRelationsView {
         let (db_names, rel_counts) = self.cached_db_relations();
+        let raw_id_graph = self.cached_identity_link_graph();
         let mut guard = self.inner.lock().unwrap();
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
         let author_names = build_known_author_names((*db_names).clone(), &guard);
+        let id_resolver = IdentityResolver::from_session(
+            &raw_id_graph,
+            &guard,
+            Some(&guard.active_root_address),
+        );
         let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
 
         let target_title = mapper::lookup_item_in_store(&self.db_path, &target_id)
@@ -2458,6 +2464,7 @@ impl SubverseNode {
                         handoff_labels,
                         local_identities: &local_ids,
                         author_names: &author_names,
+                        identity_resolver: Some(&id_resolver),
                         known_contact_addrs: &known_contact_addrs,
                         intro_statuses,
                         relation_counts: &rel_counts,
@@ -2858,6 +2865,7 @@ impl SubverseNode {
 
     pub fn weave_items(&self, weave_id: String) -> Vec<WeaveItem> {
         let (db_names, rel_counts) = self.cached_db_relations();
+        let raw_id_graph = self.cached_identity_link_graph();
         let mut guard = self.inner.lock().unwrap();
         if guard.handles.len() > 24_576 {
             guard.handles.clear();
@@ -2865,6 +2873,12 @@ impl SubverseNode {
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
         let author_names = build_known_author_names((*db_names).clone(), &guard);
+        let weave_owner = guard
+            .weaves
+            .get(&weave_id)
+            .and_then(|w| w.owner_root.clone());
+        let id_resolver =
+            IdentityResolver::from_session(&raw_id_graph, &guard, weave_owner.as_deref());
         let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
         let items = guard
             .weaves
@@ -2895,6 +2909,7 @@ impl SubverseNode {
                     handoff_labels,
                     local_identities: &local_ids,
                     author_names: &author_names,
+                    identity_resolver: Some(&id_resolver),
                     known_contact_addrs: &known_contact_addrs,
                     intro_statuses,
                     relation_counts: &rel_counts,
@@ -2920,6 +2935,7 @@ impl SubverseNode {
     /// projection for `weave_id` at its active `focus_id`.
     pub fn weave_scope_view(&self, weave_id: String) -> WeaveScopeView {
         let (db_names, rel_counts) = self.cached_db_relations();
+        let raw_id_graph = self.cached_identity_link_graph();
         let mut guard = self.inner.lock().unwrap();
         if guard.handles.len() > 24_576 {
             guard.handles.clear();
@@ -2927,6 +2943,12 @@ impl SubverseNode {
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
         let author_names = build_known_author_names((*db_names).clone(), &guard);
+        let weave_owner = guard
+            .weaves
+            .get(&weave_id)
+            .and_then(|w| w.owner_root.clone());
+        let id_resolver =
+            IdentityResolver::from_session(&raw_id_graph, &guard, weave_owner.as_deref());
         let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
 
         let computed = match guard.weaves.get(&weave_id) {
@@ -2968,6 +2990,7 @@ impl SubverseNode {
                 handoff_labels,
                 local_identities: &local_ids,
                 author_names: &author_names,
+                identity_resolver: Some(&id_resolver),
                 known_contact_addrs: &known_contact_addrs,
                 intro_statuses,
                 relation_counts: &rel_counts,
@@ -3000,6 +3023,7 @@ impl SubverseNode {
                     handoff_labels,
                     local_identities: &local_ids,
                     author_names: &author_names,
+                    identity_resolver: Some(&id_resolver),
                     known_contact_addrs: &known_contact_addrs,
                     intro_statuses,
                     relation_counts: &rel_counts,
@@ -3040,6 +3064,7 @@ impl SubverseNode {
                     handoff_labels,
                     local_identities: &local_ids,
                     author_names: &author_names,
+                    identity_resolver: Some(&id_resolver),
                     known_contact_addrs: &known_contact_addrs,
                     intro_statuses,
                     relation_counts: &rel_counts,
@@ -3157,10 +3182,16 @@ impl SubverseNode {
     /// Projects stack slot `index` into a semantic `UiTree` for the expandable Stack Detail Canvas.
     pub fn inspect_slot(&self, index: u32) -> Option<UiTree> {
         let (db_names, rel_counts) = self.cached_db_relations();
+        let raw_id_graph = self.cached_identity_link_graph();
         let mut guard = self.inner.lock().unwrap();
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
         let author_names = build_known_author_names((*db_names).clone(), &guard);
+        let id_resolver = IdentityResolver::from_session(
+            &raw_id_graph,
+            &guard,
+            Some(&guard.active_root_address),
+        );
         let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
         let target = stack_snapshot.get(index as usize)?.clone();
         let SessionInner {
@@ -3182,6 +3213,7 @@ impl SubverseNode {
             handoff_labels,
             local_identities: &local_ids,
             author_names: &author_names,
+            identity_resolver: Some(&id_resolver),
             known_contact_addrs: &known_contact_addrs,
             intro_statuses,
             relation_counts: &rel_counts,
@@ -3201,10 +3233,16 @@ impl SubverseNode {
     /// unwrapping `Message.content` when pointing at an embedded `Document` or matching inner item id.
     pub fn inspect_item_by_handle_or_id(&self, handle_or_id: String) -> Option<UiTree> {
         let (db_names, rel_counts) = self.cached_db_relations();
+        let raw_id_graph = self.cached_identity_link_graph();
         let mut guard = self.inner.lock().unwrap();
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
         let author_names = build_known_author_names((*db_names).clone(), &guard);
+        let id_resolver = IdentityResolver::from_session(
+            &raw_id_graph,
+            &guard,
+            Some(&guard.active_root_address),
+        );
         let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
 
         let base_key = handle_or_id.split('#').next().unwrap_or(&handle_or_id);
@@ -3299,6 +3337,7 @@ impl SubverseNode {
             handoff_labels,
             local_identities: &local_ids,
             author_names: &author_names,
+            identity_resolver: Some(&id_resolver),
             known_contact_addrs: &known_contact_addrs,
             intro_statuses,
             relation_counts: &rel_counts,
@@ -3370,6 +3409,7 @@ impl SubverseNode {
         markdown_body: String,
     ) -> UiTree {
         let (db_names, rel_counts) = self.cached_db_relations();
+        let raw_id_graph = self.cached_identity_link_graph();
         let keys = self.keys_snapshot();
         let (media_refs, citation_refs) =
             markdown_doc::extract_subverse_refs_from_markdown(&markdown_body);
@@ -3378,6 +3418,11 @@ impl SubverseNode {
         let stack_snapshot = stack_to_vec(&guard.env);
         let local_ids = local_identity_list(&guard);
         let author_names = build_known_author_names((*db_names).clone(), &guard);
+        let id_resolver = IdentityResolver::from_session(
+            &raw_id_graph,
+            &guard,
+            Some(&guard.active_root_address),
+        );
         let known_contact_addrs: HashSet<String> = guard.contacts.keys().cloned().collect();
         let author_id = keys.root_address.clone();
         let author_label = if !guard.public_identity.display_name.trim().is_empty()
@@ -3490,6 +3535,7 @@ impl SubverseNode {
             handoff_labels,
             local_identities: &local_ids,
             author_names: &author_names,
+            identity_resolver: Some(&id_resolver),
             known_contact_addrs: &known_contact_addrs,
             intro_statuses,
             relation_counts: &rel_counts,
@@ -6896,47 +6942,107 @@ impl SubverseNode {
                     stack_depth: d,
                 };
             }
-            let (peer_root, peer_dh_pub) = {
-                let w = guard.weaves.get(&wid).unwrap();
-                if w.kind != WeaveKind::Peer {
+            let w_kind = guard.weaves.get(&wid).unwrap().kind;
+            match w_kind {
+                WeaveKind::Peer => {
+                    let (peer_root, peer_dh_pub) = {
+                        let w = guard.weaves.get(&wid).unwrap();
+                        let (Some(pr), Some(pdh)) = (w.peer_root.clone(), w.peer_dh_pub) else {
+                            return EvalOutcome {
+                                ok: false,
+                                error_message: Some(
+                                    "Peer weave is missing peer identity/DH key.".to_string(),
+                                ),
+                                stack_depth: d,
+                            };
+                        };
+                        (pr, pdh)
+                    };
+
+                    let proof = intro::compute_dh_link_proof(
+                        &other_dh_arr,
+                        &peer_dh_pub,
+                        &keys.root_address,
+                        &other_clean,
+                        &peer_root,
+                    );
+                    let link_id = format!("link_{}", hex::encode(&proof[..8]));
+                    let link_item: Item = assoc::Association::derive_iter([
+                        (fit!("type"), fit!("IdentityLinkProof")),
+                        (fit!("id"), link_id.fit()),
+                        (fit!("current_address"), keys.root_address.clone().fit()),
+                        (fit!("linked_address"), other_clean.clone().fit()),
+                        (fit!("peer_address"), peer_root.fit()),
+                        (fit!("proof"), proof.to_vec().fit()),
+                        (fit!("sent_at"), Item::Int(now_epoch_ms())),
+                    ])
+                    .fit();
+                    if let Some((out_cap, msg_item)) =
+                        append_outbound_item_to_weave(&self.db_path, &mut guard, &wid, link_item)
+                    {
+                        writes.push((out_cap, vec![msg_item]));
+                    }
+                }
+                WeaveKind::Group => {
+                    let now_ms = now_epoch_ms();
+                    let claim_item: Item = assoc::Association::derive_iter([
+                        (fit!("type"), fit!("IdentityLinkClaim")),
+                        (fit!("target"), other_clean.clone().fit()),
+                        (fit!("role"), fit!("persona")),
+                        (fit!("sent_at"), Item::Int(now_ms)),
+                    ])
+                    .fit();
+                    if let Some((out_cap, edge_item)) =
+                        append_outbound_item_to_weave(&self.db_path, &mut guard, &wid, claim_item)
+                    {
+                        writes.push((out_cap, vec![edge_item]));
+                    }
+                    let other_keys_opt = guard.personas_keys.get(&other_clean).cloned();
+                    let room_id_opt = guard.weaves.get(&wid).and_then(|w| w.room_id.clone());
+                    if let (Some(other_keys), Some(room_id)) = (other_keys_opt, room_id_opt) {
+                        let other_room_cap = other_keys.derive_group_room_cap(&room_id);
+                        let _ = register_write_cap_in_store(&self.db_path, &other_room_cap);
+                        grant_stream_to_persona(
+                            &self.db_path,
+                            &keys.root_address,
+                            &other_room_cap.stream_id,
+                        );
+                        let oread = other_room_cap.to_read_cap();
+                        if let Some(w) = guard.weaves.get_mut(&wid) {
+                            if !w.input_caps.iter().any(|c| c.stream_id == oread.stream_id) {
+                                w.input_caps.push(oread);
+                            }
+                        }
+                        let rev_edge = build_same_actor_edge_item_ext(
+                            &other_clean,
+                            &keys.root_address,
+                            now_ms,
+                            &other_clean,
+                            Some("persona"),
+                            None,
+                            None,
+                            false,
+                        );
+                        writes.push((other_room_cap, vec![rev_edge]));
+                    }
+                    queue_verified_links_locked(
+                        &self.db_path,
+                        &keys,
+                        &mut guard,
+                        vec![(keys.root_address.clone(), other_clean.clone(), now_ms)],
+                        &mut writes,
+                    );
+                }
+                _ => {
                     return EvalOutcome {
                         ok: false,
-                        error_message: Some("Identity links can only be sent in a 1:1 peer DM weave.".to_string()),
+                        error_message: Some(
+                            "Identity links can only be sent in a peer DM or group weave."
+                                .to_string(),
+                        ),
                         stack_depth: d,
                     };
                 }
-                let (Some(pr), Some(pdh)) = (w.peer_root.clone(), w.peer_dh_pub) else {
-                    return EvalOutcome {
-                        ok: false,
-                        error_message: Some("Peer weave is missing peer identity/DH key.".to_string()),
-                        stack_depth: d,
-                    };
-                };
-                (pr, pdh)
-            };
-
-            let proof = intro::compute_dh_link_proof(
-                &other_dh_arr,
-                &peer_dh_pub,
-                &keys.root_address,
-                &other_clean,
-                &peer_root,
-            );
-            let link_id = format!("link_{}", hex::encode(&proof[..8]));
-            let link_item: Item = assoc::Association::derive_iter([
-                (fit!("type"), fit!("IdentityLinkProof")),
-                (fit!("id"), link_id.fit()),
-                (fit!("current_address"), keys.root_address.clone().fit()),
-                (fit!("linked_address"), other_clean.clone().fit()),
-                (fit!("peer_address"), peer_root.fit()),
-                (fit!("proof"), proof.to_vec().fit()),
-                (fit!("sent_at"), Item::Int(now_epoch_ms())),
-            ])
-            .fit();
-            if let Some((out_cap, msg_item)) =
-                append_outbound_item_to_weave(&self.db_path, &mut guard, &wid, link_item)
-            {
-                writes.push((out_cap, vec![msg_item]));
             }
             let is_local_linked = guard.personas_keys.contains_key(&other_clean);
             if is_local_linked {
@@ -7012,6 +7118,67 @@ impl SubverseNode {
             }
         }
         out
+    }
+
+    /// Explains how `signer_address` resolves to a canonical display identity, including all
+    /// members in its equivalence group and verified `same_actor_as` assertions.
+    pub fn explain_identity_resolution(
+        &self,
+        signer_address: String,
+        weave_id: Option<String>,
+    ) -> IdentityResolutionView {
+        let db_names = (*self.cached_identity_names()).clone();
+        let raw_id_graph = self.cached_identity_link_graph();
+        let guard = self.inner.lock().unwrap();
+        let author_names = build_known_author_names(db_names, &guard);
+        let weave_owner = weave_id
+            .as_deref()
+            .and_then(|wid| lookup_weave_id_flexible(&guard.weaves, wid))
+            .and_then(|wid| guard.weaves.get(&wid))
+            .and_then(|w| w.owner_root.clone())
+            .or_else(|| Some(guard.active_root_address.clone()));
+        let resolver =
+            IdentityResolver::from_session(&raw_id_graph, &guard, weave_owner.as_deref());
+        resolver.explain(&signer_address, &author_names)
+    }
+
+    /// Asserts a signed `same_actor_as` edge from the active persona to `target_address`
+    /// (`role = "persona" | "proxy"`), writing to `weave_id` (when supplied) and to the
+    /// active persona's `"contacts"` vault role stream.
+    pub fn assert_identity_link(
+        &self,
+        weave_id: Option<String>,
+        target_address: String,
+        role: String,
+        label: Option<String>,
+    ) -> EvalOutcome {
+        self.write_identity_link_assertion(
+            weave_id,
+            target_address,
+            role,
+            label,
+            None,
+            false,
+            false,
+        )
+    }
+
+    /// Revokes the active persona's `same_actor_as` assertion to `target_address` in `weave_id`
+    /// (when supplied) and in the active persona's `"contacts"` vault role stream.
+    pub fn revoke_identity_link(
+        &self,
+        weave_id: Option<String>,
+        target_address: String,
+    ) -> EvalOutcome {
+        self.write_identity_link_assertion(
+            weave_id,
+            target_address,
+            "persona".to_string(),
+            None,
+            None,
+            false,
+            true,
+        )
     }
 
     pub fn starter_weaves(&self) -> Vec<StarterWeaveInfo> {

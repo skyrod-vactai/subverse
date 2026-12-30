@@ -99,7 +99,8 @@ data class UiRenderCallbacks(
     val inStackInspector: Boolean = false,
     val onFocusScope: ((targetId: String) -> Unit)? = null,
     val hideRootCollectionBar: Boolean = false,
-    val onPresentNativePim: ((itemHandle: String) -> Unit)? = null
+    val onPresentNativePim: ((itemHandle: String) -> Unit)? = null,
+    val onInspectIdentity: ((signerId: String) -> Unit)? = null
 )
 
 @Composable
@@ -577,7 +578,9 @@ fun UiNodeView(
                             )
                         }
                         val hasAuthorBadge = !k.isOwn && k.authorId.isNotBlank() && k.authorId != "anon"
-                        if (hasAuthorBadge || (!k.isOwn && k.authorName.isNotBlank())) {
+                        val sigId = k.signerId?.takeIf { it.isNotBlank() }
+                        val viaLabel = k.signerLabel?.takeIf { it.isNotBlank() } ?: sigId?.take(10)
+                        if (hasAuthorBadge || (!k.isOwn && (k.authorName.isNotBlank() || sigId != null))) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -596,6 +599,25 @@ fun UiNodeView(
                                         color = MaterialTheme.colorScheme.primary,
                                         fontWeight = FontWeight.SemiBold
                                     )
+                                }
+                                if (sigId != null && viaLabel != null) {
+                                    DisableSelection {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .clickable { callbacks.onInspectIdentity?.invoke(sigId) }
+                                        ) {
+                                            Text(
+                                                text = "🔗 via $viaLabel",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -628,16 +650,40 @@ fun UiNodeView(
                             } else {
                                 Spacer(modifier = Modifier.width(1.dp))
                             }
-                            if (k.sentAtDisplay.isNotBlank()) {
-                                Text(
-                                    text = k.sentAtDisplay,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (k.isOwn) {
-                                        MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f)
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (k.isOwn && sigId != null && viaLabel != null) {
+                                    DisableSelection {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .clickable { callbacks.onInspectIdentity?.invoke(sigId) }
+                                        ) {
+                                            Text(
+                                                text = "🔗 via $viaLabel",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
                                     }
-                                )
+                                }
+                                if (k.sentAtDisplay.isNotBlank()) {
+                                    Text(
+                                        text = k.sentAtDisplay,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (k.isOwn) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f)
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
                             }
                         }
                     }

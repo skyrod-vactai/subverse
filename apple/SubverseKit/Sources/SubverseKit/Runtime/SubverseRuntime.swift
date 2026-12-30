@@ -777,6 +777,13 @@ public final class SubverseRuntime {
         }.value
     }
 
+    public func explainIdentityResolutionAsync(signerAddress: String, weaveId: String?) async -> IdentityResolutionView? {
+        guard let node else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            node.explainIdentityResolution(signerAddress: signerAddress, weaveId: weaveId)
+        }.value
+    }
+
     public func sendResponseAsync(
         targetHandle: String,
         destKind: String,

@@ -192,6 +192,9 @@ pub enum UiAction {
     CopyExternalUrl(String),
     CopyCodeBlock(String),
     IdBadge(IdBadgeAction),
+    InspectIdentityResolution {
+        signer_id: String,
+    },
     FocusScope {
         target_id: String,
     },
@@ -1088,6 +1091,8 @@ fn render_ui_node<'a>(
             sent_at_ms: _,
             sent_at_display,
             content_node,
+            signer_id,
+            signer_label,
         } => {
             let inner_node_opt = tree.nodes.get(*content_node as usize);
             let inner = inner_node_opt
@@ -1149,12 +1154,39 @@ fn render_ui_node<'a>(
                 None
             };
 
+            let via_chip_opt: Option<Element<'a, UiAction>> = signer_id.as_ref().map(|sig| {
+                let via_lbl = signer_label
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| &sig[..sig.len().min(10)]);
+                with_tooltip(
+                    button(
+                        text(format!("🔗 via {via_lbl}"))
+                            .size(10)
+                            .color(p.accent),
+                    )
+                    .padding([2, 6])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(UiAction::InspectIdentityResolution {
+                        signer_id: sig.clone(),
+                    }),
+                    "Click to inspect merged identity & verified same_actor_as proof".to_string(),
+                    dark,
+                )
+            });
+
             if *is_own {
                 let mut msg_col = column![bubble].spacing(3).align_x(Alignment::End);
-                if !sent_at_display.is_empty() || rel_footer.is_some() {
+                if via_chip_opt.is_some()
+                    || !sent_at_display.is_empty()
+                    || rel_footer.is_some()
+                {
                     let mut bottom_row = row![].spacing(8).align_y(Alignment::Center);
                     if let Some(rf) = rel_footer {
                         bottom_row = bottom_row.push(rf);
+                    }
+                    if let Some(vc) = via_chip_opt {
+                        bottom_row = bottom_row.push(vc);
                     }
                     if !sent_at_display.is_empty() {
                         bottom_row = bottom_row.push(
@@ -1178,7 +1210,11 @@ fn render_ui_node<'a>(
             } else {
                 let has_author_badge = !author_id.is_empty() && author_id != "anon";
                 let mut msg_col = column![].spacing(3).align_x(Alignment::Start);
-                if has_author_badge || !author_name.is_empty() || !sent_at_display.is_empty() {
+                if has_author_badge
+                    || !author_name.is_empty()
+                    || via_chip_opt.is_some()
+                    || !sent_at_display.is_empty()
+                {
                     let mut meta_row = row![].spacing(6).align_y(Alignment::Center);
                     if has_author_badge {
                         let lbl = format!(
@@ -1200,6 +1236,9 @@ fn render_ui_node<'a>(
                     if !author_name.is_empty() {
                         meta_row = meta_row
                             .push(selectable_text(author_name.as_str()).size(11).color(p.accent));
+                    }
+                    if let Some(vc) = via_chip_opt {
+                        meta_row = meta_row.push(vc);
                     }
                     if !sent_at_display.is_empty() {
                         meta_row = meta_row.push(

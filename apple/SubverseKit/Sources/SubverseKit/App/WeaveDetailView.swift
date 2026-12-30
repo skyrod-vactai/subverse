@@ -27,6 +27,7 @@ public struct WeaveDetailView: View {
     @State private var quickLookItem: QuickLookFileItem?
     @State private var activeRespondRequest: RespondRequest?
     @State private var activeRelationsRequest: RelationsRequest?
+    @State private var activeIdentityResolution: IdentityResolutionView?
     @State private var lightboxImage: (title: String, bytes: Data)?
     @State private var pendingAcceptIntro: (inviteId: String, name: String)?
     @State private var showHistorySheet: Bool = false
@@ -326,6 +327,14 @@ public struct WeaveDetailView: View {
         )) {
             if let intro = pendingAcceptIntro {
                 AcceptIntroSheet(runtime: runtime, inviteId: intro.inviteId, suggestedName: intro.name)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { activeIdentityResolution != nil },
+            set: { if !$0 { activeIdentityResolution = nil } }
+        )) {
+            if let res = activeIdentityResolution {
+                IdentityResolutionSheet(view: res)
             }
         }
         .onChange(of: weave.weaveId) { _, _ in
@@ -705,6 +714,16 @@ public struct WeaveDetailView: View {
                     itemHandle: handle,
                     summaryHint: summary
                 )
+            },
+            onInspectIdentity: { signerId in
+                Task {
+                    if let res = await runtime.explainIdentityResolutionAsync(
+                        signerAddress: signerId,
+                        weaveId: weave.weaveId
+                    ) {
+                        activeIdentityResolution = res
+                    }
+                }
             }
         )
     }
