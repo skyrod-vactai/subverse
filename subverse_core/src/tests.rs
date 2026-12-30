@@ -14111,3 +14111,100 @@ END:VCARD\r\n";
             "Bob's native host should have received full Design Review calendar event"
         );
     }
+
+    #[test]
+    fn headless_qr_presenter_zero_poll_works_over_preconnected_and_relay_sockets() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let hub_db = std::env::temp_dir().join(format!("subverse_zp_qr_hub_{unique_ns}.db"));
+        let db_pres = std::env::temp_dir().join(format!("subverse_zp_qr_pres_{unique_ns}.db"));
+        let db_scan1 = std::env::temp_dir().join(format!("subverse_zp_qr_scan1_{unique_ns}.db"));
+        let db_scan2 = std::env::temp_dir().join(format!("subverse_zp_qr_scan2_{unique_ns}.db"));
+
+        let hub_cfg = parse_kcats_literal(&format!(
+            r#"[[listen ["/ip4/127.0.0.1/tcp/0"]] [relay-server ✅] [mdns 🔳] [db "{}"]]"#,
+            hub_db.display()
+        ));
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future())
+            .expect("hub peer-start");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub listen addr")
+            .split("/p2p/")
+            .next()
+            .unwrap()
+            .to_string();
+
+        let presenter = SubverseNode::new_headless(
+            HeadlessNodeConfig {
+                cache_path: cache_dir.to_string_lossy().to_string(),
+                schemas_path: schemas_dir.to_string_lossy().to_string(),
+                db_path: db_pres.to_string_lossy().to_string(),
+                device_name: "HeadlessEmitt".to_string(),
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+                relays: vec![hub_addr.clone()],
+                mdns: false,
+                use_default_relay: false,
+                relay_server: false,
+            },
+            Arc::new(MockHost),
+        );
+        let scanner1 = SubverseNode::new_headless(
+            HeadlessNodeConfig {
+                cache_path: cache_dir.to_string_lossy().to_string(),
+                schemas_path: schemas_dir.to_string_lossy().to_string(),
+                db_path: db_scan1.to_string_lossy().to_string(),
+                device_name: "ScannerRelayOnly".to_string(),
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+                relays: vec![hub_addr.clone()],
+                mdns: false,
+                use_default_relay: false,
+                relay_server: false,
+            },
+            Arc::new(MockHost),
+        );
+        let scanner2 = SubverseNode::new_headless(
+            HeadlessNodeConfig {
+                cache_path: cache_dir.to_string_lossy().to_string(),
+                schemas_path: schemas_dir.to_string_lossy().to_string(),
+                db_path: db_scan2.to_string_lossy().to_string(),
+                device_name: "ScannerPreconnected".to_string(),
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+                relays: vec![hub_addr],
+                mdns: false,
+                use_default_relay: false,
+                relay_server: false,
+            },
+            Arc::new(MockHost),
+        );
+
+        // Give relay reservations 350ms to settle, then verify relay-circuit zero-poll QR handshake:
+        std::thread::sleep(Duration::from_millis(350));
+        introduce_via_qr(&scanner1, &presenter, "Scanner1", "Emitt", false);
+
+        // Pre-connect scanner2 directly to presenter BEFORE presenter generates a new QR invite,
+        // verifying that targeted PushHead + pre_subscriptions work with zero polling on open LAN sockets!
+        let pres_direct = presenter
+            .peer_mesh_status()
+            .listen_addrs
+            .into_iter()
+            .find(|a| !a.contains("/p2p-circuit"))
+            .expect("presenter direct addr");
+        let s2_peer = scanner2.inner.lock().unwrap().peer_assoc.clone();
+        let _ = block_on_tokio(
+            kcats_p2p::peer_connect(s2_peer, pres_direct.fit()).into_future(),
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        introduce_via_qr(&scanner2, &presenter, "Scanner2", "Emitt", false);
+    }
