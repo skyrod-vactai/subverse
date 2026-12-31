@@ -1822,6 +1822,7 @@ pub(crate) fn spawn_public_profile_slot_watcher(
                 return;
             };
             let mut avatar_sid_to_sync: Option<String> = None;
+            let mut profile_changed = false;
             if let Some(e) = extract_assoc_entries(&ev_item) {
                 match e.get("type").and_then(item_as_str).as_deref() {
                     Some("Snippet") => {
@@ -1833,6 +1834,7 @@ pub(crate) fn spawn_public_profile_slot_watcher(
                         )
                         .await
                         {
+                            profile_changed = true;
                             if let Ok(store_arc) = kcats_db::open_shared_store(&node_live.db_path) {
                                 let store = store_arc.lock().unwrap();
                                 if let Ok(snap) = store.load_view_entity_tree(&view_sid, &target_id) {
@@ -1856,6 +1858,7 @@ pub(crate) fn spawn_public_profile_slot_watcher(
                         }
                     }
                     Some("SubverseIdentity") => {
+                        profile_changed = true;
                         if let Some(av_sid) = e.get("avatar_stream").and_then(item_as_str) {
                             avatar_sid_to_sync = Some(av_sid);
                         }
@@ -1874,6 +1877,17 @@ pub(crate) fn spawn_public_profile_slot_watcher(
                     true,
                 )
                 .await;
+            }
+            if profile_changed {
+                let wids: Vec<String> = {
+                    let g = node_live.inner.lock().unwrap();
+                    g.weaves.keys().cloned().collect()
+                };
+                for wid in wids {
+                    node_live
+                        .host
+                        .on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+                }
             }
         }
     });
@@ -1898,6 +1912,14 @@ pub(crate) async fn poll_contact_profile_slots_async(node: &Arc<SubverseNode>) {
                 by_root.entry(r.clone()).or_default().extend(c.known_device_slots.iter().cloned());
             }
         }
+        for w in g.weaves.values() {
+            if let Some(ref pr) = w.publisher_root {
+                let clean = pr.trim();
+                if !clean.is_empty() {
+                    by_root.entry(clean.to_string()).or_default();
+                }
+            }
+        }
         let list: Vec<(String, Vec<String>)> = by_root
             .into_iter()
             .map(|(r, slots)| (r, sanitize_slot_list(slots)))
@@ -1912,7 +1934,7 @@ pub(crate) async fn poll_contact_profile_slots_async(node: &Arc<SubverseNode>) {
             &peer_assoc,
             &node.db_path,
             &root_bytes,
-            400,
+            1500,
         )
         .await;
         let mut combined = existing_slots.clone();
@@ -3844,7 +3866,7 @@ pub(crate) fn spawn_public_profile_watcher(node: &Arc<SubverseNode>, peer_root: 
             &peer_assoc,
             &db_path,
             &peer_root_bytes,
-            400,
+            1500,
         )
         .await;
         if !dht_slots.is_empty() {
@@ -3880,6 +3902,15 @@ pub(crate) fn spawn_public_profile_watcher(node: &Arc<SubverseNode>, peer_root: 
                                 true,
                             )
                             .await;
+                        }
+                        let wids: Vec<String> = {
+                            let g = node_live.inner.lock().unwrap();
+                            g.weaves.keys().cloned().collect()
+                        };
+                        for wid in wids {
+                            node_live
+                                .host
+                                .on_event(NodeEvent::WeaveUpdated { weave_id: wid });
                         }
                     }
                     Some("DiffieHellmanKey") => {
