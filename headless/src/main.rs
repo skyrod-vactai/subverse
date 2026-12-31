@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use subverse_core::{
     HeadlessNodeConfig, HostNetworkState, HostPowerState, IntroPolicy, NodeEvent, OnboardingStage,
-    PlatformHost, QrIntroStage, SubverseNode,
+    PersonaProfilePatch, PlatformHost, QrIntroStage, SubverseNode,
 };
 
 #[derive(Parser, Debug)]
@@ -507,6 +507,12 @@ fn main() {
 
     let schemas_dir = resolve_schemas_dir(cli.schemas_dir);
     let cache_dir = resolve_cache_dir(cli.cache_dir);
+    let explicit_cli_name = cli
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let device_name = resolve_device_name(cli.name);
     let db_path = data_dir.join("subverse.db");
 
@@ -611,6 +617,16 @@ fn main() {
         },
         host,
     );
+
+    if let Some(target_name) = explicit_cli_name {
+        if !node.active_persona().is_anonymous && node.public_identity().display_name != target_name
+        {
+            let _ = node.apply_profile_patch(PersonaProfilePatch {
+                display_name: Some(target_name),
+                ..Default::default()
+            });
+        }
+    }
 
     #[cfg(feature = "connectors")]
     if let Err(err) = subverse_connectors::register_connectors_module(&node) {

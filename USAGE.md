@@ -398,7 +398,7 @@ ulimit -n 8192
 ~/workspace/subverse/headless/target/release/subverse \
   --data-dir ~/.local/share/subverse-wikipedia \
   --schemas-dir ~/workspace/subverse/android/app/src/main/assets/schemas \
-  --name "English Wikipedia" \
+  --name "Subverse Starter Content" \
   --listen /ip4/0.0.0.0/tcp/0 \
   --listen /ip6/::/tcp/0 \
   --print-invite \
@@ -413,7 +413,7 @@ After=network-online.target subverse-relay.service
 [Service]
 Type=simple
 LimitNOFILE=8192
-ExecStart=%h/workspace/subverse/headless/target/release/subverse --data-dir %h/.local/share/subverse-wikipedia --schemas-dir %h/workspace/subverse/android/app/src/main/assets/schemas --name "English Wikipedia" --listen /ip4/0.0.0.0/tcp/0 --listen /ip6/::/tcp/0 --print-invite --daemon -p '2500 sleep "%h/datasets/wikipedia/enwiki-20261101-pages-articles-multistream.xml.bz2" publish-wikipedia 🗑️ "WIKIPEDIA_READY"'
+ExecStart=%h/workspace/subverse/headless/target/release/subverse --data-dir %h/.local/share/subverse-wikipedia --schemas-dir %h/workspace/subverse/android/app/src/main/assets/schemas --name "Subverse Starter Content" --listen /ip4/0.0.0.0/tcp/0 --listen /ip6/::/tcp/0 --print-invite --daemon -p '2500 sleep "%h/datasets/wikipedia/enwiki-20261101-pages-articles-multistream.xml.bz2" publish-wikipedia 🗑️ "WIKIPEDIA_READY"'
 Restart=always
 RestartSec=5
 
