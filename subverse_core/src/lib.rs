@@ -55,8 +55,10 @@ pub use visual_hash::{visual_hash_portrait, VisualHashPortrait};
 
 use cache::cache::Cache;
 use graph_store::{
-    decode_digest_32, derive_stream_capability, dh_keypair_from_seed, dh_shared_secret, encode_b64,
-    hkdf_derive_32, signing_keypair_from_seed,
+    aead_open, aead_seal, decode_b64_or_hex, decode_digest_32, derive_stream_capability,
+    encode_b64, hkdf_derive_32, kem_decapsulate, kem_encapsulate, kem_keypair_from_seed,
+    signing_keypair_from_seed, slh_dsa_keypair_from_seed, HYBRID_KEM_PK_LEN, ML_DSA_65_PK_LEN,
+    RAW_SIG_AUTH_MODE, SLH_DSA_192S_PK_LEN,
 };
 use kcats::axiom::{self, Builtin};
 use kcats::config::PlatformConfig;
@@ -452,12 +454,36 @@ fn extract_bytes_32(item: &Item) -> Option<[u8; 32]> {
     }
 }
 
+fn extract_var_bytes(item: &Item) -> Option<Vec<u8>> {
+    match item {
+        Item::Bytes(b) if !b.is_empty() => Some((**b).clone()),
+        Item::String(s) => decode_b64_or_hex(s.as_str()).ok().filter(|v| !v.is_empty()),
+        Item::List(l) if !l.is_empty() => {
+            let mut out = Vec::with_capacity(l.len());
+            for elem in l.iter() {
+                if let Item::Int(v) = elem {
+                    if (0..=255).contains(v) {
+                        out.push(*v as u8);
+                        continue;
+                    }
+                }
+                return None;
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PeerContactInfo {
     root_address: String,
     device_name: String,
-    dh_pubkey: [u8; 32],
-    author_pubkey: Option<[u8; 32]>,
+    dh_pubkey: Vec<u8>,
+    author_pubkey: Option<Vec<u8>>,
+    dm_out_secret: Option<[u8; 32]>,
+    dm_in_secret: Option<[u8; 32]>,
+    intro_rv_token: Option<[u8; 32]>,
     known_device_slots: Vec<String>,
     last_seen_ms: i64,
 }
@@ -470,8 +496,8 @@ struct VaultDeviceRecord {
     hop_depth: u32,
     updated_at_ms: i64,
     slot_path: Vec<u32>,
-    working_pk: Option<[u8; 32]>,
-    working_dh_pk: Option<[u8; 32]>,
+    working_pk: Option<Vec<u8>>,
+    working_dh_pk: Option<Vec<u8>>,
 }
 
 fn slugify_weave_id(title: &str) -> String {
@@ -552,8 +578,11 @@ struct WeaveInstance {
     last_notify_error: Option<String>,
     room_id: Option<String>,
     peer_root: Option<String>,
-    peer_dh_pub: Option<[u8; 32]>,
-    peer_author_pk: Option<[u8; 32]>,
+    peer_dh_pub: Option<Vec<u8>>,
+    peer_author_pk: Option<Vec<u8>>,
+    dm_out_secret: Option<[u8; 32]>,
+    dm_in_secret: Option<[u8; 32]>,
+    intro_rv_token: Option<[u8; 32]>,
     input_caps: Vec<StreamReadCap>,
     output_caps: Vec<StreamWriteCap>,
     watched_inputs: HashMap<String, AbortHandle>,
@@ -607,7 +636,9 @@ struct ActiveQrSession {
     session_id: String,
     stage: QrIntroStage,
     secret_k: Option<[u8; 32]>,
-    peer_dh_pub: Option<[u8; 32]>,
+    peer_dh_pub: Option<Vec<u8>>,
+    dm_out_secret: Option<[u8; 32]>,
+    dm_in_secret: Option<[u8; 32]>,
     peer_address: Option<String>,
     peer_display_name: Option<String>,
     peer_device_slot: Option<String>,
@@ -622,6 +653,8 @@ impl Default for ActiveQrSession {
             stage: QrIntroStage::Idle,
             secret_k: None,
             peer_dh_pub: None,
+            dm_out_secret: None,
+            dm_in_secret: None,
             peer_address: None,
             peer_display_name: None,
             peer_device_slot: None,
@@ -636,12 +669,13 @@ struct ActivePairSession {
     stage: PairDeviceStage,
     secret_k: Option<[u8; 32]>,
     ephemeral_dh_sk: Option<[u8; 32]>,
+    pair_shared_key: Option<[u8; 32]>,
     new_working_sk: Option<[u8; 32]>,
-    new_working_pk: Option<[u8; 32]>,
+    new_working_pk: Option<Vec<u8>>,
     new_working_dh_sk: Option<[u8; 32]>,
-    new_working_dh_pk: Option<[u8; 32]>,
+    new_working_dh_pk: Option<Vec<u8>>,
     new_device_slot: Option<String>,
-    peer_ephemeral_dh_pub: Option<[u8; 32]>,
+    peer_ephemeral_dh_pub: Option<Vec<u8>>,
     watcher_abort: Option<AbortHandle>,
 }
 
@@ -652,6 +686,7 @@ impl Default for ActivePairSession {
             stage: PairDeviceStage::Idle,
             secret_k: None,
             ephemeral_dh_sk: None,
+            pair_shared_key: None,
             new_working_sk: None,
             new_working_pk: None,
             new_working_dh_sk: None,
@@ -672,6 +707,9 @@ impl ActivePairSession {
             s.zeroize();
         }
         if let Some(mut s) = self.ephemeral_dh_sk.take() {
+            s.zeroize();
+        }
+        if let Some(mut s) = self.pair_shared_key.take() {
             s.zeroize();
         }
         if let Some(mut s) = self.new_working_sk.take() {
@@ -699,15 +737,18 @@ struct SessionInner {
     qr_session: ActiveQrSession,
     pair_session: ActivePairSession,
     pending_intros: BTreeMap<String, PendingIntroView>,
-    pending_intro_dh: HashMap<String, [u8; 32]>,
+    pending_intro_dh: HashMap<String, Vec<u8>>,
+    pending_intro_rv: HashMap<String, [u8; 32]>,
     pending_intro_slots: HashMap<String, Vec<String>>,
+    pending_outgoing_link_seeds: HashMap<(String, String), Zeroizing<[u8; 32]>>,
+    pending_incoming_link_tags: HashMap<String, (String, String, [u8; 32])>,
     intro_statuses: HashMap<String, String>,
     watched_public_profiles: HashMap<String, AbortHandle>,
     drawer_state: Option<seed::PersistedDrawerStateV1>,
-    /// Transient in-memory X25519 secret derived from `master_seed` during `restore_from_mnemonic`;
+    /// Transient in-memory Hybrid KEM seed derived from `master_seed` during `restore_from_mnemonic`;
     /// never persisted to disk, dropped on shutdown, used to open `cold_recovery_box` / `VaultEpochRotation.cold_box`.
     pending_cold_recovery_dh_sk: Option<Zeroizing<[u8; 32]>>,
-    /// Tracks next unseen DM beacon index per `"sender->recipient"` key.
+    /// Tracks next unseen DM beacon index per `"sender->recipient"` key and `"anon-knock"` cursor.
     dm_beacon_cursors: HashMap<String, u32>,
     personas_order: Vec<String>,
     personas_keys: HashMap<String, NodeKeys>,
@@ -784,6 +825,7 @@ pub(crate) struct CachedDbRelations {
     pub(crate) identity_commit_seq: i64,
     pub(crate) identity_names: Arc<HashMap<String, String>>,
     pub(crate) relations_commit_seq: i64,
+    pub(crate) relations_fb_edge_count: usize,
     pub(crate) relation_counts: Arc<HashMap<String, (u32, u32)>>,
     pub(crate) schemas_commit_seq: i64,
     pub(crate) loaded_schemas: Option<Arc<Vec<SchemaSummary>>>,
@@ -797,6 +839,7 @@ impl CachedDbRelations {
             identity_commit_seq: -1,
             identity_names: Arc::new(HashMap::new()),
             relations_commit_seq: -1,
+            relations_fb_edge_count: 0,
             relation_counts: Arc::new(HashMap::new()),
             schemas_commit_seq: -1,
             loaded_schemas: None,

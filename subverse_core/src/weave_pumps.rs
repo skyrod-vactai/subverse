@@ -296,7 +296,7 @@ pub(crate) fn append_outbound_item_to_weave(
         };
         weave.preview_update(&preview_str);
         let ann = if weave.kind == WeaveKind::Peer {
-            weave.peer_root.clone().zip(weave.peer_dh_pub)
+            weave.peer_root.clone().zip(weave.peer_dh_pub.clone())
         } else {
             None
         };
@@ -313,7 +313,7 @@ pub(crate) fn append_outbound_item_to_weave(
         )
     };
     if let Some((peer_root, peer_dh_pub)) = peer_announce {
-        if guard.announced_dm_weaves.insert(weave_id.to_string()) {
+        if !guard.announced_dm_weaves.contains(weave_id) {
             if let Some(weak) = guard.self_ref.clone() {
                 let owner_opt = owner_root_for_weave.clone();
                 TOKIO_RT.spawn(async move {
@@ -418,9 +418,12 @@ pub(crate) fn append_outbound_item_to_weave(
         };
 
     let is_identity_link_proof = extract_assoc_entries(&content_item).is_some_and(|ce| {
-        ce.get("type")
-            .and_then(item_as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("identitylinkproof"))
+        ce.get("type").and_then(item_as_str).is_some_and(|t| {
+            matches!(
+                t.to_ascii_lowercase().as_str(),
+                "identitylinkintent" | "identitylinkchallenge" | "identitylinkproof"
+            )
+        })
     });
 
     // Outbound `[type "IdentityLinkClaim"]` / `[type "IdentityUnlinkClaim"]` writes a signed
@@ -879,7 +882,7 @@ pub(crate) fn spawn_weave_input_watchers(
                         let _ = materialize_snippet_event_async(
                             &node_live.db_path,
                             &sid_task,
-                            cap.pubkey,
+                            &cap.pubkey,
                             &snip_item,
                         )
                         .await;
@@ -1059,6 +1062,7 @@ pub(crate) fn spawn_weave_input_watchers(
                         mut view,
                         subject_dh,
                         subject_slots,
+                        intro_rv_token,
                     } => {
                         view.introducer_weave_id = peer_weave_id_for_persona(
                             owner_keys.persona_index,
@@ -1091,6 +1095,9 @@ pub(crate) fn spawn_weave_input_watchers(
                                     .insert(view.invite_id.clone(), "pending".to_string());
                                 g.pending_intro_dh
                                     .insert(view.invite_id.clone(), subject_dh);
+                                if let Some(rv) = intro_rv_token {
+                                    g.pending_intro_rv.insert(view.invite_id.clone(), rv);
+                                }
                                 if !subject_slots.is_empty() {
                                     g.pending_intro_slots
                                         .insert(view.invite_id.clone(), subject_slots);
@@ -1120,6 +1127,7 @@ pub(crate) fn spawn_weave_input_watchers(
                         mut view,
                         subject_dh,
                         subject_slots,
+                        intro_rv_token,
                     } => {
                         view.introducer_weave_id = peer_weave_id_for_persona(
                             owner_keys.persona_index,
@@ -1147,6 +1155,7 @@ pub(crate) fn spawn_weave_input_watchers(
                                         view,
                                         subject_dh,
                                         subject_slots,
+                                        intro_rv_token,
                                     }],
                                     &mut auto_writes,
                                     &mut auto_watchers,
@@ -1165,9 +1174,31 @@ pub(crate) fn spawn_weave_input_watchers(
                         }
                         if !auto_added.is_empty() {
                             node_live.wake_mesh_worker();
-                            let node_poll = Arc::clone(&node_live);
+                            let weak_poll = Arc::downgrade(&node_live);
+                            let auto_wids: Vec<String> =
+                                auto_added.iter().map(|(w, _, _)| w.clone()).collect();
                             TOKIO_RT.spawn(async move {
-                                poll_peer_dm_slots_async(&node_poll).await;
+                                if let Some(n) = weak_poll.upgrade() {
+                                    poll_peer_dm_slots_async(&n).await;
+                                }
+                                for delay_ms in [350u64, 750, 1200, 1800, 2500] {
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                    let Some(n) = weak_poll.upgrade() else {
+                                        return;
+                                    };
+                                    let all_in = {
+                                        let g = n.inner.lock().unwrap();
+                                        auto_wids.iter().all(|wid| {
+                                            g.weaves
+                                                .get(wid)
+                                                .is_none_or(|w| w.dm_in_secret.is_some())
+                                        })
+                                    };
+                                    if all_in {
+                                        return;
+                                    }
+                                    poll_peer_dm_slots_async(&n).await;
+                                }
                             });
                             for (new_wid, _intro_wid, subj_addr) in auto_added {
                                 spawn_public_profile_watcher(&node_live, &subj_addr);
@@ -1179,7 +1210,7 @@ pub(crate) fn spawn_weave_input_watchers(
                     }
                 }
 
-                // If this message carries a deniable cross-persona IdentityLinkProof and we haven't
+                // If this message carries a deniable cross-persona IdentityLinkIntent/Proof and we haven't
                 // synced the linked root stream yet, best-effort sync its public root stream first!
                 if let Some(linked_addr) = extract_assoc_entries(&msg_item)
                     .and_then(|me| me.get("content").cloned())
@@ -1187,7 +1218,10 @@ pub(crate) fn spawn_weave_input_watchers(
                     .filter(|ce| {
                         ce.get("type")
                             .and_then(item_as_str)
-                            .map(|t| t.eq_ignore_ascii_case("identitylinkproof"))
+                            .map(|t| {
+                                t.eq_ignore_ascii_case("identitylinkintent")
+                                    || t.eq_ignore_ascii_case("identitylinkproof")
+                            })
                             .unwrap_or(false)
                     })
                     .and_then(|ce| ce.get("linked_address").and_then(item_as_str))
@@ -1214,11 +1248,18 @@ pub(crate) fn spawn_weave_input_watchers(
                     }
                 }
 
+                let pending_tags_snap = node_live
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .pending_incoming_link_tags
+                    .clone();
+                let _ = self_dh_sk;
                 match evaluate_incoming_identity_link(
                     &node_live.db_path,
                     &self_root,
-                    &self_dh_sk,
                     &contacts_snap,
+                    &pending_tags_snap,
                     &cap,
                     &msg_item,
                     sent_at,
@@ -1231,7 +1272,125 @@ pub(crate) fn spawn_weave_input_watchers(
                         }
                         continue;
                     }
+                    IdentityLinkOutcome::IncomingIntent {
+                        challenge_id,
+                        current_address,
+                        linked_address,
+                        linked_kem_pk,
+                    } => {
+                        if let Ok((kem_ct, expected_tag)) = intro::build_kem_link_challenge(
+                            &linked_kem_pk,
+                            &current_address,
+                            &linked_address,
+                            &self_root,
+                        ) {
+                            let outbound_opt = {
+                                let mut g = node_live.inner.lock().unwrap();
+                                if let Some(w) = g.weaves.get_mut(&wid_task) {
+                                    w.seen_msg_ids.insert(msg_id);
+                                }
+                                g.pending_incoming_link_tags.insert(
+                                    challenge_id.clone(),
+                                    (
+                                        current_address.clone(),
+                                        linked_address.clone(),
+                                        expected_tag,
+                                    ),
+                                );
+                                let ch_content = assoc::Association::derive_iter([
+                                    (fit!("type"), fit!("IdentityLinkChallenge")),
+                                    (fit!("id"), challenge_id.fit()),
+                                    (fit!("current_address"), self_root.clone().fit()),
+                                    (fit!("linked_address"), linked_address.fit()),
+                                    (fit!("peer_address"), current_address.fit()),
+                                    (fit!("kem_ciphertext"), kem_ct.fit()),
+                                    (fit!("sent_at"), Item::Int(now_epoch_ms())),
+                                ])
+                                .fit();
+                                append_outbound_item_to_weave(
+                                    &node_live.db_path,
+                                    &mut g,
+                                    &wid_task,
+                                    ch_content,
+                                )
+                            };
+                            if let Some((out_cap, out_msg)) = outbound_opt {
+                                flush_pending_writes_async(
+                                    &peer_assoc,
+                                    vec![(out_cap, vec![out_msg])],
+                                )
+                                .await;
+                            }
+                        } else {
+                            let mut g = node_live.inner.lock().unwrap();
+                            if let Some(w) = g.weaves.get_mut(&wid_task) {
+                                w.seen_msg_ids.insert(msg_id);
+                            }
+                        }
+                        continue;
+                    }
+                    IdentityLinkOutcome::IncomingChallenge {
+                        challenge_id,
+                        challenger_address,
+                        linked_address,
+                        kem_ciphertext,
+                    } => {
+                        let other_seed_opt = {
+                            let mut g = node_live.inner.lock().unwrap();
+                            if let Some(w) = g.weaves.get_mut(&wid_task) {
+                                w.seen_msg_ids.insert(msg_id);
+                            }
+                            g.pending_outgoing_link_seeds
+                                .get(&(challenger_address.clone(), linked_address.clone()))
+                                .map(|z| **z)
+                                .or_else(|| {
+                                    g.personas_keys
+                                        .get(&linked_address)
+                                        .map(|pk| pk.dh_secret)
+                                })
+                        };
+                        if let Some(mut other_seed) = other_seed_opt {
+                            let tag_res = intro::respond_kem_link_challenge(
+                                &other_seed,
+                                &kem_ciphertext,
+                                &self_root,
+                                &linked_address,
+                                &challenger_address,
+                            );
+                            other_seed.zeroize();
+                            if let Ok(proof_tag) = tag_res {
+                                let outbound_opt = {
+                                    let mut g = node_live.inner.lock().unwrap();
+                                    let pr_content = assoc::Association::derive_iter([
+                                        (fit!("type"), fit!("IdentityLinkProof")),
+                                        (fit!("challenge_id"), challenge_id.fit()),
+                                        (fit!("current_address"), self_root.clone().fit()),
+                                        (fit!("linked_address"), linked_address.fit()),
+                                        (fit!("peer_address"), challenger_address.fit()),
+                                        (fit!("proof"), proof_tag.to_vec().fit()),
+                                        (fit!("sent_at"), Item::Int(now_epoch_ms())),
+                                    ])
+                                    .fit();
+                                    append_outbound_item_to_weave(
+                                        &node_live.db_path,
+                                        &mut g,
+                                        &wid_task,
+                                        pr_content,
+                                    )
+                                };
+                                if let Some((out_cap, out_msg)) = outbound_opt {
+                                    flush_pending_writes_async(
+                                        &peer_assoc,
+                                        vec![(out_cap, vec![out_msg])],
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     IdentityLinkOutcome::Accept {
+                        challenge_id,
                         current_address,
                         linked_address,
                         verified_at_ms,
@@ -1239,6 +1398,10 @@ pub(crate) fn spawn_weave_input_watchers(
                         let mut link_writes = Vec::new();
                         {
                             let mut g = node_live.inner.lock().unwrap();
+                            g.pending_incoming_link_tags.remove(&challenge_id);
+                            if let Some(w) = g.weaves.get_mut(&wid_task) {
+                                w.seen_msg_ids.insert(msg_id);
+                            }
                             queue_verified_links_locked(
                                 &node_live.db_path,
                                 &owner_keys,
@@ -1248,6 +1411,7 @@ pub(crate) fn spawn_weave_input_watchers(
                             );
                         }
                         flush_pending_writes_async(&peer_assoc, link_writes).await;
+                        continue;
                     }
                 }
 

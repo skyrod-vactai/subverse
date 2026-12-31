@@ -1217,7 +1217,7 @@ fun QrIntroduceSheet(
                         OutlinedTextField(
                             value = manualQrInput,
                             onValueChange = { manualQrInput = it },
-                            label = { Text("Or paste subverse:intro1:…") },
+                            label = { Text("Or paste subverse:intro2:…") },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
@@ -1727,7 +1727,7 @@ fun LinkNewDeviceSheet(
 
                 else -> {
                     Text(
-                        text = "Scan the `subverse:pair1:...` QR shown on your new device or paste the URI below.",
+                        text = "Scan the `subverse:pair2:...` QR shown on your new device or paste the URI below.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1740,7 +1740,7 @@ fun LinkNewDeviceSheet(
                                 .background(androidx.compose.ui.graphics.Color.Black)
                         ) {
                             CameraXQrScannerView(
-                                expectedPrefix = "subverse:pair1:",
+                                expectedPrefix = "subverse:pair2:",
                                 onQrDetected = { raw, resetScan ->
                                     scope.launch(Dispatchers.IO) {
                                         val res = node.submitScannedPairQr(raw)
@@ -1769,7 +1769,7 @@ fun LinkNewDeviceSheet(
                         OutlinedTextField(
                             value = manualUri,
                             onValueChange = { manualUri = it },
-                            label = { Text("Or paste subverse:pair1:…") },
+                            label = { Text("Or paste subverse:pair2:…") },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
@@ -1831,7 +1831,7 @@ private fun rememberQrCodeBitmap(payload: String): ImageBitmap? {
 
 @Composable
 private fun CameraXQrScannerView(
-    expectedPrefix: String = "subverse:intro1:",
+    expectedPrefix: String = "subverse:intro2:",
     onQrDetected: (String, () -> Unit) -> Unit
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current

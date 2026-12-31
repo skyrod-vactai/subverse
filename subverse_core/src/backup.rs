@@ -16,7 +16,7 @@ fn now_unix_ms() -> i64 {
 #[derive(Clone, Debug)]
 pub(crate) struct BackupTargetRecord {
     pub(crate) stream_id: String,
-    pub(crate) pubkey: [u8; 32],
+    pub(crate) pubkey: Vec<u8>,
     pub(crate) root_id: Option<[u8; 32]>,
     pub(crate) script_hash: Option<[u8; 32]>,
     pub(crate) encrypted: bool,
@@ -58,7 +58,7 @@ impl BackupTargetRecord {
         let stream_id = e
             .get("stream_id")
             .and_then(crate::mapper::resolve_stream_id_field)?;
-        let pubkey = e.get("pubkey").and_then(extract_bytes_32)?;
+        let pubkey = e.get("pubkey").and_then(extract_var_bytes)?;
         let root_id = e
             .get("root_id")
             .or_else(|| e.get("root-id"))
@@ -118,7 +118,7 @@ impl BackupTargetRecord {
         let is_root_stream = !self.encrypted
             && self.root_id.is_some_and(|rid| {
                 self.script_hash == Some(rid)
-                    && self.pubkey == rid
+                    && self.pubkey.as_slice() == rid.as_slice()
                     && encode_b64(&rid) == self.stream_id
             });
         if is_root_stream {
@@ -663,11 +663,16 @@ pub(crate) async fn refresh_backup_manifest_async(
                     continue;
                 }
             }
+            let script_hash_opt: Option<[u8; 32]> = if info.auth_mode == "script" {
+                info.pubkey.as_slice().try_into().ok()
+            } else {
+                None
+            };
             let target = BackupTargetRecord {
                 stream_id: sid,
                 pubkey: info.pubkey,
                 root_id: info.root_id,
-                script_hash: (info.auth_mode == "script").then_some(info.pubkey),
+                script_hash: script_hash_opt,
                 encrypted: info.encrypted,
                 tier,
                 half_life: hl,

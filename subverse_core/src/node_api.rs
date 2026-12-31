@@ -1717,7 +1717,7 @@ impl SubverseNode {
         let Some(doc_pk) = entries
             .get("doc_pubkey")
             .or_else(|| entries.get("pubkey"))
-            .and_then(mapper::resolve_bytes_32_field)
+            .and_then(mapper::resolve_bytes_field)
         else {
             return read_stream_with_frontier(&self.db_path, &doc_sid).1 > 0;
         };
@@ -1728,7 +1728,7 @@ impl SubverseNode {
 
         let db_path = self.db_path.clone();
         block_on_tokio(async move {
-            sync_capability_with_retry(&peer_assoc, &db_path, doc_sid.clone(), doc_pk, None, doc_key, true)
+            sync_capability_with_retry(&peer_assoc, &db_path, doc_sid.clone(), &doc_pk, None, doc_key, true)
                 .await;
             let items = if let Ok(shared) = kcats_db::open_shared_store(&db_path) {
                 shared
@@ -1885,7 +1885,7 @@ impl SubverseNode {
                 .and_then(mapper::resolve_stream_id_field),
             entries
                 .get("blob_pubkey")
-                .and_then(mapper::resolve_bytes_32_field),
+                .and_then(mapper::resolve_bytes_field),
         ) {
             let blob_key = entries
                 .get("blob_key")
@@ -1895,7 +1895,7 @@ impl SubverseNode {
                 &peer_assoc,
                 &db_path,
                 blob_sid,
-                blob_pk,
+                &blob_pk,
                 None,
                 blob_key,
                 true,
@@ -4668,7 +4668,7 @@ impl SubverseNode {
 
     pub fn restore_from_mnemonic(&self, phrase: String, passphrase: String) -> EvalOutcome {
         let depth = self.inner.lock().unwrap().env.stack.len() as u32;
-        let (words, _ent) = match seed::validate_and_decode_mnemonic_12(&phrase) {
+        let (words, _ent) = match seed::validate_and_decode_mnemonic(&phrase) {
             Ok(pair) => pair,
             Err(msg) => {
                 return EvalOutcome {
@@ -4681,20 +4681,18 @@ impl SubverseNode {
         let bip39_seed = seed::mnemonic_to_bip39_seed(&words, &passphrase);
         let master_seed = seed::master_seed_from_bip39(&*bip39_seed);
         let hierarchy = seed::derive_master_hierarchy(&*master_seed);
-        let (raw_cold_sk, _cold_pk) = dh_keypair_from_seed(&*hierarchy.cold_recovery_dh_seed);
+        let (raw_cold_sk, _cold_pk) = kem_keypair_from_seed(&*hierarchy.cold_recovery_dh_seed);
         let cold_recovery_dh_sk = Zeroizing::new(raw_cold_sk);
         let peer_assoc = self.inner.lock().unwrap().peer_assoc.clone();
-        let (_tmp_rsk, tmp_root_pk) = signing_keypair_from_seed(&*hierarchy.root_sk_seed);
-        drop(Zeroizing::new(_tmp_rsk));
+        let (raw_tmp_rsk, tmp_root_pk) = slh_dsa_keypair_from_seed(&*hierarchy.root_sk_seed);
+        let tmp_root_sk = Zeroizing::new(raw_tmp_rsk);
         let probe_root_id = {
             let (tmp_wsk, tmp_wpk) = signing_keypair_from_seed(&[0x01u8; 32]);
-            let tmp_root_sk = Zeroizing::new(
-                signing_keypair_from_seed(&*hierarchy.root_sk_seed).0,
-            );
             build_kcats_delegated_bundle(&tmp_root_pk, &*tmp_root_sk, &tmp_wpk, &tmp_wsk)
                 .map(|v| v.3)
                 .unwrap_or([0u8; 32])
         };
+        drop(tmp_root_sk);
 
         // Deterministically probe root slot indices `0, 1, 2, ...` in batches of 3 (gap limit = 2).
         let mut discovered_slots: Vec<String> = Vec::new();
@@ -4718,7 +4716,7 @@ impl SubverseNode {
                     let (stream_id, key) = derive_stream_capability(&secret);
                     let cap = StreamReadCap {
                         stream_id: stream_id.clone(),
-                        pubkey: probe_root_id,
+                        pubkey: probe_root_id.to_vec(),
                         script_hash: Some(probe_root_id),
                         root_id: Some(probe_root_id),
                         key: Some(key),
@@ -4775,7 +4773,7 @@ impl SubverseNode {
                     let (stream_id, key) = derive_stream_capability(&secret);
                     let cap = StreamReadCap {
                         stream_id: stream_id.clone(),
-                        pubkey: probe_root_id,
+                        pubkey: probe_root_id.to_vec(),
                         script_hash: Some(probe_root_id),
                         root_id: Some(probe_root_id),
                         key: Some(key),
@@ -4996,7 +4994,7 @@ impl SubverseNode {
         drop(cold_recovery_dh_sk);
         drop(master_seed);
 
-        if let Err(msg) = save_drawer_state(&self.host, &drawer) {
+        if let Err(msg) = save_drawer_state(&self.host, &self.db_path, &drawer) {
             return EvalOutcome {
                 ok: false,
                 error_message: Some(msg),
@@ -5140,7 +5138,7 @@ impl SubverseNode {
         let keys = self.keys_snapshot();
         let mut writes = Vec::new();
         let mut watchers = Vec::new();
-        let (peer_assoc, peer_addr, weave_id, acting_root_used, self_weak, depth) = {
+        let (peer_assoc, peer_addr, peer_dh_for_poll, weave_id, acting_root_used, self_weak, depth) = {
             let mut guard = self.inner.lock().unwrap();
             let d = guard.env.stack.len() as u32;
             if guard.qr_session.session_id != session_id
@@ -5159,13 +5157,15 @@ impl SubverseNode {
                     stack_depth: d,
                 };
             };
-            let Some(peer_dh) = guard.qr_session.peer_dh_pub else {
+            let Some(peer_dh) = guard.qr_session.peer_dh_pub.clone() else {
                 return EvalOutcome {
                     ok: false,
                     error_message: Some("Missing peer DH key in QR session.".to_string()),
                     stack_depth: d,
                 };
             };
+            let dm_out_opt = guard.qr_session.dm_out_secret.take();
+            let dm_in_opt = guard.qr_session.dm_in_secret.take();
             let eff_name = if local_name.trim().is_empty() {
                 guard
                     .qr_session
@@ -5197,6 +5197,9 @@ impl SubverseNode {
                 &eff_name,
                 "self",
                 intro_policy,
+                dm_out_opt,
+                dm_in_opt,
+                None,
                 &mut writes,
                 &mut watchers,
             );
@@ -5208,6 +5211,7 @@ impl SubverseNode {
             (
                 guard.peer_assoc.clone(),
                 peer_addr,
+                peer_dh,
                 wid,
                 acting_keys.root_address,
                 guard.self_ref.clone(),
@@ -5225,7 +5229,16 @@ impl SubverseNode {
             spawn_public_profile_watcher(&node_arc, &peer_addr);
             node_arc.wake_mesh_worker();
             let node_poll = Arc::clone(&node_arc);
+            let peer_addr_poll = peer_addr.clone();
+            let acting_poll = acting_root_used.clone();
             TOKIO_RT.spawn(async move {
+                announce_dm_slot_async(
+                    &node_poll,
+                    Some(acting_poll),
+                    &peer_addr_poll,
+                    peer_dh_for_poll,
+                )
+                .await;
                 poll_peer_dm_slots_async(&node_poll).await;
             });
         }
@@ -5258,7 +5271,16 @@ impl SubverseNode {
         let keys = self.keys_snapshot();
         let mut writes = Vec::new();
         let mut watchers = Vec::new();
-        let (peer_assoc, subject_addr, new_wid, introducer_wid_opt, self_weak, depth) = {
+        let (
+            peer_assoc,
+            subject_addr,
+            subject_dh_for_poll,
+            owner_root_for_poll,
+            new_wid,
+            introducer_wid_opt,
+            self_weak,
+            depth,
+        ) = {
             let mut guard = self.inner.lock().unwrap();
             let d = guard.env.stack.len() as u32;
             let Some(view) = guard.pending_intros.remove(&invite_id) else {
@@ -5275,6 +5297,7 @@ impl SubverseNode {
                     stack_depth: d,
                 };
             };
+            let intro_rv_opt = guard.pending_intro_rv.remove(&invite_id);
             let subject_slots = guard
                 .pending_intro_slots
                 .remove(&invite_id)
@@ -5313,6 +5336,9 @@ impl SubverseNode {
                 &eff_name,
                 "brokered",
                 intro_policy,
+                None,
+                None,
+                intro_rv_opt,
                 &mut writes,
                 &mut watchers,
             );
@@ -5332,6 +5358,8 @@ impl SubverseNode {
             (
                 guard.peer_assoc.clone(),
                 view.subject_address,
+                subject_dh,
+                owner_keys.root_address,
                 wid,
                 intro_wid_opt,
                 guard.self_ref.clone(),
@@ -5345,9 +5373,37 @@ impl SubverseNode {
             spawn_weave_local_input_pumps(&node_arc);
             spawn_public_profile_watcher(&node_arc, &subject_addr);
             node_arc.wake_mesh_worker();
+            let weak_poll = Arc::downgrade(&node_arc);
             let node_poll = Arc::clone(&node_arc);
+            let subj_poll = subject_addr.clone();
+            let wid_poll = new_wid.clone();
             TOKIO_RT.spawn(async move {
+                announce_dm_slot_async(
+                    &node_poll,
+                    Some(owner_root_for_poll),
+                    &subj_poll,
+                    subject_dh_for_poll,
+                )
+                .await;
                 poll_peer_dm_slots_async(&node_poll).await;
+                drop(node_poll);
+                for delay_ms in [350u64, 750, 1200, 1800, 2500] {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let Some(n) = weak_poll.upgrade() else {
+                        return;
+                    };
+                    let already_in = n
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .weaves
+                        .get(&wid_poll)
+                        .is_none_or(|w| w.dm_in_secret.is_some());
+                    if already_in {
+                        return;
+                    }
+                    poll_peer_dm_slots_async(&n).await;
+                }
             });
         }
         if let Some(iwid) = introducer_wid_opt {
@@ -5370,6 +5426,8 @@ impl SubverseNode {
             let d = guard.env.stack.len() as u32;
             let view_opt = guard.pending_intros.remove(&invite_id);
             guard.pending_intro_dh.remove(&invite_id);
+            guard.pending_intro_rv.remove(&invite_id);
+            guard.pending_intro_slots.remove(&invite_id);
             guard
                 .intro_statuses
                 .insert(invite_id.clone(), "ignored".to_string());
@@ -5831,9 +5889,9 @@ impl SubverseNode {
             Ok(s) => s,
             Err(msg) => return PairDeviceStage::Failed { message: msg },
         };
-        let (ephem_dh_sk, ephem_dh_pk) = dh_keypair_from_seed(&*ephem_seed);
+        let (ephem_dh_sk, ephem_dh_pk) = kem_keypair_from_seed(&*ephem_seed);
         let (new_working_sk, new_working_pk) = signing_keypair_from_seed(&*wk_seed);
-        let (new_working_dh_sk, new_working_dh_pk) = dh_keypair_from_seed(&*wdh_seed);
+        let (new_working_dh_sk, new_working_dh_pk) = kem_keypair_from_seed(&*wdh_seed);
         let new_device_slot = derive_device_slot_from_pubkey(&new_working_pk);
 
         let session_id = hex::encode(&secret_k[..8]);
@@ -5879,6 +5937,7 @@ impl SubverseNode {
                 stage: stage.clone(),
                 secret_k: Some(secret_k),
                 ephemeral_dh_sk: Some(ephem_dh_sk),
+                pair_shared_key: None,
                 new_working_sk: Some(new_working_sk),
                 new_working_pk: Some(new_working_pk),
                 new_working_dh_sk: Some(new_working_dh_sk),
@@ -5920,9 +5979,92 @@ impl SubverseNode {
                 };
             }
         };
-        let ephem_seed = match seed::os_csprng_32() {
-            Ok(s) => s,
+        let (peer_assoc, auth_name, saved_relays) = {
+            let guard = self.inner.lock().unwrap();
+            (
+                guard.peer_assoc.clone(),
+                guard.device_name.clone(),
+                guard.saved_relays.clone(),
+            )
+        };
+        let db_path = self.db_path.clone();
+        let hints = decoded.dial_hints.clone();
+        let secret_k = decoded.secret_k;
+        let exp_wpk_hash = decoded.new_working_pk_hash;
+        let exp_ekem_hash = decoded.new_ephem_kem_hash;
+        let peer_assoc_hello = peer_assoc.clone();
+        let db_path_hello = db_path.clone();
+        let hints_hello = hints.clone();
+
+        let hello_res: Result<(Vec<u8>, Vec<u8>), String> = block_on_tokio(async move {
+            for hint in &hints_hello {
+                if hint.contains("/p2p-circuit") || hint.contains("/p2p/") {
+                    let _ = kcats_p2p::peer_connect(peer_assoc_hello.clone(), hint.clone().fit())
+                        .into_future()
+                        .await;
+                } else {
+                    let _ = kcats_p2p::peer_relay(peer_assoc_hello.clone(), hint.clone().fit())
+                        .into_future()
+                        .await;
+                }
+            }
+            let rv_hello = intro::derive_qr_rendezvous_channel(&secret_k, b"pair-new-to-auth");
+            let hello_cap = StreamReadCap {
+                stream_id: rv_hello.stream_id.clone(),
+                pubkey: rv_hello.signing_pk,
+                script_hash: None,
+                root_id: None,
+                key: Some(rv_hello.stream_key),
+                secret: Some(rv_hello.stream_secret),
+            };
+            let _ = register_read_cap_in_store(&db_path_hello, &hello_cap);
+            let stream_out = follow_and_watch_stream_nodes(
+                &db_path_hello,
+                peer_assoc_hello.clone(),
+                hello_cap.to_watch_spec(0, true),
+                &hello_cap.stream_id,
+                0,
+            )
+            .await
+            .map_err(|e| format!("Failed watching device pairing channel: {e}"))?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while let Some(ev_item) = recv_rendezvous_with_resync_slice(
+                &stream_out.receiver,
+                &peer_assoc_hello,
+                &hello_cap,
+                deadline,
+                Duration::from_millis(600),
+            )
+            .await
+            {
+                let Some(entries) = extract_assoc_entries(&ev_item) else {
+                    continue;
+                };
+                if entries.get("type").and_then(item_as_str).as_deref() != Some("PairHello") {
+                    continue;
+                }
+                let Some(wpk) = entries.get("new_working_pk").and_then(extract_var_bytes) else {
+                    continue;
+                };
+                let Some(ekem) = entries.get("new_ephem_kem_pk").and_then(extract_var_bytes) else {
+                    continue;
+                };
+                let wpk_h: [u8; 32] = Sha256::digest(&wpk).into();
+                let ekem_h: [u8; 32] = Sha256::digest(&ekem).into();
+                if wpk_h == exp_wpk_hash && ekem_h == exp_ekem_hash {
+                    return Ok((wpk, ekem));
+                }
+            }
+            Err("Timed out fetching new device PQ keys over LAN/relay.".to_string())
+        });
+
+        let (new_working_pk, new_ephem_kem_pk) = match hello_res {
+            Ok(pair) => pair,
             Err(msg) => {
+                self.inner.lock().unwrap().pair_session.stage = PairDeviceStage::Failed {
+                    message: msg.clone(),
+                };
+                self.host.on_event(NodeEvent::DevicePairChanged);
                 return EvalOutcome {
                     ok: false,
                     error_message: Some(msg),
@@ -5930,12 +6072,26 @@ impl SubverseNode {
                 };
             }
         };
-        let (ephem_dh_sk, ephem_dh_pk) = dh_keypair_from_seed(&*ephem_seed);
+
+        let (kem_ct, mut kem_ss) = match kem_encapsulate(&new_ephem_kem_pk, b"subverse-pair2-kem") {
+            Ok(v) => v,
+            Err(msg) => {
+                return EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg.to_string()),
+                    stack_depth: depth,
+                };
+            }
+        };
+        let pair_shared_key =
+            intro::derive_qr_kem_psk_key(&kem_ss, &decoded.secret_k, b"pair-master-v2");
+        kem_ss.zeroize();
+
         let session_id = hex::encode(&decoded.secret_k[..8]);
         let (sas_emoji, sas_code) = intro::derive_pair_sas(
             &decoded.secret_k,
             &keys.root_id_bytes,
-            &decoded.new_working_pk,
+            &new_working_pk,
         );
         let stage = PairDeviceStage::Confirming {
             session_id: session_id.clone(),
@@ -5945,28 +6101,24 @@ impl SubverseNode {
             is_authorizer: true,
         };
 
-        let (peer_assoc, auth_name, saved_relays) = {
+        {
             let mut guard = self.inner.lock().unwrap();
             guard.pair_session.abort_and_zeroize();
             guard.pair_session = ActivePairSession {
                 session_id,
                 stage,
                 secret_k: Some(decoded.secret_k),
-                ephemeral_dh_sk: Some(ephem_dh_sk),
+                ephemeral_dh_sk: None,
+                pair_shared_key: Some(pair_shared_key),
                 new_working_sk: None,
-                new_working_pk: Some(decoded.new_working_pk),
+                new_working_pk: Some(new_working_pk.clone()),
                 new_working_dh_sk: None,
                 new_working_dh_pk: None,
-                new_device_slot: Some(derive_device_slot_from_pubkey(&decoded.new_working_pk)),
-                peer_ephemeral_dh_pub: Some(decoded.new_ephemeral_dh_pub),
+                new_device_slot: Some(derive_device_slot_from_pubkey(&new_working_pk)),
+                peer_ephemeral_dh_pub: Some(new_ephem_kem_pk),
                 watcher_abort: None,
             };
-            (
-                guard.peer_assoc.clone(),
-                guard.device_name.clone(),
-                guard.saved_relays.clone(),
-            )
-        };
+        }
 
         let offer_pt = serde_json::json!({
             "root_address": keys.root_address,
@@ -5975,11 +6127,9 @@ impl SubverseNode {
             "saved_relays": saved_relays,
         })
         .to_string();
-        let ct = match intro::seal_qr_envelope(
-            &ephem_dh_sk,
-            &decoded.new_ephemeral_dh_pub,
-            &decoded.secret_k,
-            b"pair-offer-v1",
+        let ct = match intro::seal_qr_keyed_envelope(
+            &pair_shared_key,
+            b"pair-offer-v2",
             offer_pt.as_bytes(),
         ) {
             Ok(c) => c,
@@ -5992,28 +6142,15 @@ impl SubverseNode {
             }
         };
 
-        let db_path = self.db_path.clone();
-        let hints = decoded.dial_hints;
         let rv_auth =
             intro::derive_qr_rendezvous_channel(&decoded.secret_k, b"pair-auth-to-new");
         let write_res = block_on_tokio(async move {
-            for hint in &hints {
-                if hint.contains("/p2p-circuit") || hint.contains("/p2p/") {
-                    let _ = kcats_p2p::peer_connect(peer_assoc.clone(), hint.clone().fit())
-                        .into_future()
-                        .await;
-                } else {
-                    let _ = kcats_p2p::peer_relay(peer_assoc.clone(), hint.clone().fit())
-                        .into_future()
-                        .await;
-                }
-            }
             let cap =
                 derive_write_cap_from_parts(rv_auth.stream_secret, rv_auth.signing_sk, None);
             let _ = register_write_cap_in_store(&db_path, &cap);
             let offer_item = assoc::Association::derive_iter([
                 (fit!("type"), fit!("PairOffer")),
-                (fit!("authorizer_ephem_dh"), ephem_dh_pk.to_vec().fit()),
+                (fit!("kem_ciphertext"), kem_ct.fit()),
                 (fit!("ciphertext"), ct.fit()),
             ])
             .fit();
@@ -6060,7 +6197,7 @@ impl SubverseNode {
                 stack_depth: d,
             };
         }
-        let (peer_assoc, ephem_sk, peer_ephem_dh, secret_k, new_working_pk, new_slot, saved_relays, disp_name, personas_list, next_idx, self_weak, depth) = {
+        let (peer_assoc, pair_shared_key, secret_k, new_working_pk, new_slot, saved_relays, disp_name, personas_list, next_idx, self_weak, depth) = {
             let guard = self.inner.lock().unwrap();
             let d = guard.env.stack.len() as u32;
             if guard.pair_session.session_id != session_id
@@ -6075,11 +6212,10 @@ impl SubverseNode {
                     stack_depth: d,
                 };
             }
-            let (Some(esk), Some(pepk), Some(sk), Some(nwpk), Some(nslot)) = (
-                guard.pair_session.ephemeral_dh_sk,
-                guard.pair_session.peer_ephemeral_dh_pub,
+            let (Some(shared_k), Some(sk), Some(nwpk), Some(nslot)) = (
+                guard.pair_session.pair_shared_key,
                 guard.pair_session.secret_k,
-                guard.pair_session.new_working_pk,
+                guard.pair_session.new_working_pk.clone(),
                 guard.pair_session.new_device_slot.clone(),
             ) else {
                 return EvalOutcome {
@@ -6115,10 +6251,10 @@ impl SubverseNode {
                                 avatar_glyph: p.avatar_glyph.clone(),
                                 root_address: p.root_address.clone(),
                                 root_published: p.root_published,
-                                root_pk: p.root_pk,
+                                root_pk: p.root_pk.clone(),
                                 grant_edn,
                                 persona_dh_sk: p.persona_dh_sk,
-                                persona_dh_pk: p.persona_dh_pk,
+                                persona_dh_pk: p.persona_dh_pk.clone(),
                                 persona_group_secret: p.persona_group_secret,
                                 persona_slot_key: p.persona_slot_key,
                                 cold_recovery_box: p.cold_recovery_box.clone(),
@@ -6134,8 +6270,7 @@ impl SubverseNode {
                 .unwrap_or(1);
             (
                 guard.peer_assoc.clone(),
-                esk,
-                pepk,
+                shared_k,
                 sk,
                 nwpk,
                 nslot,
@@ -6221,9 +6356,9 @@ impl SubverseNode {
 
         let payload = PairGrantPayload {
             grant_edn,
-            root_pk: keys.root_pk,
+            root_pk: keys.root_pk.clone(),
             vault_master_secret: keys.vault_master_secret,
-            cold_recovery_dh_pk: keys.cold_recovery_dh_pk,
+            cold_recovery_dh_pk: keys.cold_recovery_dh_pk.clone(),
             slot_token_key: keys.slot_token_key,
             assigned_device_slot,
             assigned_slot_path,
@@ -6232,7 +6367,7 @@ impl SubverseNode {
             persona0_group_secret: keys.persona_group_secret,
             persona0_slot_key: keys.persona_slot_key,
             persona_dh_sk: keys.dh_secret,
-            persona_dh_pk: keys.dh_public,
+            persona_dh_pk: keys.dh_public.clone(),
             known_device_slots: merged_slots.clone(),
             saved_relays,
             display_name: disp_name,
@@ -6250,11 +6385,9 @@ impl SubverseNode {
                 };
             }
         };
-        let ct = match intro::seal_qr_envelope(
-            &ephem_sk,
-            &peer_ephem_dh,
-            &secret_k,
-            b"pair-grant-v1",
+        let ct = match intro::seal_qr_keyed_envelope(
+            &pair_shared_key,
+            b"pair-grant-v2",
             &payload_json,
         ) {
             Ok(c) => c,
@@ -6286,10 +6419,10 @@ impl SubverseNode {
             };
         }
 
-        if let Some((mut dr, _)) = load_or_migrate_drawer_state(&self.host) {
+        if let Some((mut dr, _)) = load_or_migrate_drawer_state(&self.host, &self.db_path) {
             dr.known_device_slots = merged_slots.clone();
             dr.pair_child_counter = updated_drawer_counter;
-            let _ = save_drawer_state(&self.host, &dr);
+            let _ = save_drawer_state(&self.host, &self.db_path, &dr);
         }
         {
             let mut kw = self.keys.write().unwrap();
@@ -6366,7 +6499,7 @@ impl SubverseNode {
                 stack_depth: depth,
             };
         }
-        let (words, _ent) = match seed::validate_and_decode_mnemonic_12(&phrase) {
+        let (words, _ent) = match seed::validate_and_decode_mnemonic(&phrase) {
             Ok(p) => p,
             Err(msg) => {
                 return EvalOutcome {
@@ -6379,9 +6512,9 @@ impl SubverseNode {
         let bip39_seed = seed::mnemonic_to_bip39_seed(&words, &passphrase);
         let master_seed = seed::master_seed_from_bip39(&*bip39_seed);
         let hierarchy = seed::derive_master_hierarchy(&*master_seed);
-        let (raw_root_sk, root_pk) = signing_keypair_from_seed(&*hierarchy.root_sk_seed);
+        let (raw_root_sk, root_pk) = slh_dsa_keypair_from_seed(&*hierarchy.root_sk_seed);
         let root_sk = Zeroizing::new(raw_root_sk);
-        let (raw_cold_sk, _) = dh_keypair_from_seed(&*hierarchy.cold_recovery_dh_seed);
+        let (raw_cold_sk, _) = kem_keypair_from_seed(&*hierarchy.cold_recovery_dh_seed);
         let cold_sk = Zeroizing::new(raw_cold_sk);
 
         let (new_bundle_edn, new_lock_edn, new_signer_edn, derived_root_id, derived_child_hash) =
@@ -6447,8 +6580,8 @@ impl SubverseNode {
             ),
         );
 
-        let updated_drawer_opt = if let Some((mut dr, _)) = load_or_migrate_drawer_state(&self.host)
-        {
+        let updated_drawer_opt =
+            if let Some((mut dr, _)) = load_or_migrate_drawer_state(&self.host, &self.db_path) {
             let mut norm = dr.normalized_personas();
             for rec in &mut norm {
                 if rec.index == 0 {
@@ -6486,7 +6619,7 @@ impl SubverseNode {
             }
             dr.personas = norm;
             dr.sync_legacy_fields_from_active();
-            if let Err(msg) = save_drawer_state(&self.host, &dr) {
+            if let Err(msg) = save_drawer_state(&self.host, &self.db_path, &dr) {
                 return EvalOutcome {
                     ok: false,
                     error_message: Some(msg),
@@ -6678,7 +6811,7 @@ impl SubverseNode {
                 stack_depth: depth,
             };
         };
-        let (words, _ent) = match seed::validate_and_decode_mnemonic_12(&phrase) {
+        let (words, _ent) = match seed::validate_and_decode_mnemonic(&phrase) {
             Ok(p) => p,
             Err(msg) => {
                 return EvalOutcome {
@@ -6691,9 +6824,9 @@ impl SubverseNode {
         let bip39_seed = seed::mnemonic_to_bip39_seed(&words, &passphrase);
         let master_seed = seed::master_seed_from_bip39(&*bip39_seed);
         let hierarchy = seed::derive_master_hierarchy(&*master_seed);
-        let (raw_root_sk, root_pk) = signing_keypair_from_seed(&*hierarchy.root_sk_seed);
+        let (raw_root_sk, root_pk) = slh_dsa_keypair_from_seed(&*hierarchy.root_sk_seed);
         let root_sk = Zeroizing::new(raw_root_sk);
-        let (raw_cold_sk, _) = dh_keypair_from_seed(&*hierarchy.cold_recovery_dh_seed);
+        let (raw_cold_sk, _) = kem_keypair_from_seed(&*hierarchy.cold_recovery_dh_seed);
         let cold_sk = Zeroizing::new(raw_cold_sk);
 
         if root_pk != anchor_keys.root_pk {
@@ -6730,8 +6863,9 @@ impl SubverseNode {
         let _ = block_on_tokio(kcats_p2p::stream_sync(peer_assoc.clone(), r_sync).into_future());
 
         let root_kp: Item = assoc::Association::derive_iter([
-            (fit!("type"), fit!("elliptic-curve-key")),
-            (fit!("public"), root_pk.to_vec().fit()),
+            (fit!("type"), fit!("slh-dsa-key")),
+            (fit!("algorithm"), "slh-dsa-sha2-192s".to_string().fit()),
+            (fit!("public"), root_pk.clone().fit()),
             (fit!("secret"), root_sk.to_vec().fit()),
         ])
         .fit();
@@ -6778,8 +6912,9 @@ impl SubverseNode {
                         kcats_p2p::stream_sync(peer_assoc_for_hot.clone(), hot_sync).into_future(),
                     );
                     let hot_kp: Item = assoc::Association::derive_iter([
-                        (fit!("type"), fit!("elliptic-curve-key")),
-                        (fit!("public"), p_rpk.to_vec().fit()),
+                        (fit!("type"), fit!("slh-dsa-key")),
+                        (fit!("algorithm"), "slh-dsa-sha2-192s".to_string().fit()),
+                        (fit!("public"), p_rpk.clone().fit()),
                         (fit!("secret"), p_rsk.to_vec().fit()),
                     ])
                     .fit();
@@ -6931,35 +7066,39 @@ impl SubverseNode {
             let w_kind = guard.weaves.get(&wid).unwrap().kind;
             match w_kind {
                 WeaveKind::Peer => {
-                    let (peer_root, peer_dh_pub) = {
+                    let peer_root = {
                         let w = guard.weaves.get(&wid).unwrap();
-                        let (Some(pr), Some(pdh)) = (w.peer_root.clone(), w.peer_dh_pub) else {
+                        let Some(pr) = w.peer_root.clone() else {
                             return EvalOutcome {
                                 ok: false,
                                 error_message: Some(
-                                    "Peer weave is missing peer identity/DH key.".to_string(),
+                                    "Peer weave is missing peer identity.".to_string(),
                                 ),
                                 stack_depth: d,
                             };
                         };
-                        (pr, pdh)
+                        pr
                     };
-
-                    let proof = intro::compute_dh_link_proof(
-                        &other_dh_arr,
-                        &peer_dh_pub,
-                        &keys.root_address,
-                        &other_clean,
-                        &peer_root,
+                    let nonce = seed::os_csprng_32()
+                        .map(|z| *z)
+                        .unwrap_or_else(|_| {
+                            hkdf_derive_32(
+                                &other_dh_arr,
+                                b"subverse-link-intent-id-v2",
+                                peer_root.as_bytes(),
+                            )
+                        });
+                    let challenge_id = format!("link_{}", hex::encode(&nonce[..16]));
+                    guard.pending_outgoing_link_seeds.insert(
+                        (peer_root.clone(), other_clean.clone()),
+                        Zeroizing::new(other_dh_arr),
                     );
-                    let link_id = format!("link_{}", hex::encode(&proof[..8]));
                     let link_item: Item = assoc::Association::derive_iter([
-                        (fit!("type"), fit!("IdentityLinkProof")),
-                        (fit!("id"), link_id.fit()),
+                        (fit!("type"), fit!("IdentityLinkIntent")),
+                        (fit!("id"), challenge_id.fit()),
                         (fit!("current_address"), keys.root_address.clone().fit()),
                         (fit!("linked_address"), other_clean.clone().fit()),
                         (fit!("peer_address"), peer_root.fit()),
-                        (fit!("proof"), proof.to_vec().fit()),
                         (fit!("sent_at"), Item::Int(now_epoch_ms())),
                     ])
                     .fit();

@@ -304,11 +304,13 @@ impl SubverseNode {
         };
 
         // 3. Load Drawer-Split keystore state (or auto-provision in headless mode; stay Unprovisioned in interactive mode!)
-        let mut drawer_opt = match load_or_migrate_drawer_state(&host) {
+        let mut drawer_opt = match load_or_migrate_drawer_state(&host, &db_path_buf) {
             Some(pair) => Some(pair),
-            None if auto_provision => headless_provision_drawer(&host, &clean_dev_name)
-                .ok()
-                .map(|d| (d, true)),
+            None if auto_provision => {
+                headless_provision_drawer(&host, &db_path_buf, &clean_dev_name)
+                    .ok()
+                    .map(|d| (d, true))
+            }
             None => None,
         };
 
@@ -451,7 +453,7 @@ impl SubverseNode {
                 }
                 drawer.sync_legacy_fields_from_active();
                 if drawer_dirty {
-                    let _ = save_drawer_state(&host, drawer);
+                    let _ = save_drawer_state(&host, &db_path_buf, drawer);
                 }
 
                 let anchor_rec_updated = drawer.personas[0].clone();
@@ -517,7 +519,7 @@ impl SubverseNode {
                 }
                 if persist_rec_dirty {
                     drawer.sync_legacy_fields_from_active();
-                    let _ = save_drawer_state(&host, drawer);
+                    let _ = save_drawer_state(&host, &db_path_buf, drawer);
                 }
 
                 let active_root = if personas_keys.contains_key(&drawer.active_root_address) {
@@ -654,7 +656,10 @@ impl SubverseNode {
             pair_session: ActivePairSession::default(),
             pending_intros: BTreeMap::new(),
             pending_intro_dh: HashMap::new(),
+            pending_intro_rv: HashMap::new(),
             pending_intro_slots: HashMap::new(),
+            pending_outgoing_link_seeds: HashMap::new(),
+            pending_incoming_link_tags: HashMap::new(),
             intro_statuses,
             watched_public_profiles: HashMap::new(),
             drawer_state: drawer_opt.map(|(d, _)| d),
@@ -1150,7 +1155,7 @@ impl SubverseNode {
         }
         drawer.sync_legacy_fields_from_active();
         if drawer_dirty {
-            let _ = save_drawer_state(&self.host, &drawer);
+            let _ = save_drawer_state(&self.host, &self.db_path, &drawer);
         }
 
         let active_root = if personas_keys.contains_key(&drawer.active_root_address) {
@@ -1293,7 +1298,7 @@ impl SubverseNode {
         };
         drop(master_seed);
 
-        if let Err(msg) = save_drawer_state(&self.host, &drawer) {
+        if let Err(msg) = save_drawer_state(&self.host, &self.db_path, &drawer) {
             return EvalOutcome {
                 ok: false,
                 error_message: Some(msg),
@@ -1774,9 +1779,9 @@ impl SubverseNode {
                     // Anonymous personas publish ONLY their `dh-key` assignment (no `SubverseIdentity`,
                     // display name, or OS device name).
                     let dh_pub_item: Item = assoc::Association::derive_iter([
-                        (fit!("type"), fit!("dh-key")),
-                        (fit!("public"), pkeys.dh_public.to_vec().fit()),
-                        (fit!("label"), fit!("dh-x25519")),
+                        (fit!("type"), fit!("kem-key")),
+                        (fit!("public"), pkeys.dh_public.clone().fit()),
+                        (fit!("label"), fit!("kem-ml-kem-1024-p384")),
                     ])
                     .fit();
                     kcats_p2p::root_assign(Item::StreamIn(root_stream), dh_pub_item)
@@ -1835,7 +1840,7 @@ impl SubverseNode {
             *self.keys.write().unwrap() = nk;
         }
         if let Some(ref dr) = drawer_snap {
-            let _ = save_drawer_state(&self.host, dr);
+            let _ = save_drawer_state(&self.host, &self.db_path, dr);
         }
         if !writes_out.is_empty() {
             flush_pending_writes_sync(&peer_assoc_out, writes_out);
@@ -1948,7 +1953,7 @@ impl SubverseNode {
         };
 
         if let Some(ref dr) = drawer_to_save {
-            let _ = save_drawer_state(&self.host, dr);
+            let _ = save_drawer_state(&self.host, &self.db_path, dr);
         }
         self.host.on_event(NodeEvent::StackChanged { depth: stack_depth });
         self.host.on_event(NodeEvent::OnboardingChanged);
@@ -2071,7 +2076,7 @@ impl SubverseNode {
                 guard.self_ref.clone(),
             )
         };
-        let _ = save_drawer_state(&self.host, &drawer_snap);
+        let _ = save_drawer_state(&self.host, &self.db_path, &drawer_snap);
         if !writes.is_empty() {
             flush_pending_writes_sync(&peer_assoc, writes);
         }
@@ -2179,7 +2184,7 @@ impl SubverseNode {
                 guard.self_ref.clone(),
             )
         };
-        let _ = save_drawer_state(&self.host, &drawer_snap);
+        let _ = save_drawer_state(&self.host, &self.db_path, &drawer_snap);
         if !writes.is_empty() {
             flush_pending_writes_sync(&peer_assoc, writes);
         }
@@ -2226,6 +2231,7 @@ impl SubverseNode {
                 .ok_or_else(|| "Peer weave is missing remote root address.".to_string())?;
             let pdh = w
                 .peer_dh_pub
+                .clone()
                 .ok_or_else(|| "Peer weave is missing remote DH public key.".to_string())?;
             let slots = guard
                 .persona_contacts
@@ -2242,6 +2248,8 @@ impl SubverseNode {
 
         let mut writes = Vec::new();
         let mut watchers = Vec::new();
+        let peer_dh_for_poll = peer_dh.clone();
+        let anon_root_for_poll = anon.root_address.clone();
         let (peer_assoc, new_wid, self_weak) = {
             let mut guard = self.inner.lock().unwrap();
             let anon_keys = guard
@@ -2260,6 +2268,9 @@ impl SubverseNode {
                 &format!("{peer_title} (Anon)"),
                 "self",
                 IntroPolicy::Off,
+                None,
+                None,
+                None,
                 &mut writes,
                 &mut watchers,
             );
@@ -2273,7 +2284,15 @@ impl SubverseNode {
             spawn_public_profile_watcher(&node_arc, &peer_root);
             node_arc.wake_mesh_worker();
             let node_poll = Arc::clone(&node_arc);
+            let pr_poll = peer_root.clone();
             TOKIO_RT.spawn(async move {
+                announce_dm_slot_async(
+                    &node_poll,
+                    Some(anon_root_for_poll),
+                    &pr_poll,
+                    peer_dh_for_poll,
+                )
+                .await;
                 poll_peer_dm_slots_async(&node_poll).await;
             });
         }
@@ -2454,6 +2473,8 @@ impl SubverseNode {
                 stage: stage.clone(),
                 secret_k: Some(secret_k),
                 peer_dh_pub: None,
+                dm_out_secret: None,
+                dm_in_secret: None,
                 peer_address: None,
                 peer_display_name: None,
                 peer_device_slot: None,
@@ -2515,7 +2536,9 @@ impl SubverseNode {
                     session_id: session_id.clone(),
                 },
                 secret_k: None,
-                peer_dh_pub: Some(decoded.presenter_dh_pub),
+                peer_dh_pub: None,
+                dm_out_secret: None,
+                dm_in_secret: None,
                 peer_address: Some(decoded.presenter_root_address.clone()),
                 peer_display_name: None,
                 peer_device_slot: None,
@@ -2864,9 +2887,9 @@ impl SubverseNode {
             ])
             .fit();
             let dh_pub_item: Item = assoc::Association::derive_iter([
-                (fit!("type"), fit!("dh-key")),
-                (fit!("public"), keys.dh_public.to_vec().fit()),
-                (fit!("label"), fit!("dh-x25519")),
+                (fit!("type"), fit!("kem-key")),
+                (fit!("public"), keys.dh_public.clone().fit()),
+                (fit!("label"), fit!("kem-ml-kem-1024-p384")),
             ])
             .fit();
             let root_stream_cloned = root_stream.clone();
@@ -3086,7 +3109,7 @@ impl SubverseNode {
         block_on_tokio(materialize_snippet_event_async(
             &self.db_path,
             &profile_sid,
-            keys.root_id_bytes,
+            &keys.root_id_bytes,
             &snippet_item,
         ))
         .map_err(|e| format!("Failed materializing profile Snippet: {e}"))?;
@@ -3231,7 +3254,7 @@ impl SubverseNode {
             }
         }
 
-        if let Some((mut drawer, _)) = load_or_migrate_drawer_state(&self.host) {
+        if let Some((mut drawer, _)) = load_or_migrate_drawer_state(&self.host, &self.db_path) {
             drawer.profile_completed = true;
             if let Some(dp) = drawer
                 .personas
@@ -3245,7 +3268,7 @@ impl SubverseNode {
                 dp.root_published = true;
             }
             drawer.sync_legacy_fields_from_active();
-            let _ = save_drawer_state(&self.host, &drawer);
+            let _ = save_drawer_state(&self.host, &self.db_path, &drawer);
         }
 
         for wid in battery_wids {

@@ -45,13 +45,37 @@ impl SubverseNode {
         Arc<HashMap<String, String>>,
         Arc<HashMap<String, (u32, u32)>>,
     ) {
+        let fb_edges: Vec<(String, String, String)> = {
+            let g = self.inner.lock().unwrap();
+            let mut edges = Vec::new();
+            for w in g.weaves.values() {
+                for rec in &w.items {
+                    for edge in extract_relation_edges_from_item(&rec.item) {
+                        if let Some(ee) = extract_assoc_entries(&edge) {
+                            let rel = ee.get("relation").and_then(item_as_str).unwrap_or_default();
+                            let src = ee.get("source").and_then(item_as_str).unwrap_or_default();
+                            let dst = ee.get("target").and_then(item_as_str).unwrap_or_default();
+                            if matches!(rel.as_str(), "responds_to" | "replies_to" | "cites")
+                                && !src.is_empty()
+                                && !dst.is_empty()
+                            {
+                                edges.push((rel, src, dst));
+                            }
+                        }
+                    }
+                }
+            }
+            edges
+        };
+        let fb_len = fb_edges.len();
         if let Some(clock_seq) = read_db_commit_seq(&self.db_path) {
             let (cached_names, cached_rels) = {
                 let guard = self.db_relations_cache.lock().unwrap();
                 (
                     (guard.identity_commit_seq == clock_seq)
                         .then(|| Arc::clone(&guard.identity_names)),
-                    (guard.relations_commit_seq == clock_seq)
+                    (guard.relations_commit_seq == clock_seq
+                        && guard.relations_fb_edge_count == fb_len)
                         .then(|| Arc::clone(&guard.relation_counts)),
                 )
             };
@@ -68,9 +92,10 @@ impl SubverseNode {
             let rels = match cached_rels {
                 Some(r) => r,
                 None => {
-                    let loaded = Arc::new(load_relation_counts(&self.db_path));
+                    let loaded = Arc::new(load_relation_counts(&self.db_path, &fb_edges));
                     let mut guard = self.db_relations_cache.lock().unwrap();
                     guard.relations_commit_seq = clock_seq;
+                    guard.relations_fb_edge_count = fb_len;
                     guard.relation_counts = Arc::clone(&loaded);
                     loaded
                 }
@@ -79,7 +104,7 @@ impl SubverseNode {
         }
         (
             Arc::new(load_subverse_identity_names(&self.db_path)),
-            Arc::new(load_relation_counts(&self.db_path)),
+            Arc::new(load_relation_counts(&self.db_path, &fb_edges)),
         )
     }
 }
@@ -448,37 +473,46 @@ pub(crate) fn extract_weave_item_meta(rec_id: &str, item: &Item) -> WeaveItemMet
 /// Loads live `(response_count, cited_by_count)` per target entity ID from `GraphStore` `current_edges`,
 /// counting full transitive `responds_to`/`replies_to` thread descendants cycle-safely.
 /// Must NOT be called while holding `self.inner`.
-pub(crate) fn load_relation_counts(db_path: &Path) -> HashMap<String, (u32, u32)> {
+pub(crate) fn load_relation_counts(
+    db_path: &Path,
+    fallback_edges: &[(String, String, String)],
+) -> HashMap<String, (u32, u32)> {
     let mut counts: HashMap<String, (u32, u32)> = HashMap::new();
-    let Ok(shared) = kcats_db::open_shared_store(db_path) else {
-        return counts;
-    };
-    let Ok(store) = shared.lock() else {
-        return counts;
-    };
-    let Ok(mut stmt) = store.connection().prepare(
-        "SELECT relation, source_id, target_id \
-         FROM current_edges \
-         WHERE relation IN ('responds_to', 'replies_to', 'cites')",
-    ) else {
-        return counts;
-    };
     let mut cite_sources: HashMap<String, HashSet<String>> = HashMap::new();
     let mut reply_adj: HashMap<String, Vec<String>> = HashMap::new();
-    if let Ok(rows) = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    }) {
-        for (rel, src, dst) in rows.flatten() {
-            if rel == "cites" {
-                cite_sources.entry(dst).or_default().insert(src);
-            } else {
-                reply_adj.entry(dst).or_default().push(src);
+    let mut push_rel = |rel: &str, src: String, dst: String| {
+        if rel == "cites" {
+            cite_sources.entry(dst).or_default().insert(src);
+        } else {
+            let entry = reply_adj.entry(dst).or_default();
+            if !entry.contains(&src) {
+                entry.push(src);
             }
         }
+    };
+    if let Ok(shared) = kcats_db::open_shared_store(db_path) {
+        if let Ok(store) = shared.lock() {
+            if let Ok(mut stmt) = store.connection().prepare(
+                "SELECT relation, source_id, target_id \
+                 FROM current_edges \
+                 WHERE relation IN ('responds_to', 'replies_to', 'cites')",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                }) {
+                    for (rel, src, dst) in rows.flatten() {
+                        push_rel(&rel, src, dst);
+                    }
+                }
+            }
+        }
+    }
+    for (rel, src, dst) in fallback_edges {
+        push_rel(rel, src.clone(), dst.clone());
     }
     for (tid, srcs) in &cite_sources {
         let entry = counts.entry(tid.clone()).or_insert((0, 0));

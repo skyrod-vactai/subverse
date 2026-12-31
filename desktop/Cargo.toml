@@ -32,3 +32,22 @@ debug = true
 
 [profile.dev.package.graph_store]
 debug = true
+opt-level = 2
+
+[profile.dev.package.slh-dsa]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.libcrux-ml-dsa]
+opt-level = 3
+
+[profile.dev.package.libcrux-ml-kem]
+opt-level = 3
+
+[profile.dev.package.libcrux-sha3]
+opt-level = 3
+
+[profile.dev.package.p384]
+opt-level = 3

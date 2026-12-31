@@ -253,16 +253,25 @@ pub(crate) fn normalize_pairlist_spec(item: Item) -> Item {
 pub(crate) struct ResolvedIntroParty {
     pub(crate) address: String,
     pub(crate) display_name: String,
-    pub(crate) dh_pubkey: [u8; 32],
+    pub(crate) dh_pubkey: Vec<u8>,
 }
 
 pub(crate) fn lookup_dh_pubkey_for_address(
     db_path: &Path,
     guard: &SessionInner,
     address: &str,
-) -> Option<[u8; 32]> {
+) -> Option<Vec<u8>> {
     if let Some(c) = guard.contacts.get(address) {
-        return Some(c.dh_pubkey);
+        if !c.dh_pubkey.is_empty() {
+            return Some(c.dh_pubkey.clone());
+        }
+    }
+    for cmap in guard.persona_contacts.values() {
+        if let Some(c) = cmap.get(address) {
+            if !c.dh_pubkey.is_empty() {
+                return Some(c.dh_pubkey.clone());
+            }
+        }
     }
     let shared = kcats_db::open_shared_store(db_path).ok()?;
     let store = shared.lock().ok()?;
@@ -281,7 +290,7 @@ pub(crate) fn lookup_dh_pubkey_for_address(
         .ok()?;
     let val: serde_json::Value = serde_json::from_str(&props_str).ok()?;
     let pk_b64 = val.get("pubkey")?.as_str()?;
-    decode_digest_32(pk_b64).ok()
+    decode_b64_or_hex(pk_b64).ok()
 }
 
 pub(crate) fn resolve_intro_party_locked(
@@ -366,7 +375,7 @@ pub(crate) fn resolve_intro_party_locked(
             dname
         };
         let dh_pubkey = lookup_dh_pubkey_for_address(db_path, guard, &addr).ok_or_else(|| {
-            format!("No X25519 encryption key known for SubverseIdentity {addr}.")
+            format!("No encryption key known for SubverseIdentity {addr}.")
         })?;
         return Ok(ResolvedIntroParty {
             address: addr,
@@ -409,9 +418,9 @@ pub(crate) fn resolve_intro_party_locked(
         .unwrap_or_else(|| format!("Peer {}", &address[..8.min(address.len())]));
     let dh_pubkey = entries
         .get("dh_pubkey")
-        .and_then(extract_bytes_32)
+        .and_then(extract_var_bytes)
         .or_else(|| lookup_dh_pubkey_for_address(db_path, guard, &address))
-        .ok_or_else(|| format!("No X25519 encryption key known for SubverseIdentity {address}."))?;
+        .ok_or_else(|| format!("No encryption key known for SubverseIdentity {address}."))?;
 
     Ok(ResolvedIntroParty {
         address,
@@ -572,6 +581,7 @@ pub(crate) fn send_brokered_introduction_locked(
 
     let now_ms = now_epoch_ms();
     let nonce = seed::os_csprng_32()?;
+    let intro_rv_token = seed::os_csprng_32()?;
     let inv_id_for_a = format!("inv_{}", hex::encode(&nonce[..8]));
     let inv_id_for_b = format!("inv_{}", hex::encode(&nonce[8..16]));
     let my_name = guard.public_identity.display_name.clone();
@@ -601,7 +611,8 @@ pub(crate) fn send_brokered_introduction_locked(
                 fit!("subject_display_name"),
                 subject.display_name.clone().fit(),
             ),
-            (fit!("subject_dh_pubkey"), subject.dh_pubkey.to_vec().fit()),
+            (fit!("subject_dh_pubkey"), subject.dh_pubkey.clone().fit()),
+            (fit!("intro_rv_token"), intro_rv_token.to_vec().fit()),
             (
                 fit!("public_profile_stream"),
                 subject.address.clone().fit(),
@@ -1322,7 +1333,7 @@ pub(crate) async fn follow_target_async(
             let prof_sid = derive_profile_stream_id_for_slot(&target_root_bytes, slot);
             let cap = StreamReadCap {
                 stream_id: prof_sid.clone(),
-                pubkey: target_root_bytes,
+                pubkey: target_root_bytes.to_vec(),
                 script_hash: Some(target_root_bytes),
                 root_id: Some(target_root_bytes),
                 key: None,
@@ -1351,7 +1362,7 @@ pub(crate) async fn follow_target_async(
         }
 
         let mut label = label_hint.unwrap_or_default();
-        let mut found_dh: Option<[u8; 32]> = None;
+        let mut found_dh: Option<Vec<u8>> = None;
         let (root_items, _) = read_stream_with_frontier(&node.db_path, &target_root);
         for it in &root_items {
             if let Some(e) = extract_assoc_entries(it) {
@@ -1366,8 +1377,9 @@ pub(crate) async fn follow_target_async(
                     {
                         label = dn;
                     }
-                } else if e.get("type").and_then(item_as_str).as_deref() == Some("DiffieHellmanKey") {
-                    if let Some(dh) = e.get("pubkey").and_then(extract_bytes_32) {
+                } else if e.get("type").and_then(item_as_str).as_deref() == Some("DiffieHellmanKey")
+                {
+                    if let Some(dh) = e.get("pubkey").and_then(extract_var_bytes) {
                         found_dh = Some(dh);
                     }
                 }
@@ -1383,15 +1395,20 @@ pub(crate) async fn follow_target_async(
             Vec<String>,
             Option<String>,
             Vec<(String, StreamReadCap, u64)>,
-            [u8; 32],
+            Vec<u8>,
         ) = {
             let mut guard = node.inner.lock().unwrap();
+            let prev_c = guard
+                .persona_contacts
+                .get(&keys.root_address)
+                .and_then(|m| m.get(&target_root))
+                .or_else(|| guard.contacts.get(&target_root))
+                .cloned();
             let dh_pk = found_dh
                 .or_else(|| lookup_dh_pubkey_for_address(&node.db_path, &guard, &target_root))
-                .unwrap_or([0u8; 32]);
-            let mut slots = guard
-                .contacts
-                .get(&target_root)
+                .unwrap_or_default();
+            let mut slots = prev_c
+                .as_ref()
                 .map(|c| c.known_device_slots.clone())
                 .unwrap_or_default();
             for s in &dht_slots {
@@ -1399,6 +1416,19 @@ pub(crate) async fn follow_target_async(
                     slots.push(s.clone());
                 }
             }
+            let dm_out_sec = prev_c.as_ref().and_then(|c| c.dm_out_secret).or_else(|| {
+                open_dm.then(|| {
+                    seed::os_csprng_32()
+                        .map(|z| *z)
+                        .unwrap_or_else(|_| {
+                            hkdf_derive_32(
+                                &keys.dh_secret,
+                                b"subverse-dm-out-fallback-v2",
+                                target_root.as_bytes(),
+                            )
+                        })
+                })
+            });
             let self_name = guard.public_identity.display_name.clone();
             queue_role_write(
                 &keys,
@@ -1431,8 +1461,11 @@ pub(crate) async fn follow_target_async(
             let c_info = PeerContactInfo {
                 root_address: target_root.clone(),
                 device_name: label.clone(),
-                dh_pubkey: dh_pk,
-                author_pubkey: None,
+                dh_pubkey: dh_pk.clone(),
+                author_pubkey: prev_c.as_ref().and_then(|c| c.author_pubkey.clone()),
+                dm_out_secret: dm_out_sec,
+                dm_in_secret: prev_c.as_ref().and_then(|c| c.dm_in_secret),
+                intro_rv_token: prev_c.as_ref().and_then(|c| c.intro_rv_token),
                 known_device_slots: slots.clone(),
                 last_seen_ms: now,
             };
@@ -1442,9 +1475,16 @@ pub(crate) async fn follow_target_async(
                 .or_default()
                 .insert(target_root.clone(), c_info.clone());
             if keys.root_address == guard.active_root_address {
-                guard.contacts.insert(target_root.clone(), c_info);
+                guard.contacts.insert(target_root.clone(), c_info.clone());
             }
-            let (dm_wid_opt, watchers) = if open_dm && dh_pk != [0u8; 32] {
+            queue_role_write(
+                &keys,
+                &mut guard,
+                "contacts",
+                build_peer_contact_item(&c_info),
+                &mut writes,
+            );
+            let (dm_wid_opt, watchers) = if open_dm && !dh_pk.is_empty() {
                 let (wid, _changed, p_watchers) = ensure_peer_weave_locked(
                     &node.db_path,
                     &keys,
@@ -1464,7 +1504,7 @@ pub(crate) async fn follow_target_async(
         };
         flush_pending_writes_async(&peer_assoc, writes).await;
         spawn_public_profile_watcher(&node, &target_root);
-        if dm_weave_id_opt.is_some() && dm_dh_pk != [0u8; 32] {
+        if dm_weave_id_opt.is_some() && !dm_dh_pk.is_empty() {
             announce_dm_slot_async(&node, Some(keys.root_address.clone()), &target_root, dm_dh_pk)
                 .await;
             poll_peer_dm_slots_async(&node).await;

@@ -142,8 +142,8 @@ pub(crate) fn build_vault_followed_stream_item(
         (fit!("encrypted"), Item::derive(encrypted)),
         (fit!("share"), Item::derive(share)),
     ];
-    if let Some(pk) = entries.get("pubkey").and_then(extract_bytes_32) {
-        pairs.push((fit!("pubkey"), pk.to_vec().fit()));
+    if let Some(pk) = entries.get("pubkey").and_then(extract_var_bytes) {
+        pairs.push((fit!("pubkey"), pk.fit()));
     }
     if let Some(rid) = entries.get("root-id").and_then(extract_bytes_32) {
         pairs.push((fit!("root-id"), rid.to_vec().fit()));
@@ -172,7 +172,7 @@ pub(crate) fn apply_vault_custom_stream_item(
     let sid = entries
         .get("stream_id")
         .and_then(crate::mapper::resolve_stream_id_field)?;
-    let pubkey = entries.get("pubkey").and_then(extract_bytes_32)?;
+    let pubkey = entries.get("pubkey").and_then(extract_var_bytes)?;
     let owner_root = entries
         .get("owner_root")
         .and_then(item_as_str)
@@ -196,7 +196,7 @@ pub(crate) fn apply_vault_custom_stream_item(
         let auth_mode = if script_hash_opt.is_some() {
             "script"
         } else {
-            "ed25519"
+            RAW_SIG_AUTH_MODE
         };
         let _ = store.ensure_stream_with_auth(
             &sid,
@@ -236,7 +236,7 @@ pub(crate) fn apply_vault_custom_stream_item(
 
     let mut spec: Vec<(assoc::KeyItem, Item)> = vec![
         (fit!("id"), sid.fit()),
-        (fit!("pubkey"), pubkey.to_vec().fit()),
+        (fit!("pubkey"), pubkey.fit()),
         (fit!("encrypted"), Item::derive(encrypted)),
         (fit!("share"), true.fit()),
     ];
@@ -269,7 +269,7 @@ pub(crate) fn apply_vault_followed_stream_item(
         .and_then(item_as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| default_owner_root.to_string());
-    let pubkey_opt = entries.get("pubkey").and_then(extract_bytes_32);
+    let pubkey_opt = entries.get("pubkey").and_then(extract_var_bytes);
     let root_id_opt = entries.get("root-id").and_then(extract_bytes_32);
     let script_hash_opt = entries.get("script-hash").and_then(extract_bytes_32);
     let key_opt = entries.get("key").and_then(extract_bytes_32);
@@ -282,7 +282,7 @@ pub(crate) fn apply_vault_followed_stream_item(
         .map(axiom::is_truthy)
         .unwrap_or(false);
 
-    if let Some(pk) = pubkey_opt.or(script_hash_opt) {
+    if let Some(pk) = pubkey_opt.clone().or_else(|| script_hash_opt.map(|s| s.to_vec())) {
         let cap = StreamReadCap {
             stream_id: sid.clone(),
             pubkey: pk,
@@ -303,7 +303,7 @@ pub(crate) fn apply_vault_followed_stream_item(
         (fit!("share"), Item::derive(share)),
     ];
     if let Some(pk) = pubkey_opt {
-        spec.push((fit!("pubkey"), pk.to_vec().fit()));
+        spec.push((fit!("pubkey"), pk.fit()));
     }
     if let Some(sh) = script_hash_opt {
         spec.push((fit!("script-hash"), sh.to_vec().fit()));
@@ -325,8 +325,8 @@ pub(crate) fn build_vault_device_item(
     hop_depth: u32,
     updated_at_ms: i64,
     slot_path: &[u32],
-    working_pk: Option<[u8; 32]>,
-    working_dh_pk: Option<[u8; 32]>,
+    working_pk: Option<&[u8]>,
+    working_dh_pk: Option<&[u8]>,
 ) -> Item {
     let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
         (fit!("type"), fit!("VaultDevice")),
@@ -377,8 +377,8 @@ pub(crate) fn parse_vault_device_entry(e: &BTreeMap<String, Item>) -> Option<Vau
         .and_then(item_as_str)
         .and_then(|s| seed::parse_slot_path(&s))
         .unwrap_or_default();
-    let working_pk = e.get("working_pk").and_then(extract_bytes_32);
-    let working_dh_pk = e.get("working_dh_pk").and_then(extract_bytes_32);
+    let working_pk = e.get("working_pk").and_then(extract_var_bytes);
+    let working_dh_pk = e.get("working_dh_pk").and_then(extract_var_bytes);
     Some(VaultDeviceRecord {
         device_slot_hex: slot,
         child_hash_b64: ch,
@@ -402,10 +402,10 @@ pub(crate) fn upsert_vault_device_record(
                 rec.slot_path = prev.slot_path.clone();
             }
             if rec.working_pk.is_none() {
-                rec.working_pk = prev.working_pk;
+                rec.working_pk = prev.working_pk.clone();
             }
             if rec.working_dh_pk.is_none() {
-                rec.working_dh_pk = prev.working_dh_pk;
+                rec.working_dh_pk = prev.working_dh_pk.clone();
             }
             rec.updated_at_ms >= prev.updated_at_ms
         }
@@ -436,9 +436,9 @@ pub(crate) fn maybe_queue_own_vault_device_write(
     let hop = anchor_keys.hop_depth.max(1);
     let dev_name = guard.device_name.clone();
     let slot_path = anchor_keys.slot_path.clone();
-    let working_pk = (anchor_keys.author_pk != [0u8; 32]).then_some(anchor_keys.author_pk);
+    let working_pk = (!anchor_keys.author_pk.is_empty()).then(|| anchor_keys.author_pk.clone());
     let working_dh_pk =
-        (anchor_keys.working_dh_pk != [0u8; 32]).then_some(anchor_keys.working_dh_pk);
+        (!anchor_keys.working_dh_pk.is_empty()).then(|| anchor_keys.working_dh_pk.clone());
     let unchanged = guard.vault_devices.get(&slot).is_some_and(|r| {
         r.child_hash_b64 == ch_b64
             && r.hop_depth == hop
@@ -451,38 +451,38 @@ pub(crate) fn maybe_queue_own_vault_device_write(
         return;
     }
     let ts = now_epoch_ms();
+    let item = build_vault_device_item(
+        &slot,
+        &ch_b64,
+        &dev_name,
+        hop,
+        ts,
+        &slot_path,
+        working_pk.as_deref(),
+        working_dh_pk.as_deref(),
+    );
     let rec = VaultDeviceRecord {
         device_slot_hex: slot.clone(),
-        child_hash_b64: ch_b64.clone(),
-        device_name: dev_name.clone(),
+        child_hash_b64: ch_b64,
+        device_name: dev_name,
         hop_depth: hop,
         updated_at_ms: ts,
-        slot_path: slot_path.clone(),
+        slot_path,
         working_pk,
         working_dh_pk,
     };
     upsert_vault_device_record(&mut guard.vault_devices, rec);
-    writes.push((
-        anchor_keys.vault_cap.clone(),
-        vec![build_vault_device_item(
-            &slot,
-            &ch_b64,
-            &dev_name,
-            hop,
-            ts,
-            &slot_path,
-            working_pk,
-            working_dh_pk,
-        )],
-    ));
+    writes.push((anchor_keys.vault_cap.clone(), vec![item]));
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub(crate) struct PersonaDeviceGrantBox {
     pub(crate) grant_edn: String,
-    pub(crate) root_pk: [u8; 32],
+    #[serde(with = "crate::seed::serde_b64_bytes")]
+    pub(crate) root_pk: Vec<u8>,
     pub(crate) persona_dh_sk: [u8; 32],
-    pub(crate) persona_dh_pk: [u8; 32],
+    #[serde(with = "crate::seed::serde_b64_bytes")]
+    pub(crate) persona_dh_pk: Vec<u8>,
     pub(crate) persona_group_secret: [u8; 32],
     pub(crate) persona_slot_key: [u8; 32],
     pub(crate) cold_recovery_box: Vec<u8>,
@@ -585,7 +585,7 @@ pub(crate) fn build_vault_persona_item_for_siblings(
             if slot == self_slot {
                 continue;
             }
-            let (Some(wpk), Some(wdh_pk)) = (dev.working_pk, dev.working_dh_pk) else {
+            let (Some(ref wpk), Some(ref wdh_pk)) = (&dev.working_pk, &dev.working_dh_pk) else {
                 continue;
             };
             let is_revoked = store_opt
@@ -598,21 +598,21 @@ pub(crate) fn build_vault_persona_item_for_siblings(
             if is_revoked {
                 continue;
             }
-            if let Ok((grant_edn, _, _)) = build_kcats_chain_grant(&rec.deleg_bundle_edn, &wpk) {
+            if let Ok((grant_edn, _, _)) = build_kcats_chain_grant(&rec.deleg_bundle_edn, wpk) {
                 let gbox = PersonaDeviceGrantBox {
                     grant_edn,
-                    root_pk: rec.root_pk,
+                    root_pk: rec.root_pk.clone(),
                     persona_dh_sk: rec.persona_dh_sk,
-                    persona_dh_pk: rec.persona_dh_pk,
+                    persona_dh_pk: rec.persona_dh_pk.clone(),
                     persona_group_secret: rec.persona_group_secret,
                     persona_slot_key: rec.persona_slot_key,
                     cold_recovery_box: rec.cold_recovery_box.clone(),
                 };
                 if let Ok(raw_json) = serde_json::to_vec(&gbox) {
                     let raw_z = Zeroizing::new(raw_json);
-                    if let Ok(sealed) = seed::seal_for_x25519_pubkey(
-                        &wdh_pk,
-                        format!("subverse-persona-grant-v1:{}:{slot}", rec.index).as_bytes(),
+                    if let Ok(sealed) = seed::seal_for_kem_pubkey(
+                        wdh_pk,
+                        format!("subverse-persona-grant-v2:{}:{slot}", rec.index).as_bytes(),
                         &raw_z,
                     ) {
                         grants.insert(slot.clone(), sealed);
@@ -697,16 +697,17 @@ pub(crate) fn build_vault_epoch_rotation_item(
     epoch: u32,
     revoked_child_hash: &str,
     new_vault_secret: &[u8; 32],
-    cold_recovery_dh_pk: &[u8; 32],
+    cold_recovery_dh_pk: &[u8],
     vault_devices: &HashMap<String, VaultDeviceRecord>,
     store_opt: Option<&graph_store::store::GraphStore>,
     anchor_root_bytes: &[u8; 32],
     updated_at_ms: i64,
 ) -> Result<Item, String> {
-    let cold_box = if *cold_recovery_dh_pk != [0u8; 32] {
-        seed::seal_for_x25519_pubkey(
+    let cold_box = if !cold_recovery_dh_pk.is_empty() && cold_recovery_dh_pk.iter().any(|&b| b != 0)
+    {
+        seed::seal_for_kem_pubkey(
             cold_recovery_dh_pk,
-            format!("subverse-vault-epoch-cold-v1:{epoch}").as_bytes(),
+            format!("subverse-vault-epoch-cold-v2:{epoch}").as_bytes(),
             new_vault_secret,
         )?
     } else {
@@ -717,7 +718,7 @@ pub(crate) fn build_vault_epoch_rotation_item(
         if dev.child_hash_b64 == revoked_child_hash {
             continue;
         }
-        let Some(wdh_pk) = dev.working_dh_pk else {
+        let Some(ref wdh_pk) = dev.working_dh_pk else {
             continue;
         };
         let is_revoked = store_opt
@@ -730,9 +731,9 @@ pub(crate) fn build_vault_epoch_rotation_item(
         if is_revoked {
             continue;
         }
-        if let Ok(sealed) = seed::seal_for_x25519_pubkey(
-            &wdh_pk,
-            format!("subverse-vault-epoch-dev-v1:{epoch}:{slot}").as_bytes(),
+        if let Ok(sealed) = seed::seal_for_kem_pubkey(
+            wdh_pk,
+            format!("subverse-vault-epoch-dev-v2:{epoch}:{slot}").as_bytes(),
             new_vault_secret,
         ) {
             device_boxes.insert(slot.clone(), sealed);
@@ -795,9 +796,9 @@ pub(crate) fn try_open_vault_epoch_rotation(
     cold_recovery_dh_sk: Option<&[u8; 32]>,
 ) -> Option<[u8; 32]> {
     if let Some(sealed) = rot.device_boxes.get(my_base_slot) {
-        if let Ok(pt) = seed::open_with_x25519_secret(
+        if let Ok(pt) = seed::open_with_kem_secret(
             my_working_dh_sk,
-            format!("subverse-vault-epoch-dev-v1:{}:{my_base_slot}", rot.epoch).as_bytes(),
+            format!("subverse-vault-epoch-dev-v2:{}:{my_base_slot}", rot.epoch).as_bytes(),
             sealed,
         ) {
             if let Ok(arr) = pt.as_slice().try_into() {
@@ -807,9 +808,9 @@ pub(crate) fn try_open_vault_epoch_rotation(
     }
     if let Some(cold_sk) = cold_recovery_dh_sk {
         if !rot.cold_box.is_empty() {
-            if let Ok(pt) = seed::open_with_x25519_secret(
+            if let Ok(pt) = seed::open_with_kem_secret(
                 cold_sk,
-                format!("subverse-vault-epoch-cold-v1:{}", rot.epoch).as_bytes(),
+                format!("subverse-vault-epoch-cold-v2:{}", rot.epoch).as_bytes(),
                 &rot.cold_box,
             ) {
                 if let Ok(arr) = pt.as_slice().try_into() {
@@ -875,9 +876,12 @@ pub(crate) fn apply_contacts_role_items(
                 if let (Some(root_addr), Some(dev), Some(dh_pk)) = (
                     e.get("root_address").and_then(item_as_str),
                     e.get("device_name").and_then(item_as_str),
-                    e.get("dh_pubkey").and_then(extract_bytes_32),
+                    e.get("dh_pubkey").and_then(extract_var_bytes),
                 ) {
-                    let auth_pk = e.get("author_pubkey").and_then(extract_bytes_32);
+                    let auth_pk = e.get("author_pubkey").and_then(extract_var_bytes);
+                    let mut dm_out = e.get("dm_out_secret").and_then(extract_bytes_32);
+                    let mut dm_in = e.get("dm_in_secret").and_then(extract_bytes_32);
+                    let mut rv_tok = e.get("intro_rv_token").and_then(extract_bytes_32);
                     let last_seen = e
                         .get("last_seen_ms")
                         .and_then(mapper::item_as_i64)
@@ -888,11 +892,28 @@ pub(crate) fn apply_contacts_role_items(
                         }
                         _ => Vec::new(),
                     };
+                    let mut merged_dh = dh_pk;
+                    let mut merged_auth = auth_pk;
                     if let Some(prev) = contacts.get(&root_addr) {
                         for ps in &prev.known_device_slots {
                             if !slots.contains(ps) {
                                 slots.push(ps.clone());
                             }
+                        }
+                        if merged_dh.is_empty() {
+                            merged_dh = prev.dh_pubkey.clone();
+                        }
+                        if merged_auth.is_none() {
+                            merged_auth = prev.author_pubkey.clone();
+                        }
+                        if dm_out.is_none() {
+                            dm_out = prev.dm_out_secret;
+                        }
+                        if dm_in.is_none() {
+                            dm_in = prev.dm_in_secret;
+                        }
+                        if rv_tok.is_none() {
+                            rv_tok = prev.intro_rv_token;
                         }
                     }
                     let slots = sanitize_slot_list(slots);
@@ -901,8 +922,11 @@ pub(crate) fn apply_contacts_role_items(
                         PeerContactInfo {
                             root_address: root_addr,
                             device_name: dev,
-                            dh_pubkey: dh_pk,
-                            author_pubkey: auth_pk,
+                            dh_pubkey: merged_dh,
+                            author_pubkey: merged_auth,
+                            dm_out_secret: dm_out,
+                            dm_in_secret: dm_in,
+                            intro_rv_token: rv_tok,
                             known_device_slots: slots,
                             last_seen_ms: last_seen,
                         },
@@ -1206,9 +1230,9 @@ pub(crate) fn hydrate_isolated_persona_record(
     eff_label: String,
 ) -> Option<seed::PersistedPersonaRecord> {
     if let Some(sealed) = parsed.device_grants.get(my_base_slot) {
-        let ctx = format!("subverse-persona-grant-v1:{}:{my_base_slot}", parsed.index);
+        let ctx = format!("subverse-persona-grant-v2:{}:{my_base_slot}", parsed.index);
         if let Ok(pt) =
-            seed::open_with_x25519_secret(&anchor_rec.working_dh_sk, ctx.as_bytes(), sealed)
+            seed::open_with_kem_secret(&anchor_rec.working_dh_sk, ctx.as_bytes(), sealed)
         {
             if let Ok(gbox) = serde_json::from_slice::<PersonaDeviceGrantBox>(&pt) {
                 if let Ok((bundle_edn, _, _, root_id_bytes, child_hash, hop_depth)) =
@@ -1234,14 +1258,14 @@ pub(crate) fn hydrate_isolated_persona_record(
                             root_published: parsed.root_published,
                             root_address,
                             root_id_bytes,
-                            root_pk: gbox.root_pk,
+                            root_pk: gbox.root_pk.clone(),
                             deleg_bundle_edn: bundle_edn,
                             working_sk: anchor_rec.working_sk,
-                            working_pk: anchor_rec.working_pk,
+                            working_pk: anchor_rec.working_pk.clone(),
                             working_dh_sk: anchor_rec.working_dh_sk,
-                            working_dh_pk: anchor_rec.working_dh_pk,
+                            working_dh_pk: anchor_rec.working_dh_pk.clone(),
                             persona_dh_sk: gbox.persona_dh_sk,
-                            persona_dh_pk: gbox.persona_dh_pk,
+                            persona_dh_pk: gbox.persona_dh_pk.clone(),
                             persona_group_secret: gbox.persona_group_secret,
                             persona_slot_key: gbox.persona_slot_key,
                             cold_recovery_box: cold_box,
@@ -1340,12 +1364,21 @@ pub(crate) fn build_peer_contact_item(c: &PeerContactInfo) -> Item {
         (fit!("name"), c.device_name.clone().fit()),
         (fit!("root_address"), c.root_address.clone().fit()),
         (fit!("device_name"), c.device_name.clone().fit()),
-        (fit!("dh_pubkey"), c.dh_pubkey.to_vec().fit()),
+        (fit!("dh_pubkey"), c.dh_pubkey.clone().fit()),
         (fit!("device_slots"), slots_list.fit()),
         (fit!("last_seen_ms"), Item::Int(c.last_seen_ms)),
     ];
     if let Some(ref apk) = c.author_pubkey {
-        pairs.push((fit!("author_pubkey"), apk.to_vec().fit()));
+        pairs.push((fit!("author_pubkey"), apk.clone().fit()));
+    }
+    if let Some(ref out_sec) = c.dm_out_secret {
+        pairs.push((fit!("dm_out_secret"), out_sec.to_vec().fit()));
+    }
+    if let Some(ref in_sec) = c.dm_in_secret {
+        pairs.push((fit!("dm_in_secret"), in_sec.to_vec().fit()));
+    }
+    if let Some(ref rv_tok) = c.intro_rv_token {
+        pairs.push((fit!("intro_rv_token"), rv_tok.to_vec().fit()));
     }
     assoc::Association::derive_iter(pairs).fit()
 }
@@ -1536,8 +1569,11 @@ pub(crate) fn build_weave_spec_item(
     battery_id: Option<&str>,
     room_id: Option<&str>,
     peer_root: Option<&str>,
-    peer_dh_pub: Option<&[u8; 32]>,
-    peer_author_pk: Option<&[u8; 32]>,
+    peer_dh_pub: Option<&[u8]>,
+    peer_author_pk: Option<&[u8]>,
+    dm_out_secret: Option<&[u8; 32]>,
+    dm_in_secret: Option<&[u8; 32]>,
+    intro_rv_token: Option<&[u8; 32]>,
     input_caps: &[StreamReadCap],
     output_caps: &[StreamWriteCap],
     program_item: Option<&Item>,
@@ -1594,6 +1630,15 @@ pub(crate) fn build_weave_spec_item(
     if let Some(pk) = peer_author_pk {
         pairs.push((fit!("peer_author_pk"), pk.to_vec().fit()));
     }
+    if let Some(out_s) = dm_out_secret {
+        pairs.push((fit!("dm_out_secret"), out_s.to_vec().fit()));
+    }
+    if let Some(in_s) = dm_in_secret {
+        pairs.push((fit!("dm_in_secret"), in_s.to_vec().fit()));
+    }
+    if let Some(rv_t) = intro_rv_token {
+        pairs.push((fit!("intro_rv_token"), rv_t.to_vec().fit()));
+    }
     if let Some(np) = explicit_notify_policy {
         pairs.push((fit!("notify_policy"), np.to_string().fit()));
     }
@@ -1630,8 +1675,11 @@ pub(crate) fn build_weave_spec_from_instance(w: &WeaveInstance) -> Item {
         w.battery_id.as_deref(),
         w.room_id.as_deref(),
         w.peer_root.as_deref(),
-        w.peer_dh_pub.as_ref(),
-        w.peer_author_pk.as_ref(),
+        w.peer_dh_pub.as_deref(),
+        w.peer_author_pk.as_deref(),
+        w.dm_out_secret.as_ref(),
+        w.dm_in_secret.as_ref(),
+        w.intro_rv_token.as_ref(),
         &w.input_caps,
         &w.output_caps,
         w.program_item.as_ref(),
@@ -1756,13 +1804,15 @@ pub(crate) enum IntroGateOutcome {
     DropSilently,
     Ask {
         view: PendingIntroView,
-        subject_dh: [u8; 32],
+        subject_dh: Vec<u8>,
         subject_slots: Vec<String>,
+        intro_rv_token: Option<[u8; 32]>,
     },
     AutoAccept {
         view: PendingIntroView,
-        subject_dh: [u8; 32],
+        subject_dh: Vec<u8>,
         subject_slots: Vec<String>,
+        intro_rv_token: Option<[u8; 32]>,
     },
 }
 
@@ -1837,10 +1887,14 @@ pub(crate) fn evaluate_incoming_intro_invite(
         .filter(|s| !s.is_empty());
     let Some(subject_dh) = inv_entries
         .get("subject_dh_pubkey")
-        .and_then(extract_bytes_32)
+        .and_then(extract_var_bytes)
+        .filter(|b| !b.is_empty())
     else {
         return IntroGateOutcome::DropSilently;
     };
+    let intro_rv_token = inv_entries
+        .get("intro_rv_token")
+        .and_then(extract_bytes_32);
     let subject_slots: Vec<String> = match inv_entries.get("subject_device_slots") {
         Some(Item::List(l)) => l
             .iter()
@@ -1940,11 +1994,13 @@ pub(crate) fn evaluate_incoming_intro_invite(
             view,
             subject_dh,
             subject_slots,
+            intro_rv_token,
         },
         IntroPolicy::Auto => IntroGateOutcome::AutoAccept {
             view,
             subject_dh,
             subject_slots,
+            intro_rv_token,
         },
     }
 }
@@ -1952,7 +2008,20 @@ pub(crate) fn evaluate_incoming_intro_invite(
 pub(crate) enum IdentityLinkOutcome {
     NotLink,
     DropSilently,
+    IncomingIntent {
+        challenge_id: String,
+        current_address: String,
+        linked_address: String,
+        linked_kem_pk: Vec<u8>,
+    },
+    IncomingChallenge {
+        challenge_id: String,
+        challenger_address: String,
+        linked_address: String,
+        kem_ciphertext: Vec<u8>,
+    },
     Accept {
+        challenge_id: String,
         current_address: String,
         linked_address: String,
         verified_at_ms: i64,
@@ -1962,8 +2031,8 @@ pub(crate) enum IdentityLinkOutcome {
 pub(crate) fn evaluate_incoming_identity_link(
     db_path: &Path,
     self_root: &str,
-    self_dh_sk: &[u8; 32],
     contacts: &HashMap<String, PeerContactInfo>,
+    pending_incoming_tags: &HashMap<String, (String, String, [u8; 32])>,
     cap: &StreamReadCap,
     msg_item: &Item,
     sent_at_ms: i64,
@@ -1977,44 +2046,16 @@ pub(crate) fn evaluate_incoming_identity_link(
     let Some(link_entries) = extract_assoc_entries(content) else {
         return IdentityLinkOutcome::NotLink;
     };
-    let is_link = link_entries
-        .get("type")
-        .and_then(item_as_str)
-        .map(|t| t.eq_ignore_ascii_case("identitylinkproof"))
-        .unwrap_or(false);
-    if !is_link {
+    let Some(link_type) = link_entries.get("type").and_then(item_as_str) else {
+        return IdentityLinkOutcome::NotLink;
+    };
+    let ltype_low = link_type.to_ascii_lowercase();
+    if !matches!(
+        ltype_low.as_str(),
+        "identitylinkintent" | "identitylinkchallenge" | "identitylinkproof"
+    ) {
         return IdentityLinkOutcome::NotLink;
     }
-
-    let current_address = link_entries
-        .get("current_address")
-        .and_then(item_as_str)
-        .unwrap_or_default();
-    let linked_address = link_entries
-        .get("linked_address")
-        .and_then(item_as_str)
-        .unwrap_or_default();
-    let peer_address = link_entries
-        .get("peer_address")
-        .and_then(item_as_str)
-        .unwrap_or_default();
-    let Some(proof) = link_entries.get("proof").and_then(extract_bytes_32) else {
-        return IdentityLinkOutcome::DropSilently;
-    };
-    if current_address.is_empty()
-        || linked_address.is_empty()
-        || current_address == linked_address
-        || peer_address != self_root
-    {
-        return IdentityLinkOutcome::DropSilently;
-    }
-
-    let Ok(cur_bytes) = decode_digest_32(&current_address) else {
-        return IdentityLinkOutcome::DropSilently;
-    };
-    let Ok(linked_bytes) = decode_digest_32(&linked_address) else {
-        return IdentityLinkOutcome::DropSilently;
-    };
 
     let stream_owner_addr = cap.root_id.map(|r| encode_b64(&r)).or_else(|| {
         kcats_db::open_shared_store(db_path)
@@ -2022,71 +2063,211 @@ pub(crate) fn evaluate_incoming_identity_link(
             .and_then(|s| s.lock().ok().and_then(|g| g.stream_info(&cap.stream_id).ok()))
             .and_then(|info| info.root_id.map(|r| encode_b64(&r)))
     });
-    if stream_owner_addr.as_deref() != Some(current_address.as_str()) {
-        return IdentityLinkOutcome::DropSilently;
-    }
 
-    if current_address == self_root {
-        // Our own outbound link message in our own sent stream: allow displaying it cleanly without self-verification loop.
-        return IdentityLinkOutcome::NotLink;
-    }
-
-    let Some(linked_dh_pk) = contacts.get(&linked_address).map(|c| c.dh_pubkey).or_else(|| {
-        let shared = kcats_db::open_shared_store(db_path).ok()?;
-        let store = shared.lock().ok()?;
-        let ident_id = format!("subverse_{linked_address}");
-        let props_str: String = store
-            .connection()
-            .query_row(
-                "SELECT d.properties
-                 FROM current_edges e
-                 JOIN current_nodes d ON d.id = e.target_id AND d._stream_id = e._stream_id
-                 WHERE e._stream_id = ?1 AND e.source_id = ?2 AND e.relation = 'advertises_key' AND d.type = 'DiffieHellmanKey'
-                 ORDER BY d.row_id DESC LIMIT 1",
-                [linked_address.as_str(), ident_id.as_str()],
-                |r| r.get(0),
-            )
-            .ok()?;
-        let val: serde_json::Value = serde_json::from_str(&props_str).ok()?;
-        let pk_b64 = val.get("pubkey")?.as_str()?;
-        decode_digest_32(pk_b64).ok()
-    }) else {
-        return IdentityLinkOutcome::DropSilently;
-    };
-
-    if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-        if let Ok(store) = shared.lock() {
-            if store
-                .dead_identity_reason(&cur_bytes)
-                .ok()
-                .flatten()
-                .is_some()
-                || store
-                    .dead_identity_reason(&linked_bytes)
-                    .ok()
-                    .flatten()
-                    .is_some()
+    match ltype_low.as_str() {
+        "identitylinkintent" => {
+            let challenge_id = link_entries
+                .get("id")
+                .or_else(|| link_entries.get("challenge_id"))
+                .and_then(item_as_str)
+                .unwrap_or_default();
+            let current_address = link_entries
+                .get("current_address")
+                .and_then(item_as_str)
+                .unwrap_or_default();
+            let linked_address = link_entries
+                .get("linked_address")
+                .and_then(item_as_str)
+                .unwrap_or_default();
+            let peer_address = link_entries
+                .get("peer_address")
+                .and_then(item_as_str)
+                .unwrap_or_default();
+            if current_address == self_root {
+                return IdentityLinkOutcome::DropSilently;
+            }
+            if challenge_id.is_empty()
+                || current_address.is_empty()
+                || linked_address.is_empty()
+                || current_address == linked_address
+                || peer_address != self_root
+                || stream_owner_addr.as_deref() != Some(current_address.as_str())
             {
                 return IdentityLinkOutcome::DropSilently;
             }
+            let Ok(cur_bytes) = decode_digest_32(&current_address) else {
+                return IdentityLinkOutcome::DropSilently;
+            };
+            let Ok(linked_bytes) = decode_digest_32(&linked_address) else {
+                return IdentityLinkOutcome::DropSilently;
+            };
+            if let Ok(shared) = kcats_db::open_shared_store(db_path) {
+                if let Ok(store) = shared.lock() {
+                    if store
+                        .dead_identity_reason(&cur_bytes)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                        || store
+                            .dead_identity_reason(&linked_bytes)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    {
+                        return IdentityLinkOutcome::DropSilently;
+                    }
+                }
+            }
+            let Some(linked_kem_pk) = contacts
+                .get(&linked_address)
+                .map(|c| c.dh_pubkey.clone())
+                .filter(|pk| !pk.is_empty())
+                .or_else(|| {
+                    let shared = kcats_db::open_shared_store(db_path).ok()?;
+                    let store = shared.lock().ok()?;
+                    let ident_id = format!("subverse_{linked_address}");
+                    let props_str: String = store
+                        .connection()
+                        .query_row(
+                            "SELECT d.properties
+                             FROM current_edges e
+                             JOIN current_nodes d ON d.id = e.target_id AND d._stream_id = e._stream_id
+                             WHERE e._stream_id = ?1 AND e.source_id = ?2 AND e.relation = 'advertises_key' AND d.type = 'DiffieHellmanKey'
+                             ORDER BY d.row_id DESC LIMIT 1",
+                            [linked_address.as_str(), ident_id.as_str()],
+                            |r| r.get(0),
+                        )
+                        .ok()?;
+                    let val: serde_json::Value = serde_json::from_str(&props_str).ok()?;
+                    let pk_b64 = val.get("pubkey")?.as_str()?;
+                    decode_b64_or_hex(pk_b64).ok()
+                })
+            else {
+                return IdentityLinkOutcome::DropSilently;
+            };
+            IdentityLinkOutcome::IncomingIntent {
+                challenge_id,
+                current_address,
+                linked_address,
+                linked_kem_pk,
+            }
         }
-    }
-
-    if !intro::verify_dh_link_proof(
-        self_dh_sk,
-        &linked_dh_pk,
-        &current_address,
-        &linked_address,
-        self_root,
-        &proof,
-    ) {
-        return IdentityLinkOutcome::DropSilently;
-    }
-
-    IdentityLinkOutcome::Accept {
-        current_address,
-        linked_address,
-        verified_at_ms: sent_at_ms,
+        "identitylinkchallenge" => {
+            let challenge_id = link_entries
+                .get("id")
+                .or_else(|| link_entries.get("challenge_id"))
+                .and_then(item_as_str)
+                .unwrap_or_default();
+            let challenger_address = link_entries
+                .get("current_address")
+                .and_then(item_as_str)
+                .unwrap_or_default();
+            let linked_address = link_entries
+                .get("linked_address")
+                .and_then(item_as_str)
+                .unwrap_or_default();
+            let peer_address = link_entries
+                .get("peer_address")
+                .and_then(item_as_str)
+                .unwrap_or_default();
+            let Some(kem_ciphertext) = link_entries
+                .get("kem_ciphertext")
+                .and_then(mapper::resolve_bytes_field)
+            else {
+                return IdentityLinkOutcome::DropSilently;
+            };
+            if challenger_address == self_root {
+                return IdentityLinkOutcome::DropSilently;
+            }
+            if challenge_id.is_empty()
+                || challenger_address.is_empty()
+                || linked_address.is_empty()
+                || peer_address != self_root
+                || stream_owner_addr.as_deref() != Some(challenger_address.as_str())
+            {
+                return IdentityLinkOutcome::DropSilently;
+            }
+            IdentityLinkOutcome::IncomingChallenge {
+                challenge_id,
+                challenger_address,
+                linked_address,
+                kem_ciphertext,
+            }
+        }
+        "identitylinkproof" => {
+            let challenge_id = link_entries
+                .get("challenge_id")
+                .or_else(|| link_entries.get("id"))
+                .and_then(item_as_str)
+                .unwrap_or_default();
+            let current_address = link_entries
+                .get("current_address")
+                .and_then(item_as_str)
+                .unwrap_or_default();
+            let linked_address = link_entries
+                .get("linked_address")
+                .and_then(item_as_str)
+                .unwrap_or_default();
+            let peer_address = link_entries
+                .get("peer_address")
+                .and_then(item_as_str)
+                .unwrap_or_default();
+            let Some(proof) = link_entries.get("proof").and_then(extract_bytes_32) else {
+                return IdentityLinkOutcome::DropSilently;
+            };
+            if current_address == self_root {
+                return IdentityLinkOutcome::DropSilently;
+            }
+            if challenge_id.is_empty()
+                || current_address.is_empty()
+                || linked_address.is_empty()
+                || current_address == linked_address
+                || peer_address != self_root
+                || stream_owner_addr.as_deref() != Some(current_address.as_str())
+            {
+                return IdentityLinkOutcome::DropSilently;
+            }
+            let Some((exp_cur, exp_linked, exp_tag)) = pending_incoming_tags.get(&challenge_id)
+            else {
+                return IdentityLinkOutcome::DropSilently;
+            };
+            if exp_cur != &current_address
+                || exp_linked != &linked_address
+                || !intro::constant_time_eq_tag(&proof, exp_tag)
+            {
+                return IdentityLinkOutcome::DropSilently;
+            }
+            let Ok(cur_bytes) = decode_digest_32(&current_address) else {
+                return IdentityLinkOutcome::DropSilently;
+            };
+            let Ok(linked_bytes) = decode_digest_32(&linked_address) else {
+                return IdentityLinkOutcome::DropSilently;
+            };
+            if let Ok(shared) = kcats_db::open_shared_store(db_path) {
+                if let Ok(store) = shared.lock() {
+                    if store
+                        .dead_identity_reason(&cur_bytes)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                        || store
+                            .dead_identity_reason(&linked_bytes)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    {
+                        return IdentityLinkOutcome::DropSilently;
+                    }
+                }
+            }
+            IdentityLinkOutcome::Accept {
+                challenge_id,
+                current_address,
+                linked_address,
+                verified_at_ms: sent_at_ms,
+            }
+        }
+        _ => IdentityLinkOutcome::NotLink,
     }
 }
 
@@ -2507,17 +2688,20 @@ pub(crate) fn apply_snippet_to_weave_items_sync(
 
 pub(crate) struct PendingAutoIntro {
     pub(crate) view: PendingIntroView,
-    pub(crate) subject_dh: [u8; 32],
+    pub(crate) subject_dh: Vec<u8>,
     pub(crate) subject_slots: Vec<String>,
+    pub(crate) intro_rv_token: Option<[u8; 32]>,
 }
 
 pub(crate) struct HydrateIntroContext<'a> {
     pub(crate) self_root: &'a str,
+    #[allow(dead_code)]
     pub(crate) self_dh_sk: &'a [u8; 32],
     pub(crate) contacts_sids: Vec<String>,
     pub(crate) contacts: &'a HashMap<String, PeerContactInfo>,
     pub(crate) pending_intros: &'a mut BTreeMap<String, PendingIntroView>,
-    pub(crate) pending_intro_dh: &'a mut HashMap<String, [u8; 32]>,
+    pub(crate) pending_intro_dh: &'a mut HashMap<String, Vec<u8>>,
+    pub(crate) pending_intro_rv: &'a mut HashMap<String, [u8; 32]>,
     pub(crate) pending_intro_slots: &'a mut HashMap<String, Vec<String>>,
     pub(crate) intro_statuses: &'a mut HashMap<String, String>,
     pub(crate) pending_links: Vec<(String, String, i64)>,
@@ -2632,6 +2816,7 @@ pub(crate) fn hydrate_weave_inputs_sync(
                             mut view,
                             subject_dh,
                             subject_slots,
+                            intro_rv_token,
                         } => {
                             if w.summary.weave_id.contains(":as:") {
                                 view.introducer_weave_id = peer_weave_id_for_persona(
@@ -2656,6 +2841,9 @@ pub(crate) fn hydrate_weave_inputs_sync(
                                     .insert(view.invite_id.clone(), "pending".to_string());
                                 ctx.pending_intro_dh
                                     .insert(view.invite_id.clone(), subject_dh);
+                                if let Some(rv) = intro_rv_token {
+                                    ctx.pending_intro_rv.insert(view.invite_id.clone(), rv);
+                                }
                                 if !subject_slots.is_empty() {
                                     ctx.pending_intro_slots
                                         .insert(view.invite_id.clone(), subject_slots);
@@ -2667,6 +2855,7 @@ pub(crate) fn hydrate_weave_inputs_sync(
                             mut view,
                             subject_dh,
                             subject_slots,
+                            intro_rv_token,
                         } => {
                             if w.summary.weave_id.contains(":as:") {
                                 view.introducer_weave_id = peer_weave_id_for_persona(
@@ -2692,22 +2881,26 @@ pub(crate) fn hydrate_weave_inputs_sync(
                                         view,
                                         subject_dh,
                                         subject_slots,
+                                        intro_rv_token,
                                     });
                                 }
                             }
                         }
                     }
+                    let empty_tags = HashMap::new();
                     match evaluate_incoming_identity_link(
                         db_path,
                         ctx.self_root,
-                        ctx.self_dh_sk,
                         ctx.contacts,
+                        &empty_tags,
                         &cap,
                         &msg_item,
                         sent_at,
                     ) {
                         IdentityLinkOutcome::NotLink => {}
-                        IdentityLinkOutcome::DropSilently => {
+                        IdentityLinkOutcome::DropSilently
+                        | IdentityLinkOutcome::IncomingIntent { .. }
+                        | IdentityLinkOutcome::IncomingChallenge { .. } => {
                             w.seen_msg_ids.insert(msg_id);
                             continue;
                         }
@@ -2715,9 +2908,12 @@ pub(crate) fn hydrate_weave_inputs_sync(
                             current_address,
                             linked_address,
                             verified_at_ms,
+                            ..
                         } => {
+                            w.seen_msg_ids.insert(msg_id);
                             ctx.pending_links
                                 .push((current_address, linked_address, verified_at_ms));
+                            continue;
                         }
                     }
                 }

@@ -769,6 +769,7 @@ async fn p2p_stream_sharing_scoped_graph_rag_isolation_and_bot_streams() {
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
+    _router_handle.abort();
     let _ = std::fs::remove_dir_all(&asst_dir);
     let _ = std::fs::remove_dir_all(&alice_dir);
     let _ = std::fs::remove_dir_all(&bob_dir);

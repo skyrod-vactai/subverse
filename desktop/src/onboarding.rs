@@ -593,7 +593,7 @@ pub fn view_onboarding_overlay<'a>(
                     PairDeviceStage::WaitingForExistingDevice { qr_payload, .. } => {
                         col = col.push(
                             text(
-                                "Scan this QR code (or paste the `subverse:pair1:...` URI) on your signed-in Subverse device."
+                                "Scan this QR code (or paste the `subverse:pair2:...` URI) on your signed-in Subverse device."
                             )
                             .size(12)
                             .color(p.text_muted),
@@ -918,7 +918,7 @@ pub fn view_qr_intro_modal<'a>(
             let mut col = column![
                 text(
                     "Either let the other person scan this QR code with their Subverse camera, \
-                     OR paste their `subverse:intro1:...` code below. Only ONE scan is needed!"
+                     OR paste their `subverse:intro2:...` code below. Only ONE scan is needed!"
                 )
                 .size(12)
                 .color(p.text_muted),
@@ -957,7 +957,7 @@ pub fn view_qr_intro_modal<'a>(
             col = col.push(
                 row![
                     text_input(
-                        "Or paste someone else's subverse:intro1:... URI here",
+                        "Or paste someone else's subverse:intro2:... URI here",
                         &ui.scan_uri_input,
                     )
                     .size(12)
@@ -1497,12 +1497,12 @@ pub fn view_link_device_modal<'a>(
 
         _ => column![
             text(
-                "Paste the `subverse:pair1:...` pairing URI shown on the new device. Neither your cold seed nor this device's private key leaves your machine."
+                "Paste the `subverse:pair2:...` pairing URI shown on the new device. Neither your cold seed nor this device's private key leaves your machine."
             )
             .size(12)
             .color(p.text_muted),
             row![
-                text_input("subverse:pair1:...", &ui.pair_uri_input)
+                text_input("subverse:pair2:...", &ui.pair_uri_input)
                     .size(12)
                     .font(Font::MONOSPACE)
                     .on_input(OnboardingAction::PairUriChanged)

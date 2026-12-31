@@ -80,6 +80,9 @@ pub(crate) fn ensure_workspace_weave(guard: &mut SessionInner) {
         peer_root: None,
         peer_dh_pub: None,
         peer_author_pk: None,
+        dm_out_secret: None,
+        dm_in_secret: None,
+        intro_rv_token: None,
         input_caps: Vec::new(),
         output_caps: Vec::new(),
         watched_inputs: HashMap::new(),
@@ -176,7 +179,7 @@ pub(crate) fn derive_public_keyed_stream_cap(
     let (stream_id, key) = derive_stream_capability(&secret);
     Ok(StreamReadCap {
         stream_id,
-        pubkey: root_bytes,
+        pubkey: root_bytes.to_vec(),
         script_hash: Some(root_bytes),
         root_id: Some(root_bytes),
         key: Some(key),
@@ -580,6 +583,9 @@ pub(crate) fn build_paused_custom_weave_instance(
         peer_root: None,
         peer_dh_pub: None,
         peer_author_pk: None,
+        dm_out_secret: None,
+        dm_in_secret: None,
+        intro_rv_token: None,
         input_caps,
         output_caps,
         watched_inputs: HashMap::new(),
@@ -1202,6 +1208,9 @@ pub(crate) async fn launch_custom_weave_instance_async(
         peer_root: None,
         peer_dh_pub: None,
         peer_author_pk: None,
+        dm_out_secret: None,
+        dm_in_secret: None,
+        intro_rv_token: None,
         input_caps,
         output_caps,
         watched_inputs: HashMap::new(),
@@ -1245,8 +1254,8 @@ pub(crate) fn resolve_read_cap_from_spec(db_path: &Path, spec: &Item) -> Option<
     let store = shared.lock().ok()?;
     let info = store.stream_info(&sid).ok()?;
     let kr = store.get_keyring(&sid).ok().flatten().unwrap_or_default();
-    let sh = if info.auth_mode == "script" {
-        Some(info.pubkey)
+    let sh: Option<[u8; 32]> = if info.auth_mode == "script" {
+        info.pubkey.as_slice().try_into().ok()
     } else {
         None
     };
@@ -1270,7 +1279,7 @@ pub(crate) fn extract_write_cap_from_store(db_path: &Path, stream_id: &str) -> O
     if info.auth_mode == "script" {
         let lock_edn = kr.auth_script?;
         let signer_edn = kr.signer_prog?;
-        let rid = root_id.unwrap_or(info.pubkey);
+        let rid: [u8; 32] = root_id.or_else(|| info.pubkey.as_slice().try_into().ok())?;
         Some(StreamWriteCap {
             stream_id: info.stream_id,
             pubkey: info.pubkey,
@@ -1505,8 +1514,40 @@ pub(crate) fn apply_persisted_weave_item_deferred(
                 .cloned();
         }
     }
-    let peer_dh_pub = entries.get("peer_dh_pub").and_then(extract_bytes_32);
-    let peer_author_pk = entries.get("peer_author_pk").and_then(extract_bytes_32);
+    let peer_dh_pub = entries.get("peer_dh_pub").and_then(extract_var_bytes);
+    let peer_author_pk = entries.get("peer_author_pk").and_then(extract_var_bytes);
+    let mut dm_out_secret = entries.get("dm_out_secret").and_then(extract_bytes_32);
+    let mut dm_in_secret = entries.get("dm_in_secret").and_then(extract_bytes_32);
+    let mut intro_rv_token = entries.get("intro_rv_token").and_then(extract_bytes_32);
+    if let Some(ref pr) = peer_root {
+        let existing_c = guard
+            .persona_contacts
+            .get(&owner_keys.root_address)
+            .and_then(|m| m.get(pr))
+            .or_else(|| guard.contacts.get(pr));
+        if let Some(c) = existing_c {
+            if dm_out_secret.is_none() {
+                dm_out_secret = c.dm_out_secret;
+            }
+            if dm_in_secret.is_none() {
+                dm_in_secret = c.dm_in_secret;
+            }
+            if intro_rv_token.is_none() {
+                intro_rv_token = c.intro_rv_token;
+            }
+        }
+        if let Some(ex_w) = guard.weaves.get(&wid) {
+            if dm_out_secret.is_none() {
+                dm_out_secret = ex_w.dm_out_secret;
+            }
+            if dm_in_secret.is_none() {
+                dm_in_secret = ex_w.dm_in_secret;
+            }
+            if intro_rv_token.is_none() {
+                intro_rv_token = ex_w.intro_rv_token;
+            }
+        }
+    }
 
     if kind == WeaveKind::Custom {
         let is_safe_sibling_battery = battery_id
@@ -1681,14 +1722,27 @@ pub(crate) fn apply_persisted_weave_item_deferred(
     }
     let output_caps: Vec<StreamWriteCap> = match kind {
         WeaveKind::Peer => {
-            if let (Some(ref pr), Some(ref pdh)) = (&peer_root, &peer_dh_pub) {
+            if let Some(ref pr) = peer_root {
+                let out_sec = dm_out_secret.unwrap_or_else(|| {
+                    let s = seed::os_csprng_32()
+                        .map(|z| *z)
+                        .unwrap_or_else(|_| {
+                            hkdf_derive_32(
+                                &owner_keys.dh_secret,
+                                b"subverse-dm-out-fallback-v2",
+                                pr.as_bytes(),
+                            )
+                        });
+                    dm_out_secret = Some(s);
+                    s
+                });
                 for slot in &owner_keys.known_device_slots {
-                    let sread = owner_keys.derive_my_dm_read_cap_for_slot(pr, pdh, slot);
+                    let sread = owner_keys.derive_my_dm_read_cap_for_slot(pr, &out_sec, slot);
                     if !input_caps.iter().any(|c| c.stream_id == sread.stream_id) {
                         input_caps.push(sread);
                     }
                 }
-                let my_out = owner_keys.derive_my_dm_out_cap(pr, pdh);
+                let my_out = owner_keys.derive_my_dm_out_cap(pr, &out_sec);
                 let my_read = my_out.to_read_cap();
                 if !input_caps.iter().any(|c| c.stream_id == my_read.stream_id) {
                     input_caps.push(my_read);
@@ -1760,6 +1814,7 @@ pub(crate) fn apply_persisted_weave_item_deferred(
                 ref mut weaves,
                 ref mut pending_intros,
                 ref mut pending_intro_dh,
+                ref mut pending_intro_rv,
                 ref mut pending_intro_slots,
                 ref mut intro_statuses,
                 ref contacts,
@@ -1805,8 +1860,21 @@ pub(crate) fn apply_persisted_weave_item_deferred(
             if peer_root.is_some() {
                 existing.peer_root = peer_root.clone();
             }
-            existing.peer_dh_pub = peer_dh_pub;
-            existing.peer_author_pk = peer_author_pk;
+            if peer_dh_pub.is_some() {
+                existing.peer_dh_pub = peer_dh_pub;
+            }
+            if peer_author_pk.is_some() {
+                existing.peer_author_pk = peer_author_pk;
+            }
+            if dm_out_secret.is_some() {
+                existing.dm_out_secret = dm_out_secret;
+            }
+            if dm_in_secret.is_some() {
+                existing.dm_in_secret = dm_in_secret;
+            }
+            if intro_rv_token.is_some() {
+                existing.intro_rv_token = intro_rv_token;
+            }
             for cap in input_caps {
                 if !existing.input_caps.iter().any(|c| c.stream_id == cap.stream_id) {
                     existing.input_caps.push(cap);
@@ -1829,6 +1897,7 @@ pub(crate) fn apply_persisted_weave_item_deferred(
                 contacts: owner_contacts,
                 pending_intros,
                 pending_intro_dh,
+                pending_intro_rv,
                 pending_intro_slots,
                 intro_statuses,
                 pending_links: Vec::new(),
@@ -1885,6 +1954,9 @@ pub(crate) fn apply_persisted_weave_item_deferred(
         peer_root,
         peer_dh_pub,
         peer_author_pk,
+        dm_out_secret,
+        dm_in_secret,
+        intro_rv_token,
         input_caps,
         output_caps,
         watched_inputs: HashMap::new(),
@@ -1925,6 +1997,7 @@ pub(crate) fn apply_persisted_weave_item_deferred(
             contacts: owner_contacts,
             pending_intros: &mut guard.pending_intros,
             pending_intro_dh: &mut guard.pending_intro_dh,
+            pending_intro_rv: &mut guard.pending_intro_rv,
             pending_intro_slots: &mut guard.pending_intro_slots,
             intro_statuses: &mut guard.intro_statuses,
             pending_links: Vec::new(),
@@ -2410,6 +2483,7 @@ pub(crate) fn resume_weave_locked(
                     ref persona_contacts,
                     ref mut pending_intros,
                     ref mut pending_intro_dh,
+                    ref mut pending_intro_rv,
                     ref mut pending_intro_slots,
                     ref mut intro_statuses,
                     ..
@@ -2426,6 +2500,7 @@ pub(crate) fn resume_weave_locked(
                         contacts: owner_contacts,
                         pending_intros,
                         pending_intro_dh,
+                        pending_intro_rv,
                         pending_intro_slots,
                         intro_statuses,
                         pending_links: Vec::new(),
@@ -2558,8 +2633,8 @@ pub(crate) fn ensure_peer_weave_locked(
     guard: &mut SessionInner,
     remote_root_addr: &str,
     remote_name: &str,
-    remote_dh_pk: &[u8; 32],
-    remote_author_pk: Option<&[u8; 32]>,
+    remote_dh_pk: &[u8],
+    remote_author_pk: Option<&[u8]>,
     explicit_provenance: Option<&str>,
     pending_writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
 ) -> (String, bool, Vec<(String, StreamReadCap, u64)>) {
@@ -2568,29 +2643,88 @@ pub(crate) fn ensure_peer_weave_locked(
     let provenance = explicit_provenance
         .map(str::to_string)
         .unwrap_or_else(|| "E2EE P2P Peer".to_string());
-    let my_out_cap = keys.derive_my_dm_out_cap(remote_root_addr, remote_dh_pk);
+
+    let (contact_out_opt, contact_in_opt, contact_rv_opt, remote_slots) = {
+        let c_opt = guard
+            .persona_contacts
+            .get(&keys.root_address)
+            .and_then(|m| m.get(remote_root_addr))
+            .or_else(|| guard.contacts.get(remote_root_addr));
+        let w_opt = guard.weaves.get(&weave_id);
+        let out_s = c_opt
+            .and_then(|c| c.dm_out_secret)
+            .or_else(|| w_opt.and_then(|w| w.dm_out_secret));
+        let in_s = c_opt
+            .and_then(|c| c.dm_in_secret)
+            .or_else(|| w_opt.and_then(|w| w.dm_in_secret));
+        let rv_t = c_opt
+            .and_then(|c| c.intro_rv_token)
+            .or_else(|| w_opt.and_then(|w| w.intro_rv_token));
+        let slots = c_opt
+            .map(|c| c.known_device_slots.clone())
+            .unwrap_or_default();
+        (out_s, in_s, rv_t, slots)
+    };
+    let my_dm_out_sec = contact_out_opt.unwrap_or_else(|| {
+        let generated = seed::os_csprng_32()
+            .map(|z| *z)
+            .unwrap_or_else(|_| {
+                hkdf_derive_32(
+                    &keys.dh_secret,
+                    b"subverse-dm-out-fallback-v2",
+                    remote_root_addr.as_bytes(),
+                )
+            });
+        let mut updated_contact = None;
+        if let Some(c) = guard
+            .persona_contacts
+            .entry(keys.root_address.clone())
+            .or_default()
+            .get_mut(remote_root_addr)
+        {
+            c.dm_out_secret = Some(generated);
+            updated_contact = Some(c.clone());
+        }
+        if keys.root_address == guard.active_root_address {
+            if let Some(c) = guard.contacts.get_mut(remote_root_addr) {
+                c.dm_out_secret = Some(generated);
+                if updated_contact.is_none() {
+                    updated_contact = Some(c.clone());
+                }
+            }
+        }
+        if let Some(c) = updated_contact {
+            if keys.provisioned {
+                queue_role_write(
+                    keys,
+                    guard,
+                    "contacts",
+                    build_peer_contact_item(&c),
+                    pending_writes,
+                );
+            }
+        }
+        generated
+    });
+
+    let my_out_cap = keys.derive_my_dm_out_cap(remote_root_addr, &my_dm_out_sec);
     let my_own_reads: Vec<StreamReadCap> = keys
         .known_device_slots
         .iter()
-        .map(|slot| keys.derive_my_dm_read_cap_for_slot(remote_root_addr, remote_dh_pk, slot))
+        .map(|slot| keys.derive_my_dm_read_cap_for_slot(remote_root_addr, &my_dm_out_sec, slot))
         .collect();
     let mut peer_in_caps: Vec<StreamReadCap> = Vec::new();
-    let remote_slots = guard
-        .persona_contacts
-        .get(&keys.root_address)
-        .and_then(|m| m.get(remote_root_addr))
-        .or_else(|| guard.contacts.get(remote_root_addr))
-        .map(|c| c.known_device_slots.clone())
-        .unwrap_or_default();
-    for slot in &remote_slots {
-        let cap = keys.derive_peer_in_cap_for_slot(
-            remote_root_addr,
-            remote_dh_pk,
-            remote_author_pk,
-            Some(slot),
-        );
-        if !peer_in_caps.iter().any(|x| x.stream_id == cap.stream_id) {
-            peer_in_caps.push(cap);
+    if let Some(ref in_sec) = contact_in_opt {
+        for slot in &remote_slots {
+            let cap = keys.derive_peer_in_cap_for_slot(
+                remote_root_addr,
+                in_sec,
+                remote_author_pk,
+                Some(slot),
+            );
+            if !peer_in_caps.iter().any(|x| x.stream_id == cap.stream_id) {
+                peer_in_caps.push(cap);
+            }
         }
     }
     let owner_role_caps = guard
@@ -2629,11 +2763,23 @@ pub(crate) fn ensure_peer_weave_locked(
                 existing.summary.peer_root_address = Some(remote_root_addr.to_string());
                 ch = true;
             }
-            if existing.peer_dh_pub.as_ref() != Some(remote_dh_pk)
-                || existing.peer_author_pk.as_ref() != remote_author_pk
+            if existing.peer_dh_pub.as_deref() != Some(remote_dh_pk)
+                || existing.peer_author_pk.as_deref() != remote_author_pk
             {
-                existing.peer_dh_pub = Some(*remote_dh_pk);
-                existing.peer_author_pk = remote_author_pk.copied();
+                existing.peer_dh_pub = Some(remote_dh_pk.to_vec());
+                existing.peer_author_pk = remote_author_pk.map(|b| b.to_vec());
+                ch = true;
+            }
+            if existing.dm_out_secret != Some(my_dm_out_sec) {
+                existing.dm_out_secret = Some(my_dm_out_sec);
+                ch = true;
+            }
+            if contact_in_opt.is_some() && existing.dm_in_secret != contact_in_opt {
+                existing.dm_in_secret = contact_in_opt;
+                ch = true;
+            }
+            if contact_rv_opt.is_some() && existing.intro_rv_token != contact_rv_opt {
+                existing.intro_rv_token = contact_rv_opt;
                 ch = true;
             }
             let my_read = my_out_cap.to_read_cap();
@@ -2695,6 +2841,7 @@ pub(crate) fn ensure_peer_weave_locked(
                 ref persona_contacts,
                 ref mut pending_intros,
                 ref mut pending_intro_dh,
+                ref mut pending_intro_rv,
                 ref mut pending_intro_slots,
                 ref mut intro_statuses,
                 ..
@@ -2714,6 +2861,7 @@ pub(crate) fn ensure_peer_weave_locked(
                     contacts: owner_contacts,
                     pending_intros,
                     pending_intro_dh,
+                    pending_intro_rv,
                     pending_intro_slots,
                     intro_statuses,
                     pending_links: Vec::new(),
@@ -2797,8 +2945,11 @@ pub(crate) fn ensure_peer_weave_locked(
         last_notify_error: None,
         room_id: None,
         peer_root: Some(remote_root_addr.to_string()),
-        peer_dh_pub: Some(*remote_dh_pk),
-        peer_author_pk: remote_author_pk.copied(),
+        peer_dh_pub: Some(remote_dh_pk.to_vec()),
+        peer_author_pk: remote_author_pk.map(|b| b.to_vec()),
+        dm_out_secret: Some(my_dm_out_sec),
+        dm_in_secret: contact_in_opt,
+        intro_rv_token: contact_rv_opt,
         input_caps,
         output_caps: vec![my_out_cap],
         watched_inputs: HashMap::new(),
@@ -2836,6 +2987,7 @@ pub(crate) fn ensure_peer_weave_locked(
             ref persona_contacts,
             ref mut pending_intros,
             ref mut pending_intro_dh,
+            ref mut pending_intro_rv,
             ref mut pending_intro_slots,
             ref mut intro_statuses,
             ..
@@ -2848,6 +3000,7 @@ pub(crate) fn ensure_peer_weave_locked(
             contacts: owner_contacts,
             pending_intros,
             pending_intro_dh,
+            pending_intro_rv,
             pending_intro_slots,
             intro_statuses,
             pending_links: Vec::new(),
@@ -3024,6 +3177,9 @@ pub(crate) fn ensure_group_weave_locked(
         peer_root: None,
         peer_dh_pub: None,
         peer_author_pk: None,
+        dm_out_secret: None,
+        dm_in_secret: None,
+        intro_rv_token: None,
         input_caps,
         output_caps: vec![my_room_cap],
         watched_inputs: HashMap::new(),

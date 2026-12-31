@@ -1,7 +1,10 @@
 //! Multi-source fail-closed entropy mixer, BIP-39 12-word mnemonic engine,
 //! and Drawer-Split key hierarchy (`master_seed` & `root_sk` wiped post-delegation).
 
-use graph_store::{aead_open, aead_seal, dh_keypair_from_seed, dh_shared_secret, hkdf_derive_32};
+use graph_store::{
+    decode_b64_or_hex, encode_b64, hkdf_derive_32,
+    open_with_kem_seed as gs_open_with_kem_seed, seal_for_kem_pubkey as gs_seal_for_kem_pubkey,
+};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha512};
@@ -225,9 +228,11 @@ pub fn entropy_to_mnemonic_12(entropy: &[u8; 16]) -> Zeroizing<Vec<String>> {
     Zeroizing::new(phrase)
 }
 
-/// Validates and decodes a 12-word BIP-39 English mnemonic back into 16 bytes of entropy,
-/// verifying every word and the 4-bit SHA-256 checksum.
-pub fn validate_and_decode_mnemonic_12(phrase: &str) -> Result<(Zeroizing<Vec<String>>, Zeroizing<[u8; 16]>), String> {
+/// Validates and decodes either a 12-word (128-bit) or 24-word (256-bit) BIP-39 English mnemonic,
+/// verifying every word and the 4-bit or 8-bit SHA-256 checksum.
+pub fn validate_and_decode_mnemonic(
+    phrase: &str,
+) -> Result<(Zeroizing<Vec<String>>, Zeroizing<Vec<u8>>), String> {
     let words_table = wordlist();
     let tokens: Vec<String> = phrase
         .split_whitespace()
@@ -235,14 +240,17 @@ pub fn validate_and_decode_mnemonic_12(phrase: &str) -> Result<(Zeroizing<Vec<St
         .filter(|w| !w.is_empty())
         .collect();
 
-    if tokens.len() != 12 {
-        return Err(format!(
-            "Expected 12 recovery words, got {}",
-            tokens.len()
-        ));
-    }
+    let (ent_bits, cs_bits) = match tokens.len() {
+        12 => (128usize, 4usize),
+        24 => (256usize, 8usize),
+        other => {
+            return Err(format!(
+                "Expected 12 or 24 recovery words, got {other}"
+            ));
+        }
+    };
 
-    let mut bits = Zeroizing::new([false; 132]);
+    let mut bits = Zeroizing::new(vec![false; ent_bits + cs_bits]);
     for (pos, word) in tokens.iter().enumerate() {
         let Ok(idx) = words_table.binary_search(&word.as_str()) else {
             return Err(format!(
@@ -256,17 +264,17 @@ pub fn validate_and_decode_mnemonic_12(phrase: &str) -> Result<(Zeroizing<Vec<St
         }
     }
 
-    let mut entropy = Zeroizing::new([0u8; 16]);
-    for i in 0..128 {
+    let mut entropy = Zeroizing::new(vec![0u8; ent_bits / 8]);
+    for i in 0..ent_bits {
         if bits[i] {
             entropy[i / 8] |= 1 << (7 - (i % 8));
         }
     }
 
-    let expected_cs = Sha256::digest(&*entropy)[0] >> 4;
+    let expected_cs = Sha256::digest(&*entropy)[0] >> (8 - cs_bits);
     let mut actual_cs: u8 = 0;
-    for i in 0..4 {
-        actual_cs = (actual_cs << 1) | u8::from(bits[128 + i]);
+    for i in 0..cs_bits {
+        actual_cs = (actual_cs << 1) | u8::from(bits[ent_bits + i]);
     }
 
     if actual_cs != expected_cs {
@@ -276,6 +284,21 @@ pub fn validate_and_decode_mnemonic_12(phrase: &str) -> Result<(Zeroizing<Vec<St
     }
 
     Ok((Zeroizing::new(tokens), entropy))
+}
+
+/// Validates and decodes a 12-word BIP-39 English mnemonic back into 16 bytes of entropy,
+/// verifying every word and the 4-bit SHA-256 checksum.
+pub fn validate_and_decode_mnemonic_12(
+    phrase: &str,
+) -> Result<(Zeroizing<Vec<String>>, Zeroizing<[u8; 16]>), String> {
+    let tokens_count = phrase.split_whitespace().filter(|w| !w.is_empty()).count();
+    if tokens_count != 12 {
+        return Err(format!("Expected 12 recovery words, got {tokens_count}"));
+    }
+    let (tokens, ent_vec) = validate_and_decode_mnemonic(phrase)?;
+    let mut ent = Zeroizing::new([0u8; 16]);
+    ent.copy_from_slice(&ent_vec[..16]);
+    Ok((tokens, ent))
 }
 
 /// Prefix autocomplete against the 2048-word BIP-39 English wordlist.
@@ -347,7 +370,7 @@ pub struct EphemeralMasterSecrets {
 pub fn derive_master_hierarchy(master_seed: &[u8; 32]) -> EphemeralMasterSecrets {
     let root_sk_seed = Zeroizing::new(hkdf_derive_32(
         master_seed,
-        b"subverse-root-ed25519-v1",
+        b"subverse-root-slh-dsa-192s-v2",
         b"persona/0",
     ));
     let vault_master_secret = Zeroizing::new(hkdf_derive_32(
@@ -362,13 +385,13 @@ pub fn derive_master_hierarchy(master_seed: &[u8; 32]) -> EphemeralMasterSecrets
     ));
     let cold_recovery_dh_seed = Zeroizing::new(hkdf_derive_32(
         master_seed,
-        b"subverse-cold-recovery-x25519-v1",
+        b"subverse-cold-recovery-kem-v2",
         b"root",
     ));
     let persona0_dh_seed = Zeroizing::new(hkdf_derive_32(
         master_seed,
-        b"subverse-persona0-dh-v2",
-        b"dh",
+        b"subverse-persona0-kem-v2",
+        b"kem",
     ));
     let persona0_group_secret = Zeroizing::new(hkdf_derive_32(
         master_seed,
@@ -391,7 +414,7 @@ pub fn derive_master_hierarchy(master_seed: &[u8; 32]) -> EphemeralMasterSecrets
     }
 }
 
-/// Derives the cold root Ed25519 signing seed for persona `index` from `master_seed`
+/// Derives the cold root SLH-DSA-SHA2-192s signing seed for persona `index` from `master_seed`
 /// (`index == 0` matches [`derive_master_hierarchy`]).
 pub fn derive_cold_persona_root_seed(
     master_seed: &[u8; 32],
@@ -400,7 +423,7 @@ pub fn derive_cold_persona_root_seed(
     let info = format!("persona/{index}");
     Zeroizing::new(hkdf_derive_32(
         master_seed,
-        b"subverse-root-ed25519-v1",
+        b"subverse-root-slh-dsa-192s-v2",
         info.as_bytes(),
     ))
 }
@@ -417,7 +440,7 @@ pub fn derive_cold_persona_aux_secrets(
     let info = format!("persona/{index}");
     let dh_seed = Zeroizing::new(hkdf_derive_32(
         master_seed,
-        b"subverse-cold-persona-dh-v2",
+        b"subverse-cold-persona-kem-v2",
         info.as_bytes(),
     ));
     let group_secret = Zeroizing::new(hkdf_derive_32(
@@ -487,45 +510,55 @@ pub fn derive_persona_device_slot_with_key(
     hex::encode(&digest[..8])
 }
 
-/// Anonymous-sender X25519 ECIES sealed box returning `[ephem_pk (32B) || ciphertext]`.
-pub fn seal_for_x25519_pubkey(
-    recipient_dh_pk: &[u8; 32],
+/// Anonymous-sender Hybrid `ML-KEM-1024 + P-384` + ChaCha20-Poly1305 sealed box.
+pub fn seal_for_kem_pubkey(
+    recipient_kem_pk: &[u8],
     context: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, String> {
-    if *recipient_dh_pk == [0u8; 32] {
-        return Err("cannot seal ECIES box to empty X25519 pubkey".to_string());
+    if recipient_kem_pk.is_empty() || recipient_kem_pk.iter().all(|&b| b == 0) {
+        return Err("cannot seal KEM box to empty pubkey".to_string());
     }
-    let ephem_seed = os_csprng_32()?;
-    let (raw_esk, ephem_pk) = dh_keypair_from_seed(&*ephem_seed);
-    let ephem_sk = Zeroizing::new(raw_esk);
-    let shared = Zeroizing::new(dh_shared_secret(&*ephem_sk, recipient_dh_pk));
-    let aead_key = Zeroizing::new(hkdf_derive_32(&*shared, b"subverse-ecies-box-v1", context));
-    let ct = aead_seal(&*aead_key, context, &ephem_pk, plaintext)
-        .map_err(|e| format!("ecies seal failed: {e}"))?;
-    let mut out = Vec::with_capacity(32 + ct.len());
-    out.extend_from_slice(&ephem_pk);
-    out.extend_from_slice(&ct);
-    Ok(out)
+    gs_seal_for_kem_pubkey(recipient_kem_pk, context, plaintext).map_err(|e| e.to_string())
 }
 
-/// Opens an anonymous-sender X25519 ECIES sealed box produced by [`seal_for_x25519_pubkey`].
-pub fn open_with_x25519_secret(
-    recipient_dh_sk: &[u8; 32],
+/// Opens a Hybrid `ML-KEM-1024 + P-384` sealed box produced by [`seal_for_kem_pubkey`].
+pub fn open_with_kem_secret(
+    recipient_kem_sk: &[u8; 32],
     context: &[u8],
     sealed: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, String> {
-    if sealed.len() < 32 + 16 {
-        return Err("ecies box truncated".to_string());
-    }
-    let (ephem_slice, ct) = sealed.split_at(32);
-    let mut ephem_pk = [0u8; 32];
-    ephem_pk.copy_from_slice(ephem_slice);
-    let shared = Zeroizing::new(dh_shared_secret(recipient_dh_sk, &ephem_pk));
-    let aead_key = Zeroizing::new(hkdf_derive_32(&*shared, b"subverse-ecies-box-v1", context));
-    aead_open(&*aead_key, context, &ephem_pk, ct)
+    gs_open_with_kem_seed(recipient_kem_sk, context, sealed)
         .map(Zeroizing::new)
-        .map_err(|e| format!("ecies open failed: {e}"))
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) mod serde_b64_bytes {
+    use super::*;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &Vec<u8>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&encode_b64(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum StrOrBytes {
+            Str(String),
+            Arr(Vec<u8>),
+        }
+        match StrOrBytes::deserialize(d)? {
+            StrOrBytes::Str(st) => {
+                if st.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    decode_b64_or_hex(&st).map_err(serde::de::Error::custom)
+                }
+            }
+            StrOrBytes::Arr(v) => Ok(v),
+        }
+    }
 }
 
 fn default_hop_depth() -> u32 {
@@ -545,19 +578,23 @@ pub struct PersistedPersonaRecord {
     pub root_published: bool,
     pub root_address: String,
     pub root_id_bytes: [u8; 32],
-    pub root_pk: [u8; 32],
+    #[serde(with = "serde_b64_bytes")]
+    pub root_pk: Vec<u8>,
     pub deleg_bundle_edn: String,
     pub working_sk: [u8; 32],
-    pub working_pk: [u8; 32],
+    #[serde(with = "serde_b64_bytes")]
+    pub working_pk: Vec<u8>,
     pub working_dh_sk: [u8; 32],
-    pub working_dh_pk: [u8; 32],
+    #[serde(with = "serde_b64_bytes")]
+    pub working_dh_pk: Vec<u8>,
     pub persona_dh_sk: [u8; 32],
-    pub persona_dh_pk: [u8; 32],
+    #[serde(with = "serde_b64_bytes")]
+    pub persona_dh_pk: Vec<u8>,
     #[serde(default)]
     pub persona_group_secret: [u8; 32],
     #[serde(default)]
     pub persona_slot_key: [u8; 32],
-    #[serde(default)]
+    #[serde(default, with = "serde_b64_bytes")]
     pub cold_recovery_box: Vec<u8>,
     #[serde(default = "default_hop_depth")]
     pub hop_depth: u32,
@@ -571,15 +608,18 @@ pub struct PersistedPersonaRecord {
 pub struct PersistedDrawerStateV1 {
     pub root_address: String,
     pub root_id_bytes: [u8; 32],
-    pub root_pk: [u8; 32],
+    #[serde(with = "serde_b64_bytes")]
+    pub root_pk: Vec<u8>,
     pub deleg_bundle_edn: String,
     pub working_sk: [u8; 32],
-    pub working_pk: [u8; 32],
+    #[serde(with = "serde_b64_bytes")]
+    pub working_pk: Vec<u8>,
     pub working_dh_sk: [u8; 32],
-    pub working_dh_pk: [u8; 32],
+    #[serde(with = "serde_b64_bytes")]
+    pub working_dh_pk: Vec<u8>,
     pub vault_master_secret: [u8; 32],
-    #[serde(default)]
-    pub cold_recovery_dh_pk: [u8; 32],
+    #[serde(default, with = "serde_b64_bytes")]
+    pub cold_recovery_dh_pk: Vec<u8>,
     #[serde(default)]
     pub slot_token_key: [u8; 32],
     #[serde(default)]
@@ -596,8 +636,8 @@ pub struct PersistedDrawerStateV1 {
     pub hop_depth: u32,
     #[serde(default)]
     pub persona_dh_sk: [u8; 32],
-    #[serde(default)]
-    pub persona_dh_pk: [u8; 32],
+    #[serde(default, with = "serde_b64_bytes")]
+    pub persona_dh_pk: Vec<u8>,
     #[serde(default)]
     pub known_device_slots: Vec<String>,
     #[serde(default)]
@@ -647,14 +687,14 @@ impl PersistedDrawerStateV1 {
         {
             self.root_address = anchor.root_address.clone();
             self.root_id_bytes = anchor.root_id_bytes;
-            self.root_pk = anchor.root_pk;
+            self.root_pk = anchor.root_pk.clone();
             self.deleg_bundle_edn = anchor.deleg_bundle_edn.clone();
             self.working_sk = anchor.working_sk;
-            self.working_pk = anchor.working_pk;
+            self.working_pk = anchor.working_pk.clone();
             self.working_dh_sk = anchor.working_dh_sk;
-            self.working_dh_pk = anchor.working_dh_pk;
+            self.working_dh_pk = anchor.working_dh_pk.clone();
             self.persona_dh_sk = anchor.persona_dh_sk;
-            self.persona_dh_pk = anchor.persona_dh_pk;
+            self.persona_dh_pk = anchor.persona_dh_pk.clone();
             self.hop_depth = anchor.hop_depth;
             self.child_hash = anchor.child_hash;
         }
@@ -707,9 +747,16 @@ mod tests {
             "2e8905819b8723fe2c1d161860e5ee1830318dbf49a83bd451cfb8440c28bd6fa457fe1296106559a3c80937a1c1069be3a3a5bd381ee6260e8d9739fce1f607"
         );
 
+        // Also verify 24-word BIP-39 Trezor vector (all-zero 256-bit entropy)
+        let phrase_24 = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        let (parsed24, dec24) = validate_and_decode_mnemonic(phrase_24).unwrap();
+        assert_eq!(parsed24.len(), 24);
+        assert_eq!(*dec24, vec![0u8; 32]);
+
         // Checksum tamper detection: swapping last word "about" -> "abandon" must fail!
         let bad = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon";
         assert!(validate_and_decode_mnemonic_12(bad).is_err());
+        assert!(validate_and_decode_mnemonic(bad).is_err());
     }
 
     #[test]
@@ -750,25 +797,26 @@ mod tests {
     }
 
     #[test]
-    fn ecies_box_and_slot_path_derivation_behave_securely() {
-        let (sk_a, pk_a) = dh_keypair_from_seed(&[0x11u8; 32]);
-        let (sk_b, _pk_b) = dh_keypair_from_seed(&[0x22u8; 32]);
-        let ctx = b"subverse-test-ecies-v1";
+    fn kem_sealed_box_and_slot_path_derivation_behave_securely() {
+        use graph_store::kem_keypair_from_seed;
+        let (sk_a, pk_a) = kem_keypair_from_seed(&[0x11u8; 32]);
+        let (sk_b, _pk_b) = kem_keypair_from_seed(&[0x22u8; 32]);
+        let ctx = b"subverse-test-kem-v2";
         let pt = b"secret-persona-seed-bytes";
 
-        let sealed = seal_for_x25519_pubkey(&pk_a, ctx, pt).expect("seal");
-        let opened = open_with_x25519_secret(&sk_a, ctx, &sealed).expect("open");
+        let sealed = seal_for_kem_pubkey(&pk_a, ctx, pt).expect("seal");
+        let opened = open_with_kem_secret(&sk_a, ctx, &sealed).expect("open");
         assert_eq!(&opened[..], pt);
 
-        assert!(open_with_x25519_secret(&sk_b, ctx, &sealed).is_err());
-        assert!(open_with_x25519_secret(&sk_a, b"wrong-ctx", &sealed).is_err());
+        assert!(open_with_kem_secret(&sk_b, ctx, &sealed).is_err());
+        assert!(open_with_kem_secret(&sk_a, b"wrong-ctx", &sealed).is_err());
 
         let mut tampered = sealed.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;
-        assert!(open_with_x25519_secret(&sk_a, ctx, &tampered).is_err());
+        assert!(open_with_kem_secret(&sk_a, ctx, &tampered).is_err());
 
-        assert!(seal_for_x25519_pubkey(&[0u8; 32], ctx, pt).is_err());
+        assert!(seal_for_kem_pubkey(&[], ctx, pt).is_err());
 
         let token_key = [0x33u8; 32];
         let s0 = derive_slot_hex_for_path(&token_key, &[0]);

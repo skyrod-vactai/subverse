@@ -303,8 +303,12 @@ fn e2e_wikipedia_p2p_selective_sync_redirects_citations_and_redlinks() {
             )
             .unwrap();
         assert_eq!(meta_shards, 8, "expected WikiDatasetMeta title_shards = 8");
-        conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
-            .unwrap()
+        conn.query_row(
+            "SELECT COUNT(*) FROM nodes WHERE type NOT IN ('ProfileSlotBeacon', 'VaultDevice')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
     };
 
     // Verify cleanup removed all subverse_wiki_work_* dirs under fixture dir
@@ -329,7 +333,11 @@ fn e2e_wikipedia_p2p_selective_sync_redirects_citations_and_redlinks() {
         let pub_store = pub_shared.lock().unwrap();
         let nodes_after: i64 = pub_store
             .connection()
-            .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE type NOT IN ('ProfileSlotBeacon', 'VaultDevice')",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(
             nodes_after, nodes_before,

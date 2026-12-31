@@ -16,14 +16,14 @@ pub(crate) struct PairGrantPersonaMeta {
     pub(crate) avatar_glyph: String,
     pub(crate) root_address: String,
     pub(crate) root_published: bool,
-    #[serde(default)]
-    pub(crate) root_pk: [u8; 32],
+    #[serde(default, with = "crate::seed::serde_b64_bytes")]
+    pub(crate) root_pk: Vec<u8>,
     #[serde(default)]
     pub(crate) grant_edn: String,
     #[serde(default)]
     pub(crate) persona_dh_sk: [u8; 32],
-    #[serde(default)]
-    pub(crate) persona_dh_pk: [u8; 32],
+    #[serde(default, with = "crate::seed::serde_b64_bytes")]
+    pub(crate) persona_dh_pk: Vec<u8>,
     #[serde(default)]
     pub(crate) persona_group_secret: [u8; 32],
     #[serde(default)]
@@ -35,10 +35,11 @@ pub(crate) struct PairGrantPersonaMeta {
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub(crate) struct PairGrantPayload {
     pub(crate) grant_edn: String,
-    pub(crate) root_pk: [u8; 32],
+    #[serde(with = "crate::seed::serde_b64_bytes")]
+    pub(crate) root_pk: Vec<u8>,
     pub(crate) vault_master_secret: [u8; 32],
-    #[serde(default)]
-    pub(crate) cold_recovery_dh_pk: [u8; 32],
+    #[serde(default, with = "crate::seed::serde_b64_bytes")]
+    pub(crate) cold_recovery_dh_pk: Vec<u8>,
     #[serde(default)]
     pub(crate) slot_token_key: [u8; 32],
     #[serde(default)]
@@ -54,7 +55,8 @@ pub(crate) struct PairGrantPayload {
     #[serde(default)]
     pub(crate) persona0_slot_key: [u8; 32],
     pub(crate) persona_dh_sk: [u8; 32],
-    pub(crate) persona_dh_pk: [u8; 32],
+    #[serde(with = "crate::seed::serde_b64_bytes")]
+    pub(crate) persona_dh_pk: Vec<u8>,
     pub(crate) known_device_slots: Vec<String>,
     pub(crate) saved_relays: Vec<String>,
     pub(crate) display_name: String,
@@ -136,6 +138,36 @@ pub(crate) fn spawn_pair_new_device_watcher(
     let session_check = session_id.clone();
 
     let join = TOKIO_RT.spawn(async move {
+        // Publish full PQ working & ephemeral KEM pubkeys on `pair-new-to-auth` so the compact
+        // 97-byte QR only needs 32-byte SHA-256 commitments!
+        if let Some((new_wpk, new_ephem_pk, new_wdh_pk)) = weak_node.upgrade().and_then(|nl| {
+            let g = nl.inner.lock().unwrap();
+            if g.pair_session.session_id == session_id {
+                let esk = g.pair_session.ephemeral_dh_sk?;
+                let (_, epk) = kem_keypair_from_seed(&esk);
+                Some((
+                    g.pair_session.new_working_pk.clone()?,
+                    epk,
+                    g.pair_session.new_working_dh_pk.clone().unwrap_or_default(),
+                ))
+            } else {
+                None
+            }
+        }) {
+            let rv_hello = intro::derive_qr_rendezvous_channel(&secret_k, b"pair-new-to-auth");
+            let hello_wcap =
+                derive_write_cap_from_parts(rv_hello.stream_secret, rv_hello.signing_sk, None);
+            let _ = register_write_cap_in_store(&db_path, &hello_wcap);
+            let hello_item = assoc::Association::derive_iter([
+                (fit!("type"), fit!("PairHello")),
+                (fit!("new_working_pk"), new_wpk.fit()),
+                (fit!("new_ephem_kem_pk"), new_ephem_pk.fit()),
+                (fit!("new_working_dh_pk"), new_wdh_pk.fit()),
+            ])
+            .fit();
+            let _ = put_items_to_write_stream_async(&peer_assoc, &hello_wcap, &[hello_item]).await;
+        }
+
         let rv_auth = intro::derive_qr_rendezvous_channel(&secret_k, b"pair-auth-to-new");
         let auth_cap = StreamReadCap {
             stream_id: rv_auth.stream_id.clone(),
@@ -158,7 +190,7 @@ pub(crate) fn spawn_pair_new_device_watcher(
             return;
         };
 
-        let mut peer_ephem_dh: Option<[u8; 32]> = None;
+        let mut pair_shared_key: Option<[u8; 32]> = None;
         let mut expected_root_address: Option<String> = None;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(intro::QR_TTL_MS as u64);
 
@@ -171,8 +203,9 @@ pub(crate) fn spawn_pair_new_device_watcher(
             let msg_type = entries.get("type").and_then(item_as_str).unwrap_or_default();
             match msg_type.as_str() {
                 "PairOffer" => {
-                    let Some(auth_ephem_dh) =
-                        entries.get("authorizer_ephem_dh").and_then(extract_bytes_32)
+                    let Some(kem_ct) = entries
+                        .get("kem_ciphertext")
+                        .and_then(mapper::resolve_bytes_field)
                     else {
                         continue;
                     };
@@ -187,7 +220,7 @@ pub(crate) fn spawn_pair_new_device_watcher(
                         if g.pair_session.session_id == session_id {
                             Some((
                                 g.pair_session.ephemeral_dh_sk?,
-                                g.pair_session.new_working_pk?,
+                                g.pair_session.new_working_pk.clone()?,
                             ))
                         } else {
                             None
@@ -195,13 +228,17 @@ pub(crate) fn spawn_pair_new_device_watcher(
                     }) else {
                         return;
                     };
-                    let Ok(pt) = intro::open_qr_envelope(
-                        &ephem_sk,
-                        &auth_ephem_dh,
-                        &secret_k,
-                        b"pair-offer-v1",
-                        &ct,
-                    ) else {
+                    let Ok(mut kem_ss) =
+                        kem_decapsulate(&ephem_sk, &kem_ct, b"subverse-pair2-kem")
+                    else {
+                        continue;
+                    };
+                    let shared_k =
+                        intro::derive_qr_kem_psk_key(&kem_ss, &secret_k, b"pair-master-v2");
+                    kem_ss.zeroize();
+                    let Ok(pt) =
+                        intro::open_qr_keyed_envelope(&shared_k, b"pair-offer-v2", &ct)
+                    else {
                         continue;
                     };
                     let Ok(offer) = serde_json::from_slice::<PairOfferPayload>(&pt) else {
@@ -210,14 +247,14 @@ pub(crate) fn spawn_pair_new_device_watcher(
                     let Ok(root_id_bytes) = decode_digest_32(&offer.root_address) else {
                         continue;
                     };
-                    peer_ephem_dh = Some(auth_ephem_dh);
+                    pair_shared_key = Some(shared_k);
                     expected_root_address = Some(offer.root_address.clone());
                     let (sas_emoji, sas_code) =
                         intro::derive_pair_sas(&secret_k, &root_id_bytes, &new_wpk);
                     if let Some(nl) = weak_node.upgrade() {
                         let mut g = nl.inner.lock().unwrap();
                         if g.pair_session.session_id == session_id {
-                            g.pair_session.peer_ephemeral_dh_pub = Some(auth_ephem_dh);
+                            g.pair_session.pair_shared_key = Some(shared_k);
                             g.pair_session.stage = PairDeviceStage::Confirming {
                                 session_id: session_id.clone(),
                                 peer_device_name: offer.authorizer_device_name,
@@ -231,7 +268,7 @@ pub(crate) fn spawn_pair_new_device_watcher(
                     }
                 }
                 "PairGrant" => {
-                    let Some(auth_ephem_dh) = peer_ephem_dh else {
+                    let Some(shared_k) = pair_shared_key else {
                         continue;
                     };
                     let Some(ct) = entries
@@ -243,35 +280,29 @@ pub(crate) fn spawn_pair_new_device_watcher(
                     let Some(nl) = weak_node.upgrade() else {
                         return;
                     };
-                    let (ephem_sk, new_wpk, new_wsk, new_wdh_sk_opt, new_wdh_pk_opt, new_slot) = {
+                    let (new_wpk, new_wsk, new_wdh_sk_opt, new_wdh_pk_opt, new_slot) = {
                         let g = nl.inner.lock().unwrap();
                         if g.pair_session.session_id != session_id {
                             return;
                         }
-                        let (Some(esk), Some(wpk), Some(wsk), Some(slot)) = (
-                            g.pair_session.ephemeral_dh_sk,
-                            g.pair_session.new_working_pk,
+                        let (Some(wpk), Some(wsk), Some(slot)) = (
+                            g.pair_session.new_working_pk.clone(),
                             g.pair_session.new_working_sk,
                             g.pair_session.new_device_slot.clone(),
                         ) else {
                             return;
                         };
                         (
-                            esk,
                             wpk,
                             wsk,
                             g.pair_session.new_working_dh_sk,
-                            g.pair_session.new_working_dh_pk,
+                            g.pair_session.new_working_dh_pk.clone(),
                             slot,
                         )
                     };
-                    let Ok(pt) = intro::open_qr_envelope(
-                        &ephem_sk,
-                        &auth_ephem_dh,
-                        &secret_k,
-                        b"pair-grant-v1",
-                        &ct,
-                    ) else {
+                    let Ok(pt) =
+                        intro::open_qr_keyed_envelope(&shared_k, b"pair-grant-v2", &ct)
+                    else {
                         continue;
                     };
                     let Ok(payload) = serde_json::from_slice::<PairGrantPayload>(&pt) else {
@@ -305,12 +336,12 @@ pub(crate) fn spawn_pair_new_device_watcher(
                     }
 
                     let (working_dh_sk, working_dh_pk) = match (new_wdh_sk_opt, new_wdh_pk_opt) {
-                        (Some(sk), Some(pk)) if pk != [0u8; 32] => (sk, pk),
+                        (Some(sk), Some(pk)) if !pk.is_empty() => (sk, pk),
                         _ => {
                             let Ok(rng_seed) = seed::os_csprng_32() else {
                                 return;
                             };
-                            dh_keypair_from_seed(&*rng_seed)
+                            kem_keypair_from_seed(&*rng_seed)
                         }
                     };
                     let assigned_slot = if !payload.assigned_device_slot.trim().is_empty() {
@@ -336,14 +367,14 @@ pub(crate) fn spawn_pair_new_device_watcher(
                         root_published: true,
                         root_address: root_address.clone(),
                         root_id_bytes,
-                        root_pk: payload.root_pk,
+                        root_pk: payload.root_pk.clone(),
                         deleg_bundle_edn: bundle_edn.clone(),
                         working_sk: new_wsk,
-                        working_pk: new_wpk,
+                        working_pk: new_wpk.clone(),
                         working_dh_sk,
-                        working_dh_pk,
+                        working_dh_pk: working_dh_pk.clone(),
                         persona_dh_sk: payload.persona_dh_sk,
-                        persona_dh_pk: payload.persona_dh_pk,
+                        persona_dh_pk: payload.persona_dh_pk.clone(),
                         persona_group_secret: payload.persona0_group_secret,
                         persona_slot_key: payload.persona0_slot_key,
                         cold_recovery_box: Vec::new(),
@@ -371,14 +402,14 @@ pub(crate) fn spawn_pair_new_device_watcher(
                                     root_published: pm.root_published,
                                     root_address: p_addr,
                                     root_id_bytes: p_rid,
-                                    root_pk: pm.root_pk,
+                                    root_pk: pm.root_pk.clone(),
                                     deleg_bundle_edn: p_bundle,
                                     working_sk: new_wsk,
-                                    working_pk: new_wpk,
+                                    working_pk: new_wpk.clone(),
                                     working_dh_sk,
-                                    working_dh_pk,
+                                    working_dh_pk: working_dh_pk.clone(),
                                     persona_dh_sk: pm.persona_dh_sk,
-                                    persona_dh_pk: pm.persona_dh_pk,
+                                    persona_dh_pk: pm.persona_dh_pk.clone(),
                                     persona_group_secret: pm.persona_group_secret,
                                     persona_slot_key: pm.persona_slot_key,
                                     cold_recovery_box: pm.cold_recovery_box.clone(),
@@ -401,14 +432,14 @@ pub(crate) fn spawn_pair_new_device_watcher(
                     let mut drawer = seed::PersistedDrawerStateV1 {
                         root_address: root_address.clone(),
                         root_id_bytes,
-                        root_pk: payload.root_pk,
+                        root_pk: payload.root_pk.clone(),
                         deleg_bundle_edn: bundle_edn,
                         working_sk: new_wsk,
                         working_pk: new_wpk,
                         working_dh_sk,
                         working_dh_pk,
                         vault_master_secret: payload.vault_master_secret,
-                        cold_recovery_dh_pk: payload.cold_recovery_dh_pk,
+                        cold_recovery_dh_pk: payload.cold_recovery_dh_pk.clone(),
                         slot_token_key,
                         slot_path: payload.assigned_slot_path.clone(),
                         pair_child_counter: 0,
@@ -418,7 +449,7 @@ pub(crate) fn spawn_pair_new_device_watcher(
                         profile_completed: true,
                         hop_depth,
                         persona_dh_sk: payload.persona_dh_sk,
-                        persona_dh_pk: payload.persona_dh_pk,
+                        persona_dh_pk: payload.persona_dh_pk.clone(),
                         known_device_slots: known_slots,
                         child_hash,
                         personas: paired_personas,
@@ -426,7 +457,7 @@ pub(crate) fn spawn_pair_new_device_watcher(
                         active_root_address: root_address.clone(),
                     };
                     drawer.sync_legacy_fields_from_active();
-                    if let Err(msg) = save_drawer_state(&nl.host, &drawer) {
+                    if let Err(msg) = save_drawer_state(&nl.host, &nl.db_path, &drawer) {
                         let mut g = nl.inner.lock().unwrap();
                         g.pair_session.stage = PairDeviceStage::Failed { message: msg };
                         drop(g);
@@ -439,7 +470,7 @@ pub(crate) fn spawn_pair_new_device_watcher(
                             .into_future()
                             .await;
                     }
-                    let r_sync = assoc::Association::derive_iter([
+                    let r_sync: Item = assoc::Association::derive_iter([
                         (fit!("id"), root_address.clone().fit()),
                         (fit!("root-id"), root_id_bytes.to_vec().fit()),
                         (fit!("script-hash"), root_id_bytes.to_vec().fit()),
@@ -450,6 +481,9 @@ pub(crate) fn spawn_pair_new_device_watcher(
                         (fit!("share"), true.fit()),
                     ])
                     .fit();
+                    let _ = kcats_p2p::stream_follow(peer_assoc.clone(), r_sync.clone())
+                        .into_future()
+                        .await;
                     let _ = kcats_p2p::stream_sync(peer_assoc.clone(), r_sync)
                         .into_future()
                         .await;
@@ -588,17 +622,21 @@ pub(crate) fn lookup_contact_provenance_in_store(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_trusted_introduction_locked(
     db_path: &Path,
     keys: &NodeKeys,
     guard: &mut SessionInner,
     introducer_address: &str,
     subject_address: &str,
-    subject_dh_pub: &[u8; 32],
+    subject_dh_pub: &[u8],
     subject_slots: &[String],
     local_name: &str,
     method: &str,
     intro_policy: IntroPolicy,
+    dm_out_secret_opt: Option<[u8; 32]>,
+    dm_in_secret_opt: Option<[u8; 32]>,
+    intro_rv_token_opt: Option<[u8; 32]>,
     writes: &mut Vec<(StreamWriteCap, Vec<Item>)>,
     watchers: &mut Vec<(String, StreamReadCap, u64)>,
 ) -> String {
@@ -657,7 +695,7 @@ pub(crate) fn commit_trusted_introduction_locked(
         writes,
     );
 
-    let mut merged_slots = guard
+    let prev_contact = guard
         .persona_contacts
         .get(&keys.root_address)
         .and_then(|m| m.get(subject_address))
@@ -668,6 +706,9 @@ pub(crate) fn commit_trusted_introduction_locked(
                 None
             }
         })
+        .cloned();
+    let mut merged_slots = prev_contact
+        .as_ref()
         .map(|c| c.known_device_slots.clone())
         .unwrap_or_default();
     for s in subject_slots {
@@ -676,11 +717,30 @@ pub(crate) fn commit_trusted_introduction_locked(
         }
     }
     let merged_slots = sanitize_slot_list(merged_slots);
+    let dm_out_secret = dm_out_secret_opt
+        .or_else(|| prev_contact.as_ref().and_then(|c| c.dm_out_secret))
+        .unwrap_or_else(|| {
+            seed::os_csprng_32()
+                .map(|z| *z)
+                .unwrap_or_else(|_| {
+                    hkdf_derive_32(
+                        &keys.dh_secret,
+                        b"subverse-dm-out-fallback-v2",
+                        subject_address.as_bytes(),
+                    )
+                })
+        });
+    let dm_in_secret = dm_in_secret_opt.or_else(|| prev_contact.as_ref().and_then(|c| c.dm_in_secret));
+    let intro_rv_token =
+        intro_rv_token_opt.or_else(|| prev_contact.as_ref().and_then(|c| c.intro_rv_token));
     let c_info = PeerContactInfo {
         root_address: subject_address.to_string(),
         device_name: local_name.to_string(),
-        dh_pubkey: *subject_dh_pub,
-        author_pubkey: None,
+        dh_pubkey: subject_dh_pub.to_vec(),
+        author_pubkey: prev_contact.and_then(|c| c.author_pubkey),
+        dm_out_secret: Some(dm_out_secret),
+        dm_in_secret,
+        intro_rv_token,
         known_device_slots: merged_slots,
         last_seen_ms: now,
     };
@@ -711,6 +771,7 @@ pub(crate) fn commit_trusted_introduction_locked(
     for stale_id in stale_invite_ids {
         guard.pending_intros.remove(&stale_id);
         guard.pending_intro_dh.remove(&stale_id);
+        guard.pending_intro_rv.remove(&stale_id);
         guard.pending_intro_slots.remove(&stale_id);
         guard
             .intro_statuses
@@ -771,7 +832,7 @@ pub(crate) async fn recv_rendezvous_with_resync(
         peer_assoc,
         cap,
         deadline,
-        Duration::from_secs(3),
+        Duration::from_millis(600),
     )
     .await
 }
@@ -833,6 +894,7 @@ pub(crate) fn queue_auto_intros_locked(
             view,
             subject_dh,
             subject_slots,
+            intro_rv_token,
         } = entry;
         let existing_st = guard.intro_statuses.get(&view.invite_id).cloned();
         if existing_st.as_deref().is_some_and(|st| {
@@ -842,6 +904,7 @@ pub(crate) fn queue_auto_intros_locked(
         }
         guard.pending_intros.remove(&view.invite_id);
         guard.pending_intro_dh.remove(&view.invite_id);
+        guard.pending_intro_rv.remove(&view.invite_id);
         guard.pending_intro_slots.remove(&view.invite_id);
 
         if guard
@@ -896,6 +959,9 @@ pub(crate) fn queue_auto_intros_locked(
             &eff_name,
             "brokered",
             IntroPolicy::Off,
+            None,
+            None,
+            intro_rv_token,
             pending_writes,
             watchers_out,
         );
@@ -933,6 +999,18 @@ pub(crate) fn spawn_qr_presenter_watcher(
     let session_id_check = session_id.clone();
 
     let join = TOKIO_RT.spawn(async move {
+        // Publish `QrOffer` with full Hybrid PQ `presenter_kem_pk` onto `presenter-to-scanner`
+        // immediately so the compact QR only carries a 32-byte SHA-256 commitment!
+        let rv_ack = intro::derive_qr_rendezvous_channel(&secret_k, b"presenter-to-scanner");
+        let ack_cap = derive_write_cap_from_parts(rv_ack.stream_secret, rv_ack.signing_sk, None);
+        let _ = register_write_cap_in_store(&db_path, &ack_cap);
+        let offer_item = assoc::Association::derive_iter([
+            (fit!("type"), fit!("QrOffer")),
+            (fit!("presenter_kem_pk"), keys.dh_public.clone().fit()),
+        ])
+        .fit();
+        let _ = put_items_to_write_stream_async(&peer_assoc, &ack_cap, &[offer_item]).await;
+
         let rv_claim = intro::derive_qr_rendezvous_channel(&secret_k, b"scanner-to-presenter");
         let claim_cap = StreamReadCap {
             stream_id: rv_claim.stream_id.clone(),
@@ -957,8 +1035,6 @@ pub(crate) fn spawn_qr_presenter_watcher(
         };
 
         let ttl_dur = if is_headless {
-            // Headless daemons expose a standing QR invite with zero background polling:
-            // scanners dial the presenter and push `QrClaim` directly via `PushHead`.
             Duration::from_secs(365 * 24 * 3600)
         } else {
             Duration::from_millis(intro::QR_TTL_MS as u64)
@@ -976,7 +1052,7 @@ pub(crate) fn spawn_qr_presenter_watcher(
                     &peer_assoc,
                     &claim_cap,
                     deadline,
-                    Duration::from_secs(3),
+                    Duration::from_millis(600),
                 )
                 .await
             };
@@ -989,7 +1065,13 @@ pub(crate) fn spawn_qr_presenter_watcher(
             if entries.get("type").and_then(item_as_str).as_deref() != Some("QrClaim") {
                 continue;
             }
-            let Some(scanner_dh) = entries.get("scanner_dh").and_then(extract_bytes_32) else {
+            let Some(scanner_dh) = entries.get("scanner_dh").and_then(extract_var_bytes) else {
+                continue;
+            };
+            let Some(kem_ct_s2p) = entries
+                .get("kem_ct_s2p")
+                .and_then(mapper::resolve_bytes_field)
+            else {
                 continue;
             };
             let Some(ciphertext) = entries
@@ -998,22 +1080,28 @@ pub(crate) fn spawn_qr_presenter_watcher(
             else {
                 continue;
             };
-            let Ok(pt_bytes) = intro::open_qr_envelope(
-                &keys.dh_secret,
-                &scanner_dh,
-                &secret_k,
-                b"qr-claim-v1",
-                &ciphertext,
-            ) else {
+            let Ok(mut ss_s2p) =
+                kem_decapsulate(&keys.dh_secret, &kem_ct_s2p, b"subverse-qr-intro2-s2p")
+            else {
+                continue;
+            };
+            let claim_key = intro::derive_qr_kem_psk_key(&ss_s2p, &secret_k, b"qr-claim-v2");
+            let Ok(pt_bytes) =
+                intro::open_qr_keyed_envelope(&claim_key, b"qr-claim-v2", &ciphertext)
+            else {
+                ss_s2p.zeroize();
                 continue;
             };
             let Ok(pt_str) = String::from_utf8(pt_bytes) else {
+                ss_s2p.zeroize();
                 continue;
             };
             let Some(pt_item) = serialize::parse(pt_str).ok().and_then(|mut l| l.pop_front()) else {
+                ss_s2p.zeroize();
                 continue;
             };
             let Some(pt_entries) = extract_assoc_entries(&pt_item) else {
+                ss_s2p.zeroize();
                 continue;
             };
             let Some(scanner_root_addr) = pt_entries
@@ -1021,12 +1109,15 @@ pub(crate) fn spawn_qr_presenter_watcher(
                 .and_then(item_as_str)
                 .filter(|s| !s.is_empty() && *s != keys.root_address)
             else {
+                ss_s2p.zeroize();
                 continue;
             };
             let Ok(scanner_root_bytes) = decode_digest_32(&scanner_root_addr) else {
+                ss_s2p.zeroize();
                 continue;
             };
             let Some(sig_bytes) = pt_entries.get("sig").and_then(mapper::resolve_bytes_field) else {
+                ss_s2p.zeroize();
                 continue;
             };
             let scanner_name = pt_entries
@@ -1046,27 +1137,40 @@ pub(crate) fn spawn_qr_presenter_watcher(
             );
             kcats_db::ensure_head_verifier_registered();
             let Some(verifier) = graph_store::default_head_verifier() else {
+                ss_s2p.zeroize();
                 continue;
             };
             if verifier
                 .verify_script_head(&scanner_root_bytes, &challenge, &sig_bytes)
                 .is_err()
             {
+                ss_s2p.zeroize();
                 continue;
             }
 
+            let Ok((kem_ct_p2s, mut ss_p2s)) =
+                kem_encapsulate(&scanner_dh, b"subverse-qr-intro2-p2s")
+            else {
+                ss_s2p.zeroize();
+                continue;
+            };
+            let mut pair_master =
+                intro::derive_qr_mutual_pair_master(&ss_s2p, &ss_p2s, &secret_k);
+            ss_s2p.zeroize();
+            ss_p2s.zeroize();
+
             let Some(node_live) = weak_node.upgrade() else {
+                pair_master.zeroize();
                 return;
             };
 
-            // Send AEAD-sealed QrAck back to scanner
             let ack_challenge = intro::build_qr_challenge_bytes(
                 &secret_k,
                 &scanner_root_bytes,
                 &keys.root_id_bytes,
                 &keys.dh_public,
             );
-            if let Ok(my_sig) = kcats_db::run_script_signer(
+            if let Ok(my_sig) = kcats_db::run_script_signer_inline(
                 &keys.deleg_lock_edn,
                 &keys.deleg_signer_edn,
                 &ack_challenge,
@@ -1079,20 +1183,13 @@ pub(crate) fn spawn_qr_presenter_watcher(
                 ])
                 .fit();
                 let ack_pt = ack_pt_item.emit();
-                if let Ok(ack_ct) = intro::seal_qr_envelope(
-                    &keys.dh_secret,
-                    &scanner_dh,
-                    &secret_k,
-                    b"qr-ack-v1",
-                    ack_pt.as_bytes(),
-                ) {
-                    let rv_ack =
-                        intro::derive_qr_rendezvous_channel(&secret_k, b"presenter-to-scanner");
-                    let ack_cap =
-                        derive_write_cap_from_parts(rv_ack.stream_secret, rv_ack.signing_sk, None);
-                    let _ = register_write_cap_in_store(&db_path, &ack_cap);
+                let ack_key = intro::derive_qr_kem_psk_key(&pair_master, &secret_k, b"qr-ack-v2");
+                if let Ok(ack_ct) =
+                    intro::seal_qr_keyed_envelope(&ack_key, b"qr-ack-v2", ack_pt.as_bytes())
+                {
                     let ack_item = assoc::Association::derive_iter([
                         (fit!("type"), fit!("QrAck")),
+                        (fit!("kem_ct_p2s"), kem_ct_p2s.fit()),
                         (fit!("ciphertext"), ack_ct.fit()),
                     ])
                     .fit();
@@ -1102,7 +1199,12 @@ pub(crate) fn spawn_qr_presenter_watcher(
             }
 
             let (sas_emoji, sas_code) =
-                intro::derive_qr_sas(&secret_k, &keys.root_id_bytes, &scanner_root_bytes);
+                intro::derive_qr_sas(&pair_master, &keys.root_id_bytes, &scanner_root_bytes);
+            let dm_out_sec =
+                derive_directed_stream_secret(&pair_master, &keys.root_address, &scanner_root_addr);
+            let dm_in_sec =
+                derive_directed_stream_secret(&pair_master, &scanner_root_addr, &keys.root_address);
+            pair_master.zeroize();
 
             let transitioned = {
                 let mut g = node_live.inner.lock().unwrap();
@@ -1113,6 +1215,8 @@ pub(crate) fn spawn_qr_presenter_watcher(
                         sk.zeroize();
                     }
                     g.qr_session.peer_dh_pub = Some(scanner_dh);
+                    g.qr_session.dm_out_secret = Some(dm_out_sec);
+                    g.qr_session.dm_in_secret = Some(dm_in_sec);
                     g.qr_session.peer_address = Some(scanner_root_addr.clone());
                     g.qr_session.peer_display_name = Some(scanner_name.clone());
                     g.qr_session.peer_device_slot = scanner_slot;
@@ -1213,19 +1317,96 @@ pub(crate) fn spawn_qr_scanner_handshake(
             }
         }
 
+        // Watch `presenter-to-scanner` first to fetch `QrOffer` (verifying `SHA-256(presenter_kem_pk)`)
+        // and subsequently receive `QrAck`.
+        let rv_ack =
+            intro::derive_qr_rendezvous_channel(&decoded.secret_k, b"presenter-to-scanner");
+        let ack_read_cap = StreamReadCap {
+            stream_id: rv_ack.stream_id.clone(),
+            pubkey: rv_ack.signing_pk,
+            script_hash: None,
+            root_id: None,
+            key: Some(rv_ack.stream_key),
+            secret: Some(rv_ack.stream_secret),
+        };
+        let _ = register_read_cap_in_store(&db_path, &ack_read_cap);
+        let Ok(ack_out) = follow_and_watch_stream_nodes(
+            &db_path,
+            peer_assoc.clone(),
+            ack_read_cap.to_watch_spec(0, true),
+            &ack_read_cap.stream_id,
+            0,
+        )
+        .await
+        else {
+            return;
+        };
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut presenter_kem_pk: Option<Vec<u8>> = None;
+        while let Some(ev_item) =
+            recv_rendezvous_with_resync(&ack_out.receiver, &peer_assoc, &ack_read_cap, deadline)
+                .await
+        {
+            let Some(entries) = extract_assoc_entries(&ev_item) else {
+                continue;
+            };
+            if entries.get("type").and_then(item_as_str).as_deref() != Some("QrOffer") {
+                continue;
+            }
+            let Some(pk) = entries.get("presenter_kem_pk").and_then(extract_var_bytes) else {
+                continue;
+            };
+            let pk_hash: [u8; 32] = Sha256::digest(&pk).into();
+            if pk_hash == decoded.presenter_kem_hash {
+                presenter_kem_pk = Some(pk);
+                break;
+            }
+        }
+        let Some(presenter_kem_pk) = presenter_kem_pk else {
+            if let Some(nl) = weak_node.upgrade() {
+                let mut g = nl.inner.lock().unwrap();
+                if g.qr_session.session_id == session_id
+                    && matches!(g.qr_session.stage, QrIntroStage::Connecting { .. })
+                {
+                    g.qr_session.stage = QrIntroStage::Failed {
+                        message: "Timed out fetching presenter encryption key over relay/LAN."
+                            .to_string(),
+                    };
+                    drop(g);
+                    nl.host.on_event(NodeEvent::QrIntroChanged);
+                }
+            }
+            return;
+        };
+
+        let (kem_ct_s2p, mut ss_s2p) =
+            match kem_encapsulate(&presenter_kem_pk, b"subverse-qr-intro2-s2p") {
+                Ok(v) => v,
+                Err(msg) => {
+                    if let Some(nl) = weak_node.upgrade() {
+                        nl.inner.lock().unwrap().qr_session.stage =
+                            QrIntroStage::Failed { message: msg.to_string() };
+                        nl.host.on_event(NodeEvent::QrIntroChanged);
+                    }
+                    return;
+                }
+            };
+
         let challenge = intro::build_qr_challenge_bytes(
             &decoded.secret_k,
             &decoded.presenter_root,
             &keys.root_id_bytes,
             &keys.dh_public,
         );
-        let my_sig = match kcats_db::run_script_signer(
+        let my_sig = match kcats_db::run_script_signer_inline(
             &keys.deleg_lock_edn,
             &keys.deleg_signer_edn,
             &challenge,
         ) {
             Ok(s) => s,
             Err(e) => {
+                ss_s2p.zeroize();
                 if let Some(nl) = weak_node.upgrade() {
                     let mut g = nl.inner.lock().unwrap();
                     if g.qr_session.session_id == session_id {
@@ -1248,44 +1429,20 @@ pub(crate) fn spawn_qr_scanner_handshake(
         ])
         .fit();
         let claim_pt = claim_pt_item.emit();
-
-        let claim_ct = match intro::seal_qr_envelope(
-            &keys.dh_secret,
-            &decoded.presenter_dh_pub,
-            &decoded.secret_k,
-            b"qr-claim-v1",
-            claim_pt.as_bytes(),
-        ) {
-            Ok(ct) => ct,
-            Err(msg) => {
-                if let Some(nl) = weak_node.upgrade() {
-                    nl.inner.lock().unwrap().qr_session.stage = QrIntroStage::Failed { message: msg };
-                    nl.host.on_event(NodeEvent::QrIntroChanged);
+        let claim_key = intro::derive_qr_kem_psk_key(&ss_s2p, &decoded.secret_k, b"qr-claim-v2");
+        let claim_ct =
+            match intro::seal_qr_keyed_envelope(&claim_key, b"qr-claim-v2", claim_pt.as_bytes()) {
+                Ok(ct) => ct,
+                Err(msg) => {
+                    ss_s2p.zeroize();
+                    if let Some(nl) = weak_node.upgrade() {
+                        nl.inner.lock().unwrap().qr_session.stage =
+                            QrIntroStage::Failed { message: msg.to_string() };
+                        nl.host.on_event(NodeEvent::QrIntroChanged);
+                    }
+                    return;
                 }
-                return;
-            }
-        };
-
-        // Start watching presenter->scanner ack stream BEFORE publishing claim so zero race is possible
-        let rv_ack =
-            intro::derive_qr_rendezvous_channel(&decoded.secret_k, b"presenter-to-scanner");
-        let ack_read_cap = StreamReadCap {
-            stream_id: rv_ack.stream_id.clone(),
-            pubkey: rv_ack.signing_pk,
-            script_hash: None,
-            root_id: None,
-            key: Some(rv_ack.stream_key),
-            secret: Some(rv_ack.stream_secret),
-        };
-        let _ = register_read_cap_in_store(&db_path, &ack_read_cap);
-        let ack_watch_res = follow_and_watch_stream_nodes(
-            &db_path,
-            peer_assoc.clone(),
-            ack_read_cap.to_watch_spec(0, true),
-            &ack_read_cap.stream_id,
-            0,
-        )
-        .await;
+            };
 
         let rv_claim =
             intro::derive_qr_rendezvous_channel(&decoded.secret_k, b"scanner-to-presenter");
@@ -1294,13 +1451,15 @@ pub(crate) fn spawn_qr_scanner_handshake(
         let _ = register_write_cap_in_store(&db_path, &claim_write_cap);
         let claim_item = assoc::Association::derive_iter([
             (fit!("type"), fit!("QrClaim")),
-            (fit!("scanner_dh"), keys.dh_public.to_vec().fit()),
+            (fit!("scanner_dh"), keys.dh_public.clone().fit()),
+            (fit!("kem_ct_s2p"), kem_ct_s2p.fit()),
             (fit!("ciphertext"), claim_ct.fit()),
         ])
         .fit();
         if let Err(msg) =
             put_items_to_write_stream_async(&peer_assoc, &claim_write_cap, &[claim_item]).await
         {
+            ss_s2p.zeroize();
             if let Some(nl) = weak_node.upgrade() {
                 nl.inner.lock().unwrap().qr_session.stage = QrIntroStage::Failed { message: msg };
                 nl.host.on_event(NodeEvent::QrIntroChanged);
@@ -1313,10 +1472,6 @@ pub(crate) fn spawn_qr_scanner_handshake(
             &claim_write_cap.stream_id,
         );
 
-        let Ok(ack_out) = ack_watch_res else {
-            return;
-        };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while let Some(ev_item) =
             recv_rendezvous_with_resync(&ack_out.receiver, &peer_assoc, &ack_read_cap, deadline)
                 .await
@@ -1327,25 +1482,39 @@ pub(crate) fn spawn_qr_scanner_handshake(
             if entries.get("type").and_then(item_as_str).as_deref() != Some("QrAck") {
                 continue;
             };
+            let Some(kem_ct_p2s) = entries
+                .get("kem_ct_p2s")
+                .and_then(mapper::resolve_bytes_field)
+            else {
+                continue;
+            };
             let Some(ct) = entries.get("ciphertext").and_then(mapper::resolve_bytes_field) else {
                 continue;
             };
-            let Ok(pt_bytes) = intro::open_qr_envelope(
-                &keys.dh_secret,
-                &decoded.presenter_dh_pub,
-                &decoded.secret_k,
-                b"qr-ack-v1",
-                &ct,
-            ) else {
+            let Ok(mut ss_p2s) =
+                kem_decapsulate(&keys.dh_secret, &kem_ct_p2s, b"subverse-qr-intro2-p2s")
+            else {
+                continue;
+            };
+            let mut pair_master =
+                intro::derive_qr_mutual_pair_master(&ss_s2p, &ss_p2s, &decoded.secret_k);
+            ss_p2s.zeroize();
+            let ack_key =
+                intro::derive_qr_kem_psk_key(&pair_master, &decoded.secret_k, b"qr-ack-v2");
+            let Ok(pt_bytes) = intro::open_qr_keyed_envelope(&ack_key, b"qr-ack-v2", &ct) else {
+                pair_master.zeroize();
                 continue;
             };
             let Ok(pt_str) = String::from_utf8(pt_bytes) else {
+                pair_master.zeroize();
                 continue;
             };
             let Some(pt_item) = serialize::parse(pt_str).ok().and_then(|mut l| l.pop_front()) else {
+                pair_master.zeroize();
                 continue;
             };
             let Some(pt_entries) = extract_assoc_entries(&pt_item) else {
+                pair_master.zeroize();
                 continue;
             };
             let presenter_name = pt_entries
@@ -1357,36 +1526,55 @@ pub(crate) fn spawn_qr_scanner_handshake(
                 .and_then(item_as_str)
                 .filter(|s| !s.trim().is_empty());
             let Some(sig_bytes) = pt_entries.get("sig").and_then(mapper::resolve_bytes_field) else {
+                pair_master.zeroize();
                 continue;
             };
             let expected_ack_challenge = intro::build_qr_challenge_bytes(
                 &decoded.secret_k,
                 &keys.root_id_bytes,
                 &decoded.presenter_root,
-                &decoded.presenter_dh_pub,
+                &presenter_kem_pk,
             );
             kcats_db::ensure_head_verifier_registered();
             let Some(verifier) = graph_store::default_head_verifier() else {
+                pair_master.zeroize();
                 continue;
             };
             if verifier
                 .verify_script_head(&decoded.presenter_root, &expected_ack_challenge, &sig_bytes)
                 .is_err()
             {
+                pair_master.zeroize();
                 continue;
             }
+            ss_s2p.zeroize();
 
             let Some(node_live) = weak_node.upgrade() else {
+                pair_master.zeroize();
                 return;
             };
             let (sas_emoji, sas_code) = intro::derive_qr_sas(
-                &decoded.secret_k,
+                &pair_master,
                 &keys.root_id_bytes,
                 &decoded.presenter_root,
             );
+            let dm_out_sec = derive_directed_stream_secret(
+                &pair_master,
+                &keys.root_address,
+                &decoded.presenter_root_address,
+            );
+            let dm_in_sec = derive_directed_stream_secret(
+                &pair_master,
+                &decoded.presenter_root_address,
+                &keys.root_address,
+            );
+            pair_master.zeroize();
             let transitioned = {
                 let mut g = node_live.inner.lock().unwrap();
                 if g.qr_session.session_id == session_id {
+                    g.qr_session.peer_dh_pub = Some(presenter_kem_pk);
+                    g.qr_session.dm_out_secret = Some(dm_out_sec);
+                    g.qr_session.dm_in_secret = Some(dm_in_sec);
                     g.qr_session.peer_display_name = Some(presenter_name.clone());
                     g.qr_session.peer_device_slot = presenter_slot;
                     g.qr_session.stage = QrIntroStage::Confirming {
@@ -1407,6 +1595,7 @@ pub(crate) fn spawn_qr_scanner_handshake(
             }
             return;
         }
+        ss_s2p.zeroize();
 
         if let Some(nl) = weak_node.upgrade() {
             let mut g = nl.inner.lock().unwrap();

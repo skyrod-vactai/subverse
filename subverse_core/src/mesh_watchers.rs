@@ -121,9 +121,10 @@ pub(crate) async fn rotate_local_vault_epoch_async(
                         new_anchor_keys.hop_depth.max(1),
                         ts,
                         &new_anchor_keys.slot_path,
-                        (new_anchor_keys.author_pk != [0u8; 32]).then_some(new_anchor_keys.author_pk),
-                        (new_anchor_keys.working_dh_pk != [0u8; 32])
-                            .then_some(new_anchor_keys.working_dh_pk),
+                        (!new_anchor_keys.author_pk.is_empty())
+                            .then_some(new_anchor_keys.author_pk.as_slice()),
+                        (!new_anchor_keys.working_dh_pk.is_empty())
+                            .then_some(new_anchor_keys.working_dh_pk.as_slice()),
                     )],
                 ));
             }
@@ -187,7 +188,7 @@ pub(crate) async fn rotate_local_vault_epoch_async(
         (drawer, g.peer_assoc.clone(), new_anchor_keys, r_watchers, sibs, cp_writes)
     };
 
-    let _ = save_drawer_state(&node.host, &drawer_to_save);
+    let _ = save_drawer_state(&node.host, &node.db_path, &drawer_to_save);
     if !checkpoint_writes.is_empty() {
         flush_pending_writes_async(&peer_assoc, checkpoint_writes).await;
     }
@@ -290,7 +291,7 @@ pub(crate) fn spawn_own_profile_slot_watcher(node: &Arc<SubverseNode>, slot_hex:
     }
     let cap = StreamReadCap {
         stream_id: prof_sid.clone(),
-        pubkey: keys.root_id_bytes,
+        pubkey: keys.root_id_bytes.to_vec(),
         script_hash: Some(keys.root_id_bytes),
         root_id: Some(keys.root_id_bytes),
         key: None,
@@ -333,7 +334,7 @@ pub(crate) fn spawn_own_profile_slot_watcher(node: &Arc<SubverseNode>, slot_hex:
                         if let Ok(Some((view_sid, target_id))) = materialize_snippet_event_async(
                             &node_live.db_path,
                             &stream_id,
-                            root_id_bytes,
+                            &root_id_bytes,
                             &ev_item,
                         )
                         .await
@@ -387,7 +388,7 @@ pub(crate) async fn apply_own_profile_event(
             pa,
             &node_live.db_path,
             av_sid.clone(),
-            root_id_bytes,
+            &root_id_bytes,
             Some(root_id_bytes),
             None,
             true,
@@ -451,9 +452,10 @@ pub(crate) async fn apply_own_profile_event(
         }
     }
     if onboarding_promoted {
-        if let Some((mut dr, _)) = load_or_migrate_drawer_state(&node_live.host) {
+        if let Some((mut dr, _)) = load_or_migrate_drawer_state(&node_live.host, &node_live.db_path)
+        {
             dr.profile_completed = true;
-            let _ = save_drawer_state(&node_live.host, &dr);
+            let _ = save_drawer_state(&node_live.host, &node_live.db_path, &dr);
         }
         node_live.host.on_event(NodeEvent::OnboardingChanged);
     }
@@ -1049,6 +1051,7 @@ pub(crate) fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot:
                 ref persona_contacts,
                 ref mut pending_intros,
                 ref mut pending_intro_dh,
+                ref mut pending_intro_rv,
                 ref mut pending_intro_slots,
                 ref mut intro_statuses,
                 ref role_caps,
@@ -1074,9 +1077,18 @@ pub(crate) fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot:
                 let mut added_cap = false;
                 match weave.kind {
                     WeaveKind::Peer => {
-                        if let (Some(pr), Some(pdh)) = (weave.peer_root.clone(), weave.peer_dh_pub)
-                        {
-                            let rcap = wkeys.derive_my_dm_read_cap_for_slot(&pr, &pdh, &p_sib_slot);
+                        let dm_out_opt = weave.dm_out_secret.or_else(|| {
+                            weave.peer_root.as_deref().and_then(|pr| {
+                                persona_contacts
+                                    .get(&wkeys.root_address)
+                                    .and_then(|m| m.get(pr))
+                                    .or_else(|| contacts.get(pr))
+                                    .and_then(|c| c.dm_out_secret)
+                            })
+                        });
+                        if let (Some(pr), Some(out_sec)) = (weave.peer_root.clone(), dm_out_opt) {
+                            let rcap =
+                                wkeys.derive_my_dm_read_cap_for_slot(&pr, &out_sec, &p_sib_slot);
                             grant_stream_to_persona(&node.db_path, &wkeys.root_address, &rcap.stream_id);
                             if !weave
                                 .input_caps
@@ -1118,6 +1130,7 @@ pub(crate) fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot:
                         contacts: w_contacts,
                         pending_intros,
                         pending_intro_dh,
+                        pending_intro_rv,
                         pending_intro_slots,
                         intro_statuses,
                         pending_links: Vec::new(),
@@ -1203,7 +1216,7 @@ pub(crate) fn attach_sibling_device_slot(node: &Arc<SubverseNode>, sibling_slot:
         }
     }
     if let Some(ref dr) = drawer_to_save {
-        let _ = save_drawer_state(&node.host, dr);
+        let _ = save_drawer_state(&node.host, &node.db_path, dr);
     }
 
     for (role, rcap, rf, owner_opt) in role_caps_frontiers {
@@ -1467,9 +1480,9 @@ pub(crate) async fn sync_device_manifest_async(node: &Arc<SubverseNode>) {
                 dr.known_device_slots = merged.clone();
             }
         }
-        if let Some((mut dr, _)) = load_or_migrate_drawer_state(&node.host) {
+        if let Some((mut dr, _)) = load_or_migrate_drawer_state(&node.host, &node.db_path) {
             dr.known_device_slots = merged.clone();
-            let _ = save_drawer_state(&node.host, &dr);
+            let _ = save_drawer_state(&node.host, &node.db_path, &dr);
         }
     }
 
@@ -1501,7 +1514,7 @@ pub(crate) async fn discover_public_profile_slots_async(
                 let beacon_sid = derive_profile_beacon_stream_id(&root, idx);
                 let cap = StreamReadCap {
                     stream_id: beacon_sid.clone(),
-                    pubkey: root,
+                    pubkey: root.to_vec(),
                     script_hash: Some(root),
                     root_id: Some(root),
                     key: None,
@@ -1573,7 +1586,7 @@ pub(crate) async fn sync_profile_slots_async(node: &Arc<SubverseNode>) {
         let beacon_sid = derive_profile_beacon_stream_id(&keys.root_id_bytes, k);
         let rcap = StreamReadCap {
             stream_id: beacon_sid.clone(),
-            pubkey: keys.root_id_bytes,
+            pubkey: keys.root_id_bytes.to_vec(),
             script_hash: Some(keys.root_id_bytes),
             root_id: Some(keys.root_id_bytes),
             key: None,
@@ -1652,7 +1665,7 @@ pub(crate) async fn sync_profile_slots_async(node: &Arc<SubverseNode>) {
 pub(crate) async fn materialize_snippet_event_async(
     db_path: &Path,
     source_stream_id: &str,
-    fallback_pk: [u8; 32],
+    fallback_pk: &[u8],
     ev_item: &Item,
 ) -> Result<Option<(String, String)>, String> {
     let raw_snip = unwrap_snippet_item(ev_item);
@@ -1686,7 +1699,7 @@ pub(crate) async fn materialize_snippet_event_async(
     let current = {
         let store = store_arc.lock().unwrap();
         store
-            .ensure_view_stream(&view_sid, Some(source_stream_id), &fallback_pk)
+            .ensure_view_stream(&view_sid, Some(source_stream_id), fallback_pk)
             .map_err(|err| format!("ensure_view_stream({view_sid}) failed: {err:?}"))?;
         let _ = store.sync_view_persona_grants(&view_sid, &[source_stream_id]);
         if op.as_deref() == Some("tombstone") {
@@ -1758,7 +1771,7 @@ pub(crate) fn spawn_public_profile_slot_watcher(
     }
     let cap = StreamReadCap {
         stream_id: prof_sid.clone(),
-        pubkey: peer_root_bytes,
+        pubkey: peer_root_bytes.to_vec(),
         script_hash: Some(peer_root_bytes),
         root_id: Some(peer_root_bytes),
         key: None,
@@ -1792,7 +1805,7 @@ pub(crate) fn spawn_public_profile_slot_watcher(
             &peer_assoc,
             &db_path,
             stream_id.clone(),
-            peer_root_bytes,
+            &peer_root_bytes,
             Some(peer_root_bytes),
             None,
             true,
@@ -1809,7 +1822,7 @@ pub(crate) fn spawn_public_profile_slot_watcher(
                         if let Ok(Some((view_sid, target_id))) = materialize_snippet_event_async(
                             &node_live.db_path,
                             &stream_id,
-                            peer_root_bytes,
+                            &peer_root_bytes,
                             &ev_item,
                         )
                         .await
@@ -1849,7 +1862,7 @@ pub(crate) fn spawn_public_profile_slot_watcher(
                     &peer_assoc,
                     &node_live.db_path,
                     av_sid,
-                    peer_root_bytes,
+                    &peer_root_bytes,
                     Some(peer_root_bytes),
                     None,
                     true,
@@ -1916,197 +1929,452 @@ pub(crate) async fn poll_contact_profile_slots_async(node: &Arc<SubverseNode>) {
     }
 }
 
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct DmBeaconGrantPayload {
+    slot: String,
+    dm_secret: [u8; 32],
+}
+
+fn parse_dm_beacon_item_for_viewer(
+    item: &Item,
+    sender_root: &str,
+    recipient_root: &str,
+    recipient_kem_sk: Option<&[u8; 32]>,
+    sender_dm_out_secret: Option<&[u8; 32]>,
+) -> Option<(String, Option<[u8; 32]>)> {
+    let e = extract_assoc_entries(item)?;
+    if e.get("type").and_then(item_as_str).as_deref() != Some("DmSlotBeacon") {
+        return None;
+    }
+    if let Some(recip_sk) = recipient_kem_sk {
+        if let Some(sealed) = e.get("sealed_grant").and_then(mapper::resolve_bytes_field) {
+            let ctx = format!("subverse-dm-grant-v2:{sender_root}->{recipient_root}");
+            if let Ok(pt) = seed::open_with_kem_secret(recip_sk, ctx.as_bytes(), &sealed) {
+                if let Ok(parsed) = serde_json::from_slice::<DmBeaconGrantPayload>(&pt) {
+                    let clean = parsed.slot.trim().to_ascii_lowercase();
+                    if !clean.is_empty() {
+                        return Some((clean, Some(parsed.dm_secret)));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(out_sec) = sender_dm_out_secret {
+        if let Some(self_box) = e.get("self_box").and_then(mapper::resolve_bytes_field) {
+            let self_key = hkdf_derive_32(out_sec, b"subverse-dm-self-box-v2", b"slot");
+            if let Ok(pt) = aead_open(&self_key, &[], b"dm-self-slot-v2", &self_box) {
+                if let Ok(s) = String::from_utf8(pt) {
+                    let clean = s.trim().to_ascii_lowercase();
+                    if !clean.is_empty() {
+                        return Some((clean, Some(*out_sec)));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn preferred_dm_beacon_index(keys: &NodeKeys) -> u32 {
+    match keys.slot_path.as_slice() {
+        [] | [0] => 0,
+        [r0] => (*r0).clamp(1, 7),
+        [0, c0] => (1 + *c0).min(15),
+        [r0, c0, rest @ ..] => {
+            let extra: u32 = rest.iter().copied().fold(0u32, u32::wrapping_add);
+            2 + ((*r0)
+                .wrapping_add(*c0)
+                .wrapping_add(extra)
+                .wrapping_add(rest.len() as u32)
+                % 14)
+        }
+    }
+}
+
 pub(crate) async fn discover_dm_slots_from_beacons_async(
     node: &Arc<SubverseNode>,
     peer_assoc: &Item,
     keys: &NodeKeys,
     sender_root: &str,
     recipient_root: &str,
-    peer_dh_pub: &[u8; 32],
-    sender_author_pk: Option<&[u8; 32]>,
-) -> Vec<String> {
-    let cursor_key = format!("{sender_root}->{recipient_root}");
-    let mut cursor = {
-        let g = node.inner.lock().unwrap();
-        g.dm_beacon_cursors.get(&cursor_key).copied().unwrap_or(0)
+    rv_token: Option<[u8; 32]>,
+    sender_dm_out_secret: Option<[u8; 32]>,
+) -> Vec<(String, Option<[u8; 32]>)> {
+    let is_incoming = recipient_root == keys.root_address;
+    let cursor_key = match rv_token {
+        Some(ref t) => format!("{sender_root}->{recipient_root}:rv:{}", hex::encode(&t[..6])),
+        None => format!("{sender_root}->{recipient_root}"),
     };
-    let mut found = Vec::new();
-    for idx in 0..cursor {
-        let rcap = keys.derive_dm_beacon_read_cap_pair(
-            sender_root,
-            recipient_root,
-            peer_dh_pub,
-            sender_author_pk,
-            idx,
-        );
-        let (items, _) = read_stream_with_frontier(&node.db_path, &rcap.stream_id);
-        for it in &items {
-            if let Some(e) = extract_assoc_entries(it) {
-                if e.get("type").and_then(item_as_str).as_deref() == Some("DmSlotBeacon") {
-                    if let Some(s) = e.get("slot").and_then(item_as_str) {
-                        found.push(s);
-                    }
+    let saved_window = {
+        let g = node.inner.lock().unwrap();
+        g.dm_beacon_cursors.get(&cursor_key).copied().unwrap_or(3)
+    };
+    let mut found: Vec<(String, Option<[u8; 32]>)> = Vec::new();
+    let mut local_ts = [0u64; 16];
+    let mut max_occupied: Option<u32> = None;
+    for idx in 0..16u32 {
+        let Some(rcap) =
+            derive_dm_beacon_read_cap(sender_root, recipient_root, rv_token.as_ref(), idx)
+        else {
+            break;
+        };
+        let ts = stream_tree_size_in_store(&node.db_path, &rcap.stream_id);
+        local_ts[idx as usize] = ts;
+        if ts > 0 {
+            max_occupied = Some(idx);
+            let (items, _) = read_stream_with_frontier(&node.db_path, &rcap.stream_id);
+            for it in &items {
+                if let Some(hit) = parse_dm_beacon_item_for_viewer(
+                    it,
+                    sender_root,
+                    recipient_root,
+                    is_incoming.then_some(&keys.dh_secret),
+                    sender_dm_out_secret.as_ref(),
+                ) {
+                    found.push(hit);
                 }
             }
         }
     }
-    while cursor < 16 {
-        let end = (cursor + 2).min(16);
-        let indices: Vec<u32> = (cursor..end).collect();
-        let futs = indices.iter().map(|&idx| {
-            let pa = peer_assoc.clone();
-            let dbp = node.db_path.clone();
-            let rcap = keys.derive_dm_beacon_read_cap_pair(
-                sender_root,
-                recipient_root,
-                peer_dh_pub,
-                sender_author_pk,
-                idx,
-            );
-            async move {
-                let _ = register_read_cap_in_store(&dbp, &rcap);
-                let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
-                    (fit!("id"), rcap.stream_id.clone().fit()),
-                    (fit!("pubkey"), rcap.pubkey.to_vec().fit()),
-                    (fit!("encrypted"), true.fit()),
-                    (fit!("share"), true.fit()),
-                    (fit!("timeout-ms"), Item::Int(350)),
-                ];
-                if let Some(ref k) = rcap.key {
-                    pairs.push((fit!("key"), k.to_vec().fit()));
-                }
-                if let Some(ref s) = rcap.secret {
-                    pairs.push((fit!("secret"), s.to_vec().fit()));
-                }
-                if let Some(ref sh) = rcap.script_hash {
-                    pairs.push((fit!("script-hash"), sh.to_vec().fit()));
-                }
-                if let Some(ref rid) = rcap.root_id {
-                    pairs.push((fit!("root-id"), rid.to_vec().fit()));
-                }
-                let _ = kcats_p2p::stream_sync(pa, assoc::Association::derive_iter(pairs).fit())
-                    .into_future()
-                    .await;
-                let ts = stream_tree_size_in_store(&dbp, &rcap.stream_id);
-                let mut slots = Vec::new();
-                if ts > 0 {
-                    let (items, _) = read_stream_with_frontier(&dbp, &rcap.stream_id);
-                    for it in &items {
-                        if let Some(e) = extract_assoc_entries(it) {
-                            if e.get("type").and_then(item_as_str).as_deref() == Some("DmSlotBeacon")
-                            {
-                                if let Some(s) = e.get("slot").and_then(item_as_str) {
-                                    slots.push(s);
-                                }
+
+    let is_online = kcats_p2p::peer_runtime_info(peer_assoc.clone())
+        .into_future()
+        .await
+        .is_ok_and(|info| !info.connected_peers.is_empty());
+    let mut window_end = saved_window
+        .max(max_occupied.map(|m| m + 2).unwrap_or(3))
+        .clamp(3, 16);
+    if is_online {
+        let mut probed_empty: HashSet<u32> = HashSet::new();
+        loop {
+            let indices: Vec<u32> = (0..window_end)
+                .filter(|&idx| local_ts[idx as usize] == 0 && !probed_empty.contains(&idx))
+                .collect();
+            if indices.is_empty() {
+                break;
+            }
+            let s_root_owned = sender_root.to_string();
+            let r_root_owned = recipient_root.to_string();
+            let my_kem_sk = is_incoming.then_some(keys.dh_secret);
+            let futs = indices.iter().filter_map(|&idx| {
+                let rcap = derive_dm_beacon_read_cap(
+                    &s_root_owned,
+                    &r_root_owned,
+                    rv_token.as_ref(),
+                    idx,
+                )?;
+                let pa = peer_assoc.clone();
+                let dbp = node.db_path.clone();
+                let sr = s_root_owned.clone();
+                let rr = r_root_owned.clone();
+                Some(async move {
+                    let _ = register_read_cap_in_store(&dbp, &rcap);
+                    let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+                        (fit!("id"), rcap.stream_id.clone().fit()),
+                        (fit!("pubkey"), rcap.pubkey.clone().fit()),
+                        (fit!("encrypted"), false.fit()),
+                        (fit!("share"), true.fit()),
+                        (fit!("timeout-ms"), Item::Int(650)),
+                    ];
+                    if let Some(ref sh) = rcap.script_hash {
+                        pairs.push((fit!("script-hash"), sh.to_vec().fit()));
+                    }
+                    if let Some(ref rid) = rcap.root_id {
+                        pairs.push((fit!("root-id"), rid.to_vec().fit()));
+                    }
+                    let _ =
+                        kcats_p2p::stream_sync(pa, assoc::Association::derive_iter(pairs).fit())
+                            .into_future()
+                            .await;
+                    let ts = stream_tree_size_in_store(&dbp, &rcap.stream_id);
+                    let mut hits = Vec::new();
+                    if ts > 0 {
+                        let (items, _) = read_stream_with_frontier(&dbp, &rcap.stream_id);
+                        for it in &items {
+                            if let Some(hit) = parse_dm_beacon_item_for_viewer(
+                                it,
+                                &sr,
+                                &rr,
+                                my_kem_sk.as_ref(),
+                                sender_dm_out_secret.as_ref(),
+                            ) {
+                                hits.push(hit);
                             }
                         }
                     }
+                    (idx, ts, hits)
+                })
+            });
+            let mut results = join_all_tokio(futs).await;
+            results.sort_by_key(|(idx, _, _)| *idx);
+            for (idx, ts, hits) in results {
+                local_ts[idx as usize] = ts;
+                if ts > 0 {
+                    found.extend(hits);
+                    max_occupied = Some(max_occupied.map_or(idx, |m| m.max(idx)));
+                } else {
+                    probed_empty.insert(idx);
                 }
-                (idx, ts, slots)
             }
-        });
-        let mut results = join_all_tokio(futs).await;
-        results.sort_by_key(|(idx, _, _)| *idx);
-        let mut advanced_all = true;
-        for (idx, ts, slots) in results {
-            if ts > 0 {
-                found.extend(slots);
-                if idx == cursor {
-                    cursor = cursor.saturating_add(1);
-                }
+            if max_occupied.is_some_and(|m| m + 1 >= window_end) && window_end < 16 {
+                window_end = (window_end + 3).min(16);
             } else {
-                advanced_all = false;
+                break;
             }
-        }
-        if !advanced_all {
-            break;
         }
     }
     node.inner
         .lock()
         .unwrap()
         .dm_beacon_cursors
-        .insert(cursor_key, cursor);
-    sanitize_slot_list(found)
+        .insert(cursor_key, window_end);
+    found
 }
 
 pub(crate) async fn announce_dm_slot_async(
     node: &Arc<SubverseNode>,
     owner_root_opt: Option<String>,
     peer_root: &str,
-    peer_dh_pub: [u8; 32],
+    peer_dh_pub: Vec<u8>,
 ) {
-    let keys = {
-        let g = node.inner.lock().unwrap();
-        owner_root_opt
-            .as_deref()
-            .and_then(|r| g.personas_keys.get(r).cloned())
-            .unwrap_or_else(|| node.keys_snapshot())
-    };
-    if !keys.provisioned || keys.device_slot_hex.is_empty() {
+    if peer_dh_pub.is_empty() {
         return;
     }
-    let peer_assoc = node.inner.lock().unwrap().peer_assoc.clone();
-    for k in 0..16u32 {
-        let rcap = keys.derive_dm_beacon_read_cap_pair(
-            &keys.root_address,
-            peer_root,
-            &peer_dh_pub,
-            None,
-            k,
-        );
-        let _ = register_read_cap_in_store(&node.db_path, &rcap);
-        if stream_tree_size_in_store(&node.db_path, &rcap.stream_id) == 0 {
-            let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
-                (fit!("id"), rcap.stream_id.clone().fit()),
-                (fit!("pubkey"), rcap.pubkey.to_vec().fit()),
-                (fit!("encrypted"), true.fit()),
-                (fit!("share"), true.fit()),
-                (fit!("timeout-ms"), Item::Int(350)),
-            ];
-            if let Some(ref key) = rcap.key {
-                pairs.push((fit!("key"), key.to_vec().fit()));
-            }
-            if let Some(ref s) = rcap.secret {
-                pairs.push((fit!("secret"), s.to_vec().fit()));
-            }
-            if let Some(ref sh) = rcap.script_hash {
-                pairs.push((fit!("script-hash"), sh.to_vec().fit()));
-            }
-            if let Some(ref rid) = rcap.root_id {
-                pairs.push((fit!("root-id"), rid.to_vec().fit()));
-            }
-            let _ = kcats_p2p::stream_sync(
-                peer_assoc.clone(),
-                assoc::Association::derive_iter(pairs).fit(),
-            )
-            .into_future()
-            .await;
+    let (keys, wid, peer_assoc, dm_out_secret, rv_token, persist_writes) = {
+        let mut g = node.inner.lock().unwrap();
+        let keys = owner_root_opt
+            .as_deref()
+            .and_then(|r| g.personas_keys.get(r).cloned())
+            .unwrap_or_else(|| node.keys_snapshot());
+        if !keys.provisioned || keys.device_slot_hex.is_empty() {
+            return;
         }
-        if stream_tree_size_in_store(&node.db_path, &rcap.stream_id) > 0 {
-            let (items, _) = read_stream_with_frontier(&node.db_path, &rcap.stream_id);
-            let already = items.iter().any(|it| {
-                extract_assoc_entries(it).is_some_and(|e| {
-                    e.get("type").and_then(item_as_str).as_deref() == Some("DmSlotBeacon")
-                        && e.get("slot").and_then(item_as_str).as_deref()
-                            == Some(keys.device_slot_hex.as_str())
-                })
-            });
-            if already {
-                return;
+        let wid = peer_weave_id_for_persona(keys.persona_index, &keys.root_address, peer_root);
+        let c_opt = g
+            .persona_contacts
+            .get(&keys.root_address)
+            .and_then(|m| m.get(peer_root))
+            .or_else(|| g.contacts.get(peer_root));
+        let mut out_opt = c_opt
+            .and_then(|c| c.dm_out_secret)
+            .or_else(|| g.weaves.get(&wid).and_then(|w| w.dm_out_secret));
+        let rv_opt = c_opt
+            .and_then(|c| c.intro_rv_token)
+            .or_else(|| g.weaves.get(&wid).and_then(|w| w.intro_rv_token));
+        let mut writes = Vec::new();
+        let out_sec = out_opt.take().unwrap_or_else(|| {
+            let s = seed::os_csprng_32()
+                .map(|z| *z)
+                .unwrap_or_else(|_| {
+                    hkdf_derive_32(
+                        &keys.dh_secret,
+                        b"subverse-dm-out-fallback-v2",
+                        peer_root.as_bytes(),
+                    )
+                });
+            if let Some(w) = g.weaves.get_mut(&wid) {
+                w.dm_out_secret = Some(s);
             }
+            let mut updated_c = None;
+            if let Some(c) = g
+                .persona_contacts
+                .entry(keys.root_address.clone())
+                .or_default()
+                .get_mut(peer_root)
+            {
+                c.dm_out_secret = Some(s);
+                updated_c = Some(c.clone());
+            }
+            if keys.root_address == g.active_root_address {
+                if let Some(c) = g.contacts.get_mut(peer_root) {
+                    c.dm_out_secret = Some(s);
+                    if updated_c.is_none() {
+                        updated_c = Some(c.clone());
+                    }
+                }
+            }
+            if let Some(c) = updated_c {
+                queue_role_write(
+                    &keys,
+                    &mut g,
+                    "contacts",
+                    build_peer_contact_item(&c),
+                    &mut writes,
+                );
+            }
+            s
+        });
+        (keys, wid, g.peer_assoc.clone(), out_sec, rv_opt, writes)
+    };
+    if !persist_writes.is_empty() {
+        flush_pending_writes_async(&peer_assoc, persist_writes).await;
+    }
+
+    let is_online = kcats_p2p::peer_runtime_info(peer_assoc.clone())
+        .into_future()
+        .await
+        .is_ok_and(|info| !info.connected_peers.is_empty());
+    if !is_online {
+        return;
+    }
+
+    let grant_payload = DmBeaconGrantPayload {
+        slot: keys.device_slot_hex.clone(),
+        dm_secret: dm_out_secret,
+    };
+    let Ok(raw_grant) = serde_json::to_vec(&grant_payload) else {
+        return;
+    };
+    let raw_grant_z = Zeroizing::new(raw_grant);
+    let ctx = format!("subverse-dm-grant-v2:{}->{peer_root}", keys.root_address);
+    let Ok(sealed_grant) = seed::seal_for_kem_pubkey(&peer_dh_pub, ctx.as_bytes(), &raw_grant_z)
+    else {
+        return;
+    };
+    let self_key = hkdf_derive_32(&dm_out_secret, b"subverse-dm-self-box-v2", b"slot");
+    let Ok(self_box) = aead_seal(
+        &self_key,
+        &[],
+        b"dm-self-slot-v2",
+        keys.device_slot_hex.as_bytes(),
+    ) else {
+        return;
+    };
+
+    let preferred_k = preferred_dm_beacon_index(&keys);
+    let mut candidate_order: Vec<u32> = Vec::with_capacity(16);
+    candidate_order.push(preferred_k);
+    for k in 0..16u32 {
+        if k != preferred_k {
+            candidate_order.push(k);
+        }
+    }
+
+    let token_modes: Vec<Option<[u8; 32]>> = match rv_token {
+        Some(tok) => vec![Some(tok)],
+        None => vec![None],
+    };
+    let mut all_announced = true;
+    for tok_opt in token_modes {
+        let mut this_mode_ok = false;
+        for k in 0..16u32 {
+            let Some(rcap) = derive_dm_beacon_read_cap(
+                &keys.root_address,
+                peer_root,
+                tok_opt.as_ref(),
+                k,
+            ) else {
+                break;
+            };
+            if stream_tree_size_in_store(&node.db_path, &rcap.stream_id) > 0 {
+                let (items, _) = read_stream_with_frontier(&node.db_path, &rcap.stream_id);
+                let already = items.iter().any(|it| {
+                    parse_dm_beacon_item_for_viewer(
+                        it,
+                        &keys.root_address,
+                        peer_root,
+                        None,
+                        Some(&dm_out_secret),
+                    )
+                    .is_some_and(|(s, _)| s == keys.device_slot_hex)
+                });
+                if already {
+                    if let Some(opts) =
+                        keys.derive_dm_beacon_open_opts(peer_root, tok_opt.as_ref(), k)
+                    {
+                        let _ = kcats_p2p::stream_open(peer_assoc.clone(), opts)
+                            .into_future()
+                            .await;
+                    }
+                    this_mode_ok = true;
+                    break;
+                }
+            }
+        }
+        if this_mode_ok {
             continue;
         }
-        let wcap = keys.derive_dm_beacon_write_cap(peer_root, &peer_dh_pub, k);
-        let _ = register_write_cap_in_store(&node.db_path, &wcap);
-        let beacon_item: Item = assoc::Association::derive_iter([
-            (fit!("type"), fit!("DmSlotBeacon")),
-            (fit!("id"), fit!("dm_beacon")),
-            (fit!("slot"), keys.device_slot_hex.clone().fit()),
-        ])
-        .fit();
-        let _ = put_items_to_write_stream_async(&peer_assoc, &wcap, &[beacon_item]).await;
-        return;
+        for &k in &candidate_order {
+            let Some(rcap) = derive_dm_beacon_read_cap(
+                &keys.root_address,
+                peer_root,
+                tok_opt.as_ref(),
+                k,
+            ) else {
+                break;
+            };
+            let _ = register_read_cap_in_store(&node.db_path, &rcap);
+            if stream_tree_size_in_store(&node.db_path, &rcap.stream_id) == 0 {
+                let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+                    (fit!("id"), rcap.stream_id.clone().fit()),
+                    (fit!("pubkey"), rcap.pubkey.clone().fit()),
+                    (fit!("encrypted"), false.fit()),
+                    (fit!("share"), true.fit()),
+                    (fit!("timeout-ms"), Item::Int(500)),
+                ];
+                if let Some(ref sh) = rcap.script_hash {
+                    pairs.push((fit!("script-hash"), sh.to_vec().fit()));
+                }
+                if let Some(ref rid) = rcap.root_id {
+                    pairs.push((fit!("root-id"), rid.to_vec().fit()));
+                }
+                let _ = kcats_p2p::stream_sync(
+                    peer_assoc.clone(),
+                    assoc::Association::derive_iter(pairs).fit(),
+                )
+                .into_future()
+                .await;
+            }
+            if stream_tree_size_in_store(&node.db_path, &rcap.stream_id) > 0 {
+                let (items, _) = read_stream_with_frontier(&node.db_path, &rcap.stream_id);
+                let already = items.iter().any(|it| {
+                    parse_dm_beacon_item_for_viewer(
+                        it,
+                        &keys.root_address,
+                        peer_root,
+                        None,
+                        Some(&dm_out_secret),
+                    )
+                    .is_some_and(|(s, _)| s == keys.device_slot_hex)
+                });
+                if already {
+                    if let Some(opts) =
+                        keys.derive_dm_beacon_open_opts(peer_root, tok_opt.as_ref(), k)
+                    {
+                        let _ = kcats_p2p::stream_open(peer_assoc.clone(), opts)
+                            .into_future()
+                            .await;
+                    }
+                    this_mode_ok = true;
+                    break;
+                }
+                continue;
+            }
+            let Some(opts) = keys.derive_dm_beacon_open_opts(peer_root, tok_opt.as_ref(), k) else {
+                break;
+            };
+            if let Ok(Item::StreamIn(s)) = kcats_p2p::stream_open(peer_assoc.clone(), opts)
+                .into_future()
+                .await
+            {
+                let beacon_item: Item = assoc::Association::derive_iter([
+                    (fit!("type"), fit!("DmSlotBeacon")),
+                    (fit!("id"), fit!("dm_beacon")),
+                    (fit!("self_box"), self_box.clone().fit()),
+                    (fit!("sealed_grant"), sealed_grant.clone().fit()),
+                ])
+                .fit();
+                let _ = s.put_batch(&[beacon_item]).into_future().await;
+                this_mode_ok = true;
+                break;
+            }
+        }
+        if !this_mode_ok {
+            all_announced = false;
+        }
+    }
+    if all_announced {
+        node.inner.lock().unwrap().announced_dm_weaves.insert(wid);
     }
 }
 
@@ -2117,7 +2385,16 @@ pub(crate) async fn poll_peer_dm_slots_async(node: &Arc<SubverseNode>) {
     }
     let (peer_assoc, peers) = {
         let g = node.inner.lock().unwrap();
-        let list: Vec<(String, String, [u8; 32], Option<[u8; 32]>, Option<String>)> = g
+        let list: Vec<(
+            String,
+            String,
+            Vec<u8>,
+            Option<Vec<u8>>,
+            Option<String>,
+            Option<[u8; 32]>,
+            Option<[u8; 32]>,
+            Option<[u8; 32]>,
+        )> = g
             .weaves
             .iter()
             .filter_map(|(wid, w)| {
@@ -2125,9 +2402,12 @@ pub(crate) async fn poll_peer_dm_slots_async(node: &Arc<SubverseNode>) {
                     Some((
                         wid.clone(),
                         w.peer_root.clone()?,
-                        w.peer_dh_pub?,
-                        w.peer_author_pk,
+                        w.peer_dh_pub.clone()?,
+                        w.peer_author_pk.clone(),
                         w.owner_root.clone(),
+                        w.dm_out_secret,
+                        w.dm_in_secret,
+                        w.intro_rv_token,
                     ))
                 } else {
                     None
@@ -2141,47 +2421,100 @@ pub(crate) async fn poll_peer_dm_slots_async(node: &Arc<SubverseNode>) {
     let mut all_links: Vec<(String, String, i64)> = Vec::new();
     let mut all_auto_intros: Vec<PendingAutoIntro> = Vec::new();
     let mut updated_wids: Vec<String> = Vec::new();
+    let mut contact_secret_writes: Vec<(StreamWriteCap, Vec<Item>)> = Vec::new();
 
-    for (wid, peer_root, peer_dh_pub, peer_author_pk, owner_root_opt) in peers {
-        let keys = {
+    for (
+        wid,
+        peer_root,
+        peer_dh_pub,
+        peer_author_pk,
+        owner_root_opt,
+        w_dm_out,
+        w_dm_in,
+        w_rv_tok,
+    ) in peers
+    {
+        let (keys, eff_dm_out, eff_dm_in, eff_rv_tok) = {
             let g = node.inner.lock().unwrap();
-            owner_root_opt
+            let k = owner_root_opt
                 .as_deref()
                 .and_then(|r| g.personas_keys.get(r).cloned())
-                .unwrap_or_else(|| active_keys.clone())
+                .unwrap_or_else(|| active_keys.clone());
+            let c_opt = g
+                .persona_contacts
+                .get(&k.root_address)
+                .and_then(|m| m.get(&peer_root))
+                .or_else(|| g.contacts.get(&peer_root));
+            (
+                k,
+                w_dm_out.or_else(|| c_opt.and_then(|c| c.dm_out_secret)),
+                w_dm_in.or_else(|| c_opt.and_then(|c| c.dm_in_secret)),
+                w_rv_tok.or_else(|| c_opt.and_then(|c| c.intro_rv_token)),
+            )
         };
         if !keys.provisioned || (keys.is_anonymous && !keys.root_published) {
             continue;
         }
-        let peer_slots = discover_dm_slots_from_beacons_async(
+        let mut peer_hits = discover_dm_slots_from_beacons_async(
             node,
             &peer_assoc,
             &keys,
             &peer_root,
             &keys.root_address,
-            &peer_dh_pub,
-            peer_author_pk.as_ref(),
-        )
-        .await;
-        let own_remote_slots = discover_dm_slots_from_beacons_async(
-            node,
-            &peer_assoc,
-            &keys,
-            &keys.root_address,
-            &peer_root,
-            &peer_dh_pub,
+            eff_rv_tok,
             None,
         )
         .await;
-
-        let my_out_sid = keys.derive_my_dm_out_cap(&peer_root, &peer_dh_pub).stream_id;
-        let should_announce = stream_tree_size_in_store(&node.db_path, &my_out_sid) > 0
-            && (!own_remote_slots.contains(&keys.device_slot_hex)
-                || !node.inner.lock().unwrap().announced_dm_weaves.contains(&wid));
-        if should_announce {
-            node.inner.lock().unwrap().announced_dm_weaves.insert(wid.clone());
-            announce_dm_slot_async(node, owner_root_opt.clone(), &peer_root, peer_dh_pub).await;
+        if eff_rv_tok.is_some() && peer_hits.is_empty() {
+            peer_hits.extend(
+                discover_dm_slots_from_beacons_async(
+                    node,
+                    &peer_assoc,
+                    &keys,
+                    &peer_root,
+                    &keys.root_address,
+                    None,
+                    None,
+                )
+                .await,
+            );
         }
+        let own_hits = discover_dm_slots_from_beacons_async(
+            node,
+            &peer_assoc,
+            &keys,
+            &keys.root_address,
+            &peer_root,
+            eff_rv_tok,
+            eff_dm_out,
+        )
+        .await;
+        let own_beacon_slots: Vec<String> =
+            sanitize_slot_list(own_hits.into_iter().map(|(s, _)| s));
+        let all_own_slots: Vec<String> = sanitize_slot_list(
+            own_beacon_slots
+                .iter()
+                .cloned()
+                .chain(keys.known_device_slots.iter().cloned()),
+        );
+
+        let should_announce = if let Some(ref out_sec) = eff_dm_out {
+            let my_out_sid = keys.derive_my_dm_out_cap(&peer_root, out_sec).stream_id;
+            !node.inner.lock().unwrap().announced_dm_weaves.contains(&wid)
+                || (stream_tree_size_in_store(&node.db_path, &my_out_sid) > 0
+                    && !own_beacon_slots.contains(&keys.device_slot_hex))
+        } else {
+            true
+        };
+        if should_announce {
+            announce_dm_slot_async(node, owner_root_opt.clone(), &peer_root, peer_dh_pub.clone())
+                .await;
+        }
+
+        let peer_slots: Vec<String> =
+            sanitize_slot_list(peer_hits.iter().map(|(s, _)| s.clone()));
+        let discovered_in_secret: Option<[u8; 32]> =
+            peer_hits.iter().rev().find_map(|(_, sec)| *sec).or(eff_dm_in);
 
         let mut g = node.inner.lock().unwrap();
         let owner_roles = g
@@ -2190,6 +2523,7 @@ pub(crate) async fn poll_peer_dm_slots_async(node: &Arc<SubverseNode>) {
             .unwrap_or(&g.role_caps)
             .clone();
         let contacts_sids = keys.all_contacts_stream_ids(&owner_roles);
+        let mut updated_contact_to_persist: Option<PeerContactInfo> = None;
         if let Some(c) = g
             .persona_contacts
             .entry(keys.root_address.clone())
@@ -2198,70 +2532,129 @@ pub(crate) async fn poll_peer_dm_slots_async(node: &Arc<SubverseNode>) {
         {
             let mut merged = c.known_device_slots.clone();
             merged.extend(peer_slots.iter().cloned());
-            c.known_device_slots = sanitize_slot_list(merged);
+            let clean_merged = sanitize_slot_list(merged);
+            let mut c_dirty = false;
+            if clean_merged != c.known_device_slots {
+                c.known_device_slots = clean_merged;
+                c_dirty = true;
+            }
+            if discovered_in_secret.is_some() && c.dm_in_secret != discovered_in_secret {
+                c.dm_in_secret = discovered_in_secret;
+                c_dirty = true;
+            }
+            if c_dirty {
+                updated_contact_to_persist = Some(c.clone());
+            }
         }
         if keys.root_address == g.active_root_address {
             if let Some(c) = g.contacts.get_mut(&peer_root) {
                 let mut merged = c.known_device_slots.clone();
                 merged.extend(peer_slots.iter().cloned());
                 c.known_device_slots = sanitize_slot_list(merged);
+                if discovered_in_secret.is_some() {
+                    c.dm_in_secret = discovered_in_secret;
+                }
             }
         }
-        let SessionInner {
-            ref mut weaves,
-            ref contacts,
-            ref persona_contacts,
-            ref mut pending_intros,
-            ref mut pending_intro_dh,
-            ref mut pending_intro_slots,
-            ref mut intro_statuses,
-            ..
-        } = *g;
-        let owner_contacts = persona_contacts.get(&keys.root_address).unwrap_or(contacts);
-        if let Some(w) = weaves.get_mut(&wid) {
-            let mut added = false;
-            for slot in &peer_slots {
-                let rcap = keys.derive_peer_in_cap_for_slot(
-                    &peer_root,
-                    &peer_dh_pub,
-                    peer_author_pk.as_ref(),
-                    Some(slot),
-                );
-                grant_stream_to_persona(&node.db_path, &keys.root_address, &rcap.stream_id);
-                if !w.input_caps.iter().any(|c| c.stream_id == rcap.stream_id) {
-                    w.input_caps.push(rcap);
-                    added = true;
+        if let Some(ref c_pers) = updated_contact_to_persist {
+            queue_role_write(
+                &keys,
+                &mut g,
+                "contacts",
+                build_peer_contact_item(c_pers),
+                &mut contact_secret_writes,
+            );
+        }
+        let mut weave_secret_dirty = false;
+        {
+            let SessionInner {
+                ref mut weaves,
+                ref contacts,
+                ref persona_contacts,
+                ref mut pending_intros,
+                ref mut pending_intro_dh,
+                ref mut pending_intro_rv,
+                ref mut pending_intro_slots,
+                ref mut intro_statuses,
+                ..
+            } = *g;
+            let owner_contacts = persona_contacts.get(&keys.root_address).unwrap_or(contacts);
+            if let Some(w) = weaves.get_mut(&wid) {
+                let mut added = false;
+                if discovered_in_secret.is_some() && w.dm_in_secret != discovered_in_secret {
+                    w.dm_in_secret = discovered_in_secret;
+                    weave_secret_dirty = true;
                 }
-            }
-            for slot in &own_remote_slots {
-                let rcap = keys.derive_my_dm_read_cap_for_slot(&peer_root, &peer_dh_pub, slot);
-                grant_stream_to_persona(&node.db_path, &keys.root_address, &rcap.stream_id);
-                if !w.input_caps.iter().any(|c| c.stream_id == rcap.stream_id) {
-                    w.input_caps.push(rcap);
-                    added = true;
+                for (slot, hit_sec_opt) in &peer_hits {
+                    if let Some(in_sec) = (*hit_sec_opt).or(discovered_in_secret) {
+                        let rcap = keys.derive_peer_in_cap_for_slot(
+                            &peer_root,
+                            &in_sec,
+                            peer_author_pk.as_deref(),
+                            Some(slot),
+                        );
+                        grant_stream_to_persona(&node.db_path, &keys.root_address, &rcap.stream_id);
+                        if !w.input_caps.iter().any(|c| c.stream_id == rcap.stream_id) {
+                            w.input_caps.push(rcap);
+                            added = true;
+                        }
+                    }
                 }
-            }
-            if added {
-                let mut ictx = HydrateIntroContext {
-                    self_root: &keys.root_address,
-                    self_dh_sk: &keys.dh_secret,
-                    contacts_sids,
-                    contacts: owner_contacts,
-                    pending_intros,
-                    pending_intro_dh,
-                    pending_intro_slots,
-                    intro_statuses,
-                    pending_links: Vec::new(),
-                    pending_auto_intros: Vec::new(),
-                };
-                for (c, f) in hydrate_weave_inputs_sync(&node.db_path, w, Some(&mut ictx)) {
-                    all_watchers.push((wid.clone(), c, f));
+                if let Some(ref in_sec) = discovered_in_secret {
+                    for slot in &peer_slots {
+                        let rcap = keys.derive_peer_in_cap_for_slot(
+                            &peer_root,
+                            in_sec,
+                            peer_author_pk.as_deref(),
+                            Some(slot),
+                        );
+                        grant_stream_to_persona(&node.db_path, &keys.root_address, &rcap.stream_id);
+                        if !w.input_caps.iter().any(|c| c.stream_id == rcap.stream_id) {
+                            w.input_caps.push(rcap);
+                            added = true;
+                        }
+                    }
                 }
-                all_links.extend(ictx.pending_links);
-                all_auto_intros.extend(ictx.pending_auto_intros);
-                updated_wids.push(wid);
+                if let Some(ref out_sec) = w.dm_out_secret.or(eff_dm_out) {
+                    for slot in &all_own_slots {
+                        let rcap =
+                            keys.derive_my_dm_read_cap_for_slot(&peer_root, out_sec, slot);
+                        grant_stream_to_persona(&node.db_path, &keys.root_address, &rcap.stream_id);
+                        if !w.input_caps.iter().any(|c| c.stream_id == rcap.stream_id) {
+                            w.input_caps.push(rcap);
+                            added = true;
+                        }
+                    }
+                }
+                if added {
+                    let mut ictx = HydrateIntroContext {
+                        self_root: &keys.root_address,
+                        self_dh_sk: &keys.dh_secret,
+                        contacts_sids,
+                        contacts: owner_contacts,
+                        pending_intros,
+                        pending_intro_dh,
+                        pending_intro_rv,
+                        pending_intro_slots,
+                        intro_statuses,
+                        pending_links: Vec::new(),
+                        pending_auto_intros: Vec::new(),
+                    };
+                    for (c, f) in hydrate_weave_inputs_sync(&node.db_path, w, Some(&mut ictx)) {
+                        all_watchers.push((wid.clone(), c, f));
+                    }
+                    all_links.extend(ictx.pending_links);
+                    all_auto_intros.extend(ictx.pending_auto_intros);
+                    updated_wids.push(wid.clone());
+                }
             }
         }
+        if weave_secret_dirty {
+            queue_weave_persist(&keys, &mut g, &wid, &mut contact_secret_writes);
+        }
+    }
+    if !contact_secret_writes.is_empty() {
+        flush_pending_writes_async(&peer_assoc, contact_secret_writes).await;
     }
 
     if !all_links.is_empty() || !all_auto_intros.is_empty() {
@@ -2328,6 +2721,28 @@ pub(crate) async fn poll_peer_dm_slots_async(node: &Arc<SubverseNode>) {
             spawn_unwatched_contact_profiles(node);
             spawn_weave_local_input_pumps(node);
             node.wake_mesh_worker();
+            let weak_poll = Arc::downgrade(node);
+            let auto_wids: Vec<String> = auto_added.iter().map(|(w, _, _)| w.clone()).collect();
+            TOKIO_RT.spawn(async move {
+                for delay_ms in [350u64, 750, 1200, 1800, 2500] {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let Some(n) = weak_poll.upgrade() else {
+                        return;
+                    };
+                    let all_in = {
+                        let g = n.inner.lock().unwrap();
+                        auto_wids.iter().all(|wid| {
+                            g.weaves
+                                .get(wid)
+                                .is_none_or(|w| w.dm_in_secret.is_some())
+                        })
+                    };
+                    if all_in {
+                        return;
+                    }
+                    n.wake_mesh_worker();
+                }
+            });
         }
     }
     if !all_watchers.is_empty() {
@@ -2422,7 +2837,7 @@ async fn process_commit_scan(
                 || matches_module;
             if matches_weave {
                 if let Some(last) = w.items.last() {
-                    let prev = preview_summary_for_item(db_path, &last.item);
+                    let prev = preview_summary_for_weave_record(db_path, w, &last.item);
                     w.preview_update(&prev);
                 }
                 wids.push(wid.clone());
@@ -2912,7 +3327,7 @@ pub(crate) fn spawn_role_stream_watcher(
                                     (res, g.drawer_state.clone())
                                 };
                                 if let Some(ref dr) = drawer_to_save {
-                                    let _ = save_drawer_state(&node_live.host, dr);
+                                    let _ = save_drawer_state(&node_live.host, &node_live.db_path, dr);
                                 }
                                 if let Some((_rec, new_pkeys, new_proles, _)) = new_info {
                                     if let Some(ccap) = new_proles.get("contacts").cloned() {
@@ -3083,9 +3498,12 @@ pub(crate) fn spawn_role_stream_watcher(
                                 if let (Some(root_addr), Some(dev), Some(dh_pk)) = (
                                     e.get("root_address").and_then(item_as_str),
                                     e.get("device_name").and_then(item_as_str),
-                                    e.get("dh_pubkey").and_then(extract_bytes_32),
+                                    e.get("dh_pubkey").and_then(extract_var_bytes),
                                 ) {
-                                    let auth_pk = e.get("author_pubkey").and_then(extract_bytes_32);
+                                    let auth_pk = e.get("author_pubkey").and_then(extract_var_bytes);
+                                    let item_dm_out = e.get("dm_out_secret").and_then(extract_bytes_32);
+                                    let item_dm_in = e.get("dm_in_secret").and_then(extract_bytes_32);
+                                    let item_rv_tok = e.get("intro_rv_token").and_then(extract_bytes_32);
                                     let item_slots = match e.get("device_slots") {
                                         Some(Item::List(l)) => {
                                             sanitize_slot_list(l.iter().filter_map(item_as_str))
@@ -3114,17 +3532,37 @@ pub(crate) fn spawn_role_stream_watcher(
                                             .persona_contacts
                                             .entry(owner_keys.root_address.clone())
                                             .or_default();
-                                        let mut merged_slots = p_contacts
-                                            .get(&root_addr)
+                                        let prev_c = p_contacts.get(&root_addr).cloned();
+                                        let mut merged_slots = prev_c
+                                            .as_ref()
                                             .map(|c| c.known_device_slots.clone())
                                             .unwrap_or_default();
                                         merged_slots.extend(item_slots.iter().cloned());
                                         let merged_slots = sanitize_slot_list(merged_slots);
+                                        let eff_dh = if dh_pk.is_empty() {
+                                            prev_c
+                                                .as_ref()
+                                                .map(|c| c.dh_pubkey.clone())
+                                                .unwrap_or_default()
+                                        } else {
+                                            dh_pk
+                                        };
+                                        let eff_auth = auth_pk
+                                            .or_else(|| prev_c.as_ref().and_then(|c| c.author_pubkey.clone()));
+                                        let eff_dm_out = item_dm_out
+                                            .or_else(|| prev_c.as_ref().and_then(|c| c.dm_out_secret));
+                                        let eff_dm_in = item_dm_in
+                                            .or_else(|| prev_c.as_ref().and_then(|c| c.dm_in_secret));
+                                        let eff_rv_tok = item_rv_tok
+                                            .or_else(|| prev_c.as_ref().and_then(|c| c.intro_rv_token));
                                         let c_info = PeerContactInfo {
                                             root_address: root_addr.clone(),
                                             device_name: dev,
-                                            dh_pubkey: dh_pk,
-                                            author_pubkey: auth_pk,
+                                            dh_pubkey: eff_dh,
+                                            author_pubkey: eff_auth.clone(),
+                                            dm_out_secret: eff_dm_out,
+                                            dm_in_secret: eff_dm_in,
+                                            intro_rv_token: eff_rv_tok,
                                             known_device_slots: merged_slots.clone(),
                                             last_seen_ms: last_seen,
                                         };
@@ -3145,6 +3583,7 @@ pub(crate) fn spawn_role_stream_watcher(
                                                 ref persona_contacts,
                                                 ref mut pending_intros,
                                                 ref mut pending_intro_dh,
+                                                ref mut pending_intro_rv,
                                                 ref mut pending_intro_slots,
                                                 ref mut intro_statuses,
                                                 ..
@@ -3154,25 +3593,36 @@ pub(crate) fn spawn_role_stream_watcher(
                                                 .unwrap_or(contacts);
                                             if let Some(w) = weaves.get_mut(&pwid) {
                                                 let mut added = false;
-                                                for slot in &merged_slots {
-                                                    let rcap = owner_keys.derive_peer_in_cap_for_slot(
-                                                        &root_addr,
-                                                        &dh_pk,
-                                                        auth_pk.as_ref(),
-                                                        Some(slot),
-                                                    );
-                                                    grant_stream_to_persona(
-                                                        &node_live.db_path,
-                                                        &owner_keys.root_address,
-                                                        &rcap.stream_id,
-                                                    );
-                                                    if !w
-                                                        .input_caps
-                                                        .iter()
-                                                        .any(|c| c.stream_id == rcap.stream_id)
-                                                    {
-                                                        w.input_caps.push(rcap);
-                                                        added = true;
+                                                if eff_dm_out.is_some() && w.dm_out_secret.is_none() {
+                                                    w.dm_out_secret = eff_dm_out;
+                                                }
+                                                if eff_dm_in.is_some() && w.dm_in_secret != eff_dm_in {
+                                                    w.dm_in_secret = eff_dm_in;
+                                                }
+                                                if eff_rv_tok.is_some() && w.intro_rv_token.is_none() {
+                                                    w.intro_rv_token = eff_rv_tok;
+                                                }
+                                                if let Some(ref in_sec) = w.dm_in_secret {
+                                                    for slot in &merged_slots {
+                                                        let rcap = owner_keys.derive_peer_in_cap_for_slot(
+                                                            &root_addr,
+                                                            in_sec,
+                                                            eff_auth.as_deref(),
+                                                            Some(slot),
+                                                        );
+                                                        grant_stream_to_persona(
+                                                            &node_live.db_path,
+                                                            &owner_keys.root_address,
+                                                            &rcap.stream_id,
+                                                        );
+                                                        if !w
+                                                            .input_caps
+                                                            .iter()
+                                                            .any(|c| c.stream_id == rcap.stream_id)
+                                                        {
+                                                            w.input_caps.push(rcap);
+                                                            added = true;
+                                                        }
                                                     }
                                                 }
                                                 if added {
@@ -3183,6 +3633,7 @@ pub(crate) fn spawn_role_stream_watcher(
                                                         contacts: owner_c,
                                                         pending_intros,
                                                         pending_intro_dh,
+                                                        pending_intro_rv,
                                                         pending_intro_slots,
                                                         intro_statuses,
                                                         pending_links: Vec::new(),
@@ -3241,6 +3692,7 @@ pub(crate) fn spawn_role_stream_watcher(
                                     let mut g = node_live.inner.lock().unwrap();
                                     g.pending_intros.remove(&inv_id);
                                     g.pending_intro_dh.remove(&inv_id);
+                                    g.pending_intro_rv.remove(&inv_id);
                                     g.pending_intro_slots.remove(&inv_id);
                                     g.intro_statuses.insert(inv_id, st);
                                 }
@@ -3383,7 +3835,7 @@ pub(crate) fn spawn_public_profile_watcher(node: &Arc<SubverseNode>, peer_root: 
                                 &peer_assoc,
                                 &node_live.db_path,
                                 av_sid,
-                                peer_root_bytes,
+                                &peer_root_bytes,
                                 Some(peer_root_bytes),
                                 None,
                                 true,
@@ -3392,10 +3844,15 @@ pub(crate) fn spawn_public_profile_watcher(node: &Arc<SubverseNode>, peer_root: 
                         }
                     }
                     Some("DiffieHellmanKey") => {
-                        if let Some(new_dh) = e.get("pubkey").and_then(extract_bytes_32) {
+                        if let Some(new_dh) = e.get("pubkey").and_then(extract_var_bytes) {
                             let mut g = node_live.inner.lock().unwrap();
                             if let Some(c) = g.contacts.get_mut(&root_str) {
-                                c.dh_pubkey = new_dh;
+                                c.dh_pubkey = new_dh.clone();
+                            }
+                            for cmap in g.persona_contacts.values_mut() {
+                                if let Some(c) = cmap.get_mut(&root_str) {
+                                    c.dh_pubkey = new_dh.clone();
+                                }
                             }
                         }
                     }

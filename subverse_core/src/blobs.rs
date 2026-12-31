@@ -43,13 +43,10 @@ pub(crate) fn create_populated_public_script_stream(
             let Item::StreamIn(ref stream_in) = pipe_item else {
                 return Err("expected StreamIn pipe".to_string());
             };
-            for it in items_vec {
-                stream_in
-                    .put(it)
-                    .into_future()
-                    .await
-                    .map_err(|e| format!("public stream put failed: {e:?}"))?;
-            }
+            stream_in
+                .put_batch(&items_vec)
+                .await
+                .map_err(|e| format!("public stream put_batch failed: {e:?}"))?;
             Ok::<(), String>(())
         },
     ))?;
@@ -152,10 +149,8 @@ pub(crate) fn create_populated_substream(
         return Err("expected StreamIn pipe".to_string());
     };
 
-    for it in items {
-        block_on_tokio(stream_in.put(it.clone()).into_future())
-            .map_err(|e| format!("stream put failed: {e:?}"))?;
-    }
+    block_on_tokio(stream_in.put_batch(items))
+        .map_err(|e| format!("stream put_batch failed: {e:?}"))?;
 
     let info = kcats_p2p::stream_info(pipe_item.clone())
         .map_err(|e| format!("stream_info failed: {e:?}"))?;
@@ -1047,7 +1042,7 @@ pub(crate) async fn sync_capability_with_retry_opts(
     peer_assoc: &Item,
     db_path: &Path,
     sid: String,
-    pk_bytes: [u8; 32],
+    pk_bytes: &[u8],
     script_hash_opt: Option<[u8; 32]>,
     key_bytes_opt: Option<[u8; 32]>,
     unencrypted_explicit: bool,
@@ -1075,7 +1070,7 @@ pub(crate) async fn sync_capability_with_retry(
     peer_assoc: &Item,
     db_path: &Path,
     sid: String,
-    pk_bytes: [u8; 32],
+    pk_bytes: &[u8],
     script_hash_opt: Option<[u8; 32]>,
     key_bytes_opt: Option<[u8; 32]>,
     skip_if_nonempty: bool,
@@ -1117,11 +1112,11 @@ async fn sync_referenced_streams_recursively_inner(
                         .ok()
                         .flatten()
                         .and_then(|kr| kr.stream_key);
-                    let pk = info.as_ref().map(|i| i.pubkey);
-                    let sh = info
+                    let pk = info.as_ref().map(|i| i.pubkey.clone());
+                    let sh: Option<[u8; 32]> = info
                         .as_ref()
                         .filter(|i| i.auth_mode == "script")
-                        .map(|i| i.pubkey);
+                        .and_then(|i| i.pubkey.as_slice().try_into().ok());
                     let enc = info.as_ref().map(|i| i.encrypted);
                     (pk, sh, enc, kr_key)
                 } else {
@@ -1131,7 +1126,12 @@ async fn sync_referenced_streams_recursively_inner(
                 (None, None, None, None)
             };
         let eff_sh = sub.script_hash.or(existing_sh);
-        let Some(pk) = sub.pubkey.or(eff_sh).or(existing_pk) else {
+        let Some(pk) = sub
+            .pubkey
+            .clone()
+            .or_else(|| eff_sh.map(|s| s.to_vec()))
+            .or(existing_pk)
+        else {
             continue;
         };
         let eff_key = sub.key.or(stored_key);
@@ -1140,7 +1140,7 @@ async fn sync_referenced_streams_recursively_inner(
             peer_assoc,
             db_path,
             sub.stream_id.clone(),
-            pk,
+            &pk,
             eff_sh,
             eff_key,
             !eff_encrypted,
@@ -1222,7 +1222,7 @@ pub(crate) fn register_read_cap_in_store(db_path: &Path, cap: &StreamReadCap) ->
         let auth_mode = if cap.script_hash.is_some() {
             "script"
         } else {
-            "ed25519"
+            RAW_SIG_AUTH_MODE
         };
         let encrypted = cap.key.is_some() || cap.secret.is_some();
         if store
@@ -1288,7 +1288,7 @@ pub(crate) fn register_write_cap_in_store(db_path: &Path, cap: &StreamWriteCap) 
                     &cap.pubkey,
                     "stream",
                     true,
-                    "ed25519",
+                    RAW_SIG_AUTH_MODE,
                     cap.root_id.as_ref(),
                 )
                 .is_err()
@@ -1368,13 +1368,10 @@ pub(crate) async fn put_items_to_write_stream_async(
         let Item::StreamIn(stream_in) = pipe_item else {
             return Err("expected StreamIn pipe".to_string());
         };
-        for it in items {
-            stream_in
-                .put(it.clone())
-                .into_future()
-                .await
-                .map_err(|e| format!("stream put '{}' failed: {e:?}", cap.stream_id))?;
-        }
+        stream_in
+            .put_batch(items)
+            .await
+            .map_err(|e| format!("stream put_batch '{}' failed: {e:?}", cap.stream_id))?;
         Ok(())
     })
     .await
@@ -1398,7 +1395,7 @@ pub(crate) fn flush_pending_writes_sync(peer_assoc: &Item, writes: Vec<(StreamWr
 #[derive(Debug, Clone)]
 pub(crate) struct EmbeddedSubstreamRef {
     pub(crate) stream_id: String,
-    pub(crate) pubkey: Option<[u8; 32]>,
+    pub(crate) pubkey: Option<Vec<u8>>,
     pub(crate) root_id: Option<[u8; 32]>,
     pub(crate) script_hash: Option<[u8; 32]>,
     pub(crate) key: Option<[u8; 32]>,
@@ -1458,6 +1455,7 @@ fn extract_embedded_substreams_rec(item: &Item, depth: u8, out: &mut Vec<Embedde
                 | "BackupOffer"
                 | "BackupAcceptance"
                 | "BackupStatus"
+                | "DatasetShard"
         )
     ) {
         return;
@@ -1475,7 +1473,7 @@ fn extract_embedded_substreams_rec(item: &Item, depth: u8, out: &mut Vec<Embedde
                 pubkey: entries
                     .get("blob_pubkey")
                     .or_else(|| entries.get("pubkey"))
-                    .and_then(mapper::resolve_bytes_32_field),
+                    .and_then(mapper::resolve_bytes_field),
                 root_id: entries
                     .get("root-id")
                     .or_else(|| entries.get("root_id"))
@@ -1508,7 +1506,7 @@ fn extract_embedded_substreams_rec(item: &Item, depth: u8, out: &mut Vec<Embedde
                 pubkey: entries
                     .get("doc_pubkey")
                     .or_else(|| entries.get("pubkey"))
-                    .and_then(mapper::resolve_bytes_32_field),
+                    .and_then(mapper::resolve_bytes_field),
                 root_id: entries
                     .get("root-id")
                     .or_else(|| entries.get("root_id"))
@@ -1541,7 +1539,7 @@ fn extract_embedded_substreams_rec(item: &Item, depth: u8, out: &mut Vec<Embedde
                 pubkey: entries
                     .get("contact_pubkey")
                     .or_else(|| entries.get("pubkey"))
-                    .and_then(mapper::resolve_bytes_32_field),
+                    .and_then(mapper::resolve_bytes_field),
                 root_id: entries
                     .get("root-id")
                     .or_else(|| entries.get("root_id"))
@@ -1574,7 +1572,7 @@ fn extract_embedded_substreams_rec(item: &Item, depth: u8, out: &mut Vec<Embedde
                 pubkey: entries
                     .get("calendar_pubkey")
                     .or_else(|| entries.get("pubkey"))
-                    .and_then(mapper::resolve_bytes_32_field),
+                    .and_then(mapper::resolve_bytes_field),
                 root_id: entries
                     .get("root-id")
                     .or_else(|| entries.get("root_id"))
@@ -1598,7 +1596,7 @@ fn extract_embedded_substreams_rec(item: &Item, depth: u8, out: &mut Vec<Embedde
     // 4. Generic `[type Stream]` or untyped capability association (`stream_id` / `stream-id` / `id`)
     let is_stream_ty = ty.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("stream"));
     if is_stream_ty || ty.is_none() {
-        let pubkey = entries.get("pubkey").and_then(mapper::resolve_bytes_32_field);
+        let pubkey = entries.get("pubkey").and_then(mapper::resolve_bytes_field);
         let script_hash = entries
             .get("script-hash")
             .or_else(|| entries.get("script_hash"))
@@ -1672,12 +1670,12 @@ fn build_substream_follow_spec(
     let effective_sh = sub.script_hash.or_else(|| {
         existing_info
             .filter(|i| i.auth_mode == "script")
-            .map(|i| i.pubkey)
+            .and_then(|i| i.pubkey.as_slice().try_into().ok())
     });
-    let effective_pk = sub.pubkey.or_else(|| {
+    let effective_pk = sub.pubkey.clone().or_else(|| {
         existing_info
             .filter(|i| i.auth_mode != "script")
-            .map(|i| i.pubkey)
+            .map(|i| i.pubkey.clone())
     });
     if existing_info.is_none() && effective_pk.is_none() && effective_sh.is_none() {
         return None;
@@ -1694,7 +1692,7 @@ fn build_substream_follow_spec(
         (fit!("share"), true.fit()),
     ];
     if let Some(pk) = effective_pk {
-        pairs.push((fit!("pubkey"), pk.to_vec().fit()));
+        pairs.push((fit!("pubkey"), pk.fit()));
     }
     if let Some(sh) = effective_sh {
         pairs.push((fit!("script-hash"), sh.to_vec().fit()));
@@ -1841,19 +1839,19 @@ pub(crate) fn scan_commits_for_keys_and_substreams(
                         }
                     } else {
                         if let Some(ref info) = existing_info {
-                            if let Some(pk) = sub.pubkey.or(sub.script_hash) {
+                            if let Some(pk) = sub.pubkey.clone().or_else(|| sub.script_hash.map(|s| s.to_vec())) {
                                 if pk != info.pubkey {
                                     continue;
                                 }
                             }
                         } else {
-                            let Some(pk) = sub.pubkey.or(sub.script_hash) else {
+                            let Some(pk) = sub.pubkey.clone().or_else(|| sub.script_hash.map(|s| s.to_vec())) else {
                                 continue;
                             };
                             let auth_mode = if sub.script_hash.is_some() {
                                 "script"
                             } else {
-                                "ed25519"
+                                RAW_SIG_AUTH_MODE
                             };
                             if store
                                 .ensure_stream_with_auth(
@@ -1890,11 +1888,11 @@ pub(crate) fn scan_commits_for_keys_and_substreams(
                     }
                 } else if !sub.encrypted {
                     if existing_info.is_none() {
-                        if let Some(pk) = sub.pubkey.or(sub.script_hash) {
+                        if let Some(pk) = sub.pubkey.clone().or_else(|| sub.script_hash.map(|s| s.to_vec())) {
                             let auth_mode = if sub.script_hash.is_some() {
                                 "script"
                             } else {
-                                "ed25519"
+                                RAW_SIG_AUTH_MODE
                             };
                             let _ = store.ensure_stream_with_auth(
                                 &sub.stream_id,
@@ -1910,11 +1908,11 @@ pub(crate) fn scan_commits_for_keys_and_substreams(
                         let _ = store.grant_persona_stream(p, &sub.stream_id);
                     }
                 } else if existing_info.is_none() {
-                    if let Some(pk) = sub.pubkey.or(sub.script_hash) {
+                    if let Some(pk) = sub.pubkey.clone().or_else(|| sub.script_hash.map(|s| s.to_vec())) {
                         let auth_mode = if sub.script_hash.is_some() {
                             "script"
                         } else {
-                            "ed25519"
+                            RAW_SIG_AUTH_MODE
                         };
                         let _ = store.ensure_stream_with_auth(
                             &sub.stream_id,

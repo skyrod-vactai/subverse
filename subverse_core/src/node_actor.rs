@@ -2113,22 +2113,60 @@ async fn handle_personas_shared_secret(
     node: Arc<SubverseNode>,
     peer_key: Item,
 ) -> Result<Item, String> {
-    let peer_pk = if let Some(b) = extract_bytes_32(&peer_key) {
-        b
-    } else if let Some(entries) = extract_assoc_entries(&peer_key) {
-        entries
-            .get("public")
-            .or_else(|| entries.get("pubkey"))
-            .and_then(extract_bytes_32)
-            .ok_or_else(|| "personas/shared-secret requires a 32-byte public key or encryption-key assoc.".to_string())?
-    } else {
-        return Err(
-            "personas/shared-secret requires a 32-byte public key or encryption-key assoc."
-                .to_string(),
-        );
-    };
     let keys = node.keys_snapshot();
-    let shared = dh_shared_secret(&keys.dh_secret, &peer_pk);
+    let guard = node.inner.lock().unwrap();
+    let contacts_map = guard
+        .persona_contacts
+        .get(&keys.root_address)
+        .unwrap_or(&guard.contacts);
+
+    let mut matched_contact: Option<&PeerContactInfo> = None;
+    if let Some(addr_str) = item_as_str(&peer_key) {
+        let clean = addr_str.trim();
+        matched_contact = contacts_map.get(clean);
+    }
+    if matched_contact.is_none() {
+        if let Some(entries) = extract_assoc_entries(&peer_key) {
+            if let Some(addr) = entries
+                .get("address")
+                .or_else(|| entries.get("root_address"))
+                .and_then(item_as_str)
+            {
+                matched_contact = contacts_map.get(addr.trim());
+            }
+            if matched_contact.is_none() {
+                if let Some(pk) = entries
+                    .get("public")
+                    .or_else(|| entries.get("pubkey"))
+                    .or_else(|| entries.get("dh_pubkey"))
+                    .and_then(extract_var_bytes)
+                {
+                    matched_contact = contacts_map.values().find(|c| c.dh_pubkey == pk);
+                }
+            }
+        }
+    }
+    if matched_contact.is_none() {
+        if let Some(pk) = extract_var_bytes(&peer_key) {
+            matched_contact = contacts_map.values().find(|c| c.dh_pubkey == pk);
+        }
+    }
+    let contact = matched_contact.ok_or_else(|| {
+        "personas/shared-secret requires a trusted contact root address, SubverseIdentity, or contact kem-key."
+            .to_string()
+    })?;
+    let shared = derive_contact_symmetric_secret(
+        &keys.root_address,
+        &contact.root_address,
+        contact.dm_out_secret.as_ref(),
+        contact.dm_in_secret.as_ref(),
+    )
+    .ok_or_else(|| {
+        format!(
+            "Bidirectional KEM DM secrets with contact {} have not converged yet.",
+            contact.root_address
+        )
+    })?;
     Ok(shared.to_vec().fit())
 }
 

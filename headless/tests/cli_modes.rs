@@ -52,7 +52,7 @@ fn one_shot_program_and_exit_codes() {
 fn file_stdin_and_persistent_identity() {
     let dir = temp_test_dir("identity");
     let script = dir.join("get_id.kcats");
-    std::fs::write(&script, "identity first [address] 🔍\n").unwrap();
+    std::fs::write(&script, "identity graph-query first [i address] 🔍\n").unwrap();
 
     let out1 = Command::new(subverse_bin())
         .args(["--no-mdns", "--no-default-relay", "--data-dir"])
@@ -81,7 +81,7 @@ fn file_stdin_and_persistent_identity() {
         .stdin
         .take()
         .unwrap()
-        .write_all("identity first [address] 🔍\n".as_bytes())
+        .write_all("identity graph-query first [i address] 🔍\n".as_bytes())
         .unwrap();
     let out2 = child.wait_with_output().unwrap();
     assert!(

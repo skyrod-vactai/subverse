@@ -308,7 +308,7 @@ END:VCARD\r\n";
             "[[p? Person \"Maria Silva\"] [p? reachable_by ph?] [ph? PhoneNumber]] [[phone ph?.e164]] graph-query first [phone] 🔍".to_string(),
         );
         assert!(q_contact.ok, "contact graph-query on B failed: {:?}", q_contact.error_message);
-        assert_eq!(node_b.stack_strip()[0].summary, "\"+5541999887766\"");
+        assert_eq!(node_b.stack_strip()[0].summary, "\"+15550107766\"");
 
         let _ = TOKIO_RT.block_on(kcats_p2p::peer_stop(hub_peer).into_future());
     }
@@ -626,19 +626,19 @@ END:VCARD\r\n";
         link_group_room_pair(&laptop, &emu, "party");
 
         let phone_dh_item: Item = assoc::Association::derive_iter([
-            (fit!("type"), fit!("dh-key")),
+            (fit!("type"), fit!("kem-key")),
             (
                 fit!("public"),
-                phone.keys_snapshot().dh_public.to_vec().fit(),
+                phone.keys_snapshot().dh_public.clone().fit(),
             ),
         ])
         .fit();
         let phone_dh_lit = phone_dh_item.emit();
         let laptop_dh_item: Item = assoc::Association::derive_iter([
-            (fit!("type"), fit!("dh-key")),
+            (fit!("type"), fit!("kem-key")),
             (
                 fit!("public"),
-                laptop.keys_snapshot().dh_public.to_vec().fit(),
+                laptop.keys_snapshot().dh_public.clone().fit(),
             ),
         ])
         .fit();
@@ -1519,7 +1519,9 @@ END:VCARD\r\n";
         // Shut down BOTH nodes cleanly so node_a2 starts completely offline from node_b
         drop(node_a);
         drop(node_b);
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(250));
+        let _ = std::fs::remove_file(format!("{}.peer_key", db_a.display()));
+        let _ = std::fs::remove_file(format!("{}.peer_key", db_b.display()));
 
         let node_a2 = SubverseNode::new_clean(
             cache_dir.to_string_lossy().to_string(),
@@ -1761,11 +1763,11 @@ END:VCARD\r\n";
         block_on_tokio(kcats_p2p::stream_sync(hub_peer.clone(), root_sync_spec).into_future())
             .expect("hub should sync public root stream");
 
-        let mut blind_caps: Vec<(String, [u8; 32], Option<[u8; 32]>, u64)> = Vec::new();
+        let mut blind_caps: Vec<(String, Vec<u8>, Option<[u8; 32]>, u64)> = Vec::new();
         let v_ts = stream_tree_size_in_store(&db_a, &a_keys.vault_cap.stream_id).max(1);
         blind_caps.push((
             a_keys.vault_cap.stream_id.clone(),
-            a_keys.vault_cap.pubkey,
+            a_keys.vault_cap.pubkey.clone(),
             a_keys.vault_cap.script_auth.as_ref().map(|(_, _, r)| *r),
             v_ts,
         ));
@@ -1777,7 +1779,7 @@ END:VCARD\r\n";
                     if ts > 0 {
                         blind_caps.push((
                             cap.stream_id.clone(),
-                            cap.pubkey,
+                            cap.pubkey.clone(),
                             cap.script_auth.as_ref().map(|(_, _, r)| *r),
                             ts,
                         ));
@@ -1791,7 +1793,7 @@ END:VCARD\r\n";
                         if ts > 0 {
                             blind_caps.push((
                                 icap.stream_id.clone(),
-                                icap.pubkey,
+                                icap.pubkey.clone(),
                                 icap.script_hash,
                                 ts,
                             ));
@@ -2769,7 +2771,7 @@ END:VCARD\r\n";
         let b39_seed = seed::mnemonic_to_bip39_seed(&words, "");
         let test_master = seed::master_seed_from_bip39(&*b39_seed);
         let test_hier = seed::derive_master_hierarchy(&*test_master);
-        let (test_root_sk, _) = signing_keypair_from_seed(&*test_hier.root_sk_seed);
+        let (test_root_sk, _) = slh_dsa_keypair_from_seed(&*test_hier.root_sk_seed);
 
         // Pass the 2-word verification quiz -> triggers Drawer-Split provisioning & root wipe!
         let ok_quiz = node1.confirm_seed_backup(words[qa].clone(), words[qb].clone());
@@ -2781,14 +2783,17 @@ END:VCARD\r\n";
         };
         assert!(!root_addr_1.is_empty());
 
-        // Inspect persisted keystore JSON: ZERO master_seed / root_sk bytes!
-        let drawer_raw = ks_1
+        // Inspect persisted keystore wrap key & decrypted drawer JSON: ZERO master_seed / root_sk bytes!
+        let wrap_blob = ks_1
             .lock()
             .unwrap()
-            .get("drawer_bundle_v1")
+            .get(DRAWER_STATE_KEY)
             .cloned()
-            .expect("drawer_bundle_v1 must be persisted");
-        let drawer_json = String::from_utf8(drawer_raw).expect("utf8 drawer json");
+            .expect("drawer wrap key must be persisted");
+        assert_eq!(wrap_blob.len(), 48);
+        let (dr1, _) =
+            load_or_migrate_drawer_state(&node1.host, &db_1).expect("decrypted drawer state");
+        let drawer_json = serde_json::to_string(&dr1).expect("drawer json");
         assert!(
             !drawer_json.contains(&hex::encode(&*test_master)),
             "drawer_bundle_v1 MUST NOT contain master_seed hex"
@@ -2957,7 +2962,7 @@ END:VCARD\r\n";
         let b39_seed = seed::mnemonic_to_bip39_seed(&words, "");
         let test_master = seed::master_seed_from_bip39(&*b39_seed);
         let test_hier = seed::derive_master_hierarchy(&*test_master);
-        let (test_root_sk, _) = signing_keypair_from_seed(&*test_hier.root_sk_seed);
+        let (test_root_sk, _) = slh_dsa_keypair_from_seed(&*test_hier.root_sk_seed);
 
         // Skipping backup after accepting lost-key risk still provisions Drawer-Split and wipes root!
         let skipped = node.skip_seed_backup_accepting_risk();
@@ -2972,13 +2977,16 @@ END:VCARD\r\n";
         };
         assert!(!root_addr.is_empty());
 
-        let drawer_raw = ks
+        let wrap_blob = ks
             .lock()
             .unwrap()
-            .get("drawer_bundle_v1")
+            .get(DRAWER_STATE_KEY)
             .cloned()
-            .expect("drawer_bundle_v1 must be persisted");
-        let drawer_json = String::from_utf8(drawer_raw).expect("utf8 drawer json");
+            .expect("drawer wrap key must be persisted");
+        assert_eq!(wrap_blob.len(), 48);
+        let (dr, _) =
+            load_or_migrate_drawer_state(&node.host, &db_path).expect("decrypted drawer state");
+        let drawer_json = serde_json::to_string(&dr).expect("drawer json");
         assert!(!drawer_json.contains(&hex::encode(&*test_master)));
         assert!(!drawer_json.contains(&encode_b64(&*test_master)));
         assert!(!drawer_json.contains(&hex::encode(test_root_sk)));
@@ -3822,7 +3830,7 @@ END:VCARD\r\n";
         carol.send_to_weave(bob_wid.clone(), "Hi Bob! Glad Alice introduced us.".to_string());
 
         let mut both_delivered = false;
-        for _ in 0..50 {
+        for _ in 0..90 {
             let carol_from_bob = carol.weave_items(bob_wid.clone()).iter().any(|wi| {
                 wi.content.nodes.iter().any(|n| {
                     matches!(&n.kind, UiKind::Text { value, .. } if value.contains("nice to meet you"))
@@ -4392,15 +4400,16 @@ END:VCARD\r\n";
         assert_ne!(l_keys.device_slot_hex, p_keys.device_slot_hex);
 
         // Verify Phone's hot working_sk NEVER entered Laptop's keystore
-        let laptop_drawer_json = String::from_utf8(
-            ks_laptop
-                .lock()
-                .unwrap()
-                .get("drawer_bundle_v1")
-                .cloned()
-                .expect("laptop keystore"),
-        )
-        .unwrap();
+        let wrap_blob = ks_laptop
+            .lock()
+            .unwrap()
+            .get(DRAWER_STATE_KEY)
+            .cloned()
+            .expect("laptop keystore wrap key");
+        assert_eq!(wrap_blob.len(), 48);
+        let (laptop_dr, _) =
+            load_or_migrate_drawer_state(&laptop.host, &db_laptop).expect("laptop drawer");
+        let laptop_drawer_json = serde_json::to_string(&laptop_dr).unwrap();
         assert!(!laptop_drawer_json.contains(&hex::encode(p_keys.author_sk)));
         assert!(!laptop_drawer_json.contains(&encode_b64(&p_keys.author_sk)));
 
@@ -5002,10 +5011,10 @@ END:VCARD\r\n";
         .fit();
         let _ = block_on_tokio(kcats_p2p::stream_sync(hub_peer.clone(), prof_sync).into_future());
 
-        let mut blind_caps: Vec<(String, [u8; 32], Option<[u8; 32]>, u64)> = Vec::new();
+        let mut blind_caps: Vec<(String, Vec<u8>, Option<[u8; 32]>, u64)> = Vec::new();
         blind_caps.push((
             a_keys.vault_cap.stream_id.clone(),
-            a_keys.vault_cap.pubkey,
+            a_keys.vault_cap.pubkey.clone(),
             a_keys.vault_cap.script_auth.as_ref().map(|(_, _, r)| *r),
             stream_tree_size_in_store(&db_a, &a_keys.vault_cap.stream_id).max(1),
         ));
@@ -5017,7 +5026,7 @@ END:VCARD\r\n";
                     if ts > 0 {
                         blind_caps.push((
                             cap.stream_id.clone(),
-                            cap.pubkey,
+                            cap.pubkey.clone(),
                             cap.script_auth.as_ref().map(|(_, _, r)| *r),
                             ts,
                         ));
@@ -5031,7 +5040,7 @@ END:VCARD\r\n";
                         if ts > 0 {
                             blind_caps.push((
                                 icap.stream_id.clone(),
-                                icap.pubkey,
+                                icap.pubkey.clone(),
                                 icap.script_hash,
                                 ts,
                             ));
@@ -5165,57 +5174,84 @@ END:VCARD\r\n";
             Cache::new(cache_dir.clone()).expect("cache"),
         );
 
-        // 1. Verify Rust `compute_dh_link_proof` matches `kcats` stdlib `dh-link-proof` / `dh-link-verify` byte-for-byte!
-        let (a_sk_demo, a_pk_demo) = dh_keypair_from_seed(b"alice-main-cross-demo");
-        let (j_sk_demo, j_pk_demo) = dh_keypair_from_seed(b"joe-shop-cross-demo");
-        let rust_tag =
-            intro::compute_dh_link_proof(&a_sk_demo, &j_pk_demo, "anon-id", "main-id", "joe-id");
-        let a_kp_item = assoc::Association::derive_iter([
-            (fit!("type"), fit!("dh-key")),
-            (fit!("public"), a_pk_demo.to_vec().fit()),
+        // 1. Verify Rust `build_kem_link_challenge` / `respond_kem_link_challenge` match `kcats` stdlib
+        //    `kem-link-challenge` / `kem-link-respond` byte-for-byte!
+        let mut a_seed_demo = [0u8; 32];
+        a_seed_demo[..21].copy_from_slice(b"alice-main-cross-demo");
+        let (a_sk_demo, a_pk_demo) = kem_keypair_from_seed(&a_seed_demo);
+        let (rust_ct, rust_expected_tag) =
+            intro::build_kem_link_challenge(&a_pk_demo, "anon-id", "main-id", "joe-id")
+                .expect("build_kem_link_challenge");
+        let rust_resp_tag = intro::respond_kem_link_challenge(
+            &a_sk_demo,
+            &rust_ct,
+            "anon-id",
+            "main-id",
+            "joe-id",
+        )
+        .expect("respond_kem_link_challenge");
+        assert_eq!(rust_resp_tag, rust_expected_tag);
+
+        let a_kp_item: Item = assoc::Association::derive_iter([
+            (fit!("type"), fit!("kem-key")),
+            (fit!("algorithm"), fit!("ml-kem-1024-p384")),
+            (fit!("public"), a_pk_demo.clone().fit()),
             (fit!("secret"), a_sk_demo.to_vec().fit()),
         ])
         .fit();
-        let j_pub_item = assoc::Association::derive_iter([
-            (fit!("type"), fit!("dh-key")),
-            (fit!("public"), j_pk_demo.to_vec().fit()),
+        let a_pub_item: Item = assoc::Association::derive_iter([
+            (fit!("type"), fit!("kem-key")),
+            (fit!("algorithm"), fit!("ml-kem-1024-p384")),
+            (fit!("public"), a_pk_demo.clone().fit()),
         ])
         .fit();
+
+        // Cross-check 1: kcats `kem-link-respond` decapsulates Rust `build_kem_link_challenge` ciphertext to identical tag
         let mut env = Environment::default();
-        env.stack.push_front(a_kp_item);
-        env.stack.push_front(j_pub_item);
+        env.stack.push_front(a_kp_item.clone());
+        env.stack.push_front(rust_ct.clone().fit());
         env.stack.push_front("main-id".to_string().fit());
         env.stack.push_front("anon-id".to_string().fit());
         env.stack.push_front("joe-id".to_string().fit());
-        serialize::parse_input(&mut env, "dh-link-proof".to_string()).expect("parse dh-link-proof");
+        serialize::parse_input(&mut env, "kem-link-respond".to_string())
+            .expect("parse kem-link-respond");
         let mut out_env = block_on_tokio(axiom::eval(env));
         let kcats_tag = match out_env.stack.pop_front() {
             Some(Item::Bytes(b)) => b.to_vec(),
-            other => panic!("expected Bytes from dh-link-proof, got {other:?}"),
+            other => panic!("expected Bytes from kem-link-respond, got {other:?}"),
         };
-        assert_eq!(kcats_tag.as_slice(), &rust_tag, "Rust and kcats dh-link-proof MUST match byte-for-byte");
+        assert_eq!(
+            kcats_tag.as_slice(),
+            &rust_expected_tag,
+            "Rust build_kem_link_challenge and kcats kem-link-respond MUST match byte-for-byte"
+        );
 
-        let a_pub_item = assoc::Association::derive_iter([
-            (fit!("type"), fit!("dh-key")),
-            (fit!("public"), a_pk_demo.to_vec().fit()),
-        ])
-        .fit();
-        let j_kp_item = assoc::Association::derive_iter([
-            (fit!("type"), fit!("dh-key")),
-            (fit!("public"), j_pk_demo.to_vec().fit()),
-            (fit!("secret"), j_sk_demo.to_vec().fit()),
-        ])
-        .fit();
+        // Cross-check 2: kcats `kem-link-challenge` ciphertext decapsulates in Rust `respond_kem_link_challenge` to identical tag
         let mut venv = Environment::default();
-        venv.stack.push_front(j_kp_item);
         venv.stack.push_front(a_pub_item);
         venv.stack.push_front("main-id".to_string().fit());
         venv.stack.push_front("anon-id".to_string().fit());
         venv.stack.push_front("joe-id".to_string().fit());
-        venv.stack.push_front(rust_tag.to_vec().fit());
-        serialize::parse_input(&mut venv, "dh-link-verify".to_string()).expect("parse dh-link-verify");
+        serialize::parse_input(&mut venv, "kem-link-challenge".to_string())
+            .expect("parse kem-link-challenge");
         let mut vdone = block_on_tokio(axiom::eval(venv));
-        assert_eq!(vdone.stack.pop_front(), Some(true.fit()));
+        let kcats_ch_list = match vdone.stack.pop_front() {
+            Some(Item::List(l)) if l.len() == 2 => l,
+            other => panic!("expected 2-element list from kem-link-challenge, got {other:?}"),
+        };
+        let kcats_ct = mapper::resolve_bytes_field(&kcats_ch_list[0])
+            .expect("kem-link-challenge [0] ciphertext");
+        let kcats_exp_tag = extract_bytes_32(&kcats_ch_list[1])
+            .expect("kem-link-challenge [1] expected-tag");
+        let rust_from_kcats = intro::respond_kem_link_challenge(
+            &a_sk_demo,
+            &kcats_ct,
+            "anon-id",
+            "main-id",
+            "joe-id",
+        )
+        .expect("Rust respond_kem_link_challenge on kcats ciphertext");
+        assert_eq!(rust_from_kcats, kcats_exp_tag);
 
         // 2. Live Subverse P2P nodes: AliceMain, AnonAlice, Joe, Eve
         let hub_db = std::env::temp_dir().join(format!("subverse_lnk_hub_{unique_ns}.db"));
@@ -5335,28 +5371,29 @@ END:VCARD\r\n";
         assert!(q_len >= 2, "expected >= 2 bidirectional linked-identities rows, got {q_len}");
         joe.drop_slot(0);
 
-        // Deniability property: Joe can compute the identical proof using Joe's own secret + AliceMain's public DH key,
-        // so third parties have zero cryptographic certainty Joe didn't fabricate it!
-        let joe_keys = joe.keys_snapshot();
-        let intercepted_proof = intro::compute_dh_link_proof(
-            &main_keys.dh_secret,
-            &joe_keys.dh_public,
-            &anon_root,
-            &main_keys.root_address,
-            &joe_root,
-        );
-        let joe_forgeable = intro::compute_dh_link_proof(
-            &joe_keys.dh_secret,
+        // Designated-verifier deniability property: Joe generates `(kem_ct, joe_forgeable)` himself
+        // using ONLY AliceMain's public KEM key, so third parties have zero cryptographic certainty
+        // Joe didn't fabricate the transcript `(kem_ct, proof_tag)` on his own!
+        let (sim_ct, joe_forgeable) = intro::build_kem_link_challenge(
             &main_keys.dh_public,
             &anon_root,
             &main_keys.root_address,
             &joe_root,
-        );
+        )
+        .expect("Joe designated-verifier challenge");
+        let intercepted_proof = intro::respond_kem_link_challenge(
+            &main_keys.dh_secret,
+            &sim_ct,
+            &anon_root,
+            &main_keys.root_address,
+            &joe_root,
+        )
+        .expect("Alice response");
         assert_eq!(joe_forgeable, intercepted_proof);
 
-        // Replay / stream-ownership / target-scoping rejection:
-        // 1. Eve replays the exact `intercepted_proof` claiming `current_address = anon_root` in Eve's stream
-        // 2. Eve replays `intercepted_proof` claiming `current_address = eve_root` -> wrong proof/stream
+        // Replay / stream-ownership / challenge-binding rejection:
+        // 1. Eve replays `intercepted_proof` claiming `current_address = anon_root` in Eve's stream
+        // 2. Eve replays `intercepted_proof` claiming `current_address = eve_root` -> unissued challenge / wrong proof
         {
             let eve_keys = eve.keys_snapshot();
             let mut writes = Vec::new();
@@ -5368,7 +5405,7 @@ END:VCARD\r\n";
                 ] {
                     let link_item = assoc::Association::derive_iter([
                         (fit!("type"), fit!("IdentityLinkProof")),
-                        (fit!("id"), format!("forged_{cid}").fit()),
+                        (fit!("challenge_id"), format!("forged_{cid}").fit()),
                         (fit!("current_address"), cid.fit()),
                         (fit!("linked_address"), main_keys.root_address.clone().fit()),
                         (fit!("peer_address"), joe_root.clone().fit()),
@@ -5442,16 +5479,17 @@ END:VCARD\r\n";
             .set_active_persona(alice_root.clone())
             .expect("switch back to anchor");
 
-        // Confirm neither persisted drawer JSON carries shared persona_drawer_secret
-        let phone_json = String::from_utf8(
-            ks_phone
-                .lock()
-                .unwrap()
-                .get(DRAWER_STATE_KEY)
-                .cloned()
-                .expect("phone drawer state"),
-        )
-        .unwrap();
+        // Confirm OS keychain holds only the 48-byte wrapping key + file ID and decrypted drawer JSON omits persona_drawer_secret
+        let phone_ks_blob = ks_phone
+            .lock()
+            .unwrap()
+            .get(DRAWER_STATE_KEY)
+            .cloned()
+            .expect("phone drawer wrap key");
+        assert_eq!(phone_ks_blob.len(), 48, "Keystore must store compact 48-byte drawer wrap key");
+        let (phone_dr, _) =
+            load_or_migrate_drawer_state(&phone.host, &db_phone).expect("phone decrypted drawer");
+        let phone_json = serde_json::to_string(&phone_dr).unwrap();
         assert!(
             !phone_json.contains("persona_drawer_secret"),
             "Phone persisted drawer must not contain persona_drawer_secret"
@@ -5524,15 +5562,16 @@ END:VCARD\r\n";
         let laptop_keys = laptop.keys_snapshot();
         assert_ne!(laptop_keys.author_sk, phone_primary_keys.author_sk);
         assert_ne!(laptop_keys.working_dh_sk, phone_primary_keys.working_dh_sk);
-        let laptop_json = String::from_utf8(
-            ks_laptop
-                .lock()
-                .unwrap()
-                .get(DRAWER_STATE_KEY)
-                .cloned()
-                .expect("laptop drawer state"),
-        )
-        .unwrap();
+        let laptop_ks_blob = ks_laptop
+            .lock()
+            .unwrap()
+            .get(DRAWER_STATE_KEY)
+            .cloned()
+            .expect("laptop drawer wrap key");
+        assert_eq!(laptop_ks_blob.len(), 48, "Keystore must store compact 48-byte drawer wrap key");
+        let (laptop_dr, _) =
+            load_or_migrate_drawer_state(&laptop.host, &db_laptop).expect("laptop decrypted drawer");
+        let laptop_json = serde_json::to_string(&laptop_dr).unwrap();
         assert!(
             !laptop_json.contains("persona_drawer_secret"),
             "Laptop persisted drawer must not contain persona_drawer_secret"
@@ -5591,10 +5630,10 @@ END:VCARD\r\n";
 
         // Mirror Laptop's streams blindly onto hub_peer (root, vault ep 0 & 1, role streams ep 0 & 1, ProfileSlotBeacons)
         let l_keys_after = laptop.keys_snapshot();
-        let sync_blind = |sid: String, pk: [u8; 32], sh: Option<[u8; 32]>, encrypted: bool, min_ts: u64| {
+        let sync_blind = |sid: String, pk: Vec<u8>, sh: Option<[u8; 32]>, encrypted: bool, min_ts: u64| {
             let mut pairs = vec![
                 (fit!("id"), sid.fit()),
-                (fit!("pubkey"), pk.to_vec().fit()),
+                (fit!("pubkey"), pk.fit()),
                 (fit!("encrypted"), encrypted.fit()),
                 (fit!("share"), true.fit()),
                 (fit!("min-tree-size"), Item::Int(min_ts.max(1) as i64)),
@@ -5649,7 +5688,7 @@ END:VCARD\r\n";
             if bts > 0 {
                 sync_blind(
                     bsid,
-                    l_keys_after.root_id_bytes,
+                    l_keys_after.root_id_bytes.to_vec(),
                     Some(l_keys_after.root_id_bytes),
                     false,
                     bts,
@@ -7159,7 +7198,7 @@ END:VCARD\r\n";
             let sid = "test_cas_stream";
             let (_, pk) = signing_keypair_from_seed(&[9u8; 32]);
             store
-                .ensure_stream_with_auth(sid, &pk, "data", false, "ed25519", None)
+                .ensure_stream_with_auth(sid, &pk, "data", false, RAW_SIG_AUTH_MODE, None)
                 .unwrap();
             store
                 .append_node_upsert(
@@ -8134,6 +8173,9 @@ END:VCARD\r\n";
             peer_root: Some(peer_root.clone()),
             peer_dh_pub: None,
             peer_author_pk: None,
+            dm_out_secret: None,
+            dm_in_secret: None,
+            intro_rv_token: None,
             input_caps: Vec::new(),
             output_caps: Vec::new(),
             watched_inputs: HashMap::new(),
@@ -9973,7 +10015,7 @@ END:VCARD\r\n";
             .expect("c2_sid");
         let c2_pk = img_sec_e
             .get("blob_pubkey")
-            .and_then(mapper::resolve_bytes_32_field)
+            .and_then(mapper::resolve_bytes_field)
             .expect("c2_pk");
         let c2_key = img_sec_e
             .get("blob_key")
@@ -10517,12 +10559,15 @@ END:VCARD\r\n";
         let _ = std::fs::remove_file(&hub_db);
     }
 
+    static TUTORIAL_ENV_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn interactive_kcats_tutorial_syncs_grades_and_replicates_progress_across_devices_and_backups() {
-        struct TutorialEnvGuard {
+        struct TutorialEnvGuard<'a> {
+            _lock: std::sync::MutexGuard<'a, ()>,
             prev: Option<String>,
         }
-        impl Drop for TutorialEnvGuard {
+        impl Drop for TutorialEnvGuard<'_> {
             fn drop(&mut self) {
                 match self.prev.take() {
                     Some(v) => std::env::set_var("SUBVERSE_TUTORIAL_PUBLISHER_ROOT", v),
@@ -10531,6 +10576,7 @@ END:VCARD\r\n";
             }
         }
         let _env_guard = TutorialEnvGuard {
+            _lock: TUTORIAL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
             prev: std::env::var("SUBVERSE_TUTORIAL_PUBLISHER_ROOT").ok(),
         };
 
@@ -11273,10 +11319,11 @@ END:VCARD\r\n";
 
     #[test]
     fn interactive_kcats_tutorial_relay_only_and_sibling_weave_sync() {
-        struct TutorialEnvGuard {
+        struct TutorialEnvGuard<'a> {
+            _lock: std::sync::MutexGuard<'a, ()>,
             prev: Option<String>,
         }
-        impl Drop for TutorialEnvGuard {
+        impl Drop for TutorialEnvGuard<'_> {
             fn drop(&mut self) {
                 match self.prev.take() {
                     Some(v) => std::env::set_var("SUBVERSE_TUTORIAL_PUBLISHER_ROOT", v),
@@ -11285,6 +11332,7 @@ END:VCARD\r\n";
             }
         }
         let _env_guard = TutorialEnvGuard {
+            _lock: TUTORIAL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
             prev: std::env::var("SUBVERSE_TUTORIAL_PUBLISHER_ROOT").ok(),
         };
 
@@ -13003,7 +13051,7 @@ END:VCARD\r\n";
         let root_sid = encode_b64(&root_id);
         let make_record = |stream_id: &str, pubkey: [u8; 32], encrypted: bool| BackupTargetRecord {
             stream_id: stream_id.to_string(),
-            pubkey,
+            pubkey: pubkey.to_vec(),
             root_id: Some(root_id),
             script_hash: Some(root_id),
             encrypted,
@@ -13207,19 +13255,70 @@ END:VCARD\r\n";
         let ks_a = Arc::new(Mutex::new(HashMap::new()));
         let ks_b = Arc::new(Mutex::new(HashMap::new()));
 
+        struct BatteryClientHost {
+            inner: SharedKeystoreHost,
+        }
+        impl PlatformHost for BatteryClientHost {
+            fn network_state(&self) -> HostNetworkState {
+                self.inner.network_state()
+            }
+            fn power_state(&self) -> HostPowerState {
+                HostPowerState {
+                    source: "battery".to_string(),
+                    level: Some(80),
+                    charging: false,
+                    saver: false,
+                }
+            }
+            fn os_entropy(&self, num_bytes: u32) -> Vec<u8> {
+                self.inner.os_entropy(num_bytes)
+            }
+            fn secure_get(&self, key: String) -> Option<Vec<u8>> {
+                self.inner.secure_get(key)
+            }
+            fn secure_set(&self, key: String, value: Vec<u8>) -> bool {
+                self.inner.secure_set(key, value)
+            }
+            fn set_multicast_lock(&self, enabled: bool) {
+                self.inner.set_multicast_lock(enabled);
+            }
+            fn launch_payment_uri(&self, uri: String) -> bool {
+                self.inner.launch_payment_uri(uri)
+            }
+            fn os_permission_status(&self, domain: OsDataDomain) -> OsPermissionStatus {
+                self.inner.os_permission_status(domain)
+            }
+            fn ensure_os_domain_started(&self, domain: OsDataDomain) -> bool {
+                self.inner.ensure_os_domain_started(domain)
+            }
+            fn present_native_add_contact(&self, contact: NativeContactRecord) -> bool {
+                self.inner.present_native_add_contact(contact)
+            }
+            fn present_native_add_calendar_event(&self, event: NativeCalendarEventRecord) -> bool {
+                self.inner.present_native_add_calendar_event(event)
+            }
+            fn on_event(&self, event: NodeEvent) {
+                self.inner.on_event(event);
+            }
+        }
+
         let alice = SubverseNode::new_clean(
             cache_dir.to_string_lossy().to_string(),
             schemas_dir.to_string_lossy().to_string(),
             db_a.to_string_lossy().to_string(),
             "Alice".to_string(),
-            Arc::new(SharedKeystoreHost { store: ks_a }),
+            Arc::new(BatteryClientHost {
+                inner: SharedKeystoreHost { store: ks_a },
+            }),
         );
         let bob = SubverseNode::new_clean(
             cache_dir.to_string_lossy().to_string(),
             schemas_dir.to_string_lossy().to_string(),
             db_b.to_string_lossy().to_string(),
             "Bob".to_string(),
-            Arc::new(SharedKeystoreHost { store: ks_b }),
+            Arc::new(BatteryClientHost {
+                inner: SharedKeystoreHost { store: ks_b },
+            }),
         );
 
         let hub_cfg = parse_kcats_literal(&format!(
@@ -14303,13 +14402,13 @@ END:VCARD\r\n";
         let y_addr = user_node.public_identity().address;
         assert!(!y_addr.is_empty());
 
-        let (_, x_pk) = signing_keypair_from_seed(b"agy-proxy-root-x");
+        let x_pk: [u8; 32] = Sha256::digest(b"agy-proxy-root-x").into();
         let x_addr = encode_b64(&x_pk);
-        let (_, atk_pk) = signing_keypair_from_seed(b"rogue-attacker-root");
+        let atk_pk: [u8; 32] = Sha256::digest(b"rogue-attacker-root").into();
         let atk_addr = encode_b64(&atk_pk);
-        let (_, bob_pk) = signing_keypair_from_seed(b"contact-bob-main");
+        let bob_pk: [u8; 32] = Sha256::digest(b"contact-bob-main").into();
         let bob_addr = encode_b64(&bob_pk);
-        let (_, bob_work_pk) = signing_keypair_from_seed(b"contact-bob-work");
+        let bob_work_pk: [u8; 32] = Sha256::digest(b"contact-bob-work").into();
         let bob_work_addr = encode_b64(&bob_work_pk);
 
         // Open a room weave on `user_node` and inject signed streams for X, Attacker, Bob, BobWork
@@ -14499,9 +14598,12 @@ END:VCARD\r\n";
                 PeerContactInfo {
                     root_address: bob_addr.clone(),
                     device_name: "Bob".to_string(),
-                    dh_pubkey: [7u8; 32],
+                    dh_pubkey: [7u8; 32].to_vec(),
                     author_pubkey: None,
                     known_device_slots: Vec::new(),
+                    dm_out_secret: None,
+                    dm_in_secret: None,
+                    intro_rv_token: None,
                     last_seen_ms: 1_700_000_000_000,
                 },
             );

@@ -4,7 +4,7 @@ use crate::*;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StreamReadCap {
     pub(crate) stream_id: String,
-    pub(crate) pubkey: [u8; 32],
+    pub(crate) pubkey: Vec<u8>,
     pub(crate) script_hash: Option<[u8; 32]>,
     pub(crate) root_id: Option<[u8; 32]>,
     pub(crate) key: Option<[u8; 32]>,
@@ -31,8 +31,8 @@ impl StreamReadCap {
             .or(script_hash);
         let pubkey = entries
             .get("pubkey")
-            .and_then(extract_bytes_32)
-            .or(script_hash)?;
+            .and_then(extract_var_bytes)
+            .or_else(|| script_hash.map(|sh| sh.to_vec()))?;
         Some(Self {
             stream_id: sid,
             pubkey,
@@ -93,7 +93,7 @@ impl StreamReadCap {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StreamWriteCap {
     pub(crate) stream_id: String,
-    pub(crate) pubkey: [u8; 32],
+    pub(crate) pubkey: Vec<u8>,
     pub(crate) key: [u8; 32],
     pub(crate) secret: [u8; 32],
     pub(crate) signing_secret: [u8; 32],
@@ -140,13 +140,13 @@ impl StreamWriteCap {
             return None;
         }
         let derived_pk = if let Some((_, _, rid)) = script_auth {
-            rid
+            rid.to_vec()
         } else {
             signing_keypair_from_seed(&signing_secret).1
         };
         let pubkey = entries
             .get("pubkey")
-            .and_then(extract_bytes_32)
+            .and_then(extract_var_bytes)
             .unwrap_or(derived_pk);
         Some(Self {
             stream_id,
@@ -163,7 +163,7 @@ impl StreamWriteCap {
         let sh = self.script_auth.as_ref().map(|(_, _, rid)| *rid);
         StreamReadCap {
             stream_id: self.stream_id.clone(),
-            pubkey: self.pubkey,
+            pubkey: self.pubkey.clone(),
             script_hash: sh,
             root_id: self.root_id.or(sh),
             key: Some(self.key),
@@ -253,7 +253,7 @@ pub(crate) fn derive_script_write_cap(
     let (stream_id, key) = derive_stream_capability(&secret);
     StreamWriteCap {
         stream_id,
-        pubkey: root_id,
+        pubkey: root_id.to_vec(),
         key,
         secret,
         signing_secret: [0u8; 32],
@@ -298,7 +298,7 @@ pub(crate) fn derive_profile_stream_id_for_slot(root_id_bytes: &[u8; 32], slot_h
     derive_stream_capability(&secret).0
 }
 
-pub(crate) fn derive_device_slot_from_pubkey(pk: &[u8; 32]) -> String {
+pub(crate) fn derive_device_slot_from_pubkey(pk: &[u8]) -> String {
     hex::encode(&Sha256::digest(pk)[..16])
 }
 
@@ -311,20 +311,66 @@ pub(crate) fn derive_profile_beacon_stream_id(root_id_bytes: &[u8; 32], beacon_i
     derive_stream_capability(&secret).0
 }
 
-pub(crate) fn derive_dm_beacon_secret(
-    shared_dh: &[u8; 32],
+pub(crate) fn derive_dm_beacon_stream_id(
     sender_root: &str,
     recipient_root: &str,
+    rv_token: Option<&[u8; 32]>,
     beacon_idx: u32,
-) -> [u8; 32] {
+) -> String {
+    let ikm = rv_token
+        .map(|t| t.as_slice())
+        .unwrap_or(b"subverse-dm-beacon-public-v2");
     let mut info = Vec::with_capacity(sender_root.len() + recipient_root.len() + 28);
-    info.extend_from_slice(b"dm-beacon-v1:");
+    info.extend_from_slice(b"dm-beacon-v2:");
     info.extend_from_slice(&(sender_root.len() as u32).to_be_bytes());
     info.extend_from_slice(sender_root.as_bytes());
     info.extend_from_slice(&(recipient_root.len() as u32).to_be_bytes());
     info.extend_from_slice(recipient_root.as_bytes());
     info.extend_from_slice(&beacon_idx.to_be_bytes());
-    hkdf_derive_32(shared_dh, b"subverse-dm-beacon-v1", &info)
+    let secret = hkdf_derive_32(ikm, b"subverse-dm-beacon-sid-v2", &info);
+    derive_stream_capability(&secret).0
+}
+
+pub(crate) fn derive_dm_beacon_read_cap(
+    sender_root: &str,
+    recipient_root: &str,
+    rv_token: Option<&[u8; 32]>,
+    beacon_idx: u32,
+) -> Option<StreamReadCap> {
+    let sender_root_bytes = decode_digest_32(sender_root).ok()?;
+    let sid = derive_dm_beacon_stream_id(sender_root, recipient_root, rv_token, beacon_idx);
+    Some(StreamReadCap {
+        stream_id: sid,
+        pubkey: sender_root_bytes.to_vec(),
+        script_hash: Some(sender_root_bytes),
+        root_id: Some(sender_root_bytes),
+        key: None,
+        secret: None,
+    })
+}
+
+pub(crate) fn derive_contact_symmetric_secret(
+    my_root: &str,
+    peer_root: &str,
+    dm_out: Option<&[u8; 32]>,
+    dm_in: Option<&[u8; 32]>,
+) -> Option<[u8; 32]> {
+    let out_s = dm_out?;
+    let in_s = dm_in?;
+    let mut ikm = [0u8; 64];
+    let (low_root, high_root) = if my_root <= peer_root {
+        ikm[..32].copy_from_slice(out_s);
+        ikm[32..].copy_from_slice(in_s);
+        (my_root, peer_root)
+    } else {
+        ikm[..32].copy_from_slice(in_s);
+        ikm[32..].copy_from_slice(out_s);
+        (peer_root, my_root)
+    };
+    let info = format!("{low_root}|{high_root}");
+    let res = hkdf_derive_32(&ikm, b"subverse-contact-shared-v2", info.as_bytes());
+    ikm.zeroize();
+    Some(res)
 }
 
 pub(crate) fn vault_info_for_epoch(epoch: u32, slot_hex: &str) -> String {
@@ -354,26 +400,33 @@ pub(crate) fn role_info_for_epoch(
     }
 }
 
+fn build_kcats_signing_key_assoc(pk: &[u8], sk_opt: Option<&[u8; 32]>) -> Item {
+    let (type_item, alg_tag) = if pk.len() == SLH_DSA_192S_PK_LEN {
+        (fit!("slh-dsa-key"), "slh-dsa-sha2-192s")
+    } else {
+        (fit!("signing-key"), "ml-dsa-65")
+    };
+    let mut pairs = vec![
+        (fit!("type"), type_item),
+        (fit!("algorithm"), alg_tag.to_string().fit()),
+        (fit!("public"), pk.to_vec().fit()),
+    ];
+    if let Some(sk) = sk_opt {
+        pairs.push((fit!("secret"), sk.to_vec().fit()));
+    }
+    assoc::Association::derive_iter(pairs).fit()
+}
+
 /// Builds a 1-hop `delegate-chain` bundle (`root_kp working_kp delegate-chain`) using `kcats` stdlib
 /// `crypto.kcats`, returning `(bundle_edn, lock_edn, signer_edn, root_id_bytes, child_hash_bytes)` with `root_sk` stripped!
 pub(crate) fn build_kcats_delegated_bundle(
-    root_pk: &[u8; 32],
+    root_pk: &[u8],
     root_sk: &[u8; 32],
-    working_pk: &[u8; 32],
+    working_pk: &[u8],
     working_sk: &[u8; 32],
 ) -> Result<(String, String, String, [u8; 32], [u8; 32]), String> {
-    let root_kp: Item = assoc::Association::derive_iter([
-        (fit!("type"), fit!("elliptic-curve-key")),
-        (fit!("public"), root_pk.to_vec().fit()),
-        (fit!("secret"), root_sk.to_vec().fit()),
-    ])
-    .fit();
-    let child_kp: Item = assoc::Association::derive_iter([
-        (fit!("type"), fit!("elliptic-curve-key")),
-        (fit!("public"), working_pk.to_vec().fit()),
-        (fit!("secret"), working_sk.to_vec().fit()),
-    ])
-    .fit();
+    let root_kp = build_kcats_signing_key_assoc(root_pk, Some(root_sk));
+    let child_kp = build_kcats_signing_key_assoc(working_pk, Some(working_sk));
 
     let mut env = Environment::default();
     env.stack.push_front(root_kp);
@@ -408,7 +461,7 @@ pub(crate) fn build_kcats_delegated_bundle(
 /// `parent_bundle_edn`, never embedding parent or child secrets.
 pub(crate) fn build_kcats_chain_grant(
     parent_bundle_edn: &str,
-    child_pk: &[u8; 32],
+    child_pk: &[u8],
 ) -> Result<(String, [u8; 32], u32), String> {
     let raw_parent = serialize::parse(parent_bundle_edn.to_string())
         .ok()
@@ -422,11 +475,7 @@ pub(crate) fn build_kcats_chain_grant(
     if !parent_entries.contains_key("wrap-proof") {
         return Err("Parent delegation bundle is missing [wrap-proof]".to_string());
     }
-    let child_pub: Item = assoc::Association::derive_iter([
-        (fit!("type"), fit!("elliptic-curve-key")),
-        (fit!("public"), child_pk.to_vec().fit()),
-    ])
-    .fit();
+    let child_pub = build_kcats_signing_key_assoc(child_pk, None);
 
     let mut env = Environment::default();
     env.stack.push_front(parent_item);
@@ -461,7 +510,7 @@ pub(crate) fn build_kcats_chain_grant(
 /// Fails closed if `child_pk` does not match `child-inner-hash` in the grant.
 pub(crate) fn complete_kcats_chain_grant(
     grant_edn: &str,
-    child_pk: &[u8; 32],
+    child_pk: &[u8],
     child_sk: &[u8; 32],
 ) -> Result<(String, String, String, [u8; 32], [u8; 32], u32), String> {
     let raw_grant = serialize::parse(grant_edn.to_string())
@@ -471,12 +520,7 @@ pub(crate) fn complete_kcats_chain_grant(
     let grant_item: Item = assoc::Associative::try_derive(raw_grant)
         .map_err(|e| format!("Malformed delegation grant association: {e:?}"))?
         .fit();
-    let child_kp: Item = assoc::Association::derive_iter([
-        (fit!("type"), fit!("elliptic-curve-key")),
-        (fit!("public"), child_pk.to_vec().fit()),
-        (fit!("secret"), child_sk.to_vec().fit()),
-    ])
-    .fit();
+    let child_kp = build_kcats_signing_key_assoc(child_pk, Some(child_sk));
 
     let mut env = Environment::default();
     env.stack.push_front(grant_item);
@@ -552,11 +596,11 @@ pub(crate) fn provision_drawer_from_master_seed(
     profile_completed: bool,
 ) -> Result<seed::PersistedDrawerStateV1, String> {
     let hierarchy = seed::derive_master_hierarchy(master_seed);
-    let (raw_root_sk, root_pk) = signing_keypair_from_seed(&*hierarchy.root_sk_seed);
+    let (raw_root_sk, root_pk) = slh_dsa_keypair_from_seed(&*hierarchy.root_sk_seed);
     let root_sk = Zeroizing::new(raw_root_sk);
 
     let (raw_cold_dh_sk, cold_recovery_dh_pk) =
-        dh_keypair_from_seed(&*hierarchy.cold_recovery_dh_seed);
+        kem_keypair_from_seed(&*hierarchy.cold_recovery_dh_seed);
     drop(Zeroizing::new(raw_cold_dh_sk));
 
     let slot_path = slot_path_override
@@ -568,10 +612,10 @@ pub(crate) fn provision_drawer_from_master_seed(
     let (raw_w_sk, working_pk) = signing_keypair_from_seed(&*w_sk_rng);
     let working_sk = Zeroizing::new(raw_w_sk);
     let w_dh_rng = seed::os_csprng_32()?;
-    let (raw_dh_sk, working_dh_pk) = dh_keypair_from_seed(&*w_dh_rng);
+    let (raw_dh_sk, working_dh_pk) = kem_keypair_from_seed(&*w_dh_rng);
     let working_dh_sk = Zeroizing::new(raw_dh_sk);
 
-    let (raw_pdh_sk, persona_dh_pk) = dh_keypair_from_seed(&*hierarchy.persona0_dh_seed);
+    let (raw_pdh_sk, persona_dh_pk) = kem_keypair_from_seed(&*hierarchy.persona0_dh_seed);
     let persona_dh_sk = Zeroizing::new(raw_pdh_sk);
 
     let (deleg_bundle_edn, _lock_edn, _signer_edn, root_id_bytes, child_hash) =
@@ -588,14 +632,14 @@ pub(crate) fn provision_drawer_from_master_seed(
         root_published: true,
         root_address: root_address.clone(),
         root_id_bytes,
-        root_pk,
+        root_pk: root_pk.clone(),
         deleg_bundle_edn: deleg_bundle_edn.clone(),
         working_sk: *working_sk,
-        working_pk,
+        working_pk: working_pk.clone(),
         working_dh_sk: *working_dh_sk,
-        working_dh_pk,
+        working_dh_pk: working_dh_pk.clone(),
         persona_dh_sk: *persona_dh_sk,
-        persona_dh_pk,
+        persona_dh_pk: persona_dh_pk.clone(),
         persona_group_secret: *hierarchy.persona0_group_secret,
         persona_slot_key: *hierarchy.persona0_slot_key,
         cold_recovery_box: Vec::new(),
@@ -645,17 +689,17 @@ fn persona_record_from_seed(
     let p_root_seed = Zeroizing::new(hkdf_derive_32(
         persona_seed,
         b"subverse-hot-persona-root-v2",
-        b"ed25519",
+        b"slh-dsa-sha2-192s",
     ));
-    let (raw_root_sk, root_pk) = signing_keypair_from_seed(&*p_root_seed);
+    let (raw_root_sk, root_pk) = slh_dsa_keypair_from_seed(&*p_root_seed);
     let root_sk = Zeroizing::new(raw_root_sk);
 
     let p_dh_seed = Zeroizing::new(hkdf_derive_32(
         persona_seed,
-        b"subverse-hot-persona-dh-v2",
-        b"x25519",
+        b"subverse-hot-persona-kem-v2",
+        b"ml-kem-1024-p384",
     ));
-    let (raw_pdh_sk, persona_dh_pk) = dh_keypair_from_seed(&*p_dh_seed);
+    let (raw_pdh_sk, persona_dh_pk) = kem_keypair_from_seed(&*p_dh_seed);
     let persona_dh_sk = Zeroizing::new(raw_pdh_sk);
 
     let persona_group_secret =
@@ -667,7 +711,7 @@ fn persona_record_from_seed(
     let (raw_w_sk, working_pk) = signing_keypair_from_seed(&*w_sk_rng);
     let working_sk = Zeroizing::new(raw_w_sk);
     let w_dh_rng = seed::os_csprng_32()?;
-    let (raw_dh_sk, working_dh_pk) = dh_keypair_from_seed(&*w_dh_rng);
+    let (raw_dh_sk, working_dh_pk) = kem_keypair_from_seed(&*w_dh_rng);
     let working_dh_sk = Zeroizing::new(raw_dh_sk);
 
     let (deleg_bundle_edn, _lock_edn, _signer_edn, root_id_bytes, child_hash) =
@@ -702,17 +746,17 @@ fn persona_record_from_seed(
 /// Mints a hot isolated persona (`cold_derived = false`) at `index >= 1` using fresh OS entropy
 /// and sealing its seed strictly to `cold_recovery_dh_pk` for mnemonic disaster recovery.
 pub(crate) fn mint_isolated_persona_record(
-    cold_recovery_dh_pk: &[u8; 32],
+    cold_recovery_dh_pk: &[u8],
     index: u32,
     is_anonymous: bool,
     label: String,
     avatar_glyph: String,
 ) -> Result<seed::PersistedPersonaRecord, String> {
     let persona_seed = seed::os_csprng_32()?;
-    let cold_recovery_box = if *cold_recovery_dh_pk != [0u8; 32] {
-        seed::seal_for_x25519_pubkey(
+    let cold_recovery_box = if !cold_recovery_dh_pk.is_empty() && cold_recovery_dh_pk.iter().any(|&b| b != 0) {
+        seed::seal_for_kem_pubkey(
             cold_recovery_dh_pk,
-            format!("subverse-cold-persona-v1:{index}").as_bytes(),
+            format!("subverse-cold-persona-v2:{index}").as_bytes(),
             &*persona_seed,
         )?
     } else {
@@ -738,9 +782,9 @@ pub(crate) fn recover_isolated_persona_from_cold_box(
     avatar_glyph: String,
     cold_recovery_box: &[u8],
 ) -> Result<seed::PersistedPersonaRecord, String> {
-    let opened = seed::open_with_x25519_secret(
+    let opened = seed::open_with_kem_secret(
         cold_recovery_dh_sk,
-        format!("subverse-cold-persona-v1:{index}").as_bytes(),
+        format!("subverse-cold-persona-v2:{index}").as_bytes(),
         cold_recovery_box,
     )?;
     let arr: [u8; 32] = opened
@@ -766,19 +810,19 @@ pub(crate) fn reconstruct_cold_persona_record(
     avatar_glyph: String,
 ) -> Result<seed::PersistedPersonaRecord, String> {
     let root_sk_seed = seed::derive_cold_persona_root_seed(master_seed, index);
-    let (raw_root_sk, root_pk) = signing_keypair_from_seed(&*root_sk_seed);
+    let (raw_root_sk, root_pk) = slh_dsa_keypair_from_seed(&*root_sk_seed);
     let root_sk = Zeroizing::new(raw_root_sk);
 
     let (persona_dh_seed, persona_group_secret, persona_slot_key) =
         seed::derive_cold_persona_aux_secrets(master_seed, index);
-    let (raw_pdh_sk, persona_dh_pk) = dh_keypair_from_seed(&*persona_dh_seed);
+    let (raw_pdh_sk, persona_dh_pk) = kem_keypair_from_seed(&*persona_dh_seed);
     let persona_dh_sk = Zeroizing::new(raw_pdh_sk);
 
     let w_sk_rng = seed::os_csprng_32()?;
     let (raw_w_sk, working_pk) = signing_keypair_from_seed(&*w_sk_rng);
     let working_sk = Zeroizing::new(raw_w_sk);
     let w_dh_rng = seed::os_csprng_32()?;
-    let (raw_dh_sk, working_dh_pk) = dh_keypair_from_seed(&*w_dh_rng);
+    let (raw_dh_sk, working_dh_pk) = kem_keypair_from_seed(&*w_dh_rng);
     let working_dh_sk = Zeroizing::new(raw_dh_sk);
 
     let (deleg_bundle_edn, _lock_edn, _signer_edn, root_id_bytes, child_hash) =
@@ -810,16 +854,16 @@ pub(crate) fn reconstruct_cold_persona_record(
     })
 }
 
-/// Derives the root Ed25519 `(secret, public)` keypair for a hot persona from its `cold_recovery_box`
+/// Derives the root SLH-DSA-SHA2-192s `(secret, public)` keypair for a hot persona from its `cold_recovery_box`
 /// (used transiently during `revoke_device_with_mnemonic` to propagate revocations).
 pub(crate) fn derive_hot_persona_root_keypair_from_cold_box(
     cold_recovery_dh_sk: &[u8; 32],
     index: u32,
     cold_recovery_box: &[u8],
-) -> Result<(Zeroizing<[u8; 32]>, [u8; 32]), String> {
-    let opened = seed::open_with_x25519_secret(
+) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>), String> {
+    let opened = seed::open_with_kem_secret(
         cold_recovery_dh_sk,
-        format!("subverse-cold-persona-v1:{index}").as_bytes(),
+        format!("subverse-cold-persona-v2:{index}").as_bytes(),
         cold_recovery_box,
     )?;
     let arr: [u8; 32] = opened
@@ -830,9 +874,9 @@ pub(crate) fn derive_hot_persona_root_keypair_from_cold_box(
     let p_root_seed = Zeroizing::new(hkdf_derive_32(
         &*persona_seed,
         b"subverse-hot-persona-root-v2",
-        b"ed25519",
+        b"slh-dsa-sha2-192s",
     ));
-    let (raw_sk, pk) = signing_keypair_from_seed(&*p_root_seed);
+    let (raw_sk, pk) = slh_dsa_keypair_from_seed(&*p_root_seed);
     Ok((Zeroizing::new(raw_sk), pk))
 }
 
@@ -843,7 +887,7 @@ pub(crate) struct NodeKeys {
     pub(crate) persona_index: u32,
     pub(crate) is_anonymous: bool,
     pub(crate) root_published: bool,
-    pub(crate) root_pk: [u8; 32],
+    pub(crate) root_pk: Vec<u8>,
     pub(crate) root_id_bytes: [u8; 32],
     pub(crate) root_address: String,
     pub(crate) deleg_bundle_edn: String,
@@ -853,14 +897,14 @@ pub(crate) struct NodeKeys {
     pub(crate) supports_chain_delegation: bool,
     pub(crate) child_hash: [u8; 32],
     pub(crate) dh_secret: [u8; 32],
-    pub(crate) dh_public: [u8; 32],
+    pub(crate) dh_public: Vec<u8>,
     pub(crate) dh_assoc: Item,
     pub(crate) author_sk: [u8; 32],
-    pub(crate) author_pk: [u8; 32],
+    pub(crate) author_pk: Vec<u8>,
     pub(crate) working_dh_sk: [u8; 32],
-    pub(crate) working_dh_pk: [u8; 32],
+    pub(crate) working_dh_pk: Vec<u8>,
     pub(crate) vault_master_secret: [u8; 32],
-    pub(crate) cold_recovery_dh_pk: [u8; 32],
+    pub(crate) cold_recovery_dh_pk: Vec<u8>,
     pub(crate) slot_token_key: [u8; 32],
     pub(crate) slot_path: Vec<u32>,
     pub(crate) vault_epoch: u32,
@@ -880,9 +924,10 @@ pub(crate) struct NodeKeys {
 impl NodeKeys {
     pub(crate) fn unprovisioned_placeholder() -> Self {
         let dh_assoc = assoc::Association::derive_iter([
-            (fit!("type"), fit!("dh-key")),
+            (fit!("type"), fit!("kem-key")),
+            (fit!("algorithm"), "ml-kem-1024-p384".to_string().fit()),
             (fit!("secret"), vec![0u8; 32].fit()),
-            (fit!("public"), vec![0u8; 32].fit()),
+            (fit!("public"), vec![0u8; HYBRID_KEM_PK_LEN].fit()),
         ])
         .fit();
         let dummy_cap = derive_write_cap_from_parts([0x55u8; 32], [0x66u8; 32], None);
@@ -892,7 +937,7 @@ impl NodeKeys {
             persona_index: 0,
             is_anonymous: false,
             root_published: false,
-            root_pk: [0u8; 32],
+            root_pk: Vec::new(),
             root_id_bytes: [0u8; 32],
             root_address: String::new(),
             deleg_bundle_edn: String::new(),
@@ -902,14 +947,14 @@ impl NodeKeys {
             supports_chain_delegation: false,
             child_hash: [0u8; 32],
             dh_secret: [0u8; 32],
-            dh_public: [0u8; 32],
+            dh_public: Vec::new(),
             dh_assoc,
             author_sk: [0u8; 32],
-            author_pk: [0u8; 32],
+            author_pk: Vec::new(),
             working_dh_sk: [0u8; 32],
-            working_dh_pk: [0u8; 32],
+            working_dh_pk: Vec::new(),
             vault_master_secret: [0u8; 32],
-            cold_recovery_dh_pk: [0u8; 32],
+            cold_recovery_dh_pk: Vec::new(),
             slot_token_key: [0u8; 32],
             slot_path: Vec::new(),
             vault_epoch: 0,
@@ -933,11 +978,17 @@ impl NodeKeys {
         persona: &seed::PersistedPersonaRecord,
         was_fresh_seed: bool,
     ) -> Self {
-        let (dh_secret, dh_public) = (persona.persona_dh_sk, persona.persona_dh_pk);
+        let dh_secret = persona.persona_dh_sk;
+        let dh_public = if persona.persona_dh_pk.len() == HYBRID_KEM_PK_LEN {
+            persona.persona_dh_pk.clone()
+        } else {
+            kem_keypair_from_seed(&dh_secret).1
+        };
         let dh_assoc = assoc::Association::derive_iter([
-            (fit!("type"), fit!("dh-key")),
+            (fit!("type"), fit!("kem-key")),
+            (fit!("algorithm"), "ml-kem-1024-p384".to_string().fit()),
             (fit!("secret"), dh_secret.to_vec().fit()),
-            (fit!("public"), dh_public.to_vec().fit()),
+            (fit!("public"), dh_public.clone().fit()),
         ])
         .fit();
 
@@ -1034,13 +1085,24 @@ impl NodeKeys {
             derive_write_cap_from_parts(vault_secret, vault_sk, Some(vault_root_id_bytes))
         };
 
+        let author_pk = if persona.working_pk.len() == ML_DSA_65_PK_LEN {
+            persona.working_pk.clone()
+        } else {
+            signing_keypair_from_seed(&persona.working_sk).1
+        };
+        let working_dh_pk = if persona.working_dh_pk.len() == HYBRID_KEM_PK_LEN {
+            persona.working_dh_pk.clone()
+        } else {
+            kem_keypair_from_seed(&persona.working_dh_sk).1
+        };
+
         Self {
             provisioned: true,
             was_fresh_seed,
             persona_index: persona.index,
             is_anonymous: persona.is_anonymous,
             root_published: persona.root_published,
-            root_pk: persona.root_pk,
+            root_pk: persona.root_pk.clone(),
             root_id_bytes: persona.root_id_bytes,
             root_address: persona.root_address.clone(),
             deleg_bundle_edn: persona.deleg_bundle_edn.clone(),
@@ -1053,11 +1115,11 @@ impl NodeKeys {
             dh_public,
             dh_assoc,
             author_sk: persona.working_sk,
-            author_pk: persona.working_pk,
+            author_pk,
             working_dh_sk: persona.working_dh_sk,
-            working_dh_pk: persona.working_dh_pk,
+            working_dh_pk,
             vault_master_secret: drawer.vault_master_secret,
-            cold_recovery_dh_pk: drawer.cold_recovery_dh_pk,
+            cold_recovery_dh_pk: drawer.cold_recovery_dh_pk.clone(),
             slot_token_key,
             slot_path: drawer.slot_path.clone(),
             vault_epoch: drawer.vault_epoch,
@@ -1097,7 +1159,7 @@ impl NodeKeys {
         let (stream_id, key) = derive_stream_capability(&secret);
         StreamReadCap {
             stream_id,
-            pubkey: self.vault_root_id_bytes,
+            pubkey: self.vault_root_id_bytes.to_vec(),
             script_hash: Some(self.vault_root_id_bytes),
             root_id: Some(self.vault_root_id_bytes),
             key: Some(key),
@@ -1180,7 +1242,7 @@ impl NodeKeys {
         };
         StreamReadCap {
             stream_id,
-            pubkey: rid_bytes,
+            pubkey: rid_bytes.to_vec(),
             script_hash: Some(rid_bytes),
             root_id: Some(rid_bytes),
             key: Some(key),
@@ -1227,7 +1289,7 @@ impl NodeKeys {
         let (stream_id, key) = derive_stream_capability(&secret);
         StreamReadCap {
             stream_id,
-            pubkey: self.root_id_bytes,
+            pubkey: self.root_id_bytes.to_vec(),
             script_hash: Some(self.root_id_bytes),
             root_id: Some(self.root_id_bytes),
             key: Some(key),
@@ -1235,58 +1297,45 @@ impl NodeKeys {
         }
     }
 
-    pub(crate) fn derive_dm_beacon_write_cap(
+    pub(crate) fn derive_dm_beacon_open_opts(
         &self,
         peer_root: &str,
-        peer_dh_pub: &[u8; 32],
+        rv_token: Option<&[u8; 32]>,
         beacon_idx: u32,
-    ) -> StreamWriteCap {
-        let shared = dh_shared_secret(&self.dh_secret, peer_dh_pub);
-        let secret = derive_dm_beacon_secret(&shared, &self.root_address, peer_root, beacon_idx);
-        if !self.deleg_lock_edn.is_empty() && !self.deleg_signer_edn.is_empty() {
-            derive_script_write_cap(
-                secret,
-                self.deleg_lock_edn.clone(),
-                self.deleg_signer_edn.clone(),
-                self.root_id_bytes,
-            )
-        } else {
-            derive_write_cap_from_parts(secret, self.author_sk, Some(self.root_id_bytes))
+    ) -> Option<Item> {
+        if self.deleg_lock_edn.is_empty() || self.deleg_signer_edn.is_empty() {
+            return None;
         }
+        let beacon_sid =
+            derive_dm_beacon_stream_id(&self.root_address, peer_root, rv_token, beacon_idx);
+        let lock_item = serialize::parse(self.deleg_lock_edn.clone())
+            .ok()
+            .and_then(|mut l| l.pop_front())?;
+        let signer_item = serialize::parse(self.deleg_signer_edn.clone())
+            .ok()
+            .and_then(|mut l| l.pop_front())?;
+        Some(
+            assoc::Association::derive_iter([
+                (fit!("id"), beacon_sid.fit()),
+                (fit!("encrypted"), false.fit()),
+                (fit!("share"), true.fit()),
+                (fit!("provide"), true.fit()),
+                (fit!("lock"), lock_item),
+                (fit!("signer"), signer_item),
+                (fit!("script-hash"), self.root_id_bytes.to_vec().fit()),
+                (fit!("root-id"), self.root_id_bytes.to_vec().fit()),
+            ])
+            .fit(),
+        )
     }
 
-    pub(crate) fn derive_dm_beacon_read_cap_pair(
+    pub(crate) fn derive_my_dm_out_cap(
         &self,
-        sender_root: &str,
-        recipient_root: &str,
-        peer_dh_pub: &[u8; 32],
-        sender_author_pk: Option<&[u8; 32]>,
-        beacon_idx: u32,
-    ) -> StreamReadCap {
-        let shared = dh_shared_secret(&self.dh_secret, peer_dh_pub);
-        let secret = derive_dm_beacon_secret(&shared, sender_root, recipient_root, beacon_idx);
-        let (sid, key) = derive_stream_capability(&secret);
-        let sender_root_bytes = decode_digest_32(sender_root).ok();
-        let (pubkey, script_hash, root_id) = if let Some(sr) = sender_root_bytes {
-            (sr, Some(sr), Some(sr))
-        } else {
-            let pk = sender_author_pk.copied().unwrap_or([0u8; 32]);
-            (pk, None, None)
-        };
-        StreamReadCap {
-            stream_id: sid,
-            pubkey,
-            script_hash,
-            root_id,
-            key: Some(key),
-            secret: Some(secret),
-        }
-    }
-
-    pub(crate) fn derive_my_dm_out_cap(&self, peer_root: &str, peer_dh_pub: &[u8; 32]) -> StreamWriteCap {
-        let shared = dh_shared_secret(&self.dh_secret, peer_dh_pub);
+        peer_root: &str,
+        dm_out_secret: &[u8; 32],
+    ) -> StreamWriteCap {
         let out_sec = derive_directed_device_stream_secret(
-            &shared,
+            dm_out_secret,
             &self.root_address,
             peer_root,
             &self.device_slot_hex,
@@ -1306,15 +1355,15 @@ impl NodeKeys {
     pub(crate) fn derive_my_dm_read_cap_for_slot(
         &self,
         peer_root: &str,
-        peer_dh_pub: &[u8; 32],
+        dm_out_secret: &[u8; 32],
         my_slot: &str,
     ) -> StreamReadCap {
-        let shared = dh_shared_secret(&self.dh_secret, peer_dh_pub);
-        let sec = derive_directed_device_stream_secret(&shared, &self.root_address, peer_root, my_slot);
+        let sec =
+            derive_directed_device_stream_secret(dm_out_secret, &self.root_address, peer_root, my_slot);
         let (sid, key) = derive_stream_capability(&sec);
         StreamReadCap {
             stream_id: sid,
-            pubkey: self.root_id_bytes,
+            pubkey: self.root_id_bytes.to_vec(),
             script_hash: Some(self.root_id_bytes),
             root_id: Some(self.root_id_bytes),
             key: Some(key),
@@ -1325,22 +1374,23 @@ impl NodeKeys {
     pub(crate) fn derive_peer_in_cap_for_slot(
         &self,
         peer_root: &str,
-        peer_dh_pub: &[u8; 32],
-        peer_author_pk: Option<&[u8; 32]>,
+        dm_in_secret: &[u8; 32],
+        peer_author_pk: Option<&[u8]>,
         peer_slot: Option<&str>,
     ) -> StreamReadCap {
-        let shared = dh_shared_secret(&self.dh_secret, peer_dh_pub);
         let in_sec = if let Some(slot) = peer_slot.filter(|s| !s.is_empty()) {
-            derive_directed_device_stream_secret(&shared, peer_root, &self.root_address, slot)
+            derive_directed_device_stream_secret(dm_in_secret, peer_root, &self.root_address, slot)
         } else {
-            derive_directed_stream_secret(&shared, peer_root, &self.root_address)
+            derive_directed_stream_secret(dm_in_secret, peer_root, &self.root_address)
         };
         let (in_sid, in_key) = derive_stream_capability(&in_sec);
         let peer_root_bytes = decode_digest_32(peer_root).ok();
         let (pubkey, script_hash, root_id) = if let Some(pr) = peer_root_bytes {
-            (pr, Some(pr), Some(pr))
+            (pr.to_vec(), Some(pr), Some(pr))
         } else {
-            let pk = peer_author_pk.copied().unwrap_or([0u8; 32]);
+            let pk = peer_author_pk
+                .map(|b| b.to_vec())
+                .unwrap_or_else(|| vec![0u8; 32]);
             (pk, None, None)
         };
         StreamReadCap {
@@ -1374,7 +1424,7 @@ impl NodeKeys {
     }
 }
 
-pub(crate) const DRAWER_STATE_KEY: &str = "drawer_bundle_v1";
+pub(crate) const DRAWER_STATE_KEY: &str = "drawer_wrap_key_v2";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InitMode {
@@ -1383,40 +1433,95 @@ pub(crate) enum InitMode {
     HeadlessClean,
 }
 
-pub(crate) fn save_drawer_state(host: &Arc<dyn PlatformHost>, drawer: &seed::PersistedDrawerStateV1) -> Result<(), String> {
-    let bytes = serde_json::to_vec(drawer)
-        .map_err(|e| format!("failed serializing drawer state: {e}"))?;
-    if !host.secure_set(DRAWER_STATE_KEY.to_string(), bytes) {
-        return Err("PlatformHost::secure_set rejected drawer_bundle_v1".to_string());
+fn drawer_disk_path(db_path: &Path, file_id: &[u8; 16]) -> PathBuf {
+    let dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    dir.join(format!("subverse_drawer_{}.enc", hex::encode(file_id)))
+}
+
+pub(crate) fn save_drawer_state(
+    host: &Arc<dyn PlatformHost>,
+    db_path: &Path,
+    drawer: &seed::PersistedDrawerStateV1,
+) -> Result<(), String> {
+    let json_bytes = Zeroizing::new(
+        serde_json::to_vec(drawer)
+            .map_err(|e| format!("failed serializing drawer state: {e}"))?,
+    );
+    let (wrap_key, file_id) = match host.secure_get(DRAWER_STATE_KEY.to_string()) {
+        Some(existing) if existing.len() == 48 => {
+            let mut wk = Zeroizing::new([0u8; 32]);
+            let mut fid = [0u8; 16];
+            wk.copy_from_slice(&existing[..32]);
+            fid.copy_from_slice(&existing[32..48]);
+            (wk, fid)
+        }
+        _ => {
+            let wk = seed::os_csprng_32()?;
+            let fid_rng = seed::os_csprng_32()?;
+            let mut fid = [0u8; 16];
+            fid.copy_from_slice(&fid_rng[..16]);
+            let mut blob = Zeroizing::new(vec![0u8; 48]);
+            blob[..32].copy_from_slice(&*wk);
+            blob[32..48].copy_from_slice(&fid);
+            if !host.secure_set(DRAWER_STATE_KEY.to_string(), blob.to_vec()) {
+                return Err("PlatformHost::secure_set rejected drawer_wrap_key_v2".to_string());
+            }
+            (wk, fid)
+        }
+    };
+    let enc_bytes = aead_seal(&*wrap_key, &[], b"subverse-drawer-v2", &*json_bytes)
+        .map_err(|e| format!("failed encrypting drawer state: {e}"))?;
+    let dst = drawer_disk_path(db_path, &file_id);
+    if let Some(parent) = dst.parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
+    let tmp = dst.with_extension("enc.tmp");
+    std::fs::write(&tmp, &enc_bytes)
+        .map_err(|e| format!("failed writing encrypted drawer state: {e}"))?;
+    std::fs::rename(&tmp, &dst)
+        .map_err(|e| format!("failed committing encrypted drawer state: {e}"))?;
     Ok(())
 }
 
 pub(crate) fn load_or_migrate_drawer_state(
     host: &Arc<dyn PlatformHost>,
+    db_path: &Path,
 ) -> Option<(seed::PersistedDrawerStateV1, bool)> {
-    if let Some(raw) = host.secure_get(DRAWER_STATE_KEY.to_string()) {
-        if let Ok(mut drawer) = serde_json::from_slice::<seed::PersistedDrawerStateV1>(&raw) {
-            if !drawer.personas.is_empty()
-                && !drawer.root_address.is_empty()
-                && !drawer.deleg_bundle_edn.is_empty()
-            {
-                if drawer.slot_token_key == [0u8; 32] {
-                    drawer.slot_token_key = hkdf_derive_32(
-                        &drawer.vault_master_secret,
-                        b"subverse-slot-token-v1",
-                        b"base",
-                    );
-                }
-                return Some((drawer, false));
-            }
+    let raw_key = host.secure_get(DRAWER_STATE_KEY.to_string())?;
+    if raw_key.len() != 48 {
+        return None;
+    }
+    let mut wrap_key = Zeroizing::new([0u8; 32]);
+    let mut file_id = [0u8; 16];
+    wrap_key.copy_from_slice(&raw_key[..32]);
+    file_id.copy_from_slice(&raw_key[32..48]);
+    let enc_bytes = std::fs::read(drawer_disk_path(db_path, &file_id)).ok()?;
+    let pt_bytes = Zeroizing::new(
+        aead_open(&*wrap_key, &[], b"subverse-drawer-v2", &enc_bytes).ok()?,
+    );
+    let mut drawer = serde_json::from_slice::<seed::PersistedDrawerStateV1>(&*pt_bytes).ok()?;
+    if !drawer.personas.is_empty()
+        && !drawer.root_address.is_empty()
+        && !drawer.deleg_bundle_edn.is_empty()
+    {
+        if drawer.slot_token_key == [0u8; 32] {
+            drawer.slot_token_key = hkdf_derive_32(
+                &drawer.vault_master_secret,
+                b"subverse-slot-token-v1",
+                b"base",
+            );
         }
+        return Some((drawer, false));
     }
     None
 }
 
 pub(crate) fn headless_provision_drawer(
     host: &Arc<dyn PlatformHost>,
+    db_path: &Path,
     clean_dev_name: &str,
 ) -> Result<seed::PersistedDrawerStateV1, String> {
     let host_ent = host.os_entropy(32);
@@ -1426,7 +1531,7 @@ pub(crate) fn headless_provision_drawer(
     let bip39_seed = seed::mnemonic_to_bip39_seed(&words, "");
     let master_seed = seed::master_seed_from_bip39(&*bip39_seed);
     let drawer = provision_drawer_from_master_seed(&*master_seed, None, true)?;
-    save_drawer_state(host, &drawer)?;
+    save_drawer_state(host, db_path, &drawer)?;
     Ok(drawer)
 }
 
@@ -1585,9 +1690,10 @@ pub(crate) fn open_and_hydrate_root_identity(
                     let _ = block_on_tokio(root_stream.put(ident_item).into_future());
                 }
                 let dh_pub_item: Item = assoc::Association::derive_iter([
-                    (fit!("type"), fit!("dh-key")),
-                    (fit!("public"), keys.dh_public.to_vec().fit()),
-                    (fit!("label"), fit!("dh-x25519")),
+                    (fit!("type"), fit!("kem-key")),
+                    (fit!("algorithm"), "ml-kem-1024-p384".to_string().fit()),
+                    (fit!("public"), keys.dh_public.clone().fit()),
+                    (fit!("label"), fit!("kem-ml-kem-1024-p384")),
                 ])
                 .fit();
                 let _ = block_on_tokio(

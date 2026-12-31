@@ -348,7 +348,8 @@ pub(crate) fn build_weave_summary(
     } else {
         w.kind != WeaveKind::Custom
     };
-    if w.items.is_empty() && !s.is_running && w.kind != WeaveKind::Workspace {
+    let has_real_items = w.items.iter().any(|r| r.id != WEAVE_INTRO_NOTE_ID);
+    if !has_real_items && !s.is_running && w.kind != WeaveKind::Workspace {
         s.preview = if w.is_paused {
             "Paused".to_string()
         } else {

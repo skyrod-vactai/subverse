@@ -2,7 +2,7 @@
 name = "subverse_core"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80.1"
+rust-version = "1.87"
 
 [lib]
 name = "subverse_core"
@@ -20,8 +20,8 @@ sha2 = "0.10"
 hmac = "0.12"
 hkdf = "0.12"
 getrandom = "0.2"
-zeroize = { version = "=1.8.1", features = ["derive"] }
-base64ct = "=1.6.0"
+zeroize = { version = "1.8", features = ["derive"] }
+base64ct = { version = "1.6", features = ["alloc"] }
 hex = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
@@ -43,3 +43,22 @@ debug = true
 
 [profile.dev.package.graph_store]
 debug = true
+opt-level = 2
+
+[profile.dev.package.slh-dsa]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.libcrux-ml-dsa]
+opt-level = 3
+
+[profile.dev.package.libcrux-ml-kem]
+opt-level = 3
+
+[profile.dev.package.libcrux-sha3]
+opt-level = 3
+
+[profile.dev.package.p384]
+opt-level = 3
