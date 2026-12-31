@@ -437,6 +437,32 @@ Options association accepted by `publish-gutenberg` (and `gutenberg-records`):
 
 All publisher streams use `[batch-size 256] [skip-unchanged ✅]`, so re-running `publish-wikidata` or `publish-gutenberg` on the same dump skips unchanged records without duplicating chunks.
 
+### Live Flight Status Proxy & Map Track Sub-Streams (`publish-flight-service`)
+`connectors/src/flights.rs` and `connectors/src/connectors.kcats` run a live, zero-cost flight status proxy on a dedicated **`✈️ Flight Status`** persona inside any headless `subverse` daemon (such as the Starter Content / Wikipedia publisher):
+
+- **Data sources (zero credit card required)**:
+  - **AirLabs Free Tier (`AIRLABS_API_KEY`)**: optional free key (`1,000 req/mo`, no credit card) providing departure/arrival gates, terminals, baggage claim, scheduled vs. estimated times, delays, status, and aircraft Mode-S `hex`.
+  - **Hard local monthly quota cap (`FLIGHT_AIRLABS_MONTHLY_CAP`, default `900`)**: persisted in `state-path` (`flights_state.json`) across restarts, auto-resetting each UTC month and slowing polling automatically at `>= 80%` usage.
+  - **Free keyless ADS-B (`adsb.lol` primary + OpenSky fallback)**: tracks live airborne flights (`lat`, `lon`, `altitude_ft`, `ground_speed_kt`, `heading_deg`, `vertical_rate_fpm`, `on_ground?`) at zero API quota during cruise—and works out of the box even when `AIRLABS_API_KEY` is unset!
+- **Per-flight streams & map `Location` sub-stream**:
+  - `flights:catalog`: public catalog of `FlightCatalogEntry` records mapping `(flight_iata, flight_date)` to both stream capabilities.
+  - `flight:<CODE>:<YYYY-MM-DD>`: public status stream storing materialized `FlightState` snapshots, diffed `FlightEvent` transitions, and a `has_track` edge pointing to the track sub-stream.
+  - `flight:<CODE>:<YYYY-MM-DD>:track`: dedicated map **Location sub-stream** of deduplicated `[type Location]` trackpoints (`lat`, `lon`, `altitude_ft`, `ground_speed_kt`, `heading_deg`, `hex`, `timestamp_ms`, `part_of`), embedded directly as `[track_stream <Stream>]` on every `FlightStatus` card for future map widgets.
+- **Hybrid UX (materialized state + timeline alerts)**:
+  - Sends one in-place updating `[type FlightStatus]` card (`[replace ✅] [replace_key "flight:<CODE>:<DATE>"]`) per flight showing current status, route, gates, ETA, live `Location`, and `[track_stream]` capability.
+  - Appends `[notify ✅]` timeline alerts only on meaningful changes (gate/terminal assignment or change, delay `>= 10m`, ETA shift `>= 10m`, boarding, takeoff, landing, baggage claim, cancellation).
+- **Commands (plain text or `module_flight_status_v1` chips)**:
+  - Plain DM text: `UA123`, `UA123 2026-12-31`, `untrack UA123`, `list`, `refresh`, `quota`, `help`.
+  - Counterparty `KcatsModule` words: `track`, `untrack`, `my-flights`, `refresh-flights`, `flight-quota`, `flight-help`.
+  - Also publishes a read-only **`✈️ Flight Tracker`** (`weave_flights`) custom `[type Weave]` to `[[role "public"]]`.
+- **Launching on a headless publisher daemon**:
+  ```kcats
+  [[persona-name "Flight Status"]
+   [state-path "/path/to/data/flights_state.json"]
+   [monthly-cap 900]] association publish-flight-service
+  ```
+  Run the daemon with `--auto-accept-invites --print-invite --daemon`; when `publish-flight-service` activates the dedicated `Flight Status` persona, `headless` automatically re-arms and prints the `Flight Status` persona's `Root Address` and `QR Invite` banner. Single-shot CLI/REPL checks also work via `"UA123" flight-poll-once`.
+
 ### Publisher Script Example (`publish.kcats`)
 ```kcats
 ;; Wait 2.5s so relay reservation & peer mesh stabilize before DHT announcements

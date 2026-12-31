@@ -1,0 +1,2595 @@
+use crate::{
+    axiom_record_err, extract_assoc_entries, item_as_str, item_as_usize, key_item_from_str,
+    make_bounded_handoff,
+};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use kcats::axiom::{self, Builtin};
+use kcats::derivation::*;
+use kcats::fit;
+use kcats::types::container::associative as assoc;
+use kcats::types::container::environment::Environment;
+use kcats::types::container::pipe::channel::Handoff;
+use kcats::types::container::List;
+use kcats::types::{Item, StepResult};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_AIRLABS_MONTHLY_CAP: u32 = 900;
+pub const DEFAULT_ADSB_POLL_SECS: u64 = 30;
+const DEFAULT_LANDED_GRACE_SECS: i64 = 30 * 60;
+const DEFAULT_MAX_WATCH_TTL_SECS: i64 = 36 * 3600;
+const ETA_SHIFT_THRESHOLD_MINS: i64 = 10;
+const DELAY_ALERT_THRESHOLD_MINS: i64 = 10;
+
+/// Built-in IATA <-> ICAO carrier code pairs so user inputs like `UA123` or `UAL123`
+/// work seamlessly with both AirLabs (IATA) and free `adsb.lol` / OpenSky (ICAO callsign).
+const AIRLINE_CODES: &[(&str, &str, &str)] = &[
+    ("UA", "UAL", "United Airlines"),
+    ("DL", "DAL", "Delta Air Lines"),
+    ("AA", "AAL", "American Airlines"),
+    ("WN", "SWA", "Southwest Airlines"),
+    ("B6", "JBU", "JetBlue"),
+    ("AS", "ASA", "Alaska Airlines"),
+    ("NK", "NKS", "Spirit Airlines"),
+    ("F9", "FFT", "Frontier Airlines"),
+    ("HA", "HAL", "Hawaiian Airlines"),
+    ("G4", "AAY", "Allegiant Air"),
+    ("SY", "SCX", "Sun Country"),
+    ("AC", "ACA", "Air Canada"),
+    ("WS", "WJA", "WestJet"),
+    ("PD", "POE", "Porter Airlines"),
+    ("BA", "BAW", "British Airways"),
+    ("VS", "VIR", "Virgin Atlantic"),
+    ("LH", "DLH", "Lufthansa"),
+    ("LX", "SWR", "SWISS"),
+    ("OS", "AUA", "Austrian Airlines"),
+    ("AF", "AFR", "Air France"),
+    ("KL", "KLM", "KLM"),
+    ("IB", "IBE", "Iberia"),
+    ("AZ", "ITY", "ITA Airways"),
+    ("SK", "SAS", "SAS"),
+    ("AY", "FIN", "Finnair"),
+    ("EI", "EIN", "Aer Lingus"),
+    ("TP", "TAP", "TAP Air Portugal"),
+    ("TK", "THY", "Turkish Airlines"),
+    ("EK", "UAE", "Emirates"),
+    ("QR", "QTR", "Qatar Airways"),
+    ("EY", "ETD", "Etihad Airways"),
+    ("SQ", "SIA", "Singapore Airlines"),
+    ("CX", "CPA", "Cathay Pacific"),
+    ("JL", "JAL", "Japan Airlines"),
+    ("NH", "ANA", "ANA"),
+    ("KE", "KAL", "Korean Air"),
+    ("OZ", "AAR", "Asiana Airlines"),
+    ("QF", "QFA", "Qantas"),
+    ("VA", "VOZ", "Virgin Australia"),
+    ("NZ", "ANZ", "Air New Zealand"),
+    ("AM", "AMX", "Aeromexico"),
+    ("CM", "CMP", "Copa Airlines"),
+    ("LA", "LAN", "LATAM"),
+    ("AV", "AVA", "Avianca"),
+    ("AI", "AIC", "Air India"),
+    ("6E", "IGO", "IndiGo"),
+    ("FR", "RYR", "Ryanair"),
+    ("U2", "EZY", "easyJet"),
+    ("W6", "WZZ", "Wizz Air"),
+    ("VY", "VLG", "Vueling"),
+    ("DY", "NOZ", "Norwegian"),
+    ("LO", "LOT", "LOT Polish Airlines"),
+    ("CA", "CCA", "Air China"),
+    ("MU", "CES", "China Eastern"),
+    ("CZ", "CSN", "China Southern"),
+    ("BR", "EVA", "EVA Air"),
+    ("CI", "CAL", "China Airlines"),
+    ("PR", "PAL", "Philippine Airlines"),
+    ("TG", "THA", "Thai Airways"),
+    ("VN", "HVN", "Vietnam Airlines"),
+    ("MH", "MAS", "Malaysia Airlines"),
+    ("GA", "GIA", "Garuda Indonesia"),
+    ("ET", "ETH", "Ethiopian Airlines"),
+    ("MS", "MSR", "EgyptAir"),
+    ("SV", "SVA", "Saudia"),
+    ("LY", "ELY", "El Al"),
+    ("FI", "ICE", "Icelandair"),
+    ("MX", "MXY", "Breeze Airways"),
+    ("XP", "VXP", "Avelo Airlines"),
+];
+
+pub fn iata_to_icao(iata: &str) -> Option<&'static str> {
+    let up = iata.to_ascii_uppercase();
+    AIRLINE_CODES
+        .iter()
+        .find(|(ia, _, _)| *ia == up)
+        .map(|(_, ic, _)| *ic)
+}
+
+pub fn icao_to_iata(icao: &str) -> Option<&'static str> {
+    let up = icao.to_ascii_uppercase();
+    AIRLINE_CODES
+        .iter()
+        .find(|(_, ic, _)| *ic == up)
+        .map(|(ia, _, _)| *ia)
+}
+
+pub fn airline_name_for_code(code: &str) -> Option<&'static str> {
+    let up = code.to_ascii_uppercase();
+    AIRLINE_CODES
+        .iter()
+        .find(|(ia, ic, _)| *ia == up || *ic == up)
+        .map(|(_, _, name)| *name)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NormalizedFlight {
+    /// Display/canonical flight code (prefers IATA like `UA123`, or ICAO like `XYZ123` if unknown).
+    pub flight_iata: String,
+    /// ICAO callsign when known (e.g. `UAL123`), used for free `adsb.lol` lookups.
+    pub flight_icao: Option<String>,
+    /// Flight date `YYYY-MM-DD` (UTC).
+    pub flight_date: String,
+}
+
+impl NormalizedFlight {
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.flight_iata, self.flight_date)
+    }
+
+    pub fn flight_id(&self) -> String {
+        format!("flight:{}:{}", self.flight_iata, self.flight_date)
+    }
+
+    pub fn status_stream_key(&self) -> String {
+        format!("flight:{}:{}", self.flight_iata, self.flight_date)
+    }
+
+    pub fn track_stream_key(&self) -> String {
+        format!("flight:{}:{}:track", self.flight_iata, self.flight_date)
+    }
+}
+
+pub fn today_utc_date() -> String {
+    Utc::now().format("%Y-%m-%d").to_string()
+}
+
+pub fn current_utc_month() -> String {
+    Utc::now().format("%Y-%m").to_string()
+}
+
+pub fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Parses a flight designator like `"UA123"`, `"UA 0123"`, `"UAL123"`, `"6E 412"`, `"B6-204"`.
+pub fn parse_flight_code(raw: &str, date_opt: Option<&str>) -> Option<NormalizedFlight> {
+    let cleaned: String = raw
+        .trim()
+        .to_ascii_uppercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if cleaned.len() < 3 || cleaned.len() > 8 {
+        return None;
+    }
+
+    let flight_date = match date_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => {
+            NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()?;
+            d.to_string()
+        }
+        None => today_utc_date(),
+    };
+
+    // Split carrier prefix (2 or 3 chars) from numeric suffix (1..=4 digits, optional 1 letter suffix).
+    // Prefer 3-letter pure-alpha ICAO prefix when the remainder is all digits and 3 letters match a
+    // known ICAO code or length > 2 digits starts at index 3.
+    let bytes = cleaned.as_bytes();
+    let split_3 = cleaned.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2].is_ascii_alphabetic()
+        && bytes[3].is_ascii_digit();
+
+    let (carrier, num_str) = if split_3 {
+        (&cleaned[..3], &cleaned[3..])
+    } else if cleaned.len() >= 3
+        && (bytes[0].is_ascii_alphabetic() || bytes[1].is_ascii_alphabetic())
+        && bytes[2].is_ascii_digit()
+    {
+        (&cleaned[..2], &cleaned[2..])
+    } else {
+        return None;
+    };
+
+    if num_str.is_empty() || num_str.len() > 5 || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num: u32 = num_str.parse().ok()?;
+    if num == 0 {
+        return None;
+    }
+    let norm_num = num.to_string();
+
+    if carrier.len() == 3 {
+        let icao_callsign = format!("{carrier}{norm_num}");
+        if let Some(ia) = icao_to_iata(carrier) {
+            Some(NormalizedFlight {
+                flight_iata: format!("{ia}{norm_num}"),
+                flight_icao: Some(icao_callsign),
+                flight_date,
+            })
+        } else {
+            Some(NormalizedFlight {
+                flight_iata: icao_callsign.clone(),
+                flight_icao: Some(icao_callsign),
+                flight_date,
+            })
+        }
+    } else {
+        let iata_code = format!("{carrier}{norm_num}");
+        let icao_callsign = iata_to_icao(carrier).map(|ic| format!("{ic}{norm_num}"));
+        Some(NormalizedFlight {
+            flight_iata: iata_code,
+            flight_icao: icao_callsign,
+            flight_date,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserFlightCommand {
+    Track(NormalizedFlight),
+    Untrack { flight_code: String, date: Option<String> },
+    List,
+    Refresh { flight_code: Option<String> },
+    Quota,
+    Help,
+}
+
+fn looks_like_iso_date(tok: &str) -> bool {
+    tok.len() == 10 && NaiveDate::parse_from_str(tok, "%Y-%m-%d").is_ok()
+}
+
+/// Parses plain-text DM input like `"UA123"`, `"track UA 123 2026-12-31"`, `"untrack UA123"`,
+/// `"list"`, `"refresh"`, `"quota"`, `"help"`.
+pub fn parse_user_text_command(raw: &str) -> Option<UserFlightCommand> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let first = tokens[0].to_ascii_lowercase();
+    let cmd = first.trim_start_matches('/');
+
+    match cmd {
+        "help" | "?" | "commands" => return Some(UserFlightCommand::Help),
+        "list" | "flights" | "my-flights" | "watching" | "status" if tokens.len() == 1 => {
+            return Some(UserFlightCommand::List);
+        }
+        "quota" | "budget" | "usage" => return Some(UserFlightCommand::Quota),
+        "refresh" | "poll" | "update" => {
+            let flight_code = if tokens.len() >= 2 {
+                let rest = tokens[1..].join("");
+                parse_flight_code(&rest, None).map(|f| f.flight_iata)
+            } else {
+                None
+            };
+            return Some(UserFlightCommand::Refresh { flight_code });
+        }
+        "untrack" | "unfollow" | "stop" | "remove" | "rm" | "drop" => {
+            let rest = &tokens[1..];
+            if rest.is_empty() {
+                return Some(UserFlightCommand::Help);
+            }
+            let (code_parts, date_opt) = if rest.len() >= 2 && looks_like_iso_date(rest[rest.len() - 1]) {
+                (&rest[..rest.len() - 1], Some(rest[rest.len() - 1].to_string()))
+            } else {
+                (rest, None)
+            };
+            let joined = code_parts.join("");
+            if let Some(nf) = parse_flight_code(&joined, date_opt.as_deref()) {
+                return Some(UserFlightCommand::Untrack {
+                    flight_code: nf.flight_iata,
+                    date: date_opt,
+                });
+            }
+            return Some(UserFlightCommand::Untrack {
+                flight_code: joined.to_ascii_uppercase(),
+                date: date_opt,
+            });
+        }
+        "track" | "follow" | "watch" | "add" | "flight" => {
+            let rest = &tokens[1..];
+            if rest.is_empty() {
+                return Some(UserFlightCommand::Help);
+            }
+            let (code_parts, date_opt) = if rest.len() >= 2 && looks_like_iso_date(rest[rest.len() - 1]) {
+                (&rest[..rest.len() - 1], Some(rest[rest.len() - 1]))
+            } else {
+                (rest, None)
+            };
+            let joined = code_parts.join("");
+            if let Some(nf) = parse_flight_code(&joined, date_opt) {
+                return Some(UserFlightCommand::Track(nf));
+            }
+            return None;
+        }
+        _ => {}
+    }
+
+    // Bare flight input: `"UA123"`, `"UA 123"`, `"UA123 2026-12-31"`, `"UA 123 2026-12-31"`
+    let (code_parts, date_opt) = if tokens.len() >= 2 && looks_like_iso_date(tokens[tokens.len() - 1]) {
+        (&tokens[..tokens.len() - 1], Some(tokens[tokens.len() - 1]))
+    } else {
+        (tokens.as_slice(), None)
+    };
+    if code_parts.len() <= 2 {
+        let joined = code_parts.join("");
+        if let Some(nf) = parse_flight_code(&joined, date_opt) {
+            return Some(UserFlightCommand::Track(nf));
+        }
+    }
+    None
+}
+
+/// Parses a structured `[type FlightCommand]` association emitted by `module_flight_status_v1`.
+pub fn parse_structured_command(item: &Item) -> Option<UserFlightCommand> {
+    let entries = extract_assoc_entries(item)?;
+    let ty = entries.get("type").and_then(item_as_str).unwrap_or_default();
+    if !ty.eq_ignore_ascii_case("FlightCommand") {
+        return None;
+    }
+    let action = entries
+        .get("action")
+        .and_then(item_as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let raw_flight = entries
+        .get("flight")
+        .or_else(|| entries.get("value"))
+        .and_then(item_as_str)
+        .unwrap_or_default();
+    let raw_date = entries.get("date").and_then(item_as_str);
+
+    match action.as_str() {
+        "list" | "flights" => Some(UserFlightCommand::List),
+        "quota" => Some(UserFlightCommand::Quota),
+        "help" => Some(UserFlightCommand::Help),
+        "refresh" => {
+            let flight_code = if raw_flight.trim().is_empty() {
+                None
+            } else {
+                parse_flight_code(&raw_flight, raw_date.as_deref()).map(|f| f.flight_iata)
+            };
+            Some(UserFlightCommand::Refresh { flight_code })
+        }
+        "untrack" | "unfollow" | "stop" => {
+            let trimmed = raw_flight.trim();
+            if trimmed.is_empty() {
+                return Some(UserFlightCommand::Help);
+            }
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            let (code_s, d_opt) = if raw_date.is_none()
+                && parts.len() >= 2
+                && looks_like_iso_date(parts[parts.len() - 1])
+            {
+                (
+                    parts[..parts.len() - 1].join(""),
+                    Some(parts[parts.len() - 1].to_string()),
+                )
+            } else {
+                (trimmed.to_string(), raw_date)
+            };
+            let code = parse_flight_code(&code_s, d_opt.as_deref())
+                .map(|f| f.flight_iata)
+                .unwrap_or_else(|| code_s.to_ascii_uppercase());
+            Some(UserFlightCommand::Untrack {
+                flight_code: code,
+                date: d_opt,
+            })
+        }
+        "track" | "follow" => {
+            let trimmed = raw_flight.trim();
+            if trimmed.is_empty() {
+                return Some(UserFlightCommand::Help);
+            }
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            let (code_s, d_opt) = if raw_date.is_none()
+                && parts.len() >= 2
+                && looks_like_iso_date(parts[parts.len() - 1])
+            {
+                (
+                    parts[..parts.len() - 1].join(""),
+                    Some(parts[parts.len() - 1].to_string()),
+                )
+            } else {
+                (trimmed.to_string(), raw_date)
+            };
+            parse_flight_code(&code_s, d_opt.as_deref()).map(UserFlightCommand::Track)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackPoint {
+    pub lat: f64,
+    pub lon: f64,
+    pub altitude_ft: Option<i64>,
+    pub ground_speed_kt: Option<i64>,
+    pub heading_deg: Option<f64>,
+    pub vertical_rate_fpm: Option<i64>,
+    pub on_ground: Option<bool>,
+    pub hex: Option<String>,
+    pub timestamp_ms: i64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FlightSnapshot {
+    pub flight_iata: String,
+    pub flight_icao: Option<String>,
+    pub flight_date: String,
+    pub airline_name: Option<String>,
+    pub aircraft_icao: Option<String>,
+    pub reg_number: Option<String>,
+    pub hex: Option<String>,
+    pub status: String,
+    pub dep_iata: Option<String>,
+    pub dep_terminal: Option<String>,
+    pub dep_gate: Option<String>,
+    pub dep_scheduled: Option<String>,
+    pub dep_estimated: Option<String>,
+    pub dep_actual: Option<String>,
+    pub dep_delayed_mins: Option<i64>,
+    pub dep_scheduled_ts: Option<i64>,
+    pub dep_estimated_ts: Option<i64>,
+    pub arr_iata: Option<String>,
+    pub arr_terminal: Option<String>,
+    pub arr_gate: Option<String>,
+    pub arr_baggage: Option<String>,
+    pub arr_scheduled: Option<String>,
+    pub arr_estimated: Option<String>,
+    pub arr_actual: Option<String>,
+    pub arr_delayed_mins: Option<i64>,
+    pub arr_scheduled_ts: Option<i64>,
+    pub arr_estimated_ts: Option<i64>,
+    pub progress_pct: Option<i64>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub altitude_ft: Option<i64>,
+    pub ground_speed_kt: Option<i64>,
+    pub heading_deg: Option<f64>,
+    pub vertical_rate_fpm: Option<i64>,
+    pub on_ground: Option<bool>,
+    pub source: String,
+    pub fetched_at_ms: i64,
+}
+
+impl FlightSnapshot {
+    pub fn route_display(&self) -> String {
+        match (self.dep_iata.as_deref(), self.arr_iata.as_deref()) {
+            (Some(d), Some(a)) if !d.is_empty() && !a.is_empty() => format!("{d} → {a}"),
+            (Some(d), _) if !d.is_empty() => format!("{d} → ?"),
+            (_, Some(a)) if !a.is_empty() => format!("? → {a}"),
+            _ => self.flight_date.clone(),
+        }
+    }
+
+    pub fn effective_delay_mins(&self) -> Option<i64> {
+        match (self.dep_delayed_mins, self.arr_delayed_mins) {
+            (Some(d), Some(a)) => Some(d.max(a)),
+            (Some(d), None) => Some(d),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    pub fn to_track_point(&self) -> Option<TrackPoint> {
+        let (lat, lon) = (self.lat?, self.lon?);
+        if !lat.is_finite() || !lon.is_finite() || (lat.abs() < 1e-6 && lon.abs() < 1e-6) {
+            return None;
+        }
+        Some(TrackPoint {
+            lat,
+            lon,
+            altitude_ft: self.altitude_ft,
+            ground_speed_kt: self.ground_speed_kt,
+            heading_deg: self.heading_deg,
+            vertical_rate_fpm: self.vertical_rate_fpm,
+            on_ground: self.on_ground,
+            hex: self.hex.clone(),
+            timestamp_ms: self.fetched_at_ms,
+            source: self.source.clone(),
+        })
+    }
+
+    pub fn status_badge(&self) -> String {
+        let delay = self.effective_delay_mins().unwrap_or(0);
+        match self.status.to_ascii_lowercase().as_str() {
+            "cancelled" | "canceled" => "🔴 Cancelled".to_string(),
+            "diverted" => "🟠 Diverted".to_string(),
+            "landed" | "arrived" => "✅ Landed".to_string(),
+            "en-route" | "active" | "airborne" => {
+                if delay >= DELAY_ALERT_THRESHOLD_MINS {
+                    format!("🔵 En Route (Delayed +{delay}m)")
+                } else {
+                    "🔵 En Route".to_string()
+                }
+            }
+            "boarding" => {
+                if delay >= DELAY_ALERT_THRESHOLD_MINS {
+                    format!("🟡 Boarding (Delayed +{delay}m)")
+                } else {
+                    "🟢 Boarding".to_string()
+                }
+            }
+            "scheduled" => {
+                if delay >= DELAY_ALERT_THRESHOLD_MINS {
+                    format!("🟡 Delayed +{delay}m")
+                } else {
+                    "🟢 On Time".to_string()
+                }
+            }
+            other if !other.is_empty() => {
+                if delay >= DELAY_ALERT_THRESHOLD_MINS {
+                    format!("🟡 {other} (+{delay}m)")
+                } else {
+                    other.to_string()
+                }
+            }
+            _ => "⏳ Tracking".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlightChange {
+    pub kind: String,
+    pub summary: String,
+    pub prev_val: Option<String>,
+    pub next_val: Option<String>,
+    pub timestamp_ms: i64,
+}
+
+fn clean_opt(s: Option<&str>) -> Option<String> {
+    s.map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+}
+
+fn parse_time_mins_diff(a: Option<&str>, b: Option<&str>, a_ts: Option<i64>, b_ts: Option<i64>) -> Option<i64> {
+    if let (Some(ta), Some(tb)) = (a_ts, b_ts) {
+        return Some((tb - ta) / 60);
+    }
+    let parse_str = |s: &str| -> Option<i64> {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+            return Some(dt.timestamp());
+        }
+        for fmt in ["%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S"] {
+            if let Ok(ndt) = NaiveDateTime::parse_from_str(s.trim(), fmt) {
+                return Some(ndt.and_utc().timestamp());
+            }
+        }
+        None
+    };
+    let ta = parse_str(a?)?;
+    let tb = parse_str(b?)?;
+    Some((tb - ta) / 60)
+}
+
+fn format_gate_term(term: Option<&str>, gate: Option<&str>) -> Option<String> {
+    match (clean_opt(term), clean_opt(gate)) {
+        (Some(t), Some(g)) => Some(format!("T{t} Gate {g}")),
+        (None, Some(g)) => Some(format!("Gate {g}")),
+        (Some(t), None) => Some(format!("Terminal {t}")),
+        (None, None) => None,
+    }
+}
+
+/// Computes meaningful human-relevant timeline changes between consecutive snapshots.
+pub fn diff_snapshots(prev_opt: Option<&FlightSnapshot>, next: &FlightSnapshot) -> Vec<FlightChange> {
+    let Some(prev) = prev_opt else {
+        return Vec::new();
+    };
+    let ts = next.fetched_at_ms;
+    let code = &next.flight_iata;
+    let mut changes = Vec::new();
+
+    // 1. Operational status transition
+    let p_status = prev.status.to_ascii_lowercase();
+    let n_status = next.status.to_ascii_lowercase();
+    if !n_status.is_empty() && n_status != "unknown" && p_status != n_status {
+        let summary = match n_status.as_str() {
+            "boarding" => {
+                let g = format_gate_term(next.dep_terminal.as_deref(), next.dep_gate.as_deref())
+                    .map(|g| format!(" at {g}"))
+                    .unwrap_or_default();
+                format!("✈️ {code} · 🟢 Now boarding{g}")
+            }
+            "en-route" | "active" | "airborne" => {
+                let eta = clean_opt(next.arr_estimated.as_deref())
+                    .or_else(|| clean_opt(next.arr_scheduled.as_deref()))
+                    .map(|e| format!(" · ETA {e}"))
+                    .unwrap_or_default();
+                format!("✈️ {code} · 🛫 Departed ({}){eta}", next.route_display())
+            }
+            "landed" | "arrived" => {
+                let g = format_gate_term(next.arr_terminal.as_deref(), next.arr_gate.as_deref())
+                    .map(|g| format!(" · Arrival {g}"))
+                    .unwrap_or_default();
+                let bag = clean_opt(next.arr_baggage.as_deref())
+                    .map(|b| format!(" · Baggage {b}"))
+                    .unwrap_or_default();
+                format!("✈️ {code} · 🛬 Landed ({}){g}{bag}", next.route_display())
+            }
+            "cancelled" | "canceled" => format!("✈️ {code} · 🔴 Flight CANCELLED ({})", next.route_display()),
+            "diverted" => format!("✈️ {code} · 🟠 Flight DIVERTED ({})", next.route_display()),
+            _ => format!("✈️ {code} · Status changed: {} → {}", prev.status, next.status),
+        };
+        changes.push(FlightChange {
+            kind: "status_change".to_string(),
+            summary,
+            prev_val: Some(prev.status.clone()),
+            next_val: Some(next.status.clone()),
+            timestamp_ms: ts,
+        });
+    }
+
+    // 2. Departure gate / terminal change
+    let p_dep_gt = format_gate_term(prev.dep_terminal.as_deref(), prev.dep_gate.as_deref());
+    let n_dep_gt = format_gate_term(next.dep_terminal.as_deref(), next.dep_gate.as_deref());
+    if n_dep_gt.is_some() && p_dep_gt != n_dep_gt {
+        let summary = match (&p_dep_gt, &n_dep_gt) {
+            (Some(old), Some(new)) => format!("✈️ {code} · 🚪 Departure gate changed: {old} → {new}"),
+            (None, Some(new)) => format!("✈️ {code} · 🚪 Departure gate assigned: {new}"),
+            _ => unreachable!(),
+        };
+        changes.push(FlightChange {
+            kind: "dep_gate_change".to_string(),
+            summary,
+            prev_val: p_dep_gt,
+            next_val: n_dep_gt,
+            timestamp_ms: ts,
+        });
+    }
+
+    // 3. Arrival gate / terminal change
+    let p_arr_gt = format_gate_term(prev.arr_terminal.as_deref(), prev.arr_gate.as_deref());
+    let n_arr_gt = format_gate_term(next.arr_terminal.as_deref(), next.arr_gate.as_deref());
+    if n_arr_gt.is_some() && p_arr_gt != n_arr_gt {
+        let summary = match (&p_arr_gt, &n_arr_gt) {
+            (Some(old), Some(new)) => format!("✈️ {code} · 🚪 Arrival gate changed: {old} → {new}"),
+            (None, Some(new)) => format!("✈️ {code} · 🚪 Arrival gate assigned: {new}"),
+            _ => unreachable!(),
+        };
+        changes.push(FlightChange {
+            kind: "arr_gate_change".to_string(),
+            summary,
+            prev_val: p_arr_gt,
+            next_val: n_arr_gt,
+            timestamp_ms: ts,
+        });
+    }
+
+    // 4. Baggage claim assigned / changed
+    let p_bag = clean_opt(prev.arr_baggage.as_deref());
+    let n_bag = clean_opt(next.arr_baggage.as_deref());
+    if n_bag.is_some() && p_bag != n_bag {
+        let summary = match (&p_bag, &n_bag) {
+            (Some(old), Some(new)) => format!("✈️ {code} · 🧳 Baggage claim changed: {old} → {new}"),
+            (None, Some(new)) => format!("✈️ {code} · 🧳 Baggage claim: {new}"),
+            _ => unreachable!(),
+        };
+        changes.push(FlightChange {
+            kind: "baggage_change".to_string(),
+            summary,
+            prev_val: p_bag,
+            next_val: n_bag,
+            timestamp_ms: ts,
+        });
+    }
+
+    // 5. Delay threshold change (>= 10 min)
+    let p_delay = prev.effective_delay_mins().unwrap_or(0);
+    let n_delay = next.effective_delay_mins().unwrap_or(0);
+    let mut emitted_delay = false;
+    if (n_delay >= DELAY_ALERT_THRESHOLD_MINS && (n_delay - p_delay).abs() >= DELAY_ALERT_THRESHOLD_MINS)
+        || (p_delay >= DELAY_ALERT_THRESHOLD_MINS && n_delay < DELAY_ALERT_THRESHOLD_MINS)
+    {
+        emitted_delay = true;
+        let eta_note = clean_opt(next.arr_estimated.as_deref())
+            .map(|e| format!(" · ETA {e}"))
+            .unwrap_or_default();
+        let summary = if n_delay >= DELAY_ALERT_THRESHOLD_MINS {
+            format!("✈️ {code} · ⏱️ Delayed +{n_delay}m{eta_note}")
+        } else {
+            format!("✈️ {code} · 🟢 Back on time{eta_note}")
+        };
+        changes.push(FlightChange {
+            kind: "delay_change".to_string(),
+            summary,
+            prev_val: Some(format!("{p_delay}m")),
+            next_val: Some(format!("{n_delay}m")),
+            timestamp_ms: ts,
+        });
+    }
+
+    // 6. Arrival ETA shift (>= 10 min) if not already alerted via delay
+    if !emitted_delay {
+        if let Some(shift_mins) = parse_time_mins_diff(
+            prev.arr_estimated.as_deref(),
+            next.arr_estimated.as_deref(),
+            prev.arr_estimated_ts,
+            next.arr_estimated_ts,
+        ) {
+            if shift_mins.abs() >= ETA_SHIFT_THRESHOLD_MINS {
+                let dir = if shift_mins > 0 {
+                    format!("+{shift_mins}m later")
+                } else {
+                    format!("{}m earlier", -shift_mins)
+                };
+                let new_eta = next.arr_estimated.as_deref().unwrap_or("?");
+                changes.push(FlightChange {
+                    kind: "arr_eta_shift".to_string(),
+                    summary: format!("✈️ {code} · 🕒 ETA updated: {new_eta} ({dir})"),
+                    prev_val: prev.arr_estimated.clone(),
+                    next_val: next.arr_estimated.clone(),
+                    timestamp_ms: ts,
+                });
+            }
+        }
+    }
+
+    changes
+}
+
+pub fn should_emit_track_point(prev_opt: Option<&TrackPoint>, next: &TrackPoint) -> bool {
+    let Some(prev) = prev_opt else {
+        return true;
+    };
+    let dlat = (next.lat - prev.lat).abs();
+    let dlon = (next.lon - prev.lon).abs();
+    if dlat >= 0.005 || dlon >= 0.005 {
+        return true;
+    }
+    if prev.on_ground != next.on_ground {
+        return true;
+    }
+    if let (Some(pa), Some(na)) = (prev.altitude_ft, next.altitude_ft) {
+        if (na - pa).abs() >= 500 {
+            return true;
+        }
+    }
+    if next.timestamp_ms.saturating_sub(prev.timestamp_ms) >= 60_000
+        && next.ground_speed_kt.unwrap_or(0) > 10
+    {
+        return true;
+    }
+    false
+}
+
+/// Computes adaptive AirLabs poll interval (in seconds) to stay well within the free monthly tier.
+pub fn compute_airlabs_poll_secs(
+    snap: Option<&FlightSnapshot>,
+    now_secs: i64,
+    has_live_adsb: bool,
+    quota_ratio: f64,
+) -> u64 {
+    let base: u64 = match snap {
+        None => 300,
+        Some(s) => match s.status.to_ascii_lowercase().as_str() {
+            "landed" | "arrived" | "cancelled" | "canceled" => 900,
+            "en-route" | "active" | "airborne" => {
+                let near_arrival = s
+                    .arr_estimated_ts
+                    .or(s.arr_scheduled_ts)
+                    .is_some_and(|arr_ts| arr_ts - now_secs <= 30 * 60);
+                if near_arrival {
+                    300
+                } else if has_live_adsb {
+                    // Cruise handoff: free ADS-B tracks position every 30s; AirLabs only checks every 30m!
+                    1800
+                } else {
+                    900
+                }
+            }
+            "boarding" => 180,
+            _ => {
+                let dep_ts = s.dep_estimated_ts.or(s.dep_scheduled_ts);
+                match dep_ts {
+                    Some(ts) if ts - now_secs > 24 * 3600 => 7200,
+                    Some(ts) if ts - now_secs > 3 * 3600 => 1800,
+                    _ => 300,
+                }
+            }
+        },
+    };
+    if quota_ratio >= 0.80 {
+        base.saturating_mul(2)
+    } else {
+        base
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Upstream Providers (AirLabs free tier + Free ADS-B adsb.lol / OpenSky + Mock)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct AdsbObservation {
+    pub hex: Option<String>,
+    pub flight_icao: Option<String>,
+    pub reg_number: Option<String>,
+    pub aircraft_icao: Option<String>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub altitude_ft: Option<i64>,
+    pub ground_speed_kt: Option<i64>,
+    pub heading_deg: Option<f64>,
+    pub vertical_rate_fpm: Option<i64>,
+    pub on_ground: Option<bool>,
+    pub source: String,
+    pub fetched_at_ms: i64,
+}
+
+fn json_str(v: &serde_json::Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn json_i64(v: &serde_json::Value, key: &str) -> Option<i64> {
+    v.get(key).and_then(|x| {
+        x.as_i64()
+            .or_else(|| x.as_f64().map(|f| f.round() as i64))
+            .or_else(|| x.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    })
+}
+
+fn json_f64(v: &serde_json::Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(|x| {
+        x.as_f64()
+            .or_else(|| x.as_i64().map(|i| i as f64))
+            .or_else(|| x.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+    })
+}
+
+fn parse_airlabs_response(flight: &NormalizedFlight, body: &serde_json::Value) -> Option<FlightSnapshot> {
+    let resp = body.get("response")?;
+    if resp.is_null() {
+        return None;
+    }
+    let flight_iata = json_str(resp, "flight_iata").unwrap_or_else(|| flight.flight_iata.clone());
+    let flight_icao = json_str(resp, "flight_icao").or_else(|| flight.flight_icao.clone());
+    let airline_name = json_str(resp, "airline_name")
+        .or_else(|| json_str(resp, "airline_iata").and_then(|c| airline_name_for_code(&c).map(ToString::to_string)))
+        .or_else(|| {
+            let prefix = &flight_iata[..2.min(flight_iata.len())];
+            airline_name_for_code(prefix).map(ToString::to_string)
+        });
+
+    let alt_m = json_f64(resp, "alt");
+    let altitude_ft = alt_m.map(|m| (m * 3.28084).round() as i64);
+    let speed_kmh = json_f64(resp, "speed");
+    let ground_speed_kt = speed_kmh.map(|k| (k * 0.539957).round() as i64);
+    let v_speed_ms = json_f64(resp, "v_speed");
+    let vertical_rate_fpm = v_speed_ms.map(|ms| (ms * 196.85).round() as i64);
+
+    let status = json_str(resp, "status")
+        .unwrap_or_else(|| "scheduled".to_string())
+        .to_ascii_lowercase();
+
+    let dep_delayed = json_i64(resp, "dep_delayed").or_else(|| json_i64(resp, "delayed"));
+    let arr_delayed = json_i64(resp, "arr_delayed").or_else(|| json_i64(resp, "delayed"));
+
+    Some(FlightSnapshot {
+        flight_iata,
+        flight_icao,
+        flight_date: flight.flight_date.clone(),
+        airline_name,
+        aircraft_icao: json_str(resp, "aircraft_icao"),
+        reg_number: json_str(resp, "reg_number"),
+        hex: json_str(resp, "hex").map(|h| h.to_ascii_lowercase()),
+        status,
+        dep_iata: json_str(resp, "dep_iata"),
+        dep_terminal: json_str(resp, "dep_terminal"),
+        dep_gate: json_str(resp, "dep_gate"),
+        dep_scheduled: json_str(resp, "dep_time").or_else(|| json_str(resp, "dep_time_utc")),
+        dep_estimated: json_str(resp, "dep_estimated").or_else(|| json_str(resp, "dep_estimated_utc")),
+        dep_actual: json_str(resp, "dep_actual").or_else(|| json_str(resp, "dep_actual_utc")),
+        dep_delayed_mins: dep_delayed,
+        dep_scheduled_ts: json_i64(resp, "dep_time_ts"),
+        dep_estimated_ts: json_i64(resp, "dep_estimated_ts"),
+        arr_iata: json_str(resp, "arr_iata"),
+        arr_terminal: json_str(resp, "arr_terminal"),
+        arr_gate: json_str(resp, "arr_gate"),
+        arr_baggage: json_str(resp, "arr_baggage"),
+        arr_scheduled: json_str(resp, "arr_time").or_else(|| json_str(resp, "arr_time_utc")),
+        arr_estimated: json_str(resp, "arr_estimated").or_else(|| json_str(resp, "arr_estimated_utc")),
+        arr_actual: json_str(resp, "arr_actual").or_else(|| json_str(resp, "arr_actual_utc")),
+        arr_delayed_mins: arr_delayed,
+        arr_scheduled_ts: json_i64(resp, "arr_time_ts"),
+        arr_estimated_ts: json_i64(resp, "arr_estimated_ts"),
+        progress_pct: json_i64(resp, "percent"),
+        lat: json_f64(resp, "lat"),
+        lon: json_f64(resp, "lng").or_else(|| json_f64(resp, "lon")),
+        altitude_ft,
+        ground_speed_kt,
+        heading_deg: json_f64(resp, "dir"),
+        vertical_rate_fpm,
+        on_ground: None,
+        source: "airlabs".to_string(),
+        fetched_at_ms: now_epoch_ms(),
+    })
+}
+
+async fn fetch_airlabs_flight(
+    client: &reqwest::Client,
+    api_key: &str,
+    flight: &NormalizedFlight,
+) -> Result<Option<FlightSnapshot>, String> {
+    let url = if flight.flight_iata.len() >= 3
+        && flight.flight_iata.as_bytes()[2].is_ascii_digit()
+    {
+        format!(
+            "https://airlabs.co/api/v9/flight?flight_iata={}&api_key={}",
+            flight.flight_iata, api_key
+        )
+    } else {
+        format!(
+            "https://airlabs.co/api/v9/flight?flight_icao={}&api_key={}",
+            flight.flight_icao.as_deref().unwrap_or(&flight.flight_iata),
+            api_key
+        )
+    };
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("AirLabs request failed: {e}"))?;
+    let status = resp.status();
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("AirLabs JSON decode failed: {e}"))?;
+    if !status.is_success() {
+        let err_msg = body
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .unwrap_or("unknown error");
+        return Err(format!("AirLabs HTTP {status}: {err_msg}"));
+    }
+    if let Some(err) = body.get("error") {
+        let code = err.get("code").and_then(|c| c.as_str()).unwrap_or("");
+        if code == "not_found" {
+            return Ok(None);
+        }
+        let msg = err.get("message").and_then(|m| m.as_str()).unwrap_or("API error");
+        return Err(format!("AirLabs error ({code}): {msg}"));
+    }
+    Ok(parse_airlabs_response(flight, &body))
+}
+
+fn parse_adsblol_ac(ac: &serde_json::Value) -> Option<AdsbObservation> {
+    let lat = json_f64(ac, "lat");
+    let lon = json_f64(ac, "lon");
+    let (altitude_ft, on_ground) = match ac.get("alt_baro") {
+        Some(serde_json::Value::String(s)) if s.eq_ignore_ascii_case("ground") => {
+            (Some(0), Some(true))
+        }
+        Some(v) => (
+            v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)),
+            Some(false),
+        ),
+        None => (json_i64(ac, "alt_geom"), None),
+    };
+    Some(AdsbObservation {
+        hex: json_str(ac, "hex").map(|h| h.to_ascii_lowercase()),
+        flight_icao: json_str(ac, "flight"),
+        reg_number: json_str(ac, "r"),
+        aircraft_icao: json_str(ac, "t"),
+        lat,
+        lon,
+        altitude_ft,
+        ground_speed_kt: json_i64(ac, "gs"),
+        heading_deg: json_f64(ac, "track"),
+        vertical_rate_fpm: json_i64(ac, "baro_rate").or_else(|| json_i64(ac, "geom_rate")),
+        on_ground,
+        source: "adsb.lol".to_string(),
+        fetched_at_ms: now_epoch_ms(),
+    })
+}
+
+async fn fetch_adsblol(
+    client: &reqwest::Client,
+    hex_opt: Option<&str>,
+    icao_callsign_opt: Option<&str>,
+) -> Option<AdsbObservation> {
+    let url = if let Some(hex) = hex_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("https://api.adsb.lol/v2/hex/{}", hex.to_ascii_lowercase())
+    } else if let Some(cs) = icao_callsign_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        format!(
+            "https://api.adsb.lol/v2/callsign/{}",
+            cs.to_ascii_uppercase()
+        )
+    } else {
+        return None;
+    };
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    let ac = body.get("ac")?.as_array()?.first()?;
+    parse_adsblol_ac(ac)
+}
+
+async fn fetch_opensky_by_hex(client: &reqwest::Client, hex: &str) -> Option<AdsbObservation> {
+    let url = format!(
+        "https://opensky-network.org/api/states/all?icao24={}",
+        hex.trim().to_ascii_lowercase()
+    );
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    let state = body.get("states")?.as_array()?.first()?.as_array()?;
+    let lon = state.get(5).and_then(|v| v.as_f64());
+    let lat = state.get(6).and_then(|v| v.as_f64());
+    let alt_m = state.get(7).and_then(|v| v.as_f64());
+    let on_ground = state.get(8).and_then(|v| v.as_bool());
+    let vel_ms = state.get(9).and_then(|v| v.as_f64());
+    let heading_deg = state.get(10).and_then(|v| v.as_f64());
+    let vrate_ms = state.get(11).and_then(|v| v.as_f64());
+    Some(AdsbObservation {
+        hex: Some(hex.trim().to_ascii_lowercase()),
+        flight_icao: state
+            .get(1)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        reg_number: None,
+        aircraft_icao: None,
+        lat,
+        lon,
+        altitude_ft: alt_m.map(|m| (m * 3.28084).round() as i64),
+        ground_speed_kt: vel_ms.map(|v| (v * 1.94384).round() as i64),
+        heading_deg,
+        vertical_rate_fpm: vrate_ms.map(|v| (v * 196.85).round() as i64),
+        on_ground,
+        source: "opensky".to_string(),
+        fetched_at_ms: now_epoch_ms(),
+    })
+}
+
+async fn fetch_free_adsb(
+    client: &reqwest::Client,
+    hex_opt: Option<&str>,
+    icao_callsign_opt: Option<&str>,
+) -> Option<AdsbObservation> {
+    if let Some(obs) = fetch_adsblol(client, hex_opt, icao_callsign_opt).await {
+        return Some(obs);
+    }
+    if let Some(hex) = hex_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        return fetch_opensky_by_hex(client, hex).await;
+    }
+    None
+}
+
+fn merge_adsb_into_snapshot(
+    base_opt: Option<&FlightSnapshot>,
+    flight: &NormalizedFlight,
+    obs: &AdsbObservation,
+) -> FlightSnapshot {
+    let mut snap = base_opt.cloned().unwrap_or_else(|| FlightSnapshot {
+        flight_iata: flight.flight_iata.clone(),
+        flight_icao: flight.flight_icao.clone(),
+        flight_date: flight.flight_date.clone(),
+        airline_name: airline_name_for_code(&flight.flight_iata[..2.min(flight.flight_iata.len())])
+            .map(ToString::to_string),
+        status: "en-route".to_string(),
+        ..Default::default()
+    });
+    if obs.hex.is_some() {
+        snap.hex = obs.hex.clone();
+    }
+    if snap.flight_icao.is_none() && obs.flight_icao.is_some() {
+        snap.flight_icao = obs.flight_icao.clone();
+    }
+    if snap.reg_number.is_none() && obs.reg_number.is_some() {
+        snap.reg_number = obs.reg_number.clone();
+    }
+    if snap.aircraft_icao.is_none() && obs.aircraft_icao.is_some() {
+        snap.aircraft_icao = obs.aircraft_icao.clone();
+    }
+    if obs.lat.is_some() && obs.lon.is_some() {
+        snap.lat = obs.lat;
+        snap.lon = obs.lon;
+    }
+    if obs.altitude_ft.is_some() {
+        snap.altitude_ft = obs.altitude_ft;
+    }
+    if obs.ground_speed_kt.is_some() {
+        snap.ground_speed_kt = obs.ground_speed_kt;
+    }
+    if obs.heading_deg.is_some() {
+        snap.heading_deg = obs.heading_deg;
+    }
+    if obs.vertical_rate_fpm.is_some() {
+        snap.vertical_rate_fpm = obs.vertical_rate_fpm;
+    }
+    if obs.on_ground.is_some() {
+        snap.on_ground = obs.on_ground;
+    }
+    // Upgrade status to en-route if ADS-B proves aircraft is airborne
+    if obs.on_ground == Some(false)
+        && obs.altitude_ft.unwrap_or(0) > 400
+        && !matches!(snap.status.as_str(), "landed" | "cancelled" | "diverted")
+    {
+        snap.status = "en-route".to_string();
+    }
+    snap.source = if snap.source.starts_with("airlabs") {
+        format!("airlabs+{}", obs.source)
+    } else if snap.source.is_empty() {
+        obs.source.clone()
+    } else {
+        obs.source.clone()
+    };
+    snap.fetched_at_ms = obs.fetched_at_ms;
+    snap
+}
+
+// ---------------------------------------------------------------------------
+// Persisted Watchlist & Hard Monthly Quota State
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchEntry {
+    pub flight: NormalizedFlight,
+    pub followers: BTreeSet<String>,
+    pub created_at_ms: i64,
+    pub last_snapshot: Option<FlightSnapshot>,
+    pub last_track_point: Option<TrackPoint>,
+    pub track_count: u64,
+    pub last_airlabs_poll_ms: i64,
+    pub last_adsb_poll_ms: i64,
+    pub landed_at_ms: Option<i64>,
+    pub card_emitted_to: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedFlightsState {
+    pub quota_month: String,
+    pub airlabs_calls: u32,
+    pub airlabs_monthly_cap: u32,
+    pub watches: BTreeMap<String, WatchEntry>,
+}
+
+impl PersistedFlightsState {
+    pub fn new(monthly_cap: u32) -> Self {
+        Self {
+            quota_month: current_utc_month(),
+            airlabs_calls: 0,
+            airlabs_monthly_cap: monthly_cap,
+            watches: BTreeMap::new(),
+        }
+    }
+
+    pub fn load_or_new(path: Option<&Path>, monthly_cap: u32) -> Self {
+        let mut st = path
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .unwrap_or_else(|| Self::new(monthly_cap));
+        st.airlabs_monthly_cap = monthly_cap;
+        st.rollover_month_if_needed();
+        st
+    }
+
+    pub fn save(&self, path: Option<&Path>) {
+        let Some(p) = path else {
+            return;
+        };
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = p.with_extension("json.tmp");
+        if let Ok(raw) = serde_json::to_string_pretty(self) {
+            if fs::write(&tmp, raw).is_ok() {
+                let _ = fs::rename(&tmp, p);
+            }
+        }
+    }
+
+    pub fn rollover_month_if_needed(&mut self) {
+        let cur = current_utc_month();
+        if self.quota_month != cur {
+            self.quota_month = cur;
+            self.airlabs_calls = 0;
+        }
+    }
+
+    pub fn can_spend_airlabs(&mut self) -> bool {
+        self.rollover_month_if_needed();
+        self.airlabs_calls < self.airlabs_monthly_cap
+    }
+
+    pub fn record_airlabs_call(&mut self) {
+        self.rollover_month_if_needed();
+        self.airlabs_calls = self.airlabs_calls.saturating_add(1);
+    }
+
+    pub fn quota_ratio(&mut self) -> f64 {
+        self.rollover_month_if_needed();
+        if self.airlabs_monthly_cap == 0 {
+            1.0
+        } else {
+            (self.airlabs_calls as f64) / (self.airlabs_monthly_cap as f64)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Item Builders (FlightState, FlightEvent, Location TrackPoint, FlightStatus Card)
+// ---------------------------------------------------------------------------
+
+fn assoc_pairs(pairs: Vec<(&str, Item)>) -> Item {
+    assoc::Association::derive_iter(
+        pairs
+            .into_iter()
+            .map(|(k, v)| (key_item_from_str(k), v)),
+    )
+    .fit()
+}
+
+fn format_utc_hhmm(ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .map(|dt| dt.format("%H:%M UTC").to_string())
+        .unwrap_or_else(|| "now".to_string())
+}
+
+fn format_leg_line(
+    iata: Option<&str>,
+    term: Option<&str>,
+    gate: Option<&str>,
+    bag: Option<&str>,
+    sched: Option<&str>,
+    est: Option<&str>,
+    actual: Option<&str>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(code) = clean_opt(iata) {
+        parts.push(code);
+    }
+    if let Some(gt) = format_gate_term(term, gate) {
+        parts.push(gt);
+    }
+    if let Some(b) = clean_opt(bag) {
+        parts.push(format!("Bag {b}"));
+    }
+    if let Some(act) = clean_opt(actual) {
+        parts.push(format!("Actual {act}"));
+    } else if let Some(e) = clean_opt(est) {
+        if clean_opt(sched).as_deref() != Some(e.as_str()) {
+            if let Some(sc) = clean_opt(sched) {
+                parts.push(format!("Est {e} (Sched {sc})"));
+            } else {
+                parts.push(format!("Est {e}"));
+            }
+        } else {
+            parts.push(e);
+        }
+    } else if let Some(sc) = clean_opt(sched) {
+        parts.push(format!("Sched {sc}"));
+    }
+    if parts.is_empty() {
+        "—".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+pub fn build_track_location_item(flight: &NormalizedFlight, pt: &TrackPoint) -> Item {
+    let alt_str = pt
+        .altitude_ft
+        .map(|a| {
+            if a >= 18_000 {
+                format!("FL{:03}", a / 100)
+            } else {
+                format!("{a} ft")
+            }
+        })
+        .unwrap_or_else(|| "—".to_string());
+    let gs_str = pt
+        .ground_speed_kt
+        .map(|g| format!("{g} kt"))
+        .unwrap_or_else(|| "—".to_string());
+    let hdg_str = pt
+        .heading_deg
+        .map(|h| format!("HDG {:03.0}°", h))
+        .unwrap_or_default();
+    let label = if hdg_str.is_empty() {
+        format!("{} · {alt_str} · {gs_str}", flight.flight_iata)
+    } else {
+        format!("{} · {alt_str} · {gs_str} · {hdg_str}", flight.flight_iata)
+    };
+    let id = format!(
+        "track:{}:{}:{}",
+        flight.flight_iata, flight.flight_date, pt.timestamp_ms
+    );
+    let mut pairs = vec![
+        ("type", fit!("Location")),
+        ("id", id.fit()),
+        ("flight_iata", flight.flight_iata.clone().fit()),
+        ("flight_date", flight.flight_date.clone().fit()),
+        ("lat", Item::Float(pt.lat)),
+        ("lon", Item::Float(pt.lon)),
+        ("timestamp_ms", Item::Int(pt.timestamp_ms)),
+        ("source", pt.source.clone().fit()),
+        ("label", label.fit()),
+        ("part_of", flight.flight_id().fit()),
+    ];
+    if let Some(ref h) = pt.hex {
+        pairs.push(("hex", h.clone().fit()));
+    }
+    if let Some(a) = pt.altitude_ft {
+        pairs.push(("altitude_ft", Item::Int(a)));
+    }
+    if let Some(g) = pt.ground_speed_kt {
+        pairs.push(("ground_speed_kt", Item::Int(g)));
+    }
+    if let Some(h) = pt.heading_deg {
+        pairs.push(("heading_deg", Item::Float(h)));
+    }
+    if let Some(vr) = pt.vertical_rate_fpm {
+        pairs.push(("vertical_rate_fpm", Item::Int(vr)));
+    }
+    if let Some(og) = pt.on_ground {
+        pairs.push(("on_ground?", og.fit()));
+    }
+    assoc_pairs(pairs)
+}
+
+pub fn build_flight_state_item(flight: &NormalizedFlight, snap: &FlightSnapshot, track_count: u64) -> Item {
+    let mut pairs = vec![
+        ("type", fit!("FlightState")),
+        ("id", flight.flight_id().fit()),
+        ("flight_iata", snap.flight_iata.clone().fit()),
+        ("flight_date", snap.flight_date.clone().fit()),
+        ("status", snap.status.clone().fit()),
+        ("route", snap.route_display().fit()),
+        ("track_points", Item::Int(track_count as i64)),
+        ("source", snap.source.clone().fit()),
+        ("updated_at_ms", Item::Int(snap.fetched_at_ms)),
+    ];
+    if let Some(ref v) = snap.flight_icao {
+        pairs.push(("flight_icao", v.clone().fit()));
+    }
+    if let Some(ref v) = snap.airline_name {
+        pairs.push(("airline", v.clone().fit()));
+    }
+    if let Some(ref v) = snap.aircraft_icao {
+        pairs.push(("aircraft", v.clone().fit()));
+    }
+    if let Some(ref v) = snap.reg_number {
+        pairs.push(("registration", v.clone().fit()));
+    }
+    if let Some(ref v) = snap.hex {
+        pairs.push(("hex", v.clone().fit()));
+    }
+    if let Some(ref v) = snap.dep_iata {
+        pairs.push(("dep_iata", v.clone().fit()));
+    }
+    if let Some(ref v) = snap.dep_terminal {
+        pairs.push(("dep_terminal", v.clone().fit()));
+    }
+    if let Some(ref v) = snap.dep_gate {
+        pairs.push(("dep_gate", v.clone().fit()));
+    }
+    if let Some(ref v) = snap.dep_scheduled {
+        pairs.push(("dep_scheduled", v.clone().fit()));
+    }
+    if let Some(ref v) = snap.dep_estimated {
+        pairs.push(("dep_estimated", v.clone().fit()));
+    }
+    if let Some(ref v) = snap.dep_actual {
+        pairs.push(("dep_actual", v.clone().fit()));
+    }
+    if let Some(v) = snap.dep_delayed_mins {
+        pairs.push(("dep_delayed_mins", Item::Int(v)));
+    }
+    if let Some(ref v) = snap.arr_iata {
+        pairs.push(("arr_iata", v.clone().fit()));
+    }
+    if let Some(ref v) = snap.arr_terminal {
+        pairs.push(("arr_terminal", v.clone().fit()));
+    }
+    if let Some(ref v) = snap.arr_gate {
+        pairs.push(("arr_gate", v.clone().fit()));
+    }
+    if let Some(ref v) = snap.arr_baggage {
+        pairs.push(("arr_baggage", v.clone().fit()));
+    }
+    if let Some(ref v) = snap.arr_scheduled {
+        pairs.push(("arr_scheduled", v.clone().fit()));
+    }
+    if let Some(ref v) = snap.arr_estimated {
+        pairs.push(("arr_estimated", v.clone().fit()));
+    }
+    if let Some(ref v) = snap.arr_actual {
+        pairs.push(("arr_actual", v.clone().fit()));
+    }
+    if let Some(v) = snap.arr_delayed_mins {
+        pairs.push(("arr_delayed_mins", Item::Int(v)));
+    }
+    if let Some(v) = snap.progress_pct {
+        pairs.push(("progress_pct", Item::Int(v)));
+    }
+    if let (Some(lat), Some(lon)) = (snap.lat, snap.lon) {
+        pairs.push(("lat", Item::Float(lat)));
+        pairs.push(("lon", Item::Float(lon)));
+    }
+    if let Some(v) = snap.altitude_ft {
+        pairs.push(("altitude_ft", Item::Int(v)));
+    }
+    if let Some(v) = snap.ground_speed_kt {
+        pairs.push(("ground_speed_kt", Item::Int(v)));
+    }
+    if let Some(v) = snap.heading_deg {
+        pairs.push(("heading_deg", Item::Float(v)));
+    }
+    assoc_pairs(pairs)
+}
+
+pub fn build_flight_event_item(flight: &NormalizedFlight, ch: &FlightChange, idx: usize) -> Item {
+    let eid = format!(
+        "fevt:{}:{}:{}:{idx}",
+        flight.flight_iata, flight.flight_date, ch.timestamp_ms
+    );
+    let mut pairs = vec![
+        ("type", fit!("FlightEvent")),
+        ("id", eid.fit()),
+        ("flight_iata", flight.flight_iata.clone().fit()),
+        ("flight_date", flight.flight_date.clone().fit()),
+        ("kind", ch.kind.clone().fit()),
+        ("summary", ch.summary.clone().fit()),
+        ("timestamp_ms", Item::Int(ch.timestamp_ms)),
+        ("part_of", flight.flight_id().fit()),
+    ];
+    if let Some(ref p) = ch.prev_val {
+        pairs.push(("prev", p.clone().fit()));
+    }
+    if let Some(ref n) = ch.next_val {
+        pairs.push(("next", n.clone().fit()));
+    }
+    assoc_pairs(pairs)
+}
+
+pub fn build_flight_card_item(
+    flight: &NormalizedFlight,
+    snap: &FlightSnapshot,
+    track_count: u64,
+    notify: bool,
+) -> Item {
+    let title = format!("✈️ {} · {}", snap.flight_iata, snap.route_display());
+    let badge = snap.status_badge();
+    let is_landed = matches!(
+        snap.status.to_ascii_lowercase().as_str(),
+        "landed" | "arrived"
+    );
+    let eta_part = if is_landed {
+        clean_opt(snap.arr_actual.as_deref())
+            .or_else(|| clean_opt(snap.arr_estimated.as_deref()))
+            .or_else(|| clean_opt(snap.arr_scheduled.as_deref()))
+            .map(|a| format!(" · Arr {a}"))
+            .unwrap_or_default()
+    } else {
+        clean_opt(snap.arr_estimated.as_deref())
+            .or_else(|| clean_opt(snap.arr_scheduled.as_deref()))
+            .map(|e| format!(" · ETA {e}"))
+            .unwrap_or_default()
+    };
+    let gate_part = if is_landed {
+        format_gate_term(snap.arr_terminal.as_deref(), snap.arr_gate.as_deref())
+            .map(|g| format!(" · {g}"))
+            .unwrap_or_default()
+    } else {
+        format_gate_term(snap.dep_terminal.as_deref(), snap.dep_gate.as_deref())
+            .map(|g| format!(" · {g}"))
+            .unwrap_or_default()
+    };
+    let description = format!("{badge}{gate_part}{eta_part}");
+
+    let dep_line = format_leg_line(
+        snap.dep_iata.as_deref(),
+        snap.dep_terminal.as_deref(),
+        snap.dep_gate.as_deref(),
+        None,
+        snap.dep_scheduled.as_deref(),
+        snap.dep_estimated.as_deref(),
+        snap.dep_actual.as_deref(),
+    );
+    let arr_line = format_leg_line(
+        snap.arr_iata.as_deref(),
+        snap.arr_terminal.as_deref(),
+        snap.arr_gate.as_deref(),
+        snap.arr_baggage.as_deref(),
+        snap.arr_scheduled.as_deref(),
+        snap.arr_estimated.as_deref(),
+        snap.arr_actual.as_deref(),
+    );
+    let updated = format!("{} ({})", format_utc_hhmm(snap.fetched_at_ms), snap.source);
+
+    let mut pairs = vec![
+        ("type", fit!("FlightStatus")),
+        ("id", flight.flight_id().fit()),
+        ("replace", true.fit()),
+        ("replace_key", flight.flight_id().fit()),
+        ("notify", notify.fit()),
+        ("no_branch?", true.fit()),
+        ("title", title.fit()),
+        ("description", description.fit()),
+        ("flight", snap.flight_iata.clone().fit()),
+        ("date", snap.flight_date.clone().fit()),
+        ("status", badge.fit()),
+        ("departure", dep_line.fit()),
+        ("arrival", arr_line.fit()),
+    ];
+    if let Some(ref airline) = snap.airline_name {
+        pairs.push(("airline", airline.clone().fit()));
+    }
+    if let Some(ref ac) = snap.aircraft_icao {
+        let val = match snap.reg_number.as_deref() {
+            Some(r) => format!("{ac} ({r})"),
+            None => ac.clone(),
+        };
+        pairs.push(("aircraft", val.fit()));
+    }
+    if let Some(pct) = snap.progress_pct {
+        pairs.push(("progress", format!("{pct}%").fit()));
+    }
+    if let Some(pt) = snap.to_track_point() {
+        pairs.push(("position", build_track_location_item(flight, &pt)));
+    }
+    if track_count > 0 {
+        pairs.push(("track_points", Item::Int(track_count as i64)));
+    }
+    pairs.push(("updated", updated.fit()));
+    assoc_pairs(pairs)
+}
+
+// ---------------------------------------------------------------------------
+// Mock Script Parsing & Tracker Engine
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct FlightTrackerConfig {
+    pub airlabs_api_key: Option<String>,
+    pub monthly_cap: u32,
+    pub state_path: Option<PathBuf>,
+    pub adsb_poll_secs: u64,
+    pub poll_tick_ms: u64,
+    pub mock_snapshots: HashMap<String, VecDeque<FlightSnapshot>>,
+    pub disable_network: bool,
+}
+
+fn parse_mock_snapshot(flight_code: &str, item: &Item) -> Option<FlightSnapshot> {
+    let e = extract_assoc_entries(item)?;
+    let get_s = |k: &str| e.get(k).and_then(item_as_str);
+    let get_i = |k: &str| match e.get(k) {
+        Some(Item::Int(i)) => Some(*i),
+        Some(Item::Float(f)) => Some(f.round() as i64),
+        _ => None,
+    };
+    let get_f = |k: &str| match e.get(k) {
+        Some(Item::Float(f)) => Some(*f),
+        Some(Item::Int(i)) => Some(*i as f64),
+        _ => None,
+    };
+    let get_b = |k: &str| e.get(k).map(axiom::is_truthy);
+    let nf = parse_flight_code(
+        get_s("flight_iata").as_deref().unwrap_or(flight_code),
+        get_s("flight_date").as_deref(),
+    )?;
+    Some(FlightSnapshot {
+        flight_iata: nf.flight_iata,
+        flight_icao: get_s("flight_icao").or(nf.flight_icao),
+        flight_date: nf.flight_date,
+        airline_name: get_s("airline").or_else(|| get_s("airline_name")),
+        aircraft_icao: get_s("aircraft").or_else(|| get_s("aircraft_icao")),
+        reg_number: get_s("registration").or_else(|| get_s("reg_number")),
+        hex: get_s("hex"),
+        status: get_s("status").unwrap_or_else(|| "scheduled".to_string()),
+        dep_iata: get_s("dep_iata"),
+        dep_terminal: get_s("dep_terminal"),
+        dep_gate: get_s("dep_gate"),
+        dep_scheduled: get_s("dep_scheduled"),
+        dep_estimated: get_s("dep_estimated"),
+        dep_actual: get_s("dep_actual"),
+        dep_delayed_mins: get_i("dep_delayed_mins"),
+        dep_scheduled_ts: get_i("dep_scheduled_ts"),
+        dep_estimated_ts: get_i("dep_estimated_ts"),
+        arr_iata: get_s("arr_iata"),
+        arr_terminal: get_s("arr_terminal"),
+        arr_gate: get_s("arr_gate"),
+        arr_baggage: get_s("arr_baggage"),
+        arr_scheduled: get_s("arr_scheduled"),
+        arr_estimated: get_s("arr_estimated"),
+        arr_actual: get_s("arr_actual"),
+        arr_delayed_mins: get_i("arr_delayed_mins"),
+        arr_scheduled_ts: get_i("arr_scheduled_ts"),
+        arr_estimated_ts: get_i("arr_estimated_ts"),
+        progress_pct: get_i("progress_pct"),
+        lat: get_f("lat"),
+        lon: get_f("lon"),
+        altitude_ft: get_i("altitude_ft"),
+        ground_speed_kt: get_i("ground_speed_kt"),
+        heading_deg: get_f("heading_deg"),
+        vertical_rate_fpm: get_i("vertical_rate_fpm"),
+        on_ground: get_b("on_ground?"),
+        source: get_s("source").unwrap_or_else(|| "mock".to_string()),
+        fetched_at_ms: get_i("fetched_at_ms").unwrap_or_else(now_epoch_ms),
+    })
+}
+
+pub fn parse_tracker_config(item: &Item) -> FlightTrackerConfig {
+    let entries = extract_assoc_entries(item).unwrap_or_default();
+    let api_key = entries
+        .get("airlabs-api-key")
+        .or_else(|| entries.get("airlabs_api_key"))
+        .or_else(|| entries.get("api-key"))
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("AIRLABS_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let monthly_cap = entries
+        .get("monthly-cap")
+        .or_else(|| entries.get("monthly_cap"))
+        .and_then(item_as_usize)
+        .map(|n| n as u32)
+        .or_else(|| {
+            std::env::var("FLIGHT_AIRLABS_MONTHLY_CAP")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+        })
+        .unwrap_or(DEFAULT_AIRLABS_MONTHLY_CAP);
+    let state_path = entries
+        .get("state-path")
+        .or_else(|| entries.get("state_path"))
+        .and_then(item_as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("FLIGHT_STATE_PATH")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        });
+    let adsb_poll_secs = entries
+        .get("adsb-poll-secs")
+        .or_else(|| entries.get("adsb_poll_secs"))
+        .and_then(item_as_usize)
+        .map(|n| (n as u64).max(5))
+        .unwrap_or(DEFAULT_ADSB_POLL_SECS);
+    let poll_tick_ms = entries
+        .get("poll-tick-ms")
+        .or_else(|| entries.get("poll_tick_ms"))
+        .and_then(item_as_usize)
+        .map(|n| (n as u64).max(50))
+        .unwrap_or(5_000);
+
+    let mut mock_snapshots: HashMap<String, VecDeque<FlightSnapshot>> = HashMap::new();
+    if let Some(mock_item) = entries
+        .get("mock-script")
+        .or_else(|| entries.get("mock_script"))
+    {
+        if let Some(mock_map) = extract_assoc_entries(mock_item) {
+            for (k, v) in mock_map {
+                let code = k.trim().to_ascii_uppercase();
+                let mut q = VecDeque::new();
+                let snap_list_opt: Option<List> = match &v {
+                    Item::List(items) => Some((**items).clone()),
+                    Item::Program(p) => Some(List::derive((**p).clone())),
+                    _ => None,
+                };
+                if let Some(items) = snap_list_opt {
+                    for snap_item in items.iter() {
+                        if let Some(snap) = parse_mock_snapshot(&code, snap_item) {
+                            q.push_back(snap);
+                        }
+                    }
+                }
+                if q.is_empty() {
+                    if let Some(snap) = parse_mock_snapshot(&code, &v) {
+                        q.push_back(snap);
+                    }
+                }
+                if !q.is_empty() {
+                    mock_snapshots.insert(code, q);
+                }
+            }
+        }
+    }
+    let disable_network = !mock_snapshots.is_empty()
+        || entries.get("offline?").is_some_and(axiom::is_truthy);
+
+    FlightTrackerConfig {
+        airlabs_api_key: api_key,
+        monthly_cap,
+        state_path,
+        adsb_poll_secs,
+        poll_tick_ms,
+        mock_snapshots,
+        disable_network,
+    }
+}
+
+fn emit_reply(tx: &flume::Sender<Item>, weave_id: &str, text: String, notify: bool) {
+    let ev = assoc_pairs(vec![
+        ("kind", "reply".to_string().fit()),
+        ("weave_id", weave_id.to_string().fit()),
+        ("text", text.fit()),
+        ("notify?", notify.fit()),
+    ]);
+    let _ = tx.send(ev);
+}
+
+fn format_help_text(has_airlabs: bool) -> String {
+    let mode = if has_airlabs {
+        "AirLabs (gates/ETAs/delays) + free ADS-B (live cruise track)"
+    } else {
+        "Free ADS-B live airborne tracking (set AIRLABS_API_KEY on server for gates & schedules)"
+    };
+    format!(
+        "✈️ Flight Status Commands\n\
+         • UA123 (or UA123 2026-12-31) — follow a flight\n\
+         • untrack UA123 — stop following a flight\n\
+         • list — show tracked flights & quota\n\
+         • refresh [UA123] — poll immediately\n\
+         • quota — check monthly free API usage\n\
+         Active source: {mode}"
+    )
+}
+
+fn format_list_text(st: &mut PersistedFlightsState, weave_id: &str, has_airlabs: bool) -> String {
+    st.rollover_month_if_needed();
+    let mine: Vec<&WatchEntry> = st
+        .watches
+        .values()
+        .filter(|w| w.followers.contains(weave_id))
+        .collect();
+    let quota_line = if has_airlabs {
+        format!(
+            "Free AirLabs quota ({}): {}/{} calls used",
+            st.quota_month, st.airlabs_calls, st.airlabs_monthly_cap
+        )
+    } else {
+        "Source: Free ADS-B (adsb.lol / OpenSky, unlimited)".to_string()
+    };
+    if mine.is_empty() {
+        return format!("✈️ You aren't following any flights yet. Send a flight code like UA123 to start.\n{quota_line}");
+    }
+    let mut lines = vec![format!("✈️ Tracking {} flight(s):", mine.len())];
+    for w in mine {
+        let detail = match &w.last_snapshot {
+            Some(s) => format!(
+                "{} ({}) — {} · {} track pts",
+                s.flight_iata,
+                s.route_display(),
+                s.status_badge(),
+                w.track_count
+            ),
+            None => format!("{} ({}) — waiting for data", w.flight.flight_iata, w.flight.flight_date),
+        };
+        lines.push(format!("• {detail}"));
+    }
+    lines.push(quota_line);
+    lines.join("\n")
+}
+
+fn format_quota_text(st: &mut PersistedFlightsState, has_airlabs: bool) -> String {
+    st.rollover_month_if_needed();
+    let active_total = st.watches.len();
+    if !has_airlabs {
+        return format!(
+            "✈️ Quota: Using free ADS-B only (adsb.lol / OpenSky, no API key configured). Active flights on server: {active_total}."
+        );
+    }
+    let rem = st.airlabs_monthly_cap.saturating_sub(st.airlabs_calls);
+    format!(
+        "✈️ Free AirLabs Quota ({}): {}/{} used ({rem} remaining, hard-capped). Active flights on server: {active_total}.",
+        st.quota_month, st.airlabs_calls, st.airlabs_monthly_cap
+    )
+}
+
+async fn poll_watch_entry(
+    client: &reqwest::Client,
+    cfg: &FlightTrackerConfig,
+    mock_map: &Mutex<HashMap<String, VecDeque<FlightSnapshot>>>,
+    state_lock: &Mutex<PersistedFlightsState>,
+    key: &str,
+    force_airlabs: bool,
+    event_tx: &flume::Sender<Item>,
+) {
+    let (watch_snap, can_airlabs, quota_ratio) = {
+        let mut st = state_lock.lock().unwrap();
+        let Some(w) = st.watches.get(key).cloned() else {
+            return;
+        };
+        let can_al = cfg.airlabs_api_key.is_some() && st.can_spend_airlabs();
+        let qr = st.quota_ratio();
+        (w, can_al, qr)
+    };
+
+    let now_ms = now_epoch_ms();
+    let now_secs = now_ms / 1000;
+
+    // 1. Mock mode (deterministic tests)
+    let next_snap_opt: Option<FlightSnapshot> = if !cfg.mock_snapshots.is_empty() {
+        let mut mm = mock_map.lock().unwrap();
+        let lookup_key = if mm.contains_key(&watch_snap.flight.flight_iata) {
+            watch_snap.flight.flight_iata.clone()
+        } else {
+            watch_snap.flight.key()
+        };
+        mm.get_mut(&lookup_key).and_then(|q| {
+            let mut s = q.pop_front()?;
+            s.fetched_at_ms = now_ms;
+            Some(s)
+        })
+    } else if cfg.disable_network {
+        None
+    } else {
+        let mut current = watch_snap.last_snapshot.clone();
+        let mut updated = false;
+
+        // 2. Try free ADS-B first if airborne or no AirLabs key or due for ADS-B tick
+        let adsb_due = force_airlabs
+            || now_ms.saturating_sub(watch_snap.last_adsb_poll_ms)
+                >= (cfg.adsb_poll_secs as i64) * 1000;
+        let is_airborne_or_keyless = cfg.airlabs_api_key.is_none()
+            || current
+                .as_ref()
+                .is_some_and(|s| matches!(s.status.as_str(), "en-route" | "active" | "airborne"));
+        let mut got_live_adsb = false;
+        if adsb_due && is_airborne_or_keyless {
+            let hex_ref = current.as_ref().and_then(|s| s.hex.as_deref());
+            let icao_ref = current
+                .as_ref()
+                .and_then(|s| s.flight_icao.as_deref())
+                .or(watch_snap.flight.flight_icao.as_deref());
+            if let Some(obs) = fetch_free_adsb(client, hex_ref, icao_ref).await {
+                got_live_adsb = true;
+                current = Some(merge_adsb_into_snapshot(
+                    current.as_ref(),
+                    &watch_snap.flight,
+                    &obs,
+                ));
+                updated = true;
+                if let Ok(mut st) = state_lock.lock() {
+                    if let Some(w) = st.watches.get_mut(key) {
+                        w.last_adsb_poll_ms = now_ms;
+                    }
+                }
+            }
+        }
+
+        // 3. Poll AirLabs if API key configured, under hard monthly cap, and adaptive timer is due
+        let airlabs_interval_ms = (compute_airlabs_poll_secs(
+            current.as_ref(),
+            now_secs,
+            got_live_adsb,
+            quota_ratio,
+        ) as i64)
+            * 1000;
+        let airlabs_due = force_airlabs
+            || watch_snap.last_airlabs_poll_ms == 0
+            || now_ms.saturating_sub(watch_snap.last_airlabs_poll_ms) >= airlabs_interval_ms;
+
+        if airlabs_due && can_airlabs {
+            if let Some(ref api_key) = cfg.airlabs_api_key {
+                {
+                    let mut st = state_lock.lock().unwrap();
+                    st.record_airlabs_call();
+                    if let Some(w) = st.watches.get_mut(key) {
+                        w.last_airlabs_poll_ms = now_ms;
+                    }
+                    st.save(cfg.state_path.as_deref());
+                }
+                match fetch_airlabs_flight(client, api_key, &watch_snap.flight).await {
+                    Ok(Some(mut al_snap)) => {
+                        // Preserve fresher ADS-B position if AirLabs had none
+                        if al_snap.lat.is_none() {
+                            if let Some(ref prev) = current {
+                                al_snap.lat = prev.lat;
+                                al_snap.lon = prev.lon;
+                                al_snap.altitude_ft = al_snap.altitude_ft.or(prev.altitude_ft);
+                                al_snap.ground_speed_kt = al_snap.ground_speed_kt.or(prev.ground_speed_kt);
+                                al_snap.heading_deg = al_snap.heading_deg.or(prev.heading_deg);
+                            }
+                        }
+                        current = Some(al_snap);
+                        updated = true;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        eprintln!("[flights] AirLabs poll error for {key}: {err}");
+                    }
+                }
+            }
+        }
+
+        if updated {
+            current
+        } else {
+            None
+        }
+    };
+
+    let Some(next_snap) = next_snap_opt else {
+        return;
+    };
+
+    // Diff, update persisted state, and emit a single clean flight_update event for kcats
+    let event_item = {
+        let mut st = state_lock.lock().unwrap();
+        let Some(w) = st.watches.get_mut(key) else {
+            return;
+        };
+        let changes = diff_snapshots(w.last_snapshot.as_ref(), &next_snap);
+        let new_track_pt = next_snap
+            .to_track_point()
+            .filter(|pt| should_emit_track_point(w.last_track_point.as_ref(), pt));
+        if let Some(ref pt) = new_track_pt {
+            w.last_track_point = Some(pt.clone());
+            w.track_count = w.track_count.saturating_add(1);
+        }
+        if matches!(
+            next_snap.status.to_ascii_lowercase().as_str(),
+            "landed" | "arrived" | "cancelled" | "canceled"
+        ) && w.landed_at_ms.is_none()
+        {
+            w.landed_at_ms = Some(now_ms);
+        }
+        let is_first_card = w.last_snapshot.is_none()
+            || w.followers.iter().any(|f| !w.card_emitted_to.contains(f));
+        for f in &w.followers {
+            w.card_emitted_to.insert(f.clone());
+        }
+        w.last_snapshot = Some(next_snap.clone());
+
+        let track_count = w.track_count;
+        let flight = w.flight.clone();
+        let followers: Vec<Item> = w.followers.iter().map(|s| s.clone().fit()).collect();
+        let active_flag = w.landed_at_ms.is_none();
+        st.save(cfg.state_path.as_deref());
+
+        let state_record = build_flight_state_item(&flight, &next_snap, track_count);
+        let event_items: Vec<Item> = changes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| build_flight_event_item(&flight, c, i))
+            .collect();
+        let alert_texts: Vec<Item> = changes.iter().map(|c| c.summary.clone().fit()).collect();
+        let track_item = new_track_pt
+            .as_ref()
+            .map(|pt| build_track_location_item(&flight, pt))
+            .unwrap_or(Item::Nothing);
+        let card_record = build_flight_card_item(&flight, &next_snap, track_count, is_first_card);
+
+        assoc_pairs(vec![
+            ("kind", "flight_update".to_string().fit()),
+            ("flight_key", flight.key().fit()),
+            ("flight_id", flight.flight_id().fit()),
+            ("status_stream_key", flight.status_stream_key().fit()),
+            ("track_stream_key", flight.track_stream_key().fit()),
+            ("flight_iata", next_snap.flight_iata.clone().fit()),
+            ("flight_date", next_snap.flight_date.clone().fit()),
+            ("route", next_snap.route_display().fit()),
+            (
+                "airline",
+                next_snap.airline_name.clone().unwrap_or_default().fit(),
+            ),
+            ("status", next_snap.status.clone().fit()),
+            ("active?", active_flag.fit()),
+            ("state_record", state_record),
+            ("events", List::derive_iter(event_items).fit()),
+            ("track_point", track_item),
+            ("track_count", Item::Int(track_count as i64)),
+            ("card_record", card_record),
+            ("card_notify?", is_first_card.fit()),
+            ("alert_texts", List::derive_iter(alert_texts).fit()),
+            ("followers", List::derive_iter(followers).fit()),
+        ])
+    };
+
+    let _ = event_tx.send(event_item);
+}
+
+fn expire_stale_watches(
+    cfg: &FlightTrackerConfig,
+    state_lock: &Mutex<PersistedFlightsState>,
+) {
+    let now_ms = now_epoch_ms();
+    let mut st = state_lock.lock().unwrap();
+    let before = st.watches.len();
+    st.watches.retain(|_, w| {
+        if w.followers.is_empty() {
+            return false;
+        }
+        if let Some(landed_ms) = w.landed_at_ms {
+            if now_ms.saturating_sub(landed_ms) > DEFAULT_LANDED_GRACE_SECS * 1000 {
+                return false;
+            }
+        }
+        if now_ms.saturating_sub(w.created_at_ms) > DEFAULT_MAX_WATCH_TTL_SECS * 1000 {
+            return false;
+        }
+        true
+    });
+    if st.watches.len() != before {
+        st.save(cfg.state_path.as_deref());
+    }
+}
+
+fn spawn_flight_tracker_worker(cfg: FlightTrackerConfig) -> (Handoff<Item>, Handoff<Item>) {
+    let (cmd_sink, cmd_rx) = Handoff::<Item>::unbounded_sink();
+    let (event_tx, event_rx_pipe) = make_bounded_handoff(256);
+
+    std::thread::Builder::new()
+        .name("subverse-flight-tracker".to_string())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(12))
+                    .user_agent("SubverseFlightTracker/0.1")
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new());
+
+                let state = Arc::new(Mutex::new(PersistedFlightsState::load_or_new(
+                    cfg.state_path.as_deref(),
+                    cfg.monthly_cap,
+                )));
+                let mock_map = Arc::new(Mutex::new(cfg.mock_snapshots.clone()));
+                let mut tick = tokio::time::interval(Duration::from_millis(cfg.poll_tick_ms));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                loop {
+                    tokio::select! {
+                        recv_res = cmd_rx.recv_async() => {
+                            let Ok(cmd_item) = recv_res else {
+                                break;
+                            };
+                            let Some(entries) = extract_assoc_entries(&cmd_item) else {
+                                continue;
+                            };
+                            let kind = entries.get("kind").and_then(item_as_str).unwrap_or_default();
+                            if kind == "shutdown" {
+                                break;
+                            }
+                            let weave_id = entries
+                                .get("weave_id")
+                                .and_then(item_as_str)
+                                .unwrap_or_default();
+                            if weave_id.is_empty() {
+                                continue;
+                            }
+
+                            let parsed_cmd = entries
+                                .get("content")
+                                .and_then(parse_structured_command)
+                                .or_else(|| {
+                                    entries
+                                        .get("text")
+                                        .and_then(item_as_str)
+                                        .and_then(|t| parse_user_text_command(&t))
+                                });
+
+                            let Some(user_cmd) = parsed_cmd else {
+                                // Only send help if they sent text that looked like a command/question
+                                if let Some(txt) = entries.get("text").and_then(item_as_str) {
+                                    let t = txt.trim();
+                                    if !t.is_empty() && t.len() <= 80 {
+                                        emit_reply(
+                                            &event_tx,
+                                            &weave_id,
+                                            format!(
+                                                "Didn't recognize flight \"{t}\". Send a flight code like UA123 (or `help`)."
+                                            ),
+                                            true,
+                                        );
+                                    }
+                                }
+                                continue;
+                            };
+
+                            match user_cmd {
+                                UserFlightCommand::Help => {
+                                    emit_reply(
+                                        &event_tx,
+                                        &weave_id,
+                                        format_help_text(cfg.airlabs_api_key.is_some()),
+                                        true,
+                                    );
+                                }
+                                UserFlightCommand::List => {
+                                    let msg = {
+                                        let mut st = state.lock().unwrap();
+                                        format_list_text(&mut st, &weave_id, cfg.airlabs_api_key.is_some())
+                                    };
+                                    emit_reply(&event_tx, &weave_id, msg, true);
+                                }
+                                UserFlightCommand::Quota => {
+                                    let msg = {
+                                        let mut st = state.lock().unwrap();
+                                        format_quota_text(&mut st, cfg.airlabs_api_key.is_some())
+                                    };
+                                    emit_reply(&event_tx, &weave_id, msg, true);
+                                }
+                                UserFlightCommand::Untrack { flight_code, date } => {
+                                    let removed = {
+                                        let mut st = state.lock().unwrap();
+                                        let mut count = 0usize;
+                                        let keys_to_check: Vec<String> = st.watches.keys().cloned().collect();
+                                        for k in keys_to_check {
+                                            let matches = st.watches.get(&k).is_some_and(|w| {
+                                                w.flight.flight_iata.eq_ignore_ascii_case(&flight_code)
+                                                    && date
+                                                        .as_deref()
+                                                        .is_none_or(|d| w.flight.flight_date == d)
+                                            });
+                                            if matches {
+                                                if let Some(w) = st.watches.get_mut(&k) {
+                                                    if w.followers.remove(&weave_id) {
+                                                        w.card_emitted_to.remove(&weave_id);
+                                                        count += 1;
+                                                    }
+                                                }
+                                                if st.watches.get(&k).is_some_and(|w| w.followers.is_empty()) {
+                                                    st.watches.remove(&k);
+                                                }
+                                            }
+                                        }
+                                        if count > 0 {
+                                            st.save(cfg.state_path.as_deref());
+                                        }
+                                        count
+                                    };
+                                    let msg = if removed > 0 {
+                                        format!("✈️ Stopped following {flight_code}.")
+                                    } else {
+                                        format!("✈️ You weren't following {flight_code}.")
+                                    };
+                                    emit_reply(&event_tx, &weave_id, msg, true);
+                                }
+                                UserFlightCommand::Refresh { flight_code } => {
+                                    let keys: Vec<String> = {
+                                        let st = state.lock().unwrap();
+                                        st.watches
+                                            .iter()
+                                            .filter(|(_, w)| {
+                                                w.followers.contains(&weave_id)
+                                                    && flight_code.as_deref().is_none_or(|fc| {
+                                                        w.flight.flight_iata.eq_ignore_ascii_case(fc)
+                                                    })
+                                            })
+                                            .map(|(k, _)| k.clone())
+                                            .collect()
+                                    };
+                                    if keys.is_empty() {
+                                        emit_reply(
+                                            &event_tx,
+                                            &weave_id,
+                                            "✈️ No matching tracked flights to refresh.".to_string(),
+                                            true,
+                                        );
+                                    } else {
+                                        for k in keys {
+                                            poll_watch_entry(
+                                                &client,
+                                                &cfg,
+                                                &mock_map,
+                                                &state,
+                                                &k,
+                                                true,
+                                                &event_tx,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                                UserFlightCommand::Track(nf) => {
+                                    let key = nf.key();
+                                    let already_had_snap = {
+                                        let mut st = state.lock().unwrap();
+                                        let entry = st.watches.entry(key.clone()).or_insert_with(|| WatchEntry {
+                                            flight: nf.clone(),
+                                            followers: BTreeSet::new(),
+                                            created_at_ms: now_epoch_ms(),
+                                            last_snapshot: None,
+                                            last_track_point: None,
+                                            track_count: 0,
+                                            last_airlabs_poll_ms: 0,
+                                            last_adsb_poll_ms: 0,
+                                            landed_at_ms: None,
+                                            card_emitted_to: BTreeSet::new(),
+                                        });
+                                        entry.followers.insert(weave_id.clone());
+                                        let had = entry.last_snapshot.is_some();
+                                        st.save(cfg.state_path.as_deref());
+                                        had
+                                    };
+                                    if !already_had_snap {
+                                        emit_reply(
+                                            &event_tx,
+                                            &weave_id,
+                                            format!(
+                                                "✈️ Following {} ({}). Fetching live status & initializing map track stream…",
+                                                nf.flight_iata, nf.flight_date
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                    poll_watch_entry(
+                                        &client,
+                                        &cfg,
+                                        &mock_map,
+                                        &state,
+                                        &key,
+                                        true,
+                                        &event_tx,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        _ = tick.tick() => {
+                            expire_stale_watches(&cfg, &state);
+                            let keys: Vec<String> = {
+                                let st = state.lock().unwrap();
+                                st.watches.keys().cloned().collect()
+                            };
+                            for k in keys {
+                                poll_watch_entry(
+                                    &client,
+                                    &cfg,
+                                    &mock_map,
+                                    &state,
+                                    &k,
+                                    false,
+                                    &event_tx,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+            });
+        })
+        .ok();
+
+    (cmd_sink, event_rx_pipe)
+}
+
+pub static AXIOM_FLIGHT_TRACKER_START: Builtin = Builtin {
+    f: &axiom_flight_tracker_start,
+    name: "flight-tracker-start",
+};
+
+fn axiom_flight_tracker_start(env: &mut Environment) -> StepResult {
+    let Some(opts_item) = env.stack.pop_front() else {
+        axiom_record_err(
+            env,
+            "flight-tracker-start",
+            Vec::new(),
+            "flight-tracker-start expects an options association (or 🔳) on ToS.",
+        );
+        return StepResult::Done;
+    };
+    let cfg = parse_tracker_config(&opts_item);
+    let (cmd_sink, event_rx) = spawn_flight_tracker_worker(cfg);
+    let handle = assoc_pairs(vec![
+        ("cmd", Item::Handoff(Box::new(cmd_sink))),
+        ("events", Item::Handoff(Box::new(event_rx))),
+    ]);
+    env.stack.push_front(handle);
+    StepResult::Done
+}
+
+pub static AXIOM_FLIGHT_POLL_ONCE: Builtin = Builtin {
+    f: &axiom_flight_poll_once,
+    name: "flight-poll-once",
+};
+
+fn axiom_flight_poll_once(env: &mut Environment) -> StepResult {
+    let Some(arg) = env.stack.pop_front() else {
+        axiom_record_err(
+            env,
+            "flight-poll-once",
+            Vec::new(),
+            "flight-poll-once expects a flight code string (e.g. \"UA123\") or options association on ToS.",
+        );
+        return StepResult::Done;
+    };
+    let (raw_code, date_opt, api_key) = if let Some(s) = item_as_str(&arg) {
+        let parts: Vec<&str> = s.split_whitespace().collect();
+        let (code, date) = if parts.len() >= 2 && looks_like_iso_date(parts[parts.len() - 1]) {
+            (
+                parts[..parts.len() - 1].join(""),
+                Some(parts[parts.len() - 1].to_string()),
+            )
+        } else {
+            (s, None)
+        };
+        (
+            code,
+            date,
+            std::env::var("AIRLABS_API_KEY")
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
+        )
+    } else if let Some(e) = extract_assoc_entries(&arg) {
+        let code = e
+            .get("flight")
+            .or_else(|| e.get("code"))
+            .and_then(item_as_str)
+            .unwrap_or_default();
+        let date = e.get("date").and_then(item_as_str);
+        let key = e
+            .get("airlabs-api-key")
+            .or_else(|| e.get("api-key"))
+            .and_then(item_as_str)
+            .or_else(|| {
+                std::env::var("AIRLABS_API_KEY")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        (code, date, key)
+    } else {
+        axiom_record_err(
+            env,
+            "flight-poll-once",
+            vec![arg],
+            "flight-poll-once expects a flight code string or association.",
+        );
+        return StepResult::Done;
+    };
+
+    let Some(nf) = parse_flight_code(&raw_code, date_opt.as_deref()) else {
+        axiom_record_err(
+            env,
+            "flight-poll-once",
+            vec![arg],
+            &format!("Invalid flight code: '{raw_code}'"),
+        );
+        return StepResult::Done;
+    };
+
+    let result = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime error: {e}"))?;
+        rt.block_on(async move {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(12))
+                .user_agent("SubverseFlightTracker/0.1")
+                .build()
+                .map_err(|e| format!("http client error: {e}"))?;
+            let mut snap: Option<FlightSnapshot> = None;
+            if let Some(ref key) = api_key {
+                if let Ok(Some(s)) = fetch_airlabs_flight(&client, key, &nf).await {
+                    snap = Some(s);
+                }
+            }
+            let hex_ref = snap.as_ref().and_then(|s| s.hex.as_deref());
+            let icao_ref = snap
+                .as_ref()
+                .and_then(|s| s.flight_icao.as_deref())
+                .or(nf.flight_icao.as_deref());
+            if let Some(obs) = fetch_free_adsb(&client, hex_ref, icao_ref).await {
+                snap = Some(merge_adsb_into_snapshot(snap.as_ref(), &nf, &obs));
+            }
+            Ok::<Option<(NormalizedFlight, FlightSnapshot)>, String>(snap.map(|s| (nf, s)))
+        })
+    })
+    .join()
+    .map_err(|_| "flight-poll-once thread panicked".to_string())
+    .and_then(|r| r);
+
+    match result {
+        Ok(Some((nf, snap))) => {
+            env.stack.push_front(build_flight_state_item(&nf, &snap, 0));
+        }
+        Ok(None) => {
+            env.stack.push_front(Item::Nothing);
+        }
+        Err(msg) => {
+            axiom_record_err(env, "flight-poll-once", vec![arg], &msg);
+        }
+    }
+    StepResult::Done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_flight_codes_and_airline_aliases() {
+        let f1 = parse_flight_code("ua 0123", Some("2026-12-31")).unwrap();
+        assert_eq!(f1.flight_iata, "UA123");
+        assert_eq!(f1.flight_icao.as_deref(), Some("UAL123"));
+        assert_eq!(f1.flight_date, "2026-12-31");
+        assert_eq!(f1.status_stream_key(), "flight:UA123:2026-12-31");
+        assert_eq!(f1.track_stream_key(), "flight:UA123:2026-12-31:track");
+
+        let f2 = parse_flight_code("DAL405", Some("2026-12-31")).unwrap();
+        assert_eq!(f2.flight_iata, "DL405");
+        assert_eq!(f2.flight_icao.as_deref(), Some("DAL405"));
+
+        let f3 = parse_flight_code("6E-412", Some("2026-12-31")).unwrap();
+        assert_eq!(f3.flight_iata, "6E412");
+        assert_eq!(f3.flight_icao.as_deref(), Some("IGO412"));
+
+        assert!(parse_flight_code("hello world", None).is_none());
+    }
+
+    #[test]
+    fn parses_plain_text_user_commands() {
+        assert!(matches!(
+            parse_user_text_command("UA123"),
+            Some(UserFlightCommand::Track(ref f)) if f.flight_iata == "UA123"
+        ));
+        assert!(matches!(
+            parse_user_text_command("track DL 405 2026-12-31"),
+            Some(UserFlightCommand::Track(ref f)) if f.flight_iata == "DL405" && f.flight_date == "2026-12-31"
+        ));
+        assert!(matches!(
+            parse_user_text_command("untrack UA123"),
+            Some(UserFlightCommand::Untrack { ref flight_code, date: None }) if flight_code == "UA123"
+        ));
+        assert_eq!(parse_user_text_command("list"), Some(UserFlightCommand::List));
+        assert_eq!(parse_user_text_command("quota"), Some(UserFlightCommand::Quota));
+        assert_eq!(parse_user_text_command("help"), Some(UserFlightCommand::Help));
+        assert_eq!(
+            parse_user_text_command("refresh"),
+            Some(UserFlightCommand::Refresh { flight_code: None })
+        );
+    }
+
+    #[test]
+    fn diffs_only_meaningful_changes_and_filters_noise() {
+        let base = FlightSnapshot {
+            flight_iata: "UA123".to_string(),
+            flight_date: "2026-12-31".to_string(),
+            status: "scheduled".to_string(),
+            dep_iata: Some("SFO".to_string()),
+            arr_iata: Some("JFK".to_string()),
+            dep_terminal: Some("3".to_string()),
+            dep_gate: Some("A12".to_string()),
+            arr_estimated: Some("2026-12-31 22:10".to_string()),
+            dep_delayed_mins: Some(0),
+            fetched_at_ms: 1000,
+            ..Default::default()
+        };
+
+        // 2-minute ETA jitter should produce ZERO timeline alerts
+        let mut jitter = base.clone();
+        jitter.arr_estimated = Some("2026-12-31 22:12".to_string());
+        jitter.dep_delayed_mins = Some(2);
+        jitter.fetched_at_ms = 2000;
+        assert!(diff_snapshots(Some(&base), &jitter).is_empty());
+
+        // Gate change + 25m delay should emit two crisp alerts
+        let mut delayed = base.clone();
+        delayed.dep_gate = Some("B14".to_string());
+        delayed.dep_delayed_mins = Some(25);
+        delayed.arr_estimated = Some("2026-12-31 22:35".to_string());
+        delayed.fetched_at_ms = 3000;
+        let changes = diff_snapshots(Some(&base), &delayed);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].kind, "dep_gate_change");
+        assert!(changes[0].summary.contains("A12") && changes[0].summary.contains("B14"));
+        assert_eq!(changes[1].kind, "delay_change");
+        assert!(changes[1].summary.contains("+25m"));
+
+        // Takeoff + landing transitions
+        let mut airborne = delayed.clone();
+        airborne.status = "en-route".to_string();
+        airborne.fetched_at_ms = 4000;
+        let c_dep = diff_snapshots(Some(&delayed), &airborne);
+        assert_eq!(c_dep.len(), 1);
+        assert_eq!(c_dep[0].kind, "status_change");
+        assert!(c_dep[0].summary.contains("Departed"));
+
+        let mut landed = airborne.clone();
+        landed.status = "landed".to_string();
+        landed.arr_gate = Some("A7".to_string());
+        landed.arr_baggage = Some("4".to_string());
+        landed.fetched_at_ms = 5000;
+        let c_land = diff_snapshots(Some(&airborne), &landed);
+        assert!(c_land.iter().any(|c| c.kind == "status_change" && c.summary.contains("Landed")));
+        assert!(c_land.iter().any(|c| c.kind == "arr_gate_change"));
+        assert!(c_land.iter().any(|c| c.kind == "baggage_change"));
+    }
+
+    #[test]
+    fn track_point_deduplication_and_quota_guard() {
+        let p1 = TrackPoint {
+            lat: 37.6188,
+            lon: -122.3754,
+            altitude_ft: Some(12000),
+            ground_speed_kt: Some(320),
+            heading_deg: Some(85.0),
+            vertical_rate_fpm: Some(1800),
+            on_ground: Some(false),
+            hex: Some("a1b2c3".to_string()),
+            timestamp_ms: 10_000,
+            source: "adsb.lol".to_string(),
+        };
+        assert!(should_emit_track_point(None, &p1));
+
+        // Tiny move 5 seconds later -> skip
+        let mut p_tiny = p1.clone();
+        p_tiny.lat += 0.0005;
+        p_tiny.timestamp_ms += 5_000;
+        assert!(!should_emit_track_point(Some(&p1), &p_tiny));
+
+        // Real move -> emit
+        let mut p_moved = p1.clone();
+        p_moved.lon += 0.05;
+        p_moved.altitude_ft = Some(35000);
+        p_moved.timestamp_ms += 30_000;
+        assert!(should_emit_track_point(Some(&p1), &p_moved));
+
+        // Quota guard persists and enforces hard cap
+        let mut st = PersistedFlightsState::new(2);
+        assert!(st.can_spend_airlabs());
+        st.record_airlabs_call();
+        assert!(st.can_spend_airlabs());
+        st.record_airlabs_call();
+        assert!(!st.can_spend_airlabs());
+        assert_eq!(st.airlabs_calls, 2);
+    }
+
+    #[test]
+    fn adaptive_polling_stretches_quota_during_adsb_cruise() {
+        let now = 1_800_000_000i64;
+        let en_route = FlightSnapshot {
+            status: "en-route".to_string(),
+            arr_estimated_ts: Some(now + 3 * 3600),
+            ..Default::default()
+        };
+        // With live free ADS-B, AirLabs cruise interval is 30m (1800s); at >=80% quota, 60m (3600s)
+        assert_eq!(compute_airlabs_poll_secs(Some(&en_route), now, true, 0.2), 1800);
+        assert_eq!(compute_airlabs_poll_secs(Some(&en_route), now, true, 0.85), 3600);
+        // Near landing (<30m to ETA), tightens to 5m (300s) to catch arrival gate & landing
+        let near_arr = FlightSnapshot {
+            status: "en-route".to_string(),
+            arr_estimated_ts: Some(now + 15 * 60),
+            ..Default::default()
+        };
+        assert_eq!(compute_airlabs_poll_secs(Some(&near_arr), now, true, 0.2), 300);
+    }
+}

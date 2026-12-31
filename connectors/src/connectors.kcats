@@ -601,4 +601,304 @@
                   🔀 [catalog-cap] 🔀 assign
                   wikipedia-weave
                   👥 node [streams open] 🔍 [[role "public"]] ask 📤 •🗑️ 🔀 📮 🗑️]
-                 ↔️]]]]]
+                 ↔️]]]]
+  [flight-tracker-start
+   [[spec [[[item opts]] [association]]]
+    [doc "Starts the background Flight Status tracker worker (AirLabs free tier + free ADS-B cruise tracking + persisted monthly quota cap) and returns [[cmd <sender>] [events <receiver>]]."]]]
+  [flight-poll-once
+   [[spec [[[item target]] [item]]]
+    [doc "Runs a single-shot Flight Status poll for a flight code string (e.g. \"UA123\") or options association and returns a FlightState association or 🔳."]]]
+  [flight-status-module
+   [[spec [🔳 [association]]]
+    [doc "Builds the counterparty KcatsModule published by the Flight Status persona (track, untrack, my-flights, refresh-flights, flight-quota, flight-help)."]
+    [definition [[[type KcatsModule]
+                  [id "module_flight_status_v1"]
+                  [replace ✅]
+                  [replace_key "module_flight_status_v1"]
+                  [name "Flight Status"]
+                  [code
+                   [[_fcmd [[spec [[[string flight] [string action]] [association]]]
+                            [definition
+                             [[[type "FlightCommand"] [action 2️⃣] [flight 1️⃣] [no_branch? ✅]] 🎒 association]]]]
+                    [track [[spec [[[string flight]] [association]]]
+                            [doc "Follow a flight (e.g. \"UA123\" or \"UA123 2026-12-31\") for live status, gate/ETA alerts, and map location tracks."]
+                            [definition ["track" 🔀 _fcmd]]]]
+                    [untrack [[spec [[[string flight]] [association]]]
+                              [doc "Stop following a tracked flight (e.g. \"UA123\")."]
+                              [definition ["untrack" 🔀 _fcmd]]]]
+                    [my-flights [[spec [🔳 [association]]]
+                                 [doc "List the flights you are currently following and monthly free API quota."]
+                                 [definition ["list" "" _fcmd]]]]
+                    [refresh-flights [[spec [🔳 [association]]]
+                                      [doc "Immediately poll all flights you are currently following."]
+                                      [definition ["refresh" "" _fcmd]]]]
+                    [flight-quota [[spec [🔳 [association]]]
+                                   [doc "Show remaining free monthly flight API quota on the server."]
+                                   [definition ["quota" "" _fcmd]]]]
+                    [flight-help [[spec [🔳 [association]]]
+                                  [doc "Show Flight Status commands."]
+                                  [definition ["help" "" _fcmd]]]]]]
+                  [suggest
+                   [[stack] 🔍
+                    [[[empty?] [🗑️ [[my-flights 100] [refresh-flights 92] [flight-quota 85] [flight-help 75]]]]
+                     [[first [kcats_type] 🔍 "string" =] [🗑️ [[track 120] [untrack 95]]]]
+                     [[first [schema_type] 🔍 "FlightCommand" =] [🗑️ [[send 125]]]]
+                     [[✅] [🗑️ 🔳]]]
+                    decide]]]
+                 association]]]]
+  [ensure-flight-persona
+   [[spec [[[item opts]] [association]]]
+    [doc "Idempotently creates or activates the dedicated Flight Status persona on this node and returns its Persona association."]
+    [definition [[[persona-name persona_name name] [or or "Flight Status" or] 🤹 •🗑️] [🗑️ 🗑️ "Flight Status"] 🩹 ▶️
+                 👥 node [personas list] 🔍 🔳 ask liberator collect •🗑️
+                 🔀 [[label display_name] [or "" or] 🤹 •🗑️ 1️⃣ =] 🎒 🧲 ▶️
+                 [📏 positive?] 🛡️
+                 [🗑️ first •🗑️ [address] 🔍 node [personas act-as] 🔍 🔀 ask 📤 •🗑️]
+                 [🗑️
+                  [[name 1️⃣]
+                   [icon "✈️"]
+                   [bio "Live flight status, gate/ETA alerts, and ADS-B map location tracks."]] 🎒 association
+                  node [personas new] 🔍 🔀 ask 📤 •🗑️]
+                 ⚖️ ▶️]]]]
+  [flights-weave
+   [[spec [[[item opts]] [association]]]
+    [doc "Builds a self-contained read-only Flight Tracker [type Weave] over the flights:catalog stream, displaying materialized current status, timeline alerts, and map Location trackpoints."]
+    [definition [[[pubkey] 🔍] 🛡️ [🗑️ [[catalog-cap 1️⃣]] 🎒 association] when ▶️
+                 [catalog-cap] [] 🤹
+                 [[cat-cap [1️⃣ association]]] 🎒
+                 [[[str-or-empty
+                    [[string?] 🛡️ [🗑️] [🗑️ ""] ⚖️ ▶️]]
+                   [norm-flight-query
+                    [[string?] 🛡️
+                     [🗑️]
+                     [[[text content query flight] [or or or "" or] 🤹 •🗑️] [🗑️ 🗑️ ""] 🩹 ▶️ str-or-empty]
+                     ⚖️ ▶️
+                     "" 🔀
+                     [number
+                      [[[97 123 between?] [🗑️ 32 - character 📮]]
+                       [[65 91 between?] [🗑️ character 📮]]
+                       [[48 58 between?] [🗑️ character 📮]]
+                       [[✅] [🗑️ 🗑️]]]
+                      decide]
+                     🪜 ▶️]]
+                   [sync-cap-always
+                    [[node [peer] 🔍 🔀 stream-sync 🗑️] [🗑️ 🗑️] 🩹 ▶️]]]
+                  [[[sync-catalog
+                     [cat-cap sync-cap-always]]
+                    [lookup-flight-entries
+                     [sync-catalog
+                      [[c? FlightCatalogEntry [[flight_iata 1️⃣]]] [order-by [c?.updated_at_ms desc]] [limit 3]] 🎒
+                      [c?] graph-query [[c] 🔍] 🚜 ▶️]]
+                    [all-catalog-entries
+                     [sync-catalog
+                      [[c? FlightCatalogEntry]] [c?] graph-query [[c] 🔍] 🚜 ▶️]]
+                    [emit-entry
+                     [👥 [status_stream] 🔍 [sync-cap-always] [] ↔️
+                      👥 [track_stream] 🔍 [sync-cap-always] [] ↔️
+                      [flight_id] 🔍 str-or-empty
+                      👥 [[s? FlightState [[id 1️⃣]]] [order-by [s?.updated_at_ms desc]] [limit 1]] 🎒
+                      [s?] graph-query [[s] 🔍] 🚜 ▶️
+                      over [[e? FlightEvent [[part_of 1️⃣]]] [order-by [e?.timestamp_ms asc]] [limit 25]] 🎒
+                      [e?] graph-query [[e] 🔍] 🚜 ▶️
+                      🔗
+                      🔀 [[l? Location [[part_of 1️⃣]]] [order-by [l?.timestamp_ms desc]] [limit 1]] 🎒
+                      [l?] graph-query [[l] 🔍] 🚜 ▶️
+                      🔗]]]
+                   [[[query-flight
+                      [norm-flight-query
+                       [📏 zero?] 🛡️
+                       [🗑️ 🗑️ all-catalog-entries]
+                       [lookup-flight-entries
+                        [📏 zero?] 🛡️
+                        [🗑️ 🗑️ [[[type Message] [content "Flight not currently tracked on server yet. Message the Flight Status persona with a flight code (e.g. UA123) to start live tracking."]] association]]
+                        [[emit-entry] 🚜🔗 ▶️]
+                        ⚖️ ▶️]
+                       ⚖️ ▶️]]]
+                    [sync-catalog
+                     👥 [display] 🔍 🔀 [local-input] 🔍
+                     [📤] [query-flight 🔀 [[•👥 📮 🗑️] 🪜 ▶️] 🪄] ⏳ ▶️
+                     🗑️ 🗑️] let ▶️] let ▶️] let ▶️]
+                 pair [let ▶️] 🔗
+                 [[catalog-cap icon title id]
+                  [["✈️" or] 🪄 ["Flight Tracker" or] •🪄 ["weave_flights" or] ••🪄
+                   [[id 4️⃣] [type Weave] [name 3️⃣] [title 3️⃣] [icon 2️⃣] [local-input? ✅] [inputs [1️⃣]]] 🎒 association]
+                  🤹 •🗑️] 🪄
+                 [program] 🔀 assign]]]]
+  [flight-open-public-stream
+   [[spec [[[string title] [string key]] [pipe]]]
+    [doc "Idempotently opens an unencrypted public shared stream for flight status or location tracks."]
+    [definition [[[key 2️⃣] [title 1️⃣] [encrypted 🔳] [batch-size 1] [skip-unchanged ✅] [share ✅] [provide ✅]] 🎒
+                 node [streams open] 🔍 🔀 ask 📤 •🗑️]]]]
+  [flight-ctx-ensure-pipe
+   [[spec [[[string key] [string title] [association ctx]] [pipe association]]]
+    [doc "Looks up or opens a cached flight stream pipe by key inside ctx.st.pipes, returning (ctx' pipe)."]
+    [definition [[[ctx 3️⃣] [title 2️⃣] [key 1️⃣]] 🎒 association
+                 👥 [ctx st pipes] 🔍 over [key] 🔍 🎁 🔍
+                 [🔀 [ctx] 🔍 🔀]
+                 [👥 [title key] [flight-open-public-stream] 🤹 •🗑️ [pipe] 🔀 assign
+                  [pipe key ctx]
+                  [[🎁 [st pipes] 🔀 🔗] 🪄 👥 [assign] 🪄 pair]
+                  🤹 •🗑️ 🍫]
+                 ↔️]]]]
+  [flight-send-weave
+   [[spec [[[item payload] [string wid]] 🔳]]
+    [doc "Sends payload to a target weave ID via node weaves/send (swallowing transient errors)."]
+    [definition [[[[weave_id 2️⃣] [payload 1️⃣]] 🎒 association
+                  node [weaves send] 🔍 🔀 ask 📤 •🗑️ 🗑️]
+                 [emit "[flight-send-weave exception] " 🔀 🔗 print 🗑️ 🗑️]
+                 🩹 ▶️]]]]
+  [flight-resolve-peer-weave
+   [[spec [[[string peer-root] [string my-root]] [item]]]
+    [doc "Finds the active peer DM weave_id owned by my-root for peer-root, or 🔳."]
+    [definition [[[peer_root_address owner_root]
+                  ["" or 1️⃣ = 🔀 "" or 2️⃣ = and] 🤹 •🗑️] 🎒
+                 node [weaves list] 🔍 🔳 ask liberator collect •🗑️
+                 🔀 🧲 ▶️
+                 [📏 positive?] 🛡️
+                 [🗑️ first [weave_id] 🔍]
+                 [🗑️ 🔳]
+                 ⚖️ ▶️]]]]
+  [flight-handle-incoming-msg
+   [[spec [[[association row] [association st]] [association]]]
+    [doc "Routes an incoming DM Message to the Flight Status tracker cmd pipe when addressed to our Flight Status persona."]
+    [definition [[[st 2️⃣] [row 1️⃣]] 🎒 association
+                 👥 [[row msg author_id] 🔍] [🗑️ 🔳] 🩹 ▶️
+                 [string?] 🛡️
+                 [🗑️ over [st my_root] 🔍 over =
+                  [🗑️ 🗑️ [st] 🔍]
+                  [over [st my_root] 🔍 🔀 flight-resolve-peer-weave
+                   [string?] 🛡️
+                   [🗑️
+                    over [[row msg content] 🔍] [🗑️ 🔳] 🩹 ▶️
+                    👥 [string?] 🛡️ [🗑️] [🗑️ ""] ⚖️ ▶️
+                    [[kind "message"] [weave_id 3️⃣] [content 2️⃣] [text 1️⃣]] 🎒 association
+                    over [st cmd] 🔍 🔀 📮 🗑️
+                    [st] 🔍]
+                   [emit "[flight-no-peer-weave] " 🔀 🔗 print [st] 🔍]
+                   ⚖️ ▶️]
+                  ↔️]
+                 [🗑️ [st] 🔍]
+                 ⚖️ ▶️]]]]
+  [flight-handle-tracker-event
+   [[spec [[[association ev] [association st]] [association]]]
+    [doc "Applies a tracker event (reply or flight_update with status stream, Location track sub-stream, catalog, materialized card, and timeline alerts)."]
+    [definition [[[st 2️⃣] [ev 1️⃣]] 🎒 association
+                 👥 [ev kind] 🔍 "reply" =
+                 [🗑️
+                  👥 [ev] 🔍 [notify? text weave_id]
+                  [[[type "ReplyText"] [text 2️⃣] [notify 1️⃣] [no_branch? ✅]] 🎒 association flight-send-weave 🔳]
+                  🤹 •🗑️ 🗑️
+                  [st] 🔍]
+                 [👥 [ev kind] 🔍 "flight_update" =
+                  [🗑️
+                   ;; 1. Ensure status_pipe & track_pipe + extract stream-caps
+                   👥 [ev flight_iata] 🔍 " Status" 🔗
+                   over [ev status_stream_key] 🔍
+                   flight-ctx-ensure-pipe
+                   [status_pipe] 🔀 assign
+                   👥 [status_pipe] 🔍 stream-cap [status_cap] 🔀 assign
+                   👥 [ev flight_iata] 🔍 " Track" 🔗
+                   over [ev track_stream_key] 🔍
+                   flight-ctx-ensure-pipe
+                   [track_pipe] 🔀 assign
+                   👥 [track_pipe] 🔍 stream-cap [track_cap] 🔀 assign
+                   ;; 2. Append Location trackpoint to dedicated :track map sub-stream
+                   👥 [ev track_point] 🔍
+                   [🔳 = ☯️] 🛡️
+                   [🗑️ over [track_pipe] 🔍 🔀 📮 🗑️]
+                   [🗑️]
+                   ⚖️ ▶️
+                   ;; 3. Append FlightState (with track_stream & status_stream caps), FlightEvents, and has_track edge to status_pipe
+                   👥 [ev state_record] 🔍
+                   over [track_cap] 🔍 [track_stream] 🔀 assign
+                   over [status_cap] 🔍 [status_stream] 🔀 assign
+                   over [status_pipe] 🔍 🔀 📮 🗑️
+                   👥 [ev events] 🔍
+                   [over [status_pipe] 🔍 🔀 📮 🗑️] 🪜 ▶️
+                   👥 [ev flight_id] 🔍
+                   over [track_cap id] 🔍
+                   over "edge:has_track:" 🔀 🔗
+                   [[edge_id 1️⃣] [source 3️⃣] [relation "has_track"] [target 2️⃣]] 🎒 association
+                   over [status_pipe] 🔍 🔀 📮 🗑️
+                   ;; 4. Update flights:catalog with status_stream & track_stream capabilities
+                   👥 [ev] 🔍
+                   [track_count active? status airline route flight_date flight_iata flight_id flight_key]
+                   [[[id 9️⃣] [type FlightCatalogEntry] [flight_key 9️⃣] [flight_id 8️⃣] [flight_iata 7️⃣] [flight_date 6️⃣] [route 5️⃣] [airline 4️⃣] [status 3️⃣] [active? 2️⃣] [track_points 1️⃣]] 🎒 association]
+                   🤹 •🗑️
+                   👥 [id] 🔍 "fcat:" 🔀 🔗 [id] 🔀 assign
+                   over [status_cap] 🔍 [status_stream] 🔀 assign
+                   over [track_cap] 🔍 [track_stream] 🔀 assign
+                   timestamps 📤 •🗑️ [updated_at_ms] 🔀 assign
+                   over [st catalog_pipe] 🔍 🔀 📮 🗑️
+                   ;; 5. Fan out materialized FlightStatus card + timeline alert messages to all follower weaves
+                   👥 [ev card_record] 🔍
+                   over [track_cap] 🔍 [track_stream] 🔀 assign
+                   over [status_cap] 🔍 [status_stream] 🔀 assign
+                   [card_ready] 🔀 assign
+                   👥 [ev] 🔍 [route flight_iata flight_id]
+                   [[[type "ItemRef"] [target_id 3️⃣] [title 2️⃣] [excerpt 1️⃣]] 🎒 association]
+                   🤹 •🗑️
+                   [item_ref] 🔀 assign
+                   👥 [ev followers] 🔍
+                   [over [card_ready] 🔍 over 🔀 flight-send-weave
+                    over [item_ref] 🔍
+                    [[wid 2️⃣] [ref 1️⃣]] 🎒 association
+                    over [ev alert_texts] 🔍
+                    [over [ref] 🔍
+                     [[type "ReplyText"] [text 2️⃣] [notify ✅] [no_branch? ✅] [responds_to 1️⃣]] 🎒 association
+                     over [wid] 🔍 🔀 flight-send-weave] 🪜 ▶️
+                    🗑️] 🪜 ▶️
+                   [st] 🔍]
+                  [[st] 🔍]
+                  ↔️]
+                 ↔️]]]]
+  [publish-flight-service
+   [[spec [[[item opts]] [association]]]
+    [doc "Starts the Flight Status proxy service on its dedicated persona: publishes module_flight_status_v1 + flights-weave, watches incoming DMs, writes status & map Location sub-streams, and runs in the background."]
+    [definition [[🔳 =] 🛡️ [🗑️ 🔳 association] when ▶️
+                 👥 [[use-current-persona?] 🔍] [🗑️ 🔳] 🩹 ▶️
+                 [🗑️ node [personas current] 🔍 🔳 ask 📤 •🗑️]
+                 [👥 ensure-flight-persona]
+                 ↔️
+                 [address] 🔍
+                 handoff 👥 receiver [sender] 🪄
+                 ;; Stack: ( opts my_root ready_tx ready_rx )
+                 ;; Pack ( opts my_root ready_tx ) into bootstrap assoc for the background job
+                 ;; so all Flight Status stream writes run under the Flight Status persona's writer scope.
+                 [ [[opts 3️⃣] [my_root 2️⃣] [ready_tx 1️⃣]] 🎒 association ] 🪄
+                 ;; Stack: ( boot_assoc ready_rx )
+                 [ ["flights:catalog" "Flight Status Catalog" flight-open-public-stream
+                    [catalog_pipe] 🔀 assign
+                    👥 [catalog_pipe] 🔍 stream-cap
+                    [catalog_cap] 🔀 assign
+                    node [streams open] 🔍 [[role "public"]] ask 📤 •🗑️
+                    flight-status-module 📮
+                    over [catalog_cap] 🔍 [[catalog-cap 1️⃣]] 🎒 association flights-weave 📮
+                    🗑️
+                    ;; Stack: ( st )
+                    👥 [opts] 🔍 flight-tracker-start [tracker] 🔀 assign
+                    👥 [tracker cmd] 🔍 [cmd] 🔀 assign
+                    👥 [tracker events] 🔍 [events] 🔀 assign
+                    graph-frontier [[m? Message] [after 1️⃣]] 🎒 [[msg m?]] graph-watch
+                    [msg_watch] 🔀 assign
+                    [pipes] 🔳 association assign
+                    [running] ✅ assign
+                    👥 [catalog_cap my_root]
+                    [[[type FlightServiceStarted] [persona 2️⃣] [catalog 1️⃣] [job "flight-status-service"]] 🎒 association]
+                    🤹 •🗑️
+                    over [ready_tx] 🔍 🔀 📮 🗑️
+                    [[[running] 🔍] 🛡️]
+                    [🗑️
+                     [👥 [events msg_watch] [pair] 🤹 •🗑️ attend
+                      [first pipe-info [endpoint handoff] 🔍 integer?] 🛡️ ▶️
+                      [🗑️ second [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [flight-handle-tracker-event] ↔️]
+                      [second [🔳 =] 🛡️ ▶️ [🗑️ 🗑️ [running] 🔳 assign] [flight-handle-incoming-msg] ↔️]
+                      ↔️]
+                     [emit "[flight-service error] " 🔀 🔗 print]
+                     🩹 ▶️]
+                    ⏳ ▶️ 🗑️]
+                   pair [▶️] 🔗
+                   "flight-status-service"
+                   [[name 1️⃣] [program 2️⃣]] 🎒 association
+                   node [weaves jobs start] 🔍 🔀 ask 📤 •🗑️ 🗑️ ] 🪄
+                 📤 •🗑️]]]]]

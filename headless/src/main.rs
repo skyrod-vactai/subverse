@@ -641,6 +641,7 @@ fn main() {
     let file_path = cli.file.or(cli.script);
     let has_startup_prog = cli.program.is_some() || file_path.is_some();
     let piped_stdin = !io::stdin().is_terminal();
+    let initial_root_addr = node.public_identity().address;
 
     if cli.print_invite {
         let banner = format_invite_banner(&node);
@@ -667,6 +668,16 @@ fn main() {
         };
         if let Err(code) = eval_and_print_once(&node, src) {
             std::process::exit(code);
+        }
+    }
+
+    // If the startup script switched to a different persona (e.g. a dedicated service persona
+    // like "Flight Status"), re-arm QR introduction for that active persona and print its invite.
+    if cli.print_invite && has_startup_prog {
+        let current_id = node.public_identity();
+        if current_id.address != initial_root_addr {
+            let banner = format_invite_banner(&node);
+            eprintln!("--- Active Persona ({}) ---\n{banner}", current_id.display_name);
         }
     }
 

@@ -935,6 +935,9 @@ async fn handle_weaves_list(node: Arc<SubverseNode>, _arg: Item) -> Result<Vec<I
         if let Some(ref pr) = w.peer_root {
             pairs.push((fit!("peer_root_address"), pr.clone().fit()));
         }
+        if let Some(ref owner) = w.owner_root {
+            pairs.push((fit!("owner_root"), owner.clone().fit()));
+        }
         if let Some(ref bid) = w.battery_id {
             pairs.push((fit!("battery_id"), bid.clone().fit()));
         }
@@ -1725,6 +1728,10 @@ async fn handle_jobs_start(node: Arc<SubverseNode>, arg: Item) -> Result<Item, S
         Item::Task(t) => Item::Task(t),
         Item::Program(_) | Item::List(_) => {
             let dict = node.inner.lock().unwrap().env.dictionary.clone();
+            let active_keys = node.keys_snapshot();
+            let writer_root = active_keys
+                .provisioned
+                .then(|| active_keys.root_address.clone());
             let mut launch_env = Environment {
                 stack: Default::default(),
                 program: Default::default(),
@@ -1734,7 +1741,7 @@ async fn handle_jobs_start(node: Arc<SubverseNode>, arg: Item) -> Result<Item, S
             let _ = serialize::parse_input(&mut launch_env, "launch".to_string());
             launch_env = kcats_db::with_scoped_db_path(
                 node.db_path.clone(),
-                axiom::eval(launch_env),
+                kcats_p2p::with_scoped_writer_root(writer_root, axiom::eval(launch_env)),
             )
             .await;
             match launch_env.stack.pop_front() {

@@ -1,7 +1,13 @@
+pub mod flights;
 pub mod gutenberg;
 pub mod wikidata;
 pub mod wikipedia;
 
+pub use flights::{
+    parse_flight_code, parse_tracker_config, parse_user_text_command, FlightChange,
+    FlightSnapshot, FlightTrackerConfig, NormalizedFlight, PersistedFlightsState, TrackPoint,
+    UserFlightCommand, AXIOM_FLIGHT_POLL_ONCE, AXIOM_FLIGHT_TRACKER_START,
+};
 pub use gutenberg::{
     open_gutenberg_records_pipe, parse_gutenberg_config, GutenbergConfig, AXIOM_GUTENBERG_RECORDS,
 };
@@ -34,6 +40,8 @@ pub static CONNECTORS_AXIOMS: &[(&'static str, &'static Builtin)] = &[
     ("gutenberg-records", &gutenberg::AXIOM_GUTENBERG_RECORDS),
     ("wikipedia-prepare", &wikipedia::AXIOM_WIKIPEDIA_PREPARE),
     ("wikipedia-cleanup", &wikipedia::AXIOM_WIKIPEDIA_CLEANUP),
+    ("flight-tracker-start", &flights::AXIOM_FLIGHT_TRACKER_START),
+    ("flight-poll-once", &flights::AXIOM_FLIGHT_POLL_ONCE),
 ];
 
 /// Registers `wikidata-records`, `gutenberg-records`, and the `connectors.kcats` publishing
@@ -125,35 +133,45 @@ pub(crate) fn extract_assoc_entries(item: &Item) -> Option<BTreeMap<String, Item
             }
             Some(out)
         }
-        Item::List(l) if !l.is_empty() => {
-            let mut out = BTreeMap::new();
-            for elem in l.iter() {
-                match elem {
-                    Item::List(p) if p.len() == 2 => {
-                        let k = item_as_key(&p[0])?;
-                        if out.contains_key(&k) {
-                            return None;
-                        }
-                        out.insert(k, p[1].clone());
-                    }
-                    Item::Program(p) => {
-                        let pl = List::derive((**p).clone());
-                        if pl.len() != 2 {
-                            return None;
-                        }
-                        let k = item_as_key(&pl[0])?;
-                        if out.contains_key(&k) {
-                            return None;
-                        }
-                        out.insert(k, pl[1].clone());
-                    }
-                    _ => return None,
-                }
+        Item::List(l) if !l.is_empty() => extract_assoc_entries_from_list(l),
+        Item::Program(p) => {
+            let l = List::derive((**p).clone());
+            if l.is_empty() {
+                None
+            } else {
+                extract_assoc_entries_from_list(&l)
             }
-            Some(out)
         }
         _ => None,
     }
+}
+
+fn extract_assoc_entries_from_list(l: &List) -> Option<BTreeMap<String, Item>> {
+    let mut out = BTreeMap::new();
+    for elem in l.iter() {
+        match elem {
+            Item::List(p) if p.len() == 2 => {
+                let k = item_as_key(&p[0])?;
+                if out.contains_key(&k) {
+                    return None;
+                }
+                out.insert(k, p[1].clone());
+            }
+            Item::Program(p) => {
+                let pl = List::derive((**p).clone());
+                if pl.len() != 2 {
+                    return None;
+                }
+                let k = item_as_key(&pl[0])?;
+                if out.contains_key(&k) {
+                    return None;
+                }
+                out.insert(k, pl[1].clone());
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 pub(crate) fn make_bounded_handoff(cap: usize) -> (flume::Sender<Item>, Handoff<Item>) {
