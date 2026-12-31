@@ -6,7 +6,7 @@
   [local-input? ✅]
   [wrap-input? ✅]
   [role-output "tutorial"]
-  [publisher-root "llYOJtAZrD_3WLnTkKYhz4rhmBNKU6dXW5c0J0Wv5VM"]
+  [publisher-root "IujUYEIV79ObinRtN6sAWoR6MkOQvdnps-fAskk1fYk"]
   [stream-key "kcats:tutorial:v1"]
   [description "Interactive step-by-step kcats tutorial synced from the mesh with live REPL grading and cross-device progress."]
   [module [[name "Tutorial"]
@@ -625,7 +625,7 @@
                 ↔️]
                [🎁 emit 🎁 "⚠️ Tutorial error: {}" format emit-msg]
                🩹 ▶️]]]
-            [👥 [publisher-root] lookup-str "llYOJtAZrD_3WLnTkKYhz4rhmBNKU6dXW5c0J0Wv5VM" or 🔀
+            [👥 [publisher-root] lookup-str "IujUYEIV79ObinRtN6sAWoR6MkOQvdnps-fAskk1fYk" or 🔀
              👥 [display] 🔍 🔀
              👥 [inputs] 🔍 first 🔀
              👥 [outputs] 🔍 first 🔀

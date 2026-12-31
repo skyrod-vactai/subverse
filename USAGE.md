@@ -269,11 +269,11 @@ Output:
 
 Check persisted identity & address:
 ```bash
-subverse --data-dir /tmp/subverse_demo -p 'identity first [address name] 🔍'
+subverse --data-dir /tmp/subverse_demo -p 'identity graph-query first [i] 🔍 [address display_name] [pair] 🤹 •🗑️'
 ```
 Output (example):
 ```text
-[[address "<ROOT_ADDRESS>"] [name "blinky (Headless)"]]
+["<ROOT_ADDRESS>" "blinky (Headless)"]
 ```
 
 #### Stdin / File Script Execution
@@ -560,13 +560,18 @@ When importing a file from Desktop (`ingest_file_from_path`) or Android (`Subver
 
 ---
 
-## 7. Multi-Identity Personas ("Worlds"), Scoped Weaves & Deniable Unmasking
+## 7. Post-Quantum Cryptography, Multi-Identity Personas ("Worlds"), Scoped Weaves & Deniable Unmasking
 
-Subverse supports multiple independent cryptographic identities ("personas" / "worlds") derived from a single 12-word recovery phrase, while keeping one unified local SQLite `subverse.db` (`graph_store`) and a single Global `kcats` Stack.
+Subverse uses an all-post-quantum / hybrid application cryptographic stack (zero `< 384`-bit elliptic curves) and supports multiple independent cryptographic identities ("personas" / "worlds") backed up by a single 12-word (or 24-word) BIP-39 recovery phrase, while keeping one unified local SQLite `subverse.db` (`graph_store`) and a single Global `kcats` Stack.
 
-### Key Hierarchy, Vault Sync & Lazy Anonymous Personas
-- **Index `0` Primary + HKDF Drawer Breadth**: Persona `0` preserves deterministic cold seed derivation (`derive_master_hierarchy`). Secondary named (`1..N`) and anonymous personas derive their root Ed25519 keys from on-device `persona_drawer_secret` via HKDF (`derive_drawer_persona_root_seed`), immediately zeroize `root_sk` after signing a 1-hop `delegate-chain`, and sync metadata across paired devices and 12-word recovery via the global `"personas"` vault role stream.
-- **Lazy Anonymous Roots**: Minting an anonymous persona (`🕶️ New Anonymous`, `🕶️ Fresh Anon Chat`, `🕶️ Fresh Anonymous` in `🤝 Introduce`, or `new-anon`) sets `root_published = false` (`stream_tree_size == 0`) with zero network or root-stream footprint until its first external action. When published, `root_assign` advertises only the X25519 `DiffieHellmanKey` (`dh-key`)—never `display_name`, `public_profile_stream`, local label, or OS `device_name`.
+### Cryptographic Stack, Key Hierarchy, Vault Sync & Lazy Anonymous Personas
+- **Cold Root Key (`root_address` — `SLH-DSA-SHA2-192s`)**: Every persona's permanent root identity is anchored by FIPS 205 stateless hash-based signatures (`SLH-DSA-SHA2-192s`, pure SHA-256, 48-byte public key, 32-byte `SHA-256(top_lock_edn)` 43-char `base64url` address — zero elliptic-curve and zero lattice assumptions in permanent identities). New identities mint a 12-word BIP-39 phrase by default, while restore, `upgrade-hop1`, and `revoke_device_with_mnemonic` accept **both 12-word and 24-word** phrases (`kind == "root"` streams also accept depth-0 cold root override signatures).
+- **Hot Per-Device Working & Stream Keys (`ML-DSA-65`)**: Day-to-day stream signing uses non-exportable per-device FIPS 204 `ML-DSA-65` keys authorized via 1-hop (`Root → Device`) or N-hop (`Root → Authorizing Device → Paired Device`) `delegate-chain` locks. `StreamHead` signatures deduplicate static lock/key preimages via `[$preimage <32B>]` tokens (keeping signed heads `< 5 KB`), prune superseded historical `stream_heads.signature` blobs in SQLite, and coalesce rapid bursts with adaptive `50 ms / 256-item` sealing (`0 ms` immediate seal when idle).
+- **Key Encapsulation, Sealed Grants & QR Handshakes (Hybrid `ML-KEM-1024 + P-384`)**: All encryption keys (`kem-key`, `ml-kem-1024-p384-v1`) combine FIPS 203 `ML-KEM-1024` with `P-384` ECDH (`1,617`-byte public keys & ciphertexts):
+  - **Directional DM Capabilities (`DmSlotBeacon`)**: Replaces static NIKE with directional per-contact secrets (`dm_out_secret`, `dm_in_secret`, `intro_rv_token`) exchanged during QR handshake (`QrClaim`/`QrAck`) or lazily granted via KEM-sealed `DmSlotBeacon` streams (`sealed_grant` + `self_box`).
+  - **Compact QR URIs (`subverse:intro2:` & `subverse:pair2:`)**: Embed 32-byte `SHA-256` public-key commitments (`97` binary bytes + dial hints) and exchange full PQ keys in the initial P2P `QrOffer` / `PairHello` round-trip.
+  - **Disk-Wrapped Drawer (`drawer_wrap_key_v2`) & Isolated Personas**: Stores a 48-byte `[wrap_key || file_id]` in the OS keystore and AEAD-seals `<db_dir>/subverse_drawer_<file_id>.enc` on disk. Persona `0` derives deterministically from the cold seed (`derive_master_hierarchy`), while secondary named (`1..N`) and anonymous personas mint isolated random seeds, seal a `cold_recovery_box` to the cold recovery `ML-KEM-1024 + P-384` public key (zero shared `persona_drawer_secret` on hot devices), immediately zeroize `root_sk` after signing a 1-hop `delegate-chain`, and sync per-sibling KEM grants via `"personas"`.
+- **Lazy Anonymous Roots**: Minting an anonymous persona (`🕶️ New Anonymous`, `🕶️ Fresh Anon Chat`, `🕶️ Fresh Anonymous` in `🤝 Introduce`, or `new-anon`) sets `root_published = false` (`stream_tree_size == 0`) with zero network or root-stream footprint until its first external action. When published, `root_assign` advertises only the Hybrid `ML-KEM-1024 + P-384` `DiffieHellmanKey` (`kem-key`)—never `display_name`, `public_profile_stream`, local label, or OS `device_name`.
 
 ### Unified `subverse.db` Confinement (`persona_streams` & Writer Guards)
 - **Display-only weaves (`0` outputs) & local REPL (`eval_kcats`)**: Run with `TASK_PERSONA_ROOT = None` so you retain your unified brain view across all local circles (`graph-query`, `cypher`, `graph-fts`, `graph-activate`), while REPL stream writes remain gated by `TASK_WRITER_ROOT = Some(active_root_address)`.
@@ -581,11 +586,11 @@ Subverse supports multiple independent cryptographic identities ("personas" / "w
 | `set-profile` (`update-profile`, `edit-profile`) | `[spec -- assoc]` | Updates and seals the active named persona's public profile stream (from a vCard string, display name string, or profile association; `email`/`phone`/`org`/`address` accept a string or list of strings, with `""` clearing that field kind; `shipping_address` stays in private encrypted Vault only). Rejected when acting as an anonymous persona. |
 | `new-anon` | `[ -- assoc]` | Mints and activates a fresh lazy anonymous persona (`published?` starts `🔳`). |
 | `act-as` | `[target -- assoc]` | Switches the active persona by root address or label while preserving the Global Stack. |
-| `unmask-as` (`prove-identity`) | `[weave-id target-persona -- assoc]` | Sends a counterparty-scoped deniable X25519 identity-link proof tying the weave owner to `target-persona` (`same_actor_as`), returning `[[type IdentityLinkSent] [ok ✅] [current_address ...] [linked_address ...]]`. |
+| `unmask-as` (`prove-identity`) | `[weave-id target-persona -- assoc]` | Initiates an automatic 1-RTT counterparty-scoped deniable Hybrid `ML-KEM-1024 + P-384` challenge-response identity-link proof (`IdentityLinkIntent` → `IdentityLinkChallenge` → `IdentityLinkProof`) tying the weave owner to `target-persona` (`same_actor_as`), returning `[[type IdentityLinkSent] [ok ✅] [current_address ...] [linked_address ...]]`. |
 | `link-identity` | `[spec -- assoc]` | Signs a `same_actor_as` assertion from the active persona (`"<target_addr>"` or `[[target "<addr>"] [weave "..."] [role "persona"\|"proxy"] [label "..."] [primary "<addr>"]]`) via `node [personas link]`. |
 | `unlink-identity` | `[spec -- assoc]` | Revokes the active persona's `same_actor_as` assertion to `<target_addr>` (`"<target_addr>"` or `[[target "<addr>"] [weave "..."]]`) via `node [personas unlink]`. |
 | `resolve-identity` | `[target -- IdentityResolution]` | Explains how `<target_addr>` resolves to its canonical display identity from your local perspective, listing equivalence group members and verified `same_actor_as` proofs via `node [personas resolve]`. |
-| `upgrade-hop1` | `[mnemonic-or-spec -- assoc]` | Power-user REPL action (`node [personas upgrade-hop1]`): upgrades a QR-paired multi-hop chained device key in place to a direct 1-hop root delegation using your 12-word recovery phrase string (or `[[phrase "..."] [passphrase "..."]]`), making this device independent of the device that paired it without changing stream IDs. |
+| `upgrade-hop1` | `[mnemonic-or-spec -- assoc]` | Power-user REPL action (`node [personas upgrade-hop1]`): upgrades a QR-paired multi-hop chained device key in place to a direct 1-hop root delegation using your 12-word or 24-word recovery phrase string (or `[[phrase "..."] [passphrase "..."]]`), making this device independent of the device that paired it without changing stream IDs. |
 | `new-stream` | `[meta -- pipe]` | Opens an append-only stream signed under the active persona and grants it in `persona_streams`. |
 
 Examples in the Desktop Workbench or headless `subverse -p`:
@@ -626,7 +631,7 @@ Expected: emits `[[type IdentityLinkSent] [ok ✅] [current_address ...] [linked
 - **Public Profile Modal (`+ New Persona` & `✏️ Edit Public Profile`)**: Clicking **`+ New Persona`** opens the same Public Profile Stream modal used during initial onboarding (emoji glyph, avatar photo chooser, `.vcf` vCard import, Display Name, Bio, and Phone/Email/Organization/Address fields with privacy-safe `Public` opt-in checkboxes). Clicking **`✏️ Edit Public Profile`** opens the modal pre-populated with the active named persona's current profile data.
 - **Auto-Switch & Read-Only Write-Gating**: Clicking a weave in the sidebar automatically switches Acting-As to that weave's owner while keeping your Global Stack intact; manually switching Acting-As via the top-right drawer keeps the current weave open in read-only mode (`🔒 Read-only while acting as ... — owned by ...` with a one-click `Act as <owner>` button) and blocks text submission, `+ Push weave-pipe`, drag-and-drop, and `↑ Weave`.
 - **Two-Step Anonymous Introductions**: To introduce yourself anonymously, first create/switch to an anonymous persona (`🕶️ New Anonymous` / `🕶️ New Anon`), then open **`🤝 Introduce`**.
-- **REPL-Only Direct 1-Hop Delegation Upgrade (`upgrade-hop1`)**: Devices paired via QR from another device start with a 2-hop chained delegation (`Root → Authorizing Device → This Device`). To decouple this device so revoking the authorizing device later will not invalidate it, run `"word1 word2 ... word12" upgrade-hop1` (or `[[phrase "word1 ... word12"] [passphrase "..."]] upgrade-hop1`) in your Personal Workspace REPL.
+- **REPL-Only Direct 1-Hop Delegation Upgrade (`upgrade-hop1`)**: Devices paired via QR from another device start with a 2-hop chained delegation (`Root → Authorizing Device → This Device`). To decouple this device so revoking the authorizing device later will not invalidate it, run `"word1 word2 ... word12" upgrade-hop1` (or a 24-word phrase, or `[[phrase "word1 ..."] [passphrase "..."]] upgrade-hop1`) in your Personal Workspace REPL.
 
 ---
 
