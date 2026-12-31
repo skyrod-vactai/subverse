@@ -8171,6 +8171,7 @@ END:VCARD\r\n";
             last_notify_error: None,
             room_id: None,
             peer_root: Some(peer_root.clone()),
+            publisher_root: None,
             peer_dh_pub: None,
             peer_author_pk: None,
             dm_out_secret: None,
@@ -14836,4 +14837,99 @@ END:VCARD\r\n";
         let _ = std::fs::remove_file(&db_desktop);
         let _ = std::fs::remove_file(&db_phone);
         let _ = std::fs::remove_file(&db_bob);
+    }
+
+    #[test]
+    fn test_local_profile_overlay_unknown_fallback_and_intro_conflicts() {
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../graph_node/schemas");
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_alice = std::env::temp_dir().join(format!("subverse_overlay_alice_{ts}.db"));
+        let ks_alice = Arc::new(Mutex::new(HashMap::new()));
+
+        let (alice, _) = provision_via_onboarding(
+            &cache_dir,
+            &schemas_dir,
+            &db_alice,
+            Arc::clone(&ks_alice),
+            "Alice Laptop",
+            "Alice",
+            "Alice bio",
+        );
+
+        // 1. Unknown identity never falls back to a raw/truncated root ID.
+        let unknown_addr = "IujUYEIV79ObinRtN6sAWoR6MkOQvdnps-fAskk1fYk".to_string();
+        let prof_unknown = alice.identity_profile(unknown_addr.clone());
+        assert_eq!(prof_unknown.public_display_name, "");
+        assert_eq!(prof_unknown.effective_display_name, UNKNOWN_PUBLIC_NAME);
+        assert!(!prof_unknown.has_overlay);
+
+        // 2. Setting a local profile overlay overrides display name, bio, and contact fields locally.
+        let set_res = alice.set_local_profile_overlay(
+            unknown_addr.clone(),
+            LocalProfileOverlayPatch {
+                display_name: "Tutorial Author (Local)".to_string(),
+                bio: "Custom local note".to_string(),
+                fields: vec![ProfileFieldItem {
+                    kind: ProfileFieldKind::Email,
+                    label: "Email".to_string(),
+                    value: "tutor@example.org".to_string(),
+                    publish_public: false,
+                }],
+            },
+        );
+        assert!(set_res.ok, "set_local_profile_overlay failed: {:?}", set_res.error_message);
+
+        let prof_overlaid = alice.identity_profile(unknown_addr.clone());
+        assert!(prof_overlaid.has_overlay);
+        assert_eq!(prof_overlaid.public_display_name, "");
+        assert_eq!(prof_overlaid.overlay_display_name, "Tutorial Author (Local)");
+        assert_eq!(prof_overlaid.effective_display_name, "Tutorial Author (Local)");
+        assert_eq!(prof_overlaid.overlay_fields.len(), 1);
+        assert_eq!(prof_overlaid.overlay_fields[0].value, "tutor@example.org");
+
+        // 3. Conflict detection when introducing:
+        //    - Party with no overlay produces zero conflicts.
+        //    - Party with overlay differing from blank public assertions produces conflicts for each differing field.
+        let other_addr = "NoOverlayPeerRootAddress00000000000000000000".to_string();
+        let no_conflict = alice.check_intro_conflicts(other_addr.clone(), other_addr.clone());
+        assert!(no_conflict.conflicts.is_empty());
+
+        let with_conflict = alice.check_intro_conflicts(unknown_addr.clone(), other_addr.clone());
+        assert_eq!(with_conflict.conflicts.len(), 3);
+        let name_c = with_conflict
+            .conflicts
+            .iter()
+            .find(|c| c.field_key == "display_name")
+            .expect("display_name conflict");
+        assert_eq!(name_c.public_value, "");
+        assert_eq!(name_c.overlay_value, "Tutorial Author (Local)");
+
+        // 4. Clearing the local overlay reverts effective_display_name back to UNKNOWN_PUBLIC_NAME
+        //    and removes all intro conflicts.
+        let clear_res = alice.set_local_profile_overlay(
+            unknown_addr.clone(),
+            LocalProfileOverlayPatch {
+                display_name: String::new(),
+                bio: String::new(),
+                fields: Vec::new(),
+            },
+        );
+        assert!(clear_res.ok);
+        let prof_cleared = alice.identity_profile(unknown_addr.clone());
+        assert!(!prof_cleared.has_overlay);
+        assert_eq!(prof_cleared.effective_display_name, UNKNOWN_PUBLIC_NAME);
+        assert!(alice
+            .check_intro_conflicts(unknown_addr, other_addr)
+            .conflicts
+            .is_empty());
+
+        drop(alice);
+        let _ = std::fs::remove_file(&db_alice);
     }

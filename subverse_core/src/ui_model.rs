@@ -744,6 +744,52 @@ pub struct ContactProvenance {
     pub can_introduce: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct IdentityProfileView {
+    pub address: String,
+    pub public_display_name: String,
+    pub public_bio: String,
+    pub public_fields: Vec<ProfileFieldItem>,
+    pub overlay_display_name: String,
+    pub overlay_bio: String,
+    pub overlay_fields: Vec<ProfileFieldItem>,
+    pub effective_display_name: String,
+    pub has_overlay: bool,
+    pub is_contact: bool,
+    pub is_own: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LocalProfileOverlayPatch {
+    pub display_name: String,
+    pub bio: String,
+    pub fields: Vec<ProfileFieldItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct IntroFieldConflict {
+    pub party_address: String,
+    pub party_label: String,
+    pub field_key: String,
+    pub field_label: String,
+    pub public_value: String,
+    pub overlay_value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct IntroConflictCheck {
+    pub party_a_address: String,
+    pub party_b_address: String,
+    pub conflicts: Vec<IntroFieldConflict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct IntroFieldChoice {
+    pub party_address: String,
+    pub field_key: String,
+    pub use_overlay: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum PairDeviceStage {
     Idle,

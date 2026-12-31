@@ -1271,7 +1271,12 @@ impl<'a> ArenaBuilder<'a> {
                             .cloned()
                     })
                     .or(wire_ref_name)
-                    .or_else(|| raw_author_id.as_deref().map(|aid| truncate_str(aid, 12)))
+                    .or_else(|| {
+                        raw_author_id
+                            .as_deref()
+                            .filter(|aid| !aid.trim().is_empty())
+                            .map(|_| crate::UNKNOWN_PUBLIC_NAME.to_string())
+                    })
                     .unwrap_or_default();
                 (raw_author_id, name)
             }
@@ -2855,12 +2860,8 @@ impl<'a> ArenaBuilder<'a> {
                                 .and_then(item_as_str)
                         })
                     })
-                    .unwrap_or_else(|| {
-                        format!(
-                            "Peer {}",
-                            &subject_address[..8.min(subject_address.len())]
-                        )
-                    });
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| crate::UNKNOWN_PUBLIC_NAME.to_string());
                 let note = entries
                     .get("note")
                     .and_then(item_as_str)
@@ -2974,7 +2975,13 @@ impl<'a> ArenaBuilder<'a> {
                         {
                             resolved.clone()
                         } else {
-                            wire_fb.unwrap_or_else(|| truncate_str(&raw_author_id, 12))
+                            wire_fb.unwrap_or_else(|| {
+                                if raw_author_id.trim().is_empty() {
+                                    String::new()
+                                } else {
+                                    crate::UNKNOWN_PUBLIC_NAME.to_string()
+                                }
+                            })
                         };
                         (raw_author_id, name, own, None, None)
                     };
@@ -3467,7 +3474,7 @@ impl<'a> ArenaBuilder<'a> {
         {
             (raw_author_id, resolved.clone())
         } else {
-            let name = doc_wire_fb.unwrap_or_else(|| truncate_str(&raw_author_id, 12));
+            let name = doc_wire_fb.unwrap_or_else(|| crate::UNKNOWN_PUBLIC_NAME.to_string());
             (raw_author_id, name)
         };
 

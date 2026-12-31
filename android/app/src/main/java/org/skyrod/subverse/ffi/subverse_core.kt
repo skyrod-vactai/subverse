@@ -1062,6 +1062,14 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
 
 
 
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1136,6 +1144,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_cancel_qr_introduction(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_subverse_core_fn_method_subversenode_check_intro_conflicts(`ptr`: Pointer,`partyAAddress`: RustBuffer.ByValue,`partyBAddress`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_command_history(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_complete_kcats_token(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`prefix`: RustBuffer.ByValue,`draftBeforeCursor`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1182,6 +1192,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_handle_pim_kind(`ptr`: Pointer,`handleId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_identity_profile(`ptr`: Pointer,`addressOrWeaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_ignore_introduction(`ptr`: Pointer,`inviteId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_ingest_audio_blob(`ptr`: Pointer,`title`: RustBuffer.ByValue,`mimeType`: RustBuffer.ByValue,`durationMs`: Long,`waveform`: RustBuffer.ByValue,`audioBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1207,6 +1219,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_method_subversenode_inspect_weave_program(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_introduce_contacts(`ptr`: Pointer,`partyAAddress`: RustBuffer.ByValue,`partyBAddress`: RustBuffer.ByValue,`note`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_introduce_contacts_with_choices(`ptr`: Pointer,`partyAAddress`: RustBuffer.ByValue,`partyBAddress`: RustBuffer.ByValue,`note`: RustBuffer.ByValue,`choices`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_known_devices(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1284,6 +1298,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_set_app_foreground(`ptr`: Pointer,`foreground`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_subverse_core_fn_method_subversenode_set_local_profile_overlay(`ptr`: Pointer,`subjectAddress`: RustBuffer.ByValue,`patch`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_set_persona_anonymous(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`anonymous`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_subverse_core_fn_method_subversenode_set_shipping_address(`ptr`: Pointer,`address`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1504,6 +1520,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_cancel_qr_introduction(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_check_intro_conflicts(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_command_history(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_complete_kcats_token(
@@ -1550,6 +1568,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_handle_pim_kind(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_identity_profile(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_ignore_introduction(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_ingest_audio_blob(
@@ -1575,6 +1595,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_inspect_weave_program(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_introduce_contacts(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_introduce_contacts_with_choices(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_known_devices(
     ): Short
@@ -1651,6 +1673,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_set_active_foreground_weave(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_set_app_foreground(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_set_local_profile_overlay(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_set_persona_anonymous(
     ): Short
@@ -1801,6 +1825,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_cancel_qr_introduction() != 44476.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_check_intro_conflicts() != 34810.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_command_history() != 17348.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1870,6 +1897,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_handle_pim_kind() != 60727.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_identity_profile() != 39825.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_ignore_introduction() != 42870.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1907,6 +1937,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_introduce_contacts() != 20841.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_introduce_contacts_with_choices() != 61606.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_known_devices() != 9082.toShort()) {
@@ -2021,6 +2054,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_set_app_foreground() != 53384.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_set_local_profile_overlay() != 45103.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_set_persona_anonymous() != 22762.toShort()) {
@@ -3245,6 +3281,8 @@ public interface SubverseNodeInterface {
     
     fun `cancelQrIntroduction`()
     
+    fun `checkIntroConflicts`(`partyAAddress`: kotlin.String, `partyBAddress`: kotlin.String): IntroConflictCheck
+    
     fun `commandHistory`(): List<HistoryEntry>
     
     fun `completeKcatsToken`(`weaveId`: kotlin.String, `prefix`: kotlin.String, `draftBeforeCursor`: kotlin.String): List<WordCompletion>
@@ -3313,6 +3351,8 @@ public interface SubverseNodeInterface {
      */
     fun `handlePimKind`(`handleId`: kotlin.String): kotlin.String?
     
+    fun `identityProfile`(`addressOrWeaveId`: kotlin.String): IdentityProfileView
+    
     fun `ignoreIntroduction`(`inviteId`: kotlin.String): EvalOutcome
     
     /**
@@ -3378,6 +3418,8 @@ public interface SubverseNodeInterface {
     fun `inspectWeaveProgram`(`weaveId`: kotlin.String): kotlin.String?
     
     fun `introduceContacts`(`partyAAddress`: kotlin.String, `partyBAddress`: kotlin.String, `note`: kotlin.String?): EvalOutcome
+    
+    fun `introduceContactsWithChoices`(`partyAAddress`: kotlin.String, `partyBAddress`: kotlin.String, `note`: kotlin.String?, `choices`: List<IntroFieldChoice>): EvalOutcome
     
     fun `knownDevices`(): List<VaultDeviceInfo>
     
@@ -3487,6 +3529,8 @@ public interface SubverseNodeInterface {
     fun `setActiveForegroundWeave`(`weaveId`: kotlin.String?)
     
     fun `setAppForeground`(`foreground`: kotlin.Boolean)
+    
+    fun `setLocalProfileOverlay`(`subjectAddress`: kotlin.String, `patch`: LocalProfileOverlayPatch): EvalOutcome
     
     fun `setPersonaAnonymous`(`weaveId`: kotlin.String, `anonymous`: kotlin.Boolean)
     
@@ -3758,6 +3802,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
 }
     }
     
+    
+
+    override fun `checkIntroConflicts`(`partyAAddress`: kotlin.String, `partyBAddress`: kotlin.String): IntroConflictCheck {
+            return FfiConverterTypeIntroConflictCheck.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_check_intro_conflicts(
+        it, FfiConverterString.lower(`partyAAddress`),FfiConverterString.lower(`partyBAddress`),_status)
+}
+    }
+    )
+    }
     
 
     override fun `commandHistory`(): List<HistoryEntry> {
@@ -4057,6 +4113,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    override fun `identityProfile`(`addressOrWeaveId`: kotlin.String): IdentityProfileView {
+            return FfiConverterTypeIdentityProfileView.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_identity_profile(
+        it, FfiConverterString.lower(`addressOrWeaveId`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `ignoreIntroduction`(`inviteId`: kotlin.String): EvalOutcome {
             return FfiConverterTypeEvalOutcome.lift(
     callWithPointer {
@@ -4247,6 +4315,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_introduce_contacts(
         it, FfiConverterString.lower(`partyAAddress`),FfiConverterString.lower(`partyBAddress`),FfiConverterOptionalString.lower(`note`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `introduceContactsWithChoices`(`partyAAddress`: kotlin.String, `partyBAddress`: kotlin.String, `note`: kotlin.String?, `choices`: List<IntroFieldChoice>): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_introduce_contacts_with_choices(
+        it, FfiConverterString.lower(`partyAAddress`),FfiConverterString.lower(`partyBAddress`),FfiConverterOptionalString.lower(`note`),FfiConverterSequenceTypeIntroFieldChoice.lower(`choices`),_status)
 }
     }
     )
@@ -4733,6 +4813,18 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
 }
     }
     
+    
+
+    override fun `setLocalProfileOverlay`(`subjectAddress`: kotlin.String, `patch`: LocalProfileOverlayPatch): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_set_local_profile_overlay(
+        it, FfiConverterString.lower(`subjectAddress`),FfiConverterTypeLocalProfileOverlayPatch.lower(`patch`),_status)
+}
+    }
+    )
+    }
     
 
     override fun `setPersonaAnonymous`(`weaveId`: kotlin.String, `anonymous`: kotlin.Boolean)
@@ -5699,6 +5791,74 @@ public object FfiConverterTypeIdentityLinkEvidence: FfiConverterRustBuffer<Ident
 
 
 
+data class IdentityProfileView (
+    var `address`: kotlin.String, 
+    var `publicDisplayName`: kotlin.String, 
+    var `publicBio`: kotlin.String, 
+    var `publicFields`: List<ProfileFieldItem>, 
+    var `overlayDisplayName`: kotlin.String, 
+    var `overlayBio`: kotlin.String, 
+    var `overlayFields`: List<ProfileFieldItem>, 
+    var `effectiveDisplayName`: kotlin.String, 
+    var `hasOverlay`: kotlin.Boolean, 
+    var `isContact`: kotlin.Boolean, 
+    var `isOwn`: kotlin.Boolean
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeIdentityProfileView: FfiConverterRustBuffer<IdentityProfileView> {
+    override fun read(buf: ByteBuffer): IdentityProfileView {
+        return IdentityProfileView(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeProfileFieldItem.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeProfileFieldItem.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: IdentityProfileView) = (
+            FfiConverterString.allocationSize(value.`address`) +
+            FfiConverterString.allocationSize(value.`publicDisplayName`) +
+            FfiConverterString.allocationSize(value.`publicBio`) +
+            FfiConverterSequenceTypeProfileFieldItem.allocationSize(value.`publicFields`) +
+            FfiConverterString.allocationSize(value.`overlayDisplayName`) +
+            FfiConverterString.allocationSize(value.`overlayBio`) +
+            FfiConverterSequenceTypeProfileFieldItem.allocationSize(value.`overlayFields`) +
+            FfiConverterString.allocationSize(value.`effectiveDisplayName`) +
+            FfiConverterBoolean.allocationSize(value.`hasOverlay`) +
+            FfiConverterBoolean.allocationSize(value.`isContact`) +
+            FfiConverterBoolean.allocationSize(value.`isOwn`)
+    )
+
+    override fun write(value: IdentityProfileView, buf: ByteBuffer) {
+            FfiConverterString.write(value.`address`, buf)
+            FfiConverterString.write(value.`publicDisplayName`, buf)
+            FfiConverterString.write(value.`publicBio`, buf)
+            FfiConverterSequenceTypeProfileFieldItem.write(value.`publicFields`, buf)
+            FfiConverterString.write(value.`overlayDisplayName`, buf)
+            FfiConverterString.write(value.`overlayBio`, buf)
+            FfiConverterSequenceTypeProfileFieldItem.write(value.`overlayFields`, buf)
+            FfiConverterString.write(value.`effectiveDisplayName`, buf)
+            FfiConverterBoolean.write(value.`hasOverlay`, buf)
+            FfiConverterBoolean.write(value.`isContact`, buf)
+            FfiConverterBoolean.write(value.`isOwn`, buf)
+    }
+}
+
+
+
 data class IdentityResolutionView (
     var `signerAddress`: kotlin.String, 
     var `signerName`: kotlin.String, 
@@ -5754,6 +5914,126 @@ public object FfiConverterTypeIdentityResolutionView: FfiConverterRustBuffer<Ide
             FfiConverterString.write(value.`selectionReason`, buf)
             FfiConverterSequenceTypeIdentityGroupMember.write(value.`members`, buf)
             FfiConverterSequenceTypeIdentityLinkEvidence.write(value.`proofs`, buf)
+    }
+}
+
+
+
+data class IntroConflictCheck (
+    var `partyAAddress`: kotlin.String, 
+    var `partyBAddress`: kotlin.String, 
+    var `conflicts`: List<IntroFieldConflict>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeIntroConflictCheck: FfiConverterRustBuffer<IntroConflictCheck> {
+    override fun read(buf: ByteBuffer): IntroConflictCheck {
+        return IntroConflictCheck(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeIntroFieldConflict.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: IntroConflictCheck) = (
+            FfiConverterString.allocationSize(value.`partyAAddress`) +
+            FfiConverterString.allocationSize(value.`partyBAddress`) +
+            FfiConverterSequenceTypeIntroFieldConflict.allocationSize(value.`conflicts`)
+    )
+
+    override fun write(value: IntroConflictCheck, buf: ByteBuffer) {
+            FfiConverterString.write(value.`partyAAddress`, buf)
+            FfiConverterString.write(value.`partyBAddress`, buf)
+            FfiConverterSequenceTypeIntroFieldConflict.write(value.`conflicts`, buf)
+    }
+}
+
+
+
+data class IntroFieldChoice (
+    var `partyAddress`: kotlin.String, 
+    var `fieldKey`: kotlin.String, 
+    var `useOverlay`: kotlin.Boolean
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeIntroFieldChoice: FfiConverterRustBuffer<IntroFieldChoice> {
+    override fun read(buf: ByteBuffer): IntroFieldChoice {
+        return IntroFieldChoice(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: IntroFieldChoice) = (
+            FfiConverterString.allocationSize(value.`partyAddress`) +
+            FfiConverterString.allocationSize(value.`fieldKey`) +
+            FfiConverterBoolean.allocationSize(value.`useOverlay`)
+    )
+
+    override fun write(value: IntroFieldChoice, buf: ByteBuffer) {
+            FfiConverterString.write(value.`partyAddress`, buf)
+            FfiConverterString.write(value.`fieldKey`, buf)
+            FfiConverterBoolean.write(value.`useOverlay`, buf)
+    }
+}
+
+
+
+data class IntroFieldConflict (
+    var `partyAddress`: kotlin.String, 
+    var `partyLabel`: kotlin.String, 
+    var `fieldKey`: kotlin.String, 
+    var `fieldLabel`: kotlin.String, 
+    var `publicValue`: kotlin.String, 
+    var `overlayValue`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeIntroFieldConflict: FfiConverterRustBuffer<IntroFieldConflict> {
+    override fun read(buf: ByteBuffer): IntroFieldConflict {
+        return IntroFieldConflict(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: IntroFieldConflict) = (
+            FfiConverterString.allocationSize(value.`partyAddress`) +
+            FfiConverterString.allocationSize(value.`partyLabel`) +
+            FfiConverterString.allocationSize(value.`fieldKey`) +
+            FfiConverterString.allocationSize(value.`fieldLabel`) +
+            FfiConverterString.allocationSize(value.`publicValue`) +
+            FfiConverterString.allocationSize(value.`overlayValue`)
+    )
+
+    override fun write(value: IntroFieldConflict, buf: ByteBuffer) {
+            FfiConverterString.write(value.`partyAddress`, buf)
+            FfiConverterString.write(value.`partyLabel`, buf)
+            FfiConverterString.write(value.`fieldKey`, buf)
+            FfiConverterString.write(value.`fieldLabel`, buf)
+            FfiConverterString.write(value.`publicValue`, buf)
+            FfiConverterString.write(value.`overlayValue`, buf)
     }
 }
 
@@ -5830,6 +6110,42 @@ public object FfiConverterTypeLinkedIdentityView: FfiConverterRustBuffer<LinkedI
             FfiConverterString.write(value.`sourceAddress`, buf)
             FfiConverterString.write(value.`targetAddress`, buf)
             FfiConverterLong.write(value.`verifiedAtMs`, buf)
+    }
+}
+
+
+
+data class LocalProfileOverlayPatch (
+    var `displayName`: kotlin.String, 
+    var `bio`: kotlin.String, 
+    var `fields`: List<ProfileFieldItem>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeLocalProfileOverlayPatch: FfiConverterRustBuffer<LocalProfileOverlayPatch> {
+    override fun read(buf: ByteBuffer): LocalProfileOverlayPatch {
+        return LocalProfileOverlayPatch(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeProfileFieldItem.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: LocalProfileOverlayPatch) = (
+            FfiConverterString.allocationSize(value.`displayName`) +
+            FfiConverterString.allocationSize(value.`bio`) +
+            FfiConverterSequenceTypeProfileFieldItem.allocationSize(value.`fields`)
+    )
+
+    override fun write(value: LocalProfileOverlayPatch, buf: ByteBuffer) {
+            FfiConverterString.write(value.`displayName`, buf)
+            FfiConverterString.write(value.`bio`, buf)
+            FfiConverterSequenceTypeProfileFieldItem.write(value.`fields`, buf)
     }
 }
 
@@ -11162,6 +11478,62 @@ public object FfiConverterSequenceTypeIdentityLinkEvidence: FfiConverterRustBuff
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeIdentityLinkEvidence.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeIntroFieldChoice: FfiConverterRustBuffer<List<IntroFieldChoice>> {
+    override fun read(buf: ByteBuffer): List<IntroFieldChoice> {
+        val len = buf.getInt()
+        return List<IntroFieldChoice>(len) {
+            FfiConverterTypeIntroFieldChoice.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<IntroFieldChoice>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeIntroFieldChoice.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<IntroFieldChoice>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeIntroFieldChoice.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeIntroFieldConflict: FfiConverterRustBuffer<List<IntroFieldConflict>> {
+    override fun read(buf: ByteBuffer): List<IntroFieldConflict> {
+        val len = buf.getInt()
+        return List<IntroFieldConflict>(len) {
+            FfiConverterTypeIntroFieldConflict.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<IntroFieldConflict>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeIntroFieldConflict.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<IntroFieldConflict>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeIntroFieldConflict.write(it, buf)
         }
     }
 }

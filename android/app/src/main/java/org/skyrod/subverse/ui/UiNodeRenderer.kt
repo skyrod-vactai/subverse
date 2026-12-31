@@ -100,7 +100,8 @@ data class UiRenderCallbacks(
     val onFocusScope: ((targetId: String) -> Unit)? = null,
     val hideRootCollectionBar: Boolean = false,
     val onPresentNativePim: ((itemHandle: String) -> Unit)? = null,
-    val onInspectIdentity: ((signerId: String) -> Unit)? = null
+    val onInspectIdentity: ((signerId: String) -> Unit)? = null,
+    val onOpenIdentityProfile: ((address: String) -> Unit)? = null
 )
 
 @Composable
@@ -579,7 +580,7 @@ fun UiNodeView(
                         }
                         val hasAuthorBadge = !k.isOwn && k.authorId.isNotBlank() && k.authorId != "anon"
                         val sigId = k.signerId?.takeIf { it.isNotBlank() }
-                        val viaLabel = k.signerLabel?.takeIf { it.isNotBlank() } ?: sigId?.take(10)
+                        val viaLabel = k.signerLabel?.takeIf { it.isNotBlank() } ?: if (sigId != null) "alias" else null
                         if (hasAuthorBadge || (!k.isOwn && (k.authorName.isNotBlank() || sigId != null))) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -592,7 +593,20 @@ fun UiNodeView(
                                         size = 18.dp
                                     )
                                 }
-                                if (k.authorName.isNotBlank()) {
+                                if (hasAuthorBadge) {
+                                    DisableSelection {
+                                        Text(
+                                            text = k.authorName.ifBlank { "No public name" },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .clickable { callbacks.onOpenIdentityProfile?.invoke(k.authorId) }
+                                                .padding(horizontal = 3.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                } else if (k.authorName.isNotBlank()) {
                                     Text(
                                         text = k.authorName,
                                         style = MaterialTheme.typography.labelSmall,

@@ -9,6 +9,11 @@
 ;; `check-answer` streak. Readers subscribe using `[publisher-root "<root>"]` +
 ;; `[stream-key "kcats:tutorial:v1"]` via `derive_public_keyed_stream_cap`.
 
+;; Publish the tutorial source's public profile name so subscribers never see an unnamed root ID.
+[[name "kcats Tutorial"]
+ [bio "Official interactive kcats curriculum publisher."]]
+node [personas profile] 🔍 🔀 ask 📤 •🗑️ 🗑️
+
 [[key "kcats:tutorial:v1"]
  [title "kcats Interactive Tutorial Curriculum"]
  [share ✅]

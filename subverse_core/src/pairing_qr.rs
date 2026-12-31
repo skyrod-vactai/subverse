@@ -593,7 +593,8 @@ pub(crate) fn lookup_contact_provenance_in_store(
     let contact_info = contacts.get(resolved_addr);
     let display_name = contact_info
         .map(|c| c.device_name.clone())
-        .unwrap_or_else(|| resolved_addr.to_string());
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| crate::UNKNOWN_PUBLIC_NAME.to_string());
     let local_name = status.local_name.unwrap_or_else(|| display_name.clone());
     let weave_id = peer_weave_id_for_persona(keys.persona_index, &keys.root_address, resolved_addr);
     let introduced_by_name = introduced_by_address.as_ref().map(|addr| {
@@ -603,7 +604,8 @@ pub(crate) fn lookup_contact_provenance_in_store(
             contacts
                 .get(addr)
                 .map(|c| c.device_name.clone())
-                .unwrap_or_else(|| format!("Peer {}", &addr[..8.min(addr.len())]))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| crate::UNKNOWN_PUBLIC_NAME.to_string())
         }
     });
 
@@ -794,12 +796,8 @@ pub(crate) fn commit_trusted_introduction_locked(
             .and_then(|m| m.get(introducer_address))
             .or_else(|| guard.contacts.get(introducer_address))
             .map(|c| c.device_name.clone())
-            .unwrap_or_else(|| {
-                format!(
-                    "Peer {}",
-                    &introducer_address[..8.min(introducer_address.len())]
-                )
-            });
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| crate::UNKNOWN_PUBLIC_NAME.to_string());
         format!("Introduced by {by_name}")
     };
 
@@ -941,10 +939,7 @@ pub(crate) fn queue_auto_intros_locked(
             );
         }
         let eff_name = if view.subject_display_name.trim().is_empty() {
-            format!(
-                "Peer {}",
-                &view.subject_address[..8.min(view.subject_address.len())]
-            )
+            crate::UNKNOWN_PUBLIC_NAME.to_string()
         } else {
             view.subject_display_name.clone()
         };

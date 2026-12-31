@@ -369,6 +369,12 @@ impl SubverseDesktop {
                 .align_y(Alignment::Center),
             );
             header_actions = header_actions.push(
+                button(text("👤 Profile").size(11))
+                    .padding([4, 9])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(Message::OpenIdentityProfile(prov.address.clone())),
+            );
+            header_actions = header_actions.push(
                 button(text("🔗 Introduce…").size(11))
                     .padding([4, 9])
                     .style(subtle_button(dark, false, 6.0))

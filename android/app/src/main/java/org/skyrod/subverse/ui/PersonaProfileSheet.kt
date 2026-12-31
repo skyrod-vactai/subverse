@@ -1,13 +1,14 @@
 package org.skyrod.subverse.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -16,6 +17,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -34,6 +36,8 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.skyrod.subverse.ffi.IdentityProfileView
+import org.skyrod.subverse.ffi.LocalProfileOverlayPatch
 import org.skyrod.subverse.ffi.ParsedProfileDraft
 import org.skyrod.subverse.ffi.PersonaProfilePatch
 import org.skyrod.subverse.ffi.ProfileFieldItem
@@ -116,26 +120,13 @@ fun PersonaProfileSheet(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedTextField(
-                    value = avatarGlyph,
-                    onValueChange = { if (it.length <= 4) avatarGlyph = it },
-                    label = { Text("Icon") },
-                    singleLine = true,
-                    modifier = Modifier.width(72.dp)
-                )
-                OutlinedTextField(
-                    value = displayName,
-                    onValueChange = { displayName = it },
-                    label = { Text("Display Name") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-            }
+            OutlinedTextField(
+                value = displayName,
+                onValueChange = { displayName = it },
+                label = { Text("Display Name") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
 
             OutlinedTextField(
                 value = bio,
@@ -281,6 +272,257 @@ fun PersonaProfileSheet(
                             "Save Profile"
                         }
                     )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun IdentityProfileOverlaySheet(
+    node: SubverseNode,
+    profile: IdentityProfileView,
+    onDismiss: () -> Unit,
+    onSaved: (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    var overlayName by remember(profile.address, profile.overlayDisplayName) {
+        mutableStateOf(profile.overlayDisplayName)
+    }
+    var overlayBio by remember(profile.address, profile.overlayBio) {
+        mutableStateOf(profile.overlayBio)
+    }
+    val overlayFields = remember(profile.address, profile.overlayFields) {
+        mutableStateListOf<ProfileFieldItem>().apply {
+            if (profile.overlayFields.isNotEmpty()) {
+                addAll(profile.overlayFields)
+            } else {
+                addAll(
+                    listOf(
+                        ProfileFieldItem(ProfileFieldKind.PHONE, "Phone", "", false),
+                        ProfileFieldItem(ProfileFieldKind.EMAIL, "Email", "", false),
+                        ProfileFieldItem(ProfileFieldKind.ORGANIZATION, "Organization", "", false),
+                        ProfileFieldItem(ProfileFieldKind.ADDRESS, "Address", "", false)
+                    )
+                )
+            }
+        }
+    }
+    var saving by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    ModalBottomSheet(
+        onDismissRequest = { if (!saving) onDismiss() },
+        sheetState = sheetState
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                VisualHashBadge(
+                    rootId = profile.address,
+                    label = "${profile.effectiveDisplayName} Root ID",
+                    size = 38.dp
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = profile.effectiveDisplayName.ifBlank { "No public name" },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (profile.hasOverlay) {
+                            "Local overlay active · Tap avatar to copy ID"
+                        } else {
+                            "Public assertions · Tap avatar to copy ID"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "THEIR PUBLIC ASSERTIONS (READ-ONLY)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "Name: ${profile.publicDisplayName.ifBlank { "No public name" }}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (profile.publicBio.isNotBlank()) {
+                        Text(
+                            text = "Bio: ${profile.publicBio}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    profile.publicFields.filter { it.value.isNotBlank() }.forEach { pf ->
+                        Text(
+                            text = "${pf.label}: ${pf.value}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider()
+
+            Text(
+                text = "My Local Overlay (Private · Overrides Public Locally)",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            OutlinedTextField(
+                value = overlayName,
+                onValueChange = { overlayName = it },
+                label = { Text("Local Display Name Override") },
+                placeholder = { Text("Leave blank to use public name") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            OutlinedTextField(
+                value = overlayBio,
+                onValueChange = { overlayBio = it },
+                label = { Text("Local Note / Bio Override") },
+                minLines = 2,
+                maxLines = 4,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            overlayFields.forEachIndexed { idx, field ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = field.value,
+                        onValueChange = { newVal ->
+                            overlayFields[idx] = field.copy(value = newVal)
+                        },
+                        label = { Text("${field.label} Override") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        enabled = !saving,
+                        onClick = { overlayFields.removeAt(idx) }
+                    ) {
+                        Text("✕")
+                    }
+                }
+            }
+
+            OutlinedButton(
+                onClick = {
+                    overlayFields.add(
+                        ProfileFieldItem(
+                            kind = ProfileFieldKind.EMAIL,
+                            label = "Email ${overlayFields.count { it.kind == ProfileFieldKind.EMAIL } + 1}",
+                            value = "",
+                            publishPublic = false
+                        )
+                    )
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("+ Add Contact Field")
+            }
+
+            if (!errorMsg.isNullOrBlank()) {
+                Text(
+                    text = errorMsg!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (profile.hasOverlay) {
+                    TextButton(
+                        enabled = !saving,
+                        onClick = {
+                            saving = true
+                            errorMsg = null
+                            scope.launch(Dispatchers.IO) {
+                                val res = node.setLocalProfileOverlay(
+                                    profile.address,
+                                    LocalProfileOverlayPatch("", "", emptyList())
+                                )
+                                withContext(Dispatchers.Main) {
+                                    saving = false
+                                    if (res.ok) {
+                                        onSaved("Cleared local profile overlay")
+                                    } else {
+                                        errorMsg = res.errorMessage ?: "Failed to clear overlay"
+                                    }
+                                }
+                            }
+                        }
+                    ) {
+                        Text("Clear")
+                    }
+                }
+                TextButton(
+                    enabled = !saving,
+                    onClick = onDismiss
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    enabled = !saving,
+                    onClick = {
+                        saving = true
+                        errorMsg = null
+                        val patch = LocalProfileOverlayPatch(
+                            displayName = overlayName.trim(),
+                            bio = overlayBio.trim(),
+                            fields = overlayFields.toList()
+                        )
+                        scope.launch(Dispatchers.IO) {
+                            val res = node.setLocalProfileOverlay(profile.address, patch)
+                            withContext(Dispatchers.Main) {
+                                saving = false
+                                if (res.ok) {
+                                    onSaved("Saved local profile overlay")
+                                } else {
+                                    errorMsg = res.errorMessage ?: "Failed to save overlay"
+                                }
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (saving) "Saving…" else "Save Overlay")
                 }
             }
         }

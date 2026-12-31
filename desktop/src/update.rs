@@ -1807,6 +1807,9 @@ impl SubverseDesktop {
                 UiAction::IdBadge(action) => {
                     return self.handle_id_badge_action(action);
                 }
+                UiAction::OpenIdentityProfile(addr) => {
+                    self.open_identity_profile_modal(addr);
+                }
                 UiAction::InspectIdentityResolution { signer_id } => {
                     self.identity_resolution_modal = Some(
                         self.node
@@ -1822,7 +1825,9 @@ impl SubverseDesktop {
             },
 
             Message::CloseLightbox => {
-                if self.identity_resolution_modal.is_some() {
+                if self.identity_overlay_modal.is_some() {
+                    self.identity_overlay_modal = None;
+                } else if self.identity_resolution_modal.is_some() {
                     self.identity_resolution_modal = None;
                 } else if self.peek_id.is_some() {
                     self.peek_id = None;
@@ -2212,9 +2217,7 @@ impl SubverseDesktop {
                 self.onboarding.broker_intro = BrokerIntroModalState {
                     open: true,
                     party_a_address: preselect,
-                    party_b_address: None,
-                    note: String::new(),
-                    error: None,
+                    ..Default::default()
                 };
             }
 
@@ -2745,8 +2748,7 @@ impl SubverseDesktop {
                     self.onboarding.online_accept = None;
                 }
                 OnboardingAction::CloseBrokerIntroModal => {
-                    self.onboarding.broker_intro.open = false;
-                    self.onboarding.broker_intro.error = None;
+                    self.onboarding.broker_intro = BrokerIntroModalState::default();
                 }
                 OnboardingAction::BrokerSelectPartyA(addr) => {
                     if self.onboarding.broker_intro.party_b_address.as_deref() == Some(addr.as_str())
@@ -2754,6 +2756,9 @@ impl SubverseDesktop {
                         self.onboarding.broker_intro.party_b_address = None;
                     }
                     self.onboarding.broker_intro.party_a_address = Some(addr);
+                    self.onboarding.broker_intro.awaiting_conflict_choice = false;
+                    self.onboarding.broker_intro.conflicts.clear();
+                    self.onboarding.broker_intro.conflict_choices.clear();
                     self.onboarding.broker_intro.error = None;
                 }
                 OnboardingAction::BrokerSelectPartyB(addr) => {
@@ -2762,12 +2767,69 @@ impl SubverseDesktop {
                         self.onboarding.broker_intro.party_a_address = None;
                     }
                     self.onboarding.broker_intro.party_b_address = Some(addr);
+                    self.onboarding.broker_intro.awaiting_conflict_choice = false;
+                    self.onboarding.broker_intro.conflicts.clear();
+                    self.onboarding.broker_intro.conflict_choices.clear();
                     self.onboarding.broker_intro.error = None;
                 }
                 OnboardingAction::BrokerNoteChanged(v) => {
                     self.onboarding.broker_intro.note = v;
                 }
+                OnboardingAction::BrokerSetConflictChoice(party_addr, field_key, use_overlay) => {
+                    self.onboarding
+                        .broker_intro
+                        .conflict_choices
+                        .insert((party_addr, field_key), use_overlay);
+                }
+                OnboardingAction::BrokerCancelConflictStep => {
+                    self.onboarding.broker_intro.awaiting_conflict_choice = false;
+                    self.onboarding.broker_intro.conflicts.clear();
+                    self.onboarding.broker_intro.conflict_choices.clear();
+                    self.onboarding.broker_intro.error = None;
+                }
                 OnboardingAction::SubmitBrokerIntro => {
+                    if let (Some(a), Some(b)) = (
+                        self.onboarding.broker_intro.party_a_address.clone(),
+                        self.onboarding.broker_intro.party_b_address.clone(),
+                    ) {
+                        let check = self.node.check_intro_conflicts(a.clone(), b.clone());
+                        if !check.conflicts.is_empty() {
+                            self.onboarding.broker_intro.conflict_choices.clear();
+                            for c in &check.conflicts {
+                                self.onboarding.broker_intro.conflict_choices.insert(
+                                    (c.party_address.clone(), c.field_key.clone()),
+                                    false,
+                                );
+                            }
+                            self.onboarding.broker_intro.conflicts = check.conflicts;
+                            self.onboarding.broker_intro.awaiting_conflict_choice = true;
+                            self.onboarding.broker_intro.error = None;
+                        } else {
+                            let note = {
+                                let t = self.onboarding.broker_intro.note.trim().to_string();
+                                (!t.is_empty()).then_some(t)
+                            };
+                            let out = self.node.introduce_contacts_with_choices(
+                                a,
+                                b,
+                                note,
+                                Vec::new(),
+                            );
+                            if out.ok {
+                                self.onboarding.broker_intro = BrokerIntroModalState::default();
+                                self.status_note =
+                                    Some("🔗 Sent introductions to both contacts".to_string());
+                                self.refresh_weaves();
+                            } else {
+                                self.onboarding.broker_intro.error = out.error_message;
+                            }
+                        }
+                    } else {
+                        self.onboarding.broker_intro.error =
+                            Some("Select two distinct trusted contacts first.".to_string());
+                    }
+                }
+                OnboardingAction::BrokerConfirmWithChoices => {
                     if let (Some(a), Some(b)) = (
                         self.onboarding.broker_intro.party_a_address.clone(),
                         self.onboarding.broker_intro.party_b_address.clone(),
@@ -2776,7 +2838,22 @@ impl SubverseDesktop {
                             let t = self.onboarding.broker_intro.note.trim().to_string();
                             (!t.is_empty()).then_some(t)
                         };
-                        let out = self.node.introduce_contacts(a, b, note);
+                        let choices: Vec<subverse_core::IntroFieldChoice> = self
+                            .onboarding
+                            .broker_intro
+                            .conflict_choices
+                            .iter()
+                            .map(|((party_address, field_key), &use_overlay)| {
+                                subverse_core::IntroFieldChoice {
+                                    party_address: party_address.clone(),
+                                    field_key: field_key.clone(),
+                                    use_overlay,
+                                }
+                            })
+                            .collect();
+                        let out = self
+                            .node
+                            .introduce_contacts_with_choices(a, b, note, choices);
                         if out.ok {
                             self.onboarding.broker_intro = BrokerIntroModalState::default();
                             self.status_note =
@@ -2785,9 +2862,6 @@ impl SubverseDesktop {
                         } else {
                             self.onboarding.broker_intro.error = out.error_message;
                         }
-                    } else {
-                        self.onboarding.broker_intro.error =
-                            Some("Select two distinct trusted contacts first.".to_string());
                     }
                 }
                 OnboardingAction::CopyPairQrPayload(payload) => {
@@ -2884,6 +2958,108 @@ impl SubverseDesktop {
 
             Message::CloseIdentityResolution => {
                 self.identity_resolution_modal = None;
+            }
+
+            Message::OpenIdentityProfile(addr) => {
+                self.open_identity_profile_modal(addr);
+            }
+
+            Message::CloseIdentityProfile => {
+                self.identity_overlay_modal = None;
+            }
+
+            Message::IdentityOverlayNameChanged(val) => {
+                if let Some(ref mut st) = self.identity_overlay_modal {
+                    st.display_name = val;
+                    st.error = None;
+                }
+            }
+
+            Message::IdentityOverlayBioChanged(val) => {
+                if let Some(ref mut st) = self.identity_overlay_modal {
+                    st.bio = val;
+                    st.error = None;
+                }
+            }
+
+            Message::IdentityOverlayFieldChanged(idx, val) => {
+                if let Some(ref mut st) = self.identity_overlay_modal {
+                    if let Some(f) = st.fields.get_mut(idx) {
+                        f.value = val;
+                    }
+                    st.error = None;
+                }
+            }
+
+            Message::IdentityOverlayAddField(kind) => {
+                if let Some(ref mut st) = self.identity_overlay_modal {
+                    let count = st.fields.iter().filter(|f| f.kind == kind).count();
+                    let base = match kind {
+                        ProfileFieldKind::Phone => "Phone",
+                        ProfileFieldKind::Email => "Email",
+                        ProfileFieldKind::Organization => "Organization",
+                        ProfileFieldKind::Address => "Address",
+                    };
+                    let label = if count == 0 {
+                        base.to_string()
+                    } else {
+                        format!("{base} {}", count + 1)
+                    };
+                    st.fields.push(ProfileFieldItem {
+                        kind,
+                        label,
+                        value: String::new(),
+                        publish_public: false,
+                    });
+                }
+            }
+
+            Message::IdentityOverlayRemoveField(idx) => {
+                if let Some(ref mut st) = self.identity_overlay_modal {
+                    if idx < st.fields.len() {
+                        st.fields.remove(idx);
+                    }
+                }
+            }
+
+            Message::SaveIdentityOverlay => {
+                if let Some(st) = self.identity_overlay_modal.clone() {
+                    let out = self.node.set_local_profile_overlay(
+                        st.profile.address.clone(),
+                        subverse_core::LocalProfileOverlayPatch {
+                            display_name: st.display_name,
+                            bio: st.bio,
+                            fields: st.fields,
+                        },
+                    );
+                    if out.ok {
+                        self.identity_overlay_modal = None;
+                        self.status_note = Some("Saved local profile overlay".to_string());
+                        self.refresh_weaves();
+                    } else if let Some(ref mut cur) = self.identity_overlay_modal {
+                        cur.error = out.error_message;
+                    }
+                }
+            }
+
+            Message::ClearIdentityOverlay => {
+                if let Some(st) = self.identity_overlay_modal.clone() {
+                    let out = self.node.set_local_profile_overlay(
+                        st.profile.address.clone(),
+                        subverse_core::LocalProfileOverlayPatch {
+                            display_name: String::new(),
+                            bio: String::new(),
+                            fields: Vec::new(),
+                        },
+                    );
+                    if out.ok {
+                        self.identity_overlay_modal = None;
+                        self.status_note = Some("Cleared local profile overlay".to_string());
+                        self.refresh_weaves();
+                    } else if let Some(ref mut cur) = self.identity_overlay_modal {
+                        cur.error = out.error_message;
+                    }
+                }
             }
 
             Message::ClearCopyToast(seq) => {
@@ -3051,6 +3227,10 @@ impl SubverseDesktop {
                     .size(11)
                     .color(p.text_muted),
                 horizontal_space(),
+                button(text("👤 Profile / Overlay").size(12))
+                    .padding([6, 10])
+                    .style(subtle_button(dark, false, 7.0))
+                    .on_press(Message::OpenIdentityProfile(peek.raw_id.clone())),
                 button(text("🔗 Identity Resolution").size(12))
                     .padding([6, 10])
                     .style(subtle_button(dark, false, 7.0))
@@ -3255,6 +3435,232 @@ impl SubverseDesktop {
         container(col)
             .padding(18)
             .max_width(560.0)
+            .width(Length::Fill)
+            .style(card_box(dark, true, 12.0))
+            .into()
+    }
+
+    pub(crate) fn open_identity_profile_modal(&mut self, addr: String) {
+        self.peek_id = None;
+        let prof = self.node.identity_profile(addr);
+        let fields = if prof.overlay_fields.is_empty() {
+            vec![
+                ProfileFieldItem {
+                    kind: ProfileFieldKind::Phone,
+                    label: "Phone".to_string(),
+                    value: String::new(),
+                    publish_public: false,
+                },
+                ProfileFieldItem {
+                    kind: ProfileFieldKind::Email,
+                    label: "Email".to_string(),
+                    value: String::new(),
+                    publish_public: false,
+                },
+                ProfileFieldItem {
+                    kind: ProfileFieldKind::Organization,
+                    label: "Organization".to_string(),
+                    value: String::new(),
+                    publish_public: false,
+                },
+                ProfileFieldItem {
+                    kind: ProfileFieldKind::Address,
+                    label: "Address".to_string(),
+                    value: String::new(),
+                    publish_public: false,
+                },
+            ]
+        } else {
+            prof.overlay_fields.clone()
+        };
+        self.identity_overlay_modal = Some(IdentityOverlayModalState {
+            display_name: prof.overlay_display_name.clone(),
+            bio: prof.overlay_bio.clone(),
+            fields,
+            profile: prof,
+            error: None,
+        });
+    }
+
+    pub(crate) fn view_identity_overlay_modal<'a>(
+        &'a self,
+        st: &'a IdentityOverlayModalState,
+    ) -> Element<'a, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+        let prof = &st.profile;
+
+        let mut col = column![
+            row![
+                visual_hash::visual_hash_badge(
+                    &prof.address,
+                    &format!("{} Root ID", prof.effective_display_name),
+                    34.0,
+                    dark,
+                    Message::IdBadge,
+                ),
+                column![
+                    selectable_text(prof.effective_display_name.as_str())
+                        .size(16)
+                        .color(p.text_primary),
+                    text(if prof.has_overlay {
+                        "Local overlay active · Click badge to copy Root ID"
+                    } else {
+                        "Showing public assertions · Click badge to copy Root ID"
+                    })
+                    .size(11)
+                    .color(p.text_muted),
+                ]
+                .spacing(1),
+                horizontal_space(),
+                button(text("✕ Close").size(12))
+                    .padding([4, 9])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(Message::CloseIdentityProfile),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            horizontal_rule(1),
+        ]
+        .spacing(10);
+
+        // Public assertions (read-only)
+        let pub_name = if prof.public_display_name.trim().is_empty() {
+            "No public name".to_string()
+        } else {
+            prof.public_display_name.clone()
+        };
+        let mut pub_col = column![
+            text("THEIR PUBLIC ASSERTIONS (READ-ONLY)")
+                .size(10)
+                .color(p.text_muted),
+            selectable_text(format!("Name: {pub_name}"))
+                .size(12)
+                .color(p.text_primary),
+        ]
+        .spacing(4);
+        if !prof.public_bio.trim().is_empty() {
+            pub_col = pub_col.push(
+                selectable_text(format!("Bio: {}", prof.public_bio))
+                    .size(12)
+                    .color(p.text_muted),
+            );
+        }
+        for pf in &prof.public_fields {
+            if !pf.value.trim().is_empty() {
+                pub_col = pub_col.push(
+                    selectable_text(format!("{}: {}", pf.label, pf.value))
+                        .size(12)
+                        .color(p.text_primary),
+                );
+            }
+        }
+        col = col.push(
+            container(pub_col)
+                .padding(10)
+                .width(Length::Fill)
+                .style(chip_box(dark, 8.0)),
+        );
+
+        // Editable local overlay
+        let mut ov_col = column![
+            text("MY LOCAL OVERLAY (PRIVATE · OVERRIDES PUBLIC LOCALLY)")
+                .size(10)
+                .color(p.text_muted),
+            text_input(
+                "Local display name override (leave blank to use public)",
+                &st.display_name,
+            )
+            .size(13)
+            .on_input(Message::IdentityOverlayNameChanged),
+            text_input("Local note / bio override (optional)", &st.bio)
+                .size(13)
+                .on_input(Message::IdentityOverlayBioChanged),
+        ]
+        .spacing(7);
+
+        for (idx, f) in st.fields.iter().enumerate() {
+            ov_col = ov_col.push(
+                row![
+                    container(
+                        text(f.label.as_str())
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                            .color(p.text_muted),
+                    )
+                    .width(Length::Fixed(92.0)),
+                    text_input(&format!("{} override (optional)", f.label), &f.value)
+                        .size(12)
+                        .on_input(move |v| Message::IdentityOverlayFieldChanged(idx, v))
+                        .width(Length::Fill),
+                    button(text("✕").size(11))
+                        .padding([3, 7])
+                        .style(subtle_button(dark, false, 5.0))
+                        .on_press(Message::IdentityOverlayRemoveField(idx)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        ov_col = ov_col.push(
+            row![
+                button(text("+ Phone").size(11))
+                    .padding([3, 8])
+                    .style(subtle_button(dark, false, 5.0))
+                    .on_press(Message::IdentityOverlayAddField(ProfileFieldKind::Phone)),
+                button(text("+ Email").size(11))
+                    .padding([3, 8])
+                    .style(subtle_button(dark, false, 5.0))
+                    .on_press(Message::IdentityOverlayAddField(ProfileFieldKind::Email)),
+                button(text("+ Org").size(11))
+                    .padding([3, 8])
+                    .style(subtle_button(dark, false, 5.0))
+                    .on_press(Message::IdentityOverlayAddField(
+                        ProfileFieldKind::Organization
+                    )),
+                button(text("+ Address").size(11))
+                    .padding([3, 8])
+                    .style(subtle_button(dark, false, 5.0))
+                    .on_press(Message::IdentityOverlayAddField(ProfileFieldKind::Address)),
+            ]
+            .spacing(6),
+        );
+
+        col = col.push(scrollable(ov_col).height(Length::Shrink).width(Length::Fill));
+
+        if let Some(ref err) = st.error {
+            col = col.push(selectable_text(err.as_str()).size(12).color(p.danger));
+        }
+
+        let mut footer = row![].spacing(8).align_y(Alignment::Center);
+        if prof.has_overlay {
+            footer = footer.push(
+                button(text("Clear Overlay").size(12))
+                    .padding([6, 12])
+                    .style(subtle_button(dark, false, 7.0))
+                    .on_press(Message::ClearIdentityOverlay),
+            );
+        }
+        footer = footer
+            .push(horizontal_space())
+            .push(
+                button(text("Cancel").size(12))
+                    .padding([6, 12])
+                    .style(subtle_button(dark, false, 7.0))
+                    .on_press(Message::CloseIdentityProfile),
+            )
+            .push(
+                button(text("Save Overlay").size(12))
+                    .padding([6, 14])
+                    .style(primary_button(dark, 7.0))
+                    .on_press(Message::SaveIdentityOverlay),
+            );
+        col = col.push(footer);
+
+        container(col)
+            .padding(18)
+            .max_width(540.0)
             .width(Length::Fill)
             .style(card_box(dark, true, 12.0))
             .into()

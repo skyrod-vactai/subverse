@@ -753,7 +753,11 @@ impl IdentityResolver {
         if let Some(fb) = wire_fallback.map(str::trim).filter(|s| !s.is_empty()) {
             return fb.to_string();
         }
-        mapper::truncate_str(addr, 12)
+        if addr.trim().is_empty() {
+            String::new()
+        } else {
+            crate::UNKNOWN_PUBLIC_NAME.to_string()
+        }
     }
 
     fn signer_badge_label(
@@ -790,7 +794,7 @@ impl IdentityResolver {
         {
             return fb.to_string();
         }
-        mapper::truncate_str(signer_id, 10)
+        "alias".to_string()
     }
 
     pub(crate) fn resolve_fast(

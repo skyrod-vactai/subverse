@@ -410,14 +410,8 @@ public struct PersonaProfileEditorSheet: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
 
-                    HStack(spacing: 12) {
-                        TextField("Icon", text: $avatarGlyph)
-                            .frame(width: 48)
-                            .multilineTextAlignment(.center)
-                            .textFieldStyle(.roundedBorder)
-                        TextField("Display Name", text: $displayName)
-                            .textFieldStyle(.roundedBorder)
-                    }
+                    TextField("Display Name", text: $displayName)
+                        .textFieldStyle(.roundedBorder)
 
                     TextField("Bio (Public)", text: $bio, axis: .vertical)
                         .lineLimit(2...4)

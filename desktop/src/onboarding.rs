@@ -9,11 +9,12 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Color, ContentFit, Element, Font, Length};
 use qrcode::{EcLevel, QrCode};
+use std::collections::HashMap;
 use std::time::Instant;
 use subverse_core::{
-    AvatarUpload, ContactProvenance, IntroIdentityChoice, IntroPolicy, OnboardingStage,
-    OnboardingStatus, PairDeviceStage, ParsedProfileDraft, PersonaInfo, ProfileFieldItem,
-    ProfileFieldKind, QrIntroStage,
+    AvatarUpload, ContactProvenance, IntroFieldConflict, IntroIdentityChoice, IntroPolicy,
+    OnboardingStage, OnboardingStatus, PairDeviceStage, ParsedProfileDraft, PersonaInfo,
+    ProfileFieldItem, ProfileFieldKind, QrIntroStage,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +48,9 @@ pub struct BrokerIntroModalState {
     pub party_b_address: Option<String>,
     pub note: String,
     pub error: Option<String>,
+    pub conflicts: Vec<IntroFieldConflict>,
+    pub conflict_choices: HashMap<(String, String), bool>,
+    pub awaiting_conflict_choice: bool,
 }
 
 pub struct OnboardingUiState {
@@ -376,6 +380,9 @@ pub enum OnboardingAction {
     BrokerSelectPartyB(String),
     BrokerNoteChanged(String),
     SubmitBrokerIntro,
+    BrokerSetConflictChoice(String, String, bool),
+    BrokerCancelConflictStep,
+    BrokerConfirmWithChoices,
 
     // Device pairing
     ChoosePairDevice,
@@ -1329,6 +1336,75 @@ pub fn view_broker_intro_modal<'a>(
                 .size(13)
                 .color(p.text_muted),
         );
+    } else if state.awaiting_conflict_choice && !state.conflicts.is_empty() {
+        col = col.push(
+            text("Your local overlay differs from these public profile fields. Choose which values to share in this introduction (defaults to Public, even if blank):")
+                .size(12)
+                .color(p.text_muted),
+        );
+        let mut conflicts_col = column![].spacing(8);
+        for c in &state.conflicts {
+            let key = (c.party_address.clone(), c.field_key.clone());
+            let use_overlay = state.conflict_choices.get(&key).copied().unwrap_or(false);
+            let pub_disp = if c.public_value.trim().is_empty() {
+                "(blank)".to_string()
+            } else {
+                c.public_value.clone()
+            };
+            conflicts_col = conflicts_col.push(
+                container(
+                    column![
+                        text(format!("{} · {}", c.party_label, c.field_label))
+                            .size(12)
+                            .color(p.text_primary),
+                        row![
+                            button(text(format!("Public: {pub_disp}")).size(11))
+                                .padding([5, 10])
+                                .style(subtle_button(dark, !use_overlay, 6.0))
+                                .on_press(OnboardingAction::BrokerSetConflictChoice(
+                                    c.party_address.clone(),
+                                    c.field_key.clone(),
+                                    false,
+                                )),
+                            button(text(format!("My Overlay: {}", c.overlay_value)).size(11))
+                                .padding([5, 10])
+                                .style(subtle_button(dark, use_overlay, 6.0))
+                                .on_press(OnboardingAction::BrokerSetConflictChoice(
+                                    c.party_address.clone(),
+                                    c.field_key.clone(),
+                                    true,
+                                )),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .wrap(),
+                    ]
+                    .spacing(6),
+                )
+                .padding(10)
+                .width(Length::Fill)
+                .style(chip_box(dark, 8.0)),
+            );
+        }
+        col = col.push(scrollable(conflicts_col).height(Length::Fixed(240.0)));
+        if let Some(ref err) = state.error {
+            col = col.push(selectable_text(err.as_str()).size(12).color(p.danger));
+        }
+        col = col.push(
+            row![
+                button(text("← Back").size(12))
+                    .padding([7, 12])
+                    .style(subtle_button(dark, false, 7.0))
+                    .on_press(OnboardingAction::BrokerCancelConflictStep),
+                horizontal_space(),
+                button(text("🔗 Confirm & Send Introductions").size(13))
+                    .padding([8, 16])
+                    .style(primary_button(dark, 8.0))
+                    .on_press(OnboardingAction::BrokerConfirmWithChoices),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
     } else {
         let mk_picker = |label: &'a str,
                          selected_addr: &'a Option<String>,
@@ -1647,16 +1723,10 @@ fn render_profile_form_body<'a>(
         );
     }
 
-    let mut identity_row = row![].spacing(8).align_y(Alignment::Center);
-    if show_glyph_input {
-        identity_row = identity_row.push(
-            text_input("🙂", &ui.profile_avatar_glyph)
-                .size(14)
-                .width(Length::Fixed(52.0))
-                .on_input(OnboardingAction::ProfileGlyphChanged),
-        );
-    }
-    identity_row = identity_row
+    let _ = show_glyph_input;
+    let identity_row = row![]
+        .spacing(8)
+        .align_y(Alignment::Center)
         .push(
             text_input("Display Name (public)", &ui.profile_display_name)
                 .size(14)

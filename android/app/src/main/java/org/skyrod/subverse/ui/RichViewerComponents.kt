@@ -782,8 +782,9 @@ fun MarkdownDocumentCard(
     val accentColor = MaterialTheme.colorScheme.primary
     val highlighted = node.onStack || node.sealedInTosStream
 
+    val hasAuthorProfile = doc.authorId.isNotBlank() && doc.authorId != "anon"
     val meta = listOfNotNull(
-        doc.authorName.takeIf { it.isNotBlank() },
+        if (hasAuthorProfile) null else doc.authorName.takeIf { it.isNotBlank() },
         doc.publishedAtDisplay.takeIf { it.isNotBlank() },
         "${max(doc.readingTimeMins.toInt(), 1)} min read"
     ).joinToString(" · ")
@@ -826,12 +827,24 @@ fun MarkdownDocumentCard(
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                     )
                 }
-                if (doc.authorId.isNotBlank() && doc.authorId != "anon") {
+                if (hasAuthorProfile) {
                     VisualHashBadge(
                         rootId = doc.authorId,
                         label = "${doc.authorName.ifBlank { "Author" }} Root ID",
                         size = 18.dp
                     )
+                    DisableSelection {
+                        Text(
+                            text = doc.authorName.ifBlank { "No public name" },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = accentColor,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable { callbacks.onOpenIdentityProfile?.invoke(doc.authorId) }
+                                .padding(horizontal = 3.dp, vertical = 1.dp)
+                        )
+                    }
                 }
                 if (meta.isNotEmpty()) {
                     Text(

@@ -160,6 +160,95 @@ pub(crate) fn load_subverse_identity_names(db_path: &Path) -> HashMap<String, St
     best.into_iter().map(|(k, (_, _, v))| (k, v)).collect()
 }
 
+/// Loads the latest public `SubverseIdentity` assertions (`display_name`, `bio`, `fields`)
+/// for a single `subject_address` from `GraphStore`, preferring self-asserted rows and newest `updated_at_ms`.
+pub(crate) fn load_public_profile_for_address(
+    db_path: &Path,
+    subject_address: &str,
+) -> (String, String, Vec<ProfileFieldItem>) {
+    let clean = subject_address.trim();
+    if clean.is_empty() {
+        return (String::new(), String::new(), Vec::new());
+    }
+    let Ok(shared) = kcats_db::open_shared_store(db_path) else {
+        return (String::new(), String::new(), Vec::new());
+    };
+    let Ok(store) = shared.lock() else {
+        return (String::new(), String::new(), Vec::new());
+    };
+    let mut params = HashMap::new();
+    params.insert("addr".to_string(), serde_json::Value::String(clean.to_string()));
+    let Ok(res) = store.execute_cypher(
+        "MATCH (s:SubverseIdentity) WHERE s.address = $addr RETURN s.display_name AS dn, s.name AS n, s.bio AS bio, s.vcard AS vcard, s.updated_at_ms AS ts, s._asserter AS asserter",
+        &params,
+    ) else {
+        return (String::new(), String::new(), Vec::new());
+    };
+    let mut best: Option<(bool, i64, String, String, Vec<ProfileFieldItem>)> = None;
+    for row in &res.rows {
+        let name = row
+            .get("dn")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                row.get("n")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("")
+            .to_string();
+        let bio_prop = row
+            .get("bio")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let vcard = row
+            .get("vcard")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let (eff_bio, fields) = if !vcard.is_empty() {
+            let draft = intro::build_profile_draft_from_vcard(vcard);
+            let b = if !bio_prop.is_empty() {
+                bio_prop
+            } else {
+                draft.bio.trim().to_string()
+            };
+            let fs: Vec<ProfileFieldItem> = draft
+                .fields
+                .into_iter()
+                .filter(|f| !f.value.trim().is_empty())
+                .map(|mut f| {
+                    f.publish_public = true;
+                    f
+                })
+                .collect();
+            (b, fs)
+        } else {
+            (bio_prop, Vec::new())
+        };
+        let ts = row
+            .get("ts")
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+            .unwrap_or(0);
+        let self_asserted = row.get("asserter").and_then(|v| v.as_str()) == Some(clean);
+        let replace = match best {
+            None => true,
+            Some((prev_sa, prev_ts, _, _, _)) => (self_asserted, ts) >= (prev_sa, prev_ts),
+        };
+        if replace {
+            best = Some((self_asserted, ts, name, eff_bio, fields));
+        }
+    }
+    match best {
+        Some((_, _, name, bio, fields)) => (name, bio, fields),
+        None => (String::new(), String::new(), Vec::new()),
+    }
+}
+
 /// Extracted metadata for scope routing, in-place replacement, and rollup badges on any weave item.
 #[derive(Debug, Clone)]
 pub(crate) struct WeaveItemMeta {
@@ -879,6 +968,24 @@ pub(crate) fn build_known_author_names(
             guard.public_identity.address.clone(),
             guard.public_identity.display_name.clone(),
         );
+    }
+    // Local profile overlays take highest priority over remote public assertions and contact defaults.
+    for (owner_root, omap) in &guard.persona_overlays {
+        if owner_root == &guard.active_root_address {
+            continue;
+        }
+        for (subj_addr, ov) in omap {
+            if !subj_addr.is_empty() && !ov.display_name.trim().is_empty() {
+                names.insert(subj_addr.clone(), ov.display_name.trim().to_string());
+            }
+        }
+    }
+    if let Some(active_omap) = guard.persona_overlays.get(&guard.active_root_address) {
+        for (subj_addr, ov) in active_omap {
+            if !subj_addr.is_empty() && !ov.display_name.trim().is_empty() {
+                names.insert(subj_addr.clone(), ov.display_name.trim().to_string());
+            }
+        }
     }
     // Map each known device's deterministic `backup_manifest` stream_id to its device name
     // so BackupHealth cards show meaningful device names (both this device and paired siblings).

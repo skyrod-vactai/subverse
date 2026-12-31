@@ -192,6 +192,7 @@ pub enum UiAction {
     CopyExternalUrl(String),
     CopyCodeBlock(String),
     IdBadge(IdBadgeAction),
+    OpenIdentityProfile(String),
     InspectIdentityResolution {
         signer_id: String,
     },
@@ -752,8 +753,10 @@ fn render_ui_node<'a>(
             }
 
             let mut meta_parts = Vec::new();
-            if !author_name.is_empty() {
-                meta_parts.push(author_name.clone());
+            if author_id.is_empty() || author_id == "anon" {
+                if !author_name.is_empty() {
+                    meta_parts.push(author_name.clone());
+                }
             }
             if !published_at_display.is_empty() {
                 meta_parts.push(published_at_display.clone());
@@ -791,6 +794,17 @@ fn render_ui_node<'a>(
                     dark,
                     UiAction::IdBadge,
                 ));
+                let author_label = if author_name.trim().is_empty() {
+                    "No public name"
+                } else {
+                    author_name.as_str()
+                };
+                top_bar = top_bar.push(
+                    button(text(author_label).size(11).color(p.accent))
+                        .padding([1, 5])
+                        .style(subtle_button(dark, false, 4.0))
+                        .on_press(UiAction::OpenIdentityProfile(author_id.clone())),
+                );
             }
             top_bar = top_bar
                 .push(selectable_text(meta_line).size(11).color(p.text_muted))
@@ -1233,7 +1247,19 @@ fn render_ui_node<'a>(
                             UiAction::IdBadge,
                         ));
                     }
-                    if !author_name.is_empty() {
+                    if has_author_badge {
+                        let author_label = if author_name.trim().is_empty() {
+                            "No public name"
+                        } else {
+                            author_name.as_str()
+                        };
+                        meta_row = meta_row.push(
+                            button(text(author_label).size(11).color(p.accent))
+                                .padding([1, 5])
+                                .style(subtle_button(dark, false, 4.0))
+                                .on_press(UiAction::OpenIdentityProfile(author_id.clone())),
+                        );
+                    } else if !author_name.is_empty() {
                         meta_row = meta_row
                             .push(selectable_text(author_name.as_str()).size(11).color(p.accent));
                     }

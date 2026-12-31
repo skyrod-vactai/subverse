@@ -260,6 +260,13 @@ impl SubverseDesktop {
             ));
         }
 
+        if let Some(ref ov_modal) = self.identity_overlay_modal {
+            root_stack = root_stack.push(modal_backdrop_layer(
+                self.view_identity_overlay_modal(ov_modal),
+                24,
+            ));
+        }
+
         if let Some((_, ref msg)) = self.copy_toast {
             let toast_pill = container(
                 text(msg.as_str())

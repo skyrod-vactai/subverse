@@ -5172,7 +5172,7 @@ impl SubverseNode {
                     .peer_display_name
                     .clone()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| format!("Peer {}", &peer_addr[..8.min(peer_addr.len())]))
+                    .unwrap_or_else(|| crate::UNKNOWN_PUBLIC_NAME.to_string())
             } else {
                 local_name.trim().to_string()
             };
@@ -5577,11 +5577,331 @@ impl SubverseNode {
         list
     }
 
+    pub fn identity_profile(&self, address_or_weave_id: String) -> IdentityProfileView {
+        let keys = self.keys_snapshot();
+        let (resolved_addr, overlay_opt, is_contact, is_own, own_fallback_name) = {
+            let guard = self.inner.lock().unwrap();
+            let raw = address_or_weave_id.trim().to_string();
+            let resolved_addr = guard
+                .weaves
+                .get(&raw)
+                .and_then(|w| w.peer_root.clone().or_else(|| w.publisher_root.clone()))
+                .unwrap_or(raw);
+            let overlay_opt = guard
+                .persona_overlays
+                .get(&keys.root_address)
+                .and_then(|m| m.get(&resolved_addr))
+                .cloned();
+            let is_contact = guard
+                .persona_contacts
+                .get(&keys.root_address)
+                .is_some_and(|m| m.contains_key(&resolved_addr))
+                || guard.contacts.contains_key(&resolved_addr);
+            let is_own = !resolved_addr.is_empty()
+                && (guard.personas_keys.contains_key(&resolved_addr)
+                    || resolved_addr == keys.root_address);
+            let own_fallback_name = guard
+                .persona_profiles
+                .get(&resolved_addr)
+                .map(|p| p.display_name.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    (resolved_addr == guard.public_identity.address)
+                        .then(|| guard.public_identity.display_name.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default();
+            (
+                resolved_addr,
+                overlay_opt,
+                is_contact,
+                is_own,
+                own_fallback_name,
+            )
+        };
+
+        let (mut public_display_name, public_bio, public_fields) =
+            load_public_profile_for_address(&self.db_path, &resolved_addr);
+        if public_display_name.is_empty() && is_own && !own_fallback_name.is_empty() {
+            public_display_name = own_fallback_name;
+        }
+        let (overlay_display_name, overlay_bio, overlay_fields, has_overlay) = match overlay_opt {
+            Some(ov) if !ov.is_empty() => (ov.display_name, ov.bio, ov.fields, true),
+            _ => (String::new(), String::new(), Vec::new(), false),
+        };
+        let effective_display_name = if !overlay_display_name.trim().is_empty() {
+            overlay_display_name.trim().to_string()
+        } else if !public_display_name.trim().is_empty() {
+            public_display_name.trim().to_string()
+        } else if resolved_addr.is_empty() {
+            String::new()
+        } else {
+            crate::UNKNOWN_PUBLIC_NAME.to_string()
+        };
+
+        IdentityProfileView {
+            address: resolved_addr,
+            public_display_name,
+            public_bio,
+            public_fields,
+            overlay_display_name,
+            overlay_bio,
+            overlay_fields,
+            effective_display_name,
+            has_overlay,
+            is_contact,
+            is_own,
+        }
+    }
+
+    pub fn set_local_profile_overlay(
+        &self,
+        subject_address: String,
+        patch: LocalProfileOverlayPatch,
+    ) -> EvalOutcome {
+        let keys = self.keys_snapshot();
+        if !keys.provisioned {
+            let d = self.inner.lock().unwrap().env.stack.len() as u32;
+            return EvalOutcome {
+                ok: false,
+                error_message: Some(
+                    "Complete Getting Started key setup before editing local profile overlays."
+                        .to_string(),
+                ),
+                stack_depth: d,
+            };
+        }
+        let resolved_addr = {
+            let guard = self.inner.lock().unwrap();
+            let raw = subject_address.trim().to_string();
+            guard
+                .weaves
+                .get(&raw)
+                .and_then(|w| w.peer_root.clone().or_else(|| w.publisher_root.clone()))
+                .unwrap_or(raw)
+        };
+        if resolved_addr.is_empty() {
+            let d = self.inner.lock().unwrap().env.stack.len() as u32;
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("Target identity address cannot be empty.".to_string()),
+                stack_depth: d,
+            };
+        }
+
+        let (pub_name, _, _) = load_public_profile_for_address(&self.db_path, &resolved_addr);
+        let clean_fields: Vec<ProfileFieldItem> = patch
+            .fields
+            .into_iter()
+            .filter_map(|f| {
+                let val = f.value.trim().to_string();
+                if val.is_empty() {
+                    return None;
+                }
+                let lbl = f.label.trim().to_string();
+                let eff_lbl = if lbl.is_empty() {
+                    match f.kind {
+                        ProfileFieldKind::Phone => "Phone".to_string(),
+                        ProfileFieldKind::Email => "Email".to_string(),
+                        ProfileFieldKind::Organization => "Organization".to_string(),
+                        ProfileFieldKind::Address => "Address".to_string(),
+                    }
+                } else {
+                    lbl
+                };
+                Some(ProfileFieldItem {
+                    kind: f.kind,
+                    label: eff_lbl,
+                    value: val,
+                    publish_public: false,
+                })
+            })
+            .collect();
+        let rec = LocalProfileOverlayRecord {
+            subject_address: resolved_addr.clone(),
+            display_name: patch.display_name.trim().to_string(),
+            bio: patch.bio.trim().to_string(),
+            fields: clean_fields,
+            updated_at_ms: now_epoch_ms(),
+        };
+        let eff_title = if !rec.display_name.is_empty() {
+            rec.display_name.clone()
+        } else if !pub_name.is_empty() {
+            pub_name.clone()
+        } else {
+            crate::UNKNOWN_PUBLIC_NAME.to_string()
+        };
+
+        let mut writes = Vec::new();
+        let (peer_assoc, all_wids, depth) = {
+            let mut guard = self.inner.lock().unwrap();
+            let d = guard.env.stack.len() as u32;
+            let item = build_local_profile_overlay_item(&keys.root_address, &rec);
+            queue_role_write(&keys, &mut guard, "contacts", item, &mut writes);
+            let omap = guard
+                .persona_overlays
+                .entry(keys.root_address.clone())
+                .or_default();
+            if rec.is_empty() {
+                omap.remove(&resolved_addr);
+            } else {
+                omap.insert(resolved_addr.clone(), rec.clone());
+            }
+
+            // Keep peer contact device_name and peer weave title aligned with the effective display name.
+            if let Some(c) = guard
+                .persona_contacts
+                .entry(keys.root_address.clone())
+                .or_default()
+                .get_mut(&resolved_addr)
+            {
+                c.device_name = eff_title.clone();
+                let c_item = build_peer_contact_item(c);
+                queue_role_write(&keys, &mut guard, "contacts", c_item, &mut writes);
+            }
+            if keys.root_address == guard.active_root_address {
+                if let Some(c) = guard.contacts.get_mut(&resolved_addr) {
+                    c.device_name = eff_title.clone();
+                }
+            }
+            if let Some(wid) =
+                find_peer_weave_id(&guard.weaves, &resolved_addr, &keys.root_address)
+            {
+                if let Some(w) = guard.weaves.get_mut(&wid) {
+                    w.summary.title = eff_title.clone();
+                    queue_weave_persist(&keys, &mut guard, &wid, &mut writes);
+                }
+            }
+
+            let all_wids: Vec<String> = guard.weaves.keys().cloned().collect();
+            (guard.peer_assoc.clone(), all_wids, d)
+        };
+
+        flush_pending_writes_sync(&peer_assoc, writes);
+        for wid in all_wids {
+            self.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+        }
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    pub fn check_intro_conflicts(
+        &self,
+        party_a_address: String,
+        party_b_address: String,
+    ) -> IntroConflictCheck {
+        let keys = self.keys_snapshot();
+        let (addr_a, addr_b, ov_a, ov_b) = {
+            let guard = self.inner.lock().unwrap();
+            let resolve = |raw: &str| {
+                let trimmed = raw.trim().to_string();
+                guard
+                    .weaves
+                    .get(&trimmed)
+                    .and_then(|w| w.peer_root.clone())
+                    .unwrap_or(trimmed)
+            };
+            let a = resolve(&party_a_address);
+            let b = resolve(&party_b_address);
+            let omap = guard.persona_overlays.get(&keys.root_address);
+            let oa = omap.and_then(|m| m.get(&a)).cloned();
+            let ob = omap.and_then(|m| m.get(&b)).cloned();
+            (a, b, oa, ob)
+        };
+
+        let mut conflicts = Vec::new();
+        for (addr, ov_opt) in [(&addr_a, &ov_a), (&addr_b, &ov_b)] {
+            let Some(ov) = ov_opt else {
+                continue;
+            };
+            if ov.is_empty() {
+                continue;
+            }
+            let (pub_name, pub_bio, pub_fields) =
+                load_public_profile_for_address(&self.db_path, addr);
+            let party_label = if !ov.display_name.trim().is_empty() {
+                ov.display_name.trim().to_string()
+            } else if !pub_name.trim().is_empty() {
+                pub_name.trim().to_string()
+            } else {
+                crate::UNKNOWN_PUBLIC_NAME.to_string()
+            };
+            if !ov.display_name.trim().is_empty() && ov.display_name.trim() != pub_name.trim() {
+                conflicts.push(IntroFieldConflict {
+                    party_address: addr.clone(),
+                    party_label: party_label.clone(),
+                    field_key: "display_name".to_string(),
+                    field_label: "Display Name".to_string(),
+                    public_value: pub_name.trim().to_string(),
+                    overlay_value: ov.display_name.trim().to_string(),
+                });
+            }
+            if !ov.bio.trim().is_empty() && ov.bio.trim() != pub_bio.trim() {
+                conflicts.push(IntroFieldConflict {
+                    party_address: addr.clone(),
+                    party_label: party_label.clone(),
+                    field_key: "bio".to_string(),
+                    field_label: "Bio".to_string(),
+                    public_value: pub_bio.trim().to_string(),
+                    overlay_value: ov.bio.trim().to_string(),
+                });
+            }
+            for of in &ov.fields {
+                let ov_val = of.value.trim();
+                if ov_val.is_empty() {
+                    continue;
+                }
+                let matching_pub = pub_fields
+                    .iter()
+                    .find(|pf| {
+                        pf.kind == of.kind
+                            && pf.label.trim().eq_ignore_ascii_case(of.label.trim())
+                    })
+                    .or_else(|| pub_fields.iter().find(|pf| pf.kind == of.kind));
+                let pub_val = matching_pub.map(|pf| pf.value.trim()).unwrap_or("");
+                if ov_val != pub_val {
+                    let fkey = format!(
+                        "field:{}:{}",
+                        profile_field_kind_to_str(of.kind),
+                        of.label.trim().to_ascii_lowercase()
+                    );
+                    conflicts.push(IntroFieldConflict {
+                        party_address: addr.clone(),
+                        party_label: party_label.clone(),
+                        field_key: fkey,
+                        field_label: of.label.trim().to_string(),
+                        public_value: pub_val.to_string(),
+                        overlay_value: ov_val.to_string(),
+                    });
+                }
+            }
+        }
+
+        IntroConflictCheck {
+            party_a_address: addr_a,
+            party_b_address: addr_b,
+            conflicts,
+        }
+    }
+
     pub fn introduce_contacts(
         &self,
         party_a_address: String,
         party_b_address: String,
         note: Option<String>,
+    ) -> EvalOutcome {
+        self.introduce_contacts_with_choices(party_a_address, party_b_address, note, Vec::new())
+    }
+
+    pub fn introduce_contacts_with_choices(
+        &self,
+        party_a_address: String,
+        party_b_address: String,
+        note: Option<String>,
+        choices: Vec<IntroFieldChoice>,
     ) -> EvalOutcome {
         let keys = self.keys_snapshot();
         if !keys.provisioned {
@@ -5594,33 +5914,122 @@ impl SubverseNode {
                 stack_depth: d,
             };
         }
+        let choice_map: HashMap<(String, String), bool> = choices
+            .into_iter()
+            .map(|c| ((c.party_address, c.field_key), c.use_overlay))
+            .collect();
+
+        let (addr_a, addr_b, ov_a, ov_b) = {
+            let guard = self.inner.lock().unwrap();
+            let resolve = |raw: &str| {
+                let trimmed = raw.trim().to_string();
+                guard
+                    .weaves
+                    .get(&trimmed)
+                    .and_then(|w| w.peer_root.clone())
+                    .unwrap_or(trimmed)
+            };
+            let a = resolve(&party_a_address);
+            let b = resolve(&party_b_address);
+            let omap = guard.persona_overlays.get(&keys.root_address);
+            let oa = omap.and_then(|m| m.get(&a)).cloned();
+            let ob = omap.and_then(|m| m.get(&b)).cloned();
+            (a, b, oa, ob)
+        };
+
+        let compute_chosen_fields = |addr: &str, ov_opt: &Option<LocalProfileOverlayRecord>| {
+            let (pub_name, pub_bio, pub_fields) =
+                load_public_profile_for_address(&self.db_path, addr);
+            let use_ov = |key: &str| {
+                choice_map
+                    .get(&(addr.to_string(), key.to_string()))
+                    .copied()
+                    .unwrap_or(false)
+            };
+            let eff_name = if use_ov("display_name") {
+                ov_opt
+                    .as_ref()
+                    .map(|ov| ov.display_name.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| pub_name.trim().to_string())
+            } else {
+                pub_name.trim().to_string()
+            };
+            let eff_bio = if use_ov("bio") {
+                ov_opt
+                    .as_ref()
+                    .map(|ov| ov.bio.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| pub_bio.trim().to_string())
+            } else {
+                pub_bio.trim().to_string()
+            };
+            let mut eff_fields = pub_fields;
+            if let Some(ov) = ov_opt {
+                for of in &ov.fields {
+                    let ov_val = of.value.trim();
+                    if ov_val.is_empty() {
+                        continue;
+                    }
+                    let fkey = format!(
+                        "field:{}:{}",
+                        profile_field_kind_to_str(of.kind),
+                        of.label.trim().to_ascii_lowercase()
+                    );
+                    if use_ov(&fkey) {
+                        if let Some(existing) = eff_fields.iter_mut().find(|pf| {
+                            pf.kind == of.kind
+                                && pf.label.trim().eq_ignore_ascii_case(of.label.trim())
+                        }) {
+                            existing.value = ov_val.to_string();
+                            existing.publish_public = true;
+                        } else if let Some(existing) =
+                            eff_fields.iter_mut().find(|pf| pf.kind == of.kind)
+                        {
+                            existing.value = ov_val.to_string();
+                            existing.publish_public = true;
+                        } else {
+                            eff_fields.push(ProfileFieldItem {
+                                kind: of.kind,
+                                label: of.label.trim().to_string(),
+                                value: ov_val.to_string(),
+                                publish_public: true,
+                            });
+                        }
+                    }
+                }
+            }
+            let vcard_opt = if !eff_fields.is_empty() || !eff_bio.is_empty() {
+                Some(intro::checked_fields_to_vcard(&eff_name, &eff_bio, &eff_fields))
+            } else {
+                None
+            };
+            let bio_opt = (!eff_bio.is_empty()).then_some(eff_bio);
+            (eff_name, bio_opt, vcard_opt)
+        };
+
+        let (name_a, bio_a, vcard_a) = compute_chosen_fields(&addr_a, &ov_a);
+        let (name_b, bio_b, vcard_b) = compute_chosen_fields(&addr_b, &ov_b);
+
         let mut writes = Vec::new();
         let mut watchers = Vec::new();
         let mut touched_weaves = Vec::new();
         let (peer_assoc, self_weak, depth) = {
             let mut guard = self.inner.lock().unwrap();
             let d = guard.env.stack.len() as u32;
-            let resolve_addr_or_wid = |raw: &str, weaves: &HashMap<String, WeaveInstance>| {
-                let trimmed = raw.trim().to_string();
-                weaves
-                    .get(&trimmed)
-                    .and_then(|w| w.peer_root.clone())
-                    .unwrap_or(trimmed)
-            };
-            let addr_a = resolve_addr_or_wid(&party_a_address, &guard.weaves);
-            let addr_b = resolve_addr_or_wid(&party_b_address, &guard.weaves);
-            let make_id_item = |addr: String| {
+            let make_id_item = |addr: String, display_name: String| {
                 assoc::Association::derive_iter([
                     (fit!("type"), fit!("SubverseIdentity")),
                     (fit!("address"), addr.fit()),
+                    (fit!("display_name"), display_name.fit()),
                 ])
                 .fit()
             };
-            let party_a = match resolve_intro_party_locked(
+            let mut party_a = match resolve_intro_party_locked(
                 &self.db_path,
                 &keys,
                 &guard,
-                &make_id_item(addr_a),
+                &make_id_item(addr_a, name_a),
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -5631,11 +6040,13 @@ impl SubverseNode {
                     };
                 }
             };
-            let party_b = match resolve_intro_party_locked(
+            party_a.bio = bio_a;
+            party_a.vcard = vcard_a;
+            let mut party_b = match resolve_intro_party_locked(
                 &self.db_path,
                 &keys,
                 &guard,
-                &make_id_item(addr_b),
+                &make_id_item(addr_b, name_b),
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -5646,6 +6057,8 @@ impl SubverseNode {
                     };
                 }
             };
+            party_b.bio = bio_b;
+            party_b.vcard = vcard_b;
             if let Err(e) = send_brokered_introduction_locked(
                 &self.db_path,
                 &keys,

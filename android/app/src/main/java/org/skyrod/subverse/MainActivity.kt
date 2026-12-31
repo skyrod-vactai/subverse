@@ -128,6 +128,7 @@ import org.skyrod.subverse.ffi.ContactProvenance
 import org.skyrod.subverse.ffi.DeviceDelegationInfo
 import org.skyrod.subverse.ffi.HistoryEntry
 import org.skyrod.subverse.ffi.HostNetworkState
+import org.skyrod.subverse.ffi.IdentityProfileView
 import org.skyrod.subverse.ffi.IdentityResolutionView
 import org.skyrod.subverse.ffi.ItemRelationsView
 import org.skyrod.subverse.ffi.IntroIdentityChoice
@@ -168,6 +169,7 @@ import org.skyrod.subverse.ui.LinkNewDeviceSheet
 import org.skyrod.subverse.ui.MarkdownDocComposerDialog
 import org.skyrod.subverse.ui.OnlineIntroConfirmDialog
 import org.skyrod.subverse.ui.PersonaBadgeButton
+import org.skyrod.subverse.ui.IdentityProfileOverlaySheet
 import org.skyrod.subverse.ui.PersonaProfileSheet
 import org.skyrod.subverse.ui.PersonalWorkspaceBody
 import org.skyrod.subverse.ui.ProfileSheetMode
@@ -548,6 +550,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var delegationInfo by remember { mutableStateOf(node.deviceDelegationInfo()) }
     var activeProvenance by remember { mutableStateOf<ContactProvenance?>(null) }
     var identityResolutionModal by remember { mutableStateOf<IdentityResolutionView?>(null) }
+    var identityOverlayModal by remember { mutableStateOf<IdentityProfileView?>(null) }
     var pendingIntros by remember { mutableStateOf<List<PendingIntroView>>(emptyList()) }
     var trustedContacts by remember { mutableStateOf<List<ContactProvenance>>(emptyList()) }
     var peerMesh by remember {
@@ -1193,6 +1196,14 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 }
             }
         },
+        onOpenIdentityProfile = { addr ->
+            scope.launch(Dispatchers.IO) {
+                val prof = node.identityProfile(addr)
+                withContext(Dispatchers.Main) {
+                    identityOverlayModal = prof
+                }
+            }
+        },
         onOpenImageLightbox = { title, bytes ->
             lightboxImage = title to bytes
         },
@@ -1721,6 +1732,20 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                                 modifier = Modifier.fillMaxWidth(),
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        showContactInfo = false
+                                                        scope.launch(Dispatchers.IO) {
+                                                            val prof = node.identityProfile(prov.address)
+                                                            withContext(Dispatchers.Main) {
+                                                                identityOverlayModal = prof
+                                                            }
+                                                        }
+                                                    },
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Text("👤 Profile", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
                                                 OutlinedButton(
                                                     onClick = {
                                                         introInitialPartyA = prov.address
@@ -3525,6 +3550,19 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         IdentityResolutionDialog(
             view = idRes,
             onDismiss = { identityResolutionModal = null }
+        )
+    }
+
+    identityOverlayModal?.let { prof ->
+        IdentityProfileOverlaySheet(
+            node = node,
+            profile = prof,
+            onDismiss = { identityOverlayModal = null },
+            onSaved = { msg ->
+                identityOverlayModal = null
+                statusBanner = msg
+                refreshTick++
+            }
         )
     }
 

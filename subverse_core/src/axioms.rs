@@ -254,6 +254,8 @@ pub(crate) struct ResolvedIntroParty {
     pub(crate) address: String,
     pub(crate) display_name: String,
     pub(crate) dh_pubkey: Vec<u8>,
+    pub(crate) bio: Option<String>,
+    pub(crate) vcard: Option<String>,
 }
 
 pub(crate) fn lookup_dh_pubkey_for_address(
@@ -381,6 +383,8 @@ pub(crate) fn resolve_intro_party_locked(
             address: addr,
             display_name: eff_name,
             dh_pubkey,
+            bio: None,
+            vcard: None,
         });
     }
 
@@ -413,9 +417,8 @@ pub(crate) fn resolve_intro_party_locked(
         .get("display_name")
         .or_else(|| entries.get("name"))
         .and_then(item_as_str)
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| guard.contacts.get(&address).map(|c| c.device_name.clone()))
-        .unwrap_or_else(|| format!("Peer {}", &address[..8.min(address.len())]));
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| load_public_profile_for_address(db_path, &address).0);
     let dh_pubkey = entries
         .get("dh_pubkey")
         .and_then(extract_var_bytes)
@@ -426,6 +429,8 @@ pub(crate) fn resolve_intro_party_locked(
         address,
         display_name,
         dh_pubkey,
+        bio: None,
+        vcard: None,
     })
 }
 
@@ -624,6 +629,16 @@ pub(crate) fn send_brokered_introduction_locked(
                 fit!("subject_device_slots"),
                 List::derive_iter(slots).fit(),
             ));
+        }
+        if let Some(ref b) = subject.bio {
+            if !b.trim().is_empty() {
+                pairs.push((fit!("subject_bio"), b.trim().to_string().fit()));
+            }
+        }
+        if let Some(ref vc) = subject.vcard {
+            if !vc.trim().is_empty() {
+                pairs.push((fit!("subject_vcard"), vc.trim().to_string().fit()));
+            }
         }
         if let Some(ref n) = note_clean {
             pairs.push((fit!("note"), n.clone().fit()));
@@ -1386,7 +1401,7 @@ pub(crate) async fn follow_target_async(
             }
         }
         if label.is_empty() {
-            label = format!("Peer {}", &target_root[..8.min(target_root.len())]);
+            label = crate::UNKNOWN_PUBLIC_NAME.to_string();
         }
 
         let now = now_epoch_ms();

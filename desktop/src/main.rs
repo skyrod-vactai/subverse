@@ -244,6 +244,15 @@ enum Message {
     ClosePeekId,
     OpenIdentityResolution(String),
     CloseIdentityResolution,
+    OpenIdentityProfile(String),
+    CloseIdentityProfile,
+    IdentityOverlayNameChanged(String),
+    IdentityOverlayBioChanged(String),
+    IdentityOverlayFieldChanged(usize, String),
+    IdentityOverlayAddField(ProfileFieldKind),
+    IdentityOverlayRemoveField(usize),
+    SaveIdentityOverlay,
+    ClearIdentityOverlay,
     ClearCopyToast(u64),
     CopyText(String, String),
     WeaveFeedScrolled(scrollable::Viewport),
@@ -256,6 +265,15 @@ struct PeekIdState {
     label: String,
     raw_id: String,
     show_portrait: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct IdentityOverlayModalState {
+    pub(crate) profile: subverse_core::IdentityProfileView,
+    pub(crate) display_name: String,
+    pub(crate) bio: String,
+    pub(crate) fields: Vec<ProfileFieldItem>,
+    pub(crate) error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -383,6 +401,7 @@ struct SubverseDesktop {
     active_notification: Option<NotificationPayload>,
     peek_id: Option<PeekIdState>,
     identity_resolution_modal: Option<subverse_core::IdentityResolutionView>,
+    identity_overlay_modal: Option<IdentityOverlayModalState>,
     active_id_press: Option<(u64, PeekIdState)>,
     id_press_seq: u64,
     copy_toast: Option<(u64, String)>,
@@ -545,6 +564,7 @@ impl SubverseDesktop {
             active_notification: None,
             peek_id: None,
             identity_resolution_modal: None,
+            identity_overlay_modal: None,
             active_id_press: None,
             id_press_seq: 0,
             copy_toast: None,

@@ -64,6 +64,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -109,6 +111,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.skyrod.subverse.ffi.AvatarUpload
 import org.skyrod.subverse.ffi.ContactProvenance
+import org.skyrod.subverse.ffi.IntroFieldChoice
+import org.skyrod.subverse.ffi.IntroFieldConflict
 import org.skyrod.subverse.ffi.IntroPolicy
 import org.skyrod.subverse.ffi.OnboardingStage
 import org.skyrod.subverse.ffi.OnboardingStatus
@@ -150,7 +154,7 @@ fun GettingStartedScreen(
     var quizWordB by remember { mutableStateOf("") }
 
     // Restore state
-    var restorePhrase by remember { mutableStateOf("") }
+    var restorePhrase by remember { mutableStateOf(TextFieldValue("")) }
     var restorePassphrase by remember { mutableStateOf("") }
     var wordSuggestions by remember { mutableStateOf<List<String>>(emptyList()) }
 
@@ -454,7 +458,8 @@ fun GettingStartedScreen(
                                 value = restorePhrase,
                                 onValueChange = { v ->
                                     restorePhrase = v
-                                    val trailing = if (v.endsWith(' ')) "" else v.trim().substringAfterLast(' ')
+                                    val raw = v.text
+                                    val trailing = if (raw.endsWith(' ')) "" else raw.trim().substringAfterLast(' ')
                                     scope.launch(Dispatchers.IO) {
                                         val sugg = if (trailing.isBlank()) {
                                             emptyList()
@@ -481,12 +486,17 @@ fun GettingStartedScreen(
                                         FilterChip(
                                             selected = false,
                                             onClick = {
-                                                val parts = restorePhrase.trim().split(Regex("\\s+")).toMutableList()
-                                                if (parts.isNotEmpty() && !restorePhrase.endsWith(' ')) {
+                                                val raw = restorePhrase.text
+                                                val parts = raw.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.toMutableList()
+                                                if (parts.isNotEmpty() && !raw.endsWith(' ')) {
                                                     parts.removeAt(parts.lastIndex)
                                                 }
                                                 parts.add(word)
-                                                restorePhrase = parts.joinToString(" ") + " "
+                                                val updated = parts.joinToString(" ") + " "
+                                                restorePhrase = TextFieldValue(
+                                                    text = updated,
+                                                    selection = TextRange(updated.length)
+                                                )
                                                 wordSuggestions = emptyList()
                                             },
                                             label = { Text(word, fontFamily = FontFamily.Monospace) }
@@ -511,12 +521,12 @@ fun GettingStartedScreen(
                                 Button(
                                     onClick = {
                                         scope.launch(Dispatchers.IO) {
-                                            val out = node.restoreFromMnemonic(restorePhrase, restorePassphrase)
+                                            val out = node.restoreFromMnemonic(restorePhrase.text, restorePassphrase)
                                             val next = node.onboardingStatus()
                                             withContext(Dispatchers.Main) {
                                                 liveStatus = next
                                                 if (out.ok) {
-                                                    restorePhrase = ""
+                                                    restorePhrase = TextFieldValue("")
                                                     restorePassphrase = ""
                                                     errorMsg = null
                                                     onStatusRefresh()
@@ -1449,6 +1459,9 @@ fun IntroduceContactsSheet(
     var note by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var conflicts by remember { mutableStateOf<List<IntroFieldConflict>>(emptyList()) }
+    var conflictChoices by remember { mutableStateOf<Map<Pair<String, String>, Boolean>>(emptyMap()) }
+    var awaitingConflictChoice by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1474,6 +1487,107 @@ fun IntroduceContactsSheet(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            } else if (awaitingConflictChoice && conflicts.isNotEmpty()) {
+                Text(
+                    text = "Your local overlay differs from these public profile fields. Choose which values to share in this introduction (defaults to Public, even if blank):",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    conflicts.forEach { c ->
+                        val key = c.partyAddress to c.fieldKey
+                        val useOverlay = conflictChoices[key] ?: false
+                        val pubDisplay = c.publicValue.ifBlank { "(blank)" }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "${c.partyLabel} · ${c.fieldLabel}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    FilterChip(
+                                        selected = !useOverlay,
+                                        onClick = { conflictChoices = conflictChoices + (key to false) },
+                                        label = { Text("Public: $pubDisplay") }
+                                    )
+                                    FilterChip(
+                                        selected = useOverlay,
+                                        onClick = { conflictChoices = conflictChoices + (key to true) },
+                                        label = { Text("My Overlay: ${c.overlayValue}") }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                errorMsg?.let { err ->
+                    SelectionContainer {
+                        Text(
+                            text = err,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        enabled = !sending,
+                        onClick = {
+                            awaitingConflictChoice = false
+                            conflicts = emptyList()
+                            conflictChoices = emptyMap()
+                            errorMsg = null
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("← Back")
+                    }
+                    Button(
+                        enabled = !sending,
+                        onClick = {
+                            val a = partyA ?: return@Button
+                            val b = partyB ?: return@Button
+                            sending = true
+                            val noteArg = note.trim().ifEmpty { null }
+                            val choiceList = conflictChoices.map { (k, useOv) ->
+                                IntroFieldChoice(
+                                    partyAddress = k.first,
+                                    fieldKey = k.second,
+                                    useOverlay = useOv
+                                )
+                            }
+                            scope.launch(Dispatchers.IO) {
+                                val res = node.introduceContactsWithChoices(a, b, noteArg, choiceList)
+                                withContext(Dispatchers.Main) {
+                                    sending = false
+                                    if (res.ok) {
+                                        onSent()
+                                    } else {
+                                        errorMsg = res.errorMessage ?: "Failed to send introduction."
+                                    }
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1.4f)
+                    ) {
+                        Text(if (sending) "Sending…" else "🔗 Confirm & Send")
+                    }
+                }
             } else {
                 Text(
                     text = "First Contact",
@@ -1604,13 +1718,26 @@ fun IntroduceContactsSheet(
                         sending = true
                         val noteArg = note.trim().ifEmpty { null }
                         scope.launch(Dispatchers.IO) {
-                            val res = node.introduceContacts(a, b, noteArg)
-                            withContext(Dispatchers.Main) {
-                                sending = false
-                                if (res.ok) {
-                                    onSent()
-                                } else {
-                                    errorMsg = res.errorMessage ?: "Failed to send introduction."
+                            val check = node.checkIntroConflicts(a, b)
+                            if (check.conflicts.isNotEmpty()) {
+                                withContext(Dispatchers.Main) {
+                                    sending = false
+                                    conflicts = check.conflicts
+                                    conflictChoices = check.conflicts.associate {
+                                        (it.partyAddress to it.fieldKey) to false
+                                    }
+                                    awaitingConflictChoice = true
+                                    errorMsg = null
+                                }
+                            } else {
+                                val res = node.introduceContactsWithChoices(a, b, noteArg, emptyList())
+                                withContext(Dispatchers.Main) {
+                                    sending = false
+                                    if (res.ok) {
+                                        onSent()
+                                    } else {
+                                        errorMsg = res.errorMessage ?: "Failed to send introduction."
+                                    }
                                 }
                             }
                         }

@@ -320,6 +320,8 @@ impl SubverseNode {
         let mut persona_profiles: HashMap<String, PublicIdentity> = HashMap::new();
         let mut persona_role_caps: HashMap<String, HashMap<String, StreamWriteCap>> = HashMap::new();
         let mut persona_contacts: HashMap<String, HashMap<String, PeerContactInfo>> = HashMap::new();
+        let mut persona_overlays: HashMap<String, HashMap<String, LocalProfileOverlayRecord>> =
+            HashMap::new();
 
         let mut vault_frontier = 0u64;
         let mut settings_frontier = 0u64;
@@ -499,12 +501,14 @@ impl SubverseNode {
                     grant_persona_own_system_streams(&db_path_buf, &pkeys, &proles);
 
                     let mut p_contacts: HashMap<String, PeerContactInfo> = HashMap::new();
+                    let mut p_overlays: HashMap<String, LocalProfileOverlayRecord> = HashMap::new();
                     if let Some(ccap) = proles.get("contacts") {
                         let (c_items, cf) = read_stream_with_frontier(&db_path_buf, &ccap.stream_id);
                         if rec.index == 0 {
                             contacts_frontier = cf;
                         }
                         apply_contacts_role_items(&c_items, &mut p_contacts, &mut intro_statuses);
+                        apply_overlay_role_items(&c_items, &mut p_overlays);
                     }
                     personas_order.push(pkeys.root_address.clone());
                     personas_keys.insert(pkeys.root_address.clone(), pkeys.clone());
@@ -512,6 +516,7 @@ impl SubverseNode {
                     persona_profiles.insert(pkeys.root_address.clone(), pub_id);
                     persona_role_caps.insert(pkeys.root_address.clone(), proles);
                     persona_contacts.insert(pkeys.root_address.clone(), p_contacts);
+                    persona_overlays.insert(pkeys.root_address.clone(), p_overlays);
                     if was_fresh {
                         pending_persona_writes.push(build_vault_persona_item(&rec, 0));
                     }
@@ -671,6 +676,7 @@ impl SubverseNode {
             persona_profiles,
             persona_role_caps,
             persona_contacts,
+            persona_overlays,
             active_root_address: active_root_init,
             public_identity,
             role_caps,
@@ -991,6 +997,7 @@ impl SubverseNode {
         let mut persona_profiles = HashMap::new();
         let mut persona_role_caps = HashMap::new();
         let mut persona_contacts = HashMap::new();
+        let mut persona_overlays = HashMap::new();
         let mut intro_statuses = HashMap::new();
         let mut recorded_vault_roles = HashSet::new();
         let mut vault_devices = HashMap::new();
@@ -1135,12 +1142,14 @@ impl SubverseNode {
             grant_persona_own_system_streams(&self.db_path, &pkeys, &proles);
 
             let mut p_contacts = HashMap::new();
+            let mut p_overlays = HashMap::new();
             if let Some(ccap) = proles.get("contacts") {
                 let (c_items, cf) = read_stream_with_frontier(&self.db_path, &ccap.stream_id);
                 if rec.index == 0 {
                     contacts_frontier = cf;
                 }
                 apply_contacts_role_items(&c_items, &mut p_contacts, &mut intro_statuses);
+                apply_overlay_role_items(&c_items, &mut p_overlays);
             }
             personas_order.push(pkeys.root_address.clone());
             personas_keys.insert(pkeys.root_address.clone(), pkeys.clone());
@@ -1148,6 +1157,7 @@ impl SubverseNode {
             persona_profiles.insert(pkeys.root_address.clone(), pub_ident);
             persona_role_caps.insert(pkeys.root_address.clone(), proles);
             persona_contacts.insert(pkeys.root_address.clone(), p_contacts);
+            persona_overlays.insert(pkeys.root_address.clone(), p_overlays);
             if was_fresh_seed {
                 persona_writes.push(build_vault_persona_item(&rec, 0));
             }
@@ -1242,6 +1252,7 @@ impl SubverseNode {
             g.persona_profiles = persona_profiles;
             g.persona_role_caps = persona_role_caps;
             g.persona_contacts = persona_contacts;
+            g.persona_overlays = persona_overlays;
             g.active_root_address = active_root;
             g.intro_statuses.extend(intro_statuses);
             g.recorded_vault_roles.extend(recorded_vault_roles);

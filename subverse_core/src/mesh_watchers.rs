@@ -716,6 +716,11 @@ pub(crate) fn hydrate_sibling_role_streams_for_epoch_deferred(
             .entry(pkeys.root_address.clone())
             .or_default();
         apply_contacts_role_items(&c_items, p_contacts, &mut guard.intro_statuses);
+        let p_overlays = guard
+            .persona_overlays
+            .entry(pkeys.root_address.clone())
+            .or_default();
+        apply_overlay_role_items(&c_items, p_overlays);
         if pkeys.root_address == guard.active_root_address {
             guard.contacts = p_contacts.clone();
         }
@@ -3697,6 +3702,38 @@ pub(crate) fn spawn_role_stream_watcher(
                                     g.intro_statuses.insert(inv_id, st);
                                 }
                             }
+                            Some("LocalProfileOverlay") => {
+                                if let Some(rec) = parse_local_profile_overlay_item(&ev_item) {
+                                    let wids_to_notify: Vec<String> = {
+                                        let mut g = node_live.inner.lock().unwrap();
+                                        let target_owner = owner_root_opt
+                                            .clone()
+                                            .unwrap_or_else(|| g.active_root_address.clone());
+                                        let omap = g
+                                            .persona_overlays
+                                            .entry(target_owner)
+                                            .or_default();
+                                        let replace = omap
+                                            .get(&rec.subject_address)
+                                            .is_none_or(|prev| rec.updated_at_ms >= prev.updated_at_ms);
+                                        if replace {
+                                            if rec.is_empty() {
+                                                omap.remove(&rec.subject_address);
+                                            } else {
+                                                omap.insert(rec.subject_address.clone(), rec);
+                                            }
+                                            g.weaves.keys().cloned().collect()
+                                        } else {
+                                            Vec::new()
+                                        }
+                                    };
+                                    for wid in wids_to_notify {
+                                        node_live
+                                            .host
+                                            .on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -3872,11 +3909,25 @@ pub(crate) fn spawn_public_profile_watcher(node: &Arc<SubverseNode>, peer_root: 
 }
 
 pub(crate) fn spawn_unwatched_contact_profiles(node: &Arc<SubverseNode>) {
-    let contact_roots: Vec<String> = {
+    let roots: Vec<String> = {
         let g = node.inner.lock().unwrap();
-        g.contacts.keys().cloned().collect()
+        let mut set: HashSet<String> = g.contacts.keys().cloned().collect();
+        for cmap in g.persona_contacts.values() {
+            for root in cmap.keys() {
+                set.insert(root.clone());
+            }
+        }
+        for w in g.weaves.values() {
+            if let Some(ref pr) = w.publisher_root {
+                let clean = pr.trim();
+                if !clean.is_empty() {
+                    set.insert(clean.to_string());
+                }
+            }
+        }
+        set.into_iter().collect()
     };
-    for root in contact_roots {
+    for root in roots {
         spawn_public_profile_watcher(node, &root);
     }
 }

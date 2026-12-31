@@ -167,6 +167,8 @@ const SUBVERSE_MODULE_SRC: &str = include_str!("subverse.kcats");
 const SUBVERSE_REPL_MODULE_SRC: &str = include_str!("subverse_repl.kcats");
 const DEFAULT_CHAT_WEAVER_SRC: &str = include_str!("chat_weaver.kcats");
 const BATTERIES_SRC: &str = include_str!("batteries.kcats");
+pub(crate) const UNKNOWN_PUBLIC_NAME: &str = "No public name";
+
 pub(crate) const DEFAULT_TUTORIAL_PUBLISHER_ROOT: &str =
     "IujUYEIV79ObinRtN6sAWoR6MkOQvdnps-fAskk1fYk";
 
@@ -578,6 +580,7 @@ struct WeaveInstance {
     last_notify_error: Option<String>,
     room_id: Option<String>,
     peer_root: Option<String>,
+    publisher_root: Option<String>,
     peer_dh_pub: Option<Vec<u8>>,
     peer_author_pk: Option<Vec<u8>>,
     dm_out_secret: Option<[u8; 32]>,
@@ -725,6 +728,23 @@ impl ActivePairSession {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LocalProfileOverlayRecord {
+    pub(crate) subject_address: String,
+    pub(crate) display_name: String,
+    pub(crate) bio: String,
+    pub(crate) fields: Vec<ProfileFieldItem>,
+    pub(crate) updated_at_ms: i64,
+}
+
+impl LocalProfileOverlayRecord {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.display_name.trim().is_empty()
+            && self.bio.trim().is_empty()
+            && self.fields.iter().all(|f| f.value.trim().is_empty())
+    }
+}
+
 struct SessionInner {
     env: Environment,
     notify_dict: Dictionary,
@@ -756,6 +776,7 @@ struct SessionInner {
     persona_profiles: HashMap<String, PublicIdentity>,
     persona_role_caps: HashMap<String, HashMap<String, StreamWriteCap>>,
     persona_contacts: HashMap<String, HashMap<String, PeerContactInfo>>,
+    persona_overlays: HashMap<String, HashMap<String, LocalProfileOverlayRecord>>,
     active_root_address: String,
     public_identity: PublicIdentity,
     role_caps: HashMap<String, StreamWriteCap>,
