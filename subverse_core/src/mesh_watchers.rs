@@ -716,11 +716,6 @@ pub(crate) fn hydrate_sibling_role_streams_for_epoch_deferred(
             .entry(pkeys.root_address.clone())
             .or_default();
         apply_contacts_role_items(&c_items, p_contacts, &mut guard.intro_statuses);
-        let p_overlays = guard
-            .persona_overlays
-            .entry(pkeys.root_address.clone())
-            .or_default();
-        apply_overlay_role_items(&c_items, p_overlays);
         if pkeys.root_address == guard.active_root_address {
             guard.contacts = p_contacts.clone();
         }
@@ -1744,9 +1739,15 @@ pub(crate) async fn materialize_snippet_event_async(
 
     let stats = {
         let mut store = store_arc.lock().unwrap();
-        store
+        let st = store
             .apply_view_entity_diff(&view_sid, &target_id, &nodes, &edges, ts)
-            .map_err(|err| format!("apply_view_entity_diff({view_sid}, {target_id}) failed: {err:?}"))?
+            .map_err(|err| format!("apply_view_entity_diff({view_sid}, {target_id}) failed: {err:?}"))?;
+        if st.total_writes() > 0 {
+            let _ = store
+                .connection()
+                .execute("UPDATE commit_clock SET seq = seq + 1 WHERE id = 1", []);
+        }
+        st
     };
     if stats.total_writes() > 0 {
         kcats_db::notify_local_stream(db_path, &view_sid);
@@ -3702,30 +3703,31 @@ pub(crate) fn spawn_role_stream_watcher(
                                     g.intro_statuses.insert(inv_id, st);
                                 }
                             }
-                            Some("LocalProfileOverlay") => {
-                                if let Some(rec) = parse_local_profile_overlay_item(&ev_item) {
+                            Some("Snippet") => {
+                                let (owner_rid, owner_addr) = {
+                                    let g = node_live.inner.lock().unwrap();
+                                    let ok = owner_root_opt
+                                        .as_deref()
+                                        .and_then(|r| g.personas_keys.get(r).cloned())
+                                        .unwrap_or_else(|| node_live.keys_snapshot());
+                                    (ok.root_id_bytes, ok.root_address)
+                                };
+                                if let Ok(Some((view_sid, _))) = materialize_snippet_event_async(
+                                    &node_live.db_path,
+                                    &read_cap.stream_id,
+                                    &owner_rid,
+                                    &ev_item,
+                                )
+                                .await
+                                {
+                                    grant_stream_to_persona(
+                                        &node_live.db_path,
+                                        &owner_addr,
+                                        &view_sid,
+                                    );
                                     let wids_to_notify: Vec<String> = {
-                                        let mut g = node_live.inner.lock().unwrap();
-                                        let target_owner = owner_root_opt
-                                            .clone()
-                                            .unwrap_or_else(|| g.active_root_address.clone());
-                                        let omap = g
-                                            .persona_overlays
-                                            .entry(target_owner)
-                                            .or_default();
-                                        let replace = omap
-                                            .get(&rec.subject_address)
-                                            .is_none_or(|prev| rec.updated_at_ms >= prev.updated_at_ms);
-                                        if replace {
-                                            if rec.is_empty() {
-                                                omap.remove(&rec.subject_address);
-                                            } else {
-                                                omap.insert(rec.subject_address.clone(), rec);
-                                            }
-                                            g.weaves.keys().cloned().collect()
-                                        } else {
-                                            Vec::new()
-                                        }
+                                        let g = node_live.inner.lock().unwrap();
+                                        g.weaves.keys().cloned().collect()
                                     };
                                     for wid in wids_to_notify {
                                         node_live

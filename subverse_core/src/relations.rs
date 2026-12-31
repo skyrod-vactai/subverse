@@ -20,7 +20,7 @@ pub(crate) fn read_db_commit_seq(db_path: &Path) -> Option<i64> {
 impl SubverseNode {
     /// Returns `commit_clock`-cached `SubverseIdentity` display names from `GraphStore`.
     /// Must NOT be called while holding `self.inner`.
-    pub(crate) fn cached_identity_names(&self) -> Arc<HashMap<String, String>> {
+    pub(crate) fn cached_identity_names(&self) -> Arc<LoadedIdentityNames> {
         if let Some(clock_seq) = read_db_commit_seq(&self.db_path) {
             {
                 let guard = self.db_relations_cache.lock().unwrap();
@@ -42,7 +42,7 @@ impl SubverseNode {
     pub(crate) fn cached_db_relations(
         &self,
     ) -> (
-        Arc<HashMap<String, String>>,
+        Arc<LoadedIdentityNames>,
         Arc<HashMap<String, (u32, u32)>>,
     ) {
         let fb_edges: Vec<(String, String, String)> = {
@@ -109,25 +109,33 @@ impl SubverseNode {
     }
 }
 
-/// Loads authoritative `address -> display_name` from local `GraphStore` `SubverseIdentity` nodes,
-/// preferring the latest `updated_at_ms` (and self-asserted rows on timestamp ties).
+/// Loads `SubverseIdentity` display names from `GraphStore`, partitioned into:
+/// - `public_names`: self-asserted (`_asserter == address`) rows (`address -> display_name`)
+/// - `contact_view_names`: materialized `view:*` assertions (`view_stream_id -> address -> (ts, display_name)`),
+///   so any persona's `"contacts"` view stream (`_asserter == owner_root`) cleanly overrides public assertions.
 /// Must NOT be called while holding `self.inner`.
-pub(crate) fn load_subverse_identity_names(db_path: &Path) -> HashMap<String, String> {
-    let mut best: HashMap<String, (bool, i64, String)> = HashMap::new();
+pub(crate) fn load_subverse_identity_names(db_path: &Path) -> LoadedIdentityNames {
+    let mut best_public: HashMap<String, (bool, i64, String)> = HashMap::new();
+    let mut contact_view_names: HashMap<String, HashMap<String, (i64, String)>> = HashMap::new();
     let Ok(shared) = kcats_db::open_shared_store(db_path) else {
-        return HashMap::new();
+        return LoadedIdentityNames::default();
     };
     let Ok(store) = shared.lock() else {
-        return HashMap::new();
+        return LoadedIdentityNames::default();
     };
     let Ok(res) = store.execute_cypher(
-        "MATCH (s:SubverseIdentity) RETURN s.address AS addr, s.display_name AS dn, s.name AS n, s.updated_at_ms AS ts, s._asserter AS asserter",
+        "MATCH (s:SubverseIdentity) RETURN s.address AS addr, s.display_name AS dn, s.name AS n, s.updated_at_ms AS ts, s._asserter AS asserter, s._stream_id AS sid, s._stream_kind AS skind",
         &HashMap::new(),
     ) else {
-        return HashMap::new();
+        return LoadedIdentityNames::default();
     };
     for row in &res.rows {
-        let Some(addr) = row.get("addr").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(addr) = row
+            .get("addr")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         let name = row
@@ -148,105 +156,302 @@ pub(crate) fn load_subverse_identity_names(db_path: &Path) -> HashMap<String, St
             .get("ts")
             .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
             .unwrap_or(0);
-        let self_asserted = row.get("asserter").and_then(|v| v.as_str()) == Some(addr);
-        let replace = match best.get(addr) {
-            None => true,
-            Some(&(prev_sa, prev_ts, _)) => (self_asserted, ts) >= (prev_sa, prev_ts),
-        };
-        if replace {
-            best.insert(addr.to_string(), (self_asserted, ts, clean_name.to_string()));
+        let asserter = row.get("asserter").and_then(|v| v.as_str()).unwrap_or("");
+        let skind = row.get("skind").and_then(|v| v.as_str()).unwrap_or("");
+        let sid = row.get("sid").and_then(|v| v.as_str()).unwrap_or("");
+
+        if skind == "view" && !sid.is_empty() {
+            let per_stream = contact_view_names.entry(sid.to_string()).or_default();
+            let replace_v = per_stream
+                .get(addr)
+                .is_none_or(|&(prev_ts, _)| ts >= prev_ts);
+            if replace_v {
+                per_stream.insert(addr.to_string(), (ts, clean_name.to_string()));
+            }
+        }
+        if asserter == addr {
+            let is_view = skind == "view";
+            let replace = match best_public.get(addr) {
+                None => true,
+                Some(&(prev_v, prev_ts, _)) => (is_view, ts) >= (prev_v, prev_ts),
+            };
+            if replace {
+                best_public.insert(addr.to_string(), (is_view, ts, clean_name.to_string()));
+            }
         }
     }
-    best.into_iter().map(|(k, (_, _, v))| (k, v)).collect()
+    LoadedIdentityNames {
+        public_names: best_public.into_iter().map(|(k, (_, _, v))| (k, v)).collect(),
+        contact_view_names,
+    }
+}
+
+/// Extracts `(display_name, bio, fields, updated_at_ms)` from a hydrated `SubverseIdentity` entity tree
+/// (`has_phone`, `has_email`, `works_at`, `lives_at`), falling back to `vcard` if no graph sub-nodes exist.
+pub(crate) fn extract_profile_from_subverse_identity_item(
+    item: &Item,
+    publish_public_flag: bool,
+) -> (String, String, Vec<ProfileFieldItem>, i64) {
+    let Some(e) = extract_assoc_entries(item) else {
+        return (String::new(), String::new(), Vec::new(), 0);
+    };
+    let name = e
+        .get("display_name")
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            e.get("name")
+                .and_then(item_as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    let mut bio = e
+        .get("bio")
+        .and_then(item_as_str)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let ts = e
+        .get("updated_at_ms")
+        .and_then(mapper::item_as_i64)
+        .unwrap_or(0);
+
+    let mut fields = Vec::new();
+    let mut extract_rel = |rel_key: &str,
+                           kind: ProfileFieldKind,
+                           val_prop: &str,
+                           default_lbl: &str| {
+        let Some(rel_item) = e.get(rel_key) else {
+            return;
+        };
+        let Some(map_entries) = extract_assoc_entries(rel_item) else {
+            return;
+        };
+        for (slot_key, child) in map_entries {
+            let Some(ce) = extract_assoc_entries(&child) else {
+                continue;
+            };
+            let Some(val) = ce
+                .get(val_prop)
+                .and_then(item_as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let lbl = ce
+                .get("label")
+                .and_then(item_as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if slot_key == "primary" || slot_key.is_empty() {
+                        default_lbl.to_string()
+                    } else {
+                        default_lbl.to_string()
+                    }
+                });
+            fields.push(ProfileFieldItem {
+                kind,
+                label: lbl,
+                value: val,
+                publish_public: publish_public_flag,
+            });
+        }
+    };
+    extract_rel("has_phone", ProfileFieldKind::Phone, "number", "Phone");
+    extract_rel("has_email", ProfileFieldKind::Email, "address", "Email");
+    extract_rel(
+        "works_at",
+        ProfileFieldKind::Organization,
+        "name",
+        "Organization",
+    );
+    extract_rel(
+        "lives_at",
+        ProfileFieldKind::Address,
+        "street_line1",
+        "Address",
+    );
+
+    if fields.is_empty() {
+        if let Some(vcard) = e
+            .get("vcard")
+            .and_then(item_as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            let draft = intro::build_profile_draft_from_vcard(&vcard);
+            if bio.is_empty() && !draft.bio.trim().is_empty() {
+                bio = draft.bio.trim().to_string();
+            }
+            for mut f in draft.fields {
+                if !f.value.trim().is_empty() {
+                    f.publish_public = publish_public_flag;
+                    fields.push(f);
+                }
+            }
+        }
+    }
+
+    (name, bio, fields, ts)
+}
+
+/// Loads both **their** self-asserted `SubverseIdentity` (`_asserter == subject_address`) and
+/// **our** contact-stream `SubverseIdentity` (`view:<contacts_sid>`, `_asserter == our_root`)
+/// for `subject_address` from `GraphStore`.
+pub(crate) fn load_identity_assertions_for_address(
+    db_path: &Path,
+    subject_address: &str,
+    contacts_view_sids: &[String],
+) -> (
+    (String, String, Vec<ProfileFieldItem>),
+    Option<(String, String, Vec<ProfileFieldItem>)>,
+) {
+    let clean = subject_address.trim();
+    if clean.is_empty() {
+        return ((String::new(), String::new(), Vec::new()), None);
+    }
+    let Ok(shared) = kcats_db::open_shared_store(db_path) else {
+        return ((String::new(), String::new(), Vec::new()), None);
+    };
+    let Ok(store) = shared.lock() else {
+        return ((String::new(), String::new(), Vec::new()), None);
+    };
+    let target_id = format!("subverse_{clean}");
+
+    // 1. Their self-asserted public profile (`_asserter == subject_address`).
+    let mut best_public: Option<((bool, i64, i64), (String, String, Vec<ProfileFieldItem>))> = None;
+    if let Ok(mut stmt) = store.connection().prepare(
+        "SELECT _stream_id, _stream_kind, properties, timestamp
+         FROM current_nodes
+         WHERE type = 'SubverseIdentity'
+           AND _asserter = ?1
+           AND (id = ?2 OR json_extract(properties, '$.address') = ?1)",
+    ) {
+        if let Ok(rows) = stmt.query_map([clean, target_id.as_str()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                let (sid, skind, props_json, row_ts) = row;
+                let is_view = skind == "view";
+                let parsed = if is_view {
+                    store
+                        .load_view_entity_tree(&sid, &target_id)
+                        .ok()
+                        .and_then(|snap| {
+                            kcats::types::container::pipe::materialize::hydrate_typed_item(
+                                &target_id, &snap,
+                            )
+                            .ok()
+                            .flatten()
+                        })
+                        .map(|it| extract_profile_from_subverse_identity_item(&it, true))
+                } else {
+                    None
+                };
+                let (name, bio, fields, prop_ts) = match parsed {
+                    Some(p) => p,
+                    None => {
+                        let val: serde_json::Value =
+                            serde_json::from_str(&props_json).unwrap_or_default();
+                        let dn = val
+                            .get("display_name")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                val.get("name")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            })
+                            .unwrap_or("")
+                            .to_string();
+                        let bio_prop = val
+                            .get("bio")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .to_string();
+                        let vcard = val
+                            .get("vcard")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let ts = val
+                            .get("updated_at_ms")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let (eff_bio, fs) = if !vcard.is_empty() {
+                            let draft = intro::build_profile_draft_from_vcard(vcard);
+                            let b = if !bio_prop.is_empty() {
+                                bio_prop
+                            } else {
+                                draft.bio.trim().to_string()
+                            };
+                            let fs = draft
+                                .fields
+                                .into_iter()
+                                .filter(|f| !f.value.trim().is_empty())
+                                .map(|mut f| {
+                                    f.publish_public = true;
+                                    f
+                                })
+                                .collect();
+                            (b, fs)
+                        } else {
+                            (bio_prop, Vec::new())
+                        };
+                        (dn, eff_bio, fs, ts)
+                    }
+                };
+                let rank = (is_view, prop_ts, row_ts);
+                if best_public.as_ref().is_none_or(|(prev_r, _)| rank >= *prev_r) {
+                    best_public = Some((rank, (name, bio, fields)));
+                }
+            }
+        }
+    }
+    let theirs = best_public
+        .map(|(_, p)| p)
+        .unwrap_or_else(|| (String::new(), String::new(), Vec::new()));
+
+    // 2. Our contact assertion (`view:<contacts_sid>`, `_asserter == our_persona_root`).
+    let mut best_ours: Option<(i64, (String, String, Vec<ProfileFieldItem>))> = None;
+    for vsid in contacts_view_sids {
+        let Ok(snap) = store.load_view_entity_tree(vsid, &target_id) else {
+            continue;
+        };
+        let Ok(Some(item)) =
+            kcats::types::container::pipe::materialize::hydrate_typed_item(&target_id, &snap)
+        else {
+            continue;
+        };
+        let (name, bio, fields, ts) = extract_profile_from_subverse_identity_item(&item, false);
+        let non_empty =
+            !name.is_empty() || !bio.is_empty() || fields.iter().any(|f| !f.value.trim().is_empty());
+        if non_empty && best_ours.as_ref().is_none_or(|(prev_ts, _)| ts >= *prev_ts) {
+            best_ours = Some((ts, (name, bio, fields)));
+        }
+    }
+
+    (theirs, best_ours.map(|(_, p)| p))
 }
 
 /// Loads the latest public `SubverseIdentity` assertions (`display_name`, `bio`, `fields`)
-/// for a single `subject_address` from `GraphStore`, preferring self-asserted rows and newest `updated_at_ms`.
+/// for a single `subject_address` from `GraphStore`.
 pub(crate) fn load_public_profile_for_address(
     db_path: &Path,
     subject_address: &str,
 ) -> (String, String, Vec<ProfileFieldItem>) {
-    let clean = subject_address.trim();
-    if clean.is_empty() {
-        return (String::new(), String::new(), Vec::new());
-    }
-    let Ok(shared) = kcats_db::open_shared_store(db_path) else {
-        return (String::new(), String::new(), Vec::new());
-    };
-    let Ok(store) = shared.lock() else {
-        return (String::new(), String::new(), Vec::new());
-    };
-    let mut params = HashMap::new();
-    params.insert("addr".to_string(), serde_json::Value::String(clean.to_string()));
-    let Ok(res) = store.execute_cypher(
-        "MATCH (s:SubverseIdentity) WHERE s.address = $addr RETURN s.display_name AS dn, s.name AS n, s.bio AS bio, s.vcard AS vcard, s.updated_at_ms AS ts, s._asserter AS asserter",
-        &params,
-    ) else {
-        return (String::new(), String::new(), Vec::new());
-    };
-    let mut best: Option<(bool, i64, String, String, Vec<ProfileFieldItem>)> = None;
-    for row in &res.rows {
-        let name = row
-            .get("dn")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                row.get("n")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or("")
-            .to_string();
-        let bio_prop = row
-            .get("bio")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        let vcard = row
-            .get("vcard")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
-        let (eff_bio, fields) = if !vcard.is_empty() {
-            let draft = intro::build_profile_draft_from_vcard(vcard);
-            let b = if !bio_prop.is_empty() {
-                bio_prop
-            } else {
-                draft.bio.trim().to_string()
-            };
-            let fs: Vec<ProfileFieldItem> = draft
-                .fields
-                .into_iter()
-                .filter(|f| !f.value.trim().is_empty())
-                .map(|mut f| {
-                    f.publish_public = true;
-                    f
-                })
-                .collect();
-            (b, fs)
-        } else {
-            (bio_prop, Vec::new())
-        };
-        let ts = row
-            .get("ts")
-            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
-            .unwrap_or(0);
-        let self_asserted = row.get("asserter").and_then(|v| v.as_str()) == Some(clean);
-        let replace = match best {
-            None => true,
-            Some((prev_sa, prev_ts, _, _, _)) => (self_asserted, ts) >= (prev_sa, prev_ts),
-        };
-        if replace {
-            best = Some((self_asserted, ts, name, eff_bio, fields));
-        }
-    }
-    match best {
-        Some((_, _, name, bio, fields)) => (name, bio, fields),
-        None => (String::new(), String::new(), Vec::new()),
-    }
+    load_identity_assertions_for_address(db_path, subject_address, &[]).0
 }
 
 /// Extracted metadata for scope routing, in-place replacement, and rollup badges on any weave item.
@@ -937,25 +1142,36 @@ pub(crate) fn query_item_relations(
     (responses, cited_by)
 }
 
-/// Builds the authoritative local `author_id -> display_name` map:
-/// synced `SubverseIdentity` profiles -> `"anon"` -> local contacts (petname) -> own persona.
-pub(crate) fn build_known_author_names(
-    mut names: HashMap<String, String>,
+/// Builds the authoritative local `author_id -> display_name` map as an implicit weave:
+/// offline contact fallback -> synced self-asserted `SubverseIdentity` -> own persona ->
+/// our contact-stream `SubverseIdentity` assertions (`view:<contacts_sid>`, ours overrides theirs).
+pub(crate) fn build_known_author_names<B: std::borrow::Borrow<LoadedIdentityNames>>(
+    db_names_in: B,
     guard: &SessionInner,
 ) -> HashMap<String, String> {
+    let db_names = db_names_in.borrow();
+    let mut names: HashMap<String, String> = HashMap::new();
     names.insert("anon".to_string(), "Anonymous".to_string());
+    // 1. Offline contact fallbacks (before public profile syncs).
     for cmap in guard.persona_contacts.values() {
         for (root_addr, c) in cmap {
-            if !c.device_name.trim().is_empty() {
+            if !c.device_name.trim().is_empty() && c.device_name != crate::UNKNOWN_PUBLIC_NAME {
                 names.insert(root_addr.clone(), c.device_name.clone());
             }
         }
     }
     for (root_addr, c) in &guard.contacts {
-        if !c.device_name.trim().is_empty() {
+        if !c.device_name.trim().is_empty() && c.device_name != crate::UNKNOWN_PUBLIC_NAME {
             names.insert(root_addr.clone(), c.device_name.clone());
         }
     }
+    // 2. Their self-asserted public SubverseIdentity names (`_asserter == address`).
+    for (addr, pub_name) in &db_names.public_names {
+        if !addr.is_empty() && !pub_name.trim().is_empty() {
+            names.insert(addr.clone(), pub_name.clone());
+        }
+    }
+    // 3. Own local personas.
     for (addr, prof) in &guard.persona_profiles {
         if !addr.is_empty() && !prof.display_name.trim().is_empty() {
             names.insert(addr.clone(), prof.display_name.clone());
@@ -969,23 +1185,42 @@ pub(crate) fn build_known_author_names(
             guard.public_identity.display_name.clone(),
         );
     }
-    // Local profile overlays take highest priority over remote public assertions and contact defaults.
-    for (owner_root, omap) in &guard.persona_overlays {
-        if owner_root == &guard.active_root_address {
-            continue;
-        }
-        for (subj_addr, ov) in omap {
-            if !subj_addr.is_empty() && !ov.display_name.trim().is_empty() {
-                names.insert(subj_addr.clone(), ov.display_name.trim().to_string());
+    // 4. Our contact-stream `SubverseIdentity` assertions (`view:<contacts_sid>`): ours overrides theirs.
+    let mut apply_persona_contact_views = |p_root: &str| {
+        let Some(pkeys) = guard.personas_keys.get(p_root) else {
+            return;
+        };
+        let proles = guard
+            .persona_role_caps
+            .get(p_root)
+            .unwrap_or(&guard.role_caps);
+        let mut best_for_persona: HashMap<String, (i64, String)> = HashMap::new();
+        for csid in pkeys.all_contacts_stream_ids(proles) {
+            let vsid = format!("view:{csid}");
+            if let Some(smap) = db_names.contact_view_names.get(&vsid) {
+                for (subj_addr, (ts, dname)) in smap {
+                    if !subj_addr.is_empty() && !dname.trim().is_empty() {
+                        let replace = best_for_persona
+                            .get(subj_addr)
+                            .is_none_or(|(prev_ts, _)| *ts >= *prev_ts);
+                        if replace {
+                            best_for_persona.insert(subj_addr.clone(), (*ts, dname.clone()));
+                        }
+                    }
+                }
             }
+        }
+        for (subj_addr, (_, dname)) in best_for_persona {
+            names.insert(subj_addr, dname);
+        }
+    };
+    for p_root in &guard.personas_order {
+        if p_root != &guard.active_root_address {
+            apply_persona_contact_views(p_root);
         }
     }
-    if let Some(active_omap) = guard.persona_overlays.get(&guard.active_root_address) {
-        for (subj_addr, ov) in active_omap {
-            if !subj_addr.is_empty() && !ov.display_name.trim().is_empty() {
-                names.insert(subj_addr.clone(), ov.display_name.trim().to_string());
-            }
-        }
+    if !guard.active_root_address.is_empty() {
+        apply_persona_contact_views(&guard.active_root_address);
     }
     // Map each known device's deterministic `backup_manifest` stream_id to its device name
     // so BackupHealth cards show meaningful device names (both this device and paired siblings).

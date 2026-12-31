@@ -1056,15 +1056,15 @@ When two cryptographic Subverse identities `X` and `Y` **mutually** assert `(sub
 
 ---
 
-## Local Profile Overlays & Introduction Conflict Handling
+## Local Contact Assertions (Implicit Profile Weave) & Introduction Conflict Handling
 
 Subverse never renders raw or truncated cryptographic root IDs as human-readable author names (unnamed identities display as **`No public name`** alongside their deterministic VisualHash face avatar).
 
-- **Opening a Profile & Adding a Local Overlay**: Click or tap any displayed author name (or **`No public name`**) on a message or document card, **`👤 Profile`** in a peer weave header, or **`👤 Profile / Overlay`** inside Peek ID.
-  - The modal displays the person's read-only **Public Assertions** (display name, bio, phone/email/org/address) alongside an editable **My Local Overlay** section.
-  - Saving a local overlay stores a private `LocalProfileOverlay` record in your active persona's encrypted `"contacts"` role stream (syncing across your paired devices) and overrides the person's public assertions locally without modifying their public profile.
-  - Clearing the overlay reverts immediately to their public assertions.
+- **Same Contact Schema, Distinguished by `_asserter`**:
+  - Clicking or tapping any displayed author name (or **`No public name`**) on a message or document card, **`👤 Profile`** in a peer weave header, or **`👤 Profile / Overlay`** inside Peek ID opens a unified **Merged Profile** card.
+  - Under the hood, no separate overlay schema is used: saving local fields writes a `Snippet` targeting `subverse_<address>` using the standard `SubverseIdentity` + `EmailAddress` / `PhoneNumber` / `Organization` / `PostalAddress` contact schema into your active persona's encrypted `"contacts"` role stream (`view:<contacts_sid>`, with `_asserter` set to your persona root).
+  - Across author labels, `Trusted Peers`, and the profile modal, Subverse implicitly weaves your `"contacts"` stream assertions over their self-asserted public stream (`_asserter == address`) so your non-empty assertions override theirs while blank fields let their public assertions shine through. Resetting overrides tombstones your `view:<contacts_sid>` entity back to their public assertions.
 - **Brokered Introductions (`🔗 Introduce…`)**:
-  - When introducing two contacts, Subverse checks for conflicts between your local overlays and each contact's public profile fields.
+  - When introducing two contacts, Subverse compares your `"contacts"` assertions (`_asserter == you`) against each contact's self-asserted public `SubverseIdentity` (`_asserter == subject`).
   - If there are **no conflicts**, introductions send immediately without extra prompts.
-  - If any overlay field differs from the contact's public field (including when their public field is blank), a conflict chooser appears for **only the conflicting fields**, defaulting every field to **Public** (even if blank) unless you explicitly select **My Overlay**.
+  - If any field you asserted differs from their public field (including when their public field is blank), a conflict chooser appears for **only the conflicting fields**, defaulting every field to **Public** (even if blank) unless you explicitly select **My Overlay**.

@@ -313,7 +313,7 @@ impl SubverseNode {
             let dst_name = label
                 .clone()
                 .or_else(|| guard.contacts.get(&target_clean).map(|c| c.device_name.clone()))
-                .unwrap_or_else(|| target_clean.clone());
+                .unwrap_or_default();
             queue_role_write(
                 &keys,
                 &mut guard,

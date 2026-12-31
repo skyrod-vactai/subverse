@@ -295,19 +295,26 @@ fun IdentityProfileOverlaySheet(
     var overlayBio by remember(profile.address, profile.overlayBio) {
         mutableStateOf(profile.overlayBio)
     }
-    val overlayFields = remember(profile.address, profile.overlayFields) {
+    val overlayFields = remember(profile.address, profile.overlayFields, profile.publicFields) {
         mutableStateListOf<ProfileFieldItem>().apply {
-            if (profile.overlayFields.isNotEmpty()) {
-                addAll(profile.overlayFields)
-            } else {
-                addAll(
-                    listOf(
-                        ProfileFieldItem(ProfileFieldKind.PHONE, "Phone", "", false),
-                        ProfileFieldItem(ProfileFieldKind.EMAIL, "Email", "", false),
-                        ProfileFieldItem(ProfileFieldKind.ORGANIZATION, "Organization", "", false),
-                        ProfileFieldItem(ProfileFieldKind.ADDRESS, "Address", "", false)
-                    )
-                )
+            addAll(profile.overlayFields)
+            profile.publicFields.forEach { pf ->
+                val covered = any { of ->
+                    of.kind == pf.kind && of.label.trim().equals(pf.label.trim(), ignoreCase = true)
+                }
+                if (!covered) {
+                    add(ProfileFieldItem(pf.kind, pf.label, "", false))
+                }
+            }
+            listOf(
+                ProfileFieldKind.PHONE to "Phone",
+                ProfileFieldKind.EMAIL to "Email",
+                ProfileFieldKind.ORGANIZATION to "Organization",
+                ProfileFieldKind.ADDRESS to "Address"
+            ).forEach { (k, lbl) ->
+                if (none { it.kind == k }) {
+                    add(ProfileFieldItem(k, lbl, "", false))
+                }
             }
         }
     }
@@ -343,79 +350,56 @@ fun IdentityProfileOverlaySheet(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = if (profile.hasOverlay) {
-                            "Local overlay active · Tap avatar to copy ID"
-                        } else {
-                            "Public assertions · Tap avatar to copy ID"
-                        },
+                        text = "Merged profile (your contact fields override their public assertions)",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                }
-            }
-
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Text(
-                        text = "THEIR PUBLIC ASSERTIONS (READ-ONLY)",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "Name: ${profile.publicDisplayName.ifBlank { "No public name" }}",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                    if (profile.publicBio.isNotBlank()) {
-                        Text(
-                            text = "Bio: ${profile.publicBio}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    profile.publicFields.filter { it.value.isNotBlank() }.forEach { pf ->
-                        Text(
-                            text = "${pf.label}: ${pf.value}",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
                 }
             }
 
             HorizontalDivider()
 
-            Text(
-                text = "My Local Overlay (Private · Overrides Public Locally)",
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold
-            )
-
+            val pubNameHint = profile.publicDisplayName.takeIf { it.isNotBlank() }
+                ?.let { "Public: $it" }
+                ?: "Public: No public name"
             OutlinedTextField(
                 value = overlayName,
                 onValueChange = { overlayName = it },
-                label = { Text("Local Display Name Override") },
-                placeholder = { Text("Leave blank to use public name") },
+                label = {
+                    Text(if (overlayName.isNotBlank()) "Name (Yours · $pubNameHint)" else "Name ($pubNameHint)")
+                },
+                placeholder = { Text(profile.publicDisplayName.ifBlank { "Type local name…" }) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
 
+            val pubBioHint = profile.publicBio.takeIf { it.isNotBlank() }
+                ?.let { "Public" }
+                ?: "Local note"
             OutlinedTextField(
                 value = overlayBio,
                 onValueChange = { overlayBio = it },
-                label = { Text("Local Note / Bio Override") },
+                label = {
+                    Text(if (overlayBio.isNotBlank()) "Bio / Note (Yours)" else "Bio / Note ($pubBioHint)")
+                },
+                placeholder = { Text(profile.publicBio.ifBlank { "Optional local note…" }) },
                 minLines = 2,
                 maxLines = 4,
                 modifier = Modifier.fillMaxWidth()
             )
 
             overlayFields.forEachIndexed { idx, field ->
+                val pubMatch = profile.publicFields
+                    .firstOrNull { pf ->
+                        pf.kind == field.kind && pf.label.trim().equals(field.label.trim(), ignoreCase = true)
+                    }
+                    ?: profile.publicFields.firstOrNull { pf -> pf.kind == field.kind }
+                val pubVal = pubMatch?.value?.takeIf { it.isNotBlank() }
+                val srcTag = when {
+                    field.value.isNotBlank() -> "Yours"
+                    pubVal != null -> "Public"
+                    else -> null
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -426,7 +410,12 @@ fun IdentityProfileOverlaySheet(
                         onValueChange = { newVal ->
                             overlayFields[idx] = field.copy(value = newVal)
                         },
-                        label = { Text("${field.label} Override") },
+                        label = {
+                            Text(if (srcTag != null) "${field.label} ($srcTag)" else field.label)
+                        },
+                        placeholder = {
+                            Text(pubVal ?: "Optional ${field.label.lowercase()}…")
+                        },
                         singleLine = true,
                         modifier = Modifier.weight(1f)
                     )
@@ -482,15 +471,15 @@ fun IdentityProfileOverlaySheet(
                                 withContext(Dispatchers.Main) {
                                     saving = false
                                     if (res.ok) {
-                                        onSaved("Cleared local profile overlay")
+                                        onSaved("Reset local contact overrides")
                                     } else {
-                                        errorMsg = res.errorMessage ?: "Failed to clear overlay"
+                                        errorMsg = res.errorMessage ?: "Failed to reset overrides"
                                     }
                                 }
                             }
                         }
                     ) {
-                        Text("Clear")
+                        Text("Reset Overrides")
                     }
                 }
                 TextButton(
@@ -514,15 +503,15 @@ fun IdentityProfileOverlaySheet(
                             withContext(Dispatchers.Main) {
                                 saving = false
                                 if (res.ok) {
-                                    onSaved("Saved local profile overlay")
+                                    onSaved("Saved contact profile")
                                 } else {
-                                    errorMsg = res.errorMessage ?: "Failed to save overlay"
+                                    errorMsg = res.errorMessage ?: "Failed to save contact profile"
                                 }
                             }
                         }
                     }
                 ) {
-                    Text(if (saving) "Saving…" else "Save Overlay")
+                    Text(if (saving) "Saving…" else "Save")
                 }
             }
         }

@@ -1418,17 +1418,11 @@ pub(crate) fn spawn_weave_input_watchers(
                 let msg_author_id = extract_assoc_entries(&msg_item)
                     .and_then(|e| e.get("author_id").and_then(item_as_str))
                     .unwrap_or_default();
-                let db_author_names = (*node_live.cached_identity_names()).clone();
+                let db_author_names = node_live.cached_identity_names();
                 let msg_for_notify = msg_item.clone();
                 let (notif_body, inserted, was_replacement, replay_target_opt, watch_sender_root) = {
                     let mut g = node_live.inner.lock().unwrap();
-                    let mut author_names = db_author_names;
-                    author_names.insert(self_root.clone(), g.public_identity.display_name.clone());
-                    for (addr, info) in &g.contacts {
-                        if !info.device_name.trim().is_empty() {
-                            author_names.insert(addr.clone(), info.device_name.clone());
-                        }
-                    }
+                    let author_names = build_known_author_names(db_author_names, &g);
                     let nb = message_body_for_notification(
                         &node_live.db_path,
                         &msg_item,

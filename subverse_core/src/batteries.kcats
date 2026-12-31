@@ -675,13 +675,25 @@
   [default? 🔳]
   [description "Automatic directory of Subverse peers, contacts, and publishers in your trust graph."]
   [note "**🤝 Trusted Peers — Automatic View**\n\nCryptographic Subverse peers and public publishers in your trust graph — people you paired with via QR, accepted introductions from, or `follow`ed — appear here automatically.\n\n*(Looking for your phone or computer's local address book instead? Enable **📇 Device Contacts Sync** from Starter Weaves.) This note disappears once your first trusted peer appears.*"]
-  [program [[[load-peers
+  [program [[[merge-ident
+              [[second [string?] 🛡️ [🗑️ 📏 0 >] [✅] ⚖️ ▶️] 🧲 ▶️
+               [🍫 [🎁] 🪄 assign] 🪜 ▶️]]
+             [tag-tier
+              [[over over [asserter] 🔍 contains? [is_ours] 🔀 assign
+                [i asserter skind is_ours]
+                [[address] 🔍 = [1] ["view" = [[2] [0] ↔️] [0] ↔️] ↔️]
+                🤹 [[i] 🔍] 🪄 [tier i] label] 🚜 ▶️ •🗑️]]
+             [load-peers
               [node [personas trust-scope] 🔍 "all" ask 📤 •🗑️
                👥 [second] 🚜 ▶️ set
-               🔀 [🎁 [[i? SubverseIdentity]] 🔗 [i?] graph-query [[i] 🔍] 🚜 ▶️] 🚜🔗 ▶️
-               [[address] 🔍 [string?] 🛡️ [🗑️ [📏 0 >] 🛡️ [🗑️ over 🔀 contains? ☯️] [🔳] ⚖️ ▶️] [🔳] ⚖️ ▶️] 🧲 ▶️ •🗑️
-               [[bio updated_at_ms] [[string?] 🛡️ [🗑️ 📏] [0] ⚖️ ▶️ 1000000000000 * 🔀 0 or +] 🤹 •🗑️] sort
-               [👥 [address] 🔍 🔀 pair] 🚜 ▶️ association [second] 🚜 ▶️]]
+               🔀 [🎁 [[i? SubverseIdentity]] 🔗 [[i i?] [asserter i?._asserter] [skind i?._stream_kind]] graph-query] 🚜🔗 ▶️
+               [[i address] 🔍 [string?] 🛡️ [🗑️ [📏 0 >] 🛡️ [🗑️ over 🔀 contains? ☯️] [🔳] ⚖️ ▶️] [🔳] ⚖️ ▶️] 🧲 ▶️
+               tag-tier
+               [[tier i] [1000000000000000 * 🔀 [bio updated_at_ms] [[string?] 🛡️ [🗑️ 📏] [0] ⚖️ ▶️ 1000000000000 * 🔀 0 or +] 🤹 •🗑️ +] 🤹 •🗑️] sort
+               [[i] 🔍] 🚜 ▶️
+               🔳 association 🔀
+               [👥 [address] 🔍 🎁 🔀 [over over 🔍] 🪄 🔀 [🔀 merge-ident] [] ↔️ assign] 🪜 ▶️
+               [second] 🚜 ▶️]]
              [prep-peer
               [👥 [address] 🔍 "trusted_peer_" 🔀 🔗
                [replace_key] 🔀 assign [replace] ✅ assign [notify] 🔳 assign]]

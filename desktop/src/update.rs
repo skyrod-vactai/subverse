@@ -3443,36 +3443,37 @@ impl SubverseDesktop {
     pub(crate) fn open_identity_profile_modal(&mut self, addr: String) {
         self.peek_id = None;
         let prof = self.node.identity_profile(addr);
-        let fields = if prof.overlay_fields.is_empty() {
-            vec![
-                ProfileFieldItem {
-                    kind: ProfileFieldKind::Phone,
-                    label: "Phone".to_string(),
+        // Build unified woven field rows: start with any public fields + standard 4 kinds,
+        // filling `value` only where our contact stream asserts an override.
+        let mut fields: Vec<ProfileFieldItem> = prof.overlay_fields.clone();
+        for pf in &prof.public_fields {
+            let covered = fields.iter().any(|of| {
+                of.kind == pf.kind && of.label.trim().eq_ignore_ascii_case(pf.label.trim())
+            });
+            if !covered {
+                fields.push(ProfileFieldItem {
+                    kind: pf.kind,
+                    label: pf.label.clone(),
                     value: String::new(),
                     publish_public: false,
-                },
-                ProfileFieldItem {
-                    kind: ProfileFieldKind::Email,
-                    label: "Email".to_string(),
+                });
+            }
+        }
+        for (kind, default_lbl) in [
+            (ProfileFieldKind::Phone, "Phone"),
+            (ProfileFieldKind::Email, "Email"),
+            (ProfileFieldKind::Organization, "Organization"),
+            (ProfileFieldKind::Address, "Address"),
+        ] {
+            if !fields.iter().any(|f| f.kind == kind) {
+                fields.push(ProfileFieldItem {
+                    kind,
+                    label: default_lbl.to_string(),
                     value: String::new(),
                     publish_public: false,
-                },
-                ProfileFieldItem {
-                    kind: ProfileFieldKind::Organization,
-                    label: "Organization".to_string(),
-                    value: String::new(),
-                    publish_public: false,
-                },
-                ProfileFieldItem {
-                    kind: ProfileFieldKind::Address,
-                    label: "Address".to_string(),
-                    value: String::new(),
-                    publish_public: false,
-                },
-            ]
-        } else {
-            prof.overlay_fields.clone()
-        };
+                });
+            }
+        }
         self.identity_overlay_modal = Some(IdentityOverlayModalState {
             display_name: prof.overlay_display_name.clone(),
             bio: prof.overlay_bio.clone(),
@@ -3490,6 +3491,17 @@ impl SubverseDesktop {
         let p = Palette::for_theme(dark);
         let prof = &st.profile;
 
+        let pub_name_placeholder = if prof.public_display_name.trim().is_empty() {
+            "Public: No public name (type to set local name)".to_string()
+        } else {
+            format!("Public: {} (type to override locally)", prof.public_display_name)
+        };
+        let pub_bio_placeholder = if prof.public_bio.trim().is_empty() {
+            "Public bio: none (type to add local note)".to_string()
+        } else {
+            format!("Public: {}", prof.public_bio)
+        };
+
         let mut col = column![
             row![
                 visual_hash::visual_hash_badge(
@@ -3503,13 +3515,9 @@ impl SubverseDesktop {
                     selectable_text(prof.effective_display_name.as_str())
                         .size(16)
                         .color(p.text_primary),
-                    text(if prof.has_overlay {
-                        "Local overlay active · Click badge to copy Root ID"
-                    } else {
-                        "Showing public assertions · Click badge to copy Root ID"
-                    })
-                    .size(11)
-                    .color(p.text_muted),
+                    text("Merged profile (your contact assertions override their public fields)")
+                        .size(11)
+                        .color(p.text_muted),
                 ]
                 .spacing(1),
                 horizontal_space(),
@@ -3524,62 +3532,99 @@ impl SubverseDesktop {
         ]
         .spacing(10);
 
-        // Public assertions (read-only)
-        let pub_name = if prof.public_display_name.trim().is_empty() {
-            "No public name".to_string()
+        let name_badge = if !st.display_name.trim().is_empty() {
+            "Yours"
         } else {
-            prof.public_display_name.clone()
+            "Public"
         };
-        let mut pub_col = column![
-            text("THEIR PUBLIC ASSERTIONS (READ-ONLY)")
-                .size(10)
-                .color(p.text_muted),
-            selectable_text(format!("Name: {pub_name}"))
-                .size(12)
-                .color(p.text_primary),
-        ]
-        .spacing(4);
-        if !prof.public_bio.trim().is_empty() {
-            pub_col = pub_col.push(
-                selectable_text(format!("Bio: {}", prof.public_bio))
-                    .size(12)
-                    .color(p.text_muted),
-            );
-        }
-        for pf in &prof.public_fields {
-            if !pf.value.trim().is_empty() {
-                pub_col = pub_col.push(
-                    selectable_text(format!("{}: {}", pf.label, pf.value))
-                        .size(12)
-                        .color(p.text_primary),
-                );
-            }
-        }
-        col = col.push(
-            container(pub_col)
-                .padding(10)
-                .width(Length::Fill)
-                .style(chip_box(dark, 8.0)),
-        );
+        let bio_badge = if !st.bio.trim().is_empty() {
+            "Yours"
+        } else {
+            "Public"
+        };
 
-        // Editable local overlay
         let mut ov_col = column![
-            text("MY LOCAL OVERLAY (PRIVATE · OVERRIDES PUBLIC LOCALLY)")
-                .size(10)
-                .color(p.text_muted),
-            text_input(
-                "Local display name override (leave blank to use public)",
-                &st.display_name,
-            )
-            .size(13)
-            .on_input(Message::IdentityOverlayNameChanged),
-            text_input("Local note / bio override (optional)", &st.bio)
-                .size(13)
-                .on_input(Message::IdentityOverlayBioChanged),
+            row![
+                container(
+                    text("Name")
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_muted),
+                )
+                .width(Length::Fixed(92.0)),
+                text_input(&pub_name_placeholder, &st.display_name)
+                    .size(13)
+                    .on_input(Message::IdentityOverlayNameChanged)
+                    .width(Length::Fill),
+                container(text(name_badge).size(10).color(if name_badge == "Yours" {
+                    p.accent
+                } else {
+                    p.text_muted
+                }))
+                .padding([2, 6])
+                .style(chip_box(dark, 5.0)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            row![
+                container(
+                    text("Bio / Note")
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(p.text_muted),
+                )
+                .width(Length::Fixed(92.0)),
+                text_input(&pub_bio_placeholder, &st.bio)
+                    .size(13)
+                    .on_input(Message::IdentityOverlayBioChanged)
+                    .width(Length::Fill),
+                container(text(bio_badge).size(10).color(if bio_badge == "Yours" {
+                    p.accent
+                } else {
+                    p.text_muted
+                }))
+                .padding([2, 6])
+                .style(chip_box(dark, 5.0)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
         ]
         .spacing(7);
 
+        if !prof.public_bio.trim().is_empty() && st.bio.trim().is_empty() {
+            ov_col = ov_col.push(
+                container(
+                    selectable_text(prof.public_bio.as_str())
+                        .size(11)
+                        .color(p.text_muted),
+                )
+                .padding([4, 8])
+                .width(Length::Fill)
+                .style(chip_box(dark, 6.0)),
+            );
+        }
+
         for (idx, f) in st.fields.iter().enumerate() {
+            let pub_match = prof
+                .public_fields
+                .iter()
+                .find(|pf| {
+                    pf.kind == f.kind && pf.label.trim().eq_ignore_ascii_case(f.label.trim())
+                })
+                .or_else(|| prof.public_fields.iter().find(|pf| pf.kind == f.kind))
+                .map(|pf| pf.value.trim())
+                .filter(|s| !s.is_empty());
+            let placeholder = match pub_match {
+                Some(pv) => format!("Public: {pv}"),
+                None => format!("{} (optional local assertion)", f.label),
+            };
+            let src_badge = if !f.value.trim().is_empty() {
+                "Yours"
+            } else if pub_match.is_some() {
+                "Public"
+            } else {
+                "—"
+            };
             ov_col = ov_col.push(
                 row![
                     container(
@@ -3589,10 +3634,17 @@ impl SubverseDesktop {
                             .color(p.text_muted),
                     )
                     .width(Length::Fixed(92.0)),
-                    text_input(&format!("{} override (optional)", f.label), &f.value)
+                    text_input(&placeholder, &f.value)
                         .size(12)
                         .on_input(move |v| Message::IdentityOverlayFieldChanged(idx, v))
                         .width(Length::Fill),
+                    container(text(src_badge).size(10).color(if src_badge == "Yours" {
+                        p.accent
+                    } else {
+                        p.text_muted
+                    }))
+                    .padding([2, 6])
+                    .style(chip_box(dark, 5.0)),
                     button(text("✕").size(11))
                         .padding([3, 7])
                         .style(subtle_button(dark, false, 5.0))
@@ -3636,7 +3688,7 @@ impl SubverseDesktop {
         let mut footer = row![].spacing(8).align_y(Alignment::Center);
         if prof.has_overlay {
             footer = footer.push(
-                button(text("Clear Overlay").size(12))
+                button(text("Reset Overrides").size(12))
                     .padding([6, 12])
                     .style(subtle_button(dark, false, 7.0))
                     .on_press(Message::ClearIdentityOverlay),
@@ -3651,7 +3703,7 @@ impl SubverseDesktop {
                     .on_press(Message::CloseIdentityProfile),
             )
             .push(
-                button(text("Save Overlay").size(12))
+                button(text("Save").size(12))
                     .padding([6, 14])
                     .style(primary_button(dark, 7.0))
                     .on_press(Message::SaveIdentityOverlay),

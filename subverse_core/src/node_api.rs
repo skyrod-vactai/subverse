@@ -5579,7 +5579,7 @@ impl SubverseNode {
 
     pub fn identity_profile(&self, address_or_weave_id: String) -> IdentityProfileView {
         let keys = self.keys_snapshot();
-        let (resolved_addr, overlay_opt, is_contact, is_own, own_fallback_name) = {
+        let (resolved_addr, contacts_view_sids, is_contact, is_own, own_fallback_name) = {
             let guard = self.inner.lock().unwrap();
             let raw = address_or_weave_id.trim().to_string();
             let resolved_addr = guard
@@ -5587,11 +5587,15 @@ impl SubverseNode {
                 .get(&raw)
                 .and_then(|w| w.peer_root.clone().or_else(|| w.publisher_root.clone()))
                 .unwrap_or(raw);
-            let overlay_opt = guard
-                .persona_overlays
+            let owner_roles = guard
+                .persona_role_caps
                 .get(&keys.root_address)
-                .and_then(|m| m.get(&resolved_addr))
-                .cloned();
+                .unwrap_or(&guard.role_caps);
+            let contacts_view_sids: Vec<String> = keys
+                .all_contacts_stream_ids(owner_roles)
+                .into_iter()
+                .map(|sid| format!("view:{sid}"))
+                .collect();
             let is_contact = guard
                 .persona_contacts
                 .get(&keys.root_address)
@@ -5613,21 +5617,25 @@ impl SubverseNode {
                 .unwrap_or_default();
             (
                 resolved_addr,
-                overlay_opt,
+                contacts_view_sids,
                 is_contact,
                 is_own,
                 own_fallback_name,
             )
         };
 
-        let (mut public_display_name, public_bio, public_fields) =
-            load_public_profile_for_address(&self.db_path, &resolved_addr);
+        let ((mut public_display_name, public_bio, public_fields), ours_opt) =
+            load_identity_assertions_for_address(
+                &self.db_path,
+                &resolved_addr,
+                &contacts_view_sids,
+            );
         if public_display_name.is_empty() && is_own && !own_fallback_name.is_empty() {
             public_display_name = own_fallback_name;
         }
-        let (overlay_display_name, overlay_bio, overlay_fields, has_overlay) = match overlay_opt {
-            Some(ov) if !ov.is_empty() => (ov.display_name, ov.bio, ov.fields, true),
-            _ => (String::new(), String::new(), Vec::new(), false),
+        let (overlay_display_name, overlay_bio, overlay_fields, has_overlay) = match ours_opt {
+            Some((n, b, fs)) => (n, b, fs, true),
+            None => (String::new(), String::new(), Vec::new(), false),
         };
         let effective_display_name = if !overlay_display_name.trim().is_empty() {
             overlay_display_name.trim().to_string()
@@ -5665,8 +5673,7 @@ impl SubverseNode {
             return EvalOutcome {
                 ok: false,
                 error_message: Some(
-                    "Complete Getting Started key setup before editing local profile overlays."
-                        .to_string(),
+                    "Complete Getting Started key setup before editing contacts.".to_string(),
                 ),
                 stack_depth: d,
             };
@@ -5689,7 +5696,8 @@ impl SubverseNode {
             };
         }
 
-        let (pub_name, _, _) = load_public_profile_for_address(&self.db_path, &resolved_addr);
+        let clean_name = patch.display_name.trim().to_string();
+        let clean_bio = patch.bio.trim().to_string();
         let clean_fields: Vec<ProfileFieldItem> = patch
             .fields
             .into_iter()
@@ -5717,17 +5725,27 @@ impl SubverseNode {
                 })
             })
             .collect();
-        let rec = LocalProfileOverlayRecord {
-            subject_address: resolved_addr.clone(),
-            display_name: patch.display_name.trim().to_string(),
-            bio: patch.bio.trim().to_string(),
-            fields: clean_fields,
-            updated_at_ms: now_epoch_ms(),
-        };
-        let eff_title = if !rec.display_name.is_empty() {
-            rec.display_name.clone()
+
+        if let Err(err) = self.write_contact_identity_assertion_sync(
+            &keys,
+            &resolved_addr,
+            &clean_name,
+            &clean_bio,
+            &clean_fields,
+        ) {
+            let d = self.inner.lock().unwrap().env.stack.len() as u32;
+            return EvalOutcome {
+                ok: false,
+                error_message: Some(err),
+                stack_depth: d,
+            };
+        }
+
+        let (pub_name, _, _) = load_public_profile_for_address(&self.db_path, &resolved_addr);
+        let eff_title = if !clean_name.is_empty() {
+            clean_name
         } else if !pub_name.is_empty() {
-            pub_name.clone()
+            pub_name
         } else {
             crate::UNKNOWN_PUBLIC_NAME.to_string()
         };
@@ -5736,17 +5754,6 @@ impl SubverseNode {
         let (peer_assoc, all_wids, depth) = {
             let mut guard = self.inner.lock().unwrap();
             let d = guard.env.stack.len() as u32;
-            let item = build_local_profile_overlay_item(&keys.root_address, &rec);
-            queue_role_write(&keys, &mut guard, "contacts", item, &mut writes);
-            let omap = guard
-                .persona_overlays
-                .entry(keys.root_address.clone())
-                .or_default();
-            if rec.is_empty() {
-                omap.remove(&resolved_addr);
-            } else {
-                omap.insert(resolved_addr.clone(), rec.clone());
-            }
 
             // Keep peer contact device_name and peer weave title aligned with the effective display name.
             if let Some(c) = guard
@@ -5777,7 +5784,9 @@ impl SubverseNode {
             (guard.peer_assoc.clone(), all_wids, d)
         };
 
-        flush_pending_writes_sync(&peer_assoc, writes);
+        if !writes.is_empty() {
+            flush_pending_writes_sync(&peer_assoc, writes);
+        }
         for wid in all_wids {
             self.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
         }
@@ -5794,7 +5803,7 @@ impl SubverseNode {
         party_b_address: String,
     ) -> IntroConflictCheck {
         let keys = self.keys_snapshot();
-        let (addr_a, addr_b, ov_a, ov_b) = {
+        let (addr_a, addr_b, contacts_view_sids) = {
             let guard = self.inner.lock().unwrap();
             let resolve = |raw: &str| {
                 let trimmed = raw.trim().to_string();
@@ -5806,50 +5815,53 @@ impl SubverseNode {
             };
             let a = resolve(&party_a_address);
             let b = resolve(&party_b_address);
-            let omap = guard.persona_overlays.get(&keys.root_address);
-            let oa = omap.and_then(|m| m.get(&a)).cloned();
-            let ob = omap.and_then(|m| m.get(&b)).cloned();
-            (a, b, oa, ob)
+            let owner_roles = guard
+                .persona_role_caps
+                .get(&keys.root_address)
+                .unwrap_or(&guard.role_caps);
+            let vsids: Vec<String> = keys
+                .all_contacts_stream_ids(owner_roles)
+                .into_iter()
+                .map(|sid| format!("view:{sid}"))
+                .collect();
+            (a, b, vsids)
         };
 
         let mut conflicts = Vec::new();
-        for (addr, ov_opt) in [(&addr_a, &ov_a), (&addr_b, &ov_b)] {
-            let Some(ov) = ov_opt else {
+        for addr in [&addr_a, &addr_b] {
+            let ((pub_name, pub_bio, pub_fields), ours_opt) =
+                load_identity_assertions_for_address(&self.db_path, addr, &contacts_view_sids);
+            let Some((ov_name, ov_bio, ov_fields)) = ours_opt else {
                 continue;
             };
-            if ov.is_empty() {
-                continue;
-            }
-            let (pub_name, pub_bio, pub_fields) =
-                load_public_profile_for_address(&self.db_path, addr);
-            let party_label = if !ov.display_name.trim().is_empty() {
-                ov.display_name.trim().to_string()
+            let party_label = if !ov_name.trim().is_empty() {
+                ov_name.trim().to_string()
             } else if !pub_name.trim().is_empty() {
                 pub_name.trim().to_string()
             } else {
                 crate::UNKNOWN_PUBLIC_NAME.to_string()
             };
-            if !ov.display_name.trim().is_empty() && ov.display_name.trim() != pub_name.trim() {
+            if !ov_name.trim().is_empty() && ov_name.trim() != pub_name.trim() {
                 conflicts.push(IntroFieldConflict {
                     party_address: addr.clone(),
                     party_label: party_label.clone(),
                     field_key: "display_name".to_string(),
                     field_label: "Display Name".to_string(),
                     public_value: pub_name.trim().to_string(),
-                    overlay_value: ov.display_name.trim().to_string(),
+                    overlay_value: ov_name.trim().to_string(),
                 });
             }
-            if !ov.bio.trim().is_empty() && ov.bio.trim() != pub_bio.trim() {
+            if !ov_bio.trim().is_empty() && ov_bio.trim() != pub_bio.trim() {
                 conflicts.push(IntroFieldConflict {
                     party_address: addr.clone(),
                     party_label: party_label.clone(),
                     field_key: "bio".to_string(),
                     field_label: "Bio".to_string(),
                     public_value: pub_bio.trim().to_string(),
-                    overlay_value: ov.bio.trim().to_string(),
+                    overlay_value: ov_bio.trim().to_string(),
                 });
             }
-            for of in &ov.fields {
+            for of in &ov_fields {
                 let ov_val = of.value.trim();
                 if ov_val.is_empty() {
                     continue;
@@ -5919,7 +5931,7 @@ impl SubverseNode {
             .map(|c| ((c.party_address, c.field_key), c.use_overlay))
             .collect();
 
-        let (addr_a, addr_b, ov_a, ov_b) = {
+        let (addr_a, addr_b, contacts_view_sids) = {
             let guard = self.inner.lock().unwrap();
             let resolve = |raw: &str| {
                 let trimmed = raw.trim().to_string();
@@ -5931,15 +5943,21 @@ impl SubverseNode {
             };
             let a = resolve(&party_a_address);
             let b = resolve(&party_b_address);
-            let omap = guard.persona_overlays.get(&keys.root_address);
-            let oa = omap.and_then(|m| m.get(&a)).cloned();
-            let ob = omap.and_then(|m| m.get(&b)).cloned();
-            (a, b, oa, ob)
+            let owner_roles = guard
+                .persona_role_caps
+                .get(&keys.root_address)
+                .unwrap_or(&guard.role_caps);
+            let vsids: Vec<String> = keys
+                .all_contacts_stream_ids(owner_roles)
+                .into_iter()
+                .map(|sid| format!("view:{sid}"))
+                .collect();
+            (a, b, vsids)
         };
 
-        let compute_chosen_fields = |addr: &str, ov_opt: &Option<LocalProfileOverlayRecord>| {
-            let (pub_name, pub_bio, pub_fields) =
-                load_public_profile_for_address(&self.db_path, addr);
+        let compute_chosen_fields = |addr: &str| {
+            let ((pub_name, pub_bio, pub_fields), ours_opt) =
+                load_identity_assertions_for_address(&self.db_path, addr, &contacts_view_sids);
             let use_ov = |key: &str| {
                 choice_map
                     .get(&(addr.to_string(), key.to_string()))
@@ -5947,26 +5965,26 @@ impl SubverseNode {
                     .unwrap_or(false)
             };
             let eff_name = if use_ov("display_name") {
-                ov_opt
+                ours_opt
                     .as_ref()
-                    .map(|ov| ov.display_name.trim().to_string())
+                    .map(|(n, _, _)| n.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| pub_name.trim().to_string())
             } else {
                 pub_name.trim().to_string()
             };
             let eff_bio = if use_ov("bio") {
-                ov_opt
+                ours_opt
                     .as_ref()
-                    .map(|ov| ov.bio.trim().to_string())
+                    .map(|(_, b, _)| b.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| pub_bio.trim().to_string())
             } else {
                 pub_bio.trim().to_string()
             };
             let mut eff_fields = pub_fields;
-            if let Some(ov) = ov_opt {
-                for of in &ov.fields {
+            if let Some((_, _, ref ov_fields)) = ours_opt {
+                for of in ov_fields {
                     let ov_val = of.value.trim();
                     if ov_val.is_empty() {
                         continue;
@@ -6008,8 +6026,8 @@ impl SubverseNode {
             (eff_name, bio_opt, vcard_opt)
         };
 
-        let (name_a, bio_a, vcard_a) = compute_chosen_fields(&addr_a, &ov_a);
-        let (name_b, bio_b, vcard_b) = compute_chosen_fields(&addr_b, &ov_b);
+        let (name_a, bio_a, vcard_a) = compute_chosen_fields(&addr_a);
+        let (name_b, bio_b, vcard_b) = compute_chosen_fields(&addr_b);
 
         let mut writes = Vec::new();
         let mut watchers = Vec::new();
@@ -6115,10 +6133,23 @@ impl SubverseNode {
         let introducer_addr = prov
             .introduced_by_address
             .unwrap_or_else(|| keys.root_address.clone());
-        let eff_name = if local_name.trim().is_empty() {
+        let trimmed_local = local_name.trim().to_string();
+        if !trimmed_local.is_empty() {
+            let cur = self.identity_profile(target_addr.clone());
+            if trimmed_local != cur.public_display_name.trim() || cur.has_overlay {
+                let _ = self.write_contact_identity_assertion_sync(
+                    &keys,
+                    &target_addr,
+                    &trimmed_local,
+                    &cur.overlay_bio,
+                    &cur.overlay_fields,
+                );
+            }
+        }
+        let eff_name = if trimmed_local.is_empty() {
             prov.local_name
         } else {
-            local_name.trim().to_string()
+            trimmed_local
         };
 
         let mut writes = Vec::new();

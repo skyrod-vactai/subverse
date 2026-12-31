@@ -14894,6 +14894,51 @@ END:VCARD\r\n";
         assert_eq!(prof_overlaid.overlay_fields.len(), 1);
         assert_eq!(prof_overlaid.overlay_fields[0].value, "tutor@example.org");
 
+        // Verify GraphStore stores standard SubverseIdentity + EmailAddress nodes with Alice as `_asserter`
+        // (and zero bespoke LocalProfileOverlay nodes), and author_names weaves Alice's assertion over blank public.
+        let alice_root = alice.keys_snapshot().root_address;
+        {
+            let shared = kcats_db::open_shared_store(&db_alice).expect("open store");
+            let store = shared.lock().expect("lock store");
+            let mut params = HashMap::new();
+            params.insert(
+                "addr".to_string(),
+                serde_json::Value::String(unknown_addr.clone()),
+            );
+            let cy = store
+                .execute_cypher(
+                    "MATCH (s:SubverseIdentity)-[:has_email]->(e:EmailAddress) WHERE s.address = $addr RETURN s.display_name AS dn, s._asserter AS asserter, s._stream_kind AS skind, e.address AS email",
+                    &params,
+                )
+                .expect("cypher query");
+            assert_eq!(cy.rows.len(), 1);
+            assert_eq!(
+                cy.rows[0].get("dn").and_then(|v| v.as_str()),
+                Some("Tutorial Author (Local)")
+            );
+            assert_eq!(
+                cy.rows[0].get("asserter").and_then(|v| v.as_str()),
+                Some(alice_root.as_str())
+            );
+            assert_eq!(
+                cy.rows[0].get("skind").and_then(|v| v.as_str()),
+                Some("view")
+            );
+            assert_eq!(
+                cy.rows[0].get("email").and_then(|v| v.as_str()),
+                Some("tutor@example.org")
+            );
+        }
+        {
+            let db_names = alice.cached_identity_names();
+            let guard = alice.inner.lock().unwrap();
+            let woven_names = build_known_author_names(db_names, &guard);
+            assert_eq!(
+                woven_names.get(&unknown_addr).map(String::as_str),
+                Some("Tutorial Author (Local)")
+            );
+        }
+
         // 3. Conflict detection when introducing:
         //    - Party with no overlay produces zero conflicts.
         //    - Party with overlay differing from blank public assertions produces conflicts for each differing field.

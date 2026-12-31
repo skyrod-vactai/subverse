@@ -729,20 +729,9 @@ impl ActivePairSession {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct LocalProfileOverlayRecord {
-    pub(crate) subject_address: String,
-    pub(crate) display_name: String,
-    pub(crate) bio: String,
-    pub(crate) fields: Vec<ProfileFieldItem>,
-    pub(crate) updated_at_ms: i64,
-}
-
-impl LocalProfileOverlayRecord {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.display_name.trim().is_empty()
-            && self.bio.trim().is_empty()
-            && self.fields.iter().all(|f| f.value.trim().is_empty())
-    }
+pub(crate) struct LoadedIdentityNames {
+    pub(crate) public_names: HashMap<String, String>,
+    pub(crate) contact_view_names: HashMap<String, HashMap<String, (i64, String)>>,
 }
 
 struct SessionInner {
@@ -776,7 +765,6 @@ struct SessionInner {
     persona_profiles: HashMap<String, PublicIdentity>,
     persona_role_caps: HashMap<String, HashMap<String, StreamWriteCap>>,
     persona_contacts: HashMap<String, HashMap<String, PeerContactInfo>>,
-    persona_overlays: HashMap<String, HashMap<String, LocalProfileOverlayRecord>>,
     active_root_address: String,
     public_identity: PublicIdentity,
     role_caps: HashMap<String, StreamWriteCap>,
@@ -844,7 +832,7 @@ fn local_identity_list(guard: &SessionInner) -> Vec<String> {
 
 pub(crate) struct CachedDbRelations {
     pub(crate) identity_commit_seq: i64,
-    pub(crate) identity_names: Arc<HashMap<String, String>>,
+    pub(crate) identity_names: Arc<LoadedIdentityNames>,
     pub(crate) relations_commit_seq: i64,
     pub(crate) relations_fb_edge_count: usize,
     pub(crate) relation_counts: Arc<HashMap<String, (u32, u32)>>,
@@ -858,7 +846,7 @@ impl CachedDbRelations {
     pub(crate) fn new() -> Self {
         Self {
             identity_commit_seq: -1,
-            identity_names: Arc::new(HashMap::new()),
+            identity_names: Arc::new(LoadedIdentityNames::default()),
             relations_commit_seq: -1,
             relations_fb_edge_count: 0,
             relation_counts: Arc::new(HashMap::new()),

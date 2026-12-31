@@ -320,8 +320,6 @@ impl SubverseNode {
         let mut persona_profiles: HashMap<String, PublicIdentity> = HashMap::new();
         let mut persona_role_caps: HashMap<String, HashMap<String, StreamWriteCap>> = HashMap::new();
         let mut persona_contacts: HashMap<String, HashMap<String, PeerContactInfo>> = HashMap::new();
-        let mut persona_overlays: HashMap<String, HashMap<String, LocalProfileOverlayRecord>> =
-            HashMap::new();
 
         let mut vault_frontier = 0u64;
         let mut settings_frontier = 0u64;
@@ -501,14 +499,19 @@ impl SubverseNode {
                     grant_persona_own_system_streams(&db_path_buf, &pkeys, &proles);
 
                     let mut p_contacts: HashMap<String, PeerContactInfo> = HashMap::new();
-                    let mut p_overlays: HashMap<String, LocalProfileOverlayRecord> = HashMap::new();
                     if let Some(ccap) = proles.get("contacts") {
                         let (c_items, cf) = read_stream_with_frontier(&db_path_buf, &ccap.stream_id);
                         if rec.index == 0 {
                             contacts_frontier = cf;
                         }
                         apply_contacts_role_items(&c_items, &mut p_contacts, &mut intro_statuses);
-                        apply_overlay_role_items(&c_items, &mut p_overlays);
+                        materialize_contacts_snippets_sync(
+                            &db_path_buf,
+                            &ccap.stream_id,
+                            &pkeys.root_id_bytes,
+                            &pkeys.root_address,
+                            &c_items,
+                        );
                     }
                     personas_order.push(pkeys.root_address.clone());
                     personas_keys.insert(pkeys.root_address.clone(), pkeys.clone());
@@ -516,7 +519,6 @@ impl SubverseNode {
                     persona_profiles.insert(pkeys.root_address.clone(), pub_id);
                     persona_role_caps.insert(pkeys.root_address.clone(), proles);
                     persona_contacts.insert(pkeys.root_address.clone(), p_contacts);
-                    persona_overlays.insert(pkeys.root_address.clone(), p_overlays);
                     if was_fresh {
                         pending_persona_writes.push(build_vault_persona_item(&rec, 0));
                     }
@@ -676,7 +678,6 @@ impl SubverseNode {
             persona_profiles,
             persona_role_caps,
             persona_contacts,
-            persona_overlays,
             active_root_address: active_root_init,
             public_identity,
             role_caps,
@@ -997,7 +998,6 @@ impl SubverseNode {
         let mut persona_profiles = HashMap::new();
         let mut persona_role_caps = HashMap::new();
         let mut persona_contacts = HashMap::new();
-        let mut persona_overlays = HashMap::new();
         let mut intro_statuses = HashMap::new();
         let mut recorded_vault_roles = HashSet::new();
         let mut vault_devices = HashMap::new();
@@ -1142,14 +1142,19 @@ impl SubverseNode {
             grant_persona_own_system_streams(&self.db_path, &pkeys, &proles);
 
             let mut p_contacts = HashMap::new();
-            let mut p_overlays = HashMap::new();
             if let Some(ccap) = proles.get("contacts") {
                 let (c_items, cf) = read_stream_with_frontier(&self.db_path, &ccap.stream_id);
                 if rec.index == 0 {
                     contacts_frontier = cf;
                 }
                 apply_contacts_role_items(&c_items, &mut p_contacts, &mut intro_statuses);
-                apply_overlay_role_items(&c_items, &mut p_overlays);
+                materialize_contacts_snippets_sync(
+                    &self.db_path,
+                    &ccap.stream_id,
+                    &pkeys.root_id_bytes,
+                    &pkeys.root_address,
+                    &c_items,
+                );
             }
             personas_order.push(pkeys.root_address.clone());
             personas_keys.insert(pkeys.root_address.clone(), pkeys.clone());
@@ -1157,7 +1162,6 @@ impl SubverseNode {
             persona_profiles.insert(pkeys.root_address.clone(), pub_ident);
             persona_role_caps.insert(pkeys.root_address.clone(), proles);
             persona_contacts.insert(pkeys.root_address.clone(), p_contacts);
-            persona_overlays.insert(pkeys.root_address.clone(), p_overlays);
             if was_fresh_seed {
                 persona_writes.push(build_vault_persona_item(&rec, 0));
             }
@@ -1252,7 +1256,6 @@ impl SubverseNode {
             g.persona_profiles = persona_profiles;
             g.persona_role_caps = persona_role_caps;
             g.persona_contacts = persona_contacts;
-            g.persona_overlays = persona_overlays;
             g.active_root_address = active_root;
             g.intro_statuses.extend(intro_statuses);
             g.recorded_vault_roles.extend(recorded_vault_roles);
@@ -2955,124 +2958,23 @@ impl SubverseNode {
         };
         grant_stream_to_persona(&self.db_path, &keys.root_address, &profile_sid);
 
-        let vcf_text = intro::checked_fields_to_vcard(&clean_name, &clean_bio, &public_fields);
         let updated_ts = now_epoch_ms();
         let target_id = format!("subverse_{}", keys.root_address);
-        let mut ident_pairs: Vec<(assoc::KeyItem, Item)> = vec![
-            (fit!("type"), "SubverseIdentity".to_string().fit()),
-            (fit!("name"), clean_name.clone().fit()),
-            (fit!("display_name"), clean_name.clone().fit()),
-            (fit!("address"), keys.root_address.clone().fit()),
-            (fit!("status"), "active".to_string().fit()),
-            (fit!("updated_at_ms"), Item::Int(updated_ts)),
+        let mut extra_pairs: Vec<(assoc::KeyItem, Item)> = vec![
             (fit!("device_slot"), keys.device_slot_hex.clone().fit()),
             (fit!("public_profile_stream"), profile_sid.clone().fit()),
-            (fit!("vcard"), vcf_text.clone().fit()),
         ];
-        if !clean_bio.is_empty() {
-            ident_pairs.push((fit!("bio"), clean_bio.clone().fit()));
-        }
         if let Some(ref av_sid) = avatar_sid_opt {
-            ident_pairs.push((fit!("avatar_stream"), av_sid.clone().fit()));
+            extra_pairs.push((fit!("avatar_stream"), av_sid.clone().fit()));
         }
-
-        // Build typed schema sub-maps for public contact fields (zero guessing: every child has [type "..."]).
-        let slug_key = |raw: &str, fallback: &str| -> String {
-            let mut s = String::new();
-            let mut prev_us = false;
-            for ch in raw.chars() {
-                if ch.is_ascii_alphanumeric() {
-                    s.push(ch.to_ascii_lowercase());
-                    prev_us = false;
-                } else if !prev_us && !s.is_empty() {
-                    s.push('_');
-                    prev_us = true;
-                }
-            }
-            let trimmed = s.trim_matches('_').to_string();
-            if trimmed.is_empty() {
-                fallback.to_string()
-            } else {
-                trimmed
-            }
-        };
-        let mut email_entries: BTreeMap<String, Item> = BTreeMap::new();
-        let mut phone_entries: BTreeMap<String, Item> = BTreeMap::new();
-        let mut org_entries: BTreeMap<String, Item> = BTreeMap::new();
-        let mut addr_entries: BTreeMap<String, Item> = BTreeMap::new();
-        for (idx, f) in public_fields.iter().enumerate() {
-            let val = f.value.trim();
-            if val.is_empty() {
-                continue;
-            }
-            let base_k = slug_key(&f.label, "primary");
-            let unique_key = |map: &BTreeMap<String, Item>| -> String {
-                if !map.contains_key(&base_k) {
-                    base_k.clone()
-                } else {
-                    format!("{base_k}_{idx}")
-                }
-            };
-            match f.kind {
-                ProfileFieldKind::Email => {
-                    let k = unique_key(&email_entries);
-                    let node = assoc::Association::derive_iter([
-                        (fit!("type"), "EmailAddress".to_string().fit()),
-                        (fit!("address"), val.to_string().fit()),
-                    ])
-                    .fit();
-                    email_entries.insert(k, node);
-                }
-                ProfileFieldKind::Phone => {
-                    let k = unique_key(&phone_entries);
-                    let node = assoc::Association::derive_iter([
-                        (fit!("type"), "PhoneNumber".to_string().fit()),
-                        (fit!("number"), val.to_string().fit()),
-                    ])
-                    .fit();
-                    phone_entries.insert(k, node);
-                }
-                ProfileFieldKind::Organization => {
-                    let k = unique_key(&org_entries);
-                    let node = assoc::Association::derive_iter([
-                        (fit!("type"), "Organization".to_string().fit()),
-                        (fit!("name"), val.to_string().fit()),
-                    ])
-                    .fit();
-                    org_entries.insert(k, node);
-                }
-                ProfileFieldKind::Address => {
-                    let k = unique_key(&addr_entries);
-                    let node = assoc::Association::derive_iter([
-                        (fit!("type"), "PostalAddress".to_string().fit()),
-                        (fit!("street_line1"), val.to_string().fit()),
-                    ])
-                    .fit();
-                    addr_entries.insert(k, node);
-                }
-            }
-        }
-        let insert_typed_map = |pairs: &mut Vec<(assoc::KeyItem, Item)>,
-                                rel: &str,
-                                map: BTreeMap<String, Item>| {
-            if !map.is_empty() {
-                let a = assoc::Association::derive_iter(map.into_iter().map(|(k, v)| {
-                    let ki = assoc::KeyItem::try_derive(k.as_str())
-                        .unwrap_or_else(|_| assoc::KeyItem::String(k));
-                    (ki, v)
-                }))
-                .fit();
-                let rel_key = assoc::KeyItem::try_derive(rel)
-                    .unwrap_or_else(|_| assoc::KeyItem::String(rel.to_string()));
-                pairs.push((rel_key, a));
-            }
-        };
-        insert_typed_map(&mut ident_pairs, "has_email", email_entries);
-        insert_typed_map(&mut ident_pairs, "has_phone", phone_entries);
-        insert_typed_map(&mut ident_pairs, "works_at", org_entries);
-        insert_typed_map(&mut ident_pairs, "lives_at", addr_entries);
-
-        let next_ident: Item = assoc::Association::derive_iter(ident_pairs).fit();
+        let next_ident = build_subverse_identity_entity_item(
+            &keys.root_address,
+            &clean_name,
+            &clean_bio,
+            &public_fields,
+            updated_ts,
+            extra_pairs,
+        );
         let view_sid = format!("view:{profile_sid}");
 
         // Hydrate previous materialized SubverseIdentity (if any) to emit a compact delta snippet
@@ -3513,6 +3415,275 @@ pub(crate) fn build_assoc_diff_snippet(prev: &Item, next: &Item) -> Option<Strin
         None
     } else {
         Some(ops.join(" "))
+    }
+}
+
+/// Builds the canonical `SubverseIdentity` entity tree (`has_email` -> `EmailAddress`,
+/// `has_phone` -> `PhoneNumber`, `works_at` -> `Organization`, `lives_at` -> `PostalAddress`),
+/// shared by both public profile publishing (`view:{profile_sid}`, `_asserter == subject_address`)
+/// and private contact assertions (`view:{contacts_sid}`, `_asserter == our_persona_root`).
+pub(crate) fn build_subverse_identity_entity_item(
+    subject_address: &str,
+    display_name: &str,
+    bio: &str,
+    fields: &[ProfileFieldItem],
+    updated_ts: i64,
+    extra_pairs: Vec<(assoc::KeyItem, Item)>,
+) -> Item {
+    let clean_name = display_name.trim();
+    let clean_bio = bio.trim();
+    let vcf_fields: Vec<ProfileFieldItem> = fields
+        .iter()
+        .filter(|f| !f.value.trim().is_empty())
+        .map(|f| {
+            let mut c = f.clone();
+            c.publish_public = true;
+            c
+        })
+        .collect();
+    let vcf_text = intro::checked_fields_to_vcard(clean_name, clean_bio, &vcf_fields);
+    let mut ident_pairs: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("type"), "SubverseIdentity".to_string().fit()),
+        (fit!("name"), clean_name.to_string().fit()),
+        (fit!("display_name"), clean_name.to_string().fit()),
+        (fit!("address"), subject_address.trim().to_string().fit()),
+        (fit!("status"), "active".to_string().fit()),
+        (fit!("updated_at_ms"), Item::Int(updated_ts)),
+        (fit!("vcard"), vcf_text.fit()),
+    ];
+    if !clean_bio.is_empty() {
+        ident_pairs.push((fit!("bio"), clean_bio.to_string().fit()));
+    }
+    ident_pairs.extend(extra_pairs);
+
+    let slug_key = |raw: &str, fallback: &str| -> String {
+        let mut s = String::new();
+        let mut prev_us = false;
+        for ch in raw.chars() {
+            if ch.is_ascii_alphanumeric() {
+                s.push(ch.to_ascii_lowercase());
+                prev_us = false;
+            } else if !prev_us && !s.is_empty() {
+                s.push('_');
+                prev_us = true;
+            }
+        }
+        let trimmed = s.trim_matches('_').to_string();
+        if trimmed.is_empty() {
+            fallback.to_string()
+        } else {
+            trimmed
+        }
+    };
+    let mut email_entries: BTreeMap<String, Item> = BTreeMap::new();
+    let mut phone_entries: BTreeMap<String, Item> = BTreeMap::new();
+    let mut org_entries: BTreeMap<String, Item> = BTreeMap::new();
+    let mut addr_entries: BTreeMap<String, Item> = BTreeMap::new();
+    for (idx, f) in fields.iter().enumerate() {
+        let val = f.value.trim();
+        if val.is_empty() {
+            continue;
+        }
+        let clean_lbl = {
+            let l = f.label.trim();
+            if l.is_empty() {
+                match f.kind {
+                    ProfileFieldKind::Phone => "Phone",
+                    ProfileFieldKind::Email => "Email",
+                    ProfileFieldKind::Organization => "Organization",
+                    ProfileFieldKind::Address => "Address",
+                }
+            } else {
+                l
+            }
+        };
+        let base_k = slug_key(clean_lbl, "primary");
+        let unique_key = |map: &BTreeMap<String, Item>| -> String {
+            if !map.contains_key(&base_k) {
+                base_k.clone()
+            } else {
+                format!("{base_k}_{idx}")
+            }
+        };
+        match f.kind {
+            ProfileFieldKind::Email => {
+                let k = unique_key(&email_entries);
+                let node = assoc::Association::derive_iter([
+                    (fit!("type"), "EmailAddress".to_string().fit()),
+                    (fit!("address"), val.to_string().fit()),
+                    (fit!("label"), clean_lbl.to_string().fit()),
+                ])
+                .fit();
+                email_entries.insert(k, node);
+            }
+            ProfileFieldKind::Phone => {
+                let k = unique_key(&phone_entries);
+                let node = assoc::Association::derive_iter([
+                    (fit!("type"), "PhoneNumber".to_string().fit()),
+                    (fit!("number"), val.to_string().fit()),
+                    (fit!("label"), clean_lbl.to_string().fit()),
+                ])
+                .fit();
+                phone_entries.insert(k, node);
+            }
+            ProfileFieldKind::Organization => {
+                let k = unique_key(&org_entries);
+                let node = assoc::Association::derive_iter([
+                    (fit!("type"), "Organization".to_string().fit()),
+                    (fit!("name"), val.to_string().fit()),
+                    (fit!("label"), clean_lbl.to_string().fit()),
+                ])
+                .fit();
+                org_entries.insert(k, node);
+            }
+            ProfileFieldKind::Address => {
+                let k = unique_key(&addr_entries);
+                let node = assoc::Association::derive_iter([
+                    (fit!("type"), "PostalAddress".to_string().fit()),
+                    (fit!("street_line1"), val.to_string().fit()),
+                    (fit!("label"), clean_lbl.to_string().fit()),
+                ])
+                .fit();
+                addr_entries.insert(k, node);
+            }
+        }
+    }
+    let insert_typed_map = |pairs: &mut Vec<(assoc::KeyItem, Item)>,
+                            rel: &str,
+                            map: BTreeMap<String, Item>| {
+        if !map.is_empty() {
+            let a = assoc::Association::derive_iter(map.into_iter().map(|(k, v)| {
+                let ki = assoc::KeyItem::try_derive(k.as_str())
+                    .unwrap_or_else(|_| assoc::KeyItem::String(k));
+                (ki, v)
+            }))
+            .fit();
+            let rel_key = assoc::KeyItem::try_derive(rel)
+                .unwrap_or_else(|_| assoc::KeyItem::String(rel.to_string()));
+            pairs.push((rel_key, a));
+        }
+    };
+    insert_typed_map(&mut ident_pairs, "has_email", email_entries);
+    insert_typed_map(&mut ident_pairs, "has_phone", phone_entries);
+    insert_typed_map(&mut ident_pairs, "works_at", org_entries);
+    insert_typed_map(&mut ident_pairs, "lives_at", addr_entries);
+
+    assoc::Association::derive_iter(ident_pairs).fit()
+}
+
+impl SubverseNode {
+    /// Writes (or tombstones when all fields are empty) our local `SubverseIdentity` contact
+    /// assertion (`target = "subverse_<subject_address>"`) into the persona's `"contacts"` role
+    /// stream and materializes it into `view:{contacts_sid}` (`_asserter == keys.root_address`).
+    pub(crate) fn write_contact_identity_assertion_sync(
+        &self,
+        keys: &NodeKeys,
+        subject_address: &str,
+        display_name: &str,
+        bio: &str,
+        fields: &[ProfileFieldItem],
+    ) -> Result<(), String> {
+        let clean_subj = subject_address.trim();
+        if clean_subj.is_empty() {
+            return Err("Target identity address cannot be empty.".to_string());
+        }
+        let (peer_assoc, contacts_cap) = {
+            let mut guard = self.inner.lock().unwrap();
+            let cap = guard
+                .persona_role_caps
+                .entry(keys.root_address.clone())
+                .or_default()
+                .entry("contacts".to_string())
+                .or_insert_with(|| keys.derive_role_cap("contacts"))
+                .clone();
+            if keys.root_address == guard.active_root_address {
+                guard.role_caps.entry("contacts".to_string()).or_insert_with(|| cap.clone());
+            }
+            (guard.peer_assoc.clone(), cap)
+        };
+        let contacts_sid = contacts_cap.stream_id.clone();
+        let view_sid = format!("view:{contacts_sid}");
+        let target_id = format!("subverse_{clean_subj}");
+        let updated_ts = now_epoch_ms();
+        let is_empty = display_name.trim().is_empty()
+            && bio.trim().is_empty()
+            && fields.iter().all(|f| f.value.trim().is_empty());
+
+        let snippet_item: Item = if is_empty {
+            assoc::Association::derive_iter([
+                (fit!("type"), fit!("Snippet")),
+                (
+                    fit!("id"),
+                    format!("snip_contact_{}_{}", keys.device_slot_hex, updated_ts).fit(),
+                ),
+                (fit!("op"), fit!("tombstone")),
+                (fit!("target"), target_id.fit()),
+            ])
+            .fit()
+        } else {
+            let next_ident = build_subverse_identity_entity_item(
+                clean_subj,
+                display_name,
+                bio,
+                fields,
+                updated_ts,
+                Vec::new(),
+            );
+            let prev_ident: Option<Item> = kcats_db::open_shared_store(&self.db_path)
+                .ok()
+                .and_then(|arc| {
+                    let store = arc.lock().unwrap();
+                    let snap = store.load_view_entity_tree(&view_sid, &target_id).ok()?;
+                    kcats::types::container::pipe::materialize::hydrate_typed_item(&target_id, &snap)
+                        .ok()
+                        .flatten()
+                });
+            let snippet_code = match prev_ident {
+                None => next_ident.emit(),
+                Some(prev) => build_assoc_diff_snippet(&prev, &next_ident)
+                    .unwrap_or_else(|| next_ident.emit()),
+            };
+            assoc::Association::derive_iter([
+                (fit!("type"), fit!("Snippet")),
+                (
+                    fit!("id"),
+                    format!("snip_contact_{}_{}", keys.device_slot_hex, updated_ts).fit(),
+                ),
+                (fit!("target"), target_id.fit()),
+                (fit!("code"), snippet_code.fit()),
+            ])
+            .fit()
+        };
+
+        let open_opts = contacts_cap.to_open_opts();
+        let snippet_for_stream = snippet_item.clone();
+        let writer_root = keys.root_address.clone();
+        block_on_tokio(kcats_p2p::with_scoped_writer_root(
+            Some(writer_root),
+            async move {
+                match kcats_p2p::stream_open(peer_assoc, open_opts)
+                    .into_future()
+                    .await
+                {
+                    Ok(Item::StreamIn(s)) => s
+                        .put(snippet_for_stream)
+                        .into_future()
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| format!("Failed writing contact Snippet: {e:?}")),
+                    other => Err(format!("Failed opening contacts stream: {other:?}")),
+                }
+            },
+        ))?;
+
+        block_on_tokio(materialize_snippet_event_async(
+            &self.db_path,
+            &contacts_sid,
+            &keys.root_id_bytes,
+            &snippet_item,
+        ))?;
+        grant_stream_to_persona(&self.db_path, &keys.root_address, &view_sid);
+        Ok(())
     }
 }
 

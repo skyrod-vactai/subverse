@@ -871,137 +871,35 @@ pub(crate) fn profile_field_kind_to_str(kind: ProfileFieldKind) -> &'static str 
     }
 }
 
-pub(crate) fn profile_field_kind_from_str(raw: &str) -> ProfileFieldKind {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "phone" | "tel" => ProfileFieldKind::Phone,
-        "email" => ProfileFieldKind::Email,
-        "organization" | "org" => ProfileFieldKind::Organization,
-        "address" | "adr" => ProfileFieldKind::Address,
-        _ => ProfileFieldKind::Email,
-    }
-}
-
-pub(crate) fn build_local_profile_overlay_item(
-    owner_root: &str,
-    rec: &LocalProfileOverlayRecord,
-) -> Item {
-    let fields_list: Vec<Item> = rec
-        .fields
-        .iter()
-        .filter(|f| !f.value.trim().is_empty())
-        .map(|f| {
-            assoc::Association::derive_iter([
-                (fit!("kind"), profile_field_kind_to_str(f.kind).to_string().fit()),
-                (fit!("label"), f.label.trim().to_string().fit()),
-                (fit!("value"), f.value.trim().to_string().fit()),
-            ])
-            .fit()
-        })
-        .collect();
-    assoc::Association::derive_iter([
-        (fit!("type"), fit!("LocalProfileOverlay")),
-        (
-            fit!("id"),
-            format!("overlay:{}:{}", owner_root, rec.subject_address).fit(),
-        ),
-        (fit!("owner_root"), owner_root.to_string().fit()),
-        (fit!("subject_address"), rec.subject_address.clone().fit()),
-        (fit!("display_name"), rec.display_name.trim().to_string().fit()),
-        (fit!("bio"), rec.bio.trim().to_string().fit()),
-        (fit!("fields"), List::derive_iter(fields_list).fit()),
-        (fit!("updated_at_ms"), Item::Int(rec.updated_at_ms)),
-    ])
-    .fit()
-}
-
-pub(crate) fn parse_local_profile_overlay_item(item: &Item) -> Option<LocalProfileOverlayRecord> {
-    let e = extract_assoc_entries(item)?;
-    if e.get("type").and_then(item_as_str).as_deref() != Some("LocalProfileOverlay") {
-        return None;
-    }
-    let subject_address = e
-        .get("subject_address")
-        .and_then(item_as_str)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())?;
-    let display_name = e
-        .get("display_name")
-        .and_then(item_as_str)
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let bio = e
-        .get("bio")
-        .and_then(item_as_str)
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let updated_at_ms = e
-        .get("updated_at_ms")
-        .and_then(mapper::item_as_i64)
-        .unwrap_or(0);
-    let mut fields = Vec::new();
-    if let Some(Item::List(l)) = e.get("fields") {
-        for fi in l.iter() {
-            let Some(fe) = extract_assoc_entries(fi) else {
-                continue;
-            };
-            let kind = fe
-                .get("kind")
-                .and_then(item_as_str)
-                .map(|s| profile_field_kind_from_str(&s))
-                .unwrap_or(ProfileFieldKind::Email);
-            let label = fe
-                .get("label")
-                .and_then(item_as_str)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| match kind {
-                    ProfileFieldKind::Phone => "Phone".to_string(),
-                    ProfileFieldKind::Email => "Email".to_string(),
-                    ProfileFieldKind::Organization => "Organization".to_string(),
-                    ProfileFieldKind::Address => "Address".to_string(),
-                });
-            let value = fe
-                .get("value")
-                .and_then(item_as_str)
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
-            if !value.is_empty() {
-                fields.push(ProfileFieldItem {
-                    kind,
-                    label,
-                    value,
-                    publish_public: false,
-                });
-            }
-        }
-    }
-    Some(LocalProfileOverlayRecord {
-        subject_address,
-        display_name,
-        bio,
-        fields,
-        updated_at_ms,
-    })
-}
-
-pub(crate) fn apply_overlay_role_items(
+pub(crate) fn materialize_contacts_snippets_sync(
+    db_path: &Path,
+    contacts_sid: &str,
+    root_id_bytes: &[u8; 32],
+    root_address: &str,
     items: &[Item],
-    overlays: &mut HashMap<String, LocalProfileOverlayRecord>,
 ) {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return;
+    }
+    let mut materialized_any = false;
     for item in items {
-        let Some(rec) = parse_local_profile_overlay_item(item) else {
-            continue;
-        };
-        let replace = overlays
-            .get(&rec.subject_address)
-            .is_none_or(|prev| rec.updated_at_ms >= prev.updated_at_ms);
-        if replace {
-            if rec.is_empty() {
-                overlays.remove(&rec.subject_address);
-            } else {
-                overlays.insert(rec.subject_address.clone(), rec);
+        let is_snip = extract_assoc_entries(item)
+            .and_then(|e| e.get("type").and_then(item_as_str))
+            .is_some_and(|t| t.eq_ignore_ascii_case("Snippet"));
+        if is_snip {
+            if let Ok(Some(_)) = block_on_tokio(materialize_snippet_event_async(
+                db_path,
+                contacts_sid,
+                root_id_bytes,
+                item,
+            )) {
+                materialized_any = true;
             }
         }
+    }
+    if materialized_any {
+        let view_sid = format!("view:{contacts_sid}");
+        grant_stream_to_persona(db_path, root_address, &view_sid);
     }
 }
 
@@ -1335,7 +1233,6 @@ pub(crate) fn reconcile_vault_persona_locked(
     let pkeys = NodeKeys::from_drawer_and_persona(&drawer, &anchor_rec, &rec, false);
     let (proles, _) = register_persona_role_caps_for_record(db_path, &pkeys, None, None);
     let mut p_contacts = HashMap::new();
-    let mut p_overlays = HashMap::new();
     for (ep, ep_sec) in pkeys.all_vault_epoch_secrets() {
         let own_ccap = pkeys.derive_role_read_cap_for_slot_at_epoch(
             "contacts",
@@ -1346,13 +1243,11 @@ pub(crate) fn reconcile_vault_persona_locked(
         let _ = register_read_cap_in_store(db_path, &own_ccap);
         let (c_items, _) = read_stream_with_frontier(db_path, &own_ccap.stream_id);
         apply_contacts_role_items(&c_items, &mut p_contacts, &mut guard.intro_statuses);
-        apply_overlay_role_items(&c_items, &mut p_overlays);
         for slot in &pkeys.known_device_slots {
             let rcap = pkeys.derive_role_read_cap_for_slot_at_epoch("contacts", slot, ep, &ep_sec);
             let _ = register_read_cap_in_store(db_path, &rcap);
             let (c_items, _) = read_stream_with_frontier(db_path, &rcap.stream_id);
             apply_contacts_role_items(&c_items, &mut p_contacts, &mut guard.intro_statuses);
-            apply_overlay_role_items(&c_items, &mut p_overlays);
         }
     }
     let prof = default_public_identity_for_record(&rec, &guard.device_name);
@@ -1364,7 +1259,6 @@ pub(crate) fn reconcile_vault_persona_locked(
     guard.persona_records.insert(rec.root_address.clone(), rec.clone());
     guard.persona_role_caps.insert(rec.root_address.clone(), proles.clone());
     guard.persona_contacts.insert(rec.root_address.clone(), p_contacts);
-    guard.persona_overlays.insert(rec.root_address.clone(), p_overlays);
     guard.persona_profiles.insert(rec.root_address.clone(), prof);
     Some((rec, pkeys, proles, true))
 }
