@@ -5,10 +5,10 @@ usage() {
   cat <<'EOF'
 Usage: run_relay_hub.sh [--print-systemd] [-h|--help]
 
-Start the dual-stack (IPv6 + IPv4) Subverse libp2p Relay v2 + Kademlia DHT Hub.
+Start the dual-stack (IPv6 + IPv4, QUIC + TCP) Subverse libp2p Relay v2 + Kademlia DHT Hub.
 
 Environment overrides:
-  SUBVERSE_RELAY_PORT   TCP listen port (default: 41017)
+  SUBVERSE_RELAY_PORT   UDP (QUIC) & TCP listen port (default: 41017)
   SUBVERSE_HUB_DB       Persistent SQLite DB path (default: ~/.local/share/subverse/relay_hub.db)
   KCATS_BIN             Path to compiled kcats binary (auto-detected if unset)
 
@@ -100,17 +100,22 @@ if [ -z "${LAN_IP}" ] && command -v ipconfig >/dev/null 2>&1; then
 fi
 LAN_IP="${LAN_IP:-127.0.0.1}"
 
-echo "==> Starting Subverse libp2p Relay v2 + Kademlia Hub on [::]:${PORT} and 0.0.0.0:${PORT}"
+echo "==> Starting Subverse libp2p Relay v2 + Kademlia Hub (QUIC + TCP) on [::]:${PORT} and 0.0.0.0:${PORT}"
 echo "    - Binary: ${KCATS_BIN}"
 echo "    - Persistent DB: ${HUB_DB}"
-echo "    - Public IPv6 DNS clients connect to: /dns6/<your-relay-host>/tcp/${PORT}"
-echo "    - Public IPv4 DNS clients connect to: /dns4/<your-relay-host>/tcp/${PORT} (once A record & port-forward/VPS active)"
-echo "    - Android Emulator auto-connects to:  /ip4/10.0.2.2/tcp/${PORT}"
-echo "    - USB Phone (adb reverse) connects:   /ip4/127.0.0.1/tcp/${PORT}"
-echo "    - Wi-Fi LAN devices can connect to:   /ip4/${LAN_IP}/tcp/${PORT}"
+echo "    - Public IPv6 QUIC clients connect to: /dns6/<your-relay-host>/udp/${PORT}/quic-v1"
+echo "    - Public IPv6 TCP clients connect to:  /dns6/<your-relay-host>/tcp/${PORT}"
+echo "    - Public IPv4 QUIC clients connect to: /dns4/<your-relay-host>/udp/${PORT}/quic-v1"
+echo "    - Public IPv4 TCP clients connect to:  /dns4/<your-relay-host>/tcp/${PORT}"
+echo "    - Android Emulator auto-connects to:   /ip4/10.0.2.2/tcp/${PORT}"
+echo "    - USB Phone (adb reverse) connects:    /ip4/127.0.0.1/tcp/${PORT}"
+echo "    - Wi-Fi LAN devices can connect to:    /ip4/${LAN_IP}/udp/${PORT}/quic-v1 (or /tcp/${PORT})"
 
 exec "${KCATS_BIN}" -p "
-[[listen [\"/ip6/::/tcp/${PORT}\" \"/ip4/0.0.0.0/tcp/${PORT}\"]]
+[[listen [\"/ip6/::/udp/${PORT}/quic-v1\"
+          \"/ip6/::/tcp/${PORT}\"
+          \"/ip4/0.0.0.0/udp/${PORT}/quic-v1\"
+          \"/ip4/0.0.0.0/tcp/${PORT}\"]]
  [relay-server ✅]
  [mdns ✅]
  [db \"${HUB_DB}\"]]
