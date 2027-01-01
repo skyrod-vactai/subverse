@@ -839,9 +839,8 @@
                    timestamps 📤 •🗑️ [updated_at_ms] 🔀 assign
                    over [st catalog_pipe] 🔍 🔀 📮 🗑️
                    ;; 5. Fan out materialized FlightStatus card + timeline alert messages to all follower weaves
+                   ;; (Keep status_stream & track_stream on FlightState + FlightCatalogEntry so DM cards stay clean)
                    👥 [ev card_record] 🔍
-                   over [track_cap] 🔍 [track_stream] 🔀 assign
-                   over [status_cap] 🔍 [status_stream] 🔀 assign
                    [card_ready] 🔀 assign
                    👥 [ev] 🔍 [route flight_iata flight_id]
                    [[[type "ItemRef"] [target_id 3️⃣] [title 2️⃣] [excerpt 1️⃣]] 🎒 association]

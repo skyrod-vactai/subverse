@@ -404,8 +404,8 @@ fn e2e_flight_status_separate_persona_hybrid_cards_timeline_and_map_track_substr
         "expected baggage claim timeline alert, got:\n{all_text}"
     );
     assert!(
-        all_text.contains("track_stream"),
-        "expected track_stream capability embedded on FlightStatus card, got:\n{all_text}"
+        !all_text.contains("track_stream") && !all_text.contains("status_stream"),
+        "DM FlightStatus card should not embed raw StreamView fields (status_stream/track_stream), got:\n{all_text}"
     );
 
     // Verify in-place replacement: only ONE FlightStatus card for flight:UA123:<today> in the weave!
@@ -419,29 +419,6 @@ fn e2e_flight_status_separate_persona_hybrid_cards_timeline_and_map_track_substr
         flight_card_count.first().map(String::as_str),
         Some("1"),
         "materialized FlightStatus card should replace in place (count=1), got {flight_card_count:?}"
-    );
-
-    // Extract the embedded [track_stream] capability on Traveler Phone, sync it over P2P,
-    // and verify the map Location sub-stream holds all 3 ordered trackpoints!
-    let track_sync_out = eval_ok(
-        &phone,
-        &format!(
-            r#"
-            node [weaves items] 🔍 "{dm_wid}" ask liberator collect •🗑️
-            [[[content type] 🔍 [FlightStatus "FlightStatus"] 🔀 contains?] [🗑️ 🔳] 🩹 ▶️] 🧲 ▶️ first [content track_stream] 🔍
-            node [peer] 🔍 🔀 stream-sync 🗑️
-            [[l? Location [[flight_iata "UA123"]]] [order-by [l?.timestamp_ms asc]]] [l?] graph-query
-            [[l] 🔍] 🚜 ▶️ 📏
-            "#
-        ),
-    );
-    let track_pts: usize = track_sync_out
-        .first()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
-    assert_eq!(
-        track_pts, 3,
-        "expected 3 Location trackpoints in flight:UA123:track sub-stream (SFO -> FL350 -> JFK), got: {track_sync_out:?}"
     );
 
     // Verify server DB has the has_track edge linking flight:UA123:<today> to its track sub-stream
@@ -501,7 +478,8 @@ fn e2e_flight_status_separate_persona_hybrid_cards_timeline_and_map_track_substr
     }
     assert!(got_untrack, "expected 'Stopped following UA123' reply");
 
-    // Also verify the published custom weave (`weave_flights`) works read-only over flights:catalog!
+    // Also verify the published custom weave (`weave_flights`) works read-only over flights:catalog
+    // AND syncs the dedicated `flight:UA123:<today>:track` sub-stream with all 3 ordered Location trackpoints!
     let weave_out = eval_ok(
         &phone,
         &format!(
@@ -523,6 +501,25 @@ fn e2e_flight_status_separate_persona_hybrid_cards_timeline_and_map_track_substr
     assert!(
         weave_joined.contains("FlightState") && weave_joined.contains("Location"),
         "expected published Flight Tracker custom weave to display FlightState + Location trackpoint, got:\n{weave_joined}"
+    );
+
+    let track_sync_out = eval_ok(
+        &phone,
+        r#"
+        [[c? FlightCatalogEntry [[flight_iata "UA123"]]] [limit 1]] [c?] graph-query
+        [[c] 🔍] 🚜 ▶️ first [track_stream] 🔍
+        node [peer] 🔍 🔀 stream-sync 🗑️
+        [[l? Location [[flight_iata "UA123"]]] [order-by [l?.timestamp_ms asc]]] [l?] graph-query
+        [[l] 🔍] 🚜 ▶️ 📏
+        "#,
+    );
+    let track_pts: usize = track_sync_out
+        .first()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    assert_eq!(
+        track_pts, 3,
+        "expected 3 Location trackpoints in flight:UA123:track sub-stream (SFO -> FL350 -> JFK), got: {track_sync_out:?}"
     );
 
     let _ = std::fs::remove_dir_all(&server_dir);

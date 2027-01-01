@@ -591,13 +591,116 @@ fn parse_time_mins_diff(a: Option<&str>, b: Option<&str>, a_ts: Option<i64>, b_t
     Some((tb - ta) / 60)
 }
 
-fn format_gate_term(term: Option<&str>, gate: Option<&str>) -> Option<String> {
+fn format_terminal_short(raw: &str) -> String {
+    let t = raw.trim();
+    let low = t.to_ascii_lowercase();
+    if let Some(rest) = low.strip_prefix("terminal") {
+        let r = t[t.len() - rest.len()..].trim();
+        return if r.is_empty() {
+            "Term".to_string()
+        } else if r.as_bytes()[0].is_ascii_digit() {
+            format!("T{r}")
+        } else {
+            format!("Term {r}")
+        };
+    }
+    if let Some(rest) = low.strip_prefix("term") {
+        let r = t[t.len() - rest.len()..].trim();
+        return if r.is_empty() {
+            "Term".to_string()
+        } else if r.as_bytes()[0].is_ascii_digit() {
+            format!("T{r}")
+        } else {
+            format!("Term {r}")
+        };
+    }
+    if t.len() >= 2
+        && (t.starts_with('T') || t.starts_with('t'))
+        && t.as_bytes()[1].is_ascii_digit()
+    {
+        return format!("T{}", &t[1..]);
+    }
+    if t.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        format!("T{t}")
+    } else {
+        format!("Term {t}")
+    }
+}
+
+fn format_terminal_long(raw: &str) -> String {
+    let t = raw.trim();
+    let low = t.to_ascii_lowercase();
+    if low.starts_with("terminal") {
+        t.to_string()
+    } else if let Some(rest) = low.strip_prefix("term") {
+        let r = t[t.len() - rest.len()..].trim();
+        if r.is_empty() {
+            "Terminal".to_string()
+        } else {
+            format!("Terminal {r}")
+        }
+    } else {
+        format!("Terminal {t}")
+    }
+}
+
+fn normalize_gate_label(raw: &str) -> String {
+    let g = raw.trim();
+    let low = g.to_ascii_lowercase();
+    if let Some(rest) = low.strip_prefix("gate") {
+        let r = g[g.len() - rest.len()..].trim();
+        if !r.is_empty() {
+            return r.to_string();
+        }
+    }
+    g.to_string()
+}
+
+pub fn format_gate_term(term: Option<&str>, gate: Option<&str>) -> Option<String> {
     match (clean_opt(term), clean_opt(gate)) {
-        (Some(t), Some(g)) => Some(format!("T{t} Gate {g}")),
-        (None, Some(g)) => Some(format!("Gate {g}")),
-        (Some(t), None) => Some(format!("Terminal {t}")),
+        (Some(t), Some(g)) => Some(format!(
+            "{}, Gate {}",
+            format_terminal_short(&t),
+            normalize_gate_label(&g)
+        )),
+        (None, Some(g)) => Some(format!("Gate {}", normalize_gate_label(&g))),
+        (Some(t), None) => Some(format_terminal_long(&t)),
         (None, None) => None,
     }
+}
+
+/// Strips redundant `YYYY-MM-DD ` date prefixes when matching `flight_date`,
+/// and shortens cross-midnight `YYYY-MM-DD HH:MM` timestamps to `Jan 2 07:26`.
+pub fn compact_flight_time(raw: &str, flight_date: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 16 {
+        let bytes = s.as_bytes();
+        let has_iso_prefix = bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && (bytes[10] == b' ' || bytes[10] == b'T')
+            && bytes[..4].iter().all(u8::is_ascii_digit)
+            && bytes[5..7].iter().all(u8::is_ascii_digit)
+            && bytes[8..10].iter().all(u8::is_ascii_digit);
+        if has_iso_prefix {
+            let date_part = &s[..10];
+            let mut time_part = s[11..].trim();
+            // Trim trailing `:SS` when formatted as `HH:MM:SS`
+            if time_part.len() == 8
+                && time_part.as_bytes()[2] == b':'
+                && time_part.as_bytes()[5] == b':'
+                && time_part.as_bytes()[6..8].iter().all(u8::is_ascii_digit)
+            {
+                time_part = &time_part[..5];
+            }
+            if date_part == flight_date {
+                return time_part.to_string();
+            }
+            if let Ok(nd) = NaiveDate::parse_from_str(date_part, "%Y-%m-%d") {
+                return format!("{} {time_part}", nd.format("%b %-d"));
+            }
+        }
+    }
+    s.to_string()
 }
 
 /// Computes meaningful human-relevant timeline changes between consecutive snapshots.
@@ -627,7 +730,7 @@ pub fn diff_snapshots(prev_opt: Option<&FlightSnapshot>, next: &FlightSnapshot) 
             "en-route" | "active" | "airborne" => {
                 let eta = clean_opt(next.arr_estimated.as_deref())
                     .or_else(|| clean_opt(next.arr_scheduled.as_deref()))
-                    .map(|e| format!(" · ETA {e}"))
+                    .map(|e| format!(" · ETA {}", compact_flight_time(&e, &next.flight_date)))
                     .unwrap_or_default();
                 format!("✈️ {code} · 🛫 Departed ({}){eta}", next.route_display())
             }
@@ -716,7 +819,7 @@ pub fn diff_snapshots(prev_opt: Option<&FlightSnapshot>, next: &FlightSnapshot) 
     {
         emitted_delay = true;
         let eta_note = clean_opt(next.arr_estimated.as_deref())
-            .map(|e| format!(" · ETA {e}"))
+            .map(|e| format!(" · ETA {}", compact_flight_time(&e, &next.flight_date)))
             .unwrap_or_default();
         let summary = if n_delay >= DELAY_ALERT_THRESHOLD_MINS {
             format!("✈️ {code} · ⏱️ Delayed +{n_delay}m{eta_note}")
@@ -746,7 +849,11 @@ pub fn diff_snapshots(prev_opt: Option<&FlightSnapshot>, next: &FlightSnapshot) 
                 } else {
                     format!("{}m earlier", -shift_mins)
                 };
-                let new_eta = next.arr_estimated.as_deref().unwrap_or("?");
+                let new_eta = next
+                    .arr_estimated
+                    .as_deref()
+                    .map(|e| compact_flight_time(e, &next.flight_date))
+                    .unwrap_or_else(|| "?".to_string());
                 changes.push(FlightChange {
                     kind: "arr_eta_shift".to_string(),
                     summary: format!("✈️ {code} · 🕒 ETA updated: {new_eta} ({dir})"),
@@ -1157,6 +1264,85 @@ pub fn haversine_nm(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     EARTH_RADIUS_NM * c
 }
 
+/// Built-in coordinates for major airports so Haversine distance/progress works immediately
+/// even when static `adsbdb.com` callsign history disagrees with today's flight schedule.
+pub fn airport_coords(iata: &str) -> Option<(f64, f64)> {
+    match iata.trim().to_ascii_uppercase().as_str() {
+        "ATL" => Some((33.6367, -84.4281)),
+        "RDU" => Some((35.8776, -78.7875)),
+        "GRU" => Some((-23.4319, -46.4678)),
+        "GIG" => Some((-22.8099, -43.2506)),
+        "JFK" => Some((40.6413, -73.7781)),
+        "LGA" => Some((40.7769, -73.8740)),
+        "EWR" => Some((40.6895, -74.1745)),
+        "BOS" => Some((42.3656, -71.0096)),
+        "PHL" => Some((39.8744, -75.2424)),
+        "IAD" => Some((38.9531, -77.4565)),
+        "DCA" => Some((38.8512, -77.0402)),
+        "BWI" => Some((39.1754, -76.6684)),
+        "CLT" => Some((35.2140, -80.9431)),
+        "MIA" => Some((25.7959, -80.2870)),
+        "FLL" => Some((26.0726, -80.1527)),
+        "MCO" => Some((28.4312, -81.3081)),
+        "TPA" => Some((27.9755, -82.5332)),
+        "DTW" => Some((42.2162, -83.3554)),
+        "MSP" => Some((44.8848, -93.2223)),
+        "ORD" => Some((41.9742, -87.9073)),
+        "MDW" => Some((41.7868, -87.7522)),
+        "STL" => Some((38.7487, -90.3700)),
+        "BNA" => Some((36.1263, -86.6774)),
+        "DFW" => Some((32.8998, -97.0403)),
+        "DAL" => Some((32.8471, -96.8518)),
+        "IAH" => Some((29.9902, -95.3368)),
+        "HOU" => Some((29.6454, -95.2789)),
+        "AUS" => Some((30.1975, -97.6664)),
+        "DEN" => Some((39.8561, -104.6737)),
+        "SLC" => Some((40.7884, -111.9778)),
+        "PHX" => Some((33.4373, -112.0078)),
+        "LAS" => Some((36.0840, -115.1537)),
+        "LAX" => Some((33.9416, -118.4085)),
+        "SAN" => Some((32.7338, -117.1933)),
+        "SFO" => Some((37.6213, -122.3790)),
+        "SJC" => Some((37.3639, -121.9289)),
+        "OAK" => Some((37.7126, -122.2197)),
+        "PDX" => Some((45.5898, -122.5951)),
+        "SEA" => Some((47.4502, -122.3088)),
+        "ANC" => Some((61.1743, -149.9962)),
+        "HNL" => Some((21.3187, -157.9225)),
+        "YYZ" => Some((43.6777, -79.6248)),
+        "YVR" => Some((49.1967, -123.1815)),
+        "YUL" => Some((45.4706, -73.7408)),
+        "MEX" => Some((19.4361, -99.0719)),
+        "CUN" => Some((21.0365, -86.8771)),
+        "PTY" => Some((9.0714, -79.3835)),
+        "BOG" => Some((4.7016, -74.1469)),
+        "LIM" => Some((-12.0219, -77.1143)),
+        "SCL" => Some((-33.3930, -70.7858)),
+        "EZE" => Some((-34.8222, -58.5358)),
+        "LHR" => Some((51.4700, -0.4543)),
+        "LGW" => Some((51.1537, -0.1821)),
+        "CDG" => Some((49.0097, 2.5479)),
+        "AMS" => Some((52.3105, 4.7683)),
+        "FRA" => Some((50.0379, 8.5622)),
+        "MUC" => Some((48.3537, 11.7750)),
+        "ZRH" => Some((47.4582, 8.5555)),
+        "MAD" => Some((40.4983, -3.5676)),
+        "BCN" => Some((41.2974, 2.0833)),
+        "FCO" => Some((41.8003, 12.2389)),
+        "DUB" => Some((53.4264, -6.2499)),
+        "IST" => Some((41.2753, 28.7519)),
+        "DXB" => Some((25.2532, 55.3657)),
+        "DOH" => Some((25.2731, 51.6081)),
+        "SIN" => Some((1.3644, 103.9915)),
+        "HKG" => Some((22.3080, 113.9185)),
+        "ICN" => Some((37.4602, 126.4407)),
+        "HND" => Some((35.5494, 139.7798)),
+        "NRT" => Some((35.7720, 140.3929)),
+        "SYD" => Some((-33.9399, 151.1753)),
+        _ => None,
+    }
+}
+
 /// Applies cached `adsbdb.com` route metadata (origin/destination airports + coords) and computes
 /// live Haversine remaining distance, flight progress %, and calculated ETA when airborne.
 pub fn enrich_snapshot_with_route_and_eta(snap: &mut FlightSnapshot, route_opt: Option<&AdsbDbRoute>) {
@@ -1170,13 +1356,48 @@ pub fn enrich_snapshot_with_route_and_eta(snap: &mut FlightSnapshot, route_opt: 
         if snap.arr_iata.is_none() {
             snap.arr_iata = r.arr_iata.clone();
         }
-        if snap.dep_lat.is_none() {
-            snap.dep_lat = r.dep_lat;
-            snap.dep_lon = r.dep_lon;
+        let dep_matches = match (snap.dep_iata.as_deref(), r.dep_iata.as_deref()) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, _) => true,
+            _ => false,
+        };
+        if dep_matches {
+            if snap.dep_lat.is_none() {
+                snap.dep_lat = r.dep_lat;
+                snap.dep_lon = r.dep_lon;
+            }
+        } else if snap.dep_lat == r.dep_lat && snap.dep_lon == r.dep_lon {
+            // Clear stale coordinates copied from a mismatched historical callsign route
+            snap.dep_lat = None;
+            snap.dep_lon = None;
         }
-        if snap.arr_lat.is_none() {
-            snap.arr_lat = r.arr_lat;
-            snap.arr_lon = r.arr_lon;
+
+        let arr_matches = match (snap.arr_iata.as_deref(), r.arr_iata.as_deref()) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, _) => true,
+            _ => false,
+        };
+        if arr_matches {
+            if snap.arr_lat.is_none() {
+                snap.arr_lat = r.arr_lat;
+                snap.arr_lon = r.arr_lon;
+            }
+        } else if snap.arr_lat == r.arr_lat && snap.arr_lon == r.arr_lon {
+            snap.arr_lat = None;
+            snap.arr_lon = None;
+        }
+    }
+
+    if snap.dep_lat.is_none() {
+        if let Some((lat, lon)) = snap.dep_iata.as_deref().and_then(airport_coords) {
+            snap.dep_lat = Some(lat);
+            snap.dep_lon = Some(lon);
+        }
+    }
+    if snap.arr_lat.is_none() {
+        if let Some((lat, lon)) = snap.arr_iata.as_deref().and_then(airport_coords) {
+            snap.arr_lat = Some(lat);
+            snap.arr_lon = Some(lon);
         }
     }
 
@@ -1406,6 +1627,7 @@ fn format_utc_hhmm(ms: i64) -> String {
 }
 
 fn format_leg_line(
+    flight_date: &str,
     iata: Option<&str>,
     term: Option<&str>,
     gate: Option<&str>,
@@ -1424,19 +1646,30 @@ fn format_leg_line(
     if let Some(b) = clean_opt(bag) {
         parts.push(format!("Bag {b}"));
     }
-    if let Some(act) = clean_opt(actual) {
+    let sc_opt = clean_opt(sched).map(|s| compact_flight_time(&s, flight_date));
+    let est_opt = clean_opt(est).map(|e| compact_flight_time(&e, flight_date));
+    let act_opt = clean_opt(actual).map(|a| compact_flight_time(&a, flight_date));
+
+    if let Some(act) = act_opt {
         parts.push(format!("Actual {act}"));
-    } else if let Some(e) = clean_opt(est) {
-        if clean_opt(sched).as_deref() != Some(e.as_str()) {
-            if let Some(sc) = clean_opt(sched) {
-                parts.push(format!("Est {e} (Sched {sc})"));
+    } else if let Some(e) = est_opt {
+        if sc_opt.as_deref() != Some(e.as_str()) {
+            if let Some(sc) = sc_opt {
+                let full_est = format!("Est {e} (Sched {sc})");
+                let mut candidate = parts.clone();
+                candidate.push(full_est.clone());
+                if candidate.join(" · ").chars().count() <= 48 {
+                    parts.push(full_est);
+                } else {
+                    parts.push(format!("Est {e} ({sc})"));
+                }
             } else {
                 parts.push(format!("Est {e}"));
             }
         } else {
             parts.push(e);
         }
-    } else if let Some(sc) = clean_opt(sched) {
+    } else if let Some(sc) = sc_opt {
         parts.push(format!("Sched {sc}"));
     }
     if parts.is_empty() {
@@ -1622,6 +1855,27 @@ pub fn build_flight_event_item(flight: &NormalizedFlight, ch: &FlightChange, idx
     assoc_pairs(pairs)
 }
 
+fn format_airborne_telemetry(snap: &FlightSnapshot) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(alt) = snap.altitude_ft {
+        if alt >= 18_000 {
+            parts.push(format!("FL{:03}", alt / 100));
+        } else if alt > 0 {
+            parts.push(format!("{alt} ft"));
+        }
+    }
+    if let Some(gs) = snap.ground_speed_kt {
+        if gs > 0 {
+            parts.push(format!("{gs} kt"));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
 pub fn build_flight_card_item(
     flight: &NormalizedFlight,
     snap: &FlightSnapshot,
@@ -1630,34 +1884,28 @@ pub fn build_flight_card_item(
 ) -> Item {
     let title = format!("✈️ {} · {}", snap.flight_iata, snap.route_display());
     let badge = snap.status_badge();
-    let is_landed = matches!(
-        snap.status.to_ascii_lowercase().as_str(),
-        "landed" | "arrived"
-    );
-    let eta_part = if is_landed {
-        clean_opt(snap.arr_actual.as_deref())
-            .or_else(|| clean_opt(snap.arr_estimated.as_deref()))
-            .or_else(|| clean_opt(snap.arr_scheduled.as_deref()))
-            .map(|a| format!(" · Arr {a}"))
-            .unwrap_or_default()
-    } else {
-        clean_opt(snap.arr_estimated.as_deref())
-            .or_else(|| clean_opt(snap.arr_scheduled.as_deref()))
-            .map(|e| format!(" · ETA {e}"))
-            .unwrap_or_default()
-    };
-    let gate_part = if is_landed {
-        format_gate_term(snap.arr_terminal.as_deref(), snap.arr_gate.as_deref())
-            .map(|g| format!(" · {g}"))
-            .unwrap_or_default()
-    } else {
-        format_gate_term(snap.dep_terminal.as_deref(), snap.dep_gate.as_deref())
-            .map(|g| format!(" · {g}"))
-            .unwrap_or_default()
-    };
-    let description = format!("{badge}{gate_part}{eta_part}");
+    let status_low = snap.status.to_ascii_lowercase();
+    let is_landed = matches!(status_low.as_str(), "landed" | "arrived");
+    let is_cancelled = matches!(status_low.as_str(), "cancelled" | "canceled");
+    let is_airborne = matches!(status_low.as_str(), "en-route" | "active" | "airborne");
 
-    let dep_line = format_leg_line(
+    let mut subtitle_parts = vec![badge];
+    if let Some(airline) = clean_opt(snap.airline_name.as_deref()) {
+        subtitle_parts.push(airline);
+    }
+    if let Some(ac) = clean_opt(snap.aircraft_icao.as_deref()) {
+        let ac_str = match clean_opt(snap.reg_number.as_deref()) {
+            Some(r) => format!("{ac} ({r})"),
+            None => ac,
+        };
+        subtitle_parts.push(ac_str);
+    } else if snap.flight_date != today_utc_date() {
+        subtitle_parts.push(snap.flight_date.clone());
+    }
+    let description = subtitle_parts.join(" · ");
+
+    let from_line = format_leg_line(
+        &snap.flight_date,
         snap.dep_iata.as_deref(),
         snap.dep_terminal.as_deref(),
         snap.dep_gate.as_deref(),
@@ -1666,7 +1914,8 @@ pub fn build_flight_card_item(
         snap.dep_estimated.as_deref(),
         snap.dep_actual.as_deref(),
     );
-    let arr_line = format_leg_line(
+    let to_line = format_leg_line(
+        &snap.flight_date,
         snap.arr_iata.as_deref(),
         snap.arr_terminal.as_deref(),
         snap.arr_gate.as_deref(),
@@ -1675,8 +1924,14 @@ pub fn build_flight_card_item(
         snap.arr_estimated.as_deref(),
         snap.arr_actual.as_deref(),
     );
-    let updated = format!("{} ({})", format_utc_hhmm(snap.fetched_at_ms), snap.source);
+    let updated = if track_count > 0 {
+        format!("{} · {track_count} pts", format_utc_hhmm(snap.fetched_at_ms))
+    } else {
+        format_utc_hhmm(snap.fetched_at_ms)
+    };
 
+    // Note: Scalar keys are intentionally chosen (`from` -> `live` -> `to` -> `updated`) so
+    // alphabetical BTreeMap ordering renders legs in chronological departure -> arrival order.
     let mut pairs = vec![
         ("type", fit!("FlightStatus")),
         ("id", flight.flight_id().fit()),
@@ -1686,40 +1941,44 @@ pub fn build_flight_card_item(
         ("no_branch?", true.fit()),
         ("title", title.fit()),
         ("description", description.fit()),
-        ("flight", snap.flight_iata.clone().fit()),
-        ("date", snap.flight_date.clone().fit()),
-        ("status", badge.fit()),
-        ("departure", dep_line.fit()),
-        ("arrival", arr_line.fit()),
+        ("from", from_line.fit()),
+        ("to", to_line.fit()),
+        ("updated", updated.fit()),
     ];
-    if let Some(ref airline) = snap.airline_name {
-        pairs.push(("airline", airline.clone().fit()));
-    }
-    if let Some(ref ac) = snap.aircraft_icao {
-        let val = match snap.reg_number.as_deref() {
-            Some(r) => format!("{ac} ({r})"),
-            None => ac.clone(),
-        };
-        pairs.push(("aircraft", val.fit()));
-    }
-    if let Some(pct) = snap.progress_pct {
-        let prog_str = match snap.remaining_nm {
-            Some(nm) if nm > 0 && !is_landed => format!("{pct}% ({nm} nm left)"),
+
+    let telemetry = if is_airborne {
+        format_airborne_telemetry(snap)
+    } else {
+        None
+    };
+    let active_pct = snap.progress_pct.filter(|&p| p > 0 && !is_landed && !is_cancelled);
+    if let Some(pct) = active_pct {
+        let label = telemetry.unwrap_or_else(|| "In Flight".to_string());
+        let detail = match snap.remaining_nm {
+            Some(nm) if nm > 0 => format!("{pct}% · {nm} nm left"),
             _ => format!("{pct}%"),
         };
-        pairs.push(("progress", prog_str.fit()));
-    } else if let Some(nm) = snap.remaining_nm {
-        if nm > 0 && !is_landed {
-            pairs.push(("remaining", format!("{nm} nm").fit()));
-        }
+        let tone = if snap.effective_delay_mins().unwrap_or(0) >= DELAY_ALERT_THRESHOLD_MINS {
+            "warn"
+        } else {
+            "ok"
+        };
+        let bar = assoc_pairs(vec![
+            ("type", fit!("ProgressBar")),
+            ("label", label.fit()),
+            ("detail", detail.fit()),
+            ("value", Item::Float((pct as f64 / 100.0).clamp(0.02, 1.0))),
+            ("tone", tone.to_string().fit()),
+        ]);
+        pairs.push(("progress", bar));
+    } else if let Some(live) = telemetry {
+        let live_val = match snap.remaining_nm {
+            Some(nm) if nm > 0 && !is_landed => format!("{live} · {nm} nm left"),
+            _ => live,
+        };
+        pairs.push(("live", live_val.fit()));
     }
-    if let Some(pt) = snap.to_track_point() {
-        pairs.push(("position", build_track_location_item(flight, &pt)));
-    }
-    if track_count > 0 {
-        pairs.push(("track_points", Item::Int(track_count as i64)));
-    }
-    pairs.push(("updated", updated.fit()));
+
     assoc_pairs(pairs)
 }
 
@@ -2336,6 +2595,65 @@ fn spawn_flight_tracker_worker(cfg: FlightTrackerConfig) -> (Handoff<Item>, Hand
                     cfg.state_path.as_deref(),
                     cfg.monthly_cap,
                 )));
+                // Immediately re-emit silent in-place cards from persisted snapshots on startup
+                // (spending zero API quota) so existing followers get refreshed card layouts right away.
+                {
+                    let mut st = state.lock().unwrap();
+                    let mut dirty = false;
+                    let mut boot_events: Vec<Item> = Vec::new();
+                    for w in st.watches.values_mut() {
+                        if w.followers.is_empty() {
+                            continue;
+                        }
+                        let route_copy = w.route_info.clone();
+                        let Some(ref mut snap) = w.last_snapshot else {
+                            continue;
+                        };
+                        let before = snap.clone();
+                        enrich_snapshot_with_route_and_eta(snap, route_copy.as_ref());
+                        if *snap != before {
+                            dirty = true;
+                        }
+                        let flight = w.flight.clone();
+                        let track_count = w.track_count;
+                        let active_flag = w.landed_at_ms.is_none();
+                        let followers: Vec<Item> =
+                            w.followers.iter().map(|s| s.clone().fit()).collect();
+                        let state_record = build_flight_state_item(&flight, snap, track_count);
+                        let card_record =
+                            build_flight_card_item(&flight, snap, track_count, false);
+                        boot_events.push(assoc_pairs(vec![
+                            ("kind", "flight_update".to_string().fit()),
+                            ("flight_key", flight.key().fit()),
+                            ("flight_id", flight.flight_id().fit()),
+                            ("status_stream_key", flight.status_stream_key().fit()),
+                            ("track_stream_key", flight.track_stream_key().fit()),
+                            ("flight_iata", snap.flight_iata.clone().fit()),
+                            ("flight_date", snap.flight_date.clone().fit()),
+                            ("route", snap.route_display().fit()),
+                            (
+                                "airline",
+                                snap.airline_name.clone().unwrap_or_default().fit(),
+                            ),
+                            ("status", snap.status.clone().fit()),
+                            ("active?", active_flag.fit()),
+                            ("state_record", state_record),
+                            ("events", List::derive_iter(Vec::<Item>::new()).fit()),
+                            ("track_point", Item::Nothing),
+                            ("track_count", Item::Int(track_count as i64)),
+                            ("card_record", card_record),
+                            ("card_notify?", false.fit()),
+                            ("alert_texts", List::derive_iter(Vec::<Item>::new()).fit()),
+                            ("followers", List::derive_iter(followers).fit()),
+                        ]));
+                    }
+                    if dirty {
+                        st.save(cfg.state_path.as_deref());
+                    }
+                    for ev in boot_events {
+                        let _ = event_tx.send(ev);
+                    }
+                }
                 let mock_map = Arc::new(Mutex::new(cfg.mock_snapshots.clone()));
                 let mut tick = tokio::time::interval(Duration::from_millis(cfg.poll_tick_ms));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2920,5 +3238,99 @@ mod tests {
         assert!((40..=60).contains(&pct), "unexpected progress_pct: {pct}");
         let eta = snap.arr_estimated.as_deref().unwrap_or("");
         assert!(eta.contains("UTC") && eta.contains("~4h"), "unexpected calculated ETA: {eta}");
+    }
+
+    #[test]
+    fn clean_flight_card_formatting_and_mismatched_route_guard() {
+        assert_eq!(
+            format_gate_term(Some("S"), Some("B9")).as_deref(),
+            Some("Term S, Gate B9")
+        );
+        assert_eq!(
+            format_gate_term(Some("2"), Some("C1")).as_deref(),
+            Some("T2, Gate C1")
+        );
+        assert_eq!(
+            format_gate_term(Some("I"), Some("F6")).as_deref(),
+            Some("Term I, Gate F6")
+        );
+        assert_eq!(
+            compact_flight_time("2027-01-01 11:52", "2027-01-01"),
+            "11:52"
+        );
+        assert_eq!(
+            compact_flight_time("2027-01-01 07:26", "2026-12-31"),
+            "Jan 1 07:26"
+        );
+
+        // Pre-departure DL2052 card: no 0% progress clutter, concise from/to <= 48 chars,
+        // and mismatched SLC->STL adsbdb route coordinates replaced with ATL->RDU.
+        let nf = parse_flight_code("DL2052", Some("2027-01-01")).unwrap();
+        let stale_route = AdsbDbRoute {
+            airline_name: Some("Delta Air Lines".to_string()),
+            dep_iata: Some("SLC".to_string()),
+            dep_name: None,
+            dep_city: None,
+            dep_lat: Some(40.78575),
+            dep_lon: Some(-111.97975),
+            arr_iata: Some("STL".to_string()),
+            arr_name: None,
+            arr_city: None,
+            arr_lat: Some(38.7487),
+            arr_lon: Some(-90.37),
+        };
+        let mut pre_dep = FlightSnapshot {
+            flight_iata: "DL2052".to_string(),
+            flight_icao: Some("DAL2052".to_string()),
+            flight_date: "2027-01-01".to_string(),
+            airline_name: Some("Delta Air Lines".to_string()),
+            status: "scheduled".to_string(),
+            dep_iata: Some("ATL".to_string()),
+            dep_terminal: Some("S".to_string()),
+            dep_gate: Some("B9".to_string()),
+            dep_scheduled: Some("2027-01-01 10:28".to_string()),
+            arr_iata: Some("RDU".to_string()),
+            arr_terminal: Some("2".to_string()),
+            arr_gate: Some("C1".to_string()),
+            arr_scheduled: Some("2027-01-01 11:59".to_string()),
+            arr_estimated: Some("2027-01-01 11:52".to_string()),
+            progress_pct: Some(0),
+            dep_lat: Some(40.78575),
+            dep_lon: Some(-111.97975),
+            arr_lat: Some(38.7487),
+            arr_lon: Some(-90.37),
+            source: "airlabs".to_string(),
+            fetched_at_ms: 1798800988689,
+            ..Default::default()
+        };
+        enrich_snapshot_with_route_and_eta(&mut pre_dep, Some(&stale_route));
+        assert_eq!(pre_dep.dep_lat, airport_coords("ATL").map(|c| c.0));
+        assert_eq!(pre_dep.arr_lat, airport_coords("RDU").map(|c| c.0));
+
+        let card = build_flight_card_item(&nf, &pre_dep, 0, true);
+        let entries = extract_assoc_entries(&card).expect("card assoc");
+        assert!(!entries.contains_key("progress"), "0% progress should be omitted pre-departure");
+        assert!(!entries.contains_key("flight"), "redundant flight chip should be omitted");
+        assert!(!entries.contains_key("date"), "redundant date chip should be omitted");
+        assert!(!entries.contains_key("status"), "redundant status chip should be omitted");
+        let from_s = item_as_str(entries.get("from").unwrap()).unwrap();
+        let to_s = item_as_str(entries.get("to").unwrap()).unwrap();
+        assert_eq!(from_s, "ATL · Term S, Gate B9 · Sched 10:28");
+        assert_eq!(to_s, "RDU · T2, Gate C1 · Est 11:52 (Sched 11:59)");
+        assert!(from_s.chars().count() <= 48 && to_s.chars().count() <= 48);
+
+        // Airborne card should include native ProgressBar widget
+        let mut airborne = pre_dep.clone();
+        airborne.status = "en-route".to_string();
+        airborne.progress_pct = Some(62);
+        airborne.remaining_nm = Some(130);
+        airborne.altitude_ft = Some(33000);
+        airborne.ground_speed_kt = Some(450);
+        let air_card = build_flight_card_item(&nf, &airborne, 12, false);
+        let air_entries = extract_assoc_entries(&air_card).expect("airborne card assoc");
+        let bar_entries = extract_assoc_entries(air_entries.get("progress").unwrap()).expect("ProgressBar assoc");
+        assert_eq!(item_as_str(bar_entries.get("type").unwrap()).as_deref(), Some("ProgressBar"));
+        assert_eq!(item_as_str(bar_entries.get("label").unwrap()).as_deref(), Some("FL330 · 450 kt"));
+        assert_eq!(item_as_str(bar_entries.get("detail").unwrap()).as_deref(), Some("62% · 130 nm left"));
     }
 }

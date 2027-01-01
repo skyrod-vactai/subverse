@@ -447,9 +447,9 @@ All publisher streams use `[batch-size 256] [skip-unchanged ✅]`, so re-running
 - **Per-flight streams & map `Location` sub-stream**:
   - `flights:catalog`: public catalog of `FlightCatalogEntry` records mapping `(flight_iata, flight_date)` to both stream capabilities.
   - `flight:<CODE>:<YYYY-MM-DD>`: public status stream storing materialized `FlightState` snapshots, diffed `FlightEvent` transitions, and a `has_track` edge pointing to the track sub-stream.
-  - `flight:<CODE>:<YYYY-MM-DD>:track`: dedicated map **Location sub-stream** of deduplicated `[type Location]` trackpoints (`lat`, `lon`, `altitude_ft`, `ground_speed_kt`, `heading_deg`, `hex`, `timestamp_ms`, `part_of`), embedded directly as `[track_stream <Stream>]` on every `FlightStatus` card for future map widgets.
+  - `flight:<CODE>:<YYYY-MM-DD>:track`: dedicated map **Location sub-stream** of deduplicated `[type Location]` trackpoints (`lat`, `lon`, `altitude_ft`, `ground_speed_kt`, `heading_deg`, `hex`, `timestamp_ms`, `part_of`), referenced via `[track_stream <Stream>]` on `FlightState` and `FlightCatalogEntry` (plus the `has_track` graph edge) for future map widgets without cluttering chat bubbles.
 - **Hybrid UX (materialized state + timeline alerts)**:
-  - Sends one in-place updating `[type FlightStatus]` card (`[replace ✅] [replace_key "flight:<CODE>:<DATE>"]`) per flight showing current status, route, gates, ETA, live `Location`, and `[track_stream]` capability.
+  - Sends one concise in-place updating `[type FlightStatus]` card (`[replace ✅] [replace_key "flight:<CODE>:<DATE>"]`) per flight showing current status/airline/aircraft, chronological `from` and `to` legs (compact terminal/gate and times), last `updated` UTC time, and a native `ProgressBar` while airborne.
   - Appends `[notify ✅]` timeline alerts only on meaningful changes (gate/terminal assignment or change, delay `>= 10m`, ETA shift `>= 10m`, boarding, takeoff, landing, baggage claim, cancellation).
 - **Commands (plain text or `module_flight_status_v1` chips)**:
   - Plain DM text: `UA123`, `UA123 2026-12-31`, `untrack UA123`, `list`, `refresh`, `quota`, `help`.
