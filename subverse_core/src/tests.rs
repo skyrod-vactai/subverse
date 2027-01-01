@@ -15073,5 +15073,20 @@ END:VCARD\r\n";
         assert_eq!(custom_prev, "Kitchen Temp — 21.5 °C");
         assert!(!custom_prev.contains('['));
 
+        // 5. Ephemeral 10-minute half_life weave records (Thinking & thoughts/tools) expire on GC & hydration
+        let now_ms: i64 = 1_800_000_000_000;
+        let fresh_thinking = parse_one(
+            r#"[[type Message] [id "think_1"] [half_life 600] [no_branch? ✅] [notify 🔳]
+                [content [[type "Thinking"] [id "think_1"] [title "💭 Thinking…"] [scope? ✅]]]] association"#,
+        );
+        assert!(!is_weave_item_expired_at(now_ms - 500_000, &fresh_thinking, 7.0, now_ms));
+        // After 7 * 600s = 4200s (4,200,000 ms), item is expired
+        assert!(is_weave_item_expired_at(now_ms - 4_200_000, &fresh_thinking, 7.0, now_ms));
+
+        let durable_doc = parse_one(
+            r#"[[type Message] [id "doc_1"] [content [[type "Document"] [id "doc_1"] [title "Answer"] [body "Durable"]]]] association"#,
+        );
+        assert!(!is_weave_item_expired_at(now_ms - 999_999_999, &durable_doc, 7.0, now_ms));
+
         let _ = std::fs::remove_file(&db_path);
     }

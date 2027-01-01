@@ -2479,6 +2479,27 @@ pub(crate) fn insert_or_replace_weave_record(
         }
     }
     let meta = extract_weave_item_meta(&rec_id, &msg_item);
+    if is_weave_item_expired_at(
+        sent_at,
+        &msg_item,
+        DEFAULT_GC_THRESHOLD_INT as f64,
+        now_epoch_ms(),
+    ) {
+        if let Some(ref rk) = meta.replace_id {
+            let before = w.items.len();
+            w.items.retain(|r| {
+                r.id != *rk && !extract_weave_item_meta(&r.id, &r.item).matches_id(rk)
+            });
+            w.snippet_bases.remove(rk);
+            w.snippet_logs.remove(rk);
+            if w.items.len() != before {
+                sync_weave_intro_note(w);
+                refresh_weave_preview(db_path, w, None);
+                return (true, true);
+            }
+        }
+        return (false, false);
+    }
     if let Some(ref rk) = meta.replace_id {
         let prev_base_ts = w.snippet_bases.get(rk).map(|(ts, _)| *ts);
         if let Some(idx) = w

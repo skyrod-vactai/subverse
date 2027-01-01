@@ -8,7 +8,77 @@ use kcats::types::container::pipe::materialize::{eval_swap_program, DEFAULT_SNIP
 
 pub(crate) const GC_PREFS_KEY: &str = "subverse_gc_prefs_v1";
 pub(crate) const DEFAULT_GC_THRESHOLD_INT: i64 = 7;
-pub(crate) const DEFAULT_GC_INTERVAL_SECS: i64 = 3600; // 1 hour
+pub(crate) const DEFAULT_GC_INTERVAL_SECS: i64 = 300; // 5 minutes
+
+/// Returns `true` when `item` carries an explicit positive `half_life` (`> 0` seconds)
+/// and `sent_at_ms` is a wall-clock epoch-ms timestamp older than `threshold_half_lives * half_life`.
+pub(crate) fn is_weave_item_expired_at(
+    sent_at_ms: i64,
+    item: &Item,
+    threshold_half_lives: f64,
+    now_ms: i64,
+) -> bool {
+    if sent_at_ms < 1_000_000_000_000 || now_ms < 1_000_000_000_000 {
+        return false;
+    }
+    let Some(hl) = extract_weave_item_meta("", item).half_life_secs else {
+        return false;
+    };
+    if hl <= 0 {
+        return false;
+    }
+    let max_age_ms = (threshold_half_lives.max(0.0) * (hl as f64) * 1000.0) as i64;
+    sent_at_ms.saturating_add(max_age_ms) <= now_ms
+}
+
+/// Prunes expired `half_life` records from all in-memory `WeaveInstance`s under `guard`,
+/// safely stepping out of any expired focused trace scope and refreshing weave previews.
+pub(crate) fn prune_expired_weave_records_locked(
+    db_path: &Path,
+    guard: &mut SessionInner,
+    eff_threshold: f64,
+    now_ms: i64,
+) -> Vec<String> {
+    let mut touched = Vec::new();
+    for (wid, w) in guard.weaves.iter_mut() {
+        let before = w.items.len();
+        if before == 0 {
+            continue;
+        }
+        let mut expired_keys: Vec<String> = Vec::new();
+        w.items.retain(|rec| {
+            let expired = is_weave_item_expired_at(rec.sent_at, &rec.item, eff_threshold, now_ms);
+            if expired {
+                let m = extract_weave_item_meta(&rec.id, &rec.item);
+                expired_keys.push(rec.id.clone());
+                if m.canonical_id != rec.id {
+                    expired_keys.push(m.canonical_id);
+                }
+                if let Some(rk) = m.replace_id {
+                    expired_keys.push(rk);
+                }
+            }
+            !expired
+        });
+        if w.items.len() != before {
+            for k in expired_keys {
+                w.snippet_bases.remove(&k);
+                w.snippet_logs.remove(&k);
+            }
+            if w.focus_id.is_some() {
+                let (resolved, _, popped) =
+                    resolve_outbound_focus_scope(&w.items, w.focus_id.as_deref());
+                if popped {
+                    w.focus_id = resolved;
+                }
+            }
+            sync_weave_intro_note(w);
+            refresh_weave_preview(db_path, w, None);
+            touched.push(wid.clone());
+        }
+    }
+    touched
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedGcPrefs {
@@ -335,12 +405,33 @@ pub(crate) async fn run_node_gc_async(
         ran_at_ms,
     );
 
-    {
+    let eval_now_ms = overrides
+        .now_secs
+        .map(|s| s.saturating_mul(1000))
+        .unwrap_or(ran_at_ms);
+    let pruned_weaves = {
         let mut g = node.inner.lock().unwrap();
         g.gc_state.last_stats = Some(stats_item.clone());
-    }
-    if !overrides.dry_run && (report.total_nodes_expired > 0 || report.total_edges_expired > 0) {
+        if !overrides.dry_run {
+            prune_expired_weave_records_locked(
+                &node.db_path,
+                &mut g,
+                report.threshold_half_lives,
+                eval_now_ms,
+            )
+        } else {
+            Vec::new()
+        }
+    };
+    if !overrides.dry_run
+        && (report.total_nodes_expired > 0
+            || report.total_edges_expired > 0
+            || !pruned_weaves.is_empty())
+    {
         node.weave_seq_tx.send_modify(|s| *s = s.wrapping_add(1));
+        for wid in pruned_weaves {
+            node.host.on_event(NodeEvent::WeaveUpdated { weave_id: wid });
+        }
     }
     Ok(stats_item)
 }
