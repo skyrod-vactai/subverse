@@ -19,7 +19,11 @@ private final class AppleMapTileImageCache: @unchecked Sendable {
     private let cache = NSCache<NSString, CGImageBox>()
 
     private init() {
-        cache.countLimit = 192
+        cache.countLimit = 384
+    }
+
+    func cachedCgImage(forKey key: String) -> CGImage? {
+        cache.object(forKey: key as NSString)?.image
     }
 
     func cgImage(forKey key: String, pngBytes: Data) -> CGImage? {
@@ -37,6 +41,53 @@ private final class AppleMapTileImageCache: @unchecked Sendable {
         #endif
         cache.setObject(CGImageBox(image: cg), forKey: nsKey)
         return cg
+    }
+}
+
+private final class ConflatedTileQueryRunner: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: MapViewportQuery?
+    private var running = false
+
+    func submit(
+        _ query: MapViewportQuery,
+        pubKey: String,
+        queryFn: @escaping @Sendable (MapViewportQuery) -> [MapRenderedTile],
+        onCompleted: @MainActor @escaping ([MapRenderedTile], Bool) -> Void
+    ) {
+        lock.lock()
+        pending = query
+        if running {
+            lock.unlock()
+            return
+        }
+        running = true
+        lock.unlock()
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            while let self = self {
+                self.lock.lock()
+                guard let q = self.pending else {
+                    self.running = false
+                    self.lock.unlock()
+                    return
+                }
+                self.pending = nil
+                self.lock.unlock()
+
+                let fetched = queryFn(q)
+                var addedAny = false
+                for t in fetched where !t.pngBytes.isEmpty {
+                    let key = "\(pubKey):\(t.sourceZ):\(t.sourceX):\(t.sourceY)"
+                    if AppleMapTileImageCache.shared.cachedCgImage(forKey: key) == nil {
+                        if AppleMapTileImageCache.shared.cgImage(forKey: key, pngBytes: t.pngBytes) != nil {
+                            addedAny = true
+                        }
+                    }
+                }
+                await onCompleted(fetched, addedAny)
+            }
+        }
     }
 }
 
@@ -126,6 +177,8 @@ struct MapCardView: View {
     @State private var renderedTiles: [MapRenderedTile] = []
     @State private var isExpandedSheet: Bool = false
     @State private var convergenceTick: Int = 0
+    @State private var cacheRev: Int = 0
+    @State private var queryRunner = ConflatedTileQueryRunner()
 
     init(
         mapId: String,
@@ -364,25 +417,24 @@ struct MapCardView: View {
                     viewportSize = next
                 }
             }
-            .task(id: refreshToken) {
+            .onChange(of: refreshToken, initial: true) { _, _ in
                 guard let queryFn = callbacks.onQueryMapTiles else { return }
-                try? await Task.sleep(nanoseconds: 28_000_000)
-                if Task.isCancelled { return }
                 let q = MapViewportQuery(
                     mapId: mapId,
                     centerLat: centerLat,
                     centerLon: centerLon,
                     zoom: zoom,
-                    widthPx: UInt32(max(64, Int(viewportSize.width.rounded()))),
-                    heightPx: UInt32(max(64, Int(viewportSize.height.rounded()))),
+                    widthPx: UInt32(min(4096, max(128, Int(viewportSize.width.rounded()) + 512))),
+                    heightPx: UInt32(min(4096, max(128, Int(viewportSize.height.rounded()) + 512))),
                     tilePublisher: tilePublisher,
                     tileRootStreamId: tileRootStreamId
                 )
-                let tiles = await Task.detached(priority: .userInitiated) {
-                    queryFn(q)
-                }.value
-                if !Task.isCancelled {
+                let pubKey = tilePublisher ?? ""
+                queryRunner.submit(q, pubKey: pubKey, queryFn: queryFn) { tiles, addedAny in
                     renderedTiles = tiles
+                    if addedAny {
+                        cacheRev &+= 1
+                    }
                 }
             }
             .task(id: "\(mapId):\(centerLat):\(centerLon):\(Int(zoom.rounded())):\(needsSharpTiles)") {
@@ -403,6 +455,7 @@ struct MapCardView: View {
         let h = Double(size.height)
         guard w > 1.0 && h > 1.0 else { return }
 
+        _ = cacheRev
         let targetZ = min(max(Int(zoom.rounded()), 0), 18)
         let scale = pow(2.0, zoom - Double(targetZ))
         let tileDraw = mapTilePx * scale
@@ -410,39 +463,68 @@ struct MapCardView: View {
         let (cxZ, cyZ) = latLonToWorldPx(lat: centerLat, lon: centerLon, zoom: Double(targetZ))
         let pubKey = tilePublisher ?? ""
 
-        for t in renderedTiles where Int(t.z) == targetZ {
-            let cacheKey = "\(pubKey):\(t.sourceZ):\(t.sourceX):\(t.sourceY)"
-            guard let fullCg = AppleMapTileImageCache.shared.cgImage(forKey: cacheKey, pngBytes: t.pngBytes) else {
-                continue
-            }
-            let cgToDraw: CGImage
-            if t.sourceZ == t.z {
-                cgToDraw = fullCg
-            } else {
-                let bw = CGFloat(fullCg.width)
-                let bh = CGFloat(fullCg.height)
-                let cropRect = CGRect(
-                    x: CGFloat(t.uvMinX) * bw,
-                    y: CGFloat(t.uvMinY) * bh,
-                    width: max(1.0, CGFloat(t.uvMaxX - t.uvMinX) * bw),
-                    height: max(1.0, CGFloat(t.uvMaxY - t.uvMinY) * bh)
-                ).integral
-                cgToDraw = fullCg.cropping(to: cropRect) ?? fullCg
-            }
+        let n = 1 << targetZ
+        let halfWZ = (w * 0.5) / scale
+        let halfHZ = (h * 0.5) / scale
+        let minTxRaw = Int(floor((cxZ - halfWZ) / mapTilePx))
+        var maxTxRaw = Int(floor((cxZ + halfWZ) / mapTilePx))
+        if maxTxRaw - minTxRaw >= n {
+            maxTxRaw = minTxRaw + n - 1
+        }
+        let maxIdx = max(0, n - 1)
+        let minTy = min(max(Int(floor((cyZ - halfHZ) / mapTilePx)), 0), maxIdx)
+        let maxTy = min(max(Int(floor((cyZ + halfHZ) / mapTilePx)), 0), maxIdx)
 
-            let txZ = Double(t.x) * mapTilePx
-            let tyZ = Double(t.y) * mapTilePx
-            let dcx = wrappedWorldDeltaX(wx: txZ + 128.0, cx: cxZ, worldPx: worldZPx)
-            let dstRect = CGRect(
-                x: w * 0.5 + (dcx - 128.0) * scale,
-                y: h * 0.5 + (tyZ - cyZ) * scale,
-                width: ceil(tileDraw + 0.5),
-                height: ceil(tileDraw + 0.5)
-            )
-            context.draw(
-                Image(decorative: cgToDraw, scale: 1.0),
-                in: dstRect
-            )
+        for ty in minTy...maxTy {
+            for txRaw in minTxRaw...maxTxRaw {
+                let tx = ((txRaw % n) + n) % n
+                var resolvedCg: CGImage?
+                var resolvedShift = 0
+                for ancZ in stride(from: targetZ, through: 0, by: -1) {
+                    let shift = targetZ - ancZ
+                    let ax = tx >> shift
+                    let ay = ty >> shift
+                    let key = "\(pubKey):\(ancZ):\(ax):\(ay)"
+                    if let hit = AppleMapTileImageCache.shared.cachedCgImage(forKey: key) {
+                        resolvedCg = hit
+                        resolvedShift = shift
+                        break
+                    }
+                }
+                guard let fullCg = resolvedCg else { continue }
+                let cgToDraw: CGImage
+                if resolvedShift == 0 {
+                    cgToDraw = fullCg
+                } else {
+                    let span = CGFloat(1 << resolvedShift)
+                    let mask = (1 << resolvedShift) - 1
+                    let subX = CGFloat(tx & mask)
+                    let subY = CGFloat(ty & mask)
+                    let bw = CGFloat(fullCg.width)
+                    let bh = CGFloat(fullCg.height)
+                    let cropRect = CGRect(
+                        x: (subX / span) * bw,
+                        y: (subY / span) * bh,
+                        width: max(1.0, (1.0 / span) * bw),
+                        height: max(1.0, (1.0 / span) * bh)
+                    ).integral
+                    cgToDraw = fullCg.cropping(to: cropRect) ?? fullCg
+                }
+
+                let txZ = Double(tx) * mapTilePx
+                let tyZ = Double(ty) * mapTilePx
+                let dcx = wrappedWorldDeltaX(wx: txZ + 128.0, cx: cxZ, worldPx: worldZPx)
+                let dstRect = CGRect(
+                    x: w * 0.5 + (dcx - 128.0) * scale,
+                    y: h * 0.5 + (tyZ - cyZ) * scale,
+                    width: ceil(tileDraw + 0.5),
+                    height: ceil(tileDraw + 0.5)
+                )
+                context.draw(
+                    Image(decorative: cgToDraw, scale: 1.0),
+                    in: dstRect
+                )
+            }
         }
 
         let worldContPx = mapTilePx * pow(2.0, zoom)

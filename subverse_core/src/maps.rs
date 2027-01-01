@@ -311,7 +311,7 @@ pub fn auto_fit_bounds_camera(
 
 const MAX_ACTIVE_CELLS_PER_MAP: usize = 96;
 const MAX_VISIBLE_LEAF_CELLS: usize = 16;
-const MAX_CACHED_PNG_TILES: usize = 256;
+const MAX_CACHED_PNG_TILES: usize = 512;
 const MAX_PARALLEL_TILE_BLOB_SYNCS: usize = 8;
 const ZOOM_SETTLE_DEBOUNCE_MS: u64 = 160;
 

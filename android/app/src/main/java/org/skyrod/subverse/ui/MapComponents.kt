@@ -43,10 +43,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -89,6 +89,7 @@ import kotlin.math.sinh
 import kotlin.math.tan
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.skyrod.subverse.SubverseRuntime
@@ -107,7 +108,18 @@ private const val MIN_MAP_ZOOM = 1.0
 private const val MAX_MAP_ZOOM = 18.0
 private const val TILE_PX = 256.0
 
-private val mapTileBitmapCache = object : LruCache<String, ImageBitmap>(192) {}
+private val mapTileBitmapCache = object : LruCache<String, ImageBitmap>(384) {}
+
+private data class ViewportFetchRequest(
+    val centerLat: Double,
+    val centerLon: Double,
+    val zoom: Double,
+    val widthPx: Int,
+    val heightPx: Int,
+    val tilePublisher: String?,
+    val tileRootStreamId: String?,
+    val meshTick: Int
+)
 
 internal fun clampMercatorLat(lat: Double): Double {
     if (!lat.isFinite()) return 0.0
@@ -469,8 +481,8 @@ private fun InteractiveMapViewport(
 ) {
     var viewportSize by remember { mutableStateOf(IntSize(560, 320)) }
     var meshTick by remember { mutableIntStateOf(0) }
+    var cacheRev by remember { mutableIntStateOf(0) }
     var tiles by remember(map.mapId) { mutableStateOf<List<MapRenderedTile>>(emptyList()) }
-    val decodedBitmaps = remember { mutableStateMapOf<String, ImageBitmap>() }
     val pubKey = map.tilePublisher ?: ""
 
     // Reactively refresh tiles whenever QuadKey stream commits or CAS tile blobs arrive over P2P
@@ -483,61 +495,64 @@ private fun InteractiveMapViewport(
         }
     }
 
-    // Query visible tiles + ancestor fallbacks on IO dispatcher (debounced slightly during gestures)
-    LaunchedEffect(
-        map.mapId,
-        centerLat,
-        centerLon,
-        zoom,
-        viewportSize.width,
-        viewportSize.height,
-        map.tilePublisher,
-        map.tileRootStreamId,
-        meshTick
-    ) {
-        val node = SubverseRuntime.node ?: return@LaunchedEffect
-        if (viewportSize.width <= 0 || viewportSize.height <= 0) return@LaunchedEffect
-        delay(28L)
-        val q = MapViewportQuery(
-            mapId = map.mapId,
-            centerLat = centerLat,
-            centerLon = centerLon,
-            zoom = zoom,
-            widthPx = viewportSize.width.coerceAtLeast(64).toUInt(),
-            heightPx = viewportSize.height.coerceAtLeast(64).toUInt(),
-            tilePublisher = map.tilePublisher,
-            tileRootStreamId = map.tileRootStreamId
-        )
-        val fetched = withContext(Dispatchers.IO) {
-            runCatching { node.mapViewportTiles(q) }.getOrDefault(emptyList())
+    // Continuous conflated tile loader: runs continuously DURING pan/pinch gestures (never cancelled
+    // mid-query by 120Hz touch move frames) and prefetches a +512px (1-tile all-around) overscan halo.
+    LaunchedEffect(map.mapId) {
+        snapshotFlow {
+            ViewportFetchRequest(
+                centerLat = centerLat,
+                centerLon = centerLon,
+                zoom = zoom,
+                widthPx = viewportSize.width,
+                heightPx = viewportSize.height,
+                tilePublisher = map.tilePublisher,
+                tileRootStreamId = map.tileRootStreamId,
+                meshTick = meshTick
+            )
         }
-        // Decode any unseen source PNGs off the main thread
-        val newlyDecoded = withContext(Dispatchers.Default) {
-            val out = mutableMapOf<String, ImageBitmap>()
-            for (t in fetched) {
-                val cacheKey = "$pubKey:${t.sourceZ}:${t.sourceX}:${t.sourceY}"
-                val cached = synchronized(mapTileBitmapCache) { mapTileBitmapCache.get(cacheKey) }
-                if (cached != null) {
-                    if (!decodedBitmaps.containsKey(cacheKey)) {
-                        out[cacheKey] = cached
-                    }
-                } else if (t.pngBytes.isNotEmpty()) {
-                    val bmp = BitmapFactory.decodeByteArray(t.pngBytes, 0, t.pngBytes.size)
-                    if (bmp != null) {
-                        val imgBmp = bmp.asImageBitmap()
-                        synchronized(mapTileBitmapCache) {
-                            mapTileBitmapCache.put(cacheKey, imgBmp)
+            .conflate()
+            .collect { req ->
+                val node = SubverseRuntime.node ?: return@collect
+                if (req.widthPx <= 0 || req.heightPx <= 0) return@collect
+                val q = MapViewportQuery(
+                    mapId = map.mapId,
+                    centerLat = req.centerLat,
+                    centerLon = req.centerLon,
+                    zoom = req.zoom,
+                    widthPx = (req.widthPx + 512).coerceIn(128, 4096).toUInt(),
+                    heightPx = (req.heightPx + 512).coerceIn(128, 4096).toUInt(),
+                    tilePublisher = req.tilePublisher,
+                    tileRootStreamId = req.tileRootStreamId
+                )
+                val fetched = withContext(Dispatchers.IO) {
+                    runCatching { node.mapViewportTiles(q) }.getOrDefault(emptyList())
+                }
+                val pKey = req.tilePublisher ?: ""
+                val addedAny = withContext(Dispatchers.Default) {
+                    var decodedCount = 0
+                    for (t in fetched) {
+                        val cacheKey = "$pKey:${t.sourceZ}:${t.sourceX}:${t.sourceY}"
+                        val alreadyCached = synchronized(mapTileBitmapCache) {
+                            mapTileBitmapCache.get(cacheKey) != null
                         }
-                        out[cacheKey] = imgBmp
+                        if (!alreadyCached && t.pngBytes.isNotEmpty()) {
+                            val bmp = BitmapFactory.decodeByteArray(t.pngBytes, 0, t.pngBytes.size)
+                            if (bmp != null) {
+                                val imgBmp = bmp.asImageBitmap()
+                                synchronized(mapTileBitmapCache) {
+                                    mapTileBitmapCache.put(cacheKey, imgBmp)
+                                }
+                                decodedCount++
+                            }
+                        }
                     }
+                    decodedCount > 0
+                }
+                tiles = fetched
+                if (addedAny) {
+                    cacheRev++
                 }
             }
-            out
-        }
-        if (newlyDecoded.isNotEmpty()) {
-            decodedBitmaps.putAll(newlyDecoded)
-        }
-        tiles = fetched
     }
 
     // Stationary sharpness convergence: while the viewport has missing or ancestor-upscaled
@@ -647,6 +662,8 @@ private fun InteractiveMapViewport(
                     }
                 }
         ) {
+            // Subscribe Canvas draw phase to background bitmap decode completions
+            if (cacheRev < 0) return@Canvas
             val w = size.width.toDouble()
             val h = size.height.toDouble()
             if (w <= 1.0 || h <= 1.0) return@Canvas
@@ -672,35 +689,78 @@ private fun InteractiveMapViewport(
                 gy += gridStep
             }
 
-            // Raster OSM tiles (including upscaled UV sub-quadrant ancestor fallback!)
-            for (t in tiles) {
-                if (t.z.toInt() != targetZ) continue
-                val cacheKey = "$pubKey:${t.sourceZ}:${t.sourceX}:${t.sourceY}"
-                val bmp = decodedBitmaps[cacheKey]
-                    ?: synchronized(mapTileBitmapCache) { mapTileBitmapCache.get(cacheKey) }
-                    ?: continue
-                val txZ = t.x.toDouble() * TILE_PX
-                val tyZ = t.y.toDouble() * TILE_PX
-                val dcx = wrappedWorldDeltaX(txZ + 128.0, cxZ, worldZPx)
-                val dstX = (w * 0.5 + (dcx - 128.0) * scale).roundToInt()
-                val dstY = (h * 0.5 + (tyZ - cyZ) * scale).roundToInt()
-                val dstDim = max(1, ceil(tileDrawPx + 0.5).toInt())
+            // Direct 0ms synchronous lookup of visible `(targetZ, tx, ty)` tiles (and UV-cropped
+            // cached ancestors `targetZ downTo 0`) straight from `mapTileBitmapCache`, so panning
+            // onto previously viewed or overscan-prefetched tiles renders seamlessly during active drag.
+            val n = 1 shl targetZ
+            val nLong = n.toLong()
+            val halfWZ = (w * 0.5) / scale
+            val halfHZ = (h * 0.5) / scale
+            val minTxRaw = floor((cxZ - halfWZ) / TILE_PX).toLong()
+            var maxTxRaw = floor((cxZ + halfWZ) / TILE_PX).toLong()
+            if (maxTxRaw - minTxRaw >= nLong) {
+                maxTxRaw = minTxRaw + nLong - 1L
+            }
+            val maxIdx = (n - 1).coerceAtLeast(0)
+            val minTy = floor((cyZ - halfHZ) / TILE_PX).toInt().coerceIn(0, maxIdx)
+            val maxTy = floor((cyZ + halfHZ) / TILE_PX).toInt().coerceIn(0, maxIdx)
+            val dstDim = max(1, ceil(tileDrawPx + 0.5).toInt())
 
-                val srcX = (t.uvMinX * bmp.width).roundToInt().coerceIn(0, max(0, bmp.width - 1))
-                val srcY = (t.uvMinY * bmp.height).roundToInt().coerceIn(0, max(0, bmp.height - 1))
-                val srcW = ((t.uvMaxX - t.uvMinX) * bmp.width).roundToInt()
-                    .coerceIn(1, max(1, bmp.width - srcX))
-                val srcH = ((t.uvMaxY - t.uvMinY) * bmp.height).roundToInt()
-                    .coerceIn(1, max(1, bmp.height - srcY))
+            for (ty in minTy..maxTy) {
+                for (txRaw in minTxRaw..maxTxRaw) {
+                    val tx = ((txRaw % nLong + nLong) % nLong).toInt()
+                    var resolvedBmp: ImageBitmap? = null
+                    var resolvedShift = 0
+                    for (ancZ in targetZ downTo 0) {
+                        val shift = targetZ - ancZ
+                        val ax = tx ushr shift
+                        val ay = ty ushr shift
+                        val key = "$pubKey:$ancZ:$ax:$ay"
+                        val hit = synchronized(mapTileBitmapCache) { mapTileBitmapCache.get(key) }
+                        if (hit != null) {
+                            resolvedBmp = hit
+                            resolvedShift = shift
+                            break
+                        }
+                    }
+                    val bmp = resolvedBmp ?: continue
+                    val txZ = tx.toDouble() * TILE_PX
+                    val tyZ = ty.toDouble() * TILE_PX
+                    val dcx = wrappedWorldDeltaX(txZ + 128.0, cxZ, worldZPx)
+                    val dstX = (w * 0.5 + (dcx - 128.0) * scale).roundToInt()
+                    val dstY = (h * 0.5 + (tyZ - cyZ) * scale).roundToInt()
 
-                drawImage(
-                    image = bmp,
-                    srcOffset = IntOffset(srcX, srcY),
-                    srcSize = IntSize(srcW, srcH),
-                    dstOffset = IntOffset(dstX, dstY),
-                    dstSize = IntSize(dstDim, dstDim),
-                    filterQuality = FilterQuality.Medium
-                )
+                    val srcX: Int
+                    val srcY: Int
+                    val srcW: Int
+                    val srcH: Int
+                    if (resolvedShift == 0) {
+                        srcX = 0
+                        srcY = 0
+                        srcW = bmp.width
+                        srcH = bmp.height
+                    } else {
+                        val span = (1 shl resolvedShift).toFloat()
+                        val mask = (1 shl resolvedShift) - 1
+                        val subX = (tx and mask).toFloat()
+                        val subY = (ty and mask).toFloat()
+                        srcX = ((subX / span) * bmp.width).roundToInt().coerceIn(0, max(0, bmp.width - 1))
+                        srcY = ((subY / span) * bmp.height).roundToInt().coerceIn(0, max(0, bmp.height - 1))
+                        srcW = ((1f / span) * bmp.width).roundToInt()
+                            .coerceIn(1, max(1, bmp.width - srcX))
+                        srcH = ((1f / span) * bmp.height).roundToInt()
+                            .coerceIn(1, max(1, bmp.height - srcY))
+                    }
+
+                    drawImage(
+                        image = bmp,
+                        srcOffset = IntOffset(srcX, srcY),
+                        srcSize = IntSize(srcW, srcH),
+                        dstOffset = IntOffset(dstX, dstY),
+                        dstSize = IntSize(dstDim, dstDim),
+                        filterQuality = FilterQuality.Medium
+                    )
+                }
             }
 
             // Track Polylines (e.g. live ADS-B flight tracks or routes)
