@@ -38,19 +38,19 @@ use onboarding::{
 };
 use platform::{
     default_device_name, resolve_desktop_data_dir, resolve_kcats_cache_dir, resolve_schemas_dir,
-    DesktopPlatformHost,
+    DesktopLocationDecision, DesktopPlatformHost,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use subverse_core::{
-    AvatarUpload, CollectionMode, ContactProvenance, DeviceDelegationInfo, HistoryEntry,
-    HostNetworkState, IntroIdentityChoice, IntroPolicy, ItemRelationsView, NodeEvent,
-    NotificationPayload, OnboardingStage, PairDeviceStage, PeerMeshStatus, PendingIntroView,
-    PersonaBadgeInfo, PersonaInfo, PlatformHost, ProfileFieldItem, ProfileFieldKind, PublicIdentity,
-    ResponseTargetOption, SchemaSummary, StackPill, StarterWeaveInfo, SubverseNode, SuggestedWord,
-    UiKind, UiTree, WeaveItem, WeavePersonaStatus, WeaveScopeView, WeaveSummary, WordCompletion,
-    WordModuleCount,
+    ActiveLocationShareInfo, AvatarUpload, CollectionMode, ContactProvenance,
+    DeviceDelegationInfo, EvalOutcome, HistoryEntry, HostNetworkState, IntroIdentityChoice,
+    IntroPolicy, ItemRelationsView, NodeEvent, NotificationPayload, OnboardingStage,
+    PairDeviceStage, PeerMeshStatus, PendingIntroView, PersonaBadgeInfo, PersonaInfo, PlatformHost,
+    ProfileFieldItem, ProfileFieldKind, PublicIdentity, ResponseTargetOption, SchemaSummary,
+    StackPill, StarterWeaveInfo, SubverseNode, SuggestedWord, UiKind, UiTree, WeaveItem,
+    WeavePersonaStatus, WeaveScopeView, WeaveSummary, WordCompletion, WordModuleCount,
 };
 use theme::{
     card_box, chip_box, configure_emoji_fonts, drop_target_box, floating_pill_box, hue_to_color,
@@ -260,6 +260,19 @@ enum Message {
     CopyText(String, String),
     WeaveFeedScrolled(scrollable::Viewport),
     JumpWeaveFeedToBottom,
+    LocationPermissionRequested(flume::Sender<DesktopLocationDecision>),
+    AnswerLocationPermission(DesktopLocationDecision),
+    OpenLocationShareModal { send_to_weave: Option<String> },
+    CloseLocationShareModal,
+    LocationCustomMinutesChanged(String),
+    StartLocationShare { duration_ms: u64 },
+    StartCustomLocationShare,
+    LocationShareFinished {
+        duration_ms: u64,
+        send_to_weave: Option<String>,
+        outcome: EvalOutcome,
+    },
+    StopLocationShare(Option<String>),
     NoOp,
 }
 
@@ -325,9 +338,17 @@ pub(crate) struct ResponseDraftState {
     pub(crate) error: Option<String>,
 }
 
+pub(crate) struct LocationShareModalState {
+    pub(crate) send_to_weave: Option<String>,
+    pub(crate) custom_minutes: String,
+    pub(crate) busy: bool,
+    pub(crate) error: Option<String>,
+}
+
 struct SubverseDesktop {
     node: Arc<SubverseNode>,
     event_rx: flume::Receiver<NodeEvent>,
+    location_prompt_rx: flume::Receiver<flume::Sender<DesktopLocationDecision>>,
     db_path: PathBuf,
     dark_mode: bool,
     panes: pane_grid::State<IdePane>,
@@ -408,6 +429,9 @@ struct SubverseDesktop {
     peek_id: Option<PeekIdState>,
     identity_resolution_modal: Option<subverse_core::IdentityResolutionView>,
     identity_overlay_modal: Option<IdentityOverlayModalState>,
+    location_permission_prompt: Option<flume::Sender<DesktopLocationDecision>>,
+    location_share_modal: Option<LocationShareModalState>,
+    active_location_shares: Vec<ActiveLocationShareInfo>,
     active_id_press: Option<(u64, PeekIdState)>,
     id_press_seq: u64,
     copy_toast: Option<(u64, String)>,
@@ -424,7 +448,12 @@ impl SubverseDesktop {
         let device_name = default_device_name();
 
         let (event_tx, event_rx) = flume::unbounded();
-        let host = Arc::new(DesktopPlatformHost::new(&data_dir, event_tx));
+        let (location_prompt_tx, location_prompt_rx) = flume::unbounded();
+        let host = Arc::new(DesktopPlatformHost::new_with_location_prompts(
+            &data_dir,
+            event_tx,
+            location_prompt_tx,
+        ));
         let host_for_node: Arc<dyn PlatformHost> = host.clone();
         let net_state = host.network_state();
 
@@ -496,9 +525,11 @@ impl SubverseDesktop {
         }
 
         let saved_relays = node.saved_relays();
+        let active_location_shares = node.active_location_shares();
         let app = Self {
             node,
             event_rx,
+            location_prompt_rx,
             db_path,
             dark_mode: true,
             panes,
@@ -575,6 +606,9 @@ impl SubverseDesktop {
             peek_id: None,
             identity_resolution_modal: None,
             identity_overlay_modal: None,
+            location_permission_prompt: None,
+            location_share_modal: None,
+            active_location_shares,
             active_id_press: None,
             id_press_seq: 0,
             copy_toast: None,

@@ -181,6 +181,11 @@ impl SubverseDesktop {
         } else if let Some(ref comp) = self.doc_composer {
             root_stack =
                 root_stack.push(modal_backdrop_layer(self.view_doc_composer_modal(comp), 28));
+        } else if let Some(ref loc_modal) = self.location_share_modal {
+            root_stack = root_stack.push(modal_backdrop_layer(
+                self.view_location_share_modal(loc_modal),
+                28,
+            ));
         } else if let Some((exp_tree, exp_node)) = self
             .expanded_map_id
             .as_deref()
@@ -278,6 +283,11 @@ impl SubverseDesktop {
                 self.view_identity_overlay_modal(ov_modal),
                 24,
             ));
+        }
+
+        if self.location_permission_prompt.is_some() {
+            root_stack =
+                root_stack.push(modal_backdrop_layer(self.view_location_permission_modal(), 28));
         }
 
         if let Some((_, ref msg)) = self.copy_toast {

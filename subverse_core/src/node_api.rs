@@ -832,14 +832,161 @@ impl SubverseNode {
         self.os_pim_hub.publish_calendar(perm, calendars, events)
     }
 
-    /// Returns current permission and sync status summaries for Contacts and Calendar.
+    /// Publishes a fresh native OS location fix into `OsPimHub`, waking subscribed
+    /// `node [os location]` watch pipes and active live-location share streams.
+    pub fn sync_native_location(&self, location: NativeLocationRecord) -> OsDomainSyncSummary {
+        let perm = self.host.os_permission_status(OsDataDomain::Location);
+        self.os_pim_hub.publish_location(perm, location)
+    }
+
+    /// Starts a one-shot (`duration_ms == 0`) or timed live location stream (`duration_ms > 0`),
+    /// pushing the shared stream onto `ToS` or sending it directly into `send_to_weave_id`.
+    pub fn share_location(
+        &self,
+        duration_ms: u64,
+        send_to_weave_id: Option<String>,
+    ) -> EvalOutcome {
+        let self_arc = {
+            let g = self.inner.lock().unwrap();
+            g.self_ref.as_ref().and_then(Weak::upgrade)
+        };
+        let Some(node_arc) = self_arc else {
+            let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("SubverseNode is shutting down.".to_string()),
+                stack_depth: depth,
+            };
+        };
+        let arg = if duration_ms == 0 {
+            Item::Nothing
+        } else {
+            Item::Int(duration_ms.min(i64::MAX as u64) as i64)
+        };
+        let res = block_on_tokio(start_live_location_share_async(node_arc, arg));
+        match res {
+            Ok((stream_item, info)) => {
+                let kcats_expr = if duration_ms == 0 {
+                    "0 share-location".to_string()
+                } else if duration_ms % 3_600_000 == 0 {
+                    format!("\"{}h\" share-location", duration_ms / 3_600_000)
+                } else if duration_ms % 60_000 == 0 {
+                    format!("\"{}m\" share-location", duration_ms / 60_000)
+                } else {
+                    format!("{duration_ms} share-location")
+                };
+                let target_weave = send_to_weave_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && s != "workspace");
+
+                let depth = {
+                    let mut g = self.inner.lock().unwrap();
+                    g.env.stack.push_front(stream_item);
+                    if target_weave.is_none() {
+                        g.history.push(HistoryEntry {
+                            action_label: format!("Shared {} -> Stack", info.title),
+                            kcats_source: kcats_expr.clone(),
+                        });
+                    }
+                    g.env.stack.len() as u32
+                };
+
+                if let Some(wid) = target_weave {
+                    let send_out = self.send_stack_slot_to_weave(0, wid.clone());
+                    if send_out.ok {
+                        let final_depth = {
+                            let mut g = self.inner.lock().unwrap();
+                            let _ = g.env.stack.pop_front();
+                            g.history.push(HistoryEntry {
+                                action_label: format!("Shared {} -> {wid}", info.title),
+                                kcats_source: format!("{kcats_expr} send"),
+                            });
+                            g.env.stack.len() as u32
+                        };
+                        self.host
+                            .on_event(NodeEvent::StackChanged { depth: final_depth });
+                        return EvalOutcome {
+                            ok: true,
+                            error_message: None,
+                            stack_depth: final_depth,
+                        };
+                    }
+                    self.host.on_event(NodeEvent::StackChanged { depth });
+                    return send_out;
+                }
+
+                self.host.on_event(NodeEvent::StackChanged { depth });
+                EvalOutcome {
+                    ok: true,
+                    error_message: None,
+                    stack_depth: depth,
+                }
+            }
+            Err(msg) => {
+                let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+                EvalOutcome {
+                    ok: false,
+                    error_message: Some(msg),
+                    stack_depth: depth,
+                }
+            }
+        }
+    }
+
+    /// Lists currently active live-location sharing streams owned by this node.
+    pub fn active_location_shares(&self) -> Vec<ActiveLocationShareInfo> {
+        self.os_pim_hub.active_location_shares()
+    }
+
+    /// Stops a specific live-location stream (`Some(stream_id)`) or all active shares (`None`),
+    /// sealing `[status "ended"]` and closing the stream immediately.
+    pub fn stop_location_share(&self, stream_id: Option<String>) -> EvalOutcome {
+        let self_arc = {
+            let g = self.inner.lock().unwrap();
+            g.self_ref.as_ref().and_then(Weak::upgrade)
+        };
+        let Some(node_arc) = self_arc else {
+            let depth = self.inner.lock().unwrap().env.stack.len() as u32;
+            return EvalOutcome {
+                ok: false,
+                error_message: Some("SubverseNode is shutting down.".to_string()),
+                stack_depth: depth,
+            };
+        };
+        let kcats_src = match stream_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sid) => format!("\"{sid}\" stop-location"),
+            None => "🔳 stop-location".to_string(),
+        };
+        let stopped = block_on_tokio(stop_location_share_async(node_arc, stream_id));
+        let depth = {
+            let mut g = self.inner.lock().unwrap();
+            if stopped > 0 {
+                g.history.push(HistoryEntry {
+                    action_label: format!("Stopped {stopped} live location share(s)"),
+                    kcats_source: kcats_src,
+                });
+            }
+            g.env.stack.len() as u32
+        };
+        self.host.on_event(NodeEvent::StackChanged { depth });
+        EvalOutcome {
+            ok: true,
+            error_message: None,
+            stack_depth: depth,
+        }
+    }
+
+    /// Returns current permission and sync status summaries for Contacts, Calendar, and Location.
     pub fn os_data_status(&self) -> Vec<OsDomainSyncSummary> {
         let c_perm = self.host.os_permission_status(OsDataDomain::Contacts);
         let cal_perm = self.host.os_permission_status(OsDataDomain::Calendar);
+        let loc_perm = self.host.os_permission_status(OsDataDomain::Location);
         vec![
             self.os_pim_hub.status_summary(OsDataDomain::Contacts, c_perm),
             self.os_pim_hub
                 .status_summary(OsDataDomain::Calendar, cal_perm),
+            self.os_pim_hub
+                .status_summary(OsDataDomain::Location, loc_perm),
         ]
     }
 

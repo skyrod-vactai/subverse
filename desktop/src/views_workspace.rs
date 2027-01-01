@@ -119,6 +119,19 @@ impl SubverseDesktop {
                         .on_press(Message::PickAnyFile {
                             send_to_weave: None
                         }),
+                        button(
+                            row![
+                                text("📍").size(14).font(EMOJI_FONT),
+                                text("Location").size(12),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 12])
+                        .style(subtle_button(dark, !self.active_location_shares.is_empty(), 7.0))
+                        .on_press(Message::OpenLocationShareModal {
+                            send_to_weave: None
+                        }),
                     ]
                     .spacing(8)
                     .wrap(),
@@ -960,6 +973,16 @@ impl SubverseDesktop {
                     "Attach & send any file (or drop onto window)",
                     dark,
                 ),
+                with_tooltip(
+                    button(text("📍").size(15).font(EMOJI_FONT))
+                        .padding([4, 8])
+                        .style(subtle_button(dark, !self.active_location_shares.is_empty(), 6.0))
+                        .on_press(Message::OpenLocationShareModal {
+                            send_to_weave: Some(wid.to_string()),
+                        }),
+                    "Share current or timed live location stream",
+                    dark,
+                ),
                 text_input(&input_placeholder, &self.input_draft)
                     .size(13)
                     .on_input(Message::InputDraftChanged)
@@ -1085,6 +1108,23 @@ impl SubverseDesktop {
                         send_to_weave: None
                     }),
                 "Attach any file onto Stack (ToS)",
+                dark,
+            ),
+            with_tooltip(
+                button(
+                    text(if self.active_location_shares.is_empty() {
+                        "📍 Location".to_string()
+                    } else {
+                        format!("🟢 Location ({})", self.active_location_shares.len())
+                    })
+                    .size(11),
+                )
+                .padding([3, 8])
+                .style(subtle_button(dark, !self.active_location_shares.is_empty(), 6.0))
+                .on_press(Message::OpenLocationShareModal {
+                    send_to_weave: None
+                }),
+                "Share current or timed live location onto Stack (ToS)",
                 dark,
             ),
             horizontal_space(),

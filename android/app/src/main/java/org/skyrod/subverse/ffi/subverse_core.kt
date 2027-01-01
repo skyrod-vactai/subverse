@@ -682,15 +682,18 @@ internal interface UniffiCallbackInterfacePlatformHostMethod8 : com.sun.jna.Call
     fun callback(`uniffiHandle`: Long,`domain`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfacePlatformHostMethod9 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`contact`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,)
+    fun callback(`uniffiHandle`: Long,`domain`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfacePlatformHostMethod10 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`event`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,)
+    fun callback(`uniffiHandle`: Long,`contact`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfacePlatformHostMethod11 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`event`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfacePlatformHostMethod12 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`event`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
-@Structure.FieldOrder("networkState", "powerState", "osEntropy", "secureGet", "secureSet", "setMulticastLock", "launchPaymentUri", "osPermissionStatus", "ensureOsDomainStarted", "presentNativeAddContact", "presentNativeAddCalendarEvent", "onEvent", "uniffiFree")
+@Structure.FieldOrder("networkState", "powerState", "osEntropy", "secureGet", "secureSet", "setMulticastLock", "launchPaymentUri", "osPermissionStatus", "ensureOsDomainStarted", "stopOsDomain", "presentNativeAddContact", "presentNativeAddCalendarEvent", "onEvent", "uniffiFree")
 internal open class UniffiVTableCallbackInterfacePlatformHost(
     @JvmField internal var `networkState`: UniffiCallbackInterfacePlatformHostMethod0? = null,
     @JvmField internal var `powerState`: UniffiCallbackInterfacePlatformHostMethod1? = null,
@@ -701,9 +704,10 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
     @JvmField internal var `launchPaymentUri`: UniffiCallbackInterfacePlatformHostMethod6? = null,
     @JvmField internal var `osPermissionStatus`: UniffiCallbackInterfacePlatformHostMethod7? = null,
     @JvmField internal var `ensureOsDomainStarted`: UniffiCallbackInterfacePlatformHostMethod8? = null,
-    @JvmField internal var `presentNativeAddContact`: UniffiCallbackInterfacePlatformHostMethod9? = null,
-    @JvmField internal var `presentNativeAddCalendarEvent`: UniffiCallbackInterfacePlatformHostMethod10? = null,
-    @JvmField internal var `onEvent`: UniffiCallbackInterfacePlatformHostMethod11? = null,
+    @JvmField internal var `stopOsDomain`: UniffiCallbackInterfacePlatformHostMethod9? = null,
+    @JvmField internal var `presentNativeAddContact`: UniffiCallbackInterfacePlatformHostMethod10? = null,
+    @JvmField internal var `presentNativeAddCalendarEvent`: UniffiCallbackInterfacePlatformHostMethod11? = null,
+    @JvmField internal var `onEvent`: UniffiCallbackInterfacePlatformHostMethod12? = null,
     @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
 ) : Structure() {
     class UniffiByValue(
@@ -716,11 +720,12 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
         `launchPaymentUri`: UniffiCallbackInterfacePlatformHostMethod6? = null,
         `osPermissionStatus`: UniffiCallbackInterfacePlatformHostMethod7? = null,
         `ensureOsDomainStarted`: UniffiCallbackInterfacePlatformHostMethod8? = null,
-        `presentNativeAddContact`: UniffiCallbackInterfacePlatformHostMethod9? = null,
-        `presentNativeAddCalendarEvent`: UniffiCallbackInterfacePlatformHostMethod10? = null,
-        `onEvent`: UniffiCallbackInterfacePlatformHostMethod11? = null,
+        `stopOsDomain`: UniffiCallbackInterfacePlatformHostMethod9? = null,
+        `presentNativeAddContact`: UniffiCallbackInterfacePlatformHostMethod10? = null,
+        `presentNativeAddCalendarEvent`: UniffiCallbackInterfacePlatformHostMethod11? = null,
+        `onEvent`: UniffiCallbackInterfacePlatformHostMethod12? = null,
         `uniffiFree`: UniffiCallbackInterfaceFree? = null,
-    ): UniffiVTableCallbackInterfacePlatformHost(`networkState`,`powerState`,`osEntropy`,`secureGet`,`secureSet`,`setMulticastLock`,`launchPaymentUri`,`osPermissionStatus`,`ensureOsDomainStarted`,`presentNativeAddContact`,`presentNativeAddCalendarEvent`,`onEvent`,`uniffiFree`,), Structure.ByValue
+    ): UniffiVTableCallbackInterfacePlatformHost(`networkState`,`powerState`,`osEntropy`,`secureGet`,`secureSet`,`setMulticastLock`,`launchPaymentUri`,`osPermissionStatus`,`ensureOsDomainStarted`,`stopOsDomain`,`presentNativeAddContact`,`presentNativeAddCalendarEvent`,`onEvent`,`uniffiFree`,), Structure.ByValue
 
    internal fun uniffiSetValue(other: UniffiVTableCallbackInterfacePlatformHost) {
         `networkState` = other.`networkState`
@@ -732,6 +737,7 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
         `launchPaymentUri` = other.`launchPaymentUri`
         `osPermissionStatus` = other.`osPermissionStatus`
         `ensureOsDomainStarted` = other.`ensureOsDomainStarted`
+        `stopOsDomain` = other.`stopOsDomain`
         `presentNativeAddContact` = other.`presentNativeAddContact`
         `presentNativeAddCalendarEvent` = other.`presentNativeAddCalendarEvent`
         `onEvent` = other.`onEvent`
@@ -739,6 +745,16 @@ internal open class UniffiVTableCallbackInterfacePlatformHost(
     }
 
 }
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -1118,6 +1134,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_platformhost_ensure_os_domain_started(`ptr`: Pointer,`domain`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
+    fun uniffi_subverse_core_fn_method_platformhost_stop_os_domain(`ptr`: Pointer,`domain`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_subverse_core_fn_method_platformhost_present_native_add_contact(`ptr`: Pointer,`contact`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     fun uniffi_subverse_core_fn_method_platformhost_present_native_add_calendar_event(`ptr`: Pointer,`event`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1135,6 +1153,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_constructor_subversenode_new_unprovisioned(`cachePath`: RustBuffer.ByValue,`schemasPath`: RustBuffer.ByValue,`dbPath`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,`host`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
     fun uniffi_subverse_core_fn_method_subversenode_accept_introduction(`ptr`: Pointer,`inviteId`: RustBuffer.ByValue,`localName`: RustBuffer.ByValue,`introPolicy`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_active_location_shares(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_active_persona(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1320,6 +1340,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_set_weave_scope_mode(`ptr`: Pointer,`weaveId`: RustBuffer.ByValue,`mode`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_subverse_core_fn_method_subversenode_share_location(`ptr`: Pointer,`durationMs`: Long,`sendToWeaveId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_shipping_address(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_skip_seed_backup_accepting_risk(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1338,6 +1360,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_starter_weaves(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_stop_location_share(`ptr`: Pointer,`streamId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_submit_scanned_pair_qr(`ptr`: Pointer,`qrPayload`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_submit_scanned_qr(`ptr`: Pointer,`qrPayload`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1353,6 +1377,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_fn_method_subversenode_sync_native_calendar(`ptr`: Pointer,`calendars`: RustBuffer.ByValue,`events`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_sync_native_contacts(`ptr`: Pointer,`contacts`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_subverse_core_fn_method_subversenode_sync_native_location(`ptr`: Pointer,`location`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_subverse_core_fn_method_subversenode_sync_once_for_background(`ptr`: Pointer,`waitMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
@@ -1508,6 +1534,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_platformhost_ensure_os_domain_started(
     ): Short
+    fun uniffi_subverse_core_checksum_method_platformhost_stop_os_domain(
+    ): Short
     fun uniffi_subverse_core_checksum_method_platformhost_present_native_add_contact(
     ): Short
     fun uniffi_subverse_core_checksum_method_platformhost_present_native_add_calendar_event(
@@ -1515,6 +1543,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_platformhost_on_event(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_accept_introduction(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_active_location_shares(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_active_persona(
     ): Short
@@ -1700,6 +1730,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_set_weave_scope_mode(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_share_location(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_shipping_address(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_skip_seed_backup_accepting_risk(
@@ -1718,6 +1750,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_starter_weaves(
     ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_stop_location_share(
+    ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_submit_scanned_pair_qr(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_submit_scanned_qr(
@@ -1733,6 +1767,8 @@ internal interface UniffiLib : Library {
     fun uniffi_subverse_core_checksum_method_subversenode_sync_native_calendar(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_sync_native_contacts(
+    ): Short
+    fun uniffi_subverse_core_checksum_method_subversenode_sync_native_location(
     ): Short
     fun uniffi_subverse_core_checksum_method_subversenode_sync_once_for_background(
     ): Short
@@ -1807,16 +1843,22 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_platformhost_ensure_os_domain_started() != 29951.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_subverse_core_checksum_method_platformhost_present_native_add_contact() != 31462.toShort()) {
+    if (lib.uniffi_subverse_core_checksum_method_platformhost_stop_os_domain() != 19553.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_subverse_core_checksum_method_platformhost_present_native_add_calendar_event() != 39146.toShort()) {
+    if (lib.uniffi_subverse_core_checksum_method_platformhost_present_native_add_contact() != 24000.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_subverse_core_checksum_method_platformhost_on_event() != 36839.toShort()) {
+    if (lib.uniffi_subverse_core_checksum_method_platformhost_present_native_add_calendar_event() != 1880.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_platformhost_on_event() != 37026.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_accept_introduction() != 22008.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_active_location_shares() != 23820.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_active_persona() != 28281.toShort()) {
@@ -1981,7 +2023,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_onboarding_status() != 60029.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_subverse_core_checksum_method_subversenode_os_data_status() != 17203.toShort()) {
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_os_data_status() != 41043.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_parse_vcard_for_profile() != 19082.toShort()) {
@@ -2095,6 +2137,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_set_weave_scope_mode() != 37579.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_share_location() != 7944.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_shipping_address() != 18561.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2122,6 +2167,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_subverse_core_checksum_method_subversenode_starter_weaves() != 13344.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_stop_location_share() != 44305.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_submit_scanned_pair_qr() != 15864.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2144,6 +2192,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_sync_native_contacts() != 44607.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_subverse_core_checksum_method_subversenode_sync_native_location() != 46329.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_subverse_core_checksum_method_subversenode_sync_once_for_background() != 23898.toShort()) {
@@ -2723,6 +2774,8 @@ public interface PlatformHost {
     
     fun `ensureOsDomainStarted`(`domain`: OsDataDomain): kotlin.Boolean
     
+    fun `stopOsDomain`(`domain`: OsDataDomain)
+    
     fun `presentNativeAddContact`(`contact`: NativeContactRecord): kotlin.Boolean
     
     fun `presentNativeAddCalendarEvent`(`event`: NativeCalendarEventRecord): kotlin.Boolean
@@ -2923,6 +2976,17 @@ open class PlatformHostImpl: Disposable, AutoCloseable, PlatformHost {
     }
     
 
+    override fun `stopOsDomain`(`domain`: OsDataDomain)
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_platformhost_stop_os_domain(
+        it, FfiConverterTypeOsDataDomain.lower(`domain`),_status)
+}
+    }
+    
+    
+
     override fun `presentNativeAddContact`(`contact`: NativeContactRecord): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     callWithPointer {
@@ -3107,7 +3171,19 @@ internal object uniffiCallbackInterfacePlatformHost {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `presentNativeAddContact`: UniffiCallbackInterfacePlatformHostMethod9 {
+    internal object `stopOsDomain`: UniffiCallbackInterfacePlatformHostMethod9 {
+        override fun callback(`uniffiHandle`: Long,`domain`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypePlatformHost.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`stopOsDomain`(
+                    FfiConverterTypeOsDataDomain.lift(`domain`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `presentNativeAddContact`: UniffiCallbackInterfacePlatformHostMethod10 {
         override fun callback(`uniffiHandle`: Long,`contact`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypePlatformHost.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -3119,7 +3195,7 @@ internal object uniffiCallbackInterfacePlatformHost {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `presentNativeAddCalendarEvent`: UniffiCallbackInterfacePlatformHostMethod10 {
+    internal object `presentNativeAddCalendarEvent`: UniffiCallbackInterfacePlatformHostMethod11 {
         override fun callback(`uniffiHandle`: Long,`event`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypePlatformHost.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -3131,7 +3207,7 @@ internal object uniffiCallbackInterfacePlatformHost {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onEvent`: UniffiCallbackInterfacePlatformHostMethod11 {
+    internal object `onEvent`: UniffiCallbackInterfacePlatformHostMethod12 {
         override fun callback(`uniffiHandle`: Long,`event`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypePlatformHost.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -3160,6 +3236,7 @@ internal object uniffiCallbackInterfacePlatformHost {
         `launchPaymentUri`,
         `osPermissionStatus`,
         `ensureOsDomainStarted`,
+        `stopOsDomain`,
         `presentNativeAddContact`,
         `presentNativeAddCalendarEvent`,
         `onEvent`,
@@ -3304,6 +3381,11 @@ public object FfiConverterTypePlatformHost: FfiConverter<PlatformHost, Pointer> 
 public interface SubverseNodeInterface {
     
     fun `acceptIntroduction`(`inviteId`: kotlin.String, `localName`: kotlin.String, `introPolicy`: IntroPolicy): EvalOutcome
+    
+    /**
+     * Lists currently active live-location sharing streams owned by this node.
+     */
+    fun `activeLocationShares`(): List<ActiveLocationShareInfo>
     
     fun `activePersona`(): PersonaInfo
     
@@ -3489,7 +3571,7 @@ public interface SubverseNodeInterface {
     fun `onboardingStatus`(): OnboardingStatus
     
     /**
-     * Returns current permission and sync status summaries for Contacts and Calendar.
+     * Returns current permission and sync status summaries for Contacts, Calendar, and Location.
      */
     fun `osDataStatus`(): List<OsDomainSyncSummary>
     
@@ -3603,6 +3685,12 @@ public interface SubverseNodeInterface {
      */
     fun `setWeaveScopeMode`(`weaveId`: kotlin.String, `mode`: CollectionMode)
     
+    /**
+     * Starts a one-shot (`duration_ms == 0`) or timed live location stream (`duration_ms > 0`),
+     * pushing the shared stream onto `ToS` or sending it directly into `send_to_weave_id`.
+     */
+    fun `shareLocation`(`durationMs`: kotlin.ULong, `sendToWeaveId`: kotlin.String?): EvalOutcome
+    
     fun `shippingAddress`(): kotlin.String
     
     fun `skipSeedBackupAcceptingRisk`(): EvalOutcome
@@ -3628,6 +3716,12 @@ public interface SubverseNodeInterface {
     
     fun `starterWeaves`(): List<StarterWeaveInfo>
     
+    /**
+     * Stops a specific live-location stream (`Some(stream_id)`) or all active shares (`None`),
+     * sealing `[status "ended"]` and closing the stream immediately.
+     */
+    fun `stopLocationShare`(`streamId`: kotlin.String?): EvalOutcome
+    
     fun `submitScannedPairQr`(`qrPayload`: kotlin.String): EvalOutcome
     
     fun `submitScannedQr`(`qrPayload`: kotlin.String): EvalOutcome
@@ -3651,6 +3745,12 @@ public interface SubverseNodeInterface {
      * `node [os contacts]` pipes and `battery_contacts` weaves for incremental `diff-assoc` sync.
      */
     fun `syncNativeContacts`(`contacts`: List<NativeContactRecord>): OsDomainSyncSummary
+    
+    /**
+     * Publishes a fresh native OS location fix into `OsPimHub`, waking subscribed
+     * `node [os location]` watch pipes and active live-location share streams.
+     */
+    fun `syncNativeLocation`(`location`: NativeLocationRecord): OsDomainSyncSummary
     
     fun `syncOnceForBackground`(`waitMs`: kotlin.ULong): kotlin.UInt
     
@@ -3776,6 +3876,21 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_accept_introduction(
         it, FfiConverterString.lower(`inviteId`),FfiConverterString.lower(`localName`),FfiConverterTypeIntroPolicy.lower(`introPolicy`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Lists currently active live-location sharing streams owned by this node.
+     */override fun `activeLocationShares`(): List<ActiveLocationShareInfo> {
+            return FfiConverterSequenceTypeActiveLocationShareInfo.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_active_location_shares(
+        it, _status)
 }
     }
     )
@@ -4501,7 +4616,7 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
 
     
     /**
-     * Returns current permission and sync status summaries for Contacts and Calendar.
+     * Returns current permission and sync status summaries for Contacts, Calendar, and Location.
      */override fun `osDataStatus`(): List<OsDomainSyncSummary> {
             return FfiConverterSequenceTypeOsDomainSyncSummary.lift(
     callWithPointer {
@@ -4985,6 +5100,22 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     
     
 
+    
+    /**
+     * Starts a one-shot (`duration_ms == 0`) or timed live location stream (`duration_ms > 0`),
+     * pushing the shared stream onto `ToS` or sending it directly into `send_to_weave_id`.
+     */override fun `shareLocation`(`durationMs`: kotlin.ULong, `sendToWeaveId`: kotlin.String?): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_share_location(
+        it, FfiConverterULong.lower(`durationMs`),FfiConverterOptionalString.lower(`sendToWeaveId`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `shippingAddress`(): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
@@ -5100,6 +5231,22 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     }
     
 
+    
+    /**
+     * Stops a specific live-location stream (`Some(stream_id)`) or all active shares (`None`),
+     * sealing `[status "ended"]` and closing the stream immediately.
+     */override fun `stopLocationShare`(`streamId`: kotlin.String?): EvalOutcome {
+            return FfiConverterTypeEvalOutcome.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_stop_location_share(
+        it, FfiConverterOptionalString.lower(`streamId`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `submitScannedPairQr`(`qrPayload`: kotlin.String): EvalOutcome {
             return FfiConverterTypeEvalOutcome.lift(
     callWithPointer {
@@ -5198,6 +5345,22 @@ open class SubverseNode: Disposable, AutoCloseable, SubverseNodeInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_sync_native_contacts(
         it, FfiConverterSequenceTypeNativeContactRecord.lower(`contacts`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Publishes a fresh native OS location fix into `OsPimHub`, waking subscribed
+     * `node [os location]` watch pipes and active live-location share streams.
+     */override fun `syncNativeLocation`(`location`: NativeLocationRecord): OsDomainSyncSummary {
+            return FfiConverterTypeOsDomainSyncSummary.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_subverse_core_fn_method_subversenode_sync_native_location(
+        it, FfiConverterTypeNativeLocationRecord.lower(`location`),_status)
 }
     }
     )
@@ -5384,6 +5547,50 @@ public object FfiConverterTypeSubverseNode: FfiConverter<SubverseNode, Pointer> 
         // The Rust code always expects pointers written as 8 bytes,
         // and will fail to compile if they don't fit.
         buf.putLong(Pointer.nativeValue(lower(value)))
+    }
+}
+
+
+
+data class ActiveLocationShareInfo (
+    var `streamId`: kotlin.String, 
+    var `title`: kotlin.String, 
+    var `startedAtMs`: kotlin.Long, 
+    var `expiresAtMs`: kotlin.Long, 
+    var `pointCount`: kotlin.UInt
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeActiveLocationShareInfo: FfiConverterRustBuffer<ActiveLocationShareInfo> {
+    override fun read(buf: ByteBuffer): ActiveLocationShareInfo {
+        return ActiveLocationShareInfo(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ActiveLocationShareInfo) = (
+            FfiConverterString.allocationSize(value.`streamId`) +
+            FfiConverterString.allocationSize(value.`title`) +
+            FfiConverterLong.allocationSize(value.`startedAtMs`) +
+            FfiConverterLong.allocationSize(value.`expiresAtMs`) +
+            FfiConverterUInt.allocationSize(value.`pointCount`)
+    )
+
+    override fun write(value: ActiveLocationShareInfo, buf: ByteBuffer) {
+            FfiConverterString.write(value.`streamId`, buf)
+            FfiConverterString.write(value.`title`, buf)
+            FfiConverterLong.write(value.`startedAtMs`, buf)
+            FfiConverterLong.write(value.`expiresAtMs`, buf)
+            FfiConverterUInt.write(value.`pointCount`, buf)
     }
 }
 
@@ -6754,6 +6961,166 @@ public object FfiConverterTypeNativeEmailField: FfiConverterRustBuffer<NativeEma
     override fun write(value: NativeEmailField, buf: ByteBuffer) {
             FfiConverterString.write(value.`label`, buf)
             FfiConverterString.write(value.`address`, buf)
+    }
+}
+
+
+
+data class NativeLocationExtra (
+    var `key`: kotlin.String, 
+    var `stringVal`: kotlin.String?, 
+    var `floatVal`: kotlin.Double?, 
+    var `intVal`: kotlin.Long?, 
+    var `boolVal`: kotlin.Boolean?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeLocationExtra: FfiConverterRustBuffer<NativeLocationExtra> {
+    override fun read(buf: ByteBuffer): NativeLocationExtra {
+        return NativeLocationExtra(
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalDouble.read(buf),
+            FfiConverterOptionalLong.read(buf),
+            FfiConverterOptionalBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeLocationExtra) = (
+            FfiConverterString.allocationSize(value.`key`) +
+            FfiConverterOptionalString.allocationSize(value.`stringVal`) +
+            FfiConverterOptionalDouble.allocationSize(value.`floatVal`) +
+            FfiConverterOptionalLong.allocationSize(value.`intVal`) +
+            FfiConverterOptionalBoolean.allocationSize(value.`boolVal`)
+    )
+
+    override fun write(value: NativeLocationExtra, buf: ByteBuffer) {
+            FfiConverterString.write(value.`key`, buf)
+            FfiConverterOptionalString.write(value.`stringVal`, buf)
+            FfiConverterOptionalDouble.write(value.`floatVal`, buf)
+            FfiConverterOptionalLong.write(value.`intVal`, buf)
+            FfiConverterOptionalBoolean.write(value.`boolVal`, buf)
+    }
+}
+
+
+
+data class NativeLocationRecord (
+    var `lat`: kotlin.Double, 
+    var `lon`: kotlin.Double, 
+    var `timestampMs`: kotlin.Long, 
+    var `accuracyM`: kotlin.Double?, 
+    var `altitudeM`: kotlin.Double?, 
+    var `verticalAccuracyM`: kotlin.Double?, 
+    var `speedMps`: kotlin.Double?, 
+    var `speedAccuracyMps`: kotlin.Double?, 
+    var `headingDeg`: kotlin.Double?, 
+    var `headingAccuracyDeg`: kotlin.Double?, 
+    var `floor`: kotlin.Int?, 
+    var `provider`: kotlin.String?, 
+    var `isMock`: kotlin.Boolean?, 
+    var `mslAltitudeM`: kotlin.Double?, 
+    var `mslAltitudeAccuracyM`: kotlin.Double?, 
+    var `elapsedRealtimeNs`: kotlin.Long?, 
+    var `elapsedRealtimeUncertaintyNs`: kotlin.Double?, 
+    var `satellites`: kotlin.Int?, 
+    var `networkLocationType`: kotlin.String?, 
+    var `ellipsoidalAltitudeM`: kotlin.Double?, 
+    var `isProducedByAccessory`: kotlin.Boolean?, 
+    var `description`: kotlin.String?, 
+    var `extras`: List<NativeLocationExtra>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeLocationRecord: FfiConverterRustBuffer<NativeLocationRecord> {
+    override fun read(buf: ByteBuffer): NativeLocationRecord {
+        return NativeLocationRecord(
+            FfiConverterDouble.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterOptionalDouble.read(buf),
+            FfiConverterOptionalDouble.read(buf),
+            FfiConverterOptionalDouble.read(buf),
+            FfiConverterOptionalDouble.read(buf),
+            FfiConverterOptionalDouble.read(buf),
+            FfiConverterOptionalDouble.read(buf),
+            FfiConverterOptionalDouble.read(buf),
+            FfiConverterOptionalInt.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalBoolean.read(buf),
+            FfiConverterOptionalDouble.read(buf),
+            FfiConverterOptionalDouble.read(buf),
+            FfiConverterOptionalLong.read(buf),
+            FfiConverterOptionalDouble.read(buf),
+            FfiConverterOptionalInt.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalDouble.read(buf),
+            FfiConverterOptionalBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceTypeNativeLocationExtra.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeLocationRecord) = (
+            FfiConverterDouble.allocationSize(value.`lat`) +
+            FfiConverterDouble.allocationSize(value.`lon`) +
+            FfiConverterLong.allocationSize(value.`timestampMs`) +
+            FfiConverterOptionalDouble.allocationSize(value.`accuracyM`) +
+            FfiConverterOptionalDouble.allocationSize(value.`altitudeM`) +
+            FfiConverterOptionalDouble.allocationSize(value.`verticalAccuracyM`) +
+            FfiConverterOptionalDouble.allocationSize(value.`speedMps`) +
+            FfiConverterOptionalDouble.allocationSize(value.`speedAccuracyMps`) +
+            FfiConverterOptionalDouble.allocationSize(value.`headingDeg`) +
+            FfiConverterOptionalDouble.allocationSize(value.`headingAccuracyDeg`) +
+            FfiConverterOptionalInt.allocationSize(value.`floor`) +
+            FfiConverterOptionalString.allocationSize(value.`provider`) +
+            FfiConverterOptionalBoolean.allocationSize(value.`isMock`) +
+            FfiConverterOptionalDouble.allocationSize(value.`mslAltitudeM`) +
+            FfiConverterOptionalDouble.allocationSize(value.`mslAltitudeAccuracyM`) +
+            FfiConverterOptionalLong.allocationSize(value.`elapsedRealtimeNs`) +
+            FfiConverterOptionalDouble.allocationSize(value.`elapsedRealtimeUncertaintyNs`) +
+            FfiConverterOptionalInt.allocationSize(value.`satellites`) +
+            FfiConverterOptionalString.allocationSize(value.`networkLocationType`) +
+            FfiConverterOptionalDouble.allocationSize(value.`ellipsoidalAltitudeM`) +
+            FfiConverterOptionalBoolean.allocationSize(value.`isProducedByAccessory`) +
+            FfiConverterOptionalString.allocationSize(value.`description`) +
+            FfiConverterSequenceTypeNativeLocationExtra.allocationSize(value.`extras`)
+    )
+
+    override fun write(value: NativeLocationRecord, buf: ByteBuffer) {
+            FfiConverterDouble.write(value.`lat`, buf)
+            FfiConverterDouble.write(value.`lon`, buf)
+            FfiConverterLong.write(value.`timestampMs`, buf)
+            FfiConverterOptionalDouble.write(value.`accuracyM`, buf)
+            FfiConverterOptionalDouble.write(value.`altitudeM`, buf)
+            FfiConverterOptionalDouble.write(value.`verticalAccuracyM`, buf)
+            FfiConverterOptionalDouble.write(value.`speedMps`, buf)
+            FfiConverterOptionalDouble.write(value.`speedAccuracyMps`, buf)
+            FfiConverterOptionalDouble.write(value.`headingDeg`, buf)
+            FfiConverterOptionalDouble.write(value.`headingAccuracyDeg`, buf)
+            FfiConverterOptionalInt.write(value.`floor`, buf)
+            FfiConverterOptionalString.write(value.`provider`, buf)
+            FfiConverterOptionalBoolean.write(value.`isMock`, buf)
+            FfiConverterOptionalDouble.write(value.`mslAltitudeM`, buf)
+            FfiConverterOptionalDouble.write(value.`mslAltitudeAccuracyM`, buf)
+            FfiConverterOptionalLong.write(value.`elapsedRealtimeNs`, buf)
+            FfiConverterOptionalDouble.write(value.`elapsedRealtimeUncertaintyNs`, buf)
+            FfiConverterOptionalInt.write(value.`satellites`, buf)
+            FfiConverterOptionalString.write(value.`networkLocationType`, buf)
+            FfiConverterOptionalDouble.write(value.`ellipsoidalAltitudeM`, buf)
+            FfiConverterOptionalBoolean.write(value.`isProducedByAccessory`, buf)
+            FfiConverterOptionalString.write(value.`description`, buf)
+            FfiConverterSequenceTypeNativeLocationExtra.write(value.`extras`, buf)
     }
 }
 
@@ -9718,7 +10085,8 @@ public object FfiConverterTypeOnboardingStage : FfiConverterRustBuffer<Onboardin
 enum class OsDataDomain {
     
     CONTACTS,
-    CALENDAR;
+    CALENDAR,
+    LOCATION;
     companion object
 }
 
@@ -11148,6 +11516,38 @@ public object FfiConverterOptionalUInt: FfiConverterRustBuffer<kotlin.UInt?> {
 /**
  * @suppress
  */
+public object FfiConverterOptionalInt: FfiConverterRustBuffer<kotlin.Int?> {
+    override fun read(buf: ByteBuffer): kotlin.Int? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterInt.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.Int?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterInt.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.Int?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterInt.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalULong: FfiConverterRustBuffer<kotlin.ULong?> {
     override fun read(buf: ByteBuffer): kotlin.ULong? {
         if (buf.get().toInt() == 0) {
@@ -11234,6 +11634,38 @@ public object FfiConverterOptionalDouble: FfiConverterRustBuffer<kotlin.Double?>
         } else {
             buf.put(1)
             FfiConverterDouble.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalBoolean: FfiConverterRustBuffer<kotlin.Boolean?> {
+    override fun read(buf: ByteBuffer): kotlin.Boolean? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterBoolean.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.Boolean?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterBoolean.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.Boolean?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterBoolean.write(value, buf)
         }
     }
 }
@@ -11776,6 +12208,34 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeActiveLocationShareInfo: FfiConverterRustBuffer<List<ActiveLocationShareInfo>> {
+    override fun read(buf: ByteBuffer): List<ActiveLocationShareInfo> {
+        val len = buf.getInt()
+        return List<ActiveLocationShareInfo>(len) {
+            FfiConverterTypeActiveLocationShareInfo.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<ActiveLocationShareInfo>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeActiveLocationShareInfo.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<ActiveLocationShareInfo>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeActiveLocationShareInfo.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeContactProvenance: FfiConverterRustBuffer<List<ContactProvenance>> {
     override fun read(buf: ByteBuffer): List<ContactProvenance> {
         val len = buf.getInt()
@@ -12242,6 +12702,34 @@ public object FfiConverterSequenceTypeNativeEmailField: FfiConverterRustBuffer<L
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeNativeEmailField.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeNativeLocationExtra: FfiConverterRustBuffer<List<NativeLocationExtra>> {
+    override fun read(buf: ByteBuffer): List<NativeLocationExtra> {
+        val len = buf.getInt()
+        return List<NativeLocationExtra>(len) {
+            FfiConverterTypeNativeLocationExtra.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativeLocationExtra>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativeLocationExtra.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativeLocationExtra>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativeLocationExtra.write(it, buf)
         }
     }
 }

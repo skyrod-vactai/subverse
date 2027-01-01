@@ -468,6 +468,25 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
     let os_open = spawn_single_pipe(&weak, &mut aborts, "os/open", handle_os_open);
     let os_contacts = spawn_os_watch_pipe(&weak, &mut aborts, OsDataDomain::Contacts);
     let os_calendar = spawn_os_watch_pipe(&weak, &mut aborts, OsDataDomain::Calendar);
+    let os_location = spawn_os_location_pipe(&weak, &mut aborts);
+    let os_share_location = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "os/share-location",
+        handle_os_share_location,
+    );
+    let os_location_shares = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "os/location-shares",
+        handle_os_location_shares,
+    );
+    let os_stop_location = spawn_single_pipe(
+        &weak,
+        &mut aborts,
+        "os/stop-location",
+        handle_os_stop_location,
+    );
     let os_status = spawn_single_pipe(&weak, &mut aborts, "os/status", handle_os_status);
     let os_add_native =
         spawn_single_pipe(&weak, &mut aborts, "os/add-native", handle_os_add_native);
@@ -476,6 +495,10 @@ pub(crate) fn spawn_node_actor(node: &Arc<SubverseNode>) -> (Item, Item, Vec<Abo
         ("open", os_open),
         ("contacts", os_contacts),
         ("calendar", os_calendar),
+        ("location", os_location),
+        ("share-location", os_share_location),
+        ("location-shares", os_location_shares),
+        ("stop-location", os_stop_location),
         ("status", os_status),
         ("add-native", os_add_native),
         ("timezone", os_timezone.clone()),
@@ -541,7 +564,7 @@ fn has_writable_keyring_in_store(db_path: &Path, stream_id: &str) -> bool {
         })
 }
 
-fn resolve_persona_keys_from_entries(
+pub(crate) fn resolve_persona_keys_from_entries(
     node: &Arc<SubverseNode>,
     entries: Option<&BTreeMap<String, Item>>,
     op: &str,
@@ -839,7 +862,7 @@ async fn handle_streams_open(node: Arc<SubverseNode>, arg: Item) -> Result<Item,
     Err("streams/open expects a title string, existing stream ID, StreamMeta record, or spec association.".to_string())
 }
 
-async fn open_new_stream_with_meta(
+pub(crate) async fn open_new_stream_with_meta(
     node: &Arc<SubverseNode>,
     keys: &NodeKeys,
     peer_assoc: Item,
@@ -3440,6 +3463,60 @@ fn spawn_os_watch_pipe(
     Item::Handoff(Box::new(handoff))
 }
 
+fn spawn_os_location_pipe(
+    node_weak: &Weak<SubverseNode>,
+    aborts: &mut Vec<AbortHandle>,
+) -> Item {
+    let (handoff, rx) = Handoff::unbounded_sink();
+    let weak = node_weak.clone();
+    let handle = TOKIO_RT.spawn(async move {
+        while let Ok(raw) = rx.recv_async().await {
+            let Some(node) = weak.upgrade() else {
+                break;
+            };
+            let (arg, reply_tx) = extract_pipe_request(raw);
+            if let Some(tx) = reply_tx {
+                OsPimHub::subscribe_location_into_sender(node, arg, tx);
+            }
+        }
+    });
+    aborts.push(handle.abort_handle());
+    Item::Handoff(Box::new(handoff))
+}
+
+async fn handle_os_share_location(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let (stream_item, _info) = start_live_location_share_async(node, arg).await?;
+    Ok(stream_item)
+}
+
+async fn handle_os_location_shares(node: Arc<SubverseNode>, _arg: Item) -> Result<Item, String> {
+    let shares = node.os_pim_hub.active_location_shares();
+    Ok(active_shares_list_item(&shares))
+}
+
+async fn handle_os_stop_location(node: Arc<SubverseNode>, arg: Item) -> Result<Item, String> {
+    let target = match &arg {
+        Item::Nothing => None,
+        Item::List(l) if l.is_empty() => None,
+        Item::StreamIn(s) => Some(s.stream_id.clone()),
+        _ => item_as_str(&arg).or_else(|| {
+            extract_assoc_entries(&arg).and_then(|e| {
+                e.get("stream_id")
+                    .or_else(|| e.get("stream-id"))
+                    .or_else(|| e.get("id"))
+                    .and_then(crate::mapper::resolve_stream_id_field)
+            })
+        }),
+    };
+    let stopped = stop_location_share_async(node.clone(), target).await;
+    let remaining = node.os_pim_hub.active_location_shares();
+    Ok(assoc_from_pairs(vec![
+        ("ok", true.fit()),
+        ("stopped", Item::Int(stopped as i64)),
+        ("active_shares", active_shares_list_item(&remaining)),
+    ]))
+}
+
 async fn handle_os_open(node: Arc<SubverseNode>, target: Item) -> Result<Item, String> {
     open_external_target_async(node, target).await
 }
@@ -3447,15 +3524,22 @@ async fn handle_os_open(node: Arc<SubverseNode>, target: Item) -> Result<Item, S
 async fn handle_os_status(node: Arc<SubverseNode>, _arg: Item) -> Result<Item, String> {
     let contacts_perm = node.host.os_permission_status(OsDataDomain::Contacts);
     let calendar_perm = node.host.os_permission_status(OsDataDomain::Calendar);
+    let location_perm = node.host.os_permission_status(OsDataDomain::Location);
     let cs = node
         .os_pim_hub
         .status_summary(OsDataDomain::Contacts, contacts_perm);
     let cal = node
         .os_pim_hub
         .status_summary(OsDataDomain::Calendar, calendar_perm);
+    let loc = node
+        .os_pim_hub
+        .status_summary(OsDataDomain::Location, location_perm);
+    let shares = node.os_pim_hub.active_location_shares();
     Ok(assoc_from_pairs(vec![
         ("contacts", os_summary_to_item(&cs)),
         ("calendar", os_summary_to_item(&cal)),
+        ("location", os_summary_to_item(&loc)),
+        ("location_shares", active_shares_list_item(&shares)),
     ]))
 }
 

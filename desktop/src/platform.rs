@@ -1,38 +1,68 @@
 use directories::ProjectDirs;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use subverse_core::{
-    HostNetworkState, HostPowerState, NativeCalendarEventRecord, NativeContactRecord, NodeEvent,
-    OsDataDomain, OsPermissionStatus, PlatformHost, SubverseNode,
+    HostNetworkState, HostPowerState, NativeCalendarEventRecord, NativeContactRecord,
+    NativeLocationExtra, NativeLocationRecord, NodeEvent, OsDataDomain, OsPermissionStatus,
+    PlatformHost, SubverseNode,
 };
+
+const LOCATION_PERM_KEYSTORE_KEY: &str = "os_perm_location_v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopLocationDecision {
+    AllowAlways,
+    AllowSession,
+    Deny,
+}
 
 pub struct DesktopPlatformHost {
     data_dir: PathBuf,
     keystore_path: PathBuf,
     keystore_lock: Mutex<()>,
     event_tx: flume::Sender<NodeEvent>,
+    location_prompt_tx: flume::Sender<flume::Sender<DesktopLocationDecision>>,
+    node_weak: Mutex<Option<Weak<SubverseNode>>>,
+    /// `0` = defer to keystore, `1` = granted for session, `2` = denied for session.
+    session_location_perm: AtomicU8,
+    location_stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     monitor_started: AtomicBool,
 }
 
 impl DesktopPlatformHost {
+    #[allow(dead_code)]
     pub fn new(data_dir: &Path, event_tx: flume::Sender<NodeEvent>) -> Self {
+        let (prompt_tx, _) = flume::unbounded();
+        Self::new_with_location_prompts(data_dir, event_tx, prompt_tx)
+    }
+
+    pub fn new_with_location_prompts(
+        data_dir: &Path,
+        event_tx: flume::Sender<NodeEvent>,
+        location_prompt_tx: flume::Sender<flume::Sender<DesktopLocationDecision>>,
+    ) -> Self {
         let _ = fs::create_dir_all(data_dir);
         Self {
             data_dir: data_dir.to_path_buf(),
             keystore_path: data_dir.join("keystore.json"),
             keystore_lock: Mutex::new(()),
             event_tx,
+            location_prompt_tx,
+            node_weak: Mutex::new(None),
+            session_location_perm: AtomicU8::new(0),
+            location_stop_tx: Mutex::new(None),
             monitor_started: AtomicBool::new(false),
         }
     }
 
     pub fn start_monitoring(&self, node: Arc<SubverseNode>) {
+        *self.node_weak.lock().unwrap() = Some(Arc::downgrade(&node));
         if cfg!(test) || self.monitor_started.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -127,12 +157,26 @@ impl PlatformHost for DesktopPlatformHost {
         }
     }
 
-    fn os_permission_status(&self, _domain: OsDataDomain) -> OsPermissionStatus {
-        OsPermissionStatus::Unsupported
+    fn os_permission_status(&self, domain: OsDataDomain) -> OsPermissionStatus {
+        match domain {
+            OsDataDomain::Contacts | OsDataDomain::Calendar => OsPermissionStatus::Unsupported,
+            OsDataDomain::Location => self.desktop_location_permission_status(),
+        }
     }
 
-    fn ensure_os_domain_started(&self, _domain: OsDataDomain) -> bool {
-        false
+    fn ensure_os_domain_started(&self, domain: OsDataDomain) -> bool {
+        match domain {
+            OsDataDomain::Contacts | OsDataDomain::Calendar => false,
+            OsDataDomain::Location => self.ensure_desktop_location_started(),
+        }
+    }
+
+    fn stop_os_domain(&self, domain: OsDataDomain) {
+        if domain == OsDataDomain::Location {
+            if let Some(stop_tx) = self.location_stop_tx.lock().unwrap().take() {
+                let _ = stop_tx.send(true);
+            }
+        }
     }
 
     fn present_native_add_contact(&self, contact: NativeContactRecord) -> bool {
@@ -570,4 +614,556 @@ pub fn default_device_name() -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Desktop".to_string());
     format!("{host} (Workbench)")
+}
+
+impl DesktopPlatformHost {
+    fn desktop_location_permission_status(&self) -> OsPermissionStatus {
+        #[cfg(not(target_os = "linux"))]
+        {
+            return OsPermissionStatus::Unsupported;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match self.session_location_perm.load(Ordering::Acquire) {
+                1 => return OsPermissionStatus::Granted,
+                2 => return OsPermissionStatus::Denied,
+                _ => {}
+            }
+            if let Some(bytes) = self.secure_get(LOCATION_PERM_KEYSTORE_KEY.to_string()) {
+                match std::str::from_utf8(&bytes).unwrap_or("").trim() {
+                    "granted" => return OsPermissionStatus::Granted,
+                    "denied" => return OsPermissionStatus::Denied,
+                    _ => {}
+                }
+            }
+            if !linux_location_backend_available() {
+                return OsPermissionStatus::Unsupported;
+            }
+            OsPermissionStatus::NotDetermined
+        }
+    }
+
+    fn ensure_desktop_location_started(&self) -> bool {
+        #[cfg(not(target_os = "linux"))]
+        {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut status = self.desktop_location_permission_status();
+            if status == OsPermissionStatus::NotDetermined {
+                if cfg!(test) {
+                    return false;
+                }
+                let (reply_tx, reply_rx) = flume::bounded::<DesktopLocationDecision>(1);
+                if self.location_prompt_tx.send(reply_tx).is_err() {
+                    return false;
+                }
+                match reply_rx.recv_timeout(Duration::from_secs(45)) {
+                    Ok(DesktopLocationDecision::AllowAlways) => {
+                        let _ = self.secure_set(
+                            LOCATION_PERM_KEYSTORE_KEY.to_string(),
+                            b"granted".to_vec(),
+                        );
+                        self.session_location_perm.store(1, Ordering::Release);
+                        status = OsPermissionStatus::Granted;
+                    }
+                    Ok(DesktopLocationDecision::AllowSession) => {
+                        self.session_location_perm.store(1, Ordering::Release);
+                        status = OsPermissionStatus::Granted;
+                    }
+                    Ok(DesktopLocationDecision::Deny) | Err(_) => {
+                        self.session_location_perm.store(2, Ordering::Release);
+                        return false;
+                    }
+                }
+            }
+            if status != OsPermissionStatus::Granted {
+                return false;
+            }
+
+            let Some(node_weak) = self.node_weak.lock().unwrap().clone() else {
+                return false;
+            };
+            {
+                let mut g = self.location_stop_tx.lock().unwrap();
+                if let Some(ref existing) = *g {
+                    if !existing.is_closed() {
+                        return true;
+                    }
+                }
+                let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+                *g = Some(stop_tx);
+                let _ = std::thread::Builder::new()
+                    .name("subverse-linux-location".to_string())
+                    .spawn(move || {
+                        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        else {
+                            return;
+                        };
+                        rt.block_on(run_linux_location_worker(node_weak, stop_rx));
+                    });
+            }
+            true
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_location_backend_available() -> bool {
+    Path::new("/usr/share/dbus-1/system-services/org.freedesktop.GeoClue2.service").exists()
+        || Path::new("/usr/libexec/geoclue").exists()
+        || std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
+}
+
+#[cfg(target_os = "linux")]
+async fn run_linux_location_worker(
+    node_weak: Weak<SubverseNode>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    // 1. Try XDG Desktop Portal `org.freedesktop.portal.Location` on the session bus first.
+    if run_xdg_portal_location_session(&node_weak, &mut stop_rx).await {
+        return;
+    }
+    if *stop_rx.borrow() {
+        return;
+    }
+    // 2. Fall back to system GeoClue2 (`org.freedesktop.GeoClue2`) if Portal Location isn't active.
+    let _ = run_geoclue2_location_session(&node_weak, &mut stop_rx).await;
+}
+
+#[cfg(target_os = "linux")]
+fn parse_variant_f64(val: &zbus::zvariant::OwnedValue) -> Option<f64> {
+    use zbus::zvariant::Value;
+    match &**val {
+        Value::F64(f) if f.is_finite() => Some(*f),
+        Value::I64(i) => Some(*i as f64),
+        Value::U64(u) => Some(*u as f64),
+        Value::I32(i) => Some(*i as f64),
+        Value::U32(u) => Some(*u as f64),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_variant_timestamp_ms(val: &zbus::zvariant::OwnedValue) -> Option<i64> {
+    use zbus::zvariant::Value;
+    if let Value::Structure(s) = &**val {
+        let fields = s.fields();
+        if fields.len() >= 2 {
+            let secs = match &fields[0] {
+                Value::U64(u) => Some(*u as i64),
+                Value::I64(i) => Some(*i),
+                _ => None,
+            }?;
+            let micros = match &fields[1] {
+                Value::U64(u) => Some(*u as i64),
+                Value::I64(i) => Some(*i),
+                _ => None,
+            }
+            .unwrap_or(0);
+            if secs > 0 {
+                return Some(secs.saturating_mul(1000).saturating_add(micros / 1000));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn portal_map_to_location_record(
+    props: &HashMap<String, zbus::zvariant::OwnedValue>,
+    provider_name: &str,
+) -> Option<NativeLocationRecord> {
+    use zbus::zvariant::Value;
+    let lat = props.get("Latitude").and_then(parse_variant_f64)?;
+    let lon = props.get("Longitude").and_then(parse_variant_f64)?;
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return None;
+    }
+    let accuracy_m = props
+        .get("Accuracy")
+        .and_then(parse_variant_f64)
+        .filter(|&a| a >= 0.0 && a < 1.0e9);
+    // GeoClue2/Portal uses `-f64::MAX` (`-1.7976931348623157e308`) when Altitude is unknown.
+    let altitude_m = props
+        .get("Altitude")
+        .and_then(parse_variant_f64)
+        .filter(|&a| a > -1.0e100 && a < 1.0e9);
+    let speed_mps = props
+        .get("Speed")
+        .and_then(parse_variant_f64)
+        .filter(|&s| s >= 0.0 && s < 1.0e6);
+    let heading_deg = props
+        .get("Heading")
+        .and_then(parse_variant_f64)
+        .filter(|&h| (0.0..=360.0).contains(&h));
+    let description = props.get("Description").and_then(|v| match &**v {
+        Value::Str(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    });
+    let timestamp_ms = props
+        .get("Timestamp")
+        .and_then(parse_variant_timestamp_ms)
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0)
+        });
+
+    let mut extras = Vec::new();
+    for (k, v) in props {
+        if matches!(
+            k.as_str(),
+            "Latitude"
+                | "Longitude"
+                | "Accuracy"
+                | "Altitude"
+                | "Speed"
+                | "Heading"
+                | "Description"
+                | "Timestamp"
+        ) {
+            continue;
+        }
+        let extra = match &**v {
+            Value::Str(s) if !s.trim().is_empty() => Some(NativeLocationExtra {
+                key: format!("linux_{}", k.to_ascii_lowercase()),
+                string_val: Some(s.trim().to_string()),
+                float_val: None,
+                int_val: None,
+                bool_val: None,
+            }),
+            Value::Bool(b) => Some(NativeLocationExtra {
+                key: format!("linux_{}", k.to_ascii_lowercase()),
+                string_val: None,
+                float_val: None,
+                int_val: None,
+                bool_val: Some(*b),
+            }),
+            Value::F64(f) if f.is_finite() => Some(NativeLocationExtra {
+                key: format!("linux_{}", k.to_ascii_lowercase()),
+                string_val: None,
+                float_val: Some(*f),
+                int_val: None,
+                bool_val: None,
+            }),
+            Value::I64(i) => Some(NativeLocationExtra {
+                key: format!("linux_{}", k.to_ascii_lowercase()),
+                string_val: None,
+                float_val: None,
+                int_val: Some(*i),
+                bool_val: None,
+            }),
+            Value::U64(u) => Some(NativeLocationExtra {
+                key: format!("linux_{}", k.to_ascii_lowercase()),
+                string_val: None,
+                float_val: None,
+                int_val: Some(*u as i64),
+                bool_val: None,
+            }),
+            Value::I32(i) => Some(NativeLocationExtra {
+                key: format!("linux_{}", k.to_ascii_lowercase()),
+                string_val: None,
+                float_val: None,
+                int_val: Some(*i as i64),
+                bool_val: None,
+            }),
+            Value::U32(u) => Some(NativeLocationExtra {
+                key: format!("linux_{}", k.to_ascii_lowercase()),
+                string_val: None,
+                float_val: None,
+                int_val: Some(*u as i64),
+                bool_val: None,
+            }),
+            _ => None,
+        };
+        if let Some(ex) = extra {
+            extras.push(ex);
+        }
+    }
+
+    Some(NativeLocationRecord {
+        lat,
+        lon,
+        timestamp_ms,
+        accuracy_m,
+        altitude_m,
+        vertical_accuracy_m: None,
+        speed_mps,
+        speed_accuracy_mps: None,
+        heading_deg,
+        heading_accuracy_deg: None,
+        floor: None,
+        provider: Some(provider_name.to_string()),
+        is_mock: None,
+        msl_altitude_m: None,
+        msl_altitude_accuracy_m: None,
+        elapsed_realtime_ns: None,
+        elapsed_realtime_uncertainty_ns: None,
+        satellites: None,
+        network_location_type: None,
+        ellipsoidal_altitude_m: None,
+        is_produced_by_accessory: None,
+        description,
+        extras,
+    })
+}
+
+#[cfg(target_os = "linux")]
+async fn run_xdg_portal_location_session(
+    node_weak: &Weak<SubverseNode>,
+    stop_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    use iced::futures::StreamExt;
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+    let Ok(conn) = zbus::Connection::session().await else {
+        return false;
+    };
+    let Ok(portal) = zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Location",
+    )
+    .await
+    else {
+        return false;
+    };
+    let Ok(mut loc_signals) = portal.receive_signal("LocationUpdated").await else {
+        return false;
+    };
+
+    let token_id = std::process::id();
+    let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
+    let session_token = format!("subverse_loc_sess_{token_id}");
+    create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
+    create_opts.insert("distance-threshold", Value::from(0u32));
+    create_opts.insert("time-threshold", Value::from(1u32));
+    create_opts.insert("accuracy", Value::from(4u32)); // EXACT
+
+    let Ok(session_path) = portal
+        .call::<_, _, OwnedObjectPath>("CreateSession", &(create_opts,))
+        .await
+    else {
+        return false;
+    };
+
+    let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
+    let req_token = format!("subverse_loc_start_{token_id}");
+    start_opts.insert("handle_token", Value::from(req_token.as_str()));
+    let Ok(req_path) = portal
+        .call::<_, _, OwnedObjectPath>("Start", &(&session_path, "", start_opts))
+        .await
+    else {
+        return false;
+    };
+
+    // Listen to Request.Response so if the user denies or portal rejects Start, we bail out cleanly.
+    let mut req_signals = zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.portal.Desktop",
+        req_path.as_str(),
+        "org.freedesktop.portal.Request",
+    )
+    .await
+    .ok()
+    .and_then(|p| futures_lite_or_none(p));
+
+    async fn close_portal_session(conn: &zbus::Connection, session_path: &OwnedObjectPath) {
+        if let Ok(sess) = zbus::Proxy::new(
+            conn,
+            "org.freedesktop.portal.Desktop",
+            session_path.as_str(),
+            "org.freedesktop.portal.Session",
+        )
+        .await
+        {
+            let _: Result<(), _> = sess.call("Close", &()).await;
+        }
+    }
+
+    let _ = &mut req_signals;
+    let req_proxy_opt = zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.portal.Desktop",
+        req_path.as_str(),
+        "org.freedesktop.portal.Request",
+    )
+    .await
+    .ok();
+    let mut resp_stream_opt = match req_proxy_opt {
+        Some(ref rp) => rp.receive_signal("Response").await.ok(),
+        None => None,
+    };
+
+    let mut got_any_fix = false;
+    loop {
+        if *stop_rx.borrow() || node_weak.strong_count() == 0 {
+            close_portal_session(&conn, &session_path).await;
+            return true;
+        }
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    close_portal_session(&conn, &session_path).await;
+                    return true;
+                }
+            }
+            Some(resp_msg) = async {
+                match resp_stream_opt.as_mut() {
+                    Some(s) => s.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                resp_stream_opt = None;
+                if let Ok((code, _details)) = resp_msg.body().deserialize::<(u32, HashMap<String, OwnedValue>)>() {
+                    if code != 0 {
+                        close_portal_session(&conn, &session_path).await;
+                        return false;
+                    }
+                }
+            }
+            sig_opt = loc_signals.next() => {
+                let Some(sig) = sig_opt else {
+                    close_portal_session(&conn, &session_path).await;
+                    return got_any_fix;
+                };
+                if let Ok((sig_sess, props)) = sig.body().deserialize::<(OwnedObjectPath, HashMap<String, OwnedValue>)>() {
+                    if sig_sess == session_path {
+                        if let Some(rec) = portal_map_to_location_record(&props, "xdg_portal") {
+                            got_any_fix = true;
+                            if let Some(node) = node_weak.upgrade() {
+                                let _ = node.sync_native_location(rec);
+                            } else {
+                                close_portal_session(&conn, &session_path).await;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn futures_lite_or_none<T>(_v: T) -> Option<()> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+async fn read_geoclue_location_object(
+    conn: &zbus::Connection,
+    loc_path: &str,
+) -> Option<NativeLocationRecord> {
+    use zbus::zvariant::OwnedValue;
+    if loc_path.is_empty() || loc_path == "/" {
+        return None;
+    }
+    let props_proxy = zbus::Proxy::new(
+        conn,
+        "org.freedesktop.GeoClue2",
+        loc_path,
+        "org.freedesktop.DBus.Properties",
+    )
+    .await
+    .ok()?;
+    let all_props: HashMap<String, OwnedValue> = props_proxy
+        .call("GetAll", &("org.freedesktop.GeoClue2.Location",))
+        .await
+        .ok()?;
+    portal_map_to_location_record(&all_props, "geoclue2")
+}
+
+#[cfg(target_os = "linux")]
+async fn run_geoclue2_location_session(
+    node_weak: &Weak<SubverseNode>,
+    stop_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    use iced::futures::StreamExt;
+    use zbus::zvariant::OwnedObjectPath;
+
+    let Ok(conn) = zbus::Connection::system().await else {
+        return false;
+    };
+    let Ok(mgr) = zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.GeoClue2",
+        "/org/freedesktop/GeoClue2/Manager",
+        "org.freedesktop.GeoClue2.Manager",
+    )
+    .await
+    else {
+        return false;
+    };
+    let Ok(client_path) = mgr.call::<_, _, OwnedObjectPath>("GetClient", &()).await else {
+        return false;
+    };
+    let Ok(client) = zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.GeoClue2",
+        client_path.as_str(),
+        "org.freedesktop.GeoClue2.Client",
+    )
+    .await
+    else {
+        return false;
+    };
+    let _ = client.set_property("DesktopId", "org.skyrod.subverse").await;
+    let _ = client.set_property("RequestedAccuracyLevel", 8u32).await;
+    let _ = client.set_property("DistanceThreshold", 0u32).await;
+    let _ = client.set_property("TimeThreshold", 1u32).await;
+
+    let Ok(mut loc_signals) = client.receive_signal("LocationUpdated").await else {
+        let _: Result<(), _> = mgr.call("DeleteClient", &(&client_path,)).await;
+        return false;
+    };
+    if client.call::<_, _, ()>("Start", &()).await.is_err() {
+        let _: Result<(), _> = mgr.call("DeleteClient", &(&client_path,)).await;
+        return false;
+    };
+
+    if let Ok(initial_loc) = client.get_property::<OwnedObjectPath>("Location").await {
+        if let Some(rec) = read_geoclue_location_object(&conn, initial_loc.as_str()).await {
+            if let Some(node) = node_weak.upgrade() {
+                let _ = node.sync_native_location(rec);
+            }
+        }
+    }
+
+    loop {
+        if *stop_rx.borrow() || node_weak.strong_count() == 0 {
+            break;
+        }
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            sig_opt = loc_signals.next() => {
+                let Some(sig) = sig_opt else {
+                    break;
+                };
+                if let Ok((_old_path, new_path)) = sig.body().deserialize::<(OwnedObjectPath, OwnedObjectPath)>() {
+                    if let Some(rec) = read_geoclue_location_object(&conn, new_path.as_str()).await {
+                        if let Some(node) = node_weak.upgrade() {
+                            let _ = node.sync_native_location(rec);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _: Result<(), _> = client.call("Stop", &()).await;
+    let _: Result<(), _> = mgr.call("DeleteClient", &(&client_path,)).await;
+    true
 }

@@ -286,6 +286,10 @@ class AndroidPlatformHost(private val appContext: Context) : PlatformHost {
     override fun ensureOsDomainStarted(domain: OsDataDomain): Boolean =
         pimBridge.ensureOsDomainStarted(domain)
 
+    override fun stopOsDomain(domain: OsDataDomain) {
+        pimBridge.stopOsDomain(domain)
+    }
+
     override fun presentNativeAddContact(contact: NativeContactRecord): Boolean =
         pimBridge.presentNativeAddContact(contact)
 

@@ -99,6 +99,8 @@ impl PlatformHost for TestNodeHost {
         false
     }
 
+    fn stop_os_domain(&self, _domain: subverse_core::OsDataDomain) {}
+
     fn present_native_add_contact(&self, _contact: subverse_core::NativeContactRecord) -> bool {
         false
     }

@@ -367,6 +367,221 @@ impl SubverseDesktop {
         .style(card_box(dark, true, 12.0))
         .into()
     }
+
+    pub(crate) fn view_location_permission_modal<'a>(&'a self) -> Element<'a, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+
+        let body = column![
+            row![
+                text("📍").size(18).font(EMOJI_FONT),
+                text("Allow System Location Access?").size(15).color(p.text_primary),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            horizontal_rule(1),
+            selectable_text(
+                "A kcats command or location share requested `node [os location]`. Your coordinates remain private on this device unless you explicitly share a Location stream into a conversation."
+            )
+            .size(13)
+            .color(p.text_muted),
+            row![
+                button(text("Deny").size(12))
+                    .padding([6, 12])
+                    .style(subtle_button(dark, false, 7.0))
+                    .on_press(Message::AnswerLocationPermission(
+                        DesktopLocationDecision::Deny
+                    )),
+                horizontal_space(),
+                button(text("Allow This Session").size(12))
+                    .padding([6, 12])
+                    .style(subtle_button(dark, false, 7.0))
+                    .on_press(Message::AnswerLocationPermission(
+                        DesktopLocationDecision::AllowSession
+                    )),
+                button(text("Always Allow").size(12))
+                    .padding([6, 14])
+                    .style(primary_button(dark, 7.0))
+                    .on_press(Message::AnswerLocationPermission(
+                        DesktopLocationDecision::AllowAlways
+                    )),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12);
+
+        container(body)
+            .padding(16)
+            .max_width(480.0)
+            .width(Length::Fill)
+            .style(card_box(dark, true, 12.0))
+            .into()
+    }
+
+    pub(crate) fn view_location_share_modal<'a>(
+        &'a self,
+        modal: &'a LocationShareModalState,
+    ) -> Element<'a, Message> {
+        let dark = self.dark_mode;
+        let p = Palette::for_theme(dark);
+
+        let dest_label = match modal.send_to_weave.as_deref() {
+            Some(wid) => {
+                let title = self
+                    .weaves
+                    .iter()
+                    .find(|w| w.weave_id == wid)
+                    .map(|w| w.title.as_str())
+                    .unwrap_or(wid);
+                format!("Send to {title}")
+            }
+            None => "Push onto Stack (ToS)".to_string(),
+        };
+
+        let header = row![
+            text("📍").size(16).font(EMOJI_FONT),
+            text(format!("Share Location · {dest_label}"))
+                .size(15)
+                .color(p.text_primary),
+            horizontal_space(),
+            button(text("Close").size(12))
+                .padding([4, 10])
+                .style(subtle_button(dark, false, 6.0))
+                .on_press(Message::CloseLocationShareModal),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let mut col = column![header, horizontal_rule(1)].spacing(10);
+
+        if let Some(ref err) = modal.error {
+            col = col.push(
+                container(selectable_text(err.as_str()).size(12).color(p.danger))
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(chip_box(dark, 6.0)),
+            );
+        }
+
+        if modal.busy {
+            col = col.push(
+                container(
+                    selectable_text("⏳ Acquiring initial location fix from the system…")
+                        .size(13)
+                        .color(p.text_primary),
+                )
+                .padding([10, 12])
+                .width(Length::Fill)
+                .style(chip_box(dark, 7.0)),
+            );
+        } else {
+            col = col.push(
+                selectable_text(
+                    "Live location creates an encrypted stream that updates automatically and closes itself at expiration."
+                )
+                .size(12)
+                .color(p.text_muted),
+            );
+
+            let presets: [(&str, u64); 4] = [
+                ("📍 Current Location (Snapshot)", 0),
+                ("🟢 Live · 15 min", 15 * 60_000),
+                ("🟢 Live · 1 hour", 60 * 60_000),
+                ("🟢 Live · 8 hours", 8 * 3_600_000),
+            ];
+            let mut preset_row = row![].spacing(8);
+            for (lbl, dur_ms) in presets {
+                let btn = if dur_ms == 0 {
+                    button(text(lbl).size(12))
+                        .padding([7, 12])
+                        .style(subtle_button(dark, false, 7.0))
+                        .on_press(Message::StartLocationShare {
+                            duration_ms: dur_ms,
+                        })
+                } else {
+                    button(text(lbl).size(12))
+                        .padding([7, 12])
+                        .style(primary_button(dark, 7.0))
+                        .on_press(Message::StartLocationShare {
+                            duration_ms: dur_ms,
+                        })
+                };
+                preset_row = preset_row.push(btn);
+            }
+            col = col.push(preset_row.wrap());
+
+            let custom_row = row![
+                selectable_text("Custom live duration (minutes):")
+                    .size(12)
+                    .color(p.text_muted),
+                text_input("30", &modal.custom_minutes)
+                    .size(12)
+                    .width(Length::Fixed(80.0))
+                    .on_input(Message::LocationCustomMinutesChanged)
+                    .on_submit(Message::StartCustomLocationShare),
+                button(text("Start Custom Live Share").size(12))
+                    .padding([6, 12])
+                    .style(subtle_button(dark, false, 7.0))
+                    .on_press(Message::StartCustomLocationShare),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            col = col.push(custom_row);
+        }
+
+        if !self.active_location_shares.is_empty() {
+            col = col.push(horizontal_rule(1));
+            col = col.push(
+                row![
+                    selectable_text(format!(
+                        "🟢 Active Live Shares ({})",
+                        self.active_location_shares.len()
+                    ))
+                    .size(13)
+                    .color(p.ok),
+                    horizontal_space(),
+                    button(text("⏹ Stop All").size(11))
+                        .padding([4, 10])
+                        .style(subtle_button(dark, false, 6.0))
+                        .on_press(Message::StopLocationShare(None)),
+                ]
+                .align_y(Alignment::Center),
+            );
+            for sh in &self.active_location_shares {
+                let until_disp = subverse_core::timezone::format_epoch_ms(sh.expires_at_ms);
+                col = col.push(
+                    container(
+                        row![
+                            selectable_text(format!(
+                                "{} · {} pts · until {until_disp}",
+                                sh.title, sh.point_count
+                            ))
+                            .size(12)
+                            .color(p.text_primary),
+                            horizontal_space(),
+                            button(text("⏹ Stop").size(11))
+                                .padding([3, 9])
+                                .style(subtle_button(dark, false, 6.0))
+                                .on_press(Message::StopLocationShare(Some(sh.stream_id.clone()))),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(chip_box(dark, 6.0)),
+                );
+            }
+        }
+
+        container(col)
+            .padding(16)
+            .max_width(540.0)
+            .width(Length::Fill)
+            .style(card_box(dark, true, 12.0))
+            .into()
+    }
 }
 
 pub(crate) fn modal_backdrop_layer<'a>(

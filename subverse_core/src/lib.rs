@@ -349,6 +349,7 @@ pub trait PlatformHost: Send + Sync {
     fn launch_payment_uri(&self, uri: String) -> bool;
     fn os_permission_status(&self, domain: OsDataDomain) -> OsPermissionStatus;
     fn ensure_os_domain_started(&self, domain: OsDataDomain) -> bool;
+    fn stop_os_domain(&self, domain: OsDataDomain);
     fn present_native_add_contact(&self, contact: NativeContactRecord) -> bool;
     fn present_native_add_calendar_event(&self, event: NativeCalendarEventRecord) -> bool;
     fn on_event(&self, event: NodeEvent);

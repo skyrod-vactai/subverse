@@ -1549,7 +1549,8 @@ private fun StackStripSection(
     onStopVoiceRecording: () -> Unit,
     onOpenDocComposer: () -> Unit,
     onPickImage: () -> Unit,
-    onAttachFile: () -> Unit
+    onAttachFile: () -> Unit,
+    onShareLocation: () -> Unit = {}
 ) {
     val accent = MaterialTheme.colorScheme.primary
     val onAccent = MaterialTheme.colorScheme.onPrimary
@@ -1660,6 +1661,13 @@ private fun StackStripSection(
                             onClick = {
                                 showAddContentMenu = false
                                 onAttachFile()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("📍 Location") },
+                            onClick = {
+                                showAddContentMenu = false
+                                onShareLocation()
                             }
                         )
                     }
@@ -2004,7 +2012,8 @@ fun PersonalWorkspaceBody(
     onCancelVoiceRecording: () -> Unit = {},
     onOpenDocComposer: () -> Unit = {},
     onPickImage: () -> Unit = {},
-    onAttachFile: () -> Unit = {}
+    onAttachFile: () -> Unit = {},
+    onShareLocation: () -> Unit = {}
 ) {
     val accent = MaterialTheme.colorScheme.primary
     val onAccent = MaterialTheme.colorScheme.onPrimary
@@ -2233,6 +2242,7 @@ fun PersonalWorkspaceBody(
                             )
                             DockMiniChip(label = "🖼️ Image", active = false, onClick = onPickImage)
                             DockMiniChip(label = "📎 File", active = false, onClick = onAttachFile)
+                            DockMiniChip(label = "📍 Location", active = false, onClick = onShareLocation)
                         }
                     }
                 }
@@ -2306,7 +2316,8 @@ fun PersonalWorkspaceBody(
                         onStopVoiceRecording = onStopVoiceRecording,
                         onOpenDocComposer = onOpenDocComposer,
                         onPickImage = onPickImage,
-                        onAttachFile = onAttachFile
+                        onAttachFile = onAttachFile,
+                        onShareLocation = onShareLocation
                     )
                 }
 
@@ -2415,7 +2426,8 @@ fun StackWorkbenchDock(
     onCancelVoiceRecording: () -> Unit = {},
     onOpenDocComposer: () -> Unit = {},
     onPickImage: () -> Unit = {},
-    onAttachFile: () -> Unit = {}
+    onAttachFile: () -> Unit = {},
+    onShareLocation: () -> Unit = {}
 ) {
     val dark = isSystemInDarkTheme()
     val accent = MaterialTheme.colorScheme.primary
@@ -2519,7 +2531,8 @@ fun StackWorkbenchDock(
                         onStopVoiceRecording = onStopVoiceRecording,
                         onOpenDocComposer = onOpenDocComposer,
                         onPickImage = onPickImage,
-                        onAttachFile = onAttachFile
+                        onAttachFile = onAttachFile,
+                        onShareLocation = onShareLocation
                     )
 
                     if (isExpandedOpen) {
@@ -2616,6 +2629,7 @@ fun StackWorkbenchDock(
                     DockMiniChip(label = "🎙️ Voice Note", active = false, onClick = onStartVoiceRecording)
                     DockMiniChip(label = "🖼️ Image", active = false, onClick = onPickImage)
                     DockMiniChip(label = "📎 File", active = false, onClick = onAttachFile)
+                    DockMiniChip(label = "📍 Location", active = false, onClick = onShareLocation)
                 }
             }
 

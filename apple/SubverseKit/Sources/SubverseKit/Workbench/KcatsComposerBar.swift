@@ -134,12 +134,54 @@ public struct KcatsComposerBar: View {
                     } label: {
                         Label("Record Voice Note", systemImage: "waveform.and.mic")
                     }
+                    Divider()
+                    Menu {
+                        let targetWid: String? = (!isWorkspace && weave.hasLocalInput && !inRepl) ? weave.weaveId : nil
+                        Button {
+                            runtime.shareLocation(durationMs: 0, sendToWeaveId: targetWid)
+                        } label: {
+                            Label("Current Location (Snapshot)", systemImage: "mappin.and.ellipse")
+                        }
+                        Button {
+                            runtime.shareLocation(durationMs: 15 * 60_000, sendToWeaveId: targetWid)
+                        } label: {
+                            Label("Live Location — 15 Minutes", systemImage: "location.fill")
+                        }
+                        Button {
+                            runtime.shareLocation(durationMs: 60 * 60_000, sendToWeaveId: targetWid)
+                        } label: {
+                            Label("Live Location — 1 Hour", systemImage: "location.fill")
+                        }
+                        Button {
+                            runtime.shareLocation(durationMs: 8 * 3_600_000, sendToWeaveId: targetWid)
+                        } label: {
+                            Label("Live Location — 8 Hours", systemImage: "location.fill")
+                        }
+                        if !runtime.activeLocationShares.isEmpty {
+                            Divider()
+                            Button(role: .destructive) {
+                                runtime.stopLocationShare(streamId: nil)
+                            } label: {
+                                Label(
+                                    "Stop Live Sharing (\(runtime.activeLocationShares.count))",
+                                    systemImage: "stop.circle.fill"
+                                )
+                            }
+                        }
+                    } label: {
+                        Label(
+                            runtime.activeLocationShares.isEmpty
+                                ? "Share Location…"
+                                : "Sharing Live Location (\(runtime.activeLocationShares.count))…",
+                            systemImage: "location.fill"
+                        )
+                    }
                 } label: {
                     Image(systemName: "plus.circle.fill")
                         .font(.title3)
                 }
                 .buttonStyle(.borderless)
-                .help("Attach Photo, File, Markdown Document, or Voice Note")
+                .help("Attach Photo, File, Markdown Document, Voice Note, or Location")
 
                 if !isWorkspace && weave.hasLocalInput {
                     Button {

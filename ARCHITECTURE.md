@@ -52,10 +52,10 @@
 | `audio.rs` | Audio waveform/metadata helpers |
 | `vcard.rs` | vCard (`.vcf`) parser/exporter, structured `NativeContactRecord` → typed snapshot assoc, & persona-scoped DB resolver |
 | `ical.rs` | RFC 5545 iCalendar (`.ics`) parser/exporter, structured `NativeCalendarEventRecord` → typed snapshot assoc, & persona-scoped DB resolver |
-| `os_pim.rs` | Lazy `OsPimHub` (`node [os contacts/calendar/status/add-native]`), micro-batched `view:os_*` sink pipes, & native app presentation |
+| `os_pim.rs` | Lazy `OsPimHub` (`node [os contacts/calendar/location/share-location/location-shares/stop-location/status/add-native]`), coalescing per-client location watch pipes with auto GPS spin-down, timed live-location stream publisher, micro-batched `view:os_*` sink pipes, & native app presentation |
 | `timezone.rs` | Cross-platform system local time zone detection (`chrono` + `iana-time-zone` + Android `localtime_r` fallback), local timestamp formatting (`format_epoch_ms`), & `node [os timezone]` metadata |
 | `visual_hash.rs` | Deterministic visual-hash / avatar generation for IDs and roots |
-| `*.kcats` | Embedded scripts: `subverse.kcats` (pure core: `node`, `ask`, `pump`, `unique-by`, `children`, `in-scope`, `map-card`, query builders, pure transforms), `subverse_repl.kcats` (`weave-control`, `weave-scope`, `weave-focus`, `link-identity`, `unlink-identity`, `resolve-identity`, default-enabled REPL shortcuts), `batteries.kcats` (starter weaves including `kcats_tutorial`), `chat_weaver.kcats`, `notify.kcats` |
+| `*.kcats` | Embedded scripts: `subverse.kcats` (pure core: `node`, `ask`, `pump`, `unique-by`, `children`, `in-scope`, `map-card`, query builders, pure transforms), `subverse_repl.kcats` (`weave-control`, `weave-scope`, `weave-focus`, `link-identity`, `unlink-identity`, `resolve-identity`, `location`, `share-location`, `location-shares`, `stop-location`, default-enabled REPL shortcuts), `batteries.kcats` (starter weaves including `kcats_tutorial`), `chat_weaver.kcats`, `notify.kcats` |
 | `tests.rs` | Unit & P2P integration tests (`#[cfg(test)] mod tests`) |
 
 ---
@@ -75,7 +75,7 @@
 | `tooltips.rs` | Word chips, rich completion tooltips, drag-drop checks, `FindDocAnchorOffset` |
 | `file_io.rs` | Image/file ingestion from disk, save-file chooser, external viewer spawning |
 | `onboarding.rs` | Onboarding / restore / pairing screens |
-| `platform.rs` | Desktop `PlatformHost` implementation, Linux `NETLINK_ROUTE` / route-IP network change monitor, & data-dir resolution |
+| `platform.rs` | Desktop `PlatformHost` implementation, Linux XDG Desktop Portal / GeoClue2 D-Bus location provider & in-app permission prompt, Linux `NETLINK_ROUTE` / route-IP network change monitor, & data-dir resolution |
 | `audio_io.rs` | Desktop audio recording & playback |
 | `theme.rs` | Light/dark `Palette`, card/chip styles, `KcatsEmojiHighlighter`, emoji font setup |
 | `visual_hash.rs` | `iced` canvas renderer for `subverse_core::visual_hash` |
@@ -93,7 +93,7 @@ Root package: `android/app/src/main/java/org/skyrod/subverse/`
 | `MainActivity.kt` | Top-level Compose scaffold, `weaveScope` stack & `BackHandler`, navigation, modals, event wiring |
 | `SubverseRuntime.kt` | Singleton lifecycle wrapper around `SubverseNode` |
 | `AndroidPlatformHost.kt` | Android implementation of `PlatformHost` (network/power/multicast/prefs/PIM bridge) |
-| `AndroidPimBridge.kt` | Lazy `READ_CONTACTS` / `READ_CALENDAR` permission bridge, `ContactsContract` / `CalendarContract` readers, observers, & `ACTION_INSERT` launchers |
+| `AndroidPimBridge.kt` | Lazy `READ_CONTACTS` / `READ_CALENDAR` / `ACCESS_FINE_LOCATION`+`ACCESS_COARSE_LOCATION` permission bridge, `ContactsContract` / `CalendarContract` / `LocationManager` readers, observers, & `ACTION_INSERT` launchers |
 | `SubverseMeshService.kt` / `SubverseSyncJobService.kt` / `SubverseBootReceiver.kt` | Background mesh foreground service & periodic sync |
 | `SubverseNotifications.kt` | Android notification channels & delivery |
 | `audio/AndroidAudioController.kt` | Android audio record/play |
@@ -116,7 +116,7 @@ Parity spec & milestone plan: `apple.org`. Rebuild XCFramework & Swift bindings 
 | `project.yml` / `Signing.xcconfig` | XcodeGen manifest (`UILaunchScreen`, orientations, `AppIcon`, universal `Subverse` + zero-Rust `ShareExtension`) & default signing config (`#include? "LocalSigning.xcconfig"` override via `LocalSigning.xcconfig.example`, plus `SubverseMulticast.entitlements`) |
 | `SubverseKit/Package.swift` | Shared Swift Package (`SubverseCoreFFI` binary XCFramework wrapper + `SubverseKit` + `SubverseKitTests`) |
 | `SubverseKit/Sources/SubverseCoreFFI/SubverseCoreFFI.swift` | **Generated** UniFFI Swift bindings (regenerate via `scripts/sync_apple.sh`, never hand-edit) |
-| `SubverseKit/Sources/SubverseKit/Runtime/` | `ApplePlatformHost.swift` (`NWPathMonitor`, battery/IOKit power, device-local Keychain `ThisDeviceOnly`, `lightning:` URI), `ApplePimBridge.swift` (`CNContactStore` / `EKEventStore` bridge), `SubverseRuntime.swift` (`@MainActor @Observable` lifecycle + coalesced event loop), `ShareInbox.swift` (App Group inbox drainer), `BackgroundSync.swift` (`BGAppRefreshTask` + suspend grace), `Notifications.swift` (`UNUserNotificationCenter`), `CacheSync.swift`, `FFISendable.swift` |
+| `SubverseKit/Sources/SubverseKit/Runtime/` | `ApplePlatformHost.swift` (`NWPathMonitor`, battery/IOKit power, device-local Keychain `ThisDeviceOnly`, `lightning:` URI), `ApplePimBridge.swift` (`CNContactStore` / `EKEventStore` / `CLLocationManager` bridge), `SubverseRuntime.swift` (`@MainActor @Observable` lifecycle + coalesced event loop), `ShareInbox.swift` (App Group inbox drainer), `BackgroundSync.swift` (`BGAppRefreshTask` + suspend grace), `Notifications.swift` (`UNUserNotificationCenter`), `CacheSync.swift`, `FFISendable.swift` |
 | `SubverseKit/Sources/SubverseKit/App/` | `SubverseAppRoot.swift` (adaptive `NavigationSplitView` / `NavigationStack` + deep-link routing), `WeavesSidebarView.swift` (+ Starter Weaves & drag-to-weave drop target), `WeaveDetailView.swift` (Personal Workspace Object Browser, chat timeline, contact provenance header, scope breadcrumbs), `NetworkStatusView.swift`, `NotifyPolicySheet.swift` (`notify.kcats` editor) |
 | `SubverseKit/Sources/SubverseKit/Workbench/` | `StackWorkbenchDock.swift` (ToS-left stack strip, `✎ Edit`, multi-select, drag pills, inline Object Inspector), `WordPaletteView.swift` (module-filtered word chips + hover tooltips), `KcatsComposerBar.swift` (dual `Text` / `kcats` composer, `+` attach/voice menu, bracket auto-pairing, live completions, `Tab`/`↑↓` shortcuts), `KcatsDraftScanner.swift`, `HistoryAndHelpSheets.swift` |
 | `SubverseKit/Sources/SubverseKit/Media/` | `VoiceRecorder.swift` (`AVAudioEngine` 16 kHz mono PCM + 24-bar banner), `VoicePlayer.swift` (in-memory FLAC + 48-bar scrub + sticky `1×/1.5×/2×`), `MediaIngest.swift` (HEIC→JPEG transcode, 1280px resize, vCard/iCal/file routing), `FileBridge.swift` (`openBlocked` guard, QuickLook/`fileExporter`), `DocumentSheets.swift` (`DocumentReaderSheet` + `MarkdownDocComposerSheet`), `ThreadingSheets.swift` (`RespondSheetView` + `ItemRelationsSheetView`) |

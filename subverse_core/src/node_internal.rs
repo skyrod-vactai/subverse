@@ -109,6 +109,9 @@ impl PlatformHost for WeaveSeqPlatformHost {
     fn ensure_os_domain_started(&self, domain: OsDataDomain) -> bool {
         self.inner.ensure_os_domain_started(domain)
     }
+    fn stop_os_domain(&self, domain: OsDataDomain) {
+        self.inner.stop_os_domain(domain);
+    }
     fn present_native_add_contact(&self, contact: NativeContactRecord) -> bool {
         self.inner.present_native_add_contact(contact)
     }
@@ -1658,6 +1661,7 @@ impl SubverseNode {
 
 impl Drop for SubverseNode {
     fn drop(&mut self) {
+        self.os_pim_hub.shutdown(&self.host);
         let key = canonical_db_key(&self.db_path);
         if let Ok(mut reg) = NODE_REGISTRY.write() {
             if reg.get(&key).is_some_and(|w| w.strong_count() == 0) {

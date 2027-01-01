@@ -30,6 +30,7 @@ impl SubverseDesktop {
         }
         self.refresh_draft_help();
         self.history = self.node.command_history();
+        self.active_location_shares = self.node.active_location_shares();
         self.refresh_doc_composer_preview();
         if self.has_visible_map() {
             crate::map_widget::arm_map_convergence();
@@ -489,7 +490,17 @@ impl SubverseDesktop {
             }),
         );
         let win_sub = iced::event::listen_with(Self::map_window_event);
-        let mut subs = vec![node_sub, win_sub];
+        let loc_rx = self.location_prompt_rx.clone();
+        let loc_prompt_sub = Subscription::run_with_id(
+            "subverse-location-permission-prompts",
+            stream::unfold(loc_rx, |rx| async move {
+                rx.recv_async()
+                    .await
+                    .ok()
+                    .map(|tx| (Message::LocationPermissionRequested(tx), rx))
+            }),
+        );
+        let mut subs = vec![node_sub, win_sub, loc_prompt_sub];
         if self.onboarding.status.stage == OnboardingStage::Unprovisioned
             && self.onboarding.welcome_choice == WelcomeChoice::CollectingEntropy
         {
@@ -3267,6 +3278,134 @@ impl SubverseDesktop {
                 self.weave_feed_at_bottom = true;
                 self.weave_feed_unread_below = 0;
                 self.pending_weave_scroll_bottom = true;
+            }
+
+            Message::LocationPermissionRequested(reply_tx) => {
+                if let Some(prev) = self.location_permission_prompt.replace(reply_tx) {
+                    let _ = prev.send(DesktopLocationDecision::Deny);
+                }
+            }
+
+            Message::AnswerLocationPermission(decision) => {
+                if let Some(tx) = self.location_permission_prompt.take() {
+                    let _ = tx.send(decision);
+                }
+            }
+
+            Message::OpenLocationShareModal { send_to_weave } => {
+                self.active_location_shares = self.node.active_location_shares();
+                self.location_share_modal = Some(LocationShareModalState {
+                    send_to_weave,
+                    custom_minutes: "30".to_string(),
+                    busy: false,
+                    error: None,
+                });
+            }
+
+            Message::CloseLocationShareModal => {
+                self.location_share_modal = None;
+            }
+
+            Message::LocationCustomMinutesChanged(val) => {
+                if let Some(ref mut m) = self.location_share_modal {
+                    m.custom_minutes = val;
+                    m.error = None;
+                }
+            }
+
+            Message::StartCustomLocationShare => {
+                if let Some(ref mut m) = self.location_share_modal {
+                    match m.custom_minutes.trim().parse::<f64>() {
+                        Ok(mins) if mins.is_finite() && mins > 0.0 && mins <= 10_080.0 => {
+                            let duration_ms = (mins * 60_000.0).round() as u64;
+                            return self.update(Message::StartLocationShare { duration_ms });
+                        }
+                        _ => {
+                            m.error = Some("Enter a valid number of minutes (e.g. 30).".to_string());
+                        }
+                    }
+                }
+            }
+
+            Message::StartLocationShare { duration_ms } => {
+                let send_to_weave = self
+                    .location_share_modal
+                    .as_ref()
+                    .and_then(|m| m.send_to_weave.clone());
+                if let Some(ref mut m) = self.location_share_modal {
+                    if m.busy {
+                        return Task::none();
+                    }
+                    m.busy = true;
+                    m.error = None;
+                }
+                let node = Arc::clone(&self.node);
+                let target_clone = send_to_weave.clone();
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            node.share_location(duration_ms, target_clone)
+                        })
+                        .await
+                        .unwrap_or_else(|e| EvalOutcome {
+                            ok: false,
+                            error_message: Some(format!("Location share task failed: {e}")),
+                            stack_depth: 0,
+                        })
+                    },
+                    move |outcome| Message::LocationShareFinished {
+                        duration_ms,
+                        send_to_weave: send_to_weave.clone(),
+                        outcome,
+                    },
+                );
+            }
+
+            Message::LocationShareFinished {
+                duration_ms,
+                send_to_weave,
+                outcome,
+            } => {
+                self.active_location_shares = self.node.active_location_shares();
+                self.refresh_stack_and_suggestions();
+                if outcome.ok {
+                    self.location_share_modal = None;
+                    let kind_lbl = if duration_ms == 0 {
+                        "Location snapshot".to_string()
+                    } else if duration_ms % 3_600_000 == 0 {
+                        format!("Live Location ({}h)", duration_ms / 3_600_000)
+                    } else {
+                        format!("Live Location ({}m)", (duration_ms / 60_000).max(1))
+                    };
+                    if let Some(ref wid) = send_to_weave {
+                        self.mark_weave_user_submit();
+                        self.refresh_active_weave_scope(wid);
+                        self.status_note = Some(format!("Shared {kind_lbl} in conversation"));
+                    } else {
+                        self.status_note = Some(format!("Pushed {kind_lbl} stream onto Stack (ToS)"));
+                    }
+                } else if let Some(ref mut m) = self.location_share_modal {
+                    m.busy = false;
+                    m.error = outcome
+                        .error_message
+                        .or_else(|| Some("Could not read system location.".to_string()));
+                } else {
+                    self.last_error = outcome.error_message;
+                }
+            }
+
+            Message::StopLocationShare(stream_id_opt) => {
+                let out = self.node.stop_location_share(stream_id_opt);
+                self.active_location_shares = self.node.active_location_shares();
+                self.refresh_stack_and_suggestions();
+                if let Some(wid) = self.active_weave_id.clone() {
+                    self.refresh_active_weave_scope(&wid);
+                }
+                if out.ok {
+                    self.status_note = Some("Stopped live location sharing".to_string());
+                } else {
+                    self.last_error = out.error_message;
+                }
             }
         }
 

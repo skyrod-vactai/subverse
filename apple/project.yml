@@ -66,6 +66,7 @@ targets:
         NSMicrophoneUsageDescription: "Record voice notes in Subverse conversations."
         NSContactsUsageDescription: "Sync or import contacts when you enable a Subverse Contacts weave."
         NSCalendarsFullAccessUsageDescription: "Sync or add calendar events when you enable a Subverse Calendar weave."
+        NSLocationWhenInUseUsageDescription: "Read or share your current or live location when a Subverse weave or action requests it."
         NSLocalNetworkUsageDescription: "Discover nearby Subverse peers on your local Wi-Fi network."
         NSBonjourServices:
           - _p2p._udp

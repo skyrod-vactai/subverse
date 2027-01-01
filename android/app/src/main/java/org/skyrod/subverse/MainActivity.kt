@@ -124,6 +124,7 @@ import kotlinx.coroutines.withContext
 import org.skyrod.subverse.audio.AndroidVoicePlayer
 import org.skyrod.subverse.audio.AndroidVoiceRecorder
 import org.skyrod.subverse.ffi.CollectionMode
+import org.skyrod.subverse.ffi.ActiveLocationShareInfo
 import org.skyrod.subverse.ffi.ContactProvenance
 import org.skyrod.subverse.ffi.DeviceDelegationInfo
 import org.skyrod.subverse.ffi.HistoryEntry
@@ -369,6 +370,9 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     var showLinkDeviceSheet by remember { mutableStateOf(false) }
     var pendingOnlineInvite by remember { mutableStateOf<UiKind.IntroInvite?>(null) }
     var showDocComposer by remember { mutableStateOf(false) }
+    var showLocationShareTarget by remember { mutableStateOf<Pair<Boolean, String?>>(false to null) }
+    var locationShareBusy by remember { mutableStateOf(false) }
+    var activeLocationShares by remember { mutableStateOf<List<ActiveLocationShareInfo>>(emptyList()) }
     var docReaderState by remember { mutableStateOf<DocReaderUiState?>(null) }
     var relationsModalState by remember { mutableStateOf<RelationsUiState?>(null) }
     var respondModalState by remember { mutableStateOf<RespondUiState?>(null) }
@@ -2277,7 +2281,11 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             },
                             onOpenDocComposer = { showDocComposer = true },
                             onPickImage = { imagePickerLauncher.launch("image/*") },
-                            onAttachFile = { filePickerLauncher.launch(arrayOf("*/*")) }
+                            onAttachFile = { filePickerLauncher.launch(arrayOf("*/*")) },
+                            onShareLocation = {
+                                activeLocationShares = runCatching { node.activeLocationShares() }.getOrDefault(emptyList())
+                                showLocationShareTarget = true to (if (!isWorkspace && hasLocalInput) cidNonNull else null)
+                            }
                         )
                     }
                 }
@@ -2337,7 +2345,11 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         },
                         onOpenDocComposer = { showDocComposer = true },
                         onPickImage = { imagePickerLauncher.launch("image/*") },
-                        onAttachFile = { filePickerLauncher.launch(arrayOf("*/*")) }
+                        onAttachFile = { filePickerLauncher.launch(arrayOf("*/*")) },
+                        onShareLocation = {
+                            activeLocationShares = runCatching { node.activeLocationShares() }.getOrDefault(emptyList())
+                            showLocationShareTarget = true to null
+                        }
                     )
                 } else {
                     val hoveringWeave = hasLocalInput &&
@@ -3571,6 +3583,149 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 stackExpanded = true
                 selectedSlot = 0
                 refreshTick++
+            }
+        )
+    }
+
+    if (showLocationShareTarget.first) {
+        val targetWid = showLocationShareTarget.second
+        val targetWeaveTitle = targetWid?.let { wid ->
+            weaves.firstOrNull { it.weaveId == wid }?.title ?: wid
+        }
+        var sendToActiveWeave by remember(targetWid) { mutableStateOf(targetWid != null) }
+        AlertDialog(
+            onDismissRequest = {
+                if (!locationShareBusy) {
+                    showLocationShareTarget = false to null
+                }
+            },
+            title = { Text("📍 Share Location") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Live location creates an encrypted stream that updates automatically and closes itself at expiration.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (targetWeaveTitle != null) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilterChip(
+                                selected = sendToActiveWeave,
+                                onClick = { sendToActiveWeave = true },
+                                label = { Text("Send to $targetWeaveTitle") }
+                            )
+                            FilterChip(
+                                selected = !sendToActiveWeave,
+                                onClick = { sendToActiveWeave = false },
+                                label = { Text("Push to Stack") }
+                            )
+                        }
+                    }
+                    if (locationShareBusy) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("Acquiring initial system location fix…", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    } else {
+                        val presets = listOf(
+                            "📍 Current Location (Snapshot)" to 0UL,
+                            "🟢 Live for 15 minutes" to (15UL * 60_000UL),
+                            "🟢 Live for 1 hour" to (60UL * 60_000UL),
+                            "🟢 Live for 8 hours" to (8UL * 3_600_000UL)
+                        )
+                        for ((label, durMs) in presets) {
+                            OutlinedButton(
+                                onClick = {
+                                    locationShareBusy = true
+                                    val dest = if (sendToActiveWeave) targetWid else null
+                                    if (dest != null) markWeaveUserSubmit()
+                                    scope.launch(Dispatchers.IO) {
+                                        val out = runCatching { node.shareLocation(durMs, dest) }
+                                            .getOrElse { err ->
+                                                org.skyrod.subverse.ffi.EvalOutcome(
+                                                    ok = false,
+                                                    errorMessage = err.message ?: "Location share failed",
+                                                    stackDepth = 0u
+                                                )
+                                            }
+                                        val updatedShares = runCatching { node.activeLocationShares() }.getOrDefault(emptyList())
+                                        withContext(Dispatchers.Main) {
+                                            locationShareBusy = false
+                                            activeLocationShares = updatedShares
+                                            if (out.ok) {
+                                                showLocationShareTarget = false to null
+                                                errorBanner = null
+                                                statusBanner = if (dest != null) {
+                                                    "Shared location in conversation"
+                                                } else {
+                                                    stackExpanded = true
+                                                    selectedSlot = 0
+                                                    "Pushed Location stream onto Stack (ToS)"
+                                                }
+                                            } else {
+                                                errorBanner = out.errorMessage ?: "Location permission denied or unavailable"
+                                            }
+                                            refreshTick++
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(label)
+                            }
+                        }
+                    }
+                    if (activeLocationShares.isNotEmpty()) {
+                        HorizontalDivider()
+                        Text(
+                            text = "🟢 Active Live Shares (${activeLocationShares.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        for (sh in activeLocationShares) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${sh.title} (${sh.pointCount} pts)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = {
+                                        scope.launch(Dispatchers.IO) {
+                                            runCatching { node.stopLocationShare(sh.streamId) }
+                                            val updated = runCatching { node.activeLocationShares() }.getOrDefault(emptyList())
+                                            withContext(Dispatchers.Main) {
+                                                activeLocationShares = updated
+                                                statusBanner = "Stopped live location share"
+                                                refreshTick++
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    Text("⏹ Stop")
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !locationShareBusy,
+                    onClick = { showLocationShareTarget = false to null }
+                ) {
+                    Text("Close")
+                }
             }
         )
     }

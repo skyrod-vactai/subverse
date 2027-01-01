@@ -649,6 +649,8 @@ public protocol PlatformHost : AnyObject {
     
     func ensureOsDomainStarted(domain: OsDataDomain)  -> Bool
     
+    func stopOsDomain(domain: OsDataDomain) 
+    
     func presentNativeAddContact(contact: NativeContactRecord)  -> Bool
     
     func presentNativeAddCalendarEvent(event: NativeCalendarEventRecord)  -> Bool
@@ -778,6 +780,13 @@ open func ensureOsDomainStarted(domain: OsDataDomain) -> Bool {
         FfiConverterTypeOsDataDomain.lower(domain),$0
     )
 })
+}
+    
+open func stopOsDomain(domain: OsDataDomain) {try! rustCall() {
+    uniffi_subverse_core_fn_method_platformhost_stop_os_domain(self.uniffiClonePointer(),
+        FfiConverterTypeOsDataDomain.lower(domain),$0
+    )
+}
 }
     
 open func presentNativeAddContact(contact: NativeContactRecord) -> Bool {
@@ -1033,6 +1042,30 @@ fileprivate struct UniffiCallbackInterfacePlatformHost {
                 writeReturn: writeReturn
             )
         },
+        stopOsDomain: { (
+            uniffiHandle: UInt64,
+            domain: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePlatformHost.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.stopOsDomain(
+                     domain: try FfiConverterTypeOsDataDomain.lift(domain)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
         presentNativeAddContact: { (
             uniffiHandle: UInt64,
             contact: RustBuffer,
@@ -1179,6 +1212,11 @@ public func FfiConverterTypePlatformHost_lower(_ value: PlatformHost) -> UnsafeM
 public protocol SubverseNodeProtocol : AnyObject {
     
     func acceptIntroduction(inviteId: String, localName: String, introPolicy: IntroPolicy)  -> EvalOutcome
+    
+    /**
+     * Lists currently active live-location sharing streams owned by this node.
+     */
+    func activeLocationShares()  -> [ActiveLocationShareInfo]
     
     func activePersona()  -> PersonaInfo
     
@@ -1364,7 +1402,7 @@ public protocol SubverseNodeProtocol : AnyObject {
     func onboardingStatus()  -> OnboardingStatus
     
     /**
-     * Returns current permission and sync status summaries for Contacts and Calendar.
+     * Returns current permission and sync status summaries for Contacts, Calendar, and Location.
      */
     func osDataStatus()  -> [OsDomainSyncSummary]
     
@@ -1478,6 +1516,12 @@ public protocol SubverseNodeProtocol : AnyObject {
      */
     func setWeaveScopeMode(weaveId: String, mode: CollectionMode) 
     
+    /**
+     * Starts a one-shot (`duration_ms == 0`) or timed live location stream (`duration_ms > 0`),
+     * pushing the shared stream onto `ToS` or sending it directly into `send_to_weave_id`.
+     */
+    func shareLocation(durationMs: UInt64, sendToWeaveId: String?)  -> EvalOutcome
+    
     func shippingAddress()  -> String
     
     func skipSeedBackupAcceptingRisk()  -> EvalOutcome
@@ -1503,6 +1547,12 @@ public protocol SubverseNodeProtocol : AnyObject {
     
     func starterWeaves()  -> [StarterWeaveInfo]
     
+    /**
+     * Stops a specific live-location stream (`Some(stream_id)`) or all active shares (`None`),
+     * sealing `[status "ended"]` and closing the stream immediately.
+     */
+    func stopLocationShare(streamId: String?)  -> EvalOutcome
+    
     func submitScannedPairQr(qrPayload: String)  -> EvalOutcome
     
     func submitScannedQr(qrPayload: String)  -> EvalOutcome
@@ -1526,6 +1576,12 @@ public protocol SubverseNodeProtocol : AnyObject {
      * `node [os contacts]` pipes and `battery_contacts` weaves for incremental `diff-assoc` sync.
      */
     func syncNativeContacts(contacts: [NativeContactRecord])  -> OsDomainSyncSummary
+    
+    /**
+     * Publishes a fresh native OS location fix into `OsPimHub`, waking subscribed
+     * `node [os location]` watch pipes and active live-location share streams.
+     */
+    func syncNativeLocation(location: NativeLocationRecord)  -> OsDomainSyncSummary
     
     func syncOnceForBackground(waitMs: UInt64)  -> UInt32
     
@@ -1648,6 +1704,16 @@ open func acceptIntroduction(inviteId: String, localName: String, introPolicy: I
         FfiConverterString.lower(inviteId),
         FfiConverterString.lower(localName),
         FfiConverterTypeIntroPolicy.lower(introPolicy),$0
+    )
+})
+}
+    
+    /**
+     * Lists currently active live-location sharing streams owned by this node.
+     */
+open func activeLocationShares() -> [ActiveLocationShareInfo] {
+    return try!  FfiConverterSequenceTypeActiveLocationShareInfo.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_active_location_shares(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -2179,7 +2245,7 @@ open func onboardingStatus() -> OnboardingStatus {
 }
     
     /**
-     * Returns current permission and sync status summaries for Contacts and Calendar.
+     * Returns current permission and sync status summaries for Contacts, Calendar, and Location.
      */
 open func osDataStatus() -> [OsDomainSyncSummary] {
     return try!  FfiConverterSequenceTypeOsDomainSyncSummary.lift(try! rustCall() {
@@ -2531,6 +2597,19 @@ open func setWeaveScopeMode(weaveId: String, mode: CollectionMode) {try! rustCal
 }
 }
     
+    /**
+     * Starts a one-shot (`duration_ms == 0`) or timed live location stream (`duration_ms > 0`),
+     * pushing the shared stream onto `ToS` or sending it directly into `send_to_weave_id`.
+     */
+open func shareLocation(durationMs: UInt64, sendToWeaveId: String?) -> EvalOutcome {
+    return try!  FfiConverterTypeEvalOutcome.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_share_location(self.uniffiClonePointer(),
+        FfiConverterUInt64.lower(durationMs),
+        FfiConverterOptionString.lower(sendToWeaveId),$0
+    )
+})
+}
+    
 open func shippingAddress() -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
     uniffi_subverse_core_fn_method_subversenode_shipping_address(self.uniffiClonePointer(),$0
@@ -2600,6 +2679,18 @@ open func startQrIntroduction() -> QrIntroStage {
 open func starterWeaves() -> [StarterWeaveInfo] {
     return try!  FfiConverterSequenceTypeStarterWeaveInfo.lift(try! rustCall() {
     uniffi_subverse_core_fn_method_subversenode_starter_weaves(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * Stops a specific live-location stream (`Some(stream_id)`) or all active shares (`None`),
+     * sealing `[status "ended"]` and closing the stream immediately.
+     */
+open func stopLocationShare(streamId: String?) -> EvalOutcome {
+    return try!  FfiConverterTypeEvalOutcome.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_stop_location_share(self.uniffiClonePointer(),
+        FfiConverterOptionString.lower(streamId),$0
     )
 })
 }
@@ -2675,6 +2766,18 @@ open func syncNativeContacts(contacts: [NativeContactRecord]) -> OsDomainSyncSum
     return try!  FfiConverterTypeOsDomainSyncSummary.lift(try! rustCall() {
     uniffi_subverse_core_fn_method_subversenode_sync_native_contacts(self.uniffiClonePointer(),
         FfiConverterSequenceTypeNativeContactRecord.lower(contacts),$0
+    )
+})
+}
+    
+    /**
+     * Publishes a fresh native OS location fix into `OsPimHub`, waking subscribed
+     * `node [os location]` watch pipes and active live-location share streams.
+     */
+open func syncNativeLocation(location: NativeLocationRecord) -> OsDomainSyncSummary {
+    return try!  FfiConverterTypeOsDomainSyncSummary.lift(try! rustCall() {
+    uniffi_subverse_core_fn_method_subversenode_sync_native_location(self.uniffiClonePointer(),
+        FfiConverterTypeNativeLocationRecord.lower(location),$0
     )
 })
 }
@@ -2819,6 +2922,96 @@ public func FfiConverterTypeSubverseNode_lift(_ pointer: UnsafeMutableRawPointer
 #endif
 public func FfiConverterTypeSubverseNode_lower(_ value: SubverseNode) -> UnsafeMutableRawPointer {
     return FfiConverterTypeSubverseNode.lower(value)
+}
+
+
+public struct ActiveLocationShareInfo {
+    public var streamId: String
+    public var title: String
+    public var startedAtMs: Int64
+    public var expiresAtMs: Int64
+    public var pointCount: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(streamId: String, title: String, startedAtMs: Int64, expiresAtMs: Int64, pointCount: UInt32) {
+        self.streamId = streamId
+        self.title = title
+        self.startedAtMs = startedAtMs
+        self.expiresAtMs = expiresAtMs
+        self.pointCount = pointCount
+    }
+}
+
+
+
+extension ActiveLocationShareInfo: Equatable, Hashable {
+    public static func ==(lhs: ActiveLocationShareInfo, rhs: ActiveLocationShareInfo) -> Bool {
+        if lhs.streamId != rhs.streamId {
+            return false
+        }
+        if lhs.title != rhs.title {
+            return false
+        }
+        if lhs.startedAtMs != rhs.startedAtMs {
+            return false
+        }
+        if lhs.expiresAtMs != rhs.expiresAtMs {
+            return false
+        }
+        if lhs.pointCount != rhs.pointCount {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(streamId)
+        hasher.combine(title)
+        hasher.combine(startedAtMs)
+        hasher.combine(expiresAtMs)
+        hasher.combine(pointCount)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeActiveLocationShareInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ActiveLocationShareInfo {
+        return
+            try ActiveLocationShareInfo(
+                streamId: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                startedAtMs: FfiConverterInt64.read(from: &buf), 
+                expiresAtMs: FfiConverterInt64.read(from: &buf), 
+                pointCount: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ActiveLocationShareInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.streamId, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterInt64.write(value.startedAtMs, into: &buf)
+        FfiConverterInt64.write(value.expiresAtMs, into: &buf)
+        FfiConverterUInt32.write(value.pointCount, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeActiveLocationShareInfo_lift(_ buf: RustBuffer) throws -> ActiveLocationShareInfo {
+    return try FfiConverterTypeActiveLocationShareInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeActiveLocationShareInfo_lower(_ value: ActiveLocationShareInfo) -> RustBuffer {
+    return FfiConverterTypeActiveLocationShareInfo.lower(value)
 }
 
 
@@ -5617,6 +5810,330 @@ public func FfiConverterTypeNativeEmailField_lift(_ buf: RustBuffer) throws -> N
 #endif
 public func FfiConverterTypeNativeEmailField_lower(_ value: NativeEmailField) -> RustBuffer {
     return FfiConverterTypeNativeEmailField.lower(value)
+}
+
+
+public struct NativeLocationExtra {
+    public var key: String
+    public var stringVal: String?
+    public var floatVal: Double?
+    public var intVal: Int64?
+    public var boolVal: Bool?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(key: String, stringVal: String?, floatVal: Double?, intVal: Int64?, boolVal: Bool?) {
+        self.key = key
+        self.stringVal = stringVal
+        self.floatVal = floatVal
+        self.intVal = intVal
+        self.boolVal = boolVal
+    }
+}
+
+
+
+extension NativeLocationExtra: Equatable, Hashable {
+    public static func ==(lhs: NativeLocationExtra, rhs: NativeLocationExtra) -> Bool {
+        if lhs.key != rhs.key {
+            return false
+        }
+        if lhs.stringVal != rhs.stringVal {
+            return false
+        }
+        if lhs.floatVal != rhs.floatVal {
+            return false
+        }
+        if lhs.intVal != rhs.intVal {
+            return false
+        }
+        if lhs.boolVal != rhs.boolVal {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(key)
+        hasher.combine(stringVal)
+        hasher.combine(floatVal)
+        hasher.combine(intVal)
+        hasher.combine(boolVal)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeLocationExtra: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeLocationExtra {
+        return
+            try NativeLocationExtra(
+                key: FfiConverterString.read(from: &buf), 
+                stringVal: FfiConverterOptionString.read(from: &buf), 
+                floatVal: FfiConverterOptionDouble.read(from: &buf), 
+                intVal: FfiConverterOptionInt64.read(from: &buf), 
+                boolVal: FfiConverterOptionBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeLocationExtra, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.key, into: &buf)
+        FfiConverterOptionString.write(value.stringVal, into: &buf)
+        FfiConverterOptionDouble.write(value.floatVal, into: &buf)
+        FfiConverterOptionInt64.write(value.intVal, into: &buf)
+        FfiConverterOptionBool.write(value.boolVal, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeLocationExtra_lift(_ buf: RustBuffer) throws -> NativeLocationExtra {
+    return try FfiConverterTypeNativeLocationExtra.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeLocationExtra_lower(_ value: NativeLocationExtra) -> RustBuffer {
+    return FfiConverterTypeNativeLocationExtra.lower(value)
+}
+
+
+public struct NativeLocationRecord {
+    public var lat: Double
+    public var lon: Double
+    public var timestampMs: Int64
+    public var accuracyM: Double?
+    public var altitudeM: Double?
+    public var verticalAccuracyM: Double?
+    public var speedMps: Double?
+    public var speedAccuracyMps: Double?
+    public var headingDeg: Double?
+    public var headingAccuracyDeg: Double?
+    public var floor: Int32?
+    public var provider: String?
+    public var isMock: Bool?
+    public var mslAltitudeM: Double?
+    public var mslAltitudeAccuracyM: Double?
+    public var elapsedRealtimeNs: Int64?
+    public var elapsedRealtimeUncertaintyNs: Double?
+    public var satellites: Int32?
+    public var networkLocationType: String?
+    public var ellipsoidalAltitudeM: Double?
+    public var isProducedByAccessory: Bool?
+    public var description: String?
+    public var extras: [NativeLocationExtra]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(lat: Double, lon: Double, timestampMs: Int64, accuracyM: Double?, altitudeM: Double?, verticalAccuracyM: Double?, speedMps: Double?, speedAccuracyMps: Double?, headingDeg: Double?, headingAccuracyDeg: Double?, floor: Int32?, provider: String?, isMock: Bool?, mslAltitudeM: Double?, mslAltitudeAccuracyM: Double?, elapsedRealtimeNs: Int64?, elapsedRealtimeUncertaintyNs: Double?, satellites: Int32?, networkLocationType: String?, ellipsoidalAltitudeM: Double?, isProducedByAccessory: Bool?, description: String?, extras: [NativeLocationExtra]) {
+        self.lat = lat
+        self.lon = lon
+        self.timestampMs = timestampMs
+        self.accuracyM = accuracyM
+        self.altitudeM = altitudeM
+        self.verticalAccuracyM = verticalAccuracyM
+        self.speedMps = speedMps
+        self.speedAccuracyMps = speedAccuracyMps
+        self.headingDeg = headingDeg
+        self.headingAccuracyDeg = headingAccuracyDeg
+        self.floor = floor
+        self.provider = provider
+        self.isMock = isMock
+        self.mslAltitudeM = mslAltitudeM
+        self.mslAltitudeAccuracyM = mslAltitudeAccuracyM
+        self.elapsedRealtimeNs = elapsedRealtimeNs
+        self.elapsedRealtimeUncertaintyNs = elapsedRealtimeUncertaintyNs
+        self.satellites = satellites
+        self.networkLocationType = networkLocationType
+        self.ellipsoidalAltitudeM = ellipsoidalAltitudeM
+        self.isProducedByAccessory = isProducedByAccessory
+        self.description = description
+        self.extras = extras
+    }
+}
+
+
+
+extension NativeLocationRecord: Equatable, Hashable {
+    public static func ==(lhs: NativeLocationRecord, rhs: NativeLocationRecord) -> Bool {
+        if lhs.lat != rhs.lat {
+            return false
+        }
+        if lhs.lon != rhs.lon {
+            return false
+        }
+        if lhs.timestampMs != rhs.timestampMs {
+            return false
+        }
+        if lhs.accuracyM != rhs.accuracyM {
+            return false
+        }
+        if lhs.altitudeM != rhs.altitudeM {
+            return false
+        }
+        if lhs.verticalAccuracyM != rhs.verticalAccuracyM {
+            return false
+        }
+        if lhs.speedMps != rhs.speedMps {
+            return false
+        }
+        if lhs.speedAccuracyMps != rhs.speedAccuracyMps {
+            return false
+        }
+        if lhs.headingDeg != rhs.headingDeg {
+            return false
+        }
+        if lhs.headingAccuracyDeg != rhs.headingAccuracyDeg {
+            return false
+        }
+        if lhs.floor != rhs.floor {
+            return false
+        }
+        if lhs.provider != rhs.provider {
+            return false
+        }
+        if lhs.isMock != rhs.isMock {
+            return false
+        }
+        if lhs.mslAltitudeM != rhs.mslAltitudeM {
+            return false
+        }
+        if lhs.mslAltitudeAccuracyM != rhs.mslAltitudeAccuracyM {
+            return false
+        }
+        if lhs.elapsedRealtimeNs != rhs.elapsedRealtimeNs {
+            return false
+        }
+        if lhs.elapsedRealtimeUncertaintyNs != rhs.elapsedRealtimeUncertaintyNs {
+            return false
+        }
+        if lhs.satellites != rhs.satellites {
+            return false
+        }
+        if lhs.networkLocationType != rhs.networkLocationType {
+            return false
+        }
+        if lhs.ellipsoidalAltitudeM != rhs.ellipsoidalAltitudeM {
+            return false
+        }
+        if lhs.isProducedByAccessory != rhs.isProducedByAccessory {
+            return false
+        }
+        if lhs.description != rhs.description {
+            return false
+        }
+        if lhs.extras != rhs.extras {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(lat)
+        hasher.combine(lon)
+        hasher.combine(timestampMs)
+        hasher.combine(accuracyM)
+        hasher.combine(altitudeM)
+        hasher.combine(verticalAccuracyM)
+        hasher.combine(speedMps)
+        hasher.combine(speedAccuracyMps)
+        hasher.combine(headingDeg)
+        hasher.combine(headingAccuracyDeg)
+        hasher.combine(floor)
+        hasher.combine(provider)
+        hasher.combine(isMock)
+        hasher.combine(mslAltitudeM)
+        hasher.combine(mslAltitudeAccuracyM)
+        hasher.combine(elapsedRealtimeNs)
+        hasher.combine(elapsedRealtimeUncertaintyNs)
+        hasher.combine(satellites)
+        hasher.combine(networkLocationType)
+        hasher.combine(ellipsoidalAltitudeM)
+        hasher.combine(isProducedByAccessory)
+        hasher.combine(description)
+        hasher.combine(extras)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeLocationRecord: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeLocationRecord {
+        return
+            try NativeLocationRecord(
+                lat: FfiConverterDouble.read(from: &buf), 
+                lon: FfiConverterDouble.read(from: &buf), 
+                timestampMs: FfiConverterInt64.read(from: &buf), 
+                accuracyM: FfiConverterOptionDouble.read(from: &buf), 
+                altitudeM: FfiConverterOptionDouble.read(from: &buf), 
+                verticalAccuracyM: FfiConverterOptionDouble.read(from: &buf), 
+                speedMps: FfiConverterOptionDouble.read(from: &buf), 
+                speedAccuracyMps: FfiConverterOptionDouble.read(from: &buf), 
+                headingDeg: FfiConverterOptionDouble.read(from: &buf), 
+                headingAccuracyDeg: FfiConverterOptionDouble.read(from: &buf), 
+                floor: FfiConverterOptionInt32.read(from: &buf), 
+                provider: FfiConverterOptionString.read(from: &buf), 
+                isMock: FfiConverterOptionBool.read(from: &buf), 
+                mslAltitudeM: FfiConverterOptionDouble.read(from: &buf), 
+                mslAltitudeAccuracyM: FfiConverterOptionDouble.read(from: &buf), 
+                elapsedRealtimeNs: FfiConverterOptionInt64.read(from: &buf), 
+                elapsedRealtimeUncertaintyNs: FfiConverterOptionDouble.read(from: &buf), 
+                satellites: FfiConverterOptionInt32.read(from: &buf), 
+                networkLocationType: FfiConverterOptionString.read(from: &buf), 
+                ellipsoidalAltitudeM: FfiConverterOptionDouble.read(from: &buf), 
+                isProducedByAccessory: FfiConverterOptionBool.read(from: &buf), 
+                description: FfiConverterOptionString.read(from: &buf), 
+                extras: FfiConverterSequenceTypeNativeLocationExtra.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeLocationRecord, into buf: inout [UInt8]) {
+        FfiConverterDouble.write(value.lat, into: &buf)
+        FfiConverterDouble.write(value.lon, into: &buf)
+        FfiConverterInt64.write(value.timestampMs, into: &buf)
+        FfiConverterOptionDouble.write(value.accuracyM, into: &buf)
+        FfiConverterOptionDouble.write(value.altitudeM, into: &buf)
+        FfiConverterOptionDouble.write(value.verticalAccuracyM, into: &buf)
+        FfiConverterOptionDouble.write(value.speedMps, into: &buf)
+        FfiConverterOptionDouble.write(value.speedAccuracyMps, into: &buf)
+        FfiConverterOptionDouble.write(value.headingDeg, into: &buf)
+        FfiConverterOptionDouble.write(value.headingAccuracyDeg, into: &buf)
+        FfiConverterOptionInt32.write(value.floor, into: &buf)
+        FfiConverterOptionString.write(value.provider, into: &buf)
+        FfiConverterOptionBool.write(value.isMock, into: &buf)
+        FfiConverterOptionDouble.write(value.mslAltitudeM, into: &buf)
+        FfiConverterOptionDouble.write(value.mslAltitudeAccuracyM, into: &buf)
+        FfiConverterOptionInt64.write(value.elapsedRealtimeNs, into: &buf)
+        FfiConverterOptionDouble.write(value.elapsedRealtimeUncertaintyNs, into: &buf)
+        FfiConverterOptionInt32.write(value.satellites, into: &buf)
+        FfiConverterOptionString.write(value.networkLocationType, into: &buf)
+        FfiConverterOptionDouble.write(value.ellipsoidalAltitudeM, into: &buf)
+        FfiConverterOptionBool.write(value.isProducedByAccessory, into: &buf)
+        FfiConverterOptionString.write(value.description, into: &buf)
+        FfiConverterSequenceTypeNativeLocationExtra.write(value.extras, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeLocationRecord_lift(_ buf: RustBuffer) throws -> NativeLocationRecord {
+    return try FfiConverterTypeNativeLocationRecord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeLocationRecord_lower(_ value: NativeLocationRecord) -> RustBuffer {
+    return FfiConverterTypeNativeLocationRecord.lower(value)
 }
 
 
@@ -10764,6 +11281,7 @@ public enum OsDataDomain {
     
     case contacts
     case calendar
+    case location
 }
 
 
@@ -10781,6 +11299,8 @@ public struct FfiConverterTypeOsDataDomain: FfiConverterRustBuffer {
         
         case 2: return .calendar
         
+        case 3: return .location
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -10795,6 +11315,10 @@ public struct FfiConverterTypeOsDataDomain: FfiConverterRustBuffer {
         
         case .calendar:
             writeInt(&buf, Int32(2))
+        
+        
+        case .location:
+            writeInt(&buf, Int32(3))
         
         }
     }
@@ -11721,6 +12245,30 @@ fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionInt32: FfiConverterRustBuffer {
+    typealias SwiftType = Int32?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterInt32.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterInt32.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionUInt64: FfiConverterRustBuffer {
     typealias SwiftType = UInt64?
 
@@ -11785,6 +12333,30 @@ fileprivate struct FfiConverterOptionDouble: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterDouble.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionBool: FfiConverterRustBuffer {
+    typealias SwiftType = Bool?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterBool.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterBool.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -12196,6 +12768,31 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeActiveLocationShareInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [ActiveLocationShareInfo]
+
+    public static func write(_ value: [ActiveLocationShareInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeActiveLocationShareInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ActiveLocationShareInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ActiveLocationShareInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeActiveLocationShareInfo.read(from: &buf))
         }
         return seq
     }
@@ -12621,6 +13218,31 @@ fileprivate struct FfiConverterSequenceTypeNativeEmailField: FfiConverterRustBuf
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeNativeEmailField.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNativeLocationExtra: FfiConverterRustBuffer {
+    typealias SwiftType = [NativeLocationExtra]
+
+    public static func write(_ value: [NativeLocationExtra], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativeLocationExtra.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativeLocationExtra] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativeLocationExtra]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativeLocationExtra.read(from: &buf))
         }
         return seq
     }
@@ -13481,16 +14103,22 @@ private var initializationResult: InitializationResult = {
     if (uniffi_subverse_core_checksum_method_platformhost_ensure_os_domain_started() != 29951) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_subverse_core_checksum_method_platformhost_present_native_add_contact() != 31462) {
+    if (uniffi_subverse_core_checksum_method_platformhost_stop_os_domain() != 19553) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_subverse_core_checksum_method_platformhost_present_native_add_calendar_event() != 39146) {
+    if (uniffi_subverse_core_checksum_method_platformhost_present_native_add_contact() != 24000) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_subverse_core_checksum_method_platformhost_on_event() != 36839) {
+    if (uniffi_subverse_core_checksum_method_platformhost_present_native_add_calendar_event() != 1880) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_subverse_core_checksum_method_platformhost_on_event() != 37026) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_accept_introduction() != 22008) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_subverse_core_checksum_method_subversenode_active_location_shares() != 23820) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_active_persona() != 28281) {
@@ -13655,7 +14283,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_subverse_core_checksum_method_subversenode_onboarding_status() != 60029) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_subverse_core_checksum_method_subversenode_os_data_status() != 17203) {
+    if (uniffi_subverse_core_checksum_method_subversenode_os_data_status() != 41043) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_parse_vcard_for_profile() != 19082) {
@@ -13769,6 +14397,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_subverse_core_checksum_method_subversenode_set_weave_scope_mode() != 37579) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_subverse_core_checksum_method_subversenode_share_location() != 7944) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_subverse_core_checksum_method_subversenode_shipping_address() != 18561) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -13796,6 +14427,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_subverse_core_checksum_method_subversenode_starter_weaves() != 13344) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_subverse_core_checksum_method_subversenode_stop_location_share() != 44305) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_subverse_core_checksum_method_subversenode_submit_scanned_pair_qr() != 15864) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -13818,6 +14452,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_sync_native_contacts() != 44607) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_subverse_core_checksum_method_subversenode_sync_native_location() != 46329) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_subverse_core_checksum_method_subversenode_sync_once_for_background() != 23898) {

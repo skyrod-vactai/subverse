@@ -6,6 +6,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.ContentObserver
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.CalendarContract
@@ -25,6 +30,8 @@ import org.skyrod.subverse.ffi.NativeCalendarEventRecord
 import org.skyrod.subverse.ffi.NativeCalendarRecord
 import org.skyrod.subverse.ffi.NativeContactRecord
 import org.skyrod.subverse.ffi.NativeEmailField
+import org.skyrod.subverse.ffi.NativeLocationExtra
+import org.skyrod.subverse.ffi.NativeLocationRecord
 import org.skyrod.subverse.ffi.NativePhoneField
 import org.skyrod.subverse.ffi.NativePostalAddress
 import org.skyrod.subverse.ffi.OsDataDomain
@@ -44,6 +51,7 @@ class AndroidPimBridge(
     private val permLock = Any()
     private var pendingContactsDeferred: CompletableDeferred<Boolean>? = null
     private var pendingCalendarDeferred: CompletableDeferred<Boolean>? = null
+    private var pendingLocationDeferred: CompletableDeferred<Boolean>? = null
 
     @Volatile
     private var contactsObserverRegistered = false
@@ -51,8 +59,26 @@ class AndroidPimBridge(
     @Volatile
     private var calendarObserverRegistered = false
 
+    @Volatile
+    private var locationUpdatesRegistered = false
+
     private var contactsDebounceJob: Job? = null
     private var calendarDebounceJob: Job? = null
+
+    private val locationListener = object : LocationListener {
+        override fun onLocationChanged(location: Location) {
+            val rec = mapAndroidLocation(location)
+            SubverseRuntime.ioScope.launch {
+                val node = nodeProvider() ?: return@launch
+                runCatching { node.syncNativeLocation(rec) }
+            }
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+        override fun onProviderEnabled(provider: String) {}
+        override fun onProviderDisabled(provider: String) {}
+    }
 
     private val contactsObserver = object : ContentObserver(mainHandler) {
         override fun onChange(selfChange: Boolean) {
@@ -85,6 +111,8 @@ class AndroidPimBridge(
             pendingContactsDeferred = null
             pendingCalendarDeferred?.complete(false)
             pendingCalendarDeferred = null
+            pendingLocationDeferred?.complete(false)
+            pendingLocationDeferred = null
         }
     }
 
@@ -105,19 +133,46 @@ class AndroidPimBridge(
                 pendingCalendarDeferred = null
             }
         }
+        if (results.containsKey(Manifest.permission.ACCESS_FINE_LOCATION) ||
+            results.containsKey(Manifest.permission.ACCESS_COARSE_LOCATION)
+        ) {
+            val granted = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+                results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+            prefs.edit().putBoolean("requested_location", true).apply()
+            synchronized(permLock) {
+                pendingLocationDeferred?.complete(granted)
+                pendingLocationDeferred = null
+            }
+        }
+    }
+
+    private fun hasAnyLocationPermission(): Boolean {
+        val fine = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val coarse = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        return fine || coarse
     }
 
     fun osPermissionStatus(domain: OsDataDomain): OsPermissionStatus {
-        val perm = when (domain) {
-            OsDataDomain.CONTACTS -> Manifest.permission.READ_CONTACTS
-            OsDataDomain.CALENDAR -> Manifest.permission.READ_CALENDAR
+        val granted = when (domain) {
+            OsDataDomain.CONTACTS ->
+                ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_CONTACTS) ==
+                    PackageManager.PERMISSION_GRANTED
+            OsDataDomain.CALENDAR ->
+                ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_CALENDAR) ==
+                    PackageManager.PERMISSION_GRANTED
+            OsDataDomain.LOCATION -> hasAnyLocationPermission()
         }
-        val granted = ContextCompat.checkSelfPermission(appContext, perm) ==
-            PackageManager.PERMISSION_GRANTED
         if (granted) return OsPermissionStatus.GRANTED
         val requestedKey = when (domain) {
             OsDataDomain.CONTACTS -> "requested_contacts"
             OsDataDomain.CALENDAR -> "requested_calendar"
+            OsDataDomain.LOCATION -> "requested_location"
         }
         return if (prefs.getBoolean(requestedKey, false)) {
             OsPermissionStatus.DENIED
@@ -148,8 +203,17 @@ class AndroidPimBridge(
                 // does not re-enter PlatformHost callbacks on a native thread JNA will detach.
                 SubverseRuntime.ioScope.launch { syncCalendarNow() }
             }
+            OsDataDomain.LOCATION -> {
+                startLocationUpdatesIfNeeded()
+            }
         }
         return true
+    }
+
+    fun stopOsDomain(domain: OsDataDomain) {
+        if (domain == OsDataDomain.LOCATION) {
+            stopLocationUpdates()
+        }
     }
 
     fun refreshActiveDomains() {
@@ -165,9 +229,13 @@ class AndroidPimBridge(
 
     private fun requestPermissionBlocking(domain: OsDataDomain): Boolean {
         val requester = permissionRequester ?: return false
-        val perm = when (domain) {
-            OsDataDomain.CONTACTS -> Manifest.permission.READ_CONTACTS
-            OsDataDomain.CALENDAR -> Manifest.permission.READ_CALENDAR
+        val perms = when (domain) {
+            OsDataDomain.CONTACTS -> arrayOf(Manifest.permission.READ_CONTACTS)
+            OsDataDomain.CALENDAR -> arrayOf(Manifest.permission.READ_CALENDAR)
+            OsDataDomain.LOCATION -> arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            )
         }
         val deferred = CompletableDeferred<Boolean>()
         synchronized(permLock) {
@@ -180,14 +248,221 @@ class AndroidPimBridge(
                     pendingCalendarDeferred?.complete(false)
                     pendingCalendarDeferred = deferred
                 }
+                OsDataDomain.LOCATION -> {
+                    pendingLocationDeferred?.complete(false)
+                    pendingLocationDeferred = deferred
+                }
             }
         }
         return runBlocking {
             withContext(Dispatchers.Main) {
-                requester(arrayOf(perm))
+                requester(perms)
             }
             withTimeoutOrNull(45_000L) { deferred.await() } ?: false
         }
+    }
+
+    @Suppress("MissingPermission")
+    private fun startLocationUpdatesIfNeeded() {
+        if (!hasAnyLocationPermission()) return
+        val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+
+        // 1. Seed with freshest recent last-known fix (< 5 min old) if available.
+        val nowMs = System.currentTimeMillis()
+        val candidateProviders = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(LocationManager.FUSED_PROVIDER)
+            }
+            add(LocationManager.GPS_PROVIDER)
+            add(LocationManager.NETWORK_PROVIDER)
+            add(LocationManager.PASSIVE_PROVIDER)
+        }
+        val bestLast = candidateProviders
+            .mapNotNull { p -> runCatching { lm.getLastKnownLocation(p) }.getOrNull() }
+            .filter { nowMs - it.time in -60_000L..300_000L }
+            .maxByOrNull { it.time }
+
+        if (bestLast != null) {
+            val rec = mapAndroidLocation(bestLast)
+            SubverseRuntime.ioScope.launch {
+                nodeProvider()?.let { n -> runCatching { n.syncNativeLocation(rec) } }
+            }
+        }
+
+        // 2. Request continuous updates on the main looper until `stopOsDomain(LOCATION)` is called.
+        mainHandler.post {
+            if (!hasAnyLocationPermission()) return@post
+            if (!locationUpdatesRegistered) {
+                var anyRegistered = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    runCatching { lm.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false)
+                ) {
+                    runCatching {
+                        lm.requestLocationUpdates(
+                            LocationManager.FUSED_PROVIDER,
+                            1_000L,
+                            0f,
+                            locationListener,
+                            Looper.getMainLooper()
+                        )
+                        anyRegistered = true
+                    }
+                }
+                for (prov in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
+                    if (runCatching { lm.isProviderEnabled(prov) }.getOrDefault(false)) {
+                        runCatching {
+                            lm.requestLocationUpdates(
+                                prov,
+                                1_000L,
+                                0f,
+                                locationListener,
+                                Looper.getMainLooper()
+                            )
+                            anyRegistered = true
+                        }
+                    }
+                }
+                locationUpdatesRegistered = anyRegistered
+            }
+            // If we had no fresh last-known fix (< 60s), also trigger an immediate one-shot request on API 30+.
+            if ((bestLast == null || nowMs - bestLast.time > 60_000L) &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+            ) {
+                val oneShotProv = when {
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        runCatching { lm.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false) ->
+                        LocationManager.FUSED_PROVIDER
+                    runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false) ->
+                        LocationManager.NETWORK_PROVIDER
+                    else -> LocationManager.GPS_PROVIDER
+                }
+                runCatching {
+                    lm.getCurrentLocation(
+                        oneShotProv,
+                        null,
+                        ContextCompat.getMainExecutor(appContext)
+                    ) { loc ->
+                        if (loc != null) {
+                            val rec = mapAndroidLocation(loc)
+                            SubverseRuntime.ioScope.launch {
+                                nodeProvider()?.let { n -> runCatching { n.syncNativeLocation(rec) } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopLocationUpdates() {
+        val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+        mainHandler.post {
+            runCatching { lm.removeUpdates(locationListener) }
+            locationUpdatesRegistered = false
+        }
+    }
+
+    private fun mapAndroidLocation(loc: Location): NativeLocationRecord {
+        val bundle = loc.extras
+        val satellites = bundle?.takeIf { it.containsKey("satellites") }
+            ?.getInt("satellites", -1)
+            ?.takeIf { it >= 0 }
+        val netType = bundle?.getString("networkLocationType")?.trim()?.takeIf { it.isNotEmpty() }
+        val floor = (bundle?.get("floor") as? Number)?.toInt()
+            ?: (bundle?.get("levelNumber") as? Number)?.toInt()
+
+        val extras = ArrayList<NativeLocationExtra>()
+        if (bundle != null) {
+            for (k in bundle.keySet()) {
+                if (k.isNullOrBlank() || k == "satellites" || k == "networkLocationType" || k == "floor" || k == "levelNumber") {
+                    continue
+                }
+                val cleanKey = "android_${k.trim().replace(' ', '_')}"
+                @Suppress("DEPRECATION")
+                val v = bundle.get(k) ?: continue
+                when (v) {
+                    is Boolean -> extras.add(
+                        NativeLocationExtra(cleanKey, null, null, null, v)
+                    )
+                    is Int -> extras.add(
+                        NativeLocationExtra(cleanKey, null, null, v.toLong(), null)
+                    )
+                    is Long -> extras.add(
+                        NativeLocationExtra(cleanKey, null, null, v, null)
+                    )
+                    is Float -> if (v.isFinite()) extras.add(
+                        NativeLocationExtra(cleanKey, null, v.toDouble(), null, null)
+                    )
+                    is Double -> if (v.isFinite()) extras.add(
+                        NativeLocationExtra(cleanKey, null, v, null, null)
+                    )
+                    is String -> if (v.isNotBlank()) extras.add(
+                        NativeLocationExtra(cleanKey, v.trim(), null, null, null)
+                    )
+                }
+            }
+        }
+
+        val isMock = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            loc.isMock
+        } else {
+            @Suppress("DEPRECATION")
+            loc.isFromMockProvider
+        }
+
+        val mslAlt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && loc.hasMslAltitude()) {
+            loc.mslAltitudeMeters
+        } else {
+            null
+        }
+        val mslAltAcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && loc.hasMslAltitudeAccuracy()) {
+            loc.mslAltitudeAccuracyMeters.toDouble()
+        } else {
+            null
+        }
+        val ertUnc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && loc.hasElapsedRealtimeUncertaintyNanos()) {
+            loc.elapsedRealtimeUncertaintyNanos
+        } else {
+            null
+        }
+
+        return NativeLocationRecord(
+            lat = loc.latitude,
+            lon = loc.longitude,
+            timestampMs = loc.time,
+            accuracyM = if (loc.hasAccuracy()) loc.accuracy.toDouble() else null,
+            altitudeM = if (loc.hasAltitude()) loc.altitude else null,
+            verticalAccuracyM = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasVerticalAccuracy()) {
+                loc.verticalAccuracyMeters.toDouble()
+            } else {
+                null
+            },
+            speedMps = if (loc.hasSpeed()) loc.speed.toDouble() else null,
+            speedAccuracyMps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasSpeedAccuracy()) {
+                loc.speedAccuracyMetersPerSecond.toDouble()
+            } else {
+                null
+            },
+            headingDeg = if (loc.hasBearing()) loc.bearing.toDouble() else null,
+            headingAccuracyDeg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasBearingAccuracy()) {
+                loc.bearingAccuracyDegrees.toDouble()
+            } else {
+                null
+            },
+            floor = floor,
+            provider = loc.provider?.trim()?.takeIf { it.isNotEmpty() },
+            isMock = isMock,
+            mslAltitudeM = mslAlt,
+            mslAltitudeAccuracyM = mslAltAcc,
+            elapsedRealtimeNs = loc.elapsedRealtimeNanos,
+            elapsedRealtimeUncertaintyNs = ertUnc,
+            satellites = satellites,
+            networkLocationType = netType,
+            ellipsoidalAltitudeM = null,
+            isProducedByAccessory = null,
+            description = null,
+            extras = extras
+        )
     }
 
     private fun registerContactsObserverIfNeeded() {

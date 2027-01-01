@@ -1054,6 +1054,46 @@ node [os add-native] 🔍 <person-or-event> ask 📤 •🗑️
   - **iOS**: Presents `CNContactViewController` or `EKEventEditViewController` modally inside Subverse.
   - **Desktop**: Writes `<data_dir>/pim_exports/<slug>.vcf` or `.ics` and opens it with the OS default handler (suppressed when `SUBVERSE_NO_SPAWN=1`).
 
+### 4. System Location Pipe (`node [os location]`) & Live Location Sharing (`share-location`)
+
+System location services stay completely inert until code reads from `node [os location]` or you start a location share.
+
+- **Per-Client Coalescing Watch Pipes (`node [os location]`)**:
+  - `node [os location] 🔍 opts ask` prompts for OS location permission on first demand (`ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION` on Android; `CLLocationManager` When-In-Use on iOS/macOS; in-app permission dialog + XDG Desktop Portal `org.freedesktop.portal.Location` / system `org.freedesktop.GeoClue2` on Linux Desktop) and returns a dedicated watch pipe for that caller.
+  - **No polling, no queue pile-up**: the 1st `📤` (`take`) emits as soon as a fix is ready, and subsequent `📤`s block until your location changes. Rapid GPS bursts overwrite a capacity-1 coalescing slot in place so slow consumers always receive the single latest position without burning through stale fixes.
+  - **Automatic GPS spin-down**: when all handed-out location watch pipes are dropped or reach expiration (`0` active subscribers after a `2s` grace window), Subverse stops OS location updates automatically.
+  - **Optional `opts` association** (pass `🔳` for defaults, integer `ms`, or `"15m"` / `"1h"` string):
+    - `[duration_ms N]` / `[duration_secs S]` / `[duration_mins M]` / `[until_ms T]`: automatically closes the watch pipe at expiration, emitting `[]` (`🔳`) end-of-stream to the taker.
+    - `[min_interval_ms N]` & `[min_distance_m D]`: throttle noisy sub-meter GPS jitter before waking the subscriber.
+    - `[buffer N]` (default `1` = overwrite-latest; `2..256` = bounded drop-oldest ring buffer).
+- **Normalized + Platform-Specific `[type Location]` Keys**:
+  - **Normalized cross-platform keys**: `type` (`Location`), `lat`, `lon`, `timestamp_ms`, and (when reported) `accuracy_m`, `altitude_m`, `vertical_accuracy_m`, `speed_mps`, `speed_accuracy_mps`, `heading_deg`, `heading_accuracy_deg`, `floor`, `provider`, `is_mock?`.
+  - **Platform-specific keys preserved losslessly**:
+    - Android: `msl_altitude_m`, `msl_altitude_accuracy_m`, `elapsed_realtime_ns`, `elapsed_realtime_uncertainty_ns`, `satellites`, `network_location_type`, plus any extra GNSS/provider bundle entries (`android_<key>`).
+    - Apple (`CoreLocation`): `ellipsoidal_altitude_m`, `is_produced_by_accessory?`.
+    - Linux Desktop (`xdg_portal` / `geoclue2`): `description` and `linux_<key>` properties.
+- **Sharing One-Shot & Timed Live Location Streams with Friends**:
+  - **GUI (`📍 Location`)**: Available alongside `📝 New Doc`, `🎙️ Voice Note`, `🖼️ Image`, and `📎 File` in Desktop, Android, and Apple—offering **Current Location (Snapshot)**, **Live · 15 min / 1 hour / 8 hours** (plus custom minutes on Desktop), and **⏹ Stop** for active shares.
+  - **`kcats` REPL shortcuts**:
+    ```kcats
+    ;; Read one current system Location fix onto ToS (prompts permission once, then releases GPS)
+    location
+
+    ;; Open a dedicated 30-second location watch pipe (emits [] at expiration)
+    node [os location] 🔍 [[duration_secs 30] [min_distance_m 5]] ask
+
+    ;; Inside a friend's or group weave REPL, generate a 15-minute Live Location stream and send it:
+    "15m" share-location send
+
+    ;; One-shot Location snapshot stream
+    0 share-location
+
+    ;; Inspect active live shares and stop a share (or all shares with 🔳) early
+    location-shares
+    🔳 stop-location
+    ```
+  - When shared into any DM or group weave, friends automatically follow the encrypted substream and render a live interactive **`Map`** card (`🟢 <Name> · Live Location · until HH:MM`) with your moving pin, rotated heading, breadcrumb polyline track, and Place Card telemetry—automatically closing the stream with `[]` and transitioning to `⏹ ... Ended` when the timer expires or you stop sharing.
+
 ---
 
 ## Automatic Mutual Identity Merging (`same_actor_as`) & Clickable Provenance (`🔗 via <label>`)

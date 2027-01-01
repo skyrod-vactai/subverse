@@ -971,6 +971,7 @@ pub struct PersonaActionResult {
 pub enum OsDataDomain {
     Contacts,
     Calendar,
+    Location,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
@@ -987,6 +988,51 @@ pub struct OsDomainSyncSummary {
     pub permission: OsPermissionStatus,
     pub entity_count: u32,
     pub last_synced_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct NativeLocationExtra {
+    pub key: String,
+    pub string_val: Option<String>,
+    pub float_val: Option<f64>,
+    pub int_val: Option<i64>,
+    pub bool_val: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct NativeLocationRecord {
+    pub lat: f64,
+    pub lon: f64,
+    pub timestamp_ms: i64,
+    pub accuracy_m: Option<f64>,
+    pub altitude_m: Option<f64>,
+    pub vertical_accuracy_m: Option<f64>,
+    pub speed_mps: Option<f64>,
+    pub speed_accuracy_mps: Option<f64>,
+    pub heading_deg: Option<f64>,
+    pub heading_accuracy_deg: Option<f64>,
+    pub floor: Option<i32>,
+    pub provider: Option<String>,
+    pub is_mock: Option<bool>,
+    pub msl_altitude_m: Option<f64>,
+    pub msl_altitude_accuracy_m: Option<f64>,
+    pub elapsed_realtime_ns: Option<i64>,
+    pub elapsed_realtime_uncertainty_ns: Option<f64>,
+    pub satellites: Option<i32>,
+    pub network_location_type: Option<String>,
+    pub ellipsoidal_altitude_m: Option<f64>,
+    pub is_produced_by_accessory: Option<bool>,
+    pub description: Option<String>,
+    pub extras: Vec<NativeLocationExtra>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ActiveLocationShareInfo {
+    pub stream_id: String,
+    pub title: String,
+    pub started_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub point_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

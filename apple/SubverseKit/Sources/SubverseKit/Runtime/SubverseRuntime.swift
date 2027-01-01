@@ -79,6 +79,8 @@ public final class SubverseRuntime {
     public private(set) var activeWeaveScope: WeaveScopeView?
     public private(set) var activeWeavePersonaStatus: WeavePersonaStatus?
     public private(set) var activeContactProvenance: ContactProvenance?
+    public private(set) var activeLocationShares: [ActiveLocationShareInfo] = []
+    public private(set) var isSharingLocationBusy: Bool = false
     public private(set) var lastEvalOutput: String?
     public private(set) var weaveSubmitSeq: UInt64 = 0
     public private(set) var mapTileRevision: UInt64 = 0
@@ -605,6 +607,52 @@ public final class SubverseRuntime {
 
     public func cycleAudioSpeed() {
         voicePlayer.cycleSpeed()
+    }
+
+    public func shareLocation(durationMs: UInt64, sendToWeaveId: String?) {
+        guard let node, !isSharingLocationBusy else { return }
+        isSharingLocationBusy = true
+        bannerError = nil
+        let wid = selectedWeaveId ?? "workspace"
+        if let targetWid = sendToWeaveId, targetWid != "workspace" {
+            markWeaveUserSubmit(weaveId: targetWid)
+        }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let outcome = node.shareLocation(durationMs: durationMs, sendToWeaveId: sendToWeaveId)
+            let shares = node.activeLocationShares()
+            await self?.syncStackAndSuggestions(node: node, weaveId: wid, focusSlot: sendToWeaveId == nil ? 0 : nil)
+            await MainActor.run {
+                guard let self else { return }
+                self.isSharingLocationBusy = false
+                self.activeLocationShares = shares
+                self.refreshWeaves()
+                if outcome.ok {
+                    if sendToWeaveId != nil {
+                        self.showToast(durationMs == 0 ? "Shared current location" : "Started live location share")
+                    } else {
+                        self.showToast(durationMs == 0 ? "Pushed Location onto Stack (#0)" : "Pushed Live Location stream onto Stack (#0)")
+                    }
+                } else {
+                    self.bannerError = outcome.errorMessage ?? "Location permission denied or unavailable"
+                }
+            }
+        }
+    }
+
+    public func stopLocationShare(streamId: String? = nil) {
+        guard let node else { return }
+        let wid = selectedWeaveId ?? "workspace"
+        Task.detached(priority: .userInitiated) { [weak self] in
+            _ = node.stopLocationShare(streamId: streamId)
+            let shares = node.activeLocationShares()
+            await self?.syncStackAndSuggestions(node: node, weaveId: wid)
+            await MainActor.run {
+                guard let self else { return }
+                self.activeLocationShares = shares
+                self.refreshWeaves()
+                self.showToast("Stopped live location sharing")
+            }
+        }
     }
 
     public func ingestExternalData(
@@ -1521,6 +1569,7 @@ public final class SubverseRuntime {
         let pills = node.stackStrip()
         let sugg = node.suggestWordsForDraft(weaveId: weaveId, draftBeforeCursor: "")
         let history = node.commandHistory()
+        let shares = node.activeLocationShares()
         let currentInspected = await MainActor.run { focusSlot ?? self.selectedStackSlot }
         let validInspected: UInt32? = currentInspected.flatMap { Int($0) < pills.count ? $0 : (pills.isEmpty ? nil : 0) }
         let slotTree = validInspected.flatMap { node.inspectSlot(index: $0) }
@@ -1533,6 +1582,7 @@ public final class SubverseRuntime {
             self.wordModules = sugg.modules
             self.draftProjectedTypes = sugg.draftProjectedTypes
             self.commandHistory = history
+            self.activeLocationShares = shares
         }
     }
 

@@ -192,9 +192,10 @@
                                         [stream_heads] unassign]
                                        [🗑️ [[type Skip]] association]
                                        ↔️]]]]
-  [map-card [[spec [[[[Location FlightStatus FlightState FlightCatalogEntry Map MapView MapCard Person CalendarEvent Document list] target]] [Map]]]
-             [doc "Pure constructor wrapping a Location, FlightStatus, marker association, or list of items into an interactive [type Map] component."]
-             [definition [[👥 [type] 🔍] [🗑️ 🔳] 🩹 ▶️
+  [map-card [[spec [[[[Location FlightStatus FlightState FlightCatalogEntry Map MapView MapCard Person CalendarEvent Document Stream StreamMeta SubverseStream pipe list] target]] [Map]]]
+             [doc "Pure constructor wrapping a Location, live Location Stream, FlightStatus, marker association, or list of items into an interactive [type Map] component."]
+             [definition [[pipe?] 🛡️ [🗑️ stream-cap] when ▶️
+                          [👥 [type] 🔍] [🗑️ 🔳] 🩹 ▶️
                           [[Map "Map" MapView "MapView" MapCard "MapCard"] 🔀 contains?
                            [🗑️]
                            [👥 [[title name flight_iata label] [or or or "Map" or] 🤹 •🗑️] [🗑️ 🗑️ "Map"] 🩹 ▶️

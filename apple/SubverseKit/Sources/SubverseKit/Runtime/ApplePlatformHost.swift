@@ -408,6 +408,10 @@ public final class ApplePlatformHost: PlatformHost, @unchecked Sendable {
         return ApplePimBridge.shared.ensureOsDomainStarted(domain: domain, node: node)
     }
 
+    public func stopOsDomain(domain: OsDataDomain) {
+        ApplePimBridge.shared.stopOsDomain(domain: domain)
+    }
+
     public func presentNativeAddContact(contact: NativeContactRecord) -> Bool {
         ApplePimBridge.shared.presentNativeAddContact(contact)
     }

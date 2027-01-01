@@ -1623,6 +1623,13 @@ impl<'a> ArenaBuilder<'a> {
                 self.alloc(UiKind::Program { code }, raw_opt)
             }
             Item::StreamIn(s) => {
+                if !self.shallow_drilldown || depth == 0 {
+                    if let Some(map_node) =
+                        self.try_build_location_stream_map_node(raw_opt, &s.stream_id, depth)
+                    {
+                        return map_node;
+                    }
+                }
                 let has_local = kcats_db::open_shared_store(self.db_path)
                     .ok()
                     .and_then(|shared| {
@@ -2908,8 +2915,17 @@ impl<'a> ArenaBuilder<'a> {
                 // Fetch metadata (item #1) and bounded items dynamically from local `GraphStore`!
                 let sid = entries
                     .get("id")
+                    .or_else(|| entries.get("stream_id"))
+                    .or_else(|| entries.get("stream-id"))
                     .and_then(resolve_stream_id_field)
                     .unwrap_or_default();
+                if (!self.shallow_drilldown || depth == 0) && !sid.is_empty() {
+                    if let Some(map_node) =
+                        self.try_build_location_stream_map_node(Some(raw_item), &sid, depth)
+                    {
+                        return map_node;
+                    }
+                }
                 let (title, total_bytes, substreams, truncated_count) =
                     inspect_stream_contents(self.db_path, &sid, None, None);
                 return self.alloc(
@@ -3925,6 +3941,15 @@ impl<'a> ArenaBuilder<'a> {
                             extract_assoc_entries(v)
                                 .and_then(|e| e.get("id").and_then(resolve_stream_id_field))
                         })
+                    })
+                    .or_else(|| {
+                        (m_type_low == "stream").then(|| {
+                            me.get("id")
+                                .or_else(|| me.get("stream_id"))
+                                .or_else(|| me.get("stream-id"))
+                                .and_then(resolve_stream_id_field)
+                        })
+                        .flatten()
                     });
                 let flight_id_opt = me
                     .get("flight_id")
@@ -4184,6 +4209,249 @@ impl<'a> ArenaBuilder<'a> {
             },
             Some(raw_item),
         )
+    }
+
+    fn try_build_location_stream_map_node(
+        &mut self,
+        raw_opt: Option<&Item>,
+        stream_id: &str,
+        _depth: usize,
+    ) -> Option<u32> {
+        if stream_id.is_empty() {
+            return None;
+        }
+        let snap = inspect_location_stream_snapshot(self.db_path, stream_id)?;
+        let last_fix = snap.points.last()?;
+
+        let now_ms = crate::now_epoch_ms();
+        let is_snapshot = snap.kind == "location_snapshot" || snap.status == "snapshot";
+        let is_ended = !is_snapshot
+            && (snap.status == "ended"
+                || snap.ended_at_ms.is_some()
+                || snap.expires_at_ms.is_some_and(|exp| exp <= now_ms));
+        let is_live = !is_snapshot && !is_ended;
+
+        let author_display = snap
+            .author_id
+            .as_ref()
+            .and_then(|aid| self.author_names.get(aid))
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| snap.author_name.clone().filter(|s| !s.trim().is_empty()));
+
+        let base_title = if !snap.title.trim().is_empty() {
+            snap.title.trim().to_string()
+        } else if let Some(ref auth) = author_display {
+            if is_snapshot {
+                format!("{auth} · Location")
+            } else {
+                format!("{auth} · Live Location")
+            }
+        } else if is_snapshot {
+            "Shared Location".to_string()
+        } else {
+            "Live Location".to_string()
+        };
+
+        let map_title = if is_snapshot {
+            format!("📍 {base_title}")
+        } else if is_live {
+            if let Some(exp) = snap.expires_at_ms {
+                format!("🟢 {base_title} · until {}", format_epoch_ms(exp))
+            } else {
+                format!("🟢 {base_title}")
+            }
+        } else {
+            format!("⏹ {base_title} · Ended")
+        };
+
+        let mut all_coords: Vec<(f64, f64)> = Vec::with_capacity(snap.points.len());
+        let mut track_pts: Vec<UiMapPoint> = Vec::with_capacity(snap.points.len());
+        for pt in &snap.points {
+            all_coords.push((pt.lat, pt.lon));
+            track_pts.push(UiMapPoint {
+                lat: pt.lat,
+                lon: pt.lon,
+            });
+        }
+
+        let mut tracks = Vec::new();
+        if track_pts.len() >= 2 {
+            tracks.push(UiMapTrack {
+                track_id: format!("loc_track:{stream_id}"),
+                color_hex: Some(
+                    if is_live {
+                        "#22C55E"
+                    } else {
+                        "#38BDF8"
+                    }
+                    .to_string(),
+                ),
+                points: track_pts,
+            });
+        }
+
+        let mut markers: Vec<UiMapMarker> = Vec::new();
+        if let Some(first_pt) = snap.points.first() {
+            if snap.points.len() >= 2 {
+                let moved_m = crate::os_pim::haversine_meters(
+                    first_pt.lat,
+                    first_pt.lon,
+                    last_fix.lat,
+                    last_fix.lon,
+                );
+                if moved_m >= 25.0 {
+                    let start_sub = format!(
+                        "Start · {} · {:.4}, {:.4}",
+                        format_epoch_ms(first_pt.timestamp_ms),
+                        first_pt.lat,
+                        first_pt.lon
+                    );
+                    let start_md = format!(
+                        "# 🏁 Start Position\n\n- **Time:** {}\n- **Coordinates:** `{:.5}, {:.5}`",
+                        crate::timezone::format_epoch_ms_full(first_pt.timestamp_ms),
+                        first_pt.lat,
+                        first_pt.lon
+                    );
+                    let start_mid = format!("loc_start:{stream_id}");
+                    let start_doc = Some(self.build_synthesized_place_doc(
+                        &start_mid,
+                        "Start Position",
+                        &start_sub,
+                        &start_md,
+                    ));
+                    markers.push(UiMapMarker {
+                        marker_id: start_mid,
+                        lat: first_pt.lat,
+                        lon: first_pt.lon,
+                        icon: "🏁".to_string(),
+                        color_hex: Some("#64748B".to_string()),
+                        heading_deg: None,
+                        title: "Start".to_string(),
+                        subtitle: start_sub,
+                        summary_markdown: start_md,
+                        doc_node: start_doc,
+                        citation_target: None,
+                        item_handle: None,
+                    });
+                }
+            }
+        }
+
+        let pin_title = author_display.unwrap_or_else(|| base_title.clone());
+        let mut sub_parts: Vec<String> = Vec::new();
+        if is_snapshot {
+            sub_parts.push(format!("Snapshot · {}", format_epoch_ms(last_fix.timestamp_ms)));
+        } else if is_live {
+            sub_parts.push(format!("Live · {}", format_epoch_ms(last_fix.timestamp_ms)));
+        } else {
+            let end_t = snap.ended_at_ms.unwrap_or(last_fix.timestamp_ms);
+            sub_parts.push(format!("Ended · {}", format_epoch_ms(end_t)));
+        }
+        if let Some(acc) = last_fix.accuracy_m {
+            sub_parts.push(format!("±{acc:.0} m"));
+        }
+        if let Some(spd) = last_fix.speed_mps.filter(|&s| s >= 0.3) {
+            sub_parts.push(format!("{:.1} km/h", spd * 3.6));
+        }
+        let pin_subtitle = sub_parts.join(" · ");
+
+        let mut md_lines: Vec<String> = Vec::new();
+        md_lines.push(format!(
+            "- **Status:** {}",
+            if is_snapshot {
+                "Snapshot"
+            } else if is_live {
+                "Live"
+            } else {
+                "Ended"
+            }
+        ));
+        md_lines.push(format!(
+            "- **Updated:** {}",
+            crate::timezone::format_epoch_ms_full(last_fix.timestamp_ms)
+        ));
+        if !is_snapshot {
+            if is_live {
+                if let Some(exp) = snap.expires_at_ms {
+                    md_lines.push(format!(
+                        "- **Ends at:** {}",
+                        crate::timezone::format_epoch_ms_full(exp)
+                    ));
+                }
+            } else if let Some(ended) = snap.ended_at_ms.or(snap.expires_at_ms) {
+                md_lines.push(format!(
+                    "- **Ended at:** {}",
+                    crate::timezone::format_epoch_ms_full(ended)
+                ));
+            }
+            md_lines.push(format!("- **Trackpoints:** {}", snap.points.len()));
+        }
+        let extra_md = synthesize_marker_summary_markdown(&last_fix.entries, last_fix.lat, last_fix.lon, None);
+        if !extra_md.is_empty() {
+            md_lines.push(extra_md);
+        }
+        let summary_md = md_lines.join("\n");
+        let cur_mid = format!("loc_head:{stream_id}");
+        let doc_node = Some(self.build_synthesized_place_doc(
+            &cur_mid,
+            &pin_title,
+            &pin_subtitle,
+            &summary_md,
+        ));
+        let pin_icon = if is_live {
+            if last_fix.heading_deg.is_some() {
+                "🧭"
+            } else {
+                "🟢"
+            }
+        } else {
+            "📍"
+        };
+        markers.push(UiMapMarker {
+            marker_id: cur_mid,
+            lat: last_fix.lat,
+            lon: last_fix.lon,
+            icon: pin_icon.to_string(),
+            color_hex: Some(
+                if is_live {
+                    "#22C55E"
+                } else {
+                    "#6366F1"
+                }
+                .to_string(),
+            ),
+            heading_deg: last_fix.heading_deg,
+            title: pin_title,
+            subtitle: pin_subtitle,
+            summary_markdown: summary_md,
+            doc_node,
+            citation_target: None,
+            item_handle: self.alloc_raw_handle(&last_fix.raw_item),
+        });
+
+        let (initial_center_lat, initial_center_lon, fit_zoom) =
+            crate::maps::auto_fit_bounds_camera(&all_coords, 560.0, 340.0);
+        let initial_zoom = if all_coords.len() == 1 {
+            fit_zoom.clamp(14.0, 16.0)
+        } else {
+            fit_zoom
+        };
+
+        Some(self.alloc(
+            UiKind::Map {
+                map_id: format!("loc_map:{stream_id}"),
+                title: map_title,
+                initial_center_lat,
+                initial_center_lon,
+                initial_zoom,
+                tile_publisher: None,
+                tile_root_stream_id: None,
+                markers,
+                tracks,
+            },
+            raw_opt,
+        ))
     }
 
     fn build_synthesized_place_doc(
@@ -4767,7 +5035,13 @@ fn synthesize_marker_summary_markdown(
         ("address", "Address"),
         ("category", "Category"),
         ("altitude_ft", "Altitude (ft)"),
+        ("altitude_m", "Altitude (m)"),
+        ("accuracy_m", "Accuracy (m)"),
         ("ground_speed_kt", "Ground Speed (kt)"),
+        ("speed_mps", "Speed (m/s)"),
+        ("heading_deg", "Heading (°)"),
+        ("floor", "Floor"),
+        ("provider", "Provider"),
         ("dep_gate", "Departure Gate"),
         ("arr_gate", "Arrival Gate"),
         ("arr_estimated", "Estimated Arrival"),
@@ -4795,4 +5069,171 @@ fn synthesize_marker_summary_markdown(
         lines.push(format!("\n[Read linked article]({link})"));
     }
     lines.join("\n")
+}
+
+struct LocationStreamPoint {
+    sort_seq: i64,
+    timestamp_ms: i64,
+    lat: f64,
+    lon: f64,
+    accuracy_m: Option<f64>,
+    speed_mps: Option<f64>,
+    heading_deg: Option<f64>,
+    raw_item: Item,
+    entries: BTreeMap<String, Item>,
+}
+
+struct LocationStreamSnapshot {
+    kind: String,
+    status: String,
+    title: String,
+    author_id: Option<String>,
+    author_name: Option<String>,
+    expires_at_ms: Option<i64>,
+    ended_at_ms: Option<i64>,
+    points: Vec<LocationStreamPoint>,
+}
+
+fn inspect_location_stream_snapshot(
+    db_path: &Path,
+    stream_id: &str,
+) -> Option<LocationStreamSnapshot> {
+    let shared = kcats_db::open_shared_store(db_path).ok()?;
+    let store = kcats_db::lock_shared_store(&shared);
+
+    let mut kind = String::new();
+    let mut status = String::new();
+    let mut title = String::new();
+    let mut author_id: Option<String> = None;
+    let mut author_name: Option<String> = None;
+    let mut expires_at_ms: Option<i64> = None;
+    let mut ended_at_ms: Option<i64> = None;
+    let mut has_explicit_location_kind = false;
+    let mut non_location_count = 0usize;
+    let mut points: Vec<LocationStreamPoint> = Vec::new();
+
+    let mut stmt = store
+        .connection()
+        .prepare(
+            "SELECT type, properties, timestamp
+             FROM current_nodes
+             WHERE _stream_id = ?1
+             ORDER BY timestamp ASC
+             LIMIT 512",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([stream_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .ok()?;
+
+    for (row_idx, row_res) in rows.enumerate() {
+        let Ok((ty, props_str, row_ts)) = row_res else {
+            continue;
+        };
+        if ty == "StreamMeta" {
+            if let Some(it) = item_from_properties_json(&props_str) {
+                if let Some(me) = extract_assoc_entries(&it) {
+                    if let Some(k) = me.get("kind").and_then(item_as_str) {
+                        kind = k.trim().to_ascii_lowercase();
+                        if matches!(
+                            kind.as_str(),
+                            "live_location" | "location_snapshot" | "location_stream"
+                        ) {
+                            has_explicit_location_kind = true;
+                        }
+                    }
+                    if let Some(st) = me.get("status").and_then(item_as_str) {
+                        status = st.trim().to_ascii_lowercase();
+                    }
+                    if let Some(t) = me.get("title").and_then(item_as_str) {
+                        if !t.trim().is_empty() {
+                            title = t.trim().to_string();
+                        }
+                    }
+                    author_id = me
+                        .get("author_id")
+                        .and_then(item_as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    author_name = me
+                        .get("author_name")
+                        .and_then(item_as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    expires_at_ms = me.get("expires_at_ms").and_then(item_as_i64);
+                    ended_at_ms = me.get("ended_at_ms").and_then(item_as_i64);
+                }
+            }
+            continue;
+        }
+        if ty != "Location" {
+            non_location_count += 1;
+            continue;
+        }
+        let Some(raw_item) = item_from_properties_json(&props_str) else {
+            continue;
+        };
+        let Some(entries) = extract_assoc_entries(&raw_item) else {
+            continue;
+        };
+        let Some((raw_lat, raw_lon)) = extract_item_lat_lon(&entries) else {
+            continue;
+        };
+        let ts_ms = entries
+            .get("timestamp_ms")
+            .and_then(item_as_i64)
+            .unwrap_or_else(|| row_ts.saturating_mul(1000));
+        let sort_seq = entries
+            .get("seq")
+            .and_then(item_as_i64)
+            .unwrap_or(ts_ms.saturating_add(row_idx as i64));
+        let accuracy_m = entries
+            .get("accuracy_m")
+            .and_then(item_as_f64)
+            .filter(|a| a.is_finite() && *a >= 0.0);
+        let speed_mps = entries
+            .get("speed_mps")
+            .and_then(item_as_f64)
+            .filter(|s| s.is_finite() && *s >= 0.0);
+        let heading_deg = entries
+            .get("heading_deg")
+            .or_else(|| entries.get("heading"))
+            .and_then(item_as_f64)
+            .filter(|h| h.is_finite());
+        points.push(LocationStreamPoint {
+            sort_seq,
+            timestamp_ms: ts_ms,
+            lat: crate::maps::clamp_mercator_lat(raw_lat),
+            lon: crate::maps::wrap_mercator_lon(raw_lon),
+            accuracy_m,
+            speed_mps,
+            heading_deg,
+            raw_item,
+            entries,
+        });
+    }
+
+    if points.is_empty() {
+        return None;
+    }
+    if !has_explicit_location_kind && non_location_count > 0 {
+        return None;
+    }
+    points.sort_by_key(|p| (p.sort_seq, p.timestamp_ms));
+    Some(LocationStreamSnapshot {
+        kind,
+        status,
+        title,
+        author_id,
+        author_name,
+        expires_at_ms,
+        ended_at_ms,
+        points,
+    })
 }

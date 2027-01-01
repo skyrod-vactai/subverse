@@ -1,4 +1,5 @@
 import Contacts
+import CoreLocation
 import EventKit
 import Foundation
 @preconcurrency import SubverseCoreFFI
@@ -27,6 +28,10 @@ public final class ApplePimBridge: NSObject, @unchecked Sendable {
     private var contactsDebounceWork: DispatchWorkItem?
     private var calendarDebounceWork: DispatchWorkItem?
     private weak var activeNode: SubverseNode?
+
+    private var locationManager: CLLocationManager?
+    private var pendingLocationAuthSem: DispatchSemaphore?
+    private var locationUpdating: Bool = false
 
     private override init() {
         super.init()
@@ -68,6 +73,8 @@ public final class ApplePimBridge: NSObject, @unchecked Sendable {
             @unknown default:
                 return .denied
             }
+        case .location:
+            return Self.mapLocationAuthStatus(currentLocationAuthStatus())
         }
     }
 
@@ -92,8 +99,16 @@ public final class ApplePimBridge: NSObject, @unchecked Sendable {
         case .calendar:
             registerCalendarObserverIfNeeded()
             syncCalendarNow(node: resolvedNode)
+        case .location:
+            startLocationUpdates(node: resolvedNode)
         }
         return true
+    }
+
+    public func stopOsDomain(domain: OsDataDomain) {
+        if domain == .location {
+            stopLocationUpdates()
+        }
     }
 
     public func presentNativeAddContact(_ contact: NativeContactRecord) -> Bool {
@@ -196,9 +211,140 @@ public final class ApplePimBridge: NSObject, @unchecked Sendable {
                 box.value = ok
                 sem.signal()
             }
+        case .location:
+            stateQueue.sync {
+                self.pendingLocationAuthSem = sem
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else {
+                    sem.signal()
+                    return
+                }
+                let mgr = self.ensureLocationManagerOnMain()
+                let cur = Self.mapLocationAuthStatus(mgr.authorizationStatus)
+                if cur != .notDetermined {
+                    box.value = (cur == .granted)
+                    self.stateQueue.sync { self.pendingLocationAuthSem = nil }
+                    sem.signal()
+                    return
+                }
+                mgr.requestWhenInUseAuthorization()
+            }
+            _ = sem.wait(timeout: .now() + 45)
+            stateQueue.sync { self.pendingLocationAuthSem = nil }
+            return osPermissionStatus(domain: .location) == .granted
         }
         _ = sem.wait(timeout: .now() + 45)
         return box.value
+    }
+
+    private func ensureLocationManagerOnMain() -> CLLocationManager {
+        if let existing = locationManager {
+            return existing
+        }
+        let mgr = CLLocationManager()
+        mgr.desiredAccuracy = kCLLocationAccuracyBest
+        mgr.distanceFilter = kCLDistanceFilterNone
+        mgr.delegate = self
+        locationManager = mgr
+        return mgr
+    }
+
+    private func currentLocationAuthStatus() -> CLAuthorizationStatus {
+        if Thread.isMainThread {
+            return ensureLocationManagerOnMain().authorizationStatus
+        }
+        return DispatchQueue.main.sync {
+            ensureLocationManagerOnMain().authorizationStatus
+        }
+    }
+
+    private static func mapLocationAuthStatus(_ st: CLAuthorizationStatus) -> OsPermissionStatus {
+        switch st {
+        case .authorizedAlways, .authorizedWhenInUse:
+            return .granted
+        #if os(macOS)
+        case .authorized:
+            return .granted
+        #endif
+        case .notDetermined:
+            return .notDetermined
+        case .denied, .restricted:
+            return .denied
+        @unknown default:
+            return .denied
+        }
+    }
+
+    private func startLocationUpdates(node: SubverseNode?) {
+        if let node {
+            attach(node: node)
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let mgr = self.ensureLocationManagerOnMain()
+            guard Self.mapLocationAuthStatus(mgr.authorizationStatus) == .granted else { return }
+            if let cached = mgr.location, abs(cached.timestamp.timeIntervalSinceNow) <= 300 {
+                let rec = Self.mapCoreLocation(cached)
+                self.stateQueue.async { [weak self] in
+                    guard let n = self?.activeNode else { return }
+                    _ = n.syncNativeLocation(location: rec)
+                }
+            }
+            if !self.locationUpdating {
+                self.locationUpdating = true
+                mgr.startUpdatingLocation()
+            }
+        }
+    }
+
+    private func stopLocationUpdates() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.locationManager?.stopUpdatingLocation()
+            self.locationUpdating = false
+        }
+    }
+
+    fileprivate static func mapCoreLocation(_ loc: CLLocation) -> NativeLocationRecord {
+        let tsMs = Int64((loc.timestamp.timeIntervalSince1970 * 1000.0).rounded())
+        let horizAcc = loc.horizontalAccuracy >= 0 ? loc.horizontalAccuracy : nil
+        let vertAcc = loc.verticalAccuracy >= 0 ? loc.verticalAccuracy : nil
+        let altM = vertAcc != nil ? loc.altitude : nil
+        let ellipAltM = vertAcc != nil ? loc.ellipsoidalAltitude : nil
+        let speedMps = loc.speed >= 0 ? loc.speed : nil
+        let speedAcc = loc.speedAccuracy >= 0 ? loc.speedAccuracy : nil
+        let headingDeg = loc.course >= 0 ? loc.course : nil
+        let headingAcc = loc.courseAccuracy >= 0 ? loc.courseAccuracy : nil
+        let floorLvl = loc.floor.map { Int32($0.level) }
+        let isSim = loc.sourceInformation?.isSimulatedBySoftware
+        let isAcc = loc.sourceInformation?.isProducedByAccessory
+
+        return NativeLocationRecord(
+            lat: loc.coordinate.latitude,
+            lon: loc.coordinate.longitude,
+            timestampMs: tsMs,
+            accuracyM: horizAcc,
+            altitudeM: altM,
+            verticalAccuracyM: vertAcc,
+            speedMps: speedMps,
+            speedAccuracyMps: speedAcc,
+            headingDeg: headingDeg,
+            headingAccuracyDeg: headingAcc,
+            floor: floorLvl,
+            provider: "core_location",
+            isMock: isSim,
+            mslAltitudeM: nil,
+            mslAltitudeAccuracyM: nil,
+            elapsedRealtimeNs: nil,
+            elapsedRealtimeUncertaintyNs: nil,
+            satellites: nil,
+            networkLocationType: nil,
+            ellipsoidalAltitudeM: ellipAltM,
+            isProducedByAccessory: isAcc,
+            description: nil,
+            extras: []
+        )
     }
 
     private func registerContactsObserverIfNeeded() {
@@ -535,11 +681,37 @@ public final class ApplePimBridge: NSObject, @unchecked Sendable {
                 @unknown default: return nil
                 }
             }
-            if !codes.isEmpty {
-                parts.append("BYDAY=\(codes.joined(separator: ","))")
-            }
+        if !codes.isEmpty {
+            parts.append("BYDAY=\(codes.joined(separator: ","))")
+        }
         }
         return parts.joined(separator: ";")
+    }
+}
+
+extension ApplePimBridge: CLLocationManagerDelegate {
+    public func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let mapped = Self.mapLocationAuthStatus(manager.authorizationStatus)
+        guard mapped != .notDetermined else { return }
+        let sem = stateQueue.sync { () -> DispatchSemaphore? in
+            let s = self.pendingLocationAuthSem
+            self.pendingLocationAuthSem = nil
+            return s
+        }
+        sem?.signal()
+    }
+
+    public func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let latest = locations.last else { return }
+        let rec = Self.mapCoreLocation(latest)
+        stateQueue.async { [weak self] in
+            guard let node = self?.activeNode else { return }
+            _ = node.syncNativeLocation(location: rec)
+        }
+    }
+
+    public func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        _ = error
     }
 }
 

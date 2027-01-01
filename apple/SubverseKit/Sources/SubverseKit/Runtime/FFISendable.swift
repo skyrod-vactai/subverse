@@ -5,6 +5,7 @@ import Foundation
 // Marking them `@unchecked Sendable` lets strict Swift 6 concurrency pass
 // snapshots safely between background FFI queues and `@MainActor` UI state.
 extension AvatarUpload: @unchecked Sendable {}
+extension ActiveLocationShareInfo: @unchecked Sendable {}
 extension CollectionMode: @unchecked Sendable {}
 extension ContactProvenance: @unchecked Sendable {}
 extension DeviceDelegationInfo: @unchecked Sendable {}
@@ -27,6 +28,8 @@ extension NativeCalendarEventRecord: @unchecked Sendable {}
 extension NativeCalendarRecord: @unchecked Sendable {}
 extension NativeContactRecord: @unchecked Sendable {}
 extension NativeEmailField: @unchecked Sendable {}
+extension NativeLocationExtra: @unchecked Sendable {}
+extension NativeLocationRecord: @unchecked Sendable {}
 extension NativePhoneField: @unchecked Sendable {}
 extension NativePostalAddress: @unchecked Sendable {}
 extension NotificationPayload: @unchecked Sendable {}

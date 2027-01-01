@@ -44,6 +44,7 @@
         fn ensure_os_domain_started(&self, _domain: OsDataDomain) -> bool {
             false
         }
+        fn stop_os_domain(&self, _domain: OsDataDomain) {}
         fn present_native_add_contact(&self, _contact: NativeContactRecord) -> bool {
             false
         }
@@ -479,6 +480,7 @@ END:VCARD\r\n";
             fn ensure_os_domain_started(&self, _domain: OsDataDomain) -> bool {
                 false
             }
+            fn stop_os_domain(&self, _domain: OsDataDomain) {}
             fn present_native_add_contact(&self, _contact: NativeContactRecord) -> bool {
                 false
             }
@@ -789,6 +791,7 @@ END:VCARD\r\n";
             fn ensure_os_domain_started(&self, _domain: OsDataDomain) -> bool {
                 false
             }
+            fn stop_os_domain(&self, _domain: OsDataDomain) {}
             fn present_native_add_contact(&self, _contact: NativeContactRecord) -> bool {
                 false
             }
@@ -1379,6 +1382,7 @@ END:VCARD\r\n";
         fn ensure_os_domain_started(&self, _domain: OsDataDomain) -> bool {
             false
         }
+        fn stop_os_domain(&self, _domain: OsDataDomain) {}
         fn present_native_add_contact(&self, _contact: NativeContactRecord) -> bool {
             false
         }
@@ -2206,6 +2210,7 @@ END:VCARD\r\n";
             fn ensure_os_domain_started(&self, _domain: OsDataDomain) -> bool {
                 false
             }
+            fn stop_os_domain(&self, _domain: OsDataDomain) {}
             fn present_native_add_contact(&self, _contact: NativeContactRecord) -> bool {
                 false
             }
@@ -3555,6 +3560,7 @@ END:VCARD\r\n";
         fn ensure_os_domain_started(&self, _domain: OsDataDomain) -> bool {
             false
         }
+        fn stop_os_domain(&self, _domain: OsDataDomain) {}
         fn present_native_add_contact(&self, _contact: NativeContactRecord) -> bool {
             false
         }
@@ -12575,6 +12581,7 @@ END:VCARD\r\n";
             fn ensure_os_domain_started(&self, _domain: OsDataDomain) -> bool {
                 false
             }
+            fn stop_os_domain(&self, _domain: OsDataDomain) {}
             fn present_native_add_contact(&self, _contact: NativeContactRecord) -> bool {
                 false
             }
@@ -13293,6 +13300,9 @@ END:VCARD\r\n";
             fn ensure_os_domain_started(&self, domain: OsDataDomain) -> bool {
                 self.inner.ensure_os_domain_started(domain)
             }
+            fn stop_os_domain(&self, domain: OsDataDomain) {
+                self.inner.stop_os_domain(domain);
+            }
             fn present_native_add_contact(&self, contact: NativeContactRecord) -> bool {
                 self.inner.present_native_add_contact(contact)
             }
@@ -13620,6 +13630,7 @@ END:VCARD\r\n";
             match domain {
                 OsDataDomain::Contacts => *self.contacts_perm.lock().unwrap(),
                 OsDataDomain::Calendar => *self.calendar_perm.lock().unwrap(),
+                OsDataDomain::Location => OsPermissionStatus::Unsupported,
             }
         }
         fn ensure_os_domain_started(&self, domain: OsDataDomain) -> bool {
@@ -13645,8 +13656,10 @@ END:VCARD\r\n";
                     }
                     true
                 }
+                OsDataDomain::Location => false,
             }
         }
+        fn stop_os_domain(&self, _domain: OsDataDomain) {}
         fn present_native_add_contact(&self, contact: NativeContactRecord) -> bool {
             self.presented_contacts.lock().unwrap().push(contact);
             true
@@ -15664,6 +15677,7 @@ END:VCARD\r\n";
             fn ensure_os_domain_started(&self, _: OsDataDomain) -> bool {
                 false
             }
+            fn stop_os_domain(&self, _: OsDataDomain) {}
             fn present_native_add_contact(&self, _: NativeContactRecord) -> bool {
                 false
             }
@@ -15795,4 +15809,441 @@ END:VCARD\r\n";
         drop(alice);
         drop(bob);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct MockLocationHost {
+        keystore: Mutex<HashMap<String, Vec<u8>>>,
+        location_perm: Mutex<OsPermissionStatus>,
+        start_calls: std::sync::atomic::AtomicU32,
+        stop_calls: std::sync::atomic::AtomicU32,
+        initial_fix: Mutex<Option<NativeLocationRecord>>,
+        deny_prompt: std::sync::atomic::AtomicBool,
+        node_ref: Mutex<Option<Weak<SubverseNode>>>,
+    }
+
+    impl MockLocationHost {
+        fn new(initial: Option<NativeLocationRecord>) -> Self {
+            Self {
+                keystore: Mutex::new(HashMap::new()),
+                location_perm: Mutex::new(OsPermissionStatus::NotDetermined),
+                start_calls: std::sync::atomic::AtomicU32::new(0),
+                stop_calls: std::sync::atomic::AtomicU32::new(0),
+                initial_fix: Mutex::new(initial),
+                deny_prompt: std::sync::atomic::AtomicBool::new(false),
+                node_ref: Mutex::new(None),
+            }
+        }
+    }
+
+    impl PlatformHost for MockLocationHost {
+        fn network_state(&self) -> HostNetworkState {
+            HostNetworkState {
+                online: true,
+                metered: false,
+                saver: false,
+                kind: Some("wifi".to_string()),
+            }
+        }
+        fn power_state(&self) -> HostPowerState {
+            HostPowerState {
+                source: "ac".to_string(),
+                level: Some(100),
+                charging: true,
+                saver: false,
+            }
+        }
+        fn os_entropy(&self, num_bytes: u32) -> Vec<u8> {
+            MockHost.os_entropy(num_bytes)
+        }
+        fn secure_get(&self, key: String) -> Option<Vec<u8>> {
+            self.keystore.lock().unwrap().get(&key).cloned()
+        }
+        fn secure_set(&self, key: String, value: Vec<u8>) -> bool {
+            self.keystore.lock().unwrap().insert(key, value);
+            true
+        }
+        fn set_multicast_lock(&self, _enabled: bool) {}
+        fn launch_payment_uri(&self, _uri: String) -> bool {
+            false
+        }
+        fn os_permission_status(&self, domain: OsDataDomain) -> OsPermissionStatus {
+            match domain {
+                OsDataDomain::Location => *self.location_perm.lock().unwrap(),
+                _ => OsPermissionStatus::Unsupported,
+            }
+        }
+        fn ensure_os_domain_started(&self, domain: OsDataDomain) -> bool {
+            if domain != OsDataDomain::Location {
+                return false;
+            }
+            self.start_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.deny_prompt.load(std::sync::atomic::Ordering::SeqCst) {
+                *self.location_perm.lock().unwrap() = OsPermissionStatus::Denied;
+                return false;
+            }
+            *self.location_perm.lock().unwrap() = OsPermissionStatus::Granted;
+            if let Some(node) = self.node_ref.lock().unwrap().as_ref().and_then(Weak::upgrade) {
+                if let Some(fix) = self.initial_fix.lock().unwrap().clone() {
+                    node.sync_native_location(fix);
+                }
+            }
+            true
+        }
+        fn stop_os_domain(&self, domain: OsDataDomain) {
+            if domain == OsDataDomain::Location {
+                self.stop_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        fn present_native_add_contact(&self, _contact: NativeContactRecord) -> bool {
+            false
+        }
+        fn present_native_add_calendar_event(&self, _event: NativeCalendarEventRecord) -> bool {
+            false
+        }
+        fn on_event(&self, _event: NodeEvent) {}
+    }
+
+    fn boot_location_test_node(label: &str, host: Arc<MockLocationHost>) -> Arc<SubverseNode> {
+        let cache = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!("subverse_loc_{label}_{unique_ns}.db"));
+        let node = SubverseNode::new_unprovisioned(
+            cache.to_string_lossy().into_owned(),
+            schemas.to_string_lossy().into_owned(),
+            db.to_string_lossy().into_owned(),
+            format!("Test ({label})"),
+            host.clone(),
+        );
+        *host.node_ref.lock().unwrap() = Some(Arc::downgrade(&node));
+        node
+    }
+
+    fn sample_rich_location(lat: f64, lon: f64, ts_ms: i64, heading: Option<f64>) -> NativeLocationRecord {
+        NativeLocationRecord {
+            lat,
+            lon,
+            timestamp_ms: ts_ms,
+            accuracy_m: Some(4.5),
+            altitude_m: Some(812.3),
+            vertical_accuracy_m: Some(2.1),
+            speed_mps: Some(1.6),
+            speed_accuracy_mps: Some(0.2),
+            heading_deg: heading,
+            heading_accuracy_deg: Some(5.0),
+            floor: Some(3),
+            provider: Some("gps".to_string()),
+            is_mock: Some(false),
+            msl_altitude_m: Some(785.9),
+            msl_altitude_accuracy_m: Some(3.0),
+            elapsed_realtime_ns: Some(98_765_432_100),
+            elapsed_realtime_uncertainty_ns: Some(25.0),
+            satellites: Some(14),
+            network_location_type: Some("wifi".to_string()),
+            ellipsoidal_altitude_m: Some(812.3),
+            is_produced_by_accessory: Some(true),
+            description: Some("GNSS+WiFi".to_string()),
+            extras: vec![NativeLocationExtra {
+                key: "android_gnss_constellation".to_string(),
+                string_val: Some("Galileo".to_string()),
+                float_val: None,
+                int_val: None,
+                bool_val: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn os_location_lazy_permission_normalized_and_platform_fields_and_auto_stop() {
+        let fix = sample_rich_location(-23.5505, -46.6333, 1_798_800_000_000, Some(135.0));
+        let host = Arc::new(MockLocationHost::new(Some(fix)));
+        let node = boot_location_test_node("lazy_fields", host.clone());
+        onboard_pim_node(&node, "Alice");
+
+        // Zero permission prompts at boot or when inspecting status!
+        let st_before = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [os status] 🔍 🔳 ask 📤 •🗑️ [location permission] 🔍"#.to_string(),
+        );
+        assert!(st_before.ok, "os status failed: {:?}", st_before.error_message);
+        let perm_str = node
+            .inner
+            .lock()
+            .unwrap()
+            .env
+            .stack
+            .front()
+            .and_then(item_as_str)
+            .unwrap_or_default();
+        assert_eq!(perm_str, "not_determined");
+        assert_eq!(host.start_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // First read via `location` REPL word prompts permission once, preserves ALL normalized
+        // and platform-specific fields, and releases the watch pipe so GPS auto-stops!
+        let loc_eval = node.eval_kcats("workspace".to_string(), "location".to_string());
+        assert!(loc_eval.ok, "location failed: {:?}", loc_eval.error_message);
+        assert_eq!(host.start_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let top_loc = node.inner.lock().unwrap().env.stack.front().cloned().expect("Location on ToS");
+        let entries = extract_assoc_entries(&top_loc).expect("Location must be an association");
+        assert_eq!(entries.get("type").and_then(item_as_str).as_deref(), Some("Location"));
+        assert!((entries.get("lat").and_then(mapper::item_as_f64).unwrap() - (-23.5505)).abs() < 1e-6);
+        assert!((entries.get("lon").and_then(mapper::item_as_f64).unwrap() - (-46.6333)).abs() < 1e-6);
+        assert_eq!(entries.get("timestamp_ms").and_then(mapper::item_as_i64), Some(1_798_800_000_000));
+        assert_eq!(entries.get("accuracy_m").and_then(mapper::item_as_f64), Some(4.5));
+        assert_eq!(entries.get("altitude_m").and_then(mapper::item_as_f64), Some(812.3));
+        assert_eq!(entries.get("vertical_accuracy_m").and_then(mapper::item_as_f64), Some(2.1));
+        assert_eq!(entries.get("speed_mps").and_then(mapper::item_as_f64), Some(1.6));
+        assert_eq!(entries.get("heading_deg").and_then(mapper::item_as_f64), Some(135.0));
+        assert_eq!(entries.get("floor").and_then(mapper::item_as_i64), Some(3));
+        assert_eq!(entries.get("provider").and_then(item_as_str).as_deref(), Some("gps"));
+        assert_eq!(entries.get("is_mock?").map(mapper::item_as_bool), Some(false));
+        // Platform-specific extended keys preserved under distinct names:
+        assert_eq!(entries.get("msl_altitude_m").and_then(mapper::item_as_f64), Some(785.9));
+        assert_eq!(entries.get("elapsed_realtime_ns").and_then(mapper::item_as_i64), Some(98_765_432_100));
+        assert_eq!(entries.get("satellites").and_then(mapper::item_as_i64), Some(14));
+        assert_eq!(entries.get("ellipsoidal_altitude_m").and_then(mapper::item_as_f64), Some(812.3));
+        assert_eq!(entries.get("is_produced_by_accessory?").map(mapper::item_as_bool), Some(true));
+        assert_eq!(entries.get("description").and_then(item_as_str).as_deref(), Some("GNSS+WiFi"));
+        assert_eq!(
+            entries.get("android_gnss_constellation").and_then(item_as_str).as_deref(),
+            Some("Galileo")
+        );
+
+        // After the one-shot watch pipe is dropped (`•🗑️`), active subscribers == 0 -> auto-stops GPS!
+        let mut stopped = false;
+        for _ in 0..45 {
+            if host.stop_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
+                stopped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(stopped, "expected stop_os_domain(Location) after watch pipe dropped");
+    }
+
+    #[test]
+    fn os_location_per_client_coalescing_no_backlog_and_timed_eof_empty_list() {
+        let fix1 = sample_rich_location(37.7749, -122.4194, 1_798_800_001_000, Some(90.0));
+        let host = Arc::new(MockLocationHost::new(Some(fix1)));
+        let node = boot_location_test_node("coalesce_eof", host.clone());
+        onboard_pim_node(&node, "Alice");
+
+        // Open two independent per-client watch pipes (`p1` with 900ms expiration, `p2` unbounded)
+        let open_res = node.eval_kcats(
+            "workspace".to_string(),
+            r#"node [os location] 🔍 [[duration_ms 900]] ask node [os location] 🔍 🔳 ask"#.to_string(),
+        );
+        assert!(open_res.ok, "opening 2 location pipes failed: {:?}", open_res.error_message);
+
+        // Both p2 (ToS) and p1 (NoS) must receive Fix #1 independently without stealing!
+        let take_first_both = node.eval_kcats(
+            "workspace".to_string(),
+            r#"📤 [lat] 🔍 [📤 [lat] 🔍] •🪄"#.to_string(),
+        );
+        assert!(take_first_both.ok, "taking initial fix from both pipes failed: {:?}", take_first_both.error_message);
+        {
+            let mut g = node.inner.lock().unwrap();
+            let lat2 = g.env.stack.pop_front().and_then(|i| mapper::item_as_f64(&i)).unwrap();
+            let _p2 = g.env.stack.pop_front().unwrap();
+            let lat1 = g.env.stack.pop_front().and_then(|i| mapper::item_as_f64(&i)).unwrap();
+            assert!((lat1 - 37.7749).abs() < 1e-6);
+            assert!((lat2 - 37.7749).abs() < 1e-6);
+            // Leave `p1` (the 900ms timed pipe) on ToS!
+        }
+
+        // Fire 20 rapid updates while `p1` is idle (not calling `📤` yet).
+        for step in 1..=20 {
+            let lat = 37.7749 + (step as f64) * 0.001;
+            node.sync_native_location(sample_rich_location(
+                lat,
+                -122.4194,
+                1_798_800_001_000 + (step as i64) * 10,
+                Some(90.0),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Next `📤` on `p1` MUST get the coalesced latest fix (#20: 37.7949) immediately — zero backlog!
+        let take_coalesced = node.eval_kcats(
+            "workspace".to_string(),
+            r#"📤 [lat] 🔍"#.to_string(),
+        );
+        assert!(take_coalesced.ok);
+        let latest_lat = {
+            let mut g = node.inner.lock().unwrap();
+            g.env.stack.pop_front().and_then(|i| mapper::item_as_f64(&i)).unwrap()
+        };
+        assert!(
+            (latest_lat - 37.7949).abs() < 1e-6,
+            "expected coalesced latest fix 37.7949 without stale backlog, got {latest_lat}"
+        );
+
+        // Wait for `p1`'s 900ms duration to expire -> `📤` must emit `[]` (`🔳` EOF, `[] =` is true)!
+        let take_eof = node.eval_kcats(
+            "workspace".to_string(),
+            r#"📤 [] ="#.to_string(),
+        );
+        assert!(take_eof.ok, "EOF take failed: {:?}", take_eof.error_message);
+        let is_empty_list_eof = {
+            let mut g = node.inner.lock().unwrap();
+            let flag = g.env.stack.pop_front().unwrap();
+            let _ = g.env.stack.pop_front(); // drop closed pipe
+            mapper::item_as_bool(&flag)
+        };
+        assert!(
+            is_empty_list_eof,
+            "expired location watch pipe must signal end-of-stream with empty list []"
+        );
+    }
+
+    #[test]
+    fn os_location_p2p_live_share_auto_expiry_and_early_stop_renders_live_map() {
+        let fix1 = sample_rich_location(35.6812, 139.7671, 1_798_800_100_000, Some(45.0));
+        let host_a = Arc::new(MockLocationHost::new(Some(fix1)));
+        let host_b = Arc::new(MockLocationHost::new(None));
+        let alice = boot_location_test_node("p2p_live_a", host_a.clone());
+        let bob = boot_location_test_node("p2p_live_b", host_b);
+
+        onboard_pim_node(&alice, "Alice");
+        onboard_pim_node(&bob, "Bob");
+
+        // Connect Alice <-> Bob directly & introduce via QR
+        let b_addrs = bob.peer_mesh_status().listen_addrs;
+        for addr in b_addrs.iter().take(4) {
+            let _ = alice.eval_kcats(
+                "workspace".to_string(),
+                format!(r#"local-peer "{addr}" peer-connect"#),
+            );
+        }
+        introduce_via_qr(&alice, &bob, "Bob", "Alice", false);
+        let a_root = alice.public_identity().address;
+        let b_root = bob.public_identity().address;
+
+        let alice_dm_wid = alice
+            .weaves()
+            .into_iter()
+            .find(|w| w.peer_root_address.as_deref() == Some(b_root.as_str()))
+            .expect("Alice DM weave with Bob")
+            .weave_id;
+        let bob_dm_wid = bob
+            .weaves()
+            .into_iter()
+            .find(|w| w.peer_root_address.as_deref() == Some(a_root.as_str()))
+            .expect("Bob DM weave with Alice")
+            .weave_id;
+
+        // 1. Alice shares live location for 1.8s into Bob's DM weave using `share-location send`
+        let share_out = alice.eval_kcats(
+            alice_dm_wid.clone(),
+            r#"[[duration_ms 1800] [min_interval_ms 50] [min_distance_m 1.0]] share-location send"#
+                .to_string(),
+        );
+        assert!(share_out.ok, "Alice share-location failed: {:?}", share_out.error_message);
+        assert_eq!(alice.active_location_shares().len(), 1);
+
+        // Push 2 moving trackpoints while live
+        std::thread::sleep(Duration::from_millis(180));
+        alice.sync_native_location(sample_rich_location(
+            35.6825,
+            139.7685,
+            1_798_800_101_000,
+            Some(60.0),
+        ));
+        std::thread::sleep(Duration::from_millis(180));
+        alice.sync_native_location(sample_rich_location(
+            35.6840,
+            139.7702,
+            1_798_800_102_000,
+            Some(75.0),
+        ));
+
+        // 2. Bob's DM weave must sync the live Location stream and render `UiKind::Map` with live track!
+        let find_bob_map = || -> Option<(String, Vec<UiMapMarker>, Vec<UiMapTrack>)> {
+            let scope = bob.weave_scope_view(bob_dm_wid.clone());
+            for wi in scope.items.iter().rev() {
+                for n in &wi.content.nodes {
+                    if let UiKind::Map {
+                        ref title,
+                        ref markers,
+                        ref tracks,
+                        ..
+                    } = n.kind
+                    {
+                        return Some((title.clone(), markers.clone(), tracks.clone()));
+                    }
+                }
+            }
+            None
+        };
+
+        let mut saw_live_track = false;
+        for _ in 0..50 {
+            if let Some((_title, markers, tracks)) = find_bob_map() {
+                let pts_cnt = tracks.first().map(|t| t.points.len()).unwrap_or(0);
+                if pts_cnt >= 3 && !markers.is_empty() {
+                    saw_live_track = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        assert!(
+            saw_live_track,
+            "Bob should render live interactive Map with >= 3 synced trackpoints; got {:?}",
+            find_bob_map()
+        );
+
+        // 3. Wait for the 1.8s share window to expire automatically:
+        //    - Alice's active_location_shares() must drop to 0
+        //    - Bob's Map card must transition to `Ended` (`⏹ ... Ended`)!
+        let mut saw_ended_on_bob = false;
+        for _ in 0..60 {
+            let alice_done = alice.active_location_shares().is_empty();
+            if alice_done {
+                if let Some((title, _, _)) = find_bob_map() {
+                    if title.contains("Ended") {
+                        saw_ended_on_bob = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(
+            alice.active_location_shares().is_empty(),
+            "Alice active_location_shares must auto-clear at expiration"
+        );
+        assert!(
+            saw_ended_on_bob,
+            "Bob's Map card must reflect automatic stream expiration (`Ended`), got {:?}",
+            find_bob_map()
+        );
+
+        // 4. Verify early manual `stop-location` on a long `"1h"` share closes the stream pipe immediately!
+        let long_out = alice.eval_kcats("workspace".to_string(), r#""1h" share-location"#.to_string());
+        assert!(long_out.ok, "1h share-location failed: {:?}", long_out.error_message);
+        assert_eq!(alice.active_location_shares().len(), 1);
+
+        let stop_out = alice.eval_kcats("workspace".to_string(), r#"👥 stop-location 🗑️"#.to_string());
+        assert!(stop_out.ok, "stop-location failed: {:?}", stop_out.error_message);
+        assert!(alice.active_location_shares().is_empty());
+
+        // Attempting to append (`📮`) to the stopped StreamIn on ToS must fail because `[]` closed it!
+        let post_after_close = alice.eval_kcats(
+            "workspace".to_string(),
+            r#"[[type Location] [lat 0.0] [lon 0.0]] association 📮"#.to_string(),
+        );
+        assert!(
+            !post_after_close.ok,
+            "closed live-location StreamIn must reject further writes after expiration/stop"
+        );
     }
