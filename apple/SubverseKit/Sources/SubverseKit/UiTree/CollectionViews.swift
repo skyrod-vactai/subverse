@@ -42,22 +42,36 @@ public struct CollectionUiView: View {
         self._selectedMode = State(initialValue: defaultMode)
     }
 
+    private var hasInlineProse: Bool {
+        guard !inStackContext, !isSet, truncatedCount == 0, !supportsTable, defaultMode == .list else {
+            return false
+        }
+        return itemIds.contains { cid in
+            guard let kind = nodeMap[cid]?.kind else { return false }
+            if case .text = kind { return true }
+            if case .markdown = kind { return true }
+            return false
+        }
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("\(isSet ? "Set" : "List") · \(itemIds.count)\(truncatedCount > 0 ? " (+\(truncatedCount))" : "")")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Picker("View Mode", selection: $selectedMode) {
-                    Image(systemName: "list.bullet").tag(CollectionMode.list)
-                    Image(systemName: "square.grid.2x2").tag(CollectionMode.grid)
-                    if supportsTable {
-                        Image(systemName: "tablecells").tag(CollectionMode.table)
+            if !hasInlineProse && (itemIds.count >= 2 || isSet || truncatedCount > 0) {
+                HStack {
+                    Text("\(isSet ? "Set" : "List") · \(itemIds.count)\(truncatedCount > 0 ? " (+\(truncatedCount))" : "")")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("View Mode", selection: $selectedMode) {
+                        Image(systemName: "list.bullet").tag(CollectionMode.list)
+                        Image(systemName: "square.grid.2x2").tag(CollectionMode.grid)
+                        if supportsTable {
+                            Image(systemName: "tablecells").tag(CollectionMode.table)
+                        }
                     }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: supportsTable ? 150 : 100)
                 }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: supportsTable ? 150 : 100)
             }
 
             switch selectedMode {

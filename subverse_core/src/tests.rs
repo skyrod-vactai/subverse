@@ -15090,3 +15090,171 @@ END:VCARD\r\n";
 
         let _ = std::fs::remove_file(&db_path);
     }
+
+    #[test]
+    fn adhoc_multimedia_assocs_and_lists_render_preview_and_serialize_cleanly() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "subverse_adhoc_multimedia_{}_{}.db",
+            std::process::id(),
+            nanos
+        ));
+        use base64ct::Encoding as _;
+        let mut cache_candidates = vec![
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../android/app/src/main/assets/kcats_cache"),
+        ];
+        if let Some(pd) = directories::ProjectDirs::from("org", "skyrod", "kcats") {
+            cache_candidates.push(pd.data_dir().join("cache"));
+        }
+        let cache_dir =
+            resolve_preferred_kcats_cache_dir(&cache_candidates).expect("kcats stdlib cache dir");
+        let _ = PlatformConfig::init(
+            db_path.clone(),
+            Cache::new(cache_dir).expect("valid kcats stdlib cache"),
+        );
+
+        let parse_one = |src: &str| -> Item {
+            let mut env = Environment::default();
+            serialize::parse_input(&mut env, src.to_string()).expect("parse kcats item");
+            let done = TOKIO_RT
+                .block_on(axiom::eval_with_limit(env, 10_000))
+                .expect("eval kcats literal");
+            done.stack.front().cloned().expect("expected ToS item")
+        };
+
+        let png_bytes = make_gradient_png(8, 8, 40, 90, 180);
+        let b64_png = base64ct::Base64UrlUnpadded::encode_string(&png_bytes);
+        let adhoc_src = format!(
+            r#"[[text "Why does this button overlap on mobile?"]
+                [image [[type "Image"]
+                        [id "img_shot_1"]
+                        [filename "overlap.png"]
+                        [mime_type "image/png"]
+                        [data #b64 "{b64_png}"]]]] association"#
+        );
+        let adhoc_item = parse_one(&adhoc_src);
+
+        // 1. Ad-hoc untyped association keeps full-width Image & Text fields (no media_node 48px thumbnail hijack, no type_label/title)
+        let mut handles = HashMap::new();
+        let mut next_seq = 0u64;
+        let handoffs = HashMap::new();
+        let author_names = HashMap::new();
+        let known_contacts = HashSet::new();
+        let intro_statuses = HashMap::new();
+        let rel_counts = HashMap::new();
+        let tree = {
+            let mut builder = mapper::ArenaBuilder {
+                db_path: &db_path,
+                nodes: Vec::new(),
+                handle_registry: &mut handles,
+                slot_drills: None,
+                next_handle_seq: &mut next_seq,
+                stack_items: &[],
+                handoff_labels: &handoffs,
+                local_identities: &[],
+                author_names: &author_names,
+                identity_resolver: None,
+                known_contact_addrs: &known_contacts,
+                intro_statuses: &intro_statuses,
+                relation_counts: &rel_counts,
+                scope_rollups: None,
+                shallow_drilldown: false,
+                is_tos_slot: false,
+                inspected_slot_index: None,
+                subverse_ns: None,
+                known_items: None,
+                handle_prefix: None,
+                summary_only_docs: false,
+            };
+            builder.build_tree(&adhoc_item, true)
+        };
+        let root_node = &tree.nodes[tree.root as usize];
+        match &root_node.kind {
+            UiKind::AssociationCard {
+                type_label,
+                title,
+                media_node,
+                fields,
+                ..
+            } => {
+                assert!(type_label.is_none());
+                assert!(title.is_none());
+                assert!(
+                    media_node.is_none(),
+                    "Untyped ad-hoc assoc must keep Image as full-width field instead of tiny media_node avatar"
+                );
+                assert_eq!(fields.len(), 2);
+                let has_full_img = fields.iter().any(|f| {
+                    matches!(
+                        tree.nodes[f.value_node as usize].kind,
+                        UiKind::Image {
+                            preview_bytes: Some(_),
+                            ..
+                        }
+                    )
+                });
+                let has_prose_txt = fields.iter().any(|f| {
+                    matches!(
+                        &tree.nodes[f.value_node as usize].kind,
+                        UiKind::Text { value, .. } if value.contains("Why does this button overlap")
+                    )
+                });
+                assert!(has_full_img);
+                assert!(has_prose_txt);
+            }
+            other => panic!("Expected headerless AssociationCard, got {other:?}"),
+        }
+
+        // 2. Plain text `[type "Note" text "..."]` renders directly as UiKind::Text without AssociationCard chrome
+        let plain_note = parse_one(r#"[[type "Note"] [id "n_1"] [text "Direct note body"]] association"#);
+        let note_tree = {
+            let mut builder = mapper::ArenaBuilder {
+                db_path: &db_path,
+                nodes: Vec::new(),
+                handle_registry: &mut handles,
+                slot_drills: None,
+                next_handle_seq: &mut next_seq,
+                stack_items: &[],
+                handoff_labels: &handoffs,
+                local_identities: &[],
+                author_names: &author_names,
+                identity_resolver: None,
+                known_contact_addrs: &known_contacts,
+                intro_statuses: &intro_statuses,
+                relation_counts: &rel_counts,
+                scope_rollups: None,
+                shallow_drilldown: false,
+                is_tos_slot: false,
+                inspected_slot_index: None,
+                subverse_ns: None,
+                known_items: None,
+                handle_prefix: None,
+                summary_only_docs: false,
+            };
+            builder.build_tree(&plain_note, true)
+        };
+        assert!(matches!(
+            &note_tree.nodes[note_tree.root as usize].kind,
+            UiKind::Text { value, .. } if value == "Direct note body"
+        ));
+
+        // 3. Previews for both ad-hoc multimedia assocs and mixed `[<Image> "text"]` lists combine glyph + prose
+        assert_eq!(
+            preview_summary_for_item(&db_path, &adhoc_item),
+            "🖼️ Why does this button overlap on mobile?"
+        );
+        let mixed_list = parse_one(&format!(
+            r#"[[[type "Image"] [id "img_shot_1"] [filename "overlap.png"] [data #b64 "{b64_png}"]]
+                "Why does this button overlap on mobile?"]"#
+        ));
+        assert_eq!(
+            preview_summary_for_item(&db_path, &mixed_list),
+            "🖼️ Why does this button overlap on mobile?"
+        );
+
+        let _ = std::fs::remove_file(&db_path);
+    }

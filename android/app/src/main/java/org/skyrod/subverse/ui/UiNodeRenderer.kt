@@ -1097,6 +1097,9 @@ fun UiNodeView(
         }
 
         is UiKind.AssociationCard -> {
+            val isHeaderless = k.title.isNullOrBlank() && k.typeLabel.isNullOrBlank()
+            val hasLeftHeader = !isHeaderless || k.mediaNode != null || !k.description.isNullOrBlank()
+            val hasRightHeader = k.metricNode != null || (showActions && node.itemHandle != null)
             Card(
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(
@@ -1113,102 +1116,117 @@ fun UiNodeView(
                             onOpenCitation = callbacks.onOpenCitation
                         )
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
+                    if (hasLeftHeader || hasRightHeader) {
                         Row(
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.weight(1f)
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            if (k.mediaNode != null) {
-                                val mediaImg = tree.nodes.getOrNull(k.mediaNode.toInt())?.kind as? UiKind.Image
-                                val mediaBmp = rememberDecodedBitmap(mediaImg?.previewBytes)
-                                Box(
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                                        .clickable(enabled = mediaBmp != null && callbacks.onOpenImageLightbox != null) {
-                                            mediaImg?.previewBytes?.let { bytes ->
-                                                callbacks.onOpenImageLightbox?.invoke(
-                                                    k.title ?: mediaImg.alt,
-                                                    bytes
+                            if (hasLeftHeader) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    if (k.mediaNode != null) {
+                                        val mediaImg = tree.nodes.getOrNull(k.mediaNode.toInt())?.kind as? UiKind.Image
+                                        val mediaBmp = rememberDecodedBitmap(mediaImg?.previewBytes)
+                                        Box(
+                                            modifier = Modifier
+                                                .size(48.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                                .clickable(enabled = mediaBmp != null && callbacks.onOpenImageLightbox != null) {
+                                                    mediaImg?.previewBytes?.let { bytes ->
+                                                        callbacks.onOpenImageLightbox?.invoke(
+                                                            k.title ?: mediaImg.alt,
+                                                            bytes
+                                                        )
+                                                    }
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (mediaBmp != null) {
+                                                Image(
+                                                    bitmap = mediaBmp,
+                                                    contentDescription = k.title,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.size(48.dp)
+                                                )
+                                            } else {
+                                                Icon(
+                                                    Icons.Default.Image,
+                                                    contentDescription = null,
+                                                    tint = accentColor
                                                 )
                                             }
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    if (mediaBmp != null) {
-                                        Image(
-                                            bitmap = mediaBmp,
-                                            contentDescription = k.title,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier.size(48.dp)
-                                        )
-                                    } else {
-                                        Icon(
-                                            Icons.Default.Image,
-                                            contentDescription = null,
-                                            tint = accentColor
-                                        )
+                                        }
+                                    }
+                                    val headingText = k.title ?: k.typeLabel
+                                    if (!headingText.isNullOrBlank() || !k.description.isNullOrBlank()) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            if (!headingText.isNullOrBlank()) {
+                                                Text(
+                                                    text = headingText,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (!k.description.isNullOrBlank()) {
+                                                Text(
+                                                    text = k.description!!,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
                                     }
                                 }
+                            } else {
+                                Spacer(modifier = Modifier.weight(1f))
                             }
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = k.title ?: k.typeLabel ?: "Record",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (!k.description.isNullOrBlank()) {
-                                    Text(
-                                        text = k.description!!,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                        }
 
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            k.metricNode?.toInt()?.takeIf { it in tree.nodes.indices }?.let { mIdx ->
-                                UiNodeView(
-                                    tree = tree,
-                                    node = tree.nodes[mIdx],
-                                    callbacks = callbacks,
-                                    showActions = false
-                                )
-                            }
-                            node.itemHandle?.let { handle ->
-                                val pimLabel = when {
-                                    k.typeLabel.equals("Person", ignoreCase = true) -> "📇 Add"
-                                    k.typeLabel.equals("CalendarEvent", ignoreCase = true) -> "📅 Add"
-                                    else -> null
-                                }
-                                if (pimLabel != null && callbacks.onPresentNativePim != null) {
-                                    OutlinedButton(
-                                        onClick = { callbacks.onPresentNativePim.invoke(handle) },
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                        modifier = Modifier.height(30.dp)
-                                    ) {
-                                        Text(pimLabel, style = MaterialTheme.typography.labelSmall)
+                            if (hasRightHeader) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    k.metricNode?.toInt()?.takeIf { it in tree.nodes.indices }?.let { mIdx ->
+                                        UiNodeView(
+                                            tree = tree,
+                                            node = tree.nodes[mIdx],
+                                            callbacks = callbacks,
+                                            showActions = false
+                                        )
+                                    }
+                                    if (showActions) {
+                                        node.itemHandle?.let { handle ->
+                                            val pimLabel = when {
+                                                k.typeLabel.equals("Person", ignoreCase = true) -> "📇 Add"
+                                                k.typeLabel.equals("CalendarEvent", ignoreCase = true) -> "📅 Add"
+                                                else -> null
+                                            }
+                                            if (pimLabel != null && callbacks.onPresentNativePim != null) {
+                                                OutlinedButton(
+                                                    onClick = { callbacks.onPresentNativePim.invoke(handle) },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                    modifier = Modifier.height(30.dp)
+                                                ) {
+                                                    Text(pimLabel, style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            }
+                                            PlusStackButton(
+                                                onStack = node.onStack,
+                                                sealedInStream = node.sealedInTosStream,
+                                                onClick = { onTapHandle(handle) }
+                                            )
+                                        }
                                     }
                                 }
-                                PlusStackButton(
-                                    onStack = node.onStack,
-                                    sealedInStream = node.sealedInTosStream,
-                                    onClick = { onTapHandle(handle) }
-                                )
                             }
                         }
                     }
@@ -1220,7 +1238,11 @@ fun UiNodeView(
                             val vIdx = f.valueNode.toInt()
                             if (vIdx in tree.nodes.indices) {
                                 val valNode = tree.nodes[vIdx]
-                                val vText = scalarTextPreview(valNode)
+                                val vText = if (isProseAssocField(f.key, valNode, isHeaderless)) {
+                                    null
+                                } else {
+                                    scalarTextPreview(valNode)
+                                }
                                 if (vText != null) {
                                     scalarFields.add(f.key to vText)
                                 } else {
@@ -1235,7 +1257,7 @@ fun UiNodeView(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 nonScalarFields.forEach { (key, valNode) ->
-                                    if (valNode.kind is UiKind.ProgressBar) {
+                                    if (valNode.kind is UiKind.ProgressBar || shouldHideAdHocFieldLabel(key, isHeaderless)) {
                                         UiNodeView(
                                             tree = tree,
                                             node = valNode,
@@ -1305,9 +1327,18 @@ fun UiNodeView(
 
         is UiKind.CollectionView -> {
             var mode by remember(k.defaultMode) { mutableStateOf(k.defaultMode) }
+            val hasInlineProse = !callbacks.inStackInspector &&
+                !k.isSet &&
+                k.truncatedCount == 0u &&
+                !k.supportsTable &&
+                k.defaultMode == CollectionMode.LIST &&
+                k.items.any { cid ->
+                    val ck = tree.nodes.getOrNull(cid.toInt())?.kind
+                    ck is UiKind.Text || ck is UiKind.Markdown
+                }
 
             Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                val ignoreOverrides = callbacks.hideRootCollectionBar && node.id == tree.root
+                val ignoreOverrides = (callbacks.hideRootCollectionBar && node.id == tree.root) || hasInlineProse
                 val activeMode = if (ignoreOverrides) k.defaultMode else mode
                 if (!ignoreOverrides && k.items.size >= 2) {
                     Row(
@@ -1863,6 +1894,30 @@ internal fun stackPillDisplaySummary(pill: StackPill): String =
 
 internal fun stackPillDisplayLabel(pill: StackPill): String =
     if (isEmptyListPill(pill)) "🔳" else "${pill.typeName}: ${pill.summary}"
+
+private val PROSE_ASSOC_FIELD_KEYS = setOf(
+    "text", "body", "prompt", "message", "caption", "note", "description", "summary", "comment", "question"
+)
+
+private val ANONYMOUS_ADHOC_FIELD_KEYS = setOf(
+    "text", "body", "prompt", "message", "caption", "note", "comment",
+    "image", "images", "photo", "photos", "screenshot", "screenshots",
+    "media", "attachment", "attachments", "file", "files", "audio", "voice"
+)
+
+internal fun isProseAssocField(key: String, node: UiNode, isHeaderless: Boolean): Boolean {
+    return when (val k = node.kind) {
+        is UiKind.Markdown -> true
+        is UiKind.Text -> isHeaderless ||
+            k.value.contains('\n') ||
+            k.value.length > 48 ||
+            key.lowercase() in PROSE_ASSOC_FIELD_KEYS
+        else -> false
+    }
+}
+
+internal fun shouldHideAdHocFieldLabel(key: String, isHeaderless: Boolean): Boolean =
+    isHeaderless && key.lowercase() in ANONYMOUS_ADHOC_FIELD_KEYS
 
 internal fun scalarTextPreview(node: UiNode): String? {
     return when (val k = node.kind) {

@@ -1635,6 +1635,12 @@ fn render_ui_node<'a>(
             description,
             fields,
         } => {
+            let is_headerless = title.is_none() && type_label.is_none();
+            let has_left_header =
+                !is_headerless || media_node.is_some() || description.as_deref().is_some_and(|d| !d.is_empty());
+            let has_right_header =
+                metric_node.is_some() || (show_actions && node.item_handle.is_some());
+
             let mut top_left = row![].spacing(10).align_y(Alignment::Center);
             if let Some(m_idx) = metric_or_media_node(*media_node, tree) {
                 if let UiKind::Image {
@@ -1650,50 +1656,54 @@ fn render_ui_node<'a>(
                 }
             }
 
-            let heading = title
-                .as_deref()
-                .or(type_label.as_deref())
-                .unwrap_or("Association");
-            let mut title_col = column![].spacing(2);
-            let mut heading_row =
-                row![selectable_text(heading).size(14).color(p.text_primary)]
-                    .spacing(8)
-                    .align_y(Alignment::Center);
-            if ctx.in_stack_inspector {
-                if let (Some(_), Some(t_lbl)) = (title.as_deref(), type_label.as_deref()) {
-                    heading_row = heading_row.push(
-                        container(
-                            selectable_text(t_lbl)
-                                .size(11)
-                                .font(Font::MONOSPACE)
-                                .color(p.accent),
-                        )
-                        .padding([2, 6])
-                        .style(chip_box(dark, 5.0)),
-                    );
+            let heading_opt = title.as_deref().or(type_label.as_deref());
+            if heading_opt.is_some() || description.as_deref().is_some_and(|d| !d.is_empty()) {
+                let mut title_col = column![].spacing(2);
+                if let Some(h_txt) = heading_opt {
+                    let mut heading_row =
+                        row![selectable_text(h_txt).size(14).color(p.text_primary)]
+                            .spacing(8)
+                            .align_y(Alignment::Center);
+                    if ctx.in_stack_inspector {
+                        if let (Some(_), Some(t_lbl)) = (title.as_deref(), type_label.as_deref()) {
+                            heading_row = heading_row.push(
+                                container(
+                                    selectable_text(t_lbl)
+                                        .size(11)
+                                        .font(Font::MONOSPACE)
+                                        .color(p.accent),
+                                )
+                                .padding([2, 6])
+                                .style(chip_box(dark, 5.0)),
+                            );
+                        }
+                    }
+                    title_col = title_col.push(heading_row);
                 }
-            }
-            title_col = title_col.push(heading_row);
-            if let Some(desc) = description {
-                if !desc.is_empty() {
-                    title_col = title_col
-                        .push(selectable_text(desc.as_str()).size(12).color(p.text_muted));
+                if let Some(desc) = description {
+                    if !desc.is_empty() {
+                        title_col = title_col
+                            .push(selectable_text(desc.as_str()).size(12).color(p.text_muted));
+                    }
                 }
+                top_left = top_left.push(title_col);
             }
-            top_left = top_left.push(title_col);
 
             let mut top_right = row![].spacing(8).align_y(Alignment::Center);
             if let Some(metric) = metric_or_media_node(*metric_node, tree) {
                 top_right = top_right.push(render_ui_node(tree, metric, ctx, false, false));
             }
-            top_right = push_card_capability_buttons(top_right, node.item_handle.as_ref(), ctx, dark);
-            if let Some(ref h) = node.item_handle {
-                top_right = top_right.push(plus_stack_button(
-                    h,
-                    node.on_stack,
-                    node.sealed_in_tos_stream,
-                    dark,
-                ));
+            if show_actions {
+                top_right =
+                    push_card_capability_buttons(top_right, node.item_handle.as_ref(), ctx, dark);
+                if let Some(ref h) = node.item_handle {
+                    top_right = top_right.push(plus_stack_button(
+                        h,
+                        node.on_stack,
+                        node.sealed_in_tos_stream,
+                        dark,
+                    ));
+                }
             }
 
             let mut card_col = column![].spacing(8);
@@ -1702,20 +1712,30 @@ fn render_ui_node<'a>(
                     card_col = card_col.push(responds_to_chip(parent, dark));
                 }
             }
-            card_col = card_col.push(
-                row![top_left, horizontal_space(), top_right]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-            );
+            if has_left_header || has_right_header {
+                card_col = card_col.push(
+                    row![top_left, horizontal_space(), top_right]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                );
+            }
 
             if !fields.is_empty() {
-                let mut field_rows = column![].spacing(4);
+                let mut field_rows = column![].spacing(6);
                 let mut scalar_chips = Vec::new();
                 for f in fields {
                     if let Some(val_node) = tree.nodes.get(f.value_node as usize) {
-                        if let Some(preview) = scalar_preview(val_node) {
+                        let chip_preview = if is_prose_assoc_field(&f.key, val_node, is_headerless)
+                        {
+                            None
+                        } else {
+                            scalar_preview(val_node)
+                        };
+                        if let Some(preview) = chip_preview {
                             scalar_chips.push((f.key.as_str(), preview));
-                        } else if matches!(val_node.kind, UiKind::ProgressBar { .. }) {
+                        } else if matches!(val_node.kind, UiKind::ProgressBar { .. })
+                            || should_hide_adhoc_field_label(&f.key, is_headerless)
+                        {
                             field_rows =
                                 field_rows.push(render_ui_node(tree, val_node, ctx, false, false));
                         } else {
@@ -1766,12 +1786,13 @@ fn render_ui_node<'a>(
                         card_col = card_col.push(scope_rollup_banner(sr, dark));
                     }
                 }
+                let heading_hint = heading_opt.unwrap_or("Card").to_string();
                 if let Some(rel_bar) = relations_footer_row(
                     node.item_handle.as_ref(),
                     node.item_id.as_ref(),
                     node.response_count,
                     node.cited_by_count,
-                    heading.to_string(),
+                    heading_hint,
                     !ctx.in_stack_inspector && node.scope_rollup.is_none(),
                     true,
                     ctx,
@@ -1996,7 +2017,18 @@ fn render_ui_node<'a>(
             is_set,
             truncated_count,
         } => {
-            let ignore_overrides = ctx.hide_root_collection_bar && node.id == tree.root;
+            let has_inline_prose = !ctx.in_stack_inspector
+                && !*is_set
+                && *truncated_count == 0
+                && !*supports_table
+                && *default_mode == CollectionMode::List
+                && items.iter().any(|cid| {
+                    tree.nodes.get(*cid as usize).is_some_and(|cn| {
+                        matches!(cn.kind, UiKind::Text { .. } | UiKind::Markdown { .. })
+                    })
+                });
+            let ignore_overrides =
+                (ctx.hide_root_collection_bar && node.id == tree.root) || has_inline_prose;
             let active_mode = if ignore_overrides {
                 *default_mode
             } else {
@@ -3420,6 +3452,58 @@ pub(crate) fn format_pill_paren_label(pill: &StackPill) -> String {
     } else {
         format!("{} ({})", pill.type_name, pill.summary)
     }
+}
+
+pub(crate) fn is_prose_assoc_field(key: &str, node: &UiNode, is_headerless: bool) -> bool {
+    match &node.kind {
+        UiKind::Markdown { .. } => true,
+        UiKind::Text { value, .. } => {
+            is_headerless
+                || value.contains('\n')
+                || value.chars().count() > 48
+                || matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "text"
+                        | "body"
+                        | "prompt"
+                        | "message"
+                        | "caption"
+                        | "note"
+                        | "description"
+                        | "summary"
+                        | "comment"
+                        | "question"
+                )
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn should_hide_adhoc_field_label(key: &str, is_headerless: bool) -> bool {
+    is_headerless
+        && matches!(
+            key.to_ascii_lowercase().as_str(),
+            "text"
+                | "body"
+                | "prompt"
+                | "message"
+                | "caption"
+                | "note"
+                | "comment"
+                | "image"
+                | "images"
+                | "photo"
+                | "photos"
+                | "screenshot"
+                | "screenshots"
+                | "media"
+                | "attachment"
+                | "attachments"
+                | "file"
+                | "files"
+                | "audio"
+                | "voice"
+        )
 }
 
 pub(crate) fn scalar_preview(node: &UiNode) -> Option<String> {

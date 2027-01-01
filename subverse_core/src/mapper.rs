@@ -1090,7 +1090,18 @@ pub fn summarize_stack_item(
                                 .get("name")
                                 .filter(|v| item_as_str(v).as_deref() != Some(""))
                         })
+                        .or_else(|| {
+                            entries
+                                .get("text")
+                                .or_else(|| entries.get("body"))
+                                .or_else(|| entries.get("prompt"))
+                                .or_else(|| entries.get("caption"))
+                                .or_else(|| entries.get("note"))
+                                .filter(|v| item_as_str(v).is_some_and(|s| !s.trim().is_empty()))
+                        })
                         .and_then(item_as_str)
+                        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                        .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| format!("{} fields", entries.len()));
                     (
                         capitalize_first(&raw_t),
@@ -3053,19 +3064,117 @@ impl<'a> ArenaBuilder<'a> {
         }
 
         // Smart Structural AssociationCard (or crisp KeyValueCard for shallow Stack Inspector without media/metric):
-        let type_label = entries
-            .get("type")
-            .and_then(item_as_str)
-            .map(|s| capitalize_first(&s));
+        let raw_type_name = entries.get("type").and_then(item_as_str);
+        let is_note_or_comment = raw_type_name
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("note") || t.eq_ignore_ascii_case("comment"));
         let title = entries
             .get("name")
             .filter(|v| item_as_str(v).as_deref() != Some(""))
             .or_else(|| entries.get("title"))
-            .and_then(item_as_str);
-        let description = entries
-            .get("description")
-            .or_else(|| entries.get("note"))
-            .and_then(item_as_str);
+            .and_then(item_as_str)
+            .filter(|s| !s.trim().is_empty());
+
+        let is_skipped_assoc_meta_key = |k: &str| -> bool {
+            matches!(
+                k,
+                "type"
+                    | "id"
+                    | "name"
+                    | "title"
+                    | "blob_stream_id"
+                    | "blob_key"
+                    | "blob_pubkey"
+                    | "contact_stream_id"
+                    | "contact_key"
+                    | "contact_pubkey"
+                    | "calendar_stream_id"
+                    | "calendar_key"
+                    | "calendar_pubkey"
+                    | "vcard"
+                    | "ics"
+                    | "rrule_raw"
+                    | "source_id"
+                    | "start_epoch_ms"
+                    | "end_epoch_ms"
+                    | "time_range"
+                    | "doc_stream_id"
+                    | "doc_key"
+                    | "doc_pubkey"
+                    | "responds_to"
+                    | "reply_to"
+                    | "part_of"
+                    | "scope?"
+                    | "is_scope"
+                    | "branch_on_input?"
+                    | "branch_on_input"
+                    | "no_branch?"
+                    | "no_branch"
+                    | "replace"
+                    | "replace_key"
+                    | "half_life"
+                    | "half_life_seconds"
+                    | "notify"
+                    | "notify?"
+                    | "active_status"
+                    | "view_mode"
+                    | "child_view_mode"
+                    | "format"
+                    | "markdown?"
+            )
+        };
+
+        // Plain text `[type "Note"]` / `[type "Comment"]` with no extra media/fields renders directly as Text/Markdown.
+        if !self.shallow_drilldown && is_note_or_comment && title.is_none() {
+            let visible_keys: Vec<&str> = entries
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !is_skipped_assoc_meta_key(k))
+                .collect();
+            if visible_keys.len() == 1 && matches!(visible_keys[0], "text" | "body") {
+                if let Some(body_str) = entries.get(visible_keys[0]).and_then(item_as_str) {
+                    let is_md = entries
+                        .get("format")
+                        .and_then(item_as_str)
+                        .is_some_and(|f| {
+                            f.eq_ignore_ascii_case("markdown") || f.eq_ignore_ascii_case("md")
+                        })
+                        || entries.get("markdown?").is_some_and(item_as_bool);
+                    if is_md {
+                        let parsed = markdown_doc::parse_markdown_raw(&body_str);
+                        return self.alloc_at_depth(
+                            UiKind::Markdown {
+                                blocks: parsed.blocks,
+                                raw_markdown: body_str,
+                            },
+                            raw_opt,
+                            depth,
+                        );
+                    }
+                    return self.alloc_at_depth(
+                        UiKind::Text {
+                            value: body_str,
+                            monospace: false,
+                        },
+                        raw_opt,
+                        depth,
+                    );
+                }
+            }
+        }
+
+        let type_label = raw_type_name
+            .filter(|_| !is_note_or_comment || title.is_some())
+            .map(|s| capitalize_first(&s));
+        let has_card_header = title.is_some() || type_label.is_some();
+        let description = if has_card_header {
+            entries
+                .get("description")
+                .or_else(|| entries.get("note"))
+                .and_then(item_as_str)
+        } else {
+            None
+        };
 
         if self.shallow_drilldown && !entries.contains_key("blob_stream_id") && !entries.contains_key("price") {
             let mut orig_literals: HashMap<String, String> = HashMap::new();
@@ -3143,55 +3252,12 @@ impl<'a> ArenaBuilder<'a> {
         let mut fields: Vec<UiField> = Vec::new();
 
         for (k, v) in entries.iter() {
-            if matches!(
-                k.as_str(),
-                "type"
-                    | "id"
-                    | "name"
-                    | "title"
-                    | "description"
-                    | "note"
-                    | "blob_stream_id"
-                    | "blob_key"
-                    | "blob_pubkey"
-                    | "contact_stream_id"
-                    | "contact_key"
-                    | "contact_pubkey"
-                    | "calendar_stream_id"
-                    | "calendar_key"
-                    | "calendar_pubkey"
-                    | "vcard"
-                    | "ics"
-                    | "rrule_raw"
-                    | "source_id"
-                    | "start_epoch_ms"
-                    | "end_epoch_ms"
-                    | "time_range"
-                    | "doc_stream_id"
-                    | "doc_key"
-                    | "doc_pubkey"
-                    | "responds_to"
-                    | "reply_to"
-                    | "part_of"
-                    | "scope?"
-                    | "is_scope"
-                    | "branch_on_input?"
-                    | "branch_on_input"
-                    | "no_branch?"
-                    | "no_branch"
-                    | "replace"
-                    | "replace_key"
-                    | "half_life"
-                    | "half_life_seconds"
-                    | "notify"
-                    | "notify?"
-                    | "active_status"
-                    | "view_mode"
-                    | "child_view_mode"
-            ) {
+            if is_skipped_assoc_meta_key(k.as_str())
+                || (has_card_header && matches!(k.as_str(), "description" | "note"))
+            {
                 continue;
             }
-            if k == "price" && metric_node.is_none() {
+            if has_card_header && k == "price" && metric_node.is_none() {
                 if let Some(n) = item_as_i64(v) {
                     metric_node = Some(self.alloc(
                         UiKind::Money {
@@ -3210,11 +3276,13 @@ impl<'a> ArenaBuilder<'a> {
             let child_kind = &self.nodes[child_id as usize].kind;
             match child_kind {
                 UiKind::Image { .. } | UiKind::Video { .. } | UiKind::Audio { .. }
-                    if media_node.is_none() =>
+                    if has_card_header && media_node.is_none() =>
                 {
                     media_node = Some(child_id);
                 }
-                UiKind::Money { .. } | UiKind::Timestamp { .. } if metric_node.is_none() => {
+                UiKind::Money { .. } | UiKind::Timestamp { .. }
+                    if has_card_header && metric_node.is_none() =>
+                {
                     metric_node = Some(child_id);
                 }
                 _ => {

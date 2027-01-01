@@ -645,11 +645,24 @@ pub(crate) fn serialize_for_conversation(
     persona_root: Option<&str>,
     item: Item,
 ) -> Result<Item, String> {
-    if is_non_stream_pipe(&item) {
+    if mapper::contains_non_stream_pipe(&item) {
         return Err(
             "Non-stream pipes are local handles and cannot be sent into a conversation."
                 .to_string(),
         );
+    }
+    let prepared = serialize_for_conversation_rec(db_path, persona_root, item, 0)?;
+    Ok(normalize_wire_item(prepared))
+}
+
+fn serialize_for_conversation_rec(
+    db_path: &Path,
+    persona_root: Option<&str>,
+    item: Item,
+    depth: u8,
+) -> Result<Item, String> {
+    if depth > 8 {
+        return Ok(item);
     }
     match item {
         Item::StreamIn(ref s) => serialize_stream_capability(&item, &s.stream_id, s.id_bytes_32()),
@@ -677,12 +690,41 @@ pub(crate) fn serialize_for_conversation(
                         }
                     }
                 }
+                let enriched = enrich_pim_item_summary_sync(db_path, persona_root, other);
+                if let Some(en_entries) = extract_assoc_entries(&enriched) {
+                    let mut pairs = Vec::with_capacity(en_entries.len());
+                    for (k, v) in en_entries {
+                        let next_v = if is_crypto_bytes_key(&k) {
+                            v
+                        } else {
+                            serialize_for_conversation_rec(db_path, persona_root, v, depth + 1)?
+                        };
+                        pairs.push((key_item_from_str(&k), next_v));
+                    }
+                    return Ok(assoc::Association::derive_iter(pairs).fit());
+                }
+                return Ok(enriched);
             }
-            Ok(normalize_wire_item(enrich_pim_item_summary_sync(
-                db_path,
-                persona_root,
-                other,
-            )))
+            if let Item::List(l) = other {
+                // Reject raw unevaluated lists containing Words/Programs only when non-stream pipes exist (checked above);
+                // recursively serialize elements inside value lists (e.g. `[<Image> <StreamIn> "note"]`).
+                if l.iter()
+                    .any(|el| matches!(el, Item::Word(_) | Item::Program(_)))
+                {
+                    return Ok(Item::List(l));
+                }
+                let mut elems = Vec::with_capacity(l.len());
+                for elem in l.iter().cloned() {
+                    elems.push(serialize_for_conversation_rec(
+                        db_path,
+                        persona_root,
+                        elem,
+                        depth + 1,
+                    )?);
+                }
+                return Ok(List::derive_iter(elems).fit());
+            }
+            Ok(other)
         }
     }
 }
@@ -872,32 +914,67 @@ pub(crate) fn bundle_pim_substream_if_needed(
     persona_root: Option<&str>,
     item: Item,
 ) -> Item {
-    if let Some(entries) = extract_assoc_entries(&item) {
-        if entries
-            .get("type")
-            .and_then(item_as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("message"))
+    bundle_pim_substream_rec(peer_assoc, db_path, persona_root, item, 0)
+}
+
+fn bundle_pim_substream_rec(
+    peer_assoc: &Item,
+    db_path: &Path,
+    persona_root: Option<&str>,
+    item: Item,
+    depth: u8,
+) -> Item {
+    if depth > 6 {
+        return item;
+    }
+    if let Some((prefix, graph_events, map)) = prepare_pim_bundle_graph(db_path, persona_root, &item)
+    {
+        if let Ok((_, sid, pk, key_opt)) = create_populated_stream(peer_assoc, true, &graph_events)
         {
-            if let Some(inner) = entries.get("content").cloned() {
-                let bundled =
-                    bundle_pim_substream_if_needed(peer_assoc, db_path, persona_root, inner);
-                let mut map = entries;
-                map.insert("content".to_string(), bundled);
-                return assoc::Association::derive_iter(
-                    map.into_iter().map(|(k, v)| (key_item_from_str(&k), v)),
-                )
-                .fit();
+            return attach_pim_substream_fields(prefix, map, sid, pk, key_opt);
+        }
+        return item;
+    }
+    if let Some(entries) = extract_assoc_entries(&item) {
+        let mut changed = false;
+        let mut pairs = Vec::with_capacity(entries.len());
+        for (k, v) in entries {
+            if !is_crypto_bytes_key(&k) && matches!(v, Item::Assoc(_) | Item::List(_)) {
+                let next_v =
+                    bundle_pim_substream_rec(peer_assoc, db_path, persona_root, v.clone(), depth + 1);
+                if next_v != v {
+                    changed = true;
+                }
+                pairs.push((key_item_from_str(&k), next_v));
+            } else {
+                pairs.push((key_item_from_str(&k), v));
             }
         }
+        if changed {
+            return assoc::Association::derive_iter(pairs).fit();
+        }
+        return item;
     }
-    let Some((prefix, graph_events, map)) = prepare_pim_bundle_graph(db_path, persona_root, &item)
-    else {
-        return item;
-    };
-    let Ok((_, sid, pk, key_opt)) = create_populated_stream(peer_assoc, true, &graph_events) else {
-        return item;
-    };
-    attach_pim_substream_fields(prefix, map, sid, pk, key_opt)
+    if let Item::List(l) = item {
+        let mut changed = false;
+        let mut elems = Vec::with_capacity(l.len());
+        for elem in l.iter().cloned() {
+            let next_el = if matches!(elem, Item::Assoc(_) | Item::List(_)) {
+                bundle_pim_substream_rec(peer_assoc, db_path, persona_root, elem.clone(), depth + 1)
+            } else {
+                elem.clone()
+            };
+            if next_el != elem {
+                changed = true;
+            }
+            elems.push(next_el);
+        }
+        if changed {
+            return List::derive_iter(elems).fit();
+        }
+        return Item::List(l);
+    }
+    item
 }
 
 /// Async variant of `bundle_pim_substream_if_needed` (call outside `self.inner.lock()`).
@@ -907,39 +984,84 @@ pub(crate) async fn bundle_pim_substream_if_needed_async(
     persona_root: Option<&str>,
     item: Item,
 ) -> Item {
-    if let Some(entries) = extract_assoc_entries(&item) {
-        if entries
-            .get("type")
-            .and_then(item_as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("message"))
-        {
-            if let Some(inner) = entries.get("content").cloned() {
-                let bundled = Box::pin(bundle_pim_substream_if_needed_async(
-                    peer_assoc,
-                    db_path,
-                    persona_root,
-                    inner,
-                ))
-                .await;
-                let mut map = entries;
-                map.insert("content".to_string(), bundled);
-                return assoc::Association::derive_iter(
-                    map.into_iter().map(|(k, v)| (key_item_from_str(&k), v)),
-                )
-                .fit();
-            }
+    bundle_pim_substream_rec_async(peer_assoc, db_path, persona_root, item, 0).await
+}
+
+fn bundle_pim_substream_rec_async<'a>(
+    peer_assoc: &'a Item,
+    db_path: &'a Path,
+    persona_root: Option<&'a str>,
+    item: Item,
+    depth: u8,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Item> + Send + 'a>> {
+    Box::pin(async move {
+        if depth > 6 {
+            return item;
         }
-    }
-    let Some((prefix, graph_events, map)) = prepare_pim_bundle_graph(db_path, persona_root, &item)
-    else {
-        return item;
-    };
-    let Ok((_, sid, pk, key_opt)) =
-        create_populated_stream_async(peer_assoc, true, &graph_events).await
-    else {
-        return item;
-    };
-    attach_pim_substream_fields(prefix, map, sid, pk, key_opt)
+        if let Some((prefix, graph_events, map)) =
+            prepare_pim_bundle_graph(db_path, persona_root, &item)
+        {
+            if let Ok((_, sid, pk, key_opt)) =
+                create_populated_stream_async(peer_assoc, true, &graph_events).await
+            {
+                return attach_pim_substream_fields(prefix, map, sid, pk, key_opt);
+            }
+            return item;
+        }
+        if let Some(entries) = extract_assoc_entries(&item) {
+            let mut changed = false;
+            let mut pairs = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                if !is_crypto_bytes_key(&k) && matches!(v, Item::Assoc(_) | Item::List(_)) {
+                    let next_v = bundle_pim_substream_rec_async(
+                        peer_assoc,
+                        db_path,
+                        persona_root,
+                        v.clone(),
+                        depth + 1,
+                    )
+                    .await;
+                    if next_v != v {
+                        changed = true;
+                    }
+                    pairs.push((key_item_from_str(&k), next_v));
+                } else {
+                    pairs.push((key_item_from_str(&k), v));
+                }
+            }
+            if changed {
+                return assoc::Association::derive_iter(pairs).fit();
+            }
+            return item;
+        }
+        if let Item::List(l) = item {
+            let mut changed = false;
+            let mut elems = Vec::with_capacity(l.len());
+            for elem in l.iter().cloned() {
+                let next_el = if matches!(elem, Item::Assoc(_) | Item::List(_)) {
+                    bundle_pim_substream_rec_async(
+                        peer_assoc,
+                        db_path,
+                        persona_root,
+                        elem.clone(),
+                        depth + 1,
+                    )
+                    .await
+                } else {
+                    elem.clone()
+                };
+                if next_el != elem {
+                    changed = true;
+                }
+                elems.push(next_el);
+            }
+            if changed {
+                return List::derive_iter(elems).fit();
+            }
+            return Item::List(l);
+        }
+        item
+    })
 }
 
 pub(crate) fn serialize_stream_capability_from_store(

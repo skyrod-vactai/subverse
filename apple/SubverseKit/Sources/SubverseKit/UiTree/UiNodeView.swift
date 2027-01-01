@@ -1017,6 +1017,12 @@ public struct UiNodeView: View {
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
     }
 
+    private static let anonymousAdHocFieldKeys: Set<String> = [
+        "text", "body", "prompt", "message", "caption", "note", "comment",
+        "image", "images", "photo", "photos", "screenshot", "screenshots",
+        "media", "attachment", "attachments", "file", "files", "audio", "voice",
+    ]
+
     private func associationCard(
         typeLabel: String?,
         title: String?,
@@ -1025,30 +1031,34 @@ public struct UiNodeView: View {
         description: String?,
         fields: [UiField]
     ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let isHeaderless = (title ?? "").isEmpty && (typeLabel ?? "").isEmpty
+        let showHeaderBar = !isHeaderless || metricNode != nil || (depth == 0 && node.itemHandle != nil)
+        return VStack(alignment: .leading, spacing: 8) {
             if let mediaId = mediaNode, let media = nodeMap[mediaId] {
                 UiNodeView(node: media, nodeMap: nodeMap, inStackContext: inStackContext, callbacks: callbacks, depth: depth + 1)
             }
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    if (inStackContext || (title ?? "").isEmpty), let typeLabel, !typeLabel.isEmpty {
-                        Text(typeLabel)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .textCase(.uppercase)
+            if showHeaderBar {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if (inStackContext || (title ?? "").isEmpty), let typeLabel, !typeLabel.isEmpty {
+                            Text(typeLabel)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .textCase(.uppercase)
+                        }
+                        if let title, !title.isEmpty {
+                            Text(title)
+                                .font(.headline)
+                                .textSelection(.enabled)
+                        }
                     }
-                    if let title, !title.isEmpty {
-                        Text(title)
-                            .font(.headline)
-                            .textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    if let metricId = metricNode, let metric = nodeMap[metricId] {
+                        UiNodeView(node: metric, nodeMap: nodeMap, inStackContext: inStackContext, callbacks: callbacks, depth: depth + 1)
                     }
-                }
-                Spacer(minLength: 4)
-                if let metricId = metricNode, let metric = nodeMap[metricId] {
-                    UiNodeView(node: metric, nodeMap: nodeMap, inStackContext: inStackContext, callbacks: callbacks, depth: depth + 1)
-                }
-                if let handle = node.itemHandle {
-                    plusStackButton(handle: handle)
+                    if depth == 0, let handle = node.itemHandle {
+                        plusStackButton(handle: handle)
+                    }
                 }
             }
             if let description, !description.isEmpty {
@@ -1058,12 +1068,23 @@ public struct UiNodeView: View {
                     .textSelection(.enabled)
             }
             if !fields.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
                     ForEach(fields, id: \.key) { field in
                         if let val = nodeMap[field.valueNode] {
-                            if case .progressBar = val.kind {
+                            let hideLabel: Bool = {
+                                if case .progressBar = val.kind { return true }
+                                return isHeaderless && Self.anonymousAdHocFieldKeys.contains(field.key.lowercased())
+                            }()
+                            if hideLabel {
                                 UiNodeView(node: val, nodeMap: nodeMap, inStackContext: inStackContext, callbacks: callbacks, depth: depth + 1)
                                     .frame(maxWidth: .infinity, alignment: .leading)
+                            } else if isHeaderless {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(field.key)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                    UiNodeView(node: val, nodeMap: nodeMap, inStackContext: inStackContext, callbacks: callbacks, depth: depth + 1)
+                                }
                             } else {
                                 HStack(alignment: .top, spacing: 8) {
                                     Text(field.key)

@@ -687,16 +687,75 @@ pub(crate) fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
                         "description",
                         "text",
                         "body",
+                        "prompt",
+                        "message",
+                        "question",
+                        "comment",
                         "caption",
                         "note",
                         "detail",
                         "status",
                     ]);
-                    match (primary, secondary) {
-                        (Some(p), Some(s)) if p != s => format!("{p} — {s}"),
-                        (Some(p), _) => p,
-                        (None, Some(s)) => s,
-                        (None, None) => {
+                    let mut embedded_media_glyph: Option<&'static str> = None;
+                    let mut embedded_media_summaries: Vec<String> = Vec::new();
+                    let mut inspect_embedded_val = |val: &Item| {
+                        let Some(ve) = extract_assoc_entries(val) else {
+                            return;
+                        };
+                        let vt = ve
+                            .get("type")
+                            .and_then(item_as_str)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_lowercase();
+                        let glyph = match vt.as_str() {
+                            "image" | "photo" => Some("🖼️"),
+                            "audio" | "voice" | "voicenote" => Some("🎙️"),
+                            "video" => Some("🎬"),
+                            "file" | "fileattachment" | "attachment" | "storedfile" | "rawfile" => {
+                                Some("📎")
+                            }
+                            _ => None,
+                        };
+                        if let Some(g) = glyph {
+                            if embedded_media_glyph.is_none() {
+                                embedded_media_glyph = Some(g);
+                            }
+                            let sub_s = preview_summary_for_item(db_path, val);
+                            if !sub_s.is_empty() {
+                                embedded_media_summaries.push(sub_s);
+                            }
+                        }
+                    };
+                    for v in entries.values() {
+                        if let Item::List(vl) = v {
+                            if extract_assoc_entries(v).is_none() {
+                                for elem in vl.iter() {
+                                    inspect_embedded_val(elem);
+                                }
+                                continue;
+                            }
+                        }
+                        inspect_embedded_val(v);
+                    }
+                    let base_text = match (primary, secondary) {
+                        (Some(p), Some(s)) if p != s => Some(format!("{p} — {s}")),
+                        (Some(p), _) => Some(p),
+                        (None, Some(s)) => Some(s),
+                        (None, None) => None,
+                    };
+                    match (base_text, embedded_media_glyph) {
+                        (Some(txt), Some(g)) if !txt.starts_with(g) => format!("{g} {txt}"),
+                        (Some(txt), _) => txt,
+                        (None, _) if !embedded_media_summaries.is_empty() => {
+                            let first = &embedded_media_summaries[0];
+                            if embedded_media_summaries.len() > 1 {
+                                format!("{first} (+{} more)", embedded_media_summaries.len() - 1)
+                            } else {
+                                first.clone()
+                            }
+                        }
+                        (None, _) => {
                             if !raw_t.trim().is_empty() {
                                 humanize_camel_type(&raw_t)
                             } else {
@@ -708,21 +767,60 @@ pub(crate) fn preview_summary_for_item(db_path: &Path, item: &Item) -> String {
             } else if let Item::List(l) = other {
                 if l.is_empty() {
                     String::new()
-                } else if let Some(first) = l.front() {
-                    if extract_assoc_entries(first).is_some() {
-                        let first_sum = preview_summary_for_item(db_path, first);
-                        if !first_sum.is_empty() && l.len() > 1 {
-                            format!("{first_sum} (+{} more)", l.len() - 1)
-                        } else {
-                            first_sum
+                } else {
+                    let mut prose_parts: Vec<String> = Vec::new();
+                    let mut media_glyph: Option<&'static str> = None;
+                    let mut elem_summaries: Vec<String> = Vec::new();
+                    for elem in l.iter() {
+                        if let Item::String(s) = elem {
+                            let cleaned = clean_preview_prose(s);
+                            if !cleaned.is_empty() {
+                                prose_parts.push(cleaned);
+                            }
+                            continue;
                         }
-                    } else if matches!(first, Item::String(_)) {
-                        preview_summary_for_item(db_path, first)
+                        if let Some(ee) = extract_assoc_entries(elem) {
+                            let et = ee
+                                .get("type")
+                                .and_then(item_as_str)
+                                .unwrap_or_default()
+                                .trim()
+                                .to_ascii_lowercase();
+                            let g = match et.as_str() {
+                                "image" | "photo" => Some("🖼️"),
+                                "audio" | "voice" | "voicenote" => Some("🎙️"),
+                                "video" => Some("🎬"),
+                                "file" | "fileattachment" | "attachment" | "storedfile"
+                                | "rawfile" => Some("📎"),
+                                _ => None,
+                            };
+                            if media_glyph.is_none() && g.is_some() {
+                                media_glyph = g;
+                            }
+                            let es = preview_summary_for_item(db_path, elem);
+                            if !es.is_empty() {
+                                elem_summaries.push(es);
+                            }
+                        }
+                    }
+                    if !prose_parts.is_empty() {
+                        let txt = prose_parts.join(" ");
+                        if let Some(g) = media_glyph {
+                            format!("{g} {txt}")
+                        } else {
+                            txt
+                        }
+                    } else if !elem_summaries.is_empty() {
+                        let first_sum = &elem_summaries[0];
+                        let total_rest = l.len().saturating_sub(1);
+                        if total_rest > 0 {
+                            format!("{first_sum} (+{total_rest} more)")
+                        } else {
+                            first_sum.clone()
+                        }
                     } else {
                         String::new()
                     }
-                } else {
-                    String::new()
                 }
             } else if let Item::Word(w) = other {
                 let s = w.data.as_ref();
