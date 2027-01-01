@@ -362,7 +362,6 @@ pub enum OnboardingAction {
     QrSelectExistingPersona(String),
     QrSelectNewNamedMode,
     QrNewPersonaNameChanged(String),
-    QrNewPersonaGlyphChanged(String),
     QrCreateAndSelectNewNamed,
     QrConfirmNameChanged(String),
     QrIntroPolicyChanged(IntroPolicy),
@@ -1091,7 +1090,7 @@ pub fn view_qr_intro_modal<'a>(
             let lbl = if persona.is_anonymous {
                 format!("🕶️ {}", persona.display_name)
             } else {
-                format!("{} {}", persona.avatar_glyph, persona.display_name)
+                persona.display_name.clone()
             };
             let base = button(text(lbl).size(11)).padding([4, 9]);
             let btn = if selected {
@@ -1124,10 +1123,6 @@ pub fn view_qr_intro_modal<'a>(
         if new_named_sel {
             picker_col = picker_col.push(
                 row![
-                    text_input("🙂", &ui.qr_new_persona_glyph)
-                        .size(12)
-                        .width(Length::Fixed(48.0))
-                        .on_input(OnboardingAction::QrNewPersonaGlyphChanged),
                     text_input("New persona name…", &ui.qr_new_persona_name)
                         .size(12)
                         .width(Length::Fill)

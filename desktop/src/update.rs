@@ -660,10 +660,7 @@ impl SubverseDesktop {
                 match self.node.set_active_persona(root) {
                     Ok(info) => {
                         self.last_error = None;
-                        self.status_note = Some(format!(
-                            "Acting as {} {}",
-                            info.avatar_glyph, info.display_name
-                        ));
+                        self.status_note = Some(format!("Acting as {}", info.display_name));
                     }
                     Err(msg) => {
                         self.last_error = Some(msg);
@@ -741,8 +738,8 @@ impl SubverseDesktop {
                         self.new_persona_glyph = "🙂".to_string();
                         self.last_error = None;
                         self.status_note = Some(format!(
-                            "Created & switched to {} {}",
-                            info.avatar_glyph, info.display_name
+                            "Created & switched to {}",
+                            info.display_name
                         ));
                     }
                     Err(msg) => {
@@ -2611,8 +2608,7 @@ impl SubverseDesktop {
                                 self.refresh_stack_and_suggestions();
                                 let verb = if created { "Created & sealed" } else { "Updated" };
                                 self.status_note = Some(format!(
-                                    "{verb} public profile for {} {}",
-                                    self.active_persona.avatar_glyph,
+                                    "{verb} public profile for {}",
                                     self.active_persona.display_name
                                 ));
                             }
@@ -2678,9 +2674,6 @@ impl SubverseDesktop {
                 }
                 OnboardingAction::QrNewPersonaNameChanged(v) => {
                     self.onboarding.qr_new_persona_name = v;
-                }
-                OnboardingAction::QrNewPersonaGlyphChanged(v) => {
-                    self.onboarding.qr_new_persona_glyph = v;
                 }
                 OnboardingAction::QrCreateAndSelectNewNamed => {
                     let choice = IntroIdentityChoice::NewNamed {

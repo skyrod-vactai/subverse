@@ -255,14 +255,9 @@ public struct PersonaIdentitySheet: View {
                             VisualHashAvatar(rootId: p.rootAddress, size: 30)
                         }
                         VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 5) {
-                                if !p.avatarGlyph.isEmpty {
-                                    Text(p.avatarGlyph)
-                                }
-                                Text(p.displayName)
-                                    .font(.body.weight(p.isActive ? .semibold : .regular))
-                                    .foregroundStyle(.primary)
-                            }
+                            Text(p.displayName)
+                                .font(.body.weight(p.isActive ? .semibold : .regular))
+                                .foregroundStyle(.primary)
                             Text(p.isAnonymous ? (p.rootPublished ? "Anonymous · Published" : "Anonymous · Unpublished (Zero Footprint)") : p.rootAddress)
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(.secondary)

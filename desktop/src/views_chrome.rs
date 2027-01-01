@@ -785,7 +785,7 @@ impl SubverseDesktop {
                     let chip_lbl = if per.is_anonymous {
                         format!("🕶️ {}", per.display_name)
                     } else {
-                        format!("{} {}", per.avatar_glyph, per.display_name)
+                        per.display_name.clone()
                     };
                     let chip_base = button(text(chip_lbl).size(11)).padding([4, 9]);
                     let chip_btn = if per.is_active {
@@ -828,10 +828,6 @@ impl SubverseDesktop {
                 let new_persona_row_opt: Option<Element<'_, Message>> = if self.new_persona_form_open {
                     Some(
                         row![
-                            text_input("🙂", &self.new_persona_glyph)
-                                .size(12)
-                                .width(Length::Fixed(48.0))
-                                .on_input(Message::NewPersonaGlyphChanged),
                             text_input("New named persona label…", &self.new_persona_name)
                                 .size(12)
                                 .width(Length::Fixed(240.0))
@@ -875,7 +871,7 @@ impl SubverseDesktop {
                             .into_iter()
                             .map(|per| {
                                 button(
-                                    text(format!("🔗 {} {}", per.avatar_glyph, per.display_name))
+                                    text(format!("🔗 {}", per.display_name))
                                         .size(11),
                                 )
                                 .padding([4, 9])
@@ -1199,7 +1195,7 @@ impl SubverseDesktop {
                                 let badge_lbl = if owner.is_anonymous {
                                     format!("🕶️ {}", owner.display_name)
                                 } else {
-                                    format!("{} {}", owner.avatar_glyph, owner.display_name)
+                                    owner.display_name.clone()
                                 };
                                 title_row = title_row.push(
                                     container(text(badge_lbl).size(10).color(p.text_muted))

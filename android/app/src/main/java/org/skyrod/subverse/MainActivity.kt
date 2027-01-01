@@ -3154,7 +3154,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             size = 32.dp
                         )
                         Text(
-                            text = "${curPersona?.avatarGlyph ?: ""} $curDisplayName".trim(),
+                            text = curDisplayName,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
@@ -3166,7 +3166,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                         size = 64.dp
                     )
                     Text(
-                        text = if (curIsAnon) "🕶️ $curDisplayName (Anonymous)" else "${curPersona?.avatarGlyph ?: ""} $curDisplayName".trim(),
+                        text = if (curIsAnon) "🕶️ $curDisplayName (Anonymous)" else curDisplayName,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
@@ -3200,7 +3200,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                             val chipLabel = if (per.isAnonymous) {
                                 "🕶️ ${per.displayName}"
                             } else {
-                                "${per.avatarGlyph} ${per.displayName}"
+                                per.displayName
                             }
                             FilterChip(
                                 selected = per.isActive,
@@ -3315,7 +3315,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                                         },
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                                     ) {
-                                        Text("🔗 ${per.avatarGlyph} ${per.displayName}", style = MaterialTheme.typography.labelSmall)
+                                        Text("🔗 ${per.displayName}", style = MaterialTheme.typography.labelSmall)
                                     }
                                 }
                             }
@@ -4201,7 +4201,7 @@ private fun WeavesScreen(
                                                 text = if (owner.isAnonymous) {
                                                     "🕶️ ${owner.displayName}"
                                                 } else {
-                                                    "${owner.avatarGlyph} ${owner.displayName}"
+                                                    owner.displayName
                                                 },
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -4299,7 +4299,17 @@ private fun WeavesScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(hw.avatarGlyph, style = MaterialTheme.typography.titleMedium)
+                            val hwPeerRoot = hw.peerRootAddress?.takeIf { it.isNotBlank() }
+                            if (hwPeerRoot != null) {
+                                VisualHashBadge(
+                                    rootId = hwPeerRoot,
+                                    label = "${hw.title} Root ID",
+                                    size = 28.dp,
+                                    onClickOverride = { onOpenWeave(hw.weaveId) }
+                                )
+                            } else {
+                                Text(hw.avatarGlyph, style = MaterialTheme.typography.titleMedium)
+                            }
                             Row(
                                 modifier = Modifier.weight(1f),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),

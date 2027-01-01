@@ -767,11 +767,16 @@ pub(crate) fn maybe_evaluate_and_emit_notification(
         } else {
             resolve_author_name_from_map(&author_names, &author_id, wire_sender.as_deref())
         };
+        let notif_glyph = if w.peer_root.is_some() {
+            String::new()
+        } else {
+            w.summary.avatar_glyph.clone()
+        };
         (
             guard.notify_dict.clone(),
             guard.public_identity.clone(),
             w.summary.title.clone(),
-            w.summary.avatar_glyph.clone(),
+            notif_glyph,
             w.category,
             w.summary.is_anonymous,
             eff,
