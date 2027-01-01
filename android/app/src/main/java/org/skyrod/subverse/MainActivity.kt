@@ -321,7 +321,7 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
     val scope = rememberCoroutineScope()
     val netState by host.liveNetwork.collectAsState()
 
-    var activeWeaveId by remember { mutableStateOf<String?>("workspace") }
+    var activeWeaveId by remember { mutableStateOf<String?>(null) }
     var refreshTick by remember { mutableIntStateOf(0) }
     var activeWeaveTick by remember { mutableIntStateOf(0) }
     var weaveListTick by remember { mutableIntStateOf(0) }

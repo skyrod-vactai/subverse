@@ -89,7 +89,7 @@ public final class SubverseRuntime {
         lastWeaveSubmitAt = Date()
     }
 
-    public var selectedWeaveId: String? = "workspace"
+    public var selectedWeaveId: String? = nil
     public var selectedStackSlot: UInt32?
     public var selectedStackSlots: Set<UInt32> = []
     public var stackEditMode: Bool = false
@@ -297,7 +297,7 @@ public final class SubverseRuntime {
             if let sel = selectedId, weaves.contains(where: { $0.weaveId == sel }) {
                 resolvedSel = sel
             } else {
-                resolvedSel = weaves.first?.weaveId
+                resolvedSel = nil
             }
 
             let validInspected: UInt32? = {
@@ -1263,7 +1263,7 @@ public final class SubverseRuntime {
             node.deleteWeave(weaveId: weaveId)
         }.value
         if selectedWeaveId == weaveId {
-            selectedWeaveId = "workspace"
+            selectedWeaveId = nil
         }
         refreshWeaves()
         if outcome.ok {
