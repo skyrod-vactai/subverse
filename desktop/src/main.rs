@@ -312,13 +312,14 @@ struct RelationsModalState {
     target_tree: Option<UiTree>,
 }
 
-struct ResponseDraftState {
-    target_handle: String,
-    target_summary: String,
-    targets: Vec<ResponseTargetOption>,
-    selected_idx: usize,
-    text: String,
-    error: Option<String>,
+pub(crate) struct ResponseDraftState {
+    pub(crate) target_handle: String,
+    #[allow(dead_code)]
+    pub(crate) target_summary: String,
+    pub(crate) targets: Vec<ResponseTargetOption>,
+    pub(crate) selected_idx: usize,
+    pub(crate) text: String,
+    pub(crate) error: Option<String>,
 }
 
 struct SubverseDesktop {

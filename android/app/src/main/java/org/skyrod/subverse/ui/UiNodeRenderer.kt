@@ -72,10 +72,20 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.skyrod.subverse.audio.ActiveAudioPlayback
 import org.skyrod.subverse.ffi.CollectionMode
+import org.skyrod.subverse.ffi.ResponseTargetOption
 import org.skyrod.subverse.ffi.StackPill
 import org.skyrod.subverse.ffi.UiKind
 import org.skyrod.subverse.ffi.UiNode
 import org.skyrod.subverse.ffi.UiTree
+
+data class InlineRespondState(
+    val targetHandle: String,
+    val targetSummary: String,
+    val targets: List<ResponseTargetOption>,
+    val hasStackTos: Boolean,
+    val stackTosSummary: String?,
+    val errorMessage: String? = null
+)
 
 data class UiRenderCallbacks(
     val onTapHandle: (String) -> Unit,
@@ -91,6 +101,10 @@ data class UiRenderCallbacks(
     val onOpenDocReader: ((itemHandle: String?, docId: String) -> Unit)? = null,
     val onOpenCitation: ((targetId: String, itemHandle: String?) -> Unit)? = null,
     val onStartRespond: ((itemHandle: String, summary: String) -> Unit)? = null,
+    val inlineRespond: InlineRespondState? = null,
+    val onCancelRespond: (() -> Unit)? = null,
+    val onSubmitRespondText: ((option: ResponseTargetOption, text: String) -> Unit)? = null,
+    val onSubmitRespondStackTos: ((option: ResponseTargetOption) -> Unit)? = null,
     val onOpenRelations: ((targetId: String, title: String) -> Unit)? = null,
     val onCopyText: ((label: String, text: String) -> Unit)? = null,
     val onOpenImageLightbox: ((title: String, bytes: ByteArray) -> Unit)? = null,
@@ -659,7 +673,8 @@ fun UiNodeView(
                                     citedByCount = citeCnt,
                                     summaryHint = summaryHint,
                                     callbacks = callbacks,
-                                    allowBranch = !callbacks.inStackInspector && node.scopeRollup == null
+                                    allowBranch = !callbacks.inStackInspector && node.scopeRollup == null,
+                                    includeInlineRespond = false
                                 )
                             } else {
                                 Spacer(modifier = Modifier.width(1.dp))
@@ -699,6 +714,13 @@ fun UiNodeView(
                                     )
                                 }
                             }
+                        }
+                        if (showActions) {
+                            InlineRespondSlot(
+                                itemHandle = effHandle,
+                                callbacks = callbacks,
+                                modifier = Modifier.fillMaxWidth()
+                            )
                         }
                     }
                 }

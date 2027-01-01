@@ -116,6 +116,7 @@ public struct DocumentReaderSheet: View {
     @State private var history: [DocumentReaderEntry] = []
     @State private var relations: ItemRelationsView?
     @State private var isLoadingCitation: Bool = false
+    @State private var inlineRespondRequest: RespondRequest?
 
     public init(
         runtime: SubverseRuntime,
@@ -215,7 +216,14 @@ public struct DocumentReaderSheet: View {
                     }
                     if let handle = effectiveRespondHandle(rootNode: rootNode) {
                         Button {
-                            onStartRespond(handle, currentTitle(rootNode: rootNode))
+                            if inlineRespondRequest?.itemHandle == handle {
+                                inlineRespondRequest = nil
+                            } else {
+                                inlineRespondRequest = RespondRequest(
+                                    itemHandle: handle,
+                                    targetSummary: currentTitle(rootNode: rootNode)
+                                )
+                            }
                         } label: {
                             Label("Respond", systemImage: "arrowshape.turn.up.left")
                         }
@@ -223,7 +231,19 @@ public struct DocumentReaderSheet: View {
                     Button("Done") { dismiss() }
                 }
             }
+            .safeAreaInset(edge: .bottom) {
+                if let req = inlineRespondRequest {
+                    InlineRespondBoxView(runtime: runtime, request: req) {
+                        inlineRespondRequest = nil
+                        Task { await reloadRelations() }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial)
+                }
+            }
             .task(id: current.targetId) {
+                inlineRespondRequest = nil
                 await reloadRelations()
             }
         }

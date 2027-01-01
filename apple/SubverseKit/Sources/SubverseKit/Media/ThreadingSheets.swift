@@ -26,6 +26,127 @@ public struct RelationsRequest: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Compact in-place expandable `↩ Respond` box rendered right beneath an item or pinned at the bottom of a Document Reader.
+public struct InlineRespondBoxView: View {
+    @Bindable var runtime: SubverseRuntime
+    public let request: RespondRequest
+    public let onDone: () -> Void
+
+    @State private var targets: [ResponseTargetOption] = []
+    @State private var selectedTargetIndex: Int = 0
+    @State private var responseText: String = ""
+    @State private var errorMessage: String?
+    @State private var isSending: Bool = false
+    @FocusState private var inputFocused: Bool
+
+    public init(
+        runtime: SubverseRuntime,
+        request: RespondRequest,
+        onDone: @escaping () -> Void
+    ) {
+        self.runtime = runtime
+        self.request = request
+        self.onDone = onDone
+    }
+
+    private var selectedTarget: ResponseTargetOption? {
+        guard targets.indices.contains(selectedTargetIndex) else { return nil }
+        return targets[selectedTargetIndex]
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if targets.count > 1 {
+                Picker("Destination", selection: $selectedTargetIndex) {
+                    ForEach(Array(targets.enumerated()), id: \.offset) { idx, opt in
+                        Text(opt.label).tag(idx)
+                    }
+                }
+                .controlSize(.small)
+            }
+
+            TextField("Write a response…", text: $responseText, axis: .vertical)
+                .lineLimit(1...5)
+                .textFieldStyle(.roundedBorder)
+                .focused($inputFocused)
+
+            if let err = errorMessage {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+            }
+
+            HStack(spacing: 8) {
+                Spacer(minLength: 4)
+                if let tos = runtime.stackPills.first, tos.canSendToWeave {
+                    Button {
+                        submitResponse(stackSlot: 0)
+                    } label: {
+                        Text("Send ToS (\(tos.summary))")
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isSending || selectedTarget == nil)
+                }
+                Button("Cancel") {
+                    onDone()
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .disabled(isSending)
+
+                Button("Send") {
+                    submitResponse(stackSlot: nil)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(
+                    isSending
+                        || selectedTarget == nil
+                        || responseText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+        }
+        .padding(10)
+        .background(.background.opacity(0.85), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1)
+        )
+        .task(id: request.itemHandle) {
+            targets = await runtime.responseTargetsAsync(
+                itemHandle: request.itemHandle,
+                activeWeaveId: runtime.selectedWeaveId
+            )
+            selectedTargetIndex = 0
+            inputFocused = true
+        }
+    }
+
+    private func submitResponse(stackSlot: UInt32?) {
+        guard let dest = selectedTarget else { return }
+        isSending = true
+        errorMessage = nil
+        let text = stackSlot == nil ? responseText : ""
+        Task {
+            let err = await runtime.sendResponseAsync(
+                targetHandle: request.itemHandle,
+                destKind: dest.kind,
+                destId: dest.targetId,
+                text: text,
+                stackSlot: stackSlot
+            )
+            isSending = false
+            if let err {
+                errorMessage = err
+            } else {
+                onDone()
+            }
+        }
+    }
+}
+
 /// Cross-stream `↩ Respond` sheet supporting both text replies and sending Stack `#0`
 /// (voice note, document, image, file, or structured item) into any writable weave or Stack `StreamIn` pipe.
 public struct RespondSheetView: View {

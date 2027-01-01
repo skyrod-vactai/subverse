@@ -259,8 +259,11 @@ public struct WeaveDetailView: View {
                     initialEntry: entry,
                     renderCallbacks: renderCallbacks,
                     onStartRespond: { handle, summary in
-                        activeDocumentEntry = nil
-                        activeRespondRequest = RespondRequest(itemHandle: handle, targetSummary: summary)
+                        if activeRespondRequest?.itemHandle == handle {
+                            activeRespondRequest = nil
+                        } else {
+                            activeRespondRequest = RespondRequest(itemHandle: handle, targetSummary: summary)
+                        }
                     }
                 )
             }
@@ -270,9 +273,6 @@ public struct WeaveDetailView: View {
         }
         .sheet(isPresented: $showNotifyPolicySheet) {
             WeaveNotifyPolicySheet(runtime: runtime, weave: weave)
-        }
-        .sheet(item: $activeRespondRequest) { req in
-            RespondSheetView(runtime: runtime, request: req)
         }
         .sheet(item: $activeRelationsRequest) { req in
             ItemRelationsSheetView(
@@ -706,7 +706,21 @@ public struct WeaveDetailView: View {
                 }
             },
             onStartRespond: { handle, summary in
-                activeRespondRequest = RespondRequest(itemHandle: handle, targetSummary: summary)
+                if activeRespondRequest?.itemHandle == handle {
+                    activeRespondRequest = nil
+                } else {
+                    activeRespondRequest = RespondRequest(itemHandle: handle, targetSummary: summary)
+                }
+            },
+            activeRespondHandle: activeRespondRequest?.itemHandle,
+            inlineRespondBuilder: { handle, summary in
+                AnyView(
+                    InlineRespondBoxView(
+                        runtime: runtime,
+                        request: RespondRequest(itemHandle: handle, targetSummary: summary),
+                        onDone: { activeRespondRequest = nil }
+                    )
+                )
             },
             onInspectRelations: { targetId, handle, summary in
                 activeRelationsRequest = RelationsRequest(

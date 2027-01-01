@@ -23,6 +23,8 @@ public struct UiRenderCallbacks: Sendable {
     public var onOpenFileAttachment: @MainActor @Sendable (String) -> Void
     public var onSaveFileAttachment: @MainActor @Sendable (String) -> Void
     public var onStartRespond: @MainActor @Sendable (String, String) -> Void
+    public var activeRespondHandle: String?
+    public var inlineRespondBuilder: (@MainActor @Sendable (String, String) -> AnyView)?
     public var onInspectRelations: @MainActor @Sendable (String, String?, String) -> Void
     public var onInspectIdentity: @MainActor @Sendable (String) -> Void
 
@@ -47,6 +49,8 @@ public struct UiRenderCallbacks: Sendable {
         onOpenFileAttachment: @escaping @MainActor @Sendable (String) -> Void = { _ in },
         onSaveFileAttachment: @escaping @MainActor @Sendable (String) -> Void = { _ in },
         onStartRespond: @escaping @MainActor @Sendable (String, String) -> Void = { _, _ in },
+        activeRespondHandle: String? = nil,
+        inlineRespondBuilder: (@MainActor @Sendable (String, String) -> AnyView)? = nil,
         onInspectRelations: @escaping @MainActor @Sendable (String, String?, String) -> Void = { _, _, _ in },
         onInspectIdentity: @escaping @MainActor @Sendable (String) -> Void = { _ in }
     ) {
@@ -70,6 +74,8 @@ public struct UiRenderCallbacks: Sendable {
         self.onOpenFileAttachment = onOpenFileAttachment
         self.onSaveFileAttachment = onSaveFileAttachment
         self.onStartRespond = onStartRespond
+        self.activeRespondHandle = activeRespondHandle
+        self.inlineRespondBuilder = inlineRespondBuilder
         self.onInspectRelations = onInspectRelations
         self.onInspectIdentity = onInspectIdentity
     }
@@ -539,8 +545,20 @@ public struct UiNodeView: View {
                     in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                 )
 
+                let childNode = nodeMap[contentNode]
+                let effHandle = node.itemHandle ?? childNode?.itemHandle
+                let effId = node.itemId ?? childNode?.itemId
+                let effResp = max(node.responseCount, childNode?.responseCount ?? 0)
+                let effCite = max(node.citedByCount, childNode?.citedByCount ?? 0)
                 if let footerSummary = messageSummaryHint(authorName: authorName, contentNode: contentNode) {
-                    relationsFooterRow(summaryHint: footerSummary, allowBranch: !inStackContext && depth == 0)
+                    relationsFooterRow(
+                        summaryHint: footerSummary,
+                        allowBranch: !inStackContext && depth == 0,
+                        overrideHandle: effHandle,
+                        overrideId: effId,
+                        overrideRespCount: effResp,
+                        overrideCiteCount: effCite
+                    )
                 }
             }
 
@@ -1174,55 +1192,75 @@ public struct UiNodeView: View {
     }
 
     @ViewBuilder
-    private func relationsFooterRow(summaryHint: String, allowBranch: Bool) -> some View {
-        let canRespond = !inStackContext && node.itemHandle != nil && node.itemId != nil
-        let canBranch = allowBranch && node.itemId != nil && node.scopeRollup == nil
-        let hasRelations = node.itemId != nil && (node.responseCount > 0 || node.citedByCount > 0)
+    private func relationsFooterRow(
+        summaryHint: String,
+        allowBranch: Bool,
+        overrideHandle: String? = nil,
+        overrideId: String? = nil,
+        overrideRespCount: UInt32? = nil,
+        overrideCiteCount: UInt32? = nil
+    ) -> some View {
+        let effHandle = overrideHandle ?? node.itemHandle
+        let effId = overrideId ?? node.itemId
+        let effResp = overrideRespCount ?? node.responseCount
+        let effCite = overrideCiteCount ?? node.citedByCount
+        let canRespond = !inStackContext && effHandle != nil && effId != nil
+        let canBranch = allowBranch && effId != nil && node.scopeRollup == nil
+        let hasRelations = effId != nil && (effResp > 0 || effCite > 0)
+        let isRespondingHere = effHandle != nil && callbacks.activeRespondHandle == effHandle
 
-        if canRespond || canBranch || hasRelations {
-            HStack(spacing: 8) {
-                if canRespond, let handle = node.itemHandle {
-                    Button {
-                        callbacks.onStartRespond(handle, summaryHint)
-                    } label: {
-                        Label("Respond", systemImage: "arrowshape.turn.up.left")
-                            .font(.caption2)
+        if canRespond || canBranch || hasRelations || isRespondingHere {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    if canRespond, let handle = effHandle {
+                        Button {
+                            callbacks.onStartRespond(handle, summaryHint)
+                        } label: {
+                            Label("Respond", systemImage: "arrowshape.turn.up.left")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(isRespondingHere ? Color.accentColor : .secondary)
                     }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
+
+                    if canBranch, let tid = effId {
+                        Button {
+                            callbacks.onFocusScope(tid)
+                        } label: {
+                            Label("Branch", systemImage: "arrow.triangle.branch")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.secondary)
+                    }
+
+                    if let tid = effId, effResp > 0 {
+                        Button {
+                            callbacks.onInspectRelations(tid, effHandle, summaryHint)
+                        } label: {
+                            Label("\(effResp)", systemImage: "bubble.right")
+                                .font(.caption2.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+
+                    if let tid = effId, effCite > 0 {
+                        Button {
+                            callbacks.onInspectRelations(tid, effHandle, summaryHint)
+                        } label: {
+                            Label("\(effCite)", systemImage: "link")
+                                .font(.caption2.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
                 }
-
-                if canBranch, let tid = node.itemId {
-                    Button {
-                        callbacks.onFocusScope(tid)
-                    } label: {
-                        Label("Branch", systemImage: "arrow.triangle.branch")
-                            .font(.caption2)
-                    }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
-                }
-
-                if let tid = node.itemId, node.responseCount > 0 {
-                    Button {
-                        callbacks.onInspectRelations(tid, node.itemHandle, summaryHint)
-                    } label: {
-                        Label("\(node.responseCount)", systemImage: "bubble.right")
-                            .font(.caption2.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                }
-
-                if let tid = node.itemId, node.citedByCount > 0 {
-                    Button {
-                        callbacks.onInspectRelations(tid, node.itemHandle, summaryHint)
-                    } label: {
-                        Label("\(node.citedByCount)", systemImage: "link")
-                            .font(.caption2.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                if isRespondingHere,
+                   let handle = effHandle,
+                   let builder = callbacks.inlineRespondBuilder {
+                    builder(handle, summaryHint)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }

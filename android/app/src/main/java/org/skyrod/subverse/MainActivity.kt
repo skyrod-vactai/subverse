@@ -162,6 +162,7 @@ import org.skyrod.subverse.ui.CopyIdChip
 import org.skyrod.subverse.ui.GettingStartedScreen
 import org.skyrod.subverse.ui.IdentityResolutionDialog
 import org.skyrod.subverse.ui.ImageLightboxDialog
+import org.skyrod.subverse.ui.InlineRespondState
 import org.skyrod.subverse.ui.ItemRelationsDialog
 import org.skyrod.subverse.ui.IntroPolicySelector
 import org.skyrod.subverse.ui.IntroduceContactsSheet
@@ -175,7 +176,6 @@ import org.skyrod.subverse.ui.PersonalWorkspaceBody
 import org.skyrod.subverse.ui.ProfileSheetMode
 import org.skyrod.subverse.ui.QrIntroduceSheet
 import org.skyrod.subverse.ui.ReceptionBarsButton
-import org.skyrod.subverse.ui.RespondDialog
 import org.skyrod.subverse.ui.StackWorkbenchDock
 import org.skyrod.subverse.ui.TypeIconBadge
 import org.skyrod.subverse.ui.UiRenderCallbacks
@@ -1158,14 +1158,78 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
         onOpenDocReader = { handle, did -> openDocumentReader(handle, did) },
         onOpenCitation = { tid, handle -> openCitationTarget(tid, handle) },
         onStartRespond = { handle, summary ->
-            scope.launch(Dispatchers.IO) {
-                val targets = node.responseTargetsForHandle(handle, activeWeaveId)
-                withContext(Dispatchers.Main) {
-                    respondModalState = RespondUiState(
-                        targetHandle = handle,
-                        targetSummary = summary,
-                        targets = targets
+            if (respondModalState?.targetHandle == handle) {
+                respondModalState = null
+            } else {
+                scope.launch(Dispatchers.IO) {
+                    val targets = node.responseTargetsForHandle(handle, activeWeaveId)
+                    withContext(Dispatchers.Main) {
+                        respondModalState = RespondUiState(
+                            targetHandle = handle,
+                            targetSummary = summary,
+                            targets = targets
+                        )
+                    }
+                }
+            }
+        },
+        inlineRespond = respondModalState?.let { draft ->
+            val tosPill = stackPills.firstOrNull { it.canSendToWeave }
+            InlineRespondState(
+                targetHandle = draft.targetHandle,
+                targetSummary = draft.targetSummary,
+                targets = draft.targets,
+                hasStackTos = tosPill != null,
+                stackTosSummary = tosPill?.let { stackPillDisplaySummary(it) },
+                errorMessage = draft.errorMessage
+            )
+        },
+        onCancelRespond = { respondModalState = null },
+        onSubmitRespondText = { opt, replyText ->
+            val draft = respondModalState
+            if (draft != null) {
+                scope.launch(Dispatchers.IO) {
+                    val out = node.sendResponse(
+                        draft.targetHandle,
+                        opt.kind,
+                        opt.targetId,
+                        replyText,
+                        null
                     )
+                    withContext(Dispatchers.Main) {
+                        if (out.ok) {
+                            respondModalState = null
+                            errorBanner = null
+                            statusBanner = "Published response → ${opt.label}"
+                            refreshTick++
+                        } else {
+                            respondModalState = draft.copy(errorMessage = out.errorMessage)
+                        }
+                    }
+                }
+            }
+        },
+        onSubmitRespondStackTos = { opt ->
+            val draft = respondModalState
+            if (draft != null) {
+                scope.launch(Dispatchers.IO) {
+                    val out = node.sendResponse(
+                        draft.targetHandle,
+                        opt.kind,
+                        opt.targetId,
+                        "",
+                        0u
+                    )
+                    withContext(Dispatchers.Main) {
+                        if (out.ok) {
+                            respondModalState = null
+                            errorBanner = null
+                            statusBanner = "Published Stack ToS response → ${opt.label}"
+                            refreshTick++
+                        } else {
+                            respondModalState = draft.copy(errorMessage = out.errorMessage)
+                        }
+                    }
                 }
             }
         },
@@ -3562,60 +3626,6 @@ fun SubverseApp(node: SubverseNode, host: AndroidPlatformHost) {
                 identityOverlayModal = null
                 statusBanner = msg
                 refreshTick++
-            }
-        )
-    }
-
-    respondModalState?.let { draft ->
-        val tosPill = stackPills.firstOrNull()
-        RespondDialog(
-            targetSummary = draft.targetSummary,
-            targets = draft.targets,
-            hasStackTos = tosPill != null,
-            stackTosSummary = tosPill?.let { stackPillDisplaySummary(it) },
-            errorMessage = draft.errorMessage,
-            onDismiss = { respondModalState = null },
-            onSubmitText = { opt, replyText ->
-                scope.launch(Dispatchers.IO) {
-                    val out = node.sendResponse(
-                        draft.targetHandle,
-                        opt.kind,
-                        opt.targetId,
-                        replyText,
-                        null
-                    )
-                    withContext(Dispatchers.Main) {
-                        if (out.ok) {
-                            respondModalState = null
-                            errorBanner = null
-                            statusBanner = "Published response → ${opt.label}"
-                            refreshTick++
-                        } else {
-                            respondModalState = draft.copy(errorMessage = out.errorMessage)
-                        }
-                    }
-                }
-            },
-            onSubmitStackTos = { opt ->
-                scope.launch(Dispatchers.IO) {
-                    val out = node.sendResponse(
-                        draft.targetHandle,
-                        opt.kind,
-                        opt.targetId,
-                        "",
-                        0u
-                    )
-                    withContext(Dispatchers.Main) {
-                        if (out.ok) {
-                            respondModalState = null
-                            errorBanner = null
-                            statusBanner = "Published Stack ToS response → ${opt.label}"
-                            refreshTick++
-                        } else {
-                            respondModalState = draft.copy(errorMessage = out.errorMessage)
-                        }
-                    }
-                }
             }
         )
     }

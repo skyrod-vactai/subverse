@@ -1686,17 +1686,41 @@ impl SubverseDesktop {
                     item_handle,
                     summary,
                 } => {
-                    let targets = self
-                        .node
-                        .response_targets_for_handle(item_handle.clone(), self.active_weave_id.clone());
-                    self.response_draft = Some(ResponseDraftState {
-                        target_handle: item_handle,
-                        target_summary: summary,
-                        targets,
-                        selected_idx: 0,
-                        text: String::new(),
-                        error: None,
-                    });
+                    if self
+                        .response_draft
+                        .as_ref()
+                        .is_some_and(|d| d.target_handle == item_handle)
+                    {
+                        self.response_draft = None;
+                    } else {
+                        let targets = self.node.response_targets_for_handle(
+                            item_handle.clone(),
+                            self.active_weave_id.clone(),
+                        );
+                        self.response_draft = Some(ResponseDraftState {
+                            target_handle: item_handle,
+                            target_summary: summary,
+                            targets,
+                            selected_idx: 0,
+                            text: String::new(),
+                            error: None,
+                        });
+                    }
+                }
+                UiAction::RespondDraftChanged(txt) => {
+                    return self.update(Message::ResponseDraftChanged(txt));
+                }
+                UiAction::RespondSelectTarget(idx) => {
+                    return self.update(Message::SelectResponseTarget(idx));
+                }
+                UiAction::RespondSubmitText => {
+                    return self.update(Message::SubmitTextResponse);
+                }
+                UiAction::RespondSubmitStackTos => {
+                    return self.update(Message::SubmitStackTosResponse);
+                }
+                UiAction::RespondCancel => {
+                    return self.update(Message::CancelResponseDraft);
                 }
                 UiAction::ToggleAudioPlay {
                     audio_id,

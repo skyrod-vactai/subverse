@@ -173,8 +173,6 @@ impl SubverseDesktop {
             .style(card_box(dark, true, 12.0));
 
             root_stack = root_stack.push(modal_backdrop_layer(modal_card, 28));
-        } else if let Some(ref draft) = self.response_draft {
-            root_stack = root_stack.push(modal_backdrop_layer(self.view_response_modal(draft), 48));
         } else if let Some(ref rm) = self.relations_modal {
             root_stack = root_stack.push(modal_backdrop_layer(self.view_relations_modal(rm), 36));
         } else if let Some(ref dr) = self.doc_reader {
@@ -320,6 +318,9 @@ impl SubverseDesktop {
             expand_documents_inline,
             in_stack_inspector: matches!(doc_scope, DocScope::Inspector),
             hide_root_collection_bar: false,
+            response_draft: self.response_draft.as_ref(),
+            stack_tos: self.stack.first().filter(|sp| sp.can_send_to_weave),
+            suppress_inline_respond_for: None,
             dark: self.dark_mode,
         }
     }

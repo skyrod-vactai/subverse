@@ -60,6 +60,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -403,85 +405,272 @@ fun RelationsFooterRow(
     summaryHint: String,
     callbacks: UiRenderCallbacks,
     modifier: Modifier = Modifier,
-    allowBranch: Boolean = false
+    allowBranch: Boolean = false,
+    includeInlineRespond: Boolean = true
 ) {
     val hasRespond = itemHandle != null && itemId != null && callbacks.onStartRespond != null
+    val isRespondingHere = itemHandle != null && callbacks.inlineRespond?.targetHandle == itemHandle
     val tid = itemId
     val hasBranch = allowBranch && tid != null && callbacks.onFocusScope != null
     val hasCounts = tid != null && (responseCount > 0u || citedByCount > 0u) && callbacks.onOpenRelations != null
-    if (!hasRespond && !hasBranch && !hasCounts) return
+    if (!hasRespond && !hasBranch && !hasCounts && !(includeInlineRespond && isRespondingHere)) return
 
-    DisableSelection {
-        Row(
-            modifier = modifier,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            if (hasRespond) {
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { callbacks.onStartRespond?.invoke(itemHandle!!, summaryHint) }
-                ) {
-                    Text(
-                        text = "↩ Respond",
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        DisableSelection {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (hasRespond) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (isRespondingHere) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (isRespondingHere) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.outlineVariant
+                            }
+                        ),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { callbacks.onStartRespond?.invoke(itemHandle!!, summaryHint) }
+                    ) {
+                        Text(
+                            text = "↩ Respond",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isRespondingHere) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
                 }
-            }
-            if (hasBranch) {
-                val targetId = tid!!
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { callbacks.onFocusScope?.invoke(targetId) }
-                ) {
-                    Text(
-                        text = "⑂ Branch",
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
-                }
-            }
-            if (hasCounts) {
-                val targetId = tid!!
-                if (responseCount > 0u) {
+                if (hasBranch) {
+                    val targetId = tid!!
                     Surface(
                         shape = RoundedCornerShape(8.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
-                            .clickable { callbacks.onOpenRelations?.invoke(targetId, summaryHint) }
+                            .clickable { callbacks.onFocusScope?.invoke(targetId) }
                     ) {
                         Text(
-                            text = "💬 $responseCount",
+                            text = "⑂ Branch",
                             style = MaterialTheme.typography.labelSmall,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         )
                     }
                 }
-                if (citedByCount > 0u) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { callbacks.onOpenRelations?.invoke(targetId, summaryHint) }
+                if (hasCounts) {
+                    val targetId = tid!!
+                    if (responseCount > 0u) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { callbacks.onOpenRelations?.invoke(targetId, summaryHint) }
+                        ) {
+                            Text(
+                                text = "💬 $responseCount",
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    if (citedByCount > 0u) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { callbacks.onOpenRelations?.invoke(targetId, summaryHint) }
+                        ) {
+                            Text(
+                                text = "🔗 $citedByCount",
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (includeInlineRespond) {
+            InlineRespondSlot(
+                itemHandle = itemHandle,
+                callbacks = callbacks,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+@Composable
+fun InlineRespondSlot(
+    itemHandle: String?,
+    callbacks: UiRenderCallbacks,
+    modifier: Modifier = Modifier
+) {
+    val active = callbacks.inlineRespond?.takeIf { itemHandle != null && it.targetHandle == itemHandle }
+        ?: return
+    InlineRespondBox(
+        state = active,
+        onCancel = { callbacks.onCancelRespond?.invoke() },
+        onSubmitText = { opt, text -> callbacks.onSubmitRespondText?.invoke(opt, text) },
+        onSubmitStackTos = { opt -> callbacks.onSubmitRespondStackTos?.invoke(opt) },
+        modifier = modifier
+    )
+}
+
+@Composable
+fun InlineRespondBox(
+    state: InlineRespondState,
+    onCancel: () -> Unit,
+    onSubmitText: (option: ResponseTargetOption, text: String) -> Unit,
+    onSubmitStackTos: (option: ResponseTargetOption) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var selectedIdx by remember(state.targetHandle, state.targets) { mutableStateOf(0) }
+    var draftText by remember(state.targetHandle) { mutableStateOf("") }
+    var localError by remember(state.errorMessage) { mutableStateOf(state.errorMessage) }
+    val focusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(state.targetHandle) {
+        runCatching { focusRequester.requestFocus() }
+    }
+
+    DisableSelection {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+            modifier = modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (state.targets.isEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "🔗 $citedByCount",
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            text = "No writable destination weave available.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.weight(1f)
                         )
+                        TextButton(onClick = onCancel) {
+                            Text("Close", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                } else {
+                    if (state.targets.size > 1) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            state.targets.forEachIndexed { idx, opt ->
+                                FilterChip(
+                                    selected = idx == selectedIdx,
+                                    onClick = {
+                                        selectedIdx = idx
+                                        localError = null
+                                    },
+                                    label = { Text(opt.label, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = draftText,
+                        onValueChange = {
+                            draftText = it
+                            localError = null
+                        },
+                        placeholder = { Text("Write a response…") },
+                        maxLines = 5,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(focusRequester)
+                    )
+
+                    if (!localError.isNullOrBlank()) {
+                        Text(
+                            text = localError!!,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (state.hasStackTos) {
+                            OutlinedButton(
+                                onClick = {
+                                    val opt = state.targets.getOrNull(selectedIdx)
+                                    if (opt == null) {
+                                        localError = "No destination selected."
+                                    } else {
+                                        onSubmitStackTos(opt)
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = "Send ToS (${state.stackTosSummary ?: "Stack"})",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                        TextButton(
+                            onClick = onCancel,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text("Cancel", style = MaterialTheme.typography.labelSmall)
+                        }
+                        Button(
+                            enabled = draftText.trim().isNotEmpty(),
+                            onClick = {
+                                val opt = state.targets.getOrNull(selectedIdx)
+                                if (opt == null) {
+                                    localError = "No destination selected."
+                                } else {
+                                    onSubmitText(opt, draftText)
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
+                        ) {
+                            Text("Send", style = MaterialTheme.typography.labelSmall)
+                        }
                     }
                 }
             }
@@ -1922,7 +2111,12 @@ fun DocumentReaderDialog(
                     }
 
                     items(relations.responses, key = { "resp_${it.id}" }) { resp ->
-                        UiTreeView(tree = resp.content, callbacks = callbacks)
+                        val childCallbacks = if (callbacks.inlineRespond?.targetHandle == respondHandle) {
+                            callbacks.copy(inlineRespond = null)
+                        } else {
+                            callbacks
+                        }
+                        UiTreeView(tree = resp.content, callbacks = childCallbacks)
                     }
 
                     if (relations.citedBy.isNotEmpty()) {
@@ -1937,9 +2131,24 @@ fun DocumentReaderDialog(
                             }
                         }
                         items(relations.citedBy, key = { "cite_${it.id}" }) { cited ->
-                            UiTreeView(tree = cited.content, callbacks = callbacks)
+                            val childCallbacks = if (callbacks.inlineRespond?.targetHandle == respondHandle) {
+                                callbacks.copy(inlineRespond = null)
+                            } else {
+                                callbacks
+                            }
+                            UiTreeView(tree = cited.content, callbacks = childCallbacks)
                         }
                     }
+                }
+                if (callbacks.inlineRespond?.targetHandle == respondHandle) {
+                    HorizontalDivider()
+                    InlineRespondSlot(
+                        itemHandle = respondHandle,
+                        callbacks = callbacks,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
                 }
             }
         }

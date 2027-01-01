@@ -204,12 +204,16 @@ impl SubverseDesktop {
                     .and_then(|n| n.item_handle.clone())
             })
             .unwrap_or_else(|| dr.doc_id.clone());
+        let is_responding_to_doc = self
+            .response_draft
+            .as_ref()
+            .is_some_and(|d| d.target_handle == respond_handle);
         header = header.push(
             button(text("↩ Respond").size(12))
                 .padding([4, 10])
-                .style(subtle_button(dark, false, 6.0))
+                .style(subtle_button(dark, is_responding_to_doc, 6.0))
                 .on_press(Message::UiTreeAction(UiAction::StartRespond {
-                    item_handle: respond_handle,
+                    item_handle: respond_handle.clone(),
                     summary: dr.relations.target_title.clone(),
                 })),
         );
@@ -220,8 +224,10 @@ impl SubverseDesktop {
                 .on_press(Message::CloseDocReader),
         );
 
-        let expanded_ctx = self.ui_render_ctx(true, DocScope::Reader);
-        let compact_ctx = self.ui_render_ctx(false, DocScope::Reader);
+        let mut expanded_ctx = self.ui_render_ctx(true, DocScope::Reader);
+        expanded_ctx.suppress_inline_respond_for = Some(respond_handle.clone());
+        let mut child_ctx = self.ui_render_ctx(false, DocScope::Reader);
+        child_ctx.suppress_inline_respond_for = Some(respond_handle.clone());
         let mut body = column![render_ui_tree(&dr.tree, &expanded_ctx).map(Message::UiTreeAction)]
             .spacing(12)
             .width(Length::Fill);
@@ -242,7 +248,7 @@ impl SubverseDesktop {
             );
         } else {
             for r in &dr.relations.responses {
-                body = body.push(render_ui_tree(&r.content, &compact_ctx).map(Message::UiTreeAction));
+                body = body.push(render_ui_tree(&r.content, &child_ctx).map(Message::UiTreeAction));
             }
         }
 
@@ -254,27 +260,35 @@ impl SubverseDesktop {
                     .color(p.text_primary),
             );
             for c in &dr.relations.cited_by {
-                body = body.push(render_ui_tree(&c.content, &compact_ctx).map(Message::UiTreeAction));
+                body = body.push(render_ui_tree(&c.content, &child_ctx).map(Message::UiTreeAction));
             }
         }
 
-        container(
-            column![
-                header,
-                horizontal_rule(1),
-                scrollable(container(body).padding([4, 12]).width(Length::Fill))
-                    .id(DocScope::Reader.scrollable_id())
-                    .height(Length::Fill),
-            ]
-            .spacing(10)
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .padding(14)
+        let bottom_ctx = self.ui_render_ctx(false, DocScope::Reader);
+        let mut modal_col = column![
+            header,
+            horizontal_rule(1),
+            scrollable(container(body).padding([4, 12]).width(Length::Fill))
+                .id(DocScope::Reader.scrollable_id())
+                .height(Length::Fill),
+        ]
+        .spacing(10)
         .width(Length::Fill)
-        .height(Length::Fill)
-        .style(card_box(dark, true, 12.0))
-        .into()
+        .height(Length::Fill);
+        if let Some(reply_box) =
+            crate::ui_tree::inline_respond_box(&respond_handle, &bottom_ctx)
+        {
+            modal_col = modal_col
+                .push(horizontal_rule(1))
+                .push(reply_box.map(Message::UiTreeAction));
+        }
+
+        container(modal_col)
+            .padding(14)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(card_box(dark, true, 12.0))
+            .into()
     }
 
     pub(crate) fn view_relations_modal<'a>(&'a self, rm: &'a RelationsModalState) -> Element<'a, Message> {
@@ -353,90 +367,6 @@ impl SubverseDesktop {
         .style(card_box(dark, true, 12.0))
         .into()
     }
-
-    pub(crate) fn view_response_modal<'a>(&self, draft: &'a ResponseDraftState) -> Element<'a, Message> {
-        let dark = self.dark_mode;
-        let p = Palette::for_theme(dark);
-
-        let header = row![
-            selectable_text(format!("↩ Respond to: {}", draft.target_summary))
-                .size(15)
-                .color(p.text_primary),
-            horizontal_space(),
-            button(text("✕ Cancel").size(12))
-                .padding([4, 10])
-                .style(subtle_button(dark, false, 6.0))
-                .on_press(Message::CancelResponseDraft),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        let dest_chips: Vec<Element<'a, Message>> = draft
-            .targets
-            .iter()
-            .enumerate()
-            .map(|(idx, opt)| {
-                let selected = idx == draft.selected_idx;
-                button(text(opt.label.as_str()).size(12))
-                    .padding([4, 10])
-                    .style(subtle_button(dark, selected, 6.0))
-                    .on_press(Message::SelectResponseTarget(idx))
-                    .into()
-            })
-            .collect();
-        let dest_row = Row::with_children(dest_chips)
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .wrap();
-
-        let mut col = column![
-            header,
-            horizontal_rule(1),
-            text("Publish destination:").size(12).color(p.text_muted),
-            dest_row,
-            row![
-                text_input("Write a text response…", &draft.text)
-                    .size(13)
-                    .on_input(Message::ResponseDraftChanged)
-                    .on_submit(Message::SubmitTextResponse)
-                    .width(Length::Fill),
-                button(text("Send Text Response").size(12))
-                    .padding([6, 12])
-                    .style(primary_button(dark, 7.0))
-                    .on_press(Message::SubmitTextResponse),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(10);
-
-        if let Some(tos) = self.stack.first().filter(|sp| sp.can_send_to_weave) {
-            col = col.push(
-                button(
-                    text(format!(
-                        "Attach & Send Stack #0 ({}) as Response",
-                        format_pill_colon_label(tos)
-                    ))
-                    .size(12),
-                )
-                .padding([6, 12])
-                .style(subtle_button(dark, true, 7.0))
-                .on_press(Message::SubmitStackTosResponse),
-            );
-        }
-
-        if let Some(ref err) = draft.error {
-            col = col.push(selectable_text(err.as_str()).size(12).color(p.danger));
-        }
-
-        container(col)
-            .padding(16)
-            .max_width(700.0)
-            .width(Length::Fill)
-            .style(card_box(dark, true, 12.0))
-            .into()
-    }
-
 }
 
 pub(crate) fn modal_backdrop_layer<'a>(

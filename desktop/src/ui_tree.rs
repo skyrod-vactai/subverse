@@ -9,7 +9,7 @@ use iced::mouse;
 use iced::widget::text::LineHeight;
 use iced::widget::{
     button, canvas, column, container, horizontal_rule, horizontal_space, image, mouse_area, row,
-    scrollable, span, Canvas,
+    scrollable, span, text_input, Canvas,
 };
 use iced::alignment::Horizontal;
 use iced::{Alignment, Border, Color, ContentFit, Element, Font, Length, Padding, Point, Rectangle, Size};
@@ -120,6 +120,9 @@ pub struct UiRenderCtx<'a> {
     pub expand_documents_inline: bool,
     pub in_stack_inspector: bool,
     pub hide_root_collection_bar: bool,
+    pub response_draft: Option<&'a crate::ResponseDraftState>,
+    pub stack_tos: Option<&'a StackPill>,
+    pub suppress_inline_respond_for: Option<String>,
     pub dark: bool,
 }
 
@@ -171,6 +174,11 @@ pub enum UiAction {
         item_handle: String,
         summary: String,
     },
+    RespondDraftChanged(String),
+    RespondSelectTarget(usize),
+    RespondSubmitText,
+    RespondSubmitStackTos,
+    RespondCancel,
     ToggleAudioPlay {
         audio_id: String,
         item_handle: Option<String>,
@@ -503,7 +511,8 @@ fn render_ui_node<'a>(
                     node.cited_by_count,
                     title.clone(),
                     !ctx.in_stack_inspector && node.scope_rollup.is_none(),
-                    dark,
+                    true,
+                    ctx,
                 ) {
                     card_col = card_col.push(rel_bar);
                 }
@@ -716,7 +725,8 @@ fn render_ui_node<'a>(
                     node.cited_by_count,
                     filename.clone(),
                     !ctx.in_stack_inspector && node.scope_rollup.is_none(),
-                    dark,
+                    true,
+                    ctx,
                 ) {
                     card_col = card_col.push(rel_bar);
                 }
@@ -906,7 +916,8 @@ fn render_ui_node<'a>(
                     node.cited_by_count,
                     title.clone(),
                     !ctx.in_stack_inspector && node.scope_rollup.is_none(),
-                    dark,
+                    true,
+                    ctx,
                 ) {
                     card_col = card_col.push(rel_bar);
                 }
@@ -1042,7 +1053,8 @@ fn render_ui_node<'a>(
                     node.cited_by_count,
                     alt.clone(),
                     !ctx.in_stack_inspector && node.scope_rollup.is_none(),
-                    dark,
+                    true,
+                    ctx,
                 ) {
                     body = body.push(rel_bar);
                 }
@@ -1153,8 +1165,14 @@ fn render_ui_node<'a>(
                     cite_cnt,
                     summary_hint,
                     !ctx.in_stack_inspector && node.scope_rollup.is_none(),
-                    dark,
+                    false,
+                    ctx,
                 )
+            } else {
+                None
+            };
+            let inline_reply_el = if show_actions {
+                eff_handle.and_then(|h| inline_respond_box(h, ctx))
             } else {
                 None
             };
@@ -1201,6 +1219,9 @@ fn render_ui_node<'a>(
                         );
                     }
                     msg_col = msg_col.push(container(bottom_row).padding([0, 4]));
+                }
+                if let Some(ir) = inline_reply_el {
+                    msg_col = msg_col.push(container(ir).max_width(860.0));
                 }
                 container(msg_col)
                     .padding(Padding {
@@ -1269,6 +1290,9 @@ fn render_ui_node<'a>(
                 msg_col = msg_col.push(bubble);
                 if let Some(rf) = rel_footer {
                     msg_col = msg_col.push(container(rf).padding([0, 4]));
+                }
+                if let Some(ir) = inline_reply_el {
+                    msg_col = msg_col.push(container(ir).max_width(860.0));
                 }
                 container(msg_col)
                     .padding(Padding {
@@ -1749,7 +1773,8 @@ fn render_ui_node<'a>(
                     node.cited_by_count,
                     heading.to_string(),
                     !ctx.in_stack_inspector && node.scope_rollup.is_none(),
-                    dark,
+                    true,
+                    ctx,
                 ) {
                     card_col = card_col.push(rel_bar);
                 }
@@ -2831,6 +2856,106 @@ fn scope_rollup_banner<'a>(rollup: &'a ScopeRollup, dark: bool) -> Element<'a, U
         .into()
 }
 
+pub(crate) fn inline_respond_box<'a>(
+    handle: &str,
+    ctx: &UiRenderCtx<'a>,
+) -> Option<Element<'a, UiAction>> {
+    if ctx.suppress_inline_respond_for.as_deref() == Some(handle) {
+        return None;
+    }
+    let draft = ctx.response_draft.filter(|d| d.target_handle == handle)?;
+    let dark = ctx.dark;
+    let p = Palette::for_theme(dark);
+
+    let mut col = column![].spacing(7).width(Length::Fill);
+    if draft.targets.is_empty() {
+        col = col.push(
+            row![
+                selectable_text("No writable destination weave available.")
+                    .size(12)
+                    .color(p.danger),
+                horizontal_space(),
+                button(text("Close").size(11))
+                    .padding([3, 9])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(UiAction::RespondCancel),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    } else {
+        if draft.targets.len() > 1 {
+            let dest_chips: Vec<Element<'a, UiAction>> = draft
+                .targets
+                .iter()
+                .enumerate()
+                .map(|(idx, opt)| {
+                    let selected = idx == draft.selected_idx;
+                    button(text(opt.label.as_str()).size(11))
+                        .padding([3, 8])
+                        .style(subtle_button(dark, selected, 6.0))
+                        .on_press(UiAction::RespondSelectTarget(idx))
+                        .into()
+                })
+                .collect();
+            col = col.push(
+                iced::widget::Row::with_children(dest_chips)
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .wrap(),
+            );
+        }
+
+        let mut input_row = row![
+            text_input("Write a response…", &draft.text)
+                .size(13)
+                .on_input(UiAction::RespondDraftChanged)
+                .on_submit(UiAction::RespondSubmitText)
+                .width(Length::Fill),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        if let Some(tos) = ctx.stack_tos {
+            input_row = input_row.push(
+                button(
+                    text(format!("Send ToS ({})", pill_summary_label(tos)))
+                        .size(11),
+                )
+                .padding([5, 10])
+                .style(subtle_button(dark, true, 6.0))
+                .on_press(UiAction::RespondSubmitStackTos),
+            );
+        }
+        input_row = input_row
+            .push(
+                button(text("Cancel").size(11))
+                    .padding([5, 10])
+                    .style(subtle_button(dark, false, 6.0))
+                    .on_press(UiAction::RespondCancel),
+            )
+            .push(
+                button(text("Send").size(12))
+                    .padding([5, 12])
+                    .style(primary_button(dark, 6.0))
+                    .on_press(UiAction::RespondSubmitText),
+            );
+        col = col.push(input_row);
+
+        if let Some(ref err) = draft.error {
+            col = col.push(selectable_text(err.as_str()).size(11).color(p.danger));
+        }
+    }
+
+    Some(
+        container(col)
+            .padding(10)
+            .width(Length::Fill)
+            .style(card_box(dark, true, 8.0))
+            .into(),
+    )
+}
+
 fn relations_footer_row<'a>(
     item_handle: Option<&String>,
     item_id: Option<&String>,
@@ -2838,13 +2963,22 @@ fn relations_footer_row<'a>(
     cited_by_count: u32,
     summary_hint: String,
     allow_branch: bool,
-    dark: bool,
+    include_inline_respond: bool,
+    ctx: &UiRenderCtx<'a>,
 ) -> Option<Element<'a, UiAction>> {
+    let dark = ctx.dark;
     let can_respond = item_handle.is_some() && item_id.is_some();
     let can_branch = allow_branch && item_id.is_some();
+    let is_responding_here = item_handle.is_some_and(|h| {
+        ctx.suppress_inline_respond_for.as_deref() != Some(h.as_str())
+            && ctx
+                .response_draft
+                .is_some_and(|d| d.target_handle == *h)
+    });
     if !can_respond
         && !can_branch
         && (item_id.is_none() || (response_count == 0 && cited_by_count == 0))
+        && !(include_inline_respond && is_responding_here)
     {
         return None;
     }
@@ -2854,7 +2988,7 @@ fn relations_footer_row<'a>(
             r = r.push(
                 button(text("↩ Respond").size(11))
                     .padding([2, 8])
-                    .style(subtle_button(dark, false, 6.0))
+                    .style(subtle_button(dark, is_responding_here, 6.0))
                     .on_press(UiAction::StartRespond {
                         item_handle: h.clone(),
                         summary: summary_hint.clone(),
@@ -2894,6 +3028,11 @@ fn relations_footer_row<'a>(
                         target_title: summary_hint,
                     }),
             );
+        }
+    }
+    if include_inline_respond {
+        if let Some(inline_el) = item_handle.and_then(|h| inline_respond_box(h, ctx)) {
+            return Some(column![r, inline_el].spacing(6).width(Length::Fill).into());
         }
     }
     Some(r.into())
