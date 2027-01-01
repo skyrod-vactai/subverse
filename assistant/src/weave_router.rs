@@ -1168,8 +1168,17 @@ impl WeaveRouter {
                 ctype.as_str(),
                 "document" | "documentsummary" | "article" | "blogpost"
             ) {
+                let hydrated = if obj.get("doc_stream_id").is_some() && obj.get("body").is_none() {
+                    self.driver.export_substream_document(value).await
+                } else {
+                    None
+                };
+                let eff_obj = hydrated
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .unwrap_or(obj);
                 let mut atts = Vec::new();
-                if let Some(att_arr) = obj.get("attachments").and_then(Value::as_array) {
+                if let Some(att_arr) = eff_obj.get("attachments").and_then(Value::as_array) {
                     for (idx, a_val) in att_arr.iter().enumerate() {
                         let sub_id = format!("{canon_id}_att{idx}");
                         let (_, sa) = self
@@ -1178,11 +1187,17 @@ impl WeaveRouter {
                         atts.extend(sa);
                     }
                 }
-                let title = obj.get("title").and_then(Value::as_str).unwrap_or("").trim();
-                let body = obj
+                let title = eff_obj
+                    .get("title")
+                    .or_else(|| obj.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let body = eff_obj
                     .get("body")
-                    .or_else(|| obj.get("markdown"))
-                    .or_else(|| obj.get("text"))
+                    .or_else(|| eff_obj.get("markdown"))
+                    .or_else(|| eff_obj.get("text"))
+                    .or_else(|| obj.get("summary"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();

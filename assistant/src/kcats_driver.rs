@@ -269,6 +269,30 @@ impl KcatsDriver {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            let q = format!(
+                "[[b? Blob [[_stream_id {}]]]] [b?] graph-query",
+                kcats_str(sid)
+            );
+            let extract_rows = |rows: &[Value]| -> Option<Vec<u8>> {
+                for row in rows {
+                    let b_val = row.get("b").or_else(|| row.get("b?")).unwrap_or(row);
+                    let u = crate::scope_isolation::unwrap_assoc_value(b_val);
+                    let b_obj = u.as_ref().unwrap_or(b_val);
+                    if let Some(data_v) = b_obj.get("data") {
+                        if let Some(bytes) = decode_json_bytes(data_v) {
+                            if !bytes.is_empty() {
+                                return Some(bytes);
+                            }
+                        }
+                    }
+                }
+                None
+            };
+            if let Ok(Value::Array(rows)) = self.eval_json(&q).await {
+                if let Some(bytes) = extract_rows(&rows) {
+                    return Ok(bytes);
+                }
+            }
             let pk_opt = content
                 .get("blob_pubkey")
                 .or_else(|| content.get("pubkey"))
@@ -279,7 +303,7 @@ impl KcatsDriver {
                 .and_then(decode_json_bytes);
             if let Some(pk) = pk_opt {
                 let mut sync_expr = format!(
-                    "[[id {}] [pubkey {}] [encrypted {}] [timeout-ms 15000] [min-tree-size 1] [share ✅]] association",
+                    "[[id {}] [pubkey {}] [encrypted {}] [timeout-ms 5000] [min-tree-size 1] [share ✅]] association",
                     kcats_str(sid),
                     kcats_url_bytes(&pk),
                     kcats_bool(key_opt.is_some())
@@ -291,21 +315,10 @@ impl KcatsDriver {
                     .eval_json(format!("node [peer] 🔍 {sync_expr} stream-sync"))
                     .await;
             }
-            for _ in 0..40 {
-                let q = format!(
-                    "[[b? Blob [[_stream {}]]]] [b?] graph-query",
-                    kcats_str(sid)
-                );
-                if let Ok(Value::Array(rows)) = self.eval_json(q).await {
-                    for row in &rows {
-                        let b_val = row.get("b?").unwrap_or(row);
-                        let u = crate::scope_isolation::unwrap_assoc_value(b_val);
-                        let b_obj = u.as_ref().unwrap_or(b_val);
-                        if let Some(data_v) = b_obj.get("data") {
-                            if let Some(bytes) = decode_json_bytes(data_v) {
-                                return Ok(bytes);
-                            }
-                        }
+            for _ in 0..30 {
+                if let Ok(Value::Array(rows)) = self.eval_json(&q).await {
+                    if let Some(bytes) = extract_rows(&rows) {
+                        return Ok(bytes);
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -322,6 +335,67 @@ impl KcatsDriver {
         Err(KcatsDriverError::Eval(
             "attachment carries no blob, merkle_root, blob_stream_id, or inline data".to_string(),
         ))
+    }
+
+    /// Syncs a `DocumentSummary` substream (`doc_stream_id`) and returns the hydrated `Document` object.
+    pub async fn export_substream_document(&self, content: &Value) -> Option<Value> {
+        let sid = content
+            .get("doc_stream_id")
+            .or_else(|| content.get("stream_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let q = format!(
+            "[[d? Document [[_stream_id {}]]]] [d?] graph-query",
+            kcats_str(sid)
+        );
+        let extract_doc = |rows: &[Value]| -> Option<Value> {
+            for row in rows {
+                let d_val = row.get("d").or_else(|| row.get("d?")).unwrap_or(row);
+                let u = crate::scope_isolation::unwrap_assoc_value(d_val);
+                let d_obj = u.unwrap_or_else(|| d_val.clone());
+                if d_obj.get("body").is_some() || d_obj.get("title").is_some() {
+                    return Some(d_obj);
+                }
+            }
+            None
+        };
+        if let Ok(Value::Array(rows)) = self.eval_json(&q).await {
+            if let Some(d_obj) = extract_doc(&rows) {
+                return Some(d_obj);
+            }
+        }
+        let pk_opt = content
+            .get("doc_pubkey")
+            .or_else(|| content.get("pubkey"))
+            .and_then(decode_json_bytes);
+        let key_opt = content
+            .get("doc_key")
+            .or_else(|| content.get("key"))
+            .and_then(decode_json_bytes);
+        if let Some(pk) = pk_opt {
+            let mut sync_expr = format!(
+                "[[id {}] [pubkey {}] [encrypted {}] [timeout-ms 5000] [min-tree-size 1] [share ✅]] association",
+                kcats_str(sid),
+                kcats_url_bytes(&pk),
+                kcats_bool(key_opt.is_some())
+            );
+            if let Some(ref k) = key_opt {
+                sync_expr.push_str(&format!(" [key] {} assign", kcats_url_bytes(k)));
+            }
+            let _ = self
+                .eval_json(format!("node [peer] 🔍 {sync_expr} stream-sync"))
+                .await;
+        }
+        for _ in 0..25 {
+            if let Ok(Value::Array(rows)) = self.eval_json(&q).await {
+                if let Some(d_obj) = extract_doc(&rows) {
+                    return Some(d_obj);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        None
     }
 }
 
