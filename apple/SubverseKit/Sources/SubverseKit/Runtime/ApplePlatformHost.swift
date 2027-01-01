@@ -230,7 +230,8 @@ public final class ApplePlatformHost: PlatformHost, @unchecked Sendable {
             kind: kind
         )
         let ifaceSig = path.availableInterfaces.map(\.name).sorted().joined(separator: ",")
-        let sig = "\(next.online)|\(next.metered)|\(next.saver)|\(next.kind ?? "none")|\(ifaceSig)"
+        let ipSig = online ? Self.currentInterfaceIpSignature() : ""
+        let sig = "\(next.online)|\(next.metered)|\(next.saver)|\(next.kind ?? "none")|\(ifaceSig)|\(ipSig)"
 
         lock.lock()
         currentNetwork = next
@@ -251,7 +252,37 @@ public final class ApplePlatformHost: PlatformHost, @unchecked Sendable {
         debounceWorkItem = work
         lock.unlock()
 
-        monitorQueue.asyncAfter(deadline: .now() + .milliseconds(500), execute: work)
+        let delayMs = online ? 150 : 400
+        monitorQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: work)
+    }
+
+    private static func currentInterfaceIpSignature() -> String {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return "" }
+        defer { freeifaddrs(first) }
+        var ips: [String] = []
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cur {
+            let flags = Int32(entry.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0
+            if isUp, let addr = entry.pointee.ifa_addr {
+                let fam = Int32(addr.pointee.sa_family)
+                if fam == AF_INET || fam == AF_INET6 {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    let len = fam == AF_INET
+                        ? socklen_t(MemoryLayout<sockaddr_in>.size)
+                        : socklen_t(MemoryLayout<sockaddr_in6>.size)
+                    if getnameinfo(addr, len, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ipStr = String(cString: host)
+                        if !ipStr.hasPrefix("fe80:") && !ipStr.hasPrefix("169.254.") {
+                            ips.append(ipStr)
+                        }
+                    }
+                }
+            }
+            cur = entry.pointee.ifa_next
+        }
+        return ips.sorted().joined(separator: ",")
     }
 
     private func pushPowerUpdate() {

@@ -1926,33 +1926,37 @@ pub(crate) async fn poll_contact_profile_slots_async(node: &Arc<SubverseNode>) {
             .collect();
         (g.peer_assoc.clone(), list)
     };
-    for (root_addr, existing_slots) in contacts_list {
-        let Ok(root_bytes) = decode_digest_32(&root_addr) else {
-            continue;
-        };
-        let remote_slots = discover_public_profile_slots_async(
-            &peer_assoc,
-            &node.db_path,
-            &root_bytes,
-            1500,
-        )
-        .await;
-        let mut combined = existing_slots.clone();
-        combined.extend(remote_slots);
-        let merged = sanitize_slot_list(combined);
-        if merged != existing_slots {
-            let mut g = node.inner.lock().unwrap();
-            if let Some(c) = g.contacts.get_mut(&root_addr) {
-                c.known_device_slots = merged.clone();
-            }
-            for cmap in g.persona_contacts.values_mut() {
-                if let Some(c) = cmap.get_mut(&root_addr) {
+    for chunk in contacts_list.chunks(4) {
+        let futs = chunk.iter().filter_map(|(root_addr, existing_slots)| {
+            let root_bytes = decode_digest_32(root_addr).ok()?;
+            let pa = peer_assoc.clone();
+            let dbp = node.db_path.clone();
+            let ra = root_addr.clone();
+            let ex = existing_slots.clone();
+            Some(async move {
+                let remote_slots =
+                    discover_public_profile_slots_async(&pa, &dbp, &root_bytes, 650).await;
+                (ra, root_bytes, ex, remote_slots)
+            })
+        });
+        for (root_addr, root_bytes, existing_slots, remote_slots) in join_all_tokio(futs).await {
+            let mut combined = existing_slots.clone();
+            combined.extend(remote_slots);
+            let merged = sanitize_slot_list(combined);
+            if merged != existing_slots {
+                let mut g = node.inner.lock().unwrap();
+                if let Some(c) = g.contacts.get_mut(&root_addr) {
                     c.known_device_slots = merged.clone();
                 }
+                for cmap in g.persona_contacts.values_mut() {
+                    if let Some(c) = cmap.get_mut(&root_addr) {
+                        c.known_device_slots = merged.clone();
+                    }
+                }
             }
-        }
-        for slot in &merged {
-            spawn_public_profile_slot_watcher(node, &root_addr, root_bytes, slot);
+            for slot in &merged {
+                spawn_public_profile_slot_watcher(node, &root_addr, root_bytes, slot);
+            }
         }
     }
 }
@@ -2102,7 +2106,7 @@ pub(crate) async fn discover_dm_slots_from_beacons_async(
                         (fit!("pubkey"), rcap.pubkey.clone().fit()),
                         (fit!("encrypted"), false.fit()),
                         (fit!("share"), true.fit()),
-                        (fit!("timeout-ms"), Item::Int(650)),
+                        (fit!("timeout-ms"), Item::Int(450)),
                     ];
                     if let Some(ref sh) = rcap.script_hash {
                         pairs.push((fit!("script-hash"), sh.to_vec().fit()));
@@ -4058,6 +4062,48 @@ pub(crate) async fn run_slot_sync_async(node: &Arc<SubverseNode>) {
     poll_contact_profile_slots_async(node).await;
 }
 
+/// Schedules `run_slot_sync_async` on a non-blocking single-flight background task so
+/// `spawn_background_mesh_worker` never stalls `NodeEvent::PeersChanged` or relay reconnects.
+/// If peer count grows again while a pass is already running (e.g. relay connects first, then
+/// direct/relayed peers connect 500ms later), `slot_sync_pending` queues one coalesced follow-up pass.
+pub(crate) fn trigger_slot_sync_background(node: &Arc<SubverseNode>, initial_delay_ms: u64) {
+    use std::sync::atomic::Ordering;
+    node.slot_sync_pending.store(true, Ordering::Release);
+    if node
+        .slot_sync_inflight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let weak = Arc::downgrade(node);
+    TOKIO_RT.spawn(async move {
+        if initial_delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(initial_delay_ms)).await;
+        }
+        loop {
+            let Some(node_live) = weak.upgrade() else {
+                return;
+            };
+            while node_live.slot_sync_pending.swap(false, Ordering::AcqRel) {
+                run_slot_sync_async(&node_live).await;
+                if node_live.slot_sync_pending.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+            node_live.slot_sync_inflight.store(false, Ordering::Release);
+            if !node_live.slot_sync_pending.load(Ordering::Acquire)
+                || node_live
+                    .slot_sync_inflight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+            {
+                break;
+            }
+        }
+    });
+}
+
 pub(crate) fn compute_bg_worker_wait(
     prev_count: usize,
     online: bool,
@@ -4067,7 +4113,13 @@ pub(crate) fn compute_bg_worker_wait(
 ) -> Duration {
     if prev_count == 0 {
         if !online && !cfg!(test) {
-            Duration::from_secs(3600)
+            if cfg!(not(any(target_os = "android", target_os = "ios"))) {
+                Duration::from_secs(if fg { 3 } else { 15 })
+            } else {
+                Duration::from_secs(if fg { 5 } else { 600 })
+            }
+        } else if fg {
+            Duration::from_secs(relay_backoff_secs.clamp(3, 6))
         } else {
             Duration::from_secs(relay_backoff_secs.clamp(10, 300))
         }
@@ -4110,7 +4162,8 @@ pub(crate) fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
 
         let mut prev_count = *peer_count_rx.borrow_and_update();
         let mut last_slot_sync: Option<Instant> = None;
-        let mut relay_backoff_secs: u64 = 10;
+        let mut recovery_window_until: Option<Instant> = None;
+        let mut relay_backoff_secs: u64 = 4;
         #[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
         let mut last_desktop_refresh: Option<Instant> = None;
 
@@ -4132,7 +4185,8 @@ pub(crate) fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                 }
                 if node.keys_snapshot().provisioned {
                     last_slot_sync = Some(Instant::now());
-                    run_slot_sync_async(&node).await;
+                    recovery_window_until = Some(Instant::now() + Duration::from_secs(25));
+                    trigger_slot_sync_background(&node, 0);
                 }
             } else {
                 return;
@@ -4185,7 +4239,10 @@ pub(crate) fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                     }
                     let dropped_to_zero = prev_count > 0 && count == 0;
                     if count > 0 || dropped_to_zero {
-                        relay_backoff_secs = 10;
+                        relay_backoff_secs = 4;
+                    }
+                    if dropped_to_zero {
+                        recovery_window_until = None;
                     }
                     #[cfg(all(not(any(target_os = "android", target_os = "ios")), not(test)))]
                     if dropped_to_zero {
@@ -4230,13 +4287,20 @@ pub(crate) fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                             || fg
                             || last_slot_sync
                                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(300)));
+                    if recover_from_zero && count > 0 {
+                        recovery_window_until = Some(Instant::now() + Duration::from_secs(25));
+                    }
+                    let in_recovery_growth = count > prev_count
+                        && recovery_window_until.is_some_and(|until| Instant::now() <= until);
                     if count > prev_count
                         && node.keys_snapshot().provisioned
                         && (recover_from_zero
+                            || in_recovery_growth
                             || last_slot_sync.is_none_or(|t| t.elapsed() >= peer_inc_cooldown))
                     {
                         last_slot_sync = Some(Instant::now());
-                        run_slot_sync_async(&node).await;
+                        let delay_ms = if prev_count == 0 { 0 } else if in_recovery_growth { 350 } else { 0 };
+                        trigger_slot_sync_background(&node, delay_ms);
                     }
                     prev_count = count;
 
@@ -4269,7 +4333,7 @@ pub(crate) fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                         .load(std::sync::atomic::Ordering::Relaxed);
 
                     if prev_count == 0 && (net.online || cfg!(test)) {
-                        relay_backoff_secs = 10;
+                        relay_backoff_secs = 4;
                         let (pa, relays) = {
                             let g = node.inner.lock().unwrap();
                             (g.peer_assoc.clone(), g.saved_relays.clone())
@@ -4278,10 +4342,10 @@ pub(crate) fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                     } else if prev_count > 0
                         && node.keys_snapshot().provisioned
                         && (fg || ac)
-                        && last_slot_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                        && last_slot_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
                     {
                         last_slot_sync = Some(Instant::now());
-                        run_slot_sync_async(&node).await;
+                        trigger_slot_sync_background(&node, 0);
                     }
 
                     let next_wait = compute_bg_worker_wait(
@@ -4325,7 +4389,11 @@ pub(crate) fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                                 (g.peer_assoc.clone(), g.saved_relays.clone())
                             };
                             dial_configured_relays_async(&pa, &relays, net.online, node.use_default_relay).await;
-                            relay_backoff_secs = (relay_backoff_secs * 2).min(300);
+                            relay_backoff_secs = if fg && !cfg!(test) {
+                                (relay_backoff_secs.max(3) + 1).min(6)
+                            } else {
+                                (relay_backoff_secs * 2).min(300)
+                            };
                         }
                     } else if node.keys_snapshot().provisioned {
                         let slot_interval = if cfg!(test) {
@@ -4337,7 +4405,7 @@ pub(crate) fn spawn_background_mesh_worker(weak_node: Weak<SubverseNode>) {
                         };
                         if last_slot_sync.is_none_or(|t| t.elapsed() >= slot_interval) {
                             last_slot_sync = Some(Instant::now());
-                            run_slot_sync_async(&node).await;
+                            trigger_slot_sync_background(&node, 0);
                         }
                     }
 

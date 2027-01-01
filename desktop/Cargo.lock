@@ -6936,6 +6936,7 @@ dependencies = [
  "hex",
  "iced",
  "image",
+ "libc",
  "qrcode",
  "rodio",
  "serde_json",

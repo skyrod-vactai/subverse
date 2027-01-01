@@ -14,12 +14,15 @@ public struct ReceptionBarsButton: View {
     public var body: some View {
         let online = runtime.networkState.online
         let mesh = runtime.meshStatus
+        let connectedCount = mesh?.connectedPeers.count ?? 0
         let relayCount = mesh?.activeRelaysForUs.count ?? 0
         let isDirect = mesh?.isDirectReachable ?? false
         let lanCount = mesh?.lanPeerCount ?? 0
+        let hasMeshPeers = connectedCount > 0 || relayCount > 0 || lanCount > 0
 
         let statusColor: Color = {
             if !online { return .red }
+            if !hasMeshPeers { return .orange }
             if isDirect || relayCount > 0 { return .green }
             if lanCount > 0 { return .yellow }
             return .orange

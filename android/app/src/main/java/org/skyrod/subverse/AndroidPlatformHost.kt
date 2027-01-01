@@ -149,8 +149,9 @@ class AndroidPlatformHost(private val appContext: Context) : PlatformHost {
             lastNetworkSig = nextSig
             _liveNetwork.value = nextSig.state
             netDebounceJob?.cancel()
+            val delayMs = if (nextSig.state.online) 150L else 400L
             netDebounceJob = SubverseRuntime.ioScope.launch {
-                delay(500L)
+                delay(delayMs)
                 attachedNode?.notifyNetworkChanged(nextSig.state)
             }
         }

@@ -436,6 +436,7 @@ impl SubverseDesktop {
         _window: iced::window::Id,
     ) -> Option<Message> {
         match event {
+            iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocused),
             iced::Event::Window(iced::window::Event::FileDropped(path)) => {
                 Some(Message::ImageFileDropped(path))
             }
@@ -548,6 +549,7 @@ impl SubverseDesktop {
                     }
                     NodeEvent::NetworkChanged { state } => {
                         latest_net = Some(state);
+                        need_mesh = true;
                     }
                     NodeEvent::PeersChanged { .. } => {
                         need_mesh = true;
@@ -1416,6 +1418,11 @@ impl SubverseDesktop {
             Message::PollMeshDrawer => {
                 self.mesh = self.node.peer_mesh_status();
                 self.saved_relays = self.node.saved_relays();
+            }
+
+            Message::WindowFocused => {
+                self.node.set_app_foreground(true);
+                self.mesh = self.node.peer_mesh_status();
             }
 
             Message::MapConvergenceTick => {

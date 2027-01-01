@@ -75,7 +75,7 @@
 | `tooltips.rs` | Word chips, rich completion tooltips, drag-drop checks, `FindDocAnchorOffset` |
 | `file_io.rs` | Image/file ingestion from disk, save-file chooser, external viewer spawning |
 | `onboarding.rs` | Onboarding / restore / pairing screens |
-| `platform.rs` | Desktop `PlatformHost` implementation & data-dir resolution |
+| `platform.rs` | Desktop `PlatformHost` implementation, Linux `NETLINK_ROUTE` / route-IP network change monitor, & data-dir resolution |
 | `audio_io.rs` | Desktop audio recording & playback |
 | `theme.rs` | Light/dark `Palette`, card/chip styles, `KcatsEmojiHighlighter`, emoji font setup |
 | `visual_hash.rs` | `iced` canvas renderer for `subverse_core::visual_hash` |

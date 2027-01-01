@@ -1,12 +1,15 @@
 use directories::ProjectDirs;
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use subverse_core::{
     HostNetworkState, HostPowerState, NativeCalendarEventRecord, NativeContactRecord, NodeEvent,
-    OsDataDomain, OsPermissionStatus, PlatformHost,
+    OsDataDomain, OsPermissionStatus, PlatformHost, SubverseNode,
 };
 
 pub struct DesktopPlatformHost {
@@ -14,6 +17,7 @@ pub struct DesktopPlatformHost {
     keystore_path: PathBuf,
     keystore_lock: Mutex<()>,
     event_tx: flume::Sender<NodeEvent>,
+    monitor_started: AtomicBool,
 }
 
 impl DesktopPlatformHost {
@@ -24,7 +28,19 @@ impl DesktopPlatformHost {
             keystore_path: data_dir.join("keystore.json"),
             keystore_lock: Mutex::new(()),
             event_tx,
+            monitor_started: AtomicBool::new(false),
         }
+    }
+
+    pub fn start_monitoring(&self, node: Arc<SubverseNode>) {
+        if cfg!(test) || self.monitor_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak_node = Arc::downgrade(&node);
+        drop(node);
+        let _ = std::thread::Builder::new()
+            .name("subverse-net-monitor".to_string())
+            .spawn(move || run_desktop_network_monitor(weak_node));
     }
 
     fn read_keystore_map(&self) -> BTreeMap<String, String> {
@@ -154,7 +170,70 @@ impl PlatformHost for DesktopPlatformHost {
     }
 }
 
-fn detect_desktop_network() -> HostNetworkState {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DesktopNetworkSignature {
+    online: bool,
+    metered: bool,
+    saver: bool,
+    kind: Option<String>,
+    route_v4: Option<Ipv4Addr>,
+    route_v6: Option<Ipv6Addr>,
+}
+
+fn is_virtual_non_carrier_iface(name: &str) -> bool {
+    name == "lo"
+        || name.starts_with("docker")
+        || name.starts_with("veth")
+        || name.starts_with("virbr")
+        || name.starts_with("br-")
+        || name.starts_with("podman")
+        || name.starts_with("cni")
+        || name.starts_with("flannel")
+        || name.starts_with("tun")
+        || name.starts_with("tap")
+        || name.starts_with("wg")
+        || name.starts_with("tailscale")
+        || name.starts_with("zt")
+        || name.starts_with("dummy")
+}
+
+fn probe_active_route_ips() -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+    let v4 = UdpSocket::bind("0.0.0.0:0")
+        .ok()
+        .and_then(|sock| {
+            sock.connect("1.1.1.1:80").ok()?;
+            match sock.local_addr().ok()? {
+                SocketAddr::V4(sa) => {
+                    let ip = *sa.ip();
+                    (!ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local()).then_some(ip)
+                }
+                _ => None,
+            }
+        });
+    let v6 = UdpSocket::bind("[::]:0")
+        .ok()
+        .and_then(|sock| {
+            sock.connect("[2001:4860:4860::8888]:80").ok()?;
+            match sock.local_addr().ok()? {
+                SocketAddr::V6(sa) => {
+                    let ip = *sa.ip();
+                    let seg0 = ip.segments()[0];
+                    (!ip.is_unspecified()
+                        && !ip.is_loopback()
+                        && !ip.is_multicast()
+                        && (seg0 & 0xffc0) != 0xfe80)
+                        .then_some(ip)
+                }
+                _ => None,
+            }
+        });
+    (v4, v6)
+}
+
+fn detect_desktop_network_with_sig() -> (HostNetworkState, DesktopNetworkSignature) {
+    let (route_v4, route_v6) = probe_active_route_ips();
+    let has_route = route_v4.is_some() || route_v6.is_some();
+
     #[cfg(target_os = "linux")]
     {
         if let Ok(entries) = fs::read_dir("/sys/class/net") {
@@ -163,15 +242,24 @@ fn detect_desktop_network() -> HostNetworkState {
             let mut saw_wired = false;
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name == "lo" || name.starts_with("docker") || name.starts_with("veth") {
+                if name == "lo" {
                     continue;
                 }
                 saw_any_non_lo = true;
+                if is_virtual_non_carrier_iface(&name) {
+                    continue;
+                }
                 let oper = fs::read_to_string(entry.path().join("operstate"))
                     .unwrap_or_default()
                     .trim()
                     .to_lowercase();
-                if oper == "up" || oper == "unknown" {
+                let carrier_up = oper == "up"
+                    || (oper == "unknown"
+                        && fs::read_to_string(entry.path().join("carrier"))
+                            .unwrap_or_default()
+                            .trim()
+                            == "1");
+                if carrier_up {
                     if entry.path().join("wireless").exists() || name.starts_with("wl") {
                         saw_wifi = true;
                     } else {
@@ -179,38 +267,176 @@ fn detect_desktop_network() -> HostNetworkState {
                     }
                 }
             }
-            if saw_wired {
-                return HostNetworkState {
+            let state = if saw_wired {
+                HostNetworkState {
                     online: true,
                     metered: false,
                     saver: false,
                     kind: Some("wired".to_string()),
-                };
-            }
-            if saw_wifi {
-                return HostNetworkState {
+                }
+            } else if saw_wifi {
+                HostNetworkState {
                     online: true,
                     metered: false,
                     saver: false,
                     kind: Some("wifi".to_string()),
-                };
-            }
-            if saw_any_non_lo {
-                return HostNetworkState {
+                }
+            } else if has_route {
+                HostNetworkState {
+                    online: true,
+                    metered: false,
+                    saver: false,
+                    kind: Some("other".to_string()),
+                }
+            } else if saw_any_non_lo {
+                HostNetworkState {
                     online: false,
                     metered: false,
                     saver: false,
                     kind: None,
-                };
+                }
+            } else {
+                HostNetworkState {
+                    online: has_route,
+                    metered: false,
+                    saver: false,
+                    kind: has_route.then(|| "wired".to_string()),
+                }
+            };
+            let sig = DesktopNetworkSignature {
+                online: state.online,
+                metered: state.metered,
+                saver: state.saver,
+                kind: state.kind.clone(),
+                route_v4,
+                route_v6,
+            };
+            return (state, sig);
+        }
+    }
+
+    let state = HostNetworkState {
+        online: has_route || !cfg!(unix),
+        metered: false,
+        saver: false,
+        kind: if has_route || !cfg!(unix) {
+            Some("wired".to_string())
+        } else {
+            None
+        },
+    };
+    let sig = DesktopNetworkSignature {
+        online: state.online,
+        metered: state.metered,
+        saver: state.saver,
+        kind: state.kind.clone(),
+        route_v4,
+        route_v6,
+    };
+    (state, sig)
+}
+
+fn detect_desktop_network() -> HostNetworkState {
+    detect_desktop_network_with_sig().0
+}
+
+#[cfg(target_os = "linux")]
+fn open_linux_netlink_route_socket() -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    unsafe {
+        let fd = libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        );
+        if fd < 0 {
+            return None;
+        }
+        let owned = OwnedFd::from_raw_fd(fd);
+        let mut addr: libc::sockaddr_nl = std::mem::zeroed();
+        addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        addr.nl_groups = (libc::RTMGRP_LINK
+            | libc::RTMGRP_IPV4_IFADDR
+            | libc::RTMGRP_IPV6_IFADDR
+            | libc::RTMGRP_IPV4_ROUTE
+            | libc::RTMGRP_IPV6_ROUTE) as u32;
+        if libc::bind(
+            fd,
+            (&addr as *const libc::sockaddr_nl).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        ) < 0
+        {
+            return None;
+        }
+        let tv = libc::timeval {
+            tv_sec: 2,
+            tv_usec: 0,
+        };
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&tv as *const libc::timeval).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+        Some(owned)
+    }
+}
+
+fn run_desktop_network_monitor(weak_node: std::sync::Weak<SubverseNode>) {
+    let (_, mut last_sig) = detect_desktop_network_with_sig();
+
+    #[cfg(target_os = "linux")]
+    if let Some(nl_sock) = open_linux_netlink_route_socket() {
+        use std::os::fd::AsRawFd;
+        let raw_fd = nl_sock.as_raw_fd();
+        let mut buf = [0u8; 4096];
+        loop {
+            if weak_node.strong_count() == 0 {
+                return;
+            }
+            let n = unsafe {
+                libc::recv(
+                    raw_fd,
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                    0,
+                )
+            };
+            if n > 0 {
+                // Coalesce rapid link + DHCP/SLAAC route bursts into one clean notification.
+                std::thread::sleep(Duration::from_millis(180));
+                unsafe {
+                    while libc::recv(
+                        raw_fd,
+                        buf.as_mut_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                        libc::MSG_DONTWAIT,
+                    ) > 0
+                    {}
+                }
+            }
+            let Some(node) = weak_node.upgrade() else {
+                return;
+            };
+            let (next_state, next_sig) = detect_desktop_network_with_sig();
+            if next_sig != last_sig {
+                last_sig = next_sig;
+                node.notify_network_changed(next_state);
             }
         }
     }
 
-    HostNetworkState {
-        online: true,
-        metered: false,
-        saver: false,
-        kind: Some("wired".to_string()),
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let Some(node) = weak_node.upgrade() else {
+            return;
+        };
+        let (next_state, next_sig) = detect_desktop_network_with_sig();
+        if next_sig != last_sig {
+            last_sig = next_sig;
+            node.notify_network_changed(next_state);
+        }
     }
 }
 

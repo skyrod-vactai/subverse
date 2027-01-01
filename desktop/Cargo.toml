@@ -21,6 +21,9 @@ qrcode = { version = "0.14", default-features = false }
 rodio = { version = "0.19", default-features = false, features = ["flac", "wav", "vorbis"] }
 cpal = "0.15.3"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [profile.dev.package."*"]
 debug = false
 

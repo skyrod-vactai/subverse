@@ -128,9 +128,12 @@ fun ReceptionBarsButton(
     onClick: () -> Unit
 ) {
     val dark = isSystemInDarkTheme()
+    val hasMeshPeers = peerMesh.connectedPeers.isNotEmpty() ||
+        peerMesh.activeRelaysForUs.isNotEmpty() ||
+        peerMesh.lanPeerCount > 0u
     val (barColor, activeBars) = when {
         !netState.online -> (if (dark) Color(0xFFF87171) else Color(0xFFDC2626)) to 0
-        !peerMesh.isDirectReachable && peerMesh.activeRelaysForUs.isEmpty() && peerMesh.lanPeerCount == 0u ->
+        !hasMeshPeers || (!peerMesh.isDirectReachable && peerMesh.activeRelaysForUs.isEmpty() && peerMesh.lanPeerCount == 0u) ->
             (if (dark) Color(0xFFFBBF24) else Color(0xFFD97706)) to 1
         netState.metered || (!peerMesh.isDirectReachable && peerMesh.activeRelaysForUs.size == 1) ->
             (if (dark) Color(0xFFFBBF24) else Color(0xFFD97706)) to 3

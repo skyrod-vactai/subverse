@@ -386,9 +386,13 @@ impl SubverseDesktop {
         let dark = self.dark_mode;
         let p = Palette::for_theme(dark);
 
+        let has_mesh_peers = !self.mesh.connected_peers.is_empty()
+            || !self.mesh.active_relays_for_us.is_empty()
+            || self.mesh.lan_peer_count > 0;
         let net_dot_color = if !self.net_state.online {
             p.danger
-        } else if self.net_state.metered
+        } else if !has_mesh_peers
+            || self.net_state.metered
             || (!self.mesh.is_direct_reachable
                 && self.mesh.active_relays_for_us.is_empty()
                 && self.mesh.lan_peer_count == 0)

@@ -909,6 +909,8 @@ pub struct SubverseNode {
     keys: std::sync::RwLock<NodeKeys>,
     app_foreground: std::sync::atomic::AtomicBool,
     last_multicast_lock: std::sync::atomic::AtomicBool,
+    pub(crate) slot_sync_inflight: std::sync::atomic::AtomicBool,
+    pub(crate) slot_sync_pending: std::sync::atomic::AtomicBool,
     use_default_relay: bool,
     mesh_wake_tx: tokio::sync::watch::Sender<u64>,
     pub(crate) weave_seq_tx: tokio::sync::watch::Sender<u64>,

@@ -930,6 +930,8 @@ impl SubverseNode {
                 target_os = "ios"
             ))),
             last_multicast_lock: std::sync::atomic::AtomicBool::new(false),
+            slot_sync_inflight: std::sync::atomic::AtomicBool::new(false),
+            slot_sync_pending: std::sync::atomic::AtomicBool::new(false),
             use_default_relay,
             mesh_wake_tx,
             weave_seq_tx,

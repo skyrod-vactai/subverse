@@ -15612,3 +15612,187 @@ END:VCARD\r\n";
         drop(node);
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn offline_online_transition_restores_relay_and_catches_up_behind_weave_heads_fast() {
+        struct ToggleNetHost {
+            online: std::sync::atomic::AtomicBool,
+            store: Mutex<HashMap<String, Vec<u8>>>,
+        }
+        impl ToggleNetHost {
+            fn new(initial_online: bool) -> Self {
+                Self {
+                    online: std::sync::atomic::AtomicBool::new(initial_online),
+                    store: Mutex::new(HashMap::new()),
+                }
+            }
+            fn set_online(&self, on: bool) -> HostNetworkState {
+                self.online.store(on, std::sync::atomic::Ordering::Release);
+                self.network_state()
+            }
+        }
+        impl PlatformHost for ToggleNetHost {
+            fn network_state(&self) -> HostNetworkState {
+                let on = self.online.load(std::sync::atomic::Ordering::Acquire);
+                HostNetworkState {
+                    online: on,
+                    metered: false,
+                    saver: false,
+                    kind: on.then(|| "wifi".to_string()),
+                }
+            }
+            fn power_state(&self) -> HostPowerState {
+                MockHost.power_state()
+            }
+            fn os_entropy(&self, num_bytes: u32) -> Vec<u8> {
+                MockHost.os_entropy(num_bytes)
+            }
+            fn secure_get(&self, key: String) -> Option<Vec<u8>> {
+                self.store.lock().unwrap().get(&key).cloned()
+            }
+            fn secure_set(&self, key: String, value: Vec<u8>) -> bool {
+                self.store.lock().unwrap().insert(key, value);
+                true
+            }
+            fn set_multicast_lock(&self, _: bool) {}
+            fn launch_payment_uri(&self, _: String) -> bool {
+                true
+            }
+            fn os_permission_status(&self, _: OsDataDomain) -> OsPermissionStatus {
+                OsPermissionStatus::Unsupported
+            }
+            fn ensure_os_domain_started(&self, _: OsDataDomain) -> bool {
+                false
+            }
+            fn present_native_add_contact(&self, _: NativeContactRecord) -> bool {
+                false
+            }
+            fn present_native_add_calendar_event(&self, _: NativeCalendarEventRecord) -> bool {
+                false
+            }
+            fn on_event(&self, _: NodeEvent) {}
+        }
+
+        // Verify background worker waits stay fast on desktop/foreground instead of 3600s/300s
+        assert!(compute_bg_worker_wait(0, false, true, true, 4) <= Duration::from_secs(6));
+        assert!(compute_bg_worker_wait(0, true, true, true, 300) <= Duration::from_secs(6));
+
+        let cache_dir = directories::ProjectDirs::from("org", "skyrod", "kcats")
+            .unwrap()
+            .data_dir()
+            .join("cache");
+        let schemas_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../graph_node/schemas");
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("subverse_offline_catchup_{unique_ns}"));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        // Start a dedicated loopback relay hub
+        let hub_cfg = assoc::Association::derive_iter([
+            (
+                fit!("listen"),
+                List::derive_iter([Item::derive("/ip4/127.0.0.1/tcp/0".to_string())]).fit(),
+            ),
+            (fit!("mdns"), false.fit()),
+            (fit!("relay-server"), true.fit()),
+            (
+                fit!("db"),
+                tmp.join("hub.db").to_string_lossy().to_string().fit(),
+            ),
+        ])
+        .fit();
+        let hub_peer = block_on_tokio(kcats_p2p::peer_start(hub_cfg).into_future()).expect("hub");
+        let hub_addr = extract_assoc_entries(&hub_peer)
+            .and_then(|e| match e.get("addrs") {
+                Some(Item::List(l)) => l.front().and_then(item_as_str),
+                _ => None,
+            })
+            .expect("hub addr");
+
+        let alice_host = Arc::new(ToggleNetHost::new(true));
+        let bob_host = Arc::new(ToggleNetHost::new(true));
+
+        let alice = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            tmp.join("alice.db").to_string_lossy().to_string(),
+            "Alice".to_string(),
+            alice_host.clone(),
+        );
+        let bob = SubverseNode::new_clean(
+            cache_dir.to_string_lossy().to_string(),
+            schemas_dir.to_string_lossy().to_string(),
+            tmp.join("bob.db").to_string_lossy().to_string(),
+            "Bob".to_string(),
+            bob_host.clone(),
+        );
+
+        assert!(alice.connect_relay(hub_addr.clone()).ok);
+        assert!(bob.connect_relay(hub_addr.clone()).ok);
+        introduce_via_qr(&alice, &bob, "Bob", "Alice", true);
+
+        let a_root = alice.public_identity().address;
+        let b_root = bob.public_identity().address;
+        let alice_wid = format!("peer:{}", &b_root[..16.min(b_root.len())]);
+        let bob_wid = format!("peer:{}", &a_root[..16.min(a_root.len())]);
+
+        alice.send_to_weave(alice_wid.clone(), "Hello before offline".to_string());
+
+        let mut got_initial = false;
+        for _ in 0..40 {
+            if bob
+                .weaves()
+                .iter()
+                .any(|w| w.weave_id == bob_wid && w.preview.contains("Hello before offline"))
+            {
+                got_initial = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(got_initial, "Bob should receive initial message before going offline");
+
+        // Bob goes offline and drops connections; meanwhile Alice rotates network and sends 2 messages
+        // while Bob's local head is behind Alice's head.
+        let off_state = bob_host.set_online(false);
+        bob.notify_network_changed(off_state);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(bob.peer_mesh_status().reachability_label, "Offline");
+
+        alice.notify_network_changed(alice_host.set_online(true));
+        std::thread::sleep(Duration::from_millis(300));
+        alice.send_to_weave(alice_wid.clone(), "Missed message 1".to_string());
+        alice.send_to_weave(alice_wid, "Missed message 2".to_string());
+
+        // Bob comes back online -> must restore relay and catch up on behind heads within seconds!
+        let back_online_at = Instant::now();
+        let on_state = bob_host.set_online(true);
+        bob.notify_network_changed(on_state);
+
+        let mut caught_up = false;
+        while back_online_at.elapsed() < Duration::from_secs(5) {
+            if bob
+                .weaves()
+                .iter()
+                .any(|w| w.weave_id == bob_wid && w.preview.contains("Missed message 2"))
+            {
+                caught_up = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(
+            caught_up,
+            "Bob must restore relay and catch up on behind weave heads within <5s (preview={:?}, mesh={:?})",
+            bob.weaves(),
+            bob.peer_mesh_status()
+        );
+
+        let _ = block_on_tokio(kcats_p2p::peer_stop(hub_peer).into_future());
+        drop(alice);
+        drop(bob);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }

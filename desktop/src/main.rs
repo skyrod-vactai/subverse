@@ -177,6 +177,7 @@ enum Message {
     ToggleBootstrapRelays,
     RemoveSavedRelay(String),
     PollMeshDrawer,
+    WindowFocused,
     MapConvergenceTick,
     RefreshMesh,
     UiTreeAction(UiAction),
@@ -423,6 +424,7 @@ impl SubverseDesktop {
 
         let (event_tx, event_rx) = flume::unbounded();
         let host = Arc::new(DesktopPlatformHost::new(&data_dir, event_tx));
+        let host_for_node: Arc<dyn PlatformHost> = host.clone();
         let net_state = host.network_state();
 
         let node = if cfg!(test) {
@@ -431,7 +433,7 @@ impl SubverseDesktop {
                 schemas_dir.to_string_lossy().to_string(),
                 db_path.to_string_lossy().to_string(),
                 device_name.clone(),
-                host,
+                host_for_node,
             )
         } else {
             SubverseNode::new_unprovisioned(
@@ -439,9 +441,10 @@ impl SubverseDesktop {
                 schemas_dir.to_string_lossy().to_string(),
                 db_path.to_string_lossy().to_string(),
                 device_name.clone(),
-                host,
+                host_for_node,
             )
         };
+        host.start_monitoring(Arc::clone(&node));
 
         let mut onboarding_ui = OnboardingUiState::new(node.onboarding_status(), &device_name);
         let delegation_info = node.device_delegation_info();

@@ -142,7 +142,14 @@ impl SubverseNode {
         let prev = self
             .app_foreground
             .swap(foreground, std::sync::atomic::Ordering::AcqRel);
-        if prev != foreground {
+        if foreground {
+            let cur_host_net = self.host.network_state();
+            if to_net_snapshot(&cur_host_net) != self.state_hub.latest_network() {
+                self.notify_network_changed(cur_host_net);
+                return;
+            }
+        }
+        if prev != foreground || foreground {
             self.reconcile_power_and_multicast();
             self.wake_mesh_worker();
         }
@@ -150,23 +157,43 @@ impl SubverseNode {
 
     pub fn notify_network_changed(&self, state: HostNetworkState) {
         let prev_online = self.state_hub.latest_network().online;
+        let is_online = state.online;
         self.state_hub.update_network(to_net_snapshot(&state));
         self.state_hub
             .update_power(to_power_snapshot(&self.host.power_state()));
         self.reconcile_power_and_multicast();
-        self.wake_mesh_worker();
-        if state.online || prev_online {
-            let peer_assoc = {
+        self.host
+            .on_event(NodeEvent::NetworkChanged { state: state.clone() });
+        if is_online || prev_online {
+            let (peer_assoc, saved_relays, self_weak) = {
                 let guard = self.inner.lock().unwrap();
-                guard.peer_assoc.clone()
+                (
+                    guard.peer_assoc.clone(),
+                    guard.saved_relays.clone(),
+                    guard.self_ref.clone(),
+                )
             };
+            let use_default_relay = self.use_default_relay;
             TOKIO_RT.spawn(async move {
-                let _ = kcats_p2p::peer_refresh_network(peer_assoc)
+                let _ = kcats_p2p::peer_refresh_network(peer_assoc.clone())
                     .into_future()
                     .await;
+                if is_online {
+                    dial_configured_relays_async(
+                        &peer_assoc,
+                        &saved_relays,
+                        true,
+                        use_default_relay,
+                    )
+                    .await;
+                }
+                if let Some(node_arc) = self_weak.and_then(|w| w.upgrade()) {
+                    node_arc.wake_mesh_worker();
+                }
             });
+        } else {
+            self.wake_mesh_worker();
         }
-        self.host.on_event(NodeEvent::NetworkChanged { state });
     }
 
     pub fn notify_power_changed(&self, state: HostPowerState) {
@@ -187,11 +214,15 @@ impl SubverseNode {
         if let Ok(info) =
             block_on_tokio(kcats_p2p::peer_runtime_info(peer_assoc.clone()).into_future())
         {
+            let has_peers = !info.connected_peers.is_empty();
             let is_direct_reachable = matches!(info.nat_status.as_str(), "public" | "ipv6");
             let relay_cnt = info.active_relays_for_us.len();
             let lan_cnt = info.lan_peer_count as u32;
             let reachability_label = if !net_online {
                 "Offline".to_string()
+            } else if !has_peers && relay_cnt == 0 && lan_cnt == 0 && info.relay_role != "dedicated"
+            {
+                "Connecting Relay…".to_string()
             } else if is_direct_reachable && relay_cnt > 0 {
                 format!(
                     "Direct + {} Relay{}",
