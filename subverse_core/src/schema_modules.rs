@@ -78,9 +78,7 @@ impl SchemaModuleRegistry {
         let Ok(shared) = kcats_db::open_shared_store(&self.db_path) else {
             return false;
         };
-        let Ok(store) = shared.lock() else {
-            return false;
-        };
+        let store = kcats_db::lock_shared_store(&shared);
         let clock_seq: i64 = store
             .connection()
             .query_row("SELECT seq FROM commit_clock WHERE id = 1", [], |r| r.get(0))

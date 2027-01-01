@@ -32,7 +32,7 @@ pub(crate) fn build_vault_custom_stream_item(
     title_opt: Option<&str>,
 ) -> Option<Item> {
     let shared = kcats_db::open_shared_store(db_path).ok()?;
-    let store = shared.lock().ok()?;
+    let store = kcats_db::lock_shared_store(&shared);
     let info = store.stream_info(stream_id).ok()?;
     let kr = store.get_keyring(stream_id).ok()?.unwrap_or_default();
 
@@ -76,9 +76,7 @@ pub(crate) fn stream_key_already_in_synced_nodes(
     let Ok(shared) = kcats_db::open_shared_store(db_path) else {
         return false;
     };
-    let Ok(store) = shared.lock() else {
-        return false;
-    };
+    let store = kcats_db::lock_shared_store(&shared);
     let like_pat = format!("%{target_stream_id}%");
     let Ok(mut stmt) = store.connection().prepare(
         "SELECT n.properties
@@ -192,7 +190,7 @@ pub(crate) fn apply_vault_custom_stream_item(
     kcats_db::ensure_head_verifier_registered();
     let mut promoted = 0usize;
     {
-        let mut store = shared.lock().ok()?;
+        let mut store = kcats_db::lock_shared_store(&shared);
         let auth_mode = if script_hash_opt.is_some() {
             "script"
         } else {
@@ -851,7 +849,8 @@ pub(crate) fn grant_persona_own_system_streams(
     // Local OS PIM views are strictly scoped to primary persona 0 only.
     if pkeys.persona_index == 0 {
         if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-            if let Ok(store) = shared.lock() {
+            {
+        let store = kcats_db::lock_shared_store(&shared);
                 for vid in [VIEW_OS_CONTACTS, VIEW_OS_CALENDAR] {
                     if store.stream_info(vid).is_ok() {
                         let _ = store.grant_persona_stream(&pkeys.root_address, vid);
@@ -1963,7 +1962,7 @@ pub(crate) fn evaluate_incoming_intro_invite(
     let stream_owner_addr = cap.root_id.map(|r| encode_b64(&r)).or_else(|| {
         kcats_db::open_shared_store(db_path)
             .ok()
-            .and_then(|s| s.lock().ok().and_then(|g| g.stream_info(&cap.stream_id).ok()))
+            .and_then(|s| Some(kcats_db::lock_shared_store(&s)).and_then(|g| g.stream_info(&cap.stream_id).ok()))
             .and_then(|info| info.root_id.map(|r| encode_b64(&r)))
     });
     if stream_owner_addr.as_deref() != Some(introducer_address.as_str()) {
@@ -1977,9 +1976,7 @@ pub(crate) fn evaluate_incoming_intro_invite(
     let Ok(shared) = kcats_db::open_shared_store(db_path) else {
         return IntroGateOutcome::DropSilently;
     };
-    let Ok(store) = shared.lock() else {
-        return IntroGateOutcome::DropSilently;
-    };
+    let store = kcats_db::lock_shared_store(&shared);
     if store
         .dead_identity_reason(&introducer_bytes)
         .ok()
@@ -2099,7 +2096,7 @@ pub(crate) fn evaluate_incoming_identity_link(
     let stream_owner_addr = cap.root_id.map(|r| encode_b64(&r)).or_else(|| {
         kcats_db::open_shared_store(db_path)
             .ok()
-            .and_then(|s| s.lock().ok().and_then(|g| g.stream_info(&cap.stream_id).ok()))
+            .and_then(|s| Some(kcats_db::lock_shared_store(&s)).and_then(|g| g.stream_info(&cap.stream_id).ok()))
             .and_then(|info| info.root_id.map(|r| encode_b64(&r)))
     });
 
@@ -2141,7 +2138,8 @@ pub(crate) fn evaluate_incoming_identity_link(
                 return IdentityLinkOutcome::DropSilently;
             };
             if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-                if let Ok(store) = shared.lock() {
+                {
+        let store = kcats_db::lock_shared_store(&shared);
                     if store
                         .dead_identity_reason(&cur_bytes)
                         .ok()
@@ -2163,7 +2161,7 @@ pub(crate) fn evaluate_incoming_identity_link(
                 .filter(|pk| !pk.is_empty())
                 .or_else(|| {
                     let shared = kcats_db::open_shared_store(db_path).ok()?;
-                    let store = shared.lock().ok()?;
+                    let store = kcats_db::lock_shared_store(&shared);
                     let ident_id = format!("subverse_{linked_address}");
                     let props_str: String = store
                         .connection()
@@ -2283,7 +2281,8 @@ pub(crate) fn evaluate_incoming_identity_link(
                 return IdentityLinkOutcome::DropSilently;
             };
             if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-                if let Ok(store) = shared.lock() {
+                {
+        let store = kcats_db::lock_shared_store(&shared);
                     if store
                         .dead_identity_reason(&cur_bytes)
                         .ok()
@@ -2322,9 +2321,7 @@ pub(crate) fn has_same_actor_edge_in_store(
     let Ok(shared) = kcats_db::open_shared_store(db_path) else {
         return false;
     };
-    let Ok(store) = shared.lock() else {
-        return false;
-    };
+    let store = kcats_db::lock_shared_store(&shared);
     let src_id = format!("subverse_{source_address}");
     let dst_id = format!("subverse_{target_address}");
     let Ok(mut stmt) = store.connection().prepare(
@@ -2785,7 +2782,8 @@ pub(crate) fn hydrate_weave_inputs_sync(
         let (items, frontier) = read_stream_with_frontier(db_path, &cap.stream_id);
         if frontier > 0 {
             if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-                if let Ok(store_guard) = shared.lock() {
+                {
+        let store_guard = kcats_db::lock_shared_store(&shared);
                     let cur = store_guard
                         .get_cursor(NOTIFY_CURSOR_CONSUMER, &cap.stream_id)
                         .unwrap_or(0);

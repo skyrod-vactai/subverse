@@ -474,9 +474,7 @@ fn has_writable_keyring_in_store(db_path: &Path, stream_id: &str) -> bool {
     let Ok(shared) = kcats_db::open_shared_store(db_path) else {
         return false;
     };
-    let Ok(store) = shared.lock() else {
-        return false;
-    };
+    let store = kcats_db::lock_shared_store(&shared);
     store
         .get_keyring(stream_id)
         .ok()

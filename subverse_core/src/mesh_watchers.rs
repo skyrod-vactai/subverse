@@ -136,7 +136,7 @@ pub(crate) async fn rotate_local_vault_epoch_async(
             queue_role_write(&new_anchor_keys, &mut g, "settings", settings_item, &mut cp_writes);
 
             let shared_st = kcats_db::open_shared_store(&node.db_path).ok();
-            let st_guard = shared_st.as_ref().and_then(|s| s.lock().ok());
+            let st_guard = shared_st.as_ref().map(|s| kcats_db::lock_shared_store(s));
             let persona_recs: Vec<seed::PersistedPersonaRecord> = g
                 .personas_order
                 .iter()
@@ -226,7 +226,7 @@ pub(crate) async fn republish_hot_persona_grants_for_new_sibling_async(
             return;
         }
         let shared_st = kcats_db::open_shared_store(&node.db_path).ok();
-        let st_guard = shared_st.as_ref().and_then(|s| s.lock().ok());
+        let st_guard = shared_st.as_ref().map(|s| kcats_db::lock_shared_store(s));
         let is_revoked = st_guard
             .as_ref()
             .and_then(|st| {
@@ -2826,22 +2826,21 @@ async fn process_commit_scan(
     let mut module_asserters: HashSet<String> = HashSet::new();
     let mut module_or_schema_streams: HashSet<String> = HashSet::new();
     if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-        if let Ok(store) = shared.lock() {
-            if let Ok(mut stmt) = store.connection().prepare(
-                "SELECT DISTINCT _stream_id, _asserter FROM current_nodes WHERE type IN ('KcatsModule', 'NodeType')",
-            ) {
-                if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-                    for (sid, asserter) in rows.flatten() {
-                        if affected.contains(&sid) {
-                            module_or_schema_streams.insert(sid);
-                            if !asserter.is_empty() {
-                                module_asserters.insert(asserter);
-                            }
+        let store = kcats_db::lock_shared_store(&shared);
+        if let Ok(mut stmt) = store.connection().prepare(
+            "SELECT DISTINCT _stream_id, _asserter FROM current_nodes WHERE type IN ('KcatsModule', 'NodeType')",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for (sid, asserter) in rows.flatten() {
+                    if affected.contains(&sid) {
+                        module_or_schema_streams.insert(sid);
+                        if !asserter.is_empty() {
+                            module_asserters.insert(asserter);
                         }
                     }
                 }
             }
-        }
+        };
     }
 
     let (affected_weaves, stack_affected, stack_depth) = {

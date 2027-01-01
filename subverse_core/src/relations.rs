@@ -6,7 +6,7 @@ use crate::*;
 /// Must NOT be called while holding `self.inner`.
 pub(crate) fn read_db_commit_seq(db_path: &Path) -> Option<i64> {
     let shared = kcats_db::open_shared_store(db_path).ok()?;
-    let store = shared.lock().ok()?;
+    let store = kcats_db::lock_shared_store(&shared);
     store
         .connection()
         .query_row(
@@ -120,9 +120,7 @@ pub(crate) fn load_subverse_identity_names(db_path: &Path) -> LoadedIdentityName
     let Ok(shared) = kcats_db::open_shared_store(db_path) else {
         return LoadedIdentityNames::default();
     };
-    let Ok(store) = shared.lock() else {
-        return LoadedIdentityNames::default();
-    };
+    let store = kcats_db::lock_shared_store(&shared);
     let Ok(res) = store.execute_cypher(
         "MATCH (s:SubverseIdentity) RETURN s.address AS addr, s.display_name AS dn, s.name AS n, s.updated_at_ms AS ts, s._asserter AS asserter, s._stream_id AS sid, s._stream_kind AS skind",
         &HashMap::new(),
@@ -316,9 +314,7 @@ pub(crate) fn load_identity_assertions_for_address(
     let Ok(shared) = kcats_db::open_shared_store(db_path) else {
         return ((String::new(), String::new(), Vec::new()), None);
     };
-    let Ok(store) = shared.lock() else {
-        return ((String::new(), String::new(), Vec::new()), None);
-    };
+    let store = kcats_db::lock_shared_store(&shared);
     let target_id = format!("subverse_{clean}");
 
     // 1. Their self-asserted public profile (`_asserter == subject_address`).
@@ -785,25 +781,24 @@ pub(crate) fn load_relation_counts(
         }
     };
     if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-        if let Ok(store) = shared.lock() {
-            if let Ok(mut stmt) = store.connection().prepare(
-                "SELECT relation, source_id, target_id \
-                 FROM current_edges \
-                 WHERE relation IN ('responds_to', 'replies_to', 'cites')",
-            ) {
-                if let Ok(rows) = stmt.query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                }) {
-                    for (rel, src, dst) in rows.flatten() {
-                        push_rel(&rel, src, dst);
-                    }
+        let store = kcats_db::lock_shared_store(&shared);
+        if let Ok(mut stmt) = store.connection().prepare(
+            "SELECT relation, source_id, target_id \
+             FROM current_edges \
+             WHERE relation IN ('responds_to', 'replies_to', 'cites')",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            }) {
+                for (rel, src, dst) in rows.flatten() {
+                    push_rel(&rel, src, dst);
                 }
             }
-        }
+        };
     }
     for (rel, src, dst) in fallback_edges {
         push_rel(rel, src.clone(), dst.clone());
@@ -1030,7 +1025,8 @@ pub(crate) fn query_item_relations(
     let mut cite_ids: Vec<String> = Vec::new();
 
     if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-        if let Ok(store) = shared.lock() {
+        {
+        let store = kcats_db::lock_shared_store(&shared);
             if let Ok(mut stmt) = store.connection().prepare(
                 "WITH RECURSIVE thread_replies(src_id, path, depth) AS ( \
                      SELECT source_id, ',' || ?1 || ',' || source_id || ',', 1 \
@@ -1066,7 +1062,7 @@ pub(crate) fn query_item_relations(
                         }
                     }
                 }
-            }
+            };
         }
     }
 

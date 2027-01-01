@@ -335,9 +335,7 @@ pub(crate) fn spawn_view_sink_pipe(
                     let Ok(shared) = kcats_db::open_shared_store(&db_path_job) else {
                         continue;
                     };
-                    let Ok(mut store) = shared.lock() else {
-                        continue;
-                    };
+                    let mut store = kcats_db::lock_shared_store(&shared);
                     if let Ok(stats) =
                         store.apply_view_entity_diffs_batch(&view_id_job, chunk, ts)
                     {

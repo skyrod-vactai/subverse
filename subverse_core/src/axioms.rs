@@ -276,7 +276,7 @@ pub(crate) fn lookup_dh_pubkey_for_address(
         }
     }
     let shared = kcats_db::open_shared_store(db_path).ok()?;
-    let store = shared.lock().ok()?;
+    let store = kcats_db::lock_shared_store(&shared);
     let ident_id = format!("subverse_{address}");
     let props_str: String = store
         .connection()
@@ -402,7 +402,7 @@ pub(crate) fn resolve_intro_party_locked(
         || kcats_db::open_shared_store(db_path)
             .ok()
             .and_then(|s| {
-                s.lock().ok().and_then(|st| {
+                Some(kcats_db::lock_shared_store(&s)).and_then(|st| {
                     st.verify_trust_path_multi(&keys.root_address, &address, &contacts_refs, 6)
                         .ok()
                         .map(|tp| tp.in_trust_path)

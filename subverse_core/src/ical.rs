@@ -1508,7 +1508,8 @@ pub fn resolve_native_calendar_event_from_item_and_db(
     let cal_stream_id = entries.get("calendar_stream_id").and_then(item_as_str);
 
     if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-        if let Ok(store) = shared.lock() {
+        {
+        let store = kcats_db::lock_shared_store(&shared);
             let conn = store.connection();
             let stream_allowed = |sid: &str| -> bool {
                 match persona_root.map(str::trim).filter(|s| !s.is_empty()) {

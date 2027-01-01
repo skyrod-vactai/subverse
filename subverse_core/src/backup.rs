@@ -950,7 +950,8 @@ pub(crate) async fn reconcile_backup_acceptance_async(
     let mut stored_total: u64 = 0;
     let mut per_stream_bytes: Vec<(BackupTargetRecord, u64)> = Vec::new();
     if let Ok(shared) = kcats_db::open_shared_store(&node.db_path) {
-        if let Ok(store) = shared.lock() {
+        {
+        let store = kcats_db::lock_shared_store(&shared);
             for t in &targets {
                 let b = stored_bytes_for_stream(&store, &t.stream_id);
                 if b > 0 {
@@ -975,7 +976,8 @@ pub(crate) async fn reconcile_backup_acceptance_async(
                 .into_future()
                 .await;
             if let Ok(shared) = kcats_db::open_shared_store(&node.db_path) {
-                if let Ok(store) = shared.lock() {
+                {
+        let store = kcats_db::lock_shared_store(&shared);
                     if let Ok(ident_id) = store.connection().query_row(
                         "SELECT id FROM identities WHERE identifier = ?1 LIMIT 1",
                         [&t.stream_id],
@@ -1018,7 +1020,8 @@ pub(crate) async fn reconcile_backup_acceptance_async(
     let mut head_fp_parts: Vec<String> = Vec::with_capacity(pinned.len());
     let mut fp_stored_total: u64 = 0;
     if let Ok(shared) = kcats_db::open_shared_store(&node.db_path) {
-        if let Ok(store) = shared.lock() {
+        {
+        let store = kcats_db::lock_shared_store(&shared);
             for t in &pinned {
                 let ts = store
                     .stream_info(&t.stream_id)
@@ -1231,7 +1234,7 @@ pub(crate) fn spawn_own_backup_manifest_refresher(node: &Arc<SubverseNode>) {
                     let m_sid = ak.derive_role_cap("backup_manifest").stream_id;
                     kcats_db::open_shared_store(&node_live.db_path)
                         .ok()
-                        .and_then(|s| s.lock().ok().map(|st| st.stream_info(&m_sid).ok()))
+                        .and_then(|s| Some(kcats_db::lock_shared_store(&s)).map(|st| st.stream_info(&m_sid).ok()))
                         .flatten()
                         .is_some_and(|info| info.tree_size > 0 || info.next_seq > 0)
                 }

@@ -1254,7 +1254,7 @@ pub(crate) fn resolve_read_cap_from_spec(db_path: &Path, spec: &Item) -> Option<
     }
     let sid = item_as_str(spec)?;
     let shared = kcats_db::open_shared_store(db_path).ok()?;
-    let store = shared.lock().ok()?;
+    let store = kcats_db::lock_shared_store(&shared);
     let info = store.stream_info(&sid).ok()?;
     let kr = store.get_keyring(&sid).ok().flatten().unwrap_or_default();
     let sh: Option<[u8; 32]> = if info.auth_mode == "script" {
@@ -1275,7 +1275,7 @@ pub(crate) fn resolve_read_cap_from_spec(db_path: &Path, spec: &Item) -> Option<
 
 pub(crate) fn extract_write_cap_from_store(db_path: &Path, stream_id: &str) -> Option<StreamWriteCap> {
     let shared = kcats_db::open_shared_store(db_path).ok()?;
-    let store = shared.lock().ok()?;
+    let store = kcats_db::lock_shared_store(&shared);
     let info = store.stream_info(stream_id).ok()?;
     let kr = store.get_keyring(stream_id).ok().flatten()?;
     let root_id = info.root_id;

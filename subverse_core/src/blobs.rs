@@ -1103,23 +1103,20 @@ async fn sync_referenced_streams_recursively_inner(
         }
         let (existing_pk, existing_sh, existing_encrypted, stored_key) =
             if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-                if let Ok(store) = shared.lock() {
-                    let info = store.stream_info(&sub.stream_id).ok();
-                    let kr_key = store
-                        .get_keyring(&sub.stream_id)
-                        .ok()
-                        .flatten()
-                        .and_then(|kr| kr.stream_key);
-                    let pk = info.as_ref().map(|i| i.pubkey.clone());
-                    let sh: Option<[u8; 32]> = info
-                        .as_ref()
-                        .filter(|i| i.auth_mode == "script")
-                        .and_then(|i| i.pubkey.as_slice().try_into().ok());
-                    let enc = info.as_ref().map(|i| i.encrypted);
-                    (pk, sh, enc, kr_key)
-                } else {
-                    (None, None, None, None)
-                }
+                let store = kcats_db::lock_shared_store(&shared);
+                let info = store.stream_info(&sub.stream_id).ok();
+                let kr_key = store
+                    .get_keyring(&sub.stream_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|kr| kr.stream_key);
+                let pk = info.as_ref().map(|i| i.pubkey.clone());
+                let sh: Option<[u8; 32]> = info
+                    .as_ref()
+                    .filter(|i| i.auth_mode == "script")
+                    .and_then(|i| i.pubkey.as_slice().try_into().ok());
+                let enc = info.as_ref().map(|i| i.encrypted);
+                (pk, sh, enc, kr_key)
             } else {
                 (None, None, None, None)
             };
@@ -1214,9 +1211,7 @@ pub(crate) fn register_read_cap_in_store(db_path: &Path, cap: &StreamReadCap) ->
     kcats_db::ensure_head_verifier_registered();
     let mut promoted = 0usize;
     let frontier = {
-        let Ok(mut store) = shared.lock() else {
-            return 0;
-        };
+        let mut store = kcats_db::lock_shared_store(&shared);
         let auth_mode = if cap.script_hash.is_some() {
             "script"
         } else {
@@ -1256,9 +1251,7 @@ pub(crate) fn register_write_cap_in_store(db_path: &Path, cap: &StreamWriteCap) 
     };
     kcats_db::ensure_head_verifier_registered();
     let (frontier, promoted) = {
-        let Ok(mut store) = shared.lock() else {
-            return 0;
-        };
+        let mut store = kcats_db::lock_shared_store(&shared);
         if let Some((ref lock_edn, ref signer_edn, ref rid)) = cap.script_auth {
             if store
                 .ensure_stream_with_auth(
@@ -1318,7 +1311,8 @@ pub(crate) fn grant_stream_to_persona(db_path: &Path, persona_root: &str, stream
         return;
     }
     if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-        if let Ok(store) = shared.lock() {
+        {
+        let store = kcats_db::lock_shared_store(&shared);
             let _ = store.grant_persona_stream(persona_root, stream_id);
         }
     }
@@ -1328,9 +1322,7 @@ pub(crate) fn read_stream_with_frontier(db_path: &Path, stream_id: &str) -> (Vec
     let Ok(shared) = kcats_db::open_shared_store(db_path) else {
         return (Vec::new(), 0);
     };
-    let Ok(store) = shared.lock() else {
-        return (Vec::new(), 0);
-    };
+    let store = kcats_db::lock_shared_store(&shared);
     let frontier = store.contiguous_readable_seq(stream_id).unwrap_or(0);
     if frontier == 0 {
         return (Vec::new(), 0);
@@ -1343,9 +1335,7 @@ pub(crate) fn stream_tree_size_in_store(db_path: &Path, stream_id: &str) -> u64 
     let Ok(shared) = kcats_db::open_shared_store(db_path) else {
         return 0;
     };
-    let Ok(store) = shared.lock() else {
-        return 0;
-    };
+    let store = kcats_db::lock_shared_store(&shared);
     store.stream_info(stream_id).map(|i| i.tree_size).unwrap_or(0)
 }
 
@@ -1721,9 +1711,7 @@ pub(crate) fn scan_commits_for_keys_and_substreams(
     let mut queued_follows: HashSet<String> = HashSet::new();
 
     {
-        let Ok(mut store) = shared.lock() else {
-            return out;
-        };
+        let mut store = kcats_db::lock_shared_store(&shared);
         if !state.initialized {
             if let Ok(followed) = store.list_followed_streams() {
                 for (sid, share) in followed {

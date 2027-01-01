@@ -263,7 +263,8 @@ impl SubverseNode {
         let schema_dir = PathBuf::from(&schemas_path);
         if schema_dir.exists() {
             if let Ok(shared_store) = kcats_db::open_shared_store(&db_path_buf) {
-                if let Ok(mut store_guard) = shared_store.lock() {
+                {
+        let mut store_guard = kcats_db::lock_shared_store(&shared_store);
                     let _ = store_guard.load_schemas(&[schema_dir]);
                 }
             }
@@ -2062,7 +2063,7 @@ impl SubverseNode {
 
             let mut writes = Vec::new();
             let shared_st = kcats_db::open_shared_store(&self.db_path).ok();
-            let st_guard = shared_st.as_ref().and_then(|s| s.lock().ok());
+            let st_guard = shared_st.as_ref().map(|s| kcats_db::lock_shared_store(s));
             let vp_item = build_vault_persona_item_for_siblings(
                 &rec,
                 &guard.vault_devices,
@@ -2171,7 +2172,7 @@ impl SubverseNode {
 
             let mut writes = Vec::new();
             let shared_st = kcats_db::open_shared_store(&self.db_path).ok();
-            let st_guard = shared_st.as_ref().and_then(|s| s.lock().ok());
+            let st_guard = shared_st.as_ref().map(|s| kcats_db::lock_shared_store(s));
             let vp_item = build_vault_persona_item_for_siblings(
                 &rec,
                 &guard.vault_devices,
@@ -2683,7 +2684,8 @@ impl SubverseNode {
             let mut fallback = Vec::new();
             let mut seen_fields: HashSet<(u8, String)> = HashSet::new();
             if let Ok(shared) = kcats_db::open_shared_store(&self.db_path) {
-                if let Ok(store) = shared.lock() {
+                {
+        let store = kcats_db::lock_shared_store(&shared);
                     let ident_id = format!("subverse_{}", keys.root_address);
                     for sid in Self::collect_persona_profile_stream_ids(&keys) {
                         let mut person_ids = Vec::new();

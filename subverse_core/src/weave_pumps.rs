@@ -830,9 +830,7 @@ pub(crate) fn spawn_weave_input_watchers(
             let mut notified_cursor: u64 = kcats_db::open_shared_store(&db_path)
                 .ok()
                 .and_then(|s| {
-                    s.lock()
-                        .ok()
-                        .and_then(|g| g.get_cursor(NOTIFY_CURSOR_CONSUMER, &sid_task).ok())
+                    Some(kcats_db::lock_shared_store(&s)).and_then(|g| g.get_cursor(NOTIFY_CURSOR_CONSUMER, &sid_task).ok())
                 })
                 .unwrap_or(0);
             let mut local_seq = from_seq;
@@ -856,7 +854,8 @@ pub(crate) fn spawn_weave_input_watchers(
                 if local_seq > notified_cursor {
                     notified_cursor = local_seq;
                     if let Ok(shared) = kcats_db::open_shared_store(&db_path) {
-                        if let Ok(store_guard) = shared.lock() {
+                        {
+        let store_guard = kcats_db::lock_shared_store(&shared);
                             let _ = store_guard.set_cursor(
                                 NOTIFY_CURSOR_CONSUMER,
                                 &sid_task,
@@ -1758,9 +1757,7 @@ pub(crate) fn spawn_weave_display_pump(
                         kcats_db::open_shared_store(&node.db_path)
                             .ok()
                             .and_then(|s| {
-                                s.lock()
-                                    .ok()
-                                    .and_then(|g| g.get_cursor(NOTIFY_CURSOR_CONSUMER, &display_cursor_key).ok())
+                                Some(kcats_db::lock_shared_store(&s)).and_then(|g| g.get_cursor(NOTIFY_CURSOR_CONSUMER, &display_cursor_key).ok())
                             })
                             .unwrap_or(0)
                     });
@@ -1782,7 +1779,8 @@ pub(crate) fn spawn_weave_display_pump(
 
             if let Some(seq) = latest_notify_cursor {
                 if let Ok(shared) = kcats_db::open_shared_store(&node.db_path) {
-                    if let Ok(sg) = shared.lock() {
+                    {
+        let sg = kcats_db::lock_shared_store(&shared);
                         let _ = sg.set_cursor(NOTIFY_CURSOR_CONSUMER, &display_cursor_key, seq);
                     }
                 }

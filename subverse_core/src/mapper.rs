@@ -51,7 +51,8 @@ pub fn format_epoch_ms(ms: i64) -> String {
 
 fn read_stream_items_at_db(db_path: &Path, stream_id: &str) -> Vec<Item> {
     if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-        if let Ok(guard) = shared.lock() {
+        {
+        let guard = kcats_db::lock_shared_store(&shared);
             return kcats_db::read_stream_items_from_store(&guard, stream_id);
         }
     }
@@ -270,7 +271,7 @@ pub fn lookup_item_in_store(db_path: &Path, target_id: &str) -> Option<Item> {
         return None;
     }
     let shared = kcats_db::open_shared_store(db_path).ok()?;
-    let guard = shared.lock().ok()?;
+    let guard = kcats_db::lock_shared_store(&shared);
     let sql = "SELECT properties FROM current_nodes \
                WHERE id = ?1 \
                ORDER BY CASE \
@@ -394,7 +395,8 @@ pub(crate) fn has_decryption_key_for_substream(
         return true;
     }
     if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-        if let Ok(guard) = shared.lock() {
+        {
+        let guard = kcats_db::lock_shared_store(&shared);
             if guard.stream_info(sid).is_ok_and(|i| !i.encrypted) {
                 return true;
             }
@@ -420,7 +422,8 @@ pub fn resolve_blob_bytes(db_path: &Path, entries: &BTreeMap<String, Item>) -> O
     }
     if let Some((merkle_root, key_opt)) = extract_merkle_and_key(entries, 0) {
         if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-            if let Ok(guard) = shared.lock() {
+            {
+        let guard = kcats_db::lock_shared_store(&shared);
                 if let Ok(bytes) = guard.read_blob_all(&merkle_root, key_opt.as_ref()) {
                     return Some(bytes);
                 }
@@ -431,7 +434,8 @@ pub fn resolve_blob_bytes(db_path: &Path, entries: &BTreeMap<String, Item>) -> O
         let trimmed = node_id.trim();
         if !trimmed.is_empty() {
             if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-                if let Ok(guard) = shared.lock() {
+                {
+        let guard = kcats_db::lock_shared_store(&shared);
                     if let Ok(props_json) = guard.connection().query_row(
                         "SELECT b.properties
                          FROM current_edges e
@@ -500,7 +504,8 @@ pub fn resolve_blob_bytes(db_path: &Path, entries: &BTreeMap<String, Item>) -> O
     }
     if !blob_candidates.is_empty() {
         if let Ok(shared) = kcats_db::open_shared_store(db_path) {
-            if let Ok(guard) = shared.lock() {
+            {
+        let guard = kcats_db::lock_shared_store(&shared);
                 for blob_id in blob_candidates {
                     if let Ok(props_json) = guard.connection().query_row(
                         "SELECT properties FROM nodes WHERE type = 'Blob' AND id = ?1 ORDER BY row_id DESC LIMIT 1",
@@ -679,9 +684,7 @@ pub fn inspect_stream_contents(
         let Ok(shared) = kcats_db::open_shared_store(db_path) else {
             return (title_from_cached(), 0, Vec::new(), 0);
         };
-        let Ok(guard) = shared.lock() else {
-            return (title_from_cached(), 0, Vec::new(), 0);
-        };
+        let guard = kcats_db::lock_shared_store(&shared);
         let Ok(ident_id) = guard.connection().query_row(
             "SELECT id FROM identities WHERE identifier = ?1 LIMIT 1",
             [stream_id],
@@ -1643,10 +1646,7 @@ impl<'a> ArenaBuilder<'a> {
                 let has_local = kcats_db::open_shared_store(self.db_path)
                     .ok()
                     .and_then(|shared| {
-                        shared
-                            .lock()
-                            .ok()
-                            .map(|g| g.stream_info(&s.stream_id).is_ok())
+                        Some(kcats_db::lock_shared_store(&shared)).map(|g| g.stream_info(&s.stream_id).is_ok())
                     })
                     .unwrap_or(false);
                 let explicit = if has_local {
@@ -2727,7 +2727,7 @@ impl<'a> ArenaBuilder<'a> {
                     if let Some((merkle_root, key_opt)) = extract_merkle_and_key(entries, 0) {
                         let status_opt = kcats_db::open_shared_store(self.db_path)
                             .ok()
-                            .and_then(|shared| shared.lock().ok().and_then(|g| g.blob_status(&merkle_root).ok().flatten()));
+                            .and_then(|shared| Some(kcats_db::lock_shared_store(&shared)).and_then(|g| g.blob_status(&merkle_root).ok().flatten()));
                         if let Some(status) = status_opt {
                             let hk = !status.encrypted || key_opt.is_some() || status.has_key;
                             (status.complete && hk, hk)
@@ -2744,7 +2744,7 @@ impl<'a> ArenaBuilder<'a> {
                     {
                         let ready = kcats_db::open_shared_store(self.db_path)
                             .ok()
-                            .and_then(|shared| shared.lock().ok().map(|g| g.contiguous_readable_seq(&blob_sid).unwrap_or(0) > 0))
+                            .and_then(|shared| Some(kcats_db::lock_shared_store(&shared)).map(|g| g.contiguous_readable_seq(&blob_sid).unwrap_or(0) > 0))
                             .unwrap_or(false);
                         let hk = !item_encrypted
                             || entries.contains_key("blob_key")

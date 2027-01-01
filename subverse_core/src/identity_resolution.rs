@@ -45,9 +45,7 @@ impl RawIdentityLinkGraph {
         let Ok(shared) = kcats_db::open_shared_store(db_path) else {
             return Self::default();
         };
-        let Ok(store) = shared.lock() else {
-            return Self::default();
-        };
+        let store = kcats_db::lock_shared_store(&shared);
 
         let mut same_actor_edges = Vec::new();
         let mut candidate_roots = HashSet::new();

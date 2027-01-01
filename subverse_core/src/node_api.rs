@@ -1967,9 +1967,7 @@ impl SubverseNode {
                 if let Some(room) = kcats_db::open_shared_store(&self.db_path)
                     .ok()
                     .and_then(|s| {
-                        s.lock()
-                            .ok()
-                            .and_then(|g| kcats_db::read_first_stream_item(&g, &sid))
+                        Some(kcats_db::lock_shared_store(&s)).and_then(|g| kcats_db::read_first_stream_item(&g, &sid))
                     })
                     .and_then(|meta| extract_assoc_entries(&meta))
                     .and_then(|me| me.get("discussion_room").and_then(item_as_str))
@@ -2570,9 +2568,7 @@ impl SubverseNode {
                     let Ok(store) = kcats_db::open_shared_store(&db_path) else {
                         return;
                     };
-                    let Ok(g) = store.lock() else {
-                        return;
-                    };
+                    let g = kcats_db::lock_shared_store(&store);
                     input_caps
                         .into_iter()
                         .filter(|cap| {
@@ -5520,7 +5516,7 @@ impl SubverseNode {
             return None;
         }
         let shared = kcats_db::open_shared_store(&self.db_path).ok()?;
-        let store = shared.lock().ok()?;
+        let store = kcats_db::lock_shared_store(&shared);
         lookup_contact_provenance_in_store(
             &store,
             &owner_keys,
@@ -5559,9 +5555,7 @@ impl SubverseNode {
         let Ok(shared) = kcats_db::open_shared_store(&self.db_path) else {
             return Vec::new();
         };
-        let Ok(store) = shared.lock() else {
-            return Vec::new();
-        };
+        let store = kcats_db::lock_shared_store(&shared);
         let mut list: Vec<ContactProvenance> = addrs
             .into_iter()
             .filter_map(|addr| {
@@ -6278,7 +6272,7 @@ impl SubverseNode {
             }
         }
         let shared = kcats_db::open_shared_store(&self.db_path).ok();
-        let store_guard = shared.as_ref().and_then(|s| s.lock().ok());
+        let store_guard = shared.as_ref().map(|s| kcats_db::lock_shared_store(s));
         let mut out: Vec<VaultDeviceInfo> = records
             .into_values()
             .map(|r| {
@@ -7201,7 +7195,8 @@ impl SubverseNode {
         }
         flush_pending_writes_sync(&peer_assoc, upgraded_vault_writes);
         if let Ok(shared) = kcats_db::open_shared_store(&self.db_path) {
-            if let Ok(store) = shared.lock() {
+            {
+        let store = kcats_db::lock_shared_store(&shared);
                 for pb in &upgraded_bundles {
                     for (h, l_edn) in build_lock_preimage_map_from_bundle_edn(pb) {
                         let _ = store.put_lock_script(&h, &l_edn);
@@ -7407,7 +7402,7 @@ impl SubverseNode {
                     };
                     let rot_item_res = {
                         let shared_st = kcats_db::open_shared_store(&self.db_path).ok();
-                        let st_guard = shared_st.as_ref().and_then(|s| s.lock().ok());
+                        let st_guard = shared_st.as_ref().map(|s| kcats_db::lock_shared_store(s));
                         build_vault_epoch_rotation_item(
                             new_epoch,
                             target_child_hash_b64.trim(),
@@ -7649,9 +7644,7 @@ impl SubverseNode {
         let Ok(shared) = kcats_db::open_shared_store(&self.db_path) else {
             return Vec::new();
         };
-        let Ok(store) = shared.lock() else {
-            return Vec::new();
-        };
+        let store = kcats_db::lock_shared_store(&shared);
         let Ok(mut stmt) = store.connection().prepare(
             "SELECT e._stream_id, e.source_id, e.target_id, COALESCE(json_extract(e.properties, '$.verified_at_ms'), e.timestamp * 1000)
              FROM current_edges e
